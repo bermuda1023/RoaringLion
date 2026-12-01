@@ -61,7 +61,7 @@ def test_pricing_output_takes_upstream_layer_economics():
     assert abs(pricing["lossRatio"] - pricing["expectedLoss"] / income) < 1e-5
     assert abs(pricing["expectedProfit"] - (income - pricing["brokerage"] - pricing["expectedLoss"])) < 1e-5
     assert metrics["out-pricing-occ"]["elr"] == round(pricing["lossRatio"], 4)
-    assert metrics["out-yelt-agg"]["pricing"] is None
+    assert "out-yelt-agg" not in metrics
 
 
 def test_pricing_output_links_another_contract():
