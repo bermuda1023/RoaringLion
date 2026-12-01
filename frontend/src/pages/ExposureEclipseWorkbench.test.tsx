@@ -1207,3 +1207,116 @@ describe('Exposure Eclipse parity & filter-node deterministic push UI', () => {
     expect(screen.getByTestId('ee-stress-offices-table').textContent).toContain('BDA');
   });
 });
+
+describe('Exposure Eclipse county hurricane impact + sidebar swap', () => {
+  it('prices county wind slices with editable SSHWS ratios, pushes county loss through layers, and offers a way back to the menu', async () => {
+    window.localStorage.removeItem('kraken-sshws-assumptions');
+    const pushPayloads: any[] = [];
+    const impactPayloads: any[] = [];
+    const backCalls: number[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/api/exposure/presets')) return json([]);
+      if (url.includes('/api/exposure/programmes/prog-fl')) {
+        return json({
+          programmeId: 'prog-fl', exposureEclipseProgrammeId: 'ee-prog-fl', cedentId: 'c', cedentName: 'Florida Mutual',
+          programmeName: 'FL Wind XL', treatyYear: 2027, office: 'BDA', status: 'BOUND', structure: 'OCC_XL', currency: 'USD',
+          serverName: 's', edmDatabaseName: 'e', ertStatus: 'ERT_READY', totalTivM: 1000, priorTivM: null, yoyTivChangePct: null,
+          locationCount: 10, limitM: 50, attachmentM: 5, signedLine: 1, regionPerils: ['US-FL-WS'], perils: ['WS'],
+          granularTivM: { 'US-FL-WS': 1000 }, segmentTivM: { RESIDENTIAL: 1000 }, linkedEdmDatabaseName: null,
+          linkedViaCatModelJob: null, geographies: [], constructionMix: {}, distanceToCoastMix: {},
+          layers: [{ layerId: 'l1', layerCode: 'L1', layerType: 'OCC_XL', name: '1st FL XL', attachmentM: 5, limitM: 50, signedLine: 1 }],
+        });
+      }
+      if (url.includes('/api/exposure/overlays/hurricanes')) {
+        return json({
+          count: 1, source: 'NOAA HURDAT2',
+          storms: [{
+            stormId: 'AL092022', name: 'IAN', year: 2022, landfallState: 'FL', landfallCategory: 4, peakWindKt: 140,
+            peakWindMph: 161.1, presetId: 'preset-ian-2022', regionPerils: ['US-FL-WS'],
+            track: [{ lat: 26.7, lon: -82.2, windKt: 130, windMph: 149.6, category: 4 }],
+            windSwaths: { type: 'FeatureCollection', features: [] },
+          }],
+        });
+      }
+      if (url.includes('/api/exposure/hurricanes/impact')) {
+        impactPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+        return json({
+          stormId: 'AL092022', stormName: 'IAN', year: 2022, synthetic: false, scope: 'deal', programmeId: 'prog-fl',
+          programmeCount: 1, currency: 'USD', panelBand: { lowFactor: 0.596, highFactor: 1.862 }, reconRmaxShare: 1,
+          footprint: [], geojson: { type: 'FeatureCollection', features: [] },
+          summary: { countiesImpacted: 2, countiesWithTiv: 1, peakWindKt: 135, peakWindMph: 155.4, scopeTivM: 1000,
+            tivInFieldM: 100, exposedFraction: 0.1, residentialTivM: 100, commercialTivM: 0, autoTivM: 0 },
+          counties: [
+            { geoid: '12071', geographyId: 'US-FL-12071', name: 'Lee', state: 'FL', lat: 26.6, lon: -81.8, maxWindKt: 135,
+              maxWindMph: 155.4, maxCategory: 4, closestDistanceNm: 5, rmaxAtClosestNm: 15, rmaxSource: 'willoughby',
+              windBands: [{ category: 1, areaFraction: 0.5, maxWindKt: 80 }, { category: 4, areaFraction: 0.5, maxWindKt: 135 }],
+              speedBins: [], hasTiv: true, tivM: 100, residentialTivM: 100, commercialTivM: 0, autoTivM: 0,
+              pcsLossM: 6, customLossM: 7.8, programmeCount: 1, byProgramme: [] },
+            { geoid: '12015', geographyId: 'US-FL-12015', name: 'Charlotte', state: 'FL', lat: 26.9, lon: -82.0, maxWindKt: 133,
+              maxWindMph: 153, maxCategory: 4, closestDistanceNm: 8, rmaxAtClosestNm: 15, rmaxSource: 'willoughby',
+              windBands: [{ category: 4, areaFraction: 1, maxWindKt: 133 }], speedBins: [], hasTiv: false, tivM: 0,
+              residentialTivM: 0, commercialTivM: 0, autoTivM: 0, pcsLossM: 0, customLossM: 0, programmeCount: 0, byProgramme: [] },
+          ],
+          tivBasis: 'County TIV allocation note', notes: [],
+        });
+      }
+      if (url.includes('/api/exposure/push-through-layers')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        pushPayloads.push(body);
+        return json({
+          programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', exposureEclipseProgrammeId: 'ee-prog-fl',
+          currency: 'USD', mode: body.mode, curveSetId: 'c', curveSetLabel: 'c', regionPerilsEvaluated: ['US-FL-WS'],
+          totalTivM: 1000, exposedTivM: 100, exposedFraction: body.exposedFraction ?? 0.1, effectiveDamageRatio: 0.078,
+          groundUpLossM: body.grossLossM ?? 0, lossBandM: { mean: 0, p10: 0, p50: 0, p90: 0 }, tivBySegmentM: {},
+          tivByRegionPerilM: {}, scenarios: [], payoutSweep: [], deterministicTrace: null, notes: [],
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const progs = [{ programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' }] as unknown as ProgrammeDeal[];
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench embedded programmes={progs} selectedProgId="prog-fl" onSelectProgramme={() => {}} onBackToMenu={() => backCalls.push(1)} />
+      </QueryClientProvider>,
+    );
+
+    // The Exposure rail replaces the Kraken menu and offers a way back
+    fireEvent.click(await screen.findByTestId('ee-back-to-menu'));
+    expect(backCalls.length).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
+    const panel = await screen.findByTestId('ee-hurricane-impact-panel');
+    await waitFor(() => expect(impactPayloads.some((p) => p.stormId === 'AL092022' && p.programmeId === 'prog-fl')).toBe(true));
+    // Lee: 100 x (0.5 x 1.4% + 0.5 x 14.2%) = $7.8m; Charlotte has no TIV
+    await waitFor(() => expect(screen.getByTestId('ee-impact-loss-mean').textContent).toContain('7.8'));
+    expect(screen.getByTestId('ee-impact-county-table').textContent).toContain('Charlotte');
+    expect(screen.getByTestId('ee-overlay-impact-bar').textContent).toContain('County loss');
+
+    // Editing the Cat 4 ratio reprices instantly: 100 x (0.5 x 1.4% + 0.5 x 20%) = $10.7m
+    fireEvent.click(screen.getByRole('button', { name: 'Edit ratios' }));
+    fireEvent.change(screen.getByLabelText('Cat 4 mean'), { target: { value: '20' } });
+    await waitFor(() => expect(screen.getByTestId('ee-impact-loss-mean').textContent).toContain('10.7'));
+
+    // County exposure override scales that county's loss
+    fireEvent.change(screen.getByLabelText('Lee exposed %'), { target: { value: '50' } });
+    await waitFor(() => expect(screen.getByTestId('ee-impact-loss-mean').textContent).toContain('5.4'));
+
+    // Push the county loss through the programme's layers as the event ground-up loss
+    fireEvent.click(screen.getByTestId('ee-impact-action-btn'));
+    await waitFor(() => {
+      const last = pushPayloads.at(-1);
+      expect(last?.mode).toBe('DIRECT_LOSS');
+      expect(last?.grossLossM).toBeCloseTo(5.35, 2);
+      expect(last?.eventPeril).toBe('WS');
+      expect(last?.eventRegions).toEqual(['US-FL']);
+    });
+    expect(panel).toBeTruthy();
+    window.localStorage.removeItem('kraken-sshws-assumptions');
+  });
+});

@@ -67,6 +67,13 @@ const RECON_TRACK_SRC = 'ee-recon-tracks';
 const RECON_FIXES_SRC = 'ee-recon-fixes';
 const RECON_AIRCRAFT_SRC = 'ee-recon-aircraft';
 const RECON_VORTEX_SRC = 'ee-recon-vortex';
+const IMPACT_CONE_SRC = 'ee-hurricane-impact-cone';
+const IMPACT_COUNTY_SRC = 'ee-hurricane-impact-counties';
+
+export interface HurricaneImpactOverlay {
+  geojson: GeoJSON.FeatureCollection;
+  counties: { geoid: string; name: string; state: string; lat: number; lon: number; category: number; tivM: number; lossMeanM: number }[];
+}
 
 export const SAFFIR_SIMPSON_COLORS: Record<number, string> = {
   [-1]: '#94a3b8',
@@ -207,6 +214,7 @@ interface ExposureMapProps {
   wildfireGeoJson?: GeoJSON.FeatureCollection | null;
   floodGeoJson?: GeoJSON.FeatureCollection | null;
   reconOverlay?: ReconOverlayData | null;
+  hurricaneImpact?: HurricaneImpactOverlay | null;
 }
 
 type Grain = 'state' | 'county';
@@ -339,6 +347,7 @@ export function ExposureMap({
   wildfireGeoJson = null,
   floodGeoJson = null,
   reconOverlay = null,
+  hurricaneImpact = null,
 }: ExposureMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
@@ -820,6 +829,63 @@ export function ExposureMap({
         },
       });
 
+      // Exposure Eclipse wind-field cone: asymmetric R64 annulus + Rmax eyewall, colored by wind
+      const sshwsColor: mapboxgl.Expression = [
+        'interpolate',
+        ['linear'],
+        ['coalesce', ['get', 'windKt'], 0],
+        34, SAFFIR_SIMPSON_COLORS[0],
+        64, SAFFIR_SIMPSON_COLORS[1],
+        83, SAFFIR_SIMPSON_COLORS[2],
+        96, SAFFIR_SIMPSON_COLORS[3],
+        113, SAFFIR_SIMPSON_COLORS[4],
+        137, SAFFIR_SIMPSON_COLORS[5],
+      ];
+      map.addSource(IMPACT_CONE_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer(
+        {
+          id: `${IMPACT_CONE_SRC}-r64`,
+          type: 'fill',
+          source: IMPACT_CONE_SRC,
+          filter: ['==', ['get', 'layer'], 'r64'],
+          paint: { 'fill-color': sshwsColor, 'fill-opacity': 0.2 },
+        },
+        `${HURR_TRACK_SRC}-line`,
+      );
+      map.addLayer(
+        {
+          id: `${IMPACT_CONE_SRC}-rmax`,
+          type: 'fill',
+          source: IMPACT_CONE_SRC,
+          filter: ['==', ['get', 'layer'], 'rmax'],
+          paint: { 'fill-color': sshwsColor, 'fill-opacity': 0.5 },
+        },
+        `${HURR_TRACK_SRC}-line`,
+      );
+      map.addSource(IMPACT_COUNTY_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({
+        id: `${IMPACT_COUNTY_SRC}-pts`,
+        type: 'circle',
+        source: IMPACT_COUNTY_SRC,
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['coalesce', ['get', 'lossScale'], 0], 0, 3.5, 1, 13],
+          'circle-color': [
+            'match',
+            ['get', 'category'],
+            0, SAFFIR_SIMPSON_COLORS[0],
+            1, SAFFIR_SIMPSON_COLORS[1],
+            2, SAFFIR_SIMPSON_COLORS[2],
+            3, SAFFIR_SIMPSON_COLORS[3],
+            4, SAFFIR_SIMPSON_COLORS[4],
+            5, SAFFIR_SIMPSON_COLORS[5],
+            '#94a3b8',
+          ],
+          'circle-opacity': ['case', ['get', 'hasTiv'], 0.9, 0.35],
+          'circle-stroke-color': '#0f172a',
+          'circle-stroke-width': ['case', ['get', 'hasTiv'], 1.2, 0.4],
+        },
+      });
+
       // Hurricane Hunter Reconnaissance (USAF WC-130J & NOAA WP-3D flight tracks, HDOB wind obs, aircraft, VDM eye fix)
       map.addSource(RECON_TRACK_SRC, {
         type: 'geojson',
@@ -1042,8 +1108,38 @@ export function ExposureMap({
 
     const swathSrc = map.getSource(HURR_SWATH_SRC) as mapboxgl.GeoJSONSource | undefined;
     const trackSrc = map.getSource(HURR_TRACK_SRC) as mapboxgl.GeoJSONSource | undefined;
+    const coneSrc = map.getSource(IMPACT_CONE_SRC) as mapboxgl.GeoJSONSource | undefined;
+    const countySrc = map.getSource(IMPACT_COUNTY_SRC) as mapboxgl.GeoJSONSource | undefined;
+    if (hurricaneImpact) {
+      coneSrc?.setData({
+        type: 'FeatureCollection',
+        features: hurricaneImpact.geojson.features.filter((f) => {
+          const layer = (f.properties as { layer?: string } | null)?.layer;
+          return layer === 'r64' || layer === 'rmax';
+        }),
+      });
+      const maxLoss = Math.max(1e-9, ...hurricaneImpact.counties.map((c) => c.lossMeanM));
+      countySrc?.setData({
+        type: 'FeatureCollection',
+        features: hurricaneImpact.counties.map((c) => ({
+          type: 'Feature',
+          properties: {
+            geoid: c.geoid,
+            category: c.category,
+            hasTiv: c.tivM > 0,
+            lossScale: c.lossMeanM / maxLoss,
+            label: `${c.name}, ${c.state}`,
+          },
+          geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
+        })),
+      });
+    } else {
+      coneSrc?.setData({ type: 'FeatureCollection', features: [] });
+      countySrc?.setData({ type: 'FeatureCollection', features: [] });
+    }
+
     if (hurricaneStorm) {
-      swathSrc?.setData(hurricaneStorm.windSwaths);
+      swathSrc?.setData(hurricaneImpact ? { type: 'FeatureCollection', features: [] } : hurricaneStorm.windSwaths);
       const lineFeature: GeoJSON.Feature = {
         type: 'Feature',
         properties: { stormId: hurricaneStorm.stormId, name: hurricaneStorm.name },
@@ -1134,7 +1230,7 @@ export function ExposureMap({
       reconAcSrc?.setData(empty);
       reconVortexSrc?.setData(empty);
     }
-  }, [mapReady, hurricaneStorm, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
+  }, [mapReady, hurricaneStorm, hurricaneImpact, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
 
   const pointsSignature = useMemo(
     () =>

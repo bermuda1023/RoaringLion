@@ -10,7 +10,20 @@ import {
   type HurricaneOverlayStorm,
   type ReconOverlayData,
 } from '../components/ExposureMap';
+import {
+  HurricaneImpactPanel,
+  type HurricaneImpactResponse,
+  type PricedCounty,
+} from '../components/HurricaneImpactPanel';
 import { ProgrammeBreadcrumb, type WorkflowTab } from '../components/ProgrammeBreadcrumb';
+import {
+  customCountyLoss,
+  loadSshws,
+  pcsCountyLoss,
+  saveSshws,
+  type DamageModel,
+  type SshwsAssumptions,
+} from '../utils/hurricaneLoss';
 import '../styles/exposure-eclipse.css';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
@@ -375,6 +388,46 @@ const BACKTEST_HURRICANES: { stormId: string; label: string; region: string }[] 
 
 const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF', 'CY'];
 
+const STATE_TO_EVENT_REGION: Record<string, string> = {
+  FL: 'US-FL',
+  PR: 'US-FL',
+  TX: 'US-TX',
+  LA: 'US-TX',
+  GA: 'US-SE',
+  SC: 'US-SE',
+  NC: 'US-SE',
+  AL: 'US-SE',
+  MS: 'US-SE',
+  VA: 'US-SE',
+};
+
+function regionForState(state: string): string {
+  return STATE_TO_EVENT_REGION[state] ?? (['MD', 'DE', 'NJ', 'NY', 'CT', 'RI', 'MA', 'NH', 'ME', 'PA'].includes(state) ? 'US-NE' : `US-${state}`);
+}
+
+function customStormPayload(storm: HurricaneOverlayStorm) {
+  return {
+    stormId: storm.stormId,
+    name: storm.name,
+    year: storm.year,
+    landfallState: storm.landfallState,
+    peakWindKt: storm.peakWindKt,
+    peakWindMph: storm.peakWindMph,
+    rmaxNm: storm.rmaxNm,
+    hollandB: storm.hollandB ?? 1.35,
+    regionPerils: storm.regionPerils,
+    affectedStates: storm.affectedStates ?? [],
+    track: storm.track.map((p) => ({
+      lat: p.lat,
+      lon: p.lon,
+      windKt: p.windKt,
+      pressureMb: p.pressureMb ?? null,
+      recordId: p.isLandfall ? 'L' : '',
+      status: p.windKt >= 64 ? 'HU' : 'TS',
+    })),
+  };
+}
+
 function statusBadgeClass(status: string): string {
   const s = status.toUpperCase();
   if (s === 'BOUND' || s === 'AUTHORIZED') return 'ee-badge ee-badge-ok';
@@ -439,6 +492,7 @@ export function ExposureEclipseWorkbench({
   embedded = false,
   onNavigateTab,
   onOpenStructure,
+  onBackToMenu,
 }: {
   programmes: ProgrammeDeal[];
   selectedProgId: string;
@@ -447,7 +501,7 @@ export function ExposureEclipseWorkbench({
   embedded?: boolean;
   onNavigateTab?: (tab: WorkflowTab) => void;
   onOpenStructure?: (programmeId: string) => void;
-  onExitToRoaringLion?: () => void;
+  onBackToMenu?: () => void;
 }) {
   const qc = useQueryClient();
 
@@ -487,6 +541,13 @@ export function ExposureEclipseWorkbench({
   const [windGenRmaxNm, setWindGenRmaxNm] = useState(20);
   const [windGenHollandB, setWindGenHollandB] = useState(1.4);
   const [reconEnabled, setReconEnabled] = useState(false);
+  const [damageModel, setDamageModel] = useState<DamageModel>('custom');
+  const [sshws, setSshwsState] = useState<SshwsAssumptions>(() => loadSshws());
+  const setSshws = (next: SshwsAssumptions) => {
+    setSshwsState(next);
+    saveSshws(next);
+  };
+  const [countyExposure, setCountyExposure] = useState<Record<string, number>>({});
   const [activeHazard, setActiveHazard] = useState<'tornado' | 'hail' | null>(null);
   const [wildfireEnabled, setWildfireEnabled] = useState(false);
   const [floodEnabled, setFloodEnabled] = useState(false);
@@ -707,22 +768,12 @@ export function ExposureEclipseWorkbench({
         eventName: overrides?.eventName,
         eventPeril: overrides?.eventPeril,
         eventRegions: overrides?.eventRegions,
+        damageModel,
+        byCategory: sshws,
       };
       if (kind === 'HURRICANE') {
         if (overrides?.customStorm) {
-          payload.customStorm = {
-            stormId: overrides.customStorm.stormId,
-            name: overrides.customStorm.name,
-            year: overrides.customStorm.year,
-            landfallState: overrides.customStorm.landfallState,
-            peakWindKt: overrides.customStorm.peakWindKt,
-            peakWindMph: overrides.customStorm.peakWindMph,
-            rmaxNm: overrides.customStorm.rmaxNm,
-            hollandB: overrides.customStorm.hollandB ?? 1.35,
-            regionPerils: overrides.customStorm.regionPerils,
-            affectedStates: overrides.customStorm.affectedStates ?? [],
-            track: overrides.customStorm.track,
-          };
+          payload.customStorm = customStormPayload(overrides.customStorm);
         } else {
           payload.stormId = overrides?.stormId ?? stressStormId;
         }
@@ -803,6 +854,77 @@ export function ExposureEclipseWorkbench({
     return baseSelectedStorm;
   }, [baseSelectedStorm, needsOnDemandSwath, onDemandSwathQ.data]);
 
+  // County-level wind-field impact (Exposure Eclipse HurricaneImpactPanel) for the deal or the sliced book
+  const impactScope: 'deal' | 'portfolio' = subView === 'portfolio' ? 'portfolio' : 'deal';
+  const impactEnabled = Boolean(selectedStorm) && !industryActive && (impactScope === 'portfolio' || Boolean(selectedProgId));
+  const hurricaneImpactQ = useQuery({
+    queryKey: [
+      'hurricaneImpact',
+      selectedStorm?.stormId,
+      selectedStorm?.synthetic ? selectedStorm.peakWindKt : null,
+      impactScope,
+      impactScope === 'deal' ? selectedProgId : [portStatuses, portPerils, portRegions, portOffices, portCedent, portSearch],
+    ],
+    queryFn: () =>
+      postJson<HurricaneImpactResponse>('/api/exposure/hurricanes/impact', {
+        scope: impactScope,
+        programmeId: impactScope === 'deal' ? selectedProgId : undefined,
+        stormId: selectedStorm?.synthetic ? undefined : selectedStorm?.stormId,
+        customStorm: selectedStorm?.synthetic ? customStormPayload(selectedStorm) : undefined,
+        statuses: impactScope === 'portfolio' ? (portStatuses.length ? portStatuses : ['ALL']) : undefined,
+        perils: impactScope === 'portfolio' && portPerils.length ? portPerils : undefined,
+        regions: impactScope === 'portfolio' && portRegions.length ? portRegions : undefined,
+        offices: impactScope === 'portfolio' && portOffices.length ? portOffices : undefined,
+        cedents: impactScope === 'portfolio' && portCedent ? [portCedent] : undefined,
+        search: impactScope === 'portfolio' ? portSearch.trim() || undefined : undefined,
+      }),
+    enabled: impactEnabled,
+    retry: false,
+  });
+  const impactData =
+    impactEnabled &&
+    hurricaneImpactQ.data?.stormId === selectedStorm?.stormId &&
+    hurricaneImpactQ.data?.scope === impactScope &&
+    (impactScope === 'portfolio' || hurricaneImpactQ.data?.programmeId === selectedProgId)
+      ? hurricaneImpactQ.data
+      : undefined;
+
+  useEffect(() => {
+    setCountyExposure({});
+  }, [selectedStorm?.stormId]);
+
+  useEffect(() => {
+    if (impactData) setRightOpen(true);
+  }, [impactData?.stormId, impactData?.scope]);
+
+  const pricedCounties: PricedCounty[] = useMemo(() => {
+    if (!impactData) return [];
+    return impactData.counties.map((c) => {
+      const exp = countyExposure[c.geoid] ?? 1;
+      const loss =
+        damageModel === 'pcs'
+          ? pcsCountyLoss(c.pcsLossM, c.tivM, exp, impactData.panelBand)
+          : customCountyLoss(c.tivM, c.windBands, exp, sshws);
+      return { ...c, exposedFraction: exp, loss };
+    });
+  }, [impactData, countyExposure, damageModel, sshws]);
+
+  const impactTotals = useMemo(
+    () =>
+      pricedCounties.reduce(
+        (acc, c) => ({ mean: acc.mean + c.loss.mean, low: acc.low + c.loss.low, high: acc.high + c.loss.high }),
+        { mean: 0, low: 0, high: 0 },
+      ),
+    [pricedCounties],
+  );
+
+  const impactTopRegion = useMemo(() => {
+    const byState = new Map<string, number>();
+    for (const c of pricedCounties) byState.set(c.state, (byState.get(c.state) ?? 0) + c.loss.mean);
+    const top = [...byState.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    return top ? regionForState(top) : null;
+  }, [pricedCounties]);
+
   // Available perils for PerilSelector
   const availablePerils = useMemo(() => {
     if (industryActive) return new Set(['WS']);
@@ -837,6 +959,22 @@ export function ExposureEclipseWorkbench({
     if (!detail || subView !== 'deal' || industryActive) return null;
     const uniqueGeos = dedupGeoMaxTiv(detail.geographies);
 
+    if (selectedStorm && impactData) {
+      const tivInField = impactData.summary.tivInFieldM;
+      const hasOverlap = tivInField > 0 && impactTotals.mean > 0;
+      return {
+        kind: 'HURRICANE' as const,
+        hasOverlap,
+        title: `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · ${impactData.summary.countiesImpacted} counties in wind field`,
+        exposedTivM: Math.round(tivInField),
+        exposedFraction: Number(Math.min(1, impactData.summary.exposedFraction).toFixed(6)),
+        windMph: impactData.summary.peakWindMph,
+        lossMeanM: impactTotals.mean,
+        presetId: selectedStorm.presetId,
+        eventPeril: 'WS',
+        eventRegion: impactTopRegion ?? `US-${selectedStorm.landfallState || 'FL'}`,
+      };
+    }
     if (selectedStorm) {
       const rpSet = new Set(selectedStorm.regionPerils);
       let matchedTiv = 0;
@@ -921,7 +1059,7 @@ export function ExposureEclipseWorkbench({
       };
     }
     return null;
-  }, [detail, subView, industryActive, selectedStorm, wildfireEnabled, wildfireQ.data, floodEnabled, floodQ.data, floodMinSeverity]);
+  }, [detail, subView, industryActive, selectedStorm, impactData, impactTotals.mean, impactTopRegion, wildfireEnabled, wildfireQ.data, floodEnabled, floodQ.data, floodMinSeverity]);
 
   // Auto-populate the editable event loss-type tag (Peril + Region) when an active map overlay changes
   useEffect(() => {
@@ -939,7 +1077,21 @@ export function ExposureEclipseWorkbench({
     setExposedFractionPct(pct);
     setEventPeril(activeOverlayImpact.eventPeril);
     setEventRegion(activeOverlayImpact.eventRegion);
-    if (activeOverlayImpact.kind === 'HURRICANE') {
+    if (activeOverlayImpact.kind === 'HURRICANE' && 'lossMeanM' in activeOverlayImpact && activeOverlayImpact.lossMeanM) {
+      // County-level wind-field loss goes through the programme's layers as the event's ground-up loss.
+      const gross = Number(activeOverlayImpact.lossMeanM.toFixed(4));
+      setMode('DIRECT_LOSS');
+      setDirectLossM(gross);
+      pushMut.mutate({
+        programmeId: detail.programmeId,
+        mode: 'DIRECT_LOSS',
+        eventName: activeOverlayImpact.title,
+        eventPeril: activeOverlayImpact.eventPeril,
+        eventRegions: [activeOverlayImpact.eventRegion],
+        grossLossM: gross,
+        exposedFraction: activeOverlayImpact.exposedFraction,
+      });
+    } else if (activeOverlayImpact.kind === 'HURRICANE') {
       setMode('WIND_CURVE');
       setWindMph(activeOverlayImpact.windMph);
       pushMut.mutate({
@@ -1011,6 +1163,35 @@ export function ExposureEclipseWorkbench({
     }
   };
 
+  const handleExportImpactCsv = () => {
+    if (!impactData) return;
+    const rows = [
+      ['GEOID', 'County', 'State', 'Peak Wind (kt)', 'TS %', 'Cat1 %', 'Cat2 %', 'Cat3 %', 'Cat4 %', 'Cat5 %', 'TIV ($M)', 'Exposed %', 'Loss Mean ($M)', 'Loss Low ($M)', 'Loss High ($M)'],
+      ...pricedCounties.map((c) => {
+        const pct = (cat: number) => String(Math.round((c.windBands.find((b) => b.category === cat)?.areaFraction ?? 0) * 1000) / 10);
+        return [
+          c.geoid,
+          `"${c.name.replace(/"/g, '""')}"`,
+          c.state,
+          String(c.maxWindKt),
+          pct(0), pct(1), pct(2), pct(3), pct(4), pct(5),
+          String(c.tivM),
+          String(Math.round(c.exposedFraction * 100)),
+          c.loss.mean.toFixed(3),
+          c.loss.low.toFixed(3),
+          c.loss.high.toFixed(3),
+        ];
+      }),
+    ];
+    const blob = new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hurricane-impact-${impactData.stormName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${impactData.scope}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleExportStressCsv = () => {
     if (!stressResult) return;
     const rows = [
@@ -1080,92 +1261,44 @@ export function ExposureEclipseWorkbench({
 
   return (
     <div className={`ee-workspace ${embedded ? 'ee-embedded' : ''}`} data-testid="exposure-eclipse-workspace">
-      {/* Compact top bar only when rendered standalone (when embedded in Kraken, Kraken's shell header sits above) */}
-      {!embedded && (
-        <header className="ee-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div
-              style={{
-                width: 28,
-                height: 28,
-                borderRadius: 6,
-                background: 'linear-gradient(135deg, #f5b301 0%, #d97706 100%)',
-                color: '#0a1f3a',
-                fontWeight: 800,
-                fontSize: 13,
-                display: 'grid',
-                placeItems: 'center',
-              }}
-            >
-              K
-            </div>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 14, letterSpacing: '0.01em', lineHeight: 1.15 }}>
-                Kraken <span style={{ fontWeight: 400, opacity: 0.72, fontSize: 12 }}>· Exposure &amp; Impact</span>
-              </div>
-              <div style={{ fontSize: 10.5, opacity: 0.7 }}>
-                {industryActive
-                  ? 'Industry Exposure Layer (US Windstorm · 1,276 Counties)'
-                  : subView === 'portfolio'
-                    ? 'Portfolio Exposure, Stress Testing & Backtesting'
-                    : detail
-                      ? `${detail.cedentName} · ${detail.programmeName} (${detail.treatyYear})`
-                      : 'Property Cat Exposure Workbench'}
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            {onNavigateTab && (
-              <ProgrammeBreadcrumb
-                current="exposure"
-                variant="ee"
-                programmeId={selectedProgId}
-                cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
-                programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
-                status={detail?.status ?? activeProgMeta?.status}
-                onNavigate={onNavigateTab}
-              />
-            )}
-            {onOpenStructure && selectedProgId && (
+      <div className="ee-body">
+        {/* LEFT RAIL: replaces the Kraken navigation while on Exposure, with a way back */}
+        {!leftOpen ? (
+          <div className="ee-collapsed-rail ee-rail-navy" data-testid="ee-left-collapsed">
+            {onBackToMenu && (
               <button
                 type="button"
-                className="ee-btn-header"
-                onClick={() => onOpenStructure(selectedProgId)}
-                style={{ background: '#f5b301', color: '#0a1f3a', borderColor: '#f5b301', fontWeight: 700 }}
+                className="ee-rail-icon-btn"
+                onClick={onBackToMenu}
+                aria-label="Back to Kraken menu"
+                title="Back to Kraken menu"
               >
-                Open Structure →
+                ←
               </button>
             )}
-          </div>
-        </header>
-      )}
-
-      {/* ────────────────── 3-PANE EXPOSURE ECLIPSE SHELL ────────────────── */}
-      <div className="ee-body">
-        {/* LEFT SIDEBAR (full swap from RoaringLion sidebar) */}
-        {!leftOpen ? (
-          <div className="ee-collapsed-rail" style={{ borderRight: '1px solid var(--ee-ink-200)' }}>
             <button
               type="button"
               className="ee-collapsed-btn"
               onClick={() => setLeftOpen(true)}
-              style={{ transform: 'rotate(180deg)' }}
-              aria-label="Show Exposure Eclipse sidebar"
+              style={{ transform: 'rotate(180deg)', color: '#e2e8f0' }}
+              aria-label="Show Exposure sidebar"
             >
               ▶ {subView === 'portfolio' ? 'Portfolio' : 'Programme'}
             </button>
           </div>
         ) : (
-          <aside className="ee-left-rail" aria-label="Exposure Eclipse sidebar" data-testid="ee-left-sidebar">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="ee-section-label" style={{ margin: 0 }}>
-                {subView === 'portfolio' ? 'Portfolio Slice & Dice' : 'Active Programme Scope'}
-              </span>
+          <aside className="ee-left-rail" aria-label="Exposure sidebar" data-testid="ee-left-sidebar">
+            <div className="ee-rail-brand">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                <div className="ee-rail-brand-mark">K</div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: 14, color: '#fff', lineHeight: 1.15 }}>Kraken</div>
+                  <div style={{ fontSize: 10.5, color: '#94a3b8' }}>Exposure &amp; Impact</div>
+                </div>
+              </div>
               <button
                 type="button"
-                className="ee-btn"
-                style={{ padding: '1px 6px', fontSize: 11 }}
+                className="ee-rail-icon-btn"
                 onClick={() => setLeftOpen(false)}
                 aria-label="Collapse sidebar"
                 title="Hide sidebar"
@@ -1173,6 +1306,19 @@ export function ExposureEclipseWorkbench({
                 ◀
               </button>
             </div>
+            {onBackToMenu && (
+              <button
+                type="button"
+                className="ee-rail-back"
+                onClick={onBackToMenu}
+                data-testid="ee-back-to-menu"
+              >
+                ← Back to main menu
+              </button>
+            )}
+            <span className="ee-section-label" style={{ margin: 0 }}>
+              {subView === 'portfolio' ? 'Portfolio Slice & Dice' : 'Active Programme Scope'}
+            </span>
 
             {/* Mode switcher: Deal Scope vs Portfolio View */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
@@ -1557,6 +1703,33 @@ export function ExposureEclipseWorkbench({
 
         {/* ────────────────── CENTER MAP + BOTTOM WORKBENCH ────────────────── */}
         <section className="ee-center">
+          {(onNavigateTab || onOpenStructure) && (
+            <div className="ee-topstrip" data-testid="ee-topstrip">
+              {onNavigateTab ? (
+                <ProgrammeBreadcrumb
+                  current="exposure"
+                  variant="ee"
+                  programmeId={selectedProgId}
+                  cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
+                  programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
+                  status={detail?.status ?? activeProgMeta?.status}
+                  onNavigate={onNavigateTab}
+                />
+              ) : (
+                <span />
+              )}
+              {onOpenStructure && selectedProgId && (
+                <button
+                  type="button"
+                  className="ee-btn ee-btn-primary"
+                  style={{ fontSize: 11.5, padding: '3px 10px' }}
+                  onClick={() => onOpenStructure(selectedProgId)}
+                >
+                  Open Structure →
+                </button>
+              )}
+            </div>
+          )}
           {/* Exposure Eclipse MapToolbar */}
           <div className="ee-toolbar" data-testid="ee-map-toolbar">
             <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
@@ -2059,6 +2232,12 @@ export function ExposureEclipseWorkbench({
                       Estimated Exposed TIV:{' '}
                       <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
                       {Math.round(activeOverlayImpact.exposedFraction * 100)}% of {detail?.cedentName})
+                      {'lossMeanM' in activeOverlayImpact && activeOverlayImpact.lossMeanM ? (
+                        <>
+                          {' '}· County loss{' '}
+                          <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.lossMeanM, 1)}</strong>
+                        </>
+                      ) : null}
                     </>
                   ) : (
                     <>
@@ -2108,6 +2287,23 @@ export function ExposureEclipseWorkbench({
               wildfireGeoJson={wildfireEnabled ? wildfireQ.data?.perimeters ?? null : null}
               floodGeoJson={floodEnabled ? floodQ.data?.alerts ?? null : null}
               reconOverlay={reconEnabled ? reconQ.data ?? null : null}
+              hurricaneImpact={
+                impactData
+                  ? {
+                      geojson: impactData.geojson,
+                      counties: pricedCounties.map((c) => ({
+                        geoid: c.geoid,
+                        name: c.name,
+                        state: c.state,
+                        lat: c.lat,
+                        lon: c.lon,
+                        category: c.maxCategory,
+                        tivM: c.tivM,
+                        lossMeanM: c.loss.mean,
+                      })),
+                    }
+                  : null
+              }
             />
           </div>
 
@@ -3067,7 +3263,11 @@ export function ExposureEclipseWorkbench({
             )}
           </div>
         ) : (
-          <aside className="ee-right-rail" aria-label="Geography detail panel">
+          <aside
+            className="ee-right-rail"
+            aria-label="Geography detail panel"
+            style={selectedStorm && !industryActive ? { width: 380, maxWidth: 400 } : undefined}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span className="ee-section-label" style={{ margin: 0 }}>
                 Exposure Detail
@@ -3082,6 +3282,40 @@ export function ExposureEclipseWorkbench({
                 ▶
               </button>
             </div>
+
+            {selectedStorm && !industryActive && (
+              <HurricaneImpactPanel
+                data={impactData}
+                rows={pricedCounties}
+                totals={impactTotals}
+                damageModel={damageModel}
+                onDamageModel={setDamageModel}
+                assumptions={sshws}
+                onAssumptions={setSshws}
+                onCountyExposure={(geoid, fraction) =>
+                  setCountyExposure((prev) => {
+                    const next = { ...prev };
+                    if (fraction == null) delete next[geoid];
+                    else next[geoid] = fraction;
+                    return next;
+                  })
+                }
+                onAction={
+                  impactScope === 'deal'
+                    ? handlePushOverlayThroughLayers
+                    : () => {
+                        setDrawerOpen(true);
+                        setDrawerTab('stress');
+                        handleStressTestFromOverlay();
+                      }
+                }
+                actionLabel={impactScope === 'deal' ? 'Push county loss through layers →' : 'Stress test full book →'}
+                actionPending={impactScope === 'deal' ? pushMut.isPending : stressMut.isPending}
+                onExport={handleExportImpactCsv}
+                isLoading={hurricaneImpactQ.isFetching}
+                error={hurricaneImpactQ.isError ? String((hurricaneImpactQ.error as Error)?.message ?? 'error') : null}
+              />
+            )}
 
             {selectedGeo ? (
               <div className="ee-card">

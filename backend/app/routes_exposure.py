@@ -34,6 +34,7 @@ from app.exposure.overlays import (
     list_hurricane_tracks,
     load_hazard_grid,
 )
+from app.exposure.impact_payload import HurricaneImpactRequest, build_hurricane_impact
 from app.exposure.portfolio_stress import PortfolioStressTestRequest, run_portfolio_stress_test
 from app.exposure.recon import fetch_live_recon
 from app.exposure.engine import (
@@ -156,6 +157,16 @@ def create_exposure_router(
             search=search,
             linked_edm_by_prog=_edm_map(),
         )
+
+    @router.post("/api/exposure/hurricanes/impact")
+    def post_hurricane_impact(req: HurricaneImpactRequest) -> dict:
+        """County-level wind-field impact + loss for one deal or the sliced book."""
+        if req.scope == "deal" and not req.programme_id:
+            raise HTTPException(status_code=422, detail="programmeId is required for deal scope")
+        try:
+            return build_hurricane_impact(req, contract_store.list_contracts(), linked_edm_by_prog=_edm_map())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc).strip("'\"")) from exc
 
     @router.post("/api/exposure/portfolio/stress-test")
     def post_portfolio_stress_test(req: PortfolioStressTestRequest) -> dict:

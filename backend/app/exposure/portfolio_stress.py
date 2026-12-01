@@ -17,6 +17,7 @@ book simultaneously:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from pydantic import Field
@@ -29,7 +30,15 @@ from app.exposure.catalog import (
     industry_index_tiv_m_for_ilw,
 )
 from app.exposure.damage_curves import lognormal_band, resolve_curve_set
+from app.exposure.hurricane_impact import (
+    StormImpact,
+    cached_storm_impact,
+    client_county_tiv,
+    normalize_assumptions,
+    price_county,
+)
 from app.exposure.hurdat2 import (
+    KT_TO_MPH,
     TrackPoint,
     fetch_hurdat2_catalog,
     max_wind_mph_at_point,
@@ -96,6 +105,8 @@ class PortfolioStressTestRequest(CamelModel):
     event_regions: list[str] | None = None
     event_region_perils: list[str] | None = None
     curve_set_id: str | None = None
+    damage_model: Literal["custom", "pcs"] = "custom"
+    by_category: dict[str, dict[str, float]] | None = None
 
 
 def _filter_contracts(
@@ -276,6 +287,13 @@ def run_portfolio_stress_test(
         geo_wind_cache[g.geography_id] = w
         return w
 
+    # Hurricanes run through the Exposure Eclipse county wind-field engine (area-weighted SSHWS bands).
+    assumptions = normalize_assumptions(req.by_category)
+    storm_impact: StormImpact | None = None
+    if track_pts is not None:
+        cache_id = req.storm_id or (req.custom_storm.storm_id if req.custom_storm else "storm")
+        storm_impact = cached_storm_impact(cache_id, track_pts, rmax_override_nm=rmax_override)
+
     # Accumulators for book-level slice-and-dice
     county_accum: dict[str, dict[str, Any]] = {}
     state_accum: dict[str, dict[str, Any]] = {}
@@ -324,14 +342,35 @@ def run_portfolio_stress_test(
         # Per-geography exposure & ground-up loss strictly respecting geographic overlap
         geo_losses: list[tuple[ExposureGeoRow, float, float, float]] = []  # (geo, peak_wind_mph, exp_tiv_m, gu_loss_m)
         prog_peak_wind = 0.0
-        for g in unique_geos:
+        if storm_impact is not None:
+            county_tiv = client_county_tiv(detail.geographies, detail.segment_tiv_m)
+            live_weights = {k: v for k, v in seg_weights.items() if v > 0}
+            for ci in storm_impact.counties:
+                ct = county_tiv.get(ci.geography_id)
+                if ct is None or ct.tiv_m <= 0:
+                    continue
+                w_mph = round(ci.max_wind_kt * KT_TO_MPH, 1)
+                prog_peak_wind = max(prog_peak_wind, w_mph)
+                gu_g, _, _ = price_county(
+                    ct.tiv_m, ci, model=req.damage_model, assumptions=assumptions,
+                    curve=curve, segment_weights=live_weights,
+                )
+                row = SimpleNamespace(
+                    geography_id=ci.geography_id,
+                    name=f"{ci.name}, {ci.state}",
+                    region=f"US-{ci.state}",
+                    lat=ci.lat,
+                    lon=ci.lon,
+                    tiv_m=ct.tiv_m,
+                )
+                geo_losses.append((row, w_mph, ct.tiv_m, round(gu_g, 4)))
+        for g in unique_geos if storm_impact is None else ():
             if track_pts is not None:
                 w_mph = _wind_mph_for_geo(g)
                 if w_mph < 39.1:  # < 34 kt TS -> outside wind field
                     continue
                 if w_mph > prog_peak_wind:
                     prog_peak_wind = w_mph
-                # Blended damage ratio across client segments at this county's exact wind speed
                 dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
                 exp_tiv = g.tiv_m
                 gu_g = round(exp_tiv * dr_geo, 4)
