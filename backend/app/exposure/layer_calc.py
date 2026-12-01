@@ -61,6 +61,284 @@ class LayerOutcome:
     loss_to_layer: float
     ceded_loss: float
     exhausted: bool
+    filtered_out: bool = False
+    filter_reason: str | None = None
+    upstream_filters: tuple[str, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class FilterRoutingResult:
+    """Result of evaluating Structuring Studio REGION_PERIL_FILTER nodes upstream of a layer."""
+
+    passed: bool
+    filter_reason: str | None = None
+    upstream_filters: tuple[str, ...] = ()
+
+
+PERIL_ALIASES: dict[str, str] = {
+    "WS": "WS",
+    "WIND": "WS",
+    "WINDSTORM": "WS",
+    "HURRICANE": "WS",
+    "US_HURRICANE": "WS",
+    "TC": "WS",
+    "TYPHOON": "WS",
+    "CYCLONE": "WS",
+    "EQ": "EQ",
+    "EARTHQUAKE": "EQ",
+    "US_EARTHQUAKE": "EQ",
+    "WF": "WF",
+    "WILDFIRE": "WF",
+    "FIRE": "FR",
+    "FR": "FR",
+    "FL": "FL",
+    "FLOOD": "FL",
+    "CS": "CS",
+    "SCS": "CS",
+    "CONVECTIVE": "CS",
+    "TORNADO": "CS",
+    "HAIL": "CS",
+    "WT": "WT",
+    "WINTERSTORM": "WT",
+    "TR": "TR",
+    "TERRORISM": "TR",
+    "CY": "CY",
+    "CYBER": "CY",
+}
+
+US_STATE_CODES = frozenset({
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID",
+    "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO",
+    "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA",
+    "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "PR",
+})
+
+
+def normalize_peril_code(peril: str | None) -> str | None:
+    if not peril:
+        return None
+    raw = peril.strip().upper().replace(" ", "_").replace("-", "_")
+    return PERIL_ALIASES.get(raw, raw)
+
+
+def normalize_region_code(region: str | None) -> str | None:
+    if not region:
+        return None
+    r = region.strip().upper()
+    if not r:
+        return None
+    if r in US_STATE_CODES:
+        return f"US-{r}"
+    return r
+
+
+def normalize_event_region_perils(
+    *,
+    event_peril: str | None = None,
+    event_regions: list[str] | None = None,
+    event_region_perils: list[str] | None = None,
+) -> tuple[str | None, list[str], list[str]]:
+    """Normalize event loss-type tags into (peril_code, regions, region_peril_keys)."""
+    peril = normalize_peril_code(event_peril)
+    regions: list[str] = []
+    for r in event_regions or []:
+        nr = normalize_region_code(r)
+        if nr and nr not in regions:
+            regions.append(nr)
+
+    rps: list[str] = []
+    for rp in event_region_perils or []:
+        cleaned = rp.strip().upper()
+        if cleaned and cleaned not in rps:
+            rps.append(cleaned)
+            if "-" in cleaned:
+                reg_part, p_part = cleaned.rsplit("-", 1)
+                if not peril:
+                    peril = normalize_peril_code(p_part)
+                if reg_part not in regions:
+                    regions.append(reg_part)
+
+    if peril and regions and not rps:
+        rps = [f"{r}-{peril}" for r in regions]
+    return peril, regions, rps
+
+
+def _filter_node_matches(
+    params: dict,
+    *,
+    event_peril: str | None,
+    event_regions: list[str],
+    event_rps: list[str],
+) -> tuple[bool, str]:
+    """Evaluate one Structuring Studio REGION_PERIL_FILTER node against event loss tags."""
+    explicit = [str(k).strip().upper() for k in (params.get("regionPerils") or []) if str(k).strip()]
+    zones = [str(z).strip().upper() for z in (params.get("zones") or params.get("regions") or []) if str(z).strip()]
+    perils = [normalize_peril_code(str(p)) or str(p).strip().upper() for p in (params.get("perils") or []) if str(p).strip()]
+
+    if ("ALL" in explicit and not zones and not perils) or (not explicit and not zones and not perils):
+        return True, "ALL"
+
+    # Describe filter scope for clear user feedback
+    criteria_parts: list[str] = []
+    if explicit and "ALL" not in explicit:
+        criteria_parts.append(", ".join(explicit))
+    if zones and "ALL" not in zones:
+        criteria_parts.append("Zones: " + ", ".join(zones))
+    if perils and "ALL" not in perils:
+        criteria_parts.append("Perils: " + ", ".join(perils))
+    criteria_desc = "; ".join(criteria_parts) or "ALL"
+
+    # Build candidate (region, peril, rp) tuples from event tags
+    candidates: list[tuple[str | None, str | None, str | None]] = []
+    if event_rps:
+        for rp in event_rps:
+            if "-" in rp:
+                reg, p = rp.rsplit("-", 1)
+                candidates.append((reg, normalize_peril_code(p), rp))
+            else:
+                candidates.append((None, event_peril, rp))
+    elif event_regions:
+        for reg in event_regions:
+            rp = f"{reg}-{event_peril}" if event_peril else None
+            candidates.append((reg, event_peril, rp))
+    elif event_peril:
+        candidates.append((None, event_peril, None))
+    else:
+        return True, criteria_desc
+
+    explicit_set = {k for k in explicit if k != "ALL"}
+    zone_set = {z for z in zones if z != "ALL"}
+    peril_set = {p for p in perils if p != "ALL"}
+
+    for cand_reg, cand_peril, cand_rp in candidates:
+        # 1. Explicit regionPerils match
+        if explicit_set and cand_rp:
+            if cand_rp in explicit_set:
+                return True, criteria_desc
+            # Also allow zone-level prefix match when explicit has e.g. US-FL-WS and cand_rp is US-FL-WS
+            if cand_peril and cand_reg:
+                for exp_key in explicit_set:
+                    if "-" in exp_key:
+                        exp_reg, exp_p = exp_key.rsplit("-", 1)
+                        if exp_p == cand_peril and (cand_reg == exp_reg or cand_reg.startswith(exp_reg + "-")):
+                            return True, criteria_desc
+
+        # 2. Zones / perils criteria match
+        if zone_set or peril_set:
+            zone_ok = True
+            if zone_set:
+                zone_ok = bool(
+                    cand_reg
+                    and any(cand_reg == z or cand_reg.startswith(z + "-") or z.startswith(cand_reg + "-") for z in zone_set)
+                )
+            peril_ok = True
+            if peril_set:
+                peril_ok = bool(cand_peril and cand_peril in peril_set)
+            if zone_ok and peril_ok:
+                return True, criteria_desc
+
+    return False, criteria_desc
+
+
+def evaluate_layer_filter_routing(
+    contract: ContractFull,
+    *,
+    event_peril: str | None = None,
+    event_regions: list[str] | None = None,
+    event_region_perils: list[str] | None = None,
+) -> dict[str, FilterRoutingResult]:
+    """Traverse the programme's Structuring Studio DAG to evaluate REGION_PERIL_FILTER nodes per layer.
+
+    A layer receives the event if AT LEAST ONE upstream path from a source/root node
+    passes every REGION_PERIL_FILTER node along that path. If ALL upstream paths are
+    blocked by non-matching filter nodes, the layer is marked ``passed=False`` with
+    the exact blocking filter node label(s) and allowed criteria.
+    """
+    peril, regions, rps = normalize_event_region_perils(
+        event_peril=event_peril,
+        event_regions=event_regions,
+        event_region_perils=event_region_perils,
+    )
+    if not peril and not regions and not rps:
+        return {}
+
+    event_desc = ", ".join(rps) if rps else " / ".join(filter(None, [peril, ", ".join(regions)]))
+    nodes_by_id = {n.node_id: n for n in contract.graph.nodes}
+    incoming: dict[str, list[str]] = {n.node_id: [] for n in contract.graph.nodes}
+    for e in contract.graph.edges:
+        if e.target in incoming:
+            incoming[e.target].append(e.source)
+
+    source_types = {NodeType.LOSS_SOURCE, NodeType.INDUSTRY_INDEX_SOURCE, NodeType.PORTFOLIO_ROLLUP}
+    layer_types = {
+        NodeType.OCC_XL,
+        NodeType.AGG_XL,
+        NodeType.CASCADING_TOWER,
+        NodeType.QUOTA_SHARE,
+        NodeType.AGG_QUOTA_SHARE,
+        NodeType.ILW_OPTION,
+    }
+
+    routing: dict[str, FilterRoutingResult] = {}
+
+    for node in contract.graph.nodes:
+        if node.node_type not in layer_types:
+            continue
+
+        # Collect all upstream paths from source/root to this layer (bounded for safety)
+        paths: list[list[str]] = []
+
+        def _dfs(curr: str, path: list[str]) -> None:
+            if len(paths) >= 64:
+                return
+            parents = [p for p in incoming.get(curr, []) if p in nodes_by_id and p not in path]
+            if not parents or nodes_by_id[curr].node_type in source_types:
+                paths.append(list(reversed(path)))
+                return
+            for p in parents:
+                _dfs(p, [*path, p])
+
+        _dfs(node.node_id, [node.node_id])
+
+        seen_filters: list[str] = []
+        blocking_msgs: list[str] = []
+        any_path_open = False
+
+        for path in paths:
+            path_blocked = False
+            for nid in path[:-1]:
+                up_node = nodes_by_id[nid]
+                if up_node.node_type == NodeType.REGION_PERIL_FILTER:
+                    lbl = up_node.label or up_node.node_id
+                    if lbl not in seen_filters:
+                        seen_filters.append(lbl)
+                    matched, criteria = _filter_node_matches(
+                        up_node.params or {},
+                        event_peril=peril,
+                        event_regions=regions,
+                        event_rps=rps,
+                    )
+                    if not matched:
+                        path_blocked = True
+                        msg = f"Filtered out by '{lbl}' (allows {criteria}; event is {event_desc})"
+                        if msg not in blocking_msgs:
+                            blocking_msgs.append(msg)
+                        break
+            if not path_blocked:
+                any_path_open = True
+
+        res = FilterRoutingResult(
+            passed=any_path_open,
+            filter_reason=None if any_path_open else (blocking_msgs[0] if blocking_msgs else "Filtered out by upstream filter node"),
+            upstream_filters=tuple(seen_filters),
+        )
+        routing[node.node_id] = res
+        # Propagate to CASCADING_TOWER tranches
+        if node.node_type == NodeType.CASCADING_TOWER:
+            for s_idx in range(1, len((node.params or {}).get("layers") or []) + 1):
+                routing[f"{node.node_id}-t{s_idx}"] = res
+
+    return routing
 
 
 @dataclass(slots=True, frozen=True)
@@ -115,20 +393,64 @@ def apply_stack(
     layers: list[LayerTerms],
     *,
     industry_gross_loss: float | None = None,
+    filter_routing: dict[str, FilterRoutingResult] | None = None,
 ) -> list[LayerOutcome]:
-    """Run one gross loss through every layer in the stack independently.
+    """Run one gross loss through every layer in the stack, respecting Structuring Studio filter nodes.
 
     When ``industry_gross_loss`` is provided for a mixed stack containing both
     client-UNL layers and ILW layers, ILW layers are evaluated against
     ``industry_gross_loss`` while non-ILW layers use ``gross_loss``.
+    When ``filter_routing`` marks a layer as filtered out, that layer receives
+    $0 loss and is tagged with ``filtered_out=True`` and ``filter_reason``.
     """
-    return [
-        apply_layer(
+    outcomes: list[LayerOutcome] = []
+    for layer in layers:
+        route = filter_routing.get(layer.layer_id or "") if filter_routing else None
+        if route is not None and not route.passed:
+            outcomes.append(
+                LayerOutcome(
+                    layer_id=layer.layer_id,
+                    layer_code=layer.layer_code,
+                    layer_type=layer.layer_type,
+                    name=layer.name,
+                    deductible=round(layer.deductible, 4),
+                    limit=round(layer.limit, 4),
+                    share=round(layer.share, 6),
+                    loss_to_layer=0.0,
+                    ceded_loss=0.0,
+                    exhausted=False,
+                    filtered_out=True,
+                    filter_reason=route.filter_reason,
+                    upstream_filters=route.upstream_filters,
+                )
+            )
+            continue
+
+        base = apply_layer(
             industry_gross_loss if (layer.is_ilw and industry_gross_loss is not None) else gross_loss,
             layer,
         )
-        for layer in layers
-    ]
+        if route is not None and route.upstream_filters:
+            outcomes.append(
+                LayerOutcome(
+                    layer_id=base.layer_id,
+                    layer_code=base.layer_code,
+                    layer_type=base.layer_type,
+                    name=base.name,
+                    deductible=base.deductible,
+                    limit=base.limit,
+                    share=base.share,
+                    loss_to_layer=base.loss_to_layer,
+                    ceded_loss=base.ceded_loss,
+                    exhausted=base.exhausted,
+                    filtered_out=False,
+                    filter_reason=None,
+                    upstream_filters=route.upstream_filters,
+                )
+            )
+        else:
+            outcomes.append(base)
+    return outcomes
 
 
 def run_scenario(
@@ -139,6 +461,7 @@ def run_scenario(
     damage_ratio: float | None = None,
     label: str | None = None,
     industry_gross_loss: float | None = None,
+    filter_routing: dict[str, FilterRoutingResult] | None = None,
 ) -> ScenarioResult:
     """Evaluate one deterministic scenario through the layer stack."""
     if gross_loss is None:
@@ -148,7 +471,12 @@ def run_scenario(
     elif tiv is not None and damage_ratio is None and tiv > 0:
         damage_ratio = gross_loss / tiv
 
-    outcomes = apply_stack(gross_loss, layers, industry_gross_loss=industry_gross_loss)
+    outcomes = apply_stack(
+        gross_loss,
+        layers,
+        industry_gross_loss=industry_gross_loss,
+        filter_routing=filter_routing,
+    )
     total_ceded = sum(o.ceded_loss for o in outcomes)
     return ScenarioResult(
         label=label,
@@ -167,6 +495,7 @@ def run_sweep(
     damage_ratios: tuple[float, ...] = DEFAULT_SWEEP_DAMAGE_RATIOS,
     *,
     industry_tiv: float | None = None,
+    filter_routing: dict[str, FilterRoutingResult] | None = None,
 ) -> list[ScenarioResult]:
     """Run a TIV against a series of damage ratios — yields a payout curve."""
     return [
@@ -176,6 +505,7 @@ def run_sweep(
             damage_ratio=dr,
             label=f"{dr * 100:g}% DR",
             industry_gross_loss=(industry_tiv * dr) if industry_tiv is not None else None,
+            filter_routing=filter_routing,
         )
         for dr in damage_ratios
     ]

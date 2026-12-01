@@ -63,6 +63,10 @@ const HURR_TRACK_SRC = 'ee-hurricane-track';
 const HAZARD_SRC = 'ee-hazard-grid';
 const WILDFIRE_SRC = 'ee-wildfire-perimeters';
 const FLOOD_SRC = 'ee-flood-alerts';
+const RECON_TRACK_SRC = 'ee-recon-tracks';
+const RECON_FIXES_SRC = 'ee-recon-fixes';
+const RECON_AIRCRAFT_SRC = 'ee-recon-aircraft';
+const RECON_VORTEX_SRC = 'ee-recon-vortex';
 
 export const SAFFIR_SIMPSON_COLORS: Record<number, string> = {
   [-1]: '#94a3b8',
@@ -103,8 +107,67 @@ export interface HurricaneOverlayStorm {
   peakWindMph: number;
   presetId: string;
   regionPerils: string[];
-  track: { lat: number; lon: number; windKt: number; windMph: number; category: number }[];
+  affectedStates?: string[];
+  synthetic?: boolean;
+  rmaxNm?: number;
+  hollandB?: number;
+  model?: string;
+  track: { lat: number; lon: number; windKt: number; windMph: number; category: number; pressureMb?: number | null; isLandfall?: boolean }[];
   windSwaths: GeoJSON.FeatureCollection;
+}
+
+export interface ReconOverlayData {
+  live: boolean;
+  mode: 'live' | 'replay';
+  source: string;
+  aircraft: {
+    aircraft: string;
+    aircraftType: string;
+    missionId: string;
+    stormName: string;
+    lat: number;
+    lon: number;
+    headingDeg: number;
+    latestSurfaceKt: number;
+    latestSurfaceMph: number;
+    peakSurfaceKt: number;
+    peakSurfaceMph: number;
+    fixCount: number;
+    observedAt: string;
+  }[];
+  fixes: {
+    lat: number;
+    lon: number;
+    observedAt: string;
+    surfaceKt: number;
+    surfaceMph: number;
+    surfaceSource: string;
+    aircraft: string;
+    stormName: string;
+    missionId: string;
+  }[];
+  tracks: GeoJSON.FeatureCollection;
+  vortexFixes: {
+    lat: number;
+    lon: number;
+    observedAt: string;
+    pressureMb: number | null;
+    maxFlWindKt: number | null;
+    aircraft: string;
+    stormName: string;
+    missionId: string;
+  }[];
+  activeStorms?: {
+    stormId: string;
+    name: string;
+    classification: string;
+    intensityKt: number;
+    pressureMb: number | null;
+    lat: number | null;
+    lon: number | null;
+  }[];
+  counts: { aircraft: number; fixes: number; vortexFixes: number; activeStorms: number };
+  notes: string[];
 }
 
 export interface HazardOverlayData {
@@ -143,6 +206,7 @@ interface ExposureMapProps {
   hazardOverlay?: HazardOverlayData | null;
   wildfireGeoJson?: GeoJSON.FeatureCollection | null;
   floodGeoJson?: GeoJSON.FeatureCollection | null;
+  reconOverlay?: ReconOverlayData | null;
 }
 
 type Grain = 'state' | 'county';
@@ -274,6 +338,7 @@ export function ExposureMap({
   hazardOverlay = null,
   wildfireGeoJson = null,
   floodGeoJson = null,
+  reconOverlay = null,
 }: ExposureMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
@@ -755,6 +820,120 @@ export function ExposureMap({
         },
       });
 
+      // Hurricane Hunter Reconnaissance (USAF WC-130J & NOAA WP-3D flight tracks, HDOB wind obs, aircraft, VDM eye fix)
+      map.addSource(RECON_TRACK_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${RECON_TRACK_SRC}-line`,
+        type: 'line',
+        source: RECON_TRACK_SRC,
+        paint: {
+          'line-color': [
+            'interpolate',
+            ['linear'],
+            ['coalesce', ['get', 'surfaceKt'], 40],
+            34, '#38bdf8',
+            64, '#f59e0b',
+            96, '#ec4899',
+            120, '#a21caf',
+          ],
+          'line-width': 2.5,
+          'line-dasharray': [3, 1.5],
+        },
+      });
+
+      map.addSource(RECON_FIXES_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${RECON_FIXES_SRC}-pts`,
+        type: 'circle',
+        source: RECON_FIXES_SRC,
+        paint: {
+          'circle-radius': 4,
+          'circle-color': [
+            'interpolate',
+            ['linear'],
+            ['coalesce', ['get', 'surfaceKt'], 40],
+            34, '#38bdf8',
+            64, '#f59e0b',
+            96, '#ec4899',
+            120, '#86198f',
+          ],
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 1,
+        },
+      });
+
+      map.addSource(RECON_AIRCRAFT_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${RECON_AIRCRAFT_SRC}-halo`,
+        type: 'circle',
+        source: RECON_AIRCRAFT_SRC,
+        paint: {
+          'circle-radius': 9,
+          'circle-color': '#c026d3',
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.2,
+        },
+      });
+      map.addLayer({
+        id: `${RECON_AIRCRAFT_SRC}-label`,
+        type: 'symbol',
+        source: RECON_AIRCRAFT_SRC,
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 11,
+          'text-offset': [0, -1.4],
+          'text-anchor': 'bottom',
+          'text-allow-overlap': true,
+        },
+        paint: {
+          'text-color': '#701a75',
+          'text-halo-color': '#ffffff',
+          'text-halo-width': 1.5,
+        },
+      });
+
+      map.addSource(RECON_VORTEX_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${RECON_VORTEX_SRC}-ring`,
+        type: 'circle',
+        source: RECON_VORTEX_SRC,
+        paint: {
+          'circle-radius': 8,
+          'circle-color': 'rgba(220, 38, 38, 0.18)',
+          'circle-stroke-color': '#dc2626',
+          'circle-stroke-width': 2.5,
+        },
+      });
+      map.addLayer({
+        id: `${RECON_VORTEX_SRC}-label`,
+        type: 'symbol',
+        source: RECON_VORTEX_SRC,
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 10.5,
+          'text-offset': [0, 1.3],
+          'text-anchor': 'top',
+          'text-allow-overlap': true,
+        },
+        paint: {
+          'text-color': '#991b1b',
+          'text-halo-color': '#ffffff',
+          'text-halo-width': 1.5,
+        },
+      });
+
       setMapReady(true);
     });
 
@@ -911,7 +1090,51 @@ export function ExposureMap({
 
     const flSrc = map.getSource(FLOOD_SRC) as mapboxgl.GeoJSONSource | undefined;
     flSrc?.setData(floodGeoJson ?? { type: 'FeatureCollection', features: [] });
-  }, [mapReady, hurricaneStorm, hazardOverlay, wildfireGeoJson, floodGeoJson]);
+
+    const reconTrackSrc = map.getSource(RECON_TRACK_SRC) as mapboxgl.GeoJSONSource | undefined;
+    const reconFixesSrc = map.getSource(RECON_FIXES_SRC) as mapboxgl.GeoJSONSource | undefined;
+    const reconAcSrc = map.getSource(RECON_AIRCRAFT_SRC) as mapboxgl.GeoJSONSource | undefined;
+    const reconVortexSrc = map.getSource(RECON_VORTEX_SRC) as mapboxgl.GeoJSONSource | undefined;
+    if (reconOverlay) {
+      reconTrackSrc?.setData(reconOverlay.tracks);
+      reconFixesSrc?.setData({
+        type: 'FeatureCollection',
+        features: reconOverlay.fixes.map((f) => ({
+          type: 'Feature',
+          properties: { aircraft: f.aircraft, surfaceKt: f.surfaceKt, surfaceSource: f.surfaceSource },
+          geometry: { type: 'Point', coordinates: [f.lon, f.lat] },
+        })),
+      });
+      reconAcSrc?.setData({
+        type: 'FeatureCollection',
+        features: reconOverlay.aircraft.map((ac) => ({
+          type: 'Feature',
+          properties: {
+            aircraft: ac.aircraft,
+            label: `${ac.aircraft} · ${Math.round(ac.peakSurfaceKt)} kt`,
+          },
+          geometry: { type: 'Point', coordinates: [ac.lon, ac.lat] },
+        })),
+      });
+      reconVortexSrc?.setData({
+        type: 'FeatureCollection',
+        features: reconOverlay.vortexFixes.map((v) => ({
+          type: 'Feature',
+          properties: {
+            aircraft: v.aircraft,
+            label: v.pressureMb ? `EYE ${Math.round(v.pressureMb)} mb` : `EYE (${v.aircraft})`,
+          },
+          geometry: { type: 'Point', coordinates: [v.lon, v.lat] },
+        })),
+      });
+    } else {
+      const empty: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+      reconTrackSrc?.setData(empty);
+      reconFixesSrc?.setData(empty);
+      reconAcSrc?.setData(empty);
+      reconVortexSrc?.setData(empty);
+    }
+  }, [mapReady, hurricaneStorm, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
 
   const pointsSignature = useMemo(
     () =>

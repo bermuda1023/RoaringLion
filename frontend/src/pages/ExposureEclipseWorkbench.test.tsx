@@ -796,3 +796,243 @@ describe('Bugbot #2 & #3 helpers', () => {
     expect(resolveActiveChoroplethLayer('county', 'bars')).toBe('county-bars');
   });
 });
+
+describe('Exposure Eclipse parity & filter-node deterministic push UI', () => {
+  it('supports Wind Field Generator, Hurricane Hunters (Recon), editable loss-type tags, and Filtered Out layer status', async () => {
+    const pushPayloads: any[] = [];
+    let windGenCalled = false;
+    let reconCalled = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/exposure/presets')) {
+        return new Response(
+          JSON.stringify([
+            {
+              presetId: 'preset-ian-2022',
+              name: 'Hurricane Ian (Cat 4 FL Landfall)',
+              category: 'Cat 4 Hurricane',
+              peril: 'WS',
+              regionPerils: ['US-FL-WS'],
+              windMph: 150,
+              defaultDamageRatio: 0.042,
+              exposedFraction: 0.45,
+              description: 'FL Wind',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/programmes/prog-fl')) {
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-fl',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            cedentId: 'ced-fl',
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            treatyYear: 2027,
+            office: 'BDA',
+            status: 'BOUND',
+            structure: 'OCC_XL',
+            currency: 'USD',
+            serverName: 'BERMUDA-SQL01',
+            edmDatabaseName: 'EDM_FL_2027',
+            ertStatus: 'ERT_READY',
+            totalTivM: 10000,
+            priorTivM: null,
+            yoyTivChangePct: null,
+            locationCount: 25000,
+            limitM: 50,
+            attachmentM: 80,
+            signedLine: 1,
+            regionPerils: ['US-FL-WS'],
+            perils: ['WS'],
+            granularTivM: { 'US-FL-WS': 10000 },
+            segmentTivM: { RESIDENTIAL: 6000, COMMERCIAL: 4000 },
+            linkedEdmDatabaseName: null,
+            linkedViaCatModelJob: null,
+            geographies: [
+              {
+                geographyId: 'US-FL-12086',
+                name: 'Miami-Dade, FL',
+                country: 'US',
+                region: 'US-FL',
+                lat: 25.76,
+                lon: -80.19,
+                regionPeril: 'US-FL-WS',
+                peril: 'WS',
+                tivM: 10000,
+                buildingM: 6000,
+                contentsM: 3000,
+                biM: 1000,
+                locationCount: 25000,
+                coastalBand: 'a=> At the Coast',
+              },
+            ],
+            constructionMix: {},
+            distanceToCoastMix: {},
+            layers: [{ layerId: 'l1', layerCode: 'L1', layerType: 'OCC_XL', name: '1st FL XL', attachmentM: 80, limitM: 50, signedLine: 1 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/overlays/wind-field/generate')) {
+        windGenCalled = true;
+        return new Response(
+          JSON.stringify({
+            stormId: 'SYN-257801-130',
+            name: 'MIAMI CAT 4',
+            year: 2027,
+            synthetic: true,
+            landfallState: 'FL',
+            landfallCategory: 4,
+            peakWindKt: 130,
+            peakWindMph: 149.6,
+            presetId: 'preset-ian-2022',
+            regionPerils: ['US-FL-WS'],
+            track: [{ lat: 25.76, lon: -80.19, windKt: 130, windMph: 149.6, category: 4 }],
+            windSwaths: { type: 'FeatureCollection', features: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/overlays/hurricanes')) {
+        return new Response(
+          JSON.stringify({ count: 0, storms: [], source: 'NOAA HURDAT2' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/overlays/recon')) {
+        reconCalled = true;
+        return new Response(
+          JSON.stringify({
+            live: false,
+            mode: 'replay',
+            source: 'NHC Recon Replay Mission',
+            aircraft: [
+              {
+                aircraft: 'AF302',
+                aircraftType: 'USAF WC-130J',
+                missionId: '1814A',
+                stormName: 'MILTON (REPLAY)',
+                lat: 26.35,
+                lon: -83.28,
+                headingDeg: 45,
+                latestSurfaceKt: 128,
+                latestSurfaceMph: 147.3,
+                peakSurfaceKt: 134,
+                peakSurfaceMph: 154.2,
+                fixCount: 8,
+                observedAt: '2024-10-09T14:46:00Z',
+              },
+            ],
+            fixes: [],
+            tracks: { type: 'FeatureCollection', features: [] },
+            vortexFixes: [],
+            counts: { aircraft: 1, fixes: 8, vortexFixes: 1, activeStorms: 0 },
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/push-through-layers')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        pushPayloads.push(body);
+        const isFiltered = body.eventPeril === 'EQ';
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-fl',
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            currency: 'USD',
+            mode: body.mode,
+            curveSetId: 'calibrated-20261020',
+            curveSetLabel: 'Calibrated',
+            regionPerilsEvaluated: ['US-FL-WS'],
+            eventPeril: body.eventPeril,
+            eventRegions: body.eventRegions ?? [],
+            filteredOutLayerCount: isFiltered ? 1 : 0,
+            totalTivM: 10000,
+            exposedTivM: 4500,
+            exposedFraction: body.exposedFraction,
+            effectiveDamageRatio: 0.04,
+            groundUpLossM: 180,
+            lossBandM: { mean: 180, p10: 70, p50: 140, p90: 360 },
+            tivBySegmentM: {},
+            tivByRegionPerilM: {},
+            scenarios: [
+              {
+                label: body.eventName || 'Scenario',
+                tivM: 4500,
+                damageRatio: 0.04,
+                groundUpLossM: 180,
+                totalCededM: isFiltered ? 0 : 50,
+                cedentNetLossM: isFiltered ? 180 : 130,
+                layers: [
+                  {
+                    layerId: 'l1',
+                    layerCode: 'L1',
+                    layerType: 'OCC_XL',
+                    name: '1st FL XL',
+                    deductibleM: 80,
+                    limitM: 50,
+                    share: 1,
+                    lossToLayerM: isFiltered ? 0 : 50,
+                    cededLossM: isFiltered ? 0 : 50,
+                    exhausted: !isFiltered,
+                    filteredOut: isFiltered,
+                    filterReason: isFiltered ? "Filtered out by 'Filter: FL Wind' (allows US-FL-WS; event is US-CA-EQ)" : null,
+                  },
+                ],
+              },
+            ],
+            payoutSweep: [],
+            deterministicTrace: null,
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const progs = [
+      { programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' },
+    ] as unknown as ProgrammeDeal[];
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench programmes={progs} selectedProgId="prog-fl" onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    // 1. Open Wind Field Generator and generate a custom storm
+    fireEvent.click(screen.getByRole('button', { name: 'Wind Field Gen' }));
+    expect(screen.getByTestId('ee-wind-field-generator')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Wind Field' }));
+    await waitFor(() => {
+      expect(windGenCalled).toBe(true);
+      expect(screen.getByTestId('ee-overlay-impact-bar').textContent).toContain('MIAMI CAT 4');
+    });
+
+    // 2. Toggle Live Hurricane Hunters (Recon)
+    fireEvent.click(screen.getByRole('button', { name: 'Hunters (live)' }));
+    await waitFor(() => {
+      expect(reconCalled).toBe(true);
+      expect(screen.getByTestId('ee-recon-status-bar').textContent).toContain('AF302');
+    });
+
+    // 3. Edit Loss Type tag to EQ / US-CA and push -> layer renders as Filtered Out
+    fireEvent.change(screen.getByTestId('ee-event-peril-select'), { target: { value: 'EQ' } });
+    fireEvent.change(screen.getByTestId('ee-event-region-select'), { target: { value: 'US-CA' } });
+    fireEvent.click(screen.getByTestId('ee-push-layers-btn'));
+
+    await waitFor(() => {
+      expect(pushPayloads.some((p) => p.eventPeril === 'EQ' && p.eventRegions?.includes('US-CA'))).toBe(true);
+      expect(screen.getByTestId('ee-layer-impact-table').textContent).toContain('Filtered Out');
+    });
+  });
+});
