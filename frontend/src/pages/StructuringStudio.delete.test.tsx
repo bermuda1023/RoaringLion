@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProgrammeDeal } from '../types/contracts';
 import { StructuringStudio } from './StructuringStudio';
@@ -17,6 +18,7 @@ vi.mock('../api/client', () => ({
     listPricingBindings: async () => [],
     listGraphTemplates: async () => [],
     listRelatedProgrammes: async () => [],
+    listProgrammes: () => new Promise(() => []),
     getPortfolioSnapshotInfo: async () => null,
     evaluateProgramme: async () => ({
       computeMs: 1,
@@ -272,5 +274,71 @@ describe('StructuringStudio node delete', () => {
     expect(updateGraph.mock.calls[0][0]).toBe('prog-farmers-us-27');
     const saved = updateGraph.mock.calls[0][1] as SavedGraph;
     expect(saved.nodes.some((n) => n.nodeId === 'lyr-other')).toBe(false);
+  });
+
+  it('keeps a deleted node gone when switching away before the cache updates and switching back', async () => {
+    let resolveDelete: () => void = () => {};
+    updateGraph.mockImplementation(
+      (_id, graph) =>
+        new Promise((resolve) => {
+          resolveDelete = () => resolve({ graph });
+        }),
+    );
+    const other = {
+      ...programme,
+      programmeId: 'prog-other',
+      programmeName: 'Other Tower',
+      graph: {
+        ...programme.graph,
+        graphId: 'grp-other',
+        version: 1,
+        nodes: [{ nodeId: 'lyr-other', nodeType: 'OCC_XL', label: 'Other Layer', params: { layerCode: 'L1' }, position: { x: 0, y: 0 } }],
+        edges: [],
+      },
+    } as ProgrammeDeal;
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(['programmes'], [programme, other]);
+
+    function Harness() {
+      const { data } = useQuery({
+        queryKey: ['programmes'],
+        queryFn: () => new Promise<ProgrammeDeal[]>(() => undefined),
+        initialData: [programme, other],
+      });
+      const [id, setId] = useState(programme.programmeId);
+      const selected = data.find((prog) => prog.programmeId === id) ?? data[0];
+      return (
+        <>
+          <button type="button" onClick={() => setId(other.programmeId)}>Show other</button>
+          <button type="button" onClick={() => setId(programme.programmeId)}>Show farmers</button>
+          <StructuringStudio selectedProg={selected} onSelectProgramme={setId} />
+        </>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={qc}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByText('YELT Output (Agg XL)').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByText('YELT Output (Agg XL)')[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Node' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Show other' }));
+    resolveDelete();
+    await waitFor(() => {
+      const cached = qc.getQueryData<ProgrammeDeal[]>(['programmes']);
+      const saved = cached?.find((prog) => prog.programmeId === programme.programmeId);
+      expect(saved?.graph.nodes.some((node) => node.nodeId === 'out-yelt-agg')).toBe(false);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Show farmers' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save & Re-Price DAG' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Save & Re-Price DAG' }));
+    await waitFor(() => expect(updateGraph).toHaveBeenCalledTimes(2));
+    expect(updateGraph.mock.calls.every((call) => call[0] === programme.programmeId)).toBe(true);
+    expect(
+      updateGraph.mock.calls.every((call) => !(call[1] as SavedGraph).nodes.some((node) => node.nodeId === 'out-yelt-agg')),
+    ).toBe(true);
   });
 });
