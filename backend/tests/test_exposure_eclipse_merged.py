@@ -340,3 +340,44 @@ def test_regression_ilw_attaches_on_industry_index_units():
     assert r_port.status_code == 200
     assert r_ilw_detail.json()["totalTivM"] < r_port.json()["totalTivM"] * 0.25
 
+    # Regression: mixed stack (OCC_XL + ILW_OPTION) must evaluate XL on client TIV and ILW on industry TIV
+    from app.exposure.engine import PushExposureRequest, push_exposure_through_layers
+    from app.main import CONTRACT_STORE, LINEAGE
+    from app.models.domain import GraphNodeSpec
+    from app.models.enums import NodeType
+
+    farmers = CONTRACT_STORE.get_contract("prog-farmers-us-27")
+    assert farmers is not None
+    mixed = farmers.model_copy(deep=True)
+    # Give the OCC_XL layer a high attachment ($500M) so client loss (~$100-350M) won't exhaust it,
+    # whereas an industry-scale loss ($50B+) would trivially exhaust it if cross-contaminated.
+    for n in mixed.graph.nodes:
+        if n.node_type == NodeType.OCC_XL:
+            n.params = {**n.params, "occAttachment": 500.0, "occLimit": 100.0}
+    mixed.graph.nodes.append(
+        GraphNodeSpec(
+            node_id="lyr-ilw-mixed",
+            node_type=NodeType.ILW_OPTION,
+            label="FL $40B Binary ILW",
+            params={"layerCode": "L3", "limit": 25.0, "trigger": 40.0, "triggerType": "BINARY", "placedShare": 1.0},
+            position={"x": 600, "y": 400},
+        )
+    )
+    mixed_res = push_exposure_through_layers(
+        PushExposureRequest(
+            programme_id=mixed.programme_id,
+            mode="DAMAGE_RATIO",
+            damage_ratio=0.05,
+            exposed_fraction=0.50,
+            include_sweep=False,
+            run_roaring_lion_trace=False,
+        ),
+        mixed,
+        LINEAGE,
+    )
+    layers_by_type = {l.layer_type: l for l in mixed_res.scenarios[0].layers}
+    assert mixed_res.ground_up_loss_m < 10_000.0  # client-scale ground-up loss, not $50B+ industry loss
+    assert layers_by_type["OCC_XL"].exhausted is False
+    assert layers_by_type["ILW_OPTION"].ceded_loss_m == 25.0
+    assert layers_by_type["ILW_OPTION"].exhausted is True
+

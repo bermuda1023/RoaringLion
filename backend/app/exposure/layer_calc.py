@@ -110,9 +110,25 @@ def apply_layer(gross_loss: float, terms: LayerTerms) -> LayerOutcome:
     )
 
 
-def apply_stack(gross_loss: float, layers: list[LayerTerms]) -> list[LayerOutcome]:
-    """Run one gross loss through every layer in the stack independently."""
-    return [apply_layer(gross_loss, layer) for layer in layers]
+def apply_stack(
+    gross_loss: float,
+    layers: list[LayerTerms],
+    *,
+    industry_gross_loss: float | None = None,
+) -> list[LayerOutcome]:
+    """Run one gross loss through every layer in the stack independently.
+
+    When ``industry_gross_loss`` is provided for a mixed stack containing both
+    client-UNL layers and ILW layers, ILW layers are evaluated against
+    ``industry_gross_loss`` while non-ILW layers use ``gross_loss``.
+    """
+    return [
+        apply_layer(
+            industry_gross_loss if (layer.is_ilw and industry_gross_loss is not None) else gross_loss,
+            layer,
+        )
+        for layer in layers
+    ]
 
 
 def run_scenario(
@@ -122,6 +138,7 @@ def run_scenario(
     tiv: float | None = None,
     damage_ratio: float | None = None,
     label: str | None = None,
+    industry_gross_loss: float | None = None,
 ) -> ScenarioResult:
     """Evaluate one deterministic scenario through the layer stack."""
     if gross_loss is None:
@@ -131,7 +148,7 @@ def run_scenario(
     elif tiv is not None and damage_ratio is None and tiv > 0:
         damage_ratio = gross_loss / tiv
 
-    outcomes = apply_stack(gross_loss, layers)
+    outcomes = apply_stack(gross_loss, layers, industry_gross_loss=industry_gross_loss)
     total_ceded = sum(o.ceded_loss for o in outcomes)
     return ScenarioResult(
         label=label,
@@ -148,6 +165,8 @@ def run_sweep(
     layers: list[LayerTerms],
     tiv: float,
     damage_ratios: tuple[float, ...] = DEFAULT_SWEEP_DAMAGE_RATIOS,
+    *,
+    industry_tiv: float | None = None,
 ) -> list[ScenarioResult]:
     """Run a TIV against a series of damage ratios — yields a payout curve."""
     return [
@@ -156,6 +175,7 @@ def run_sweep(
             tiv=tiv,
             damage_ratio=dr,
             label=f"{dr * 100:g}% DR",
+            industry_gross_loss=(industry_tiv * dr) if industry_tiv is not None else None,
         )
         for dr in damage_ratios
     ]

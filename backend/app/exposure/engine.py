@@ -172,11 +172,14 @@ def push_exposure_through_layers(
         active_rps = list(detail.granular_tiv_m.keys()) or ["US-FL-WS"]
 
     # Compute max-across-perils TIV for the evaluated region-perils.
-    # For ILW / INDUSTRY_INDEX contracts, evaluate against regional industry insured TIV
-    # so damage ratios produce industry-index losses on the $Bn trigger scale without
-    # inflating client/portfolio TIV in the exposure catalog.
-    is_ilw_contract = contract.structure.value == "ILW" or any(l.is_ilw for l in layer_terms)
-    if is_ilw_contract:
+    # For pure ILW contracts, evaluate against regional industry insured TIV so damage
+    # ratios produce industry-index losses on the $Bn trigger scale. For mixed stacks
+    # (both UNL XOL layers and ILW layers), keep scoped_tiv_m on client TIV and pass
+    # industry_tiv separately so ordinary OCC_XL/AGG_XL layers never see industry-scale loss.
+    has_ilw_layer = any(l.is_ilw for l in layer_terms)
+    is_pure_ilw = bool(layer_terms) and all(l.is_ilw for l in layer_terms)
+    industry_tiv_m: float | None = None
+    if is_pure_ilw:
         scoped_tiv_m = industry_index_tiv_m_for_ilw(contract)
         notes.append(
             f"ILW index trigger evaluated against regional industry insured TIV (${scoped_tiv_m / 1000:,.0f}B)."
@@ -188,6 +191,12 @@ def push_exposure_through_layers(
                 if g.tiv_m > max_by_geo.get(g.geography_id, 0.0):
                     max_by_geo[g.geography_id] = g.tiv_m
         scoped_tiv_m = round(sum(max_by_geo.values()), 2) if max_by_geo else detail.total_tiv_m
+        if has_ilw_layer:
+            industry_tiv_m = industry_index_tiv_m_for_ilw(contract)
+            notes.append(
+                f"Mixed stack: UNL layers evaluated on client TIV (${scoped_tiv_m:,.0f}M); "
+                f"ILW layers evaluated on regional industry TIV (${industry_tiv_m / 1000:,.0f}B)."
+            )
 
     seg_total = sum(detail.segment_tiv_m.values()) or 1.0
     scoped_segment_tiv = {
@@ -247,8 +256,16 @@ def push_exposure_through_layers(
                 dr = 0.05
                 gu = round(sc_tiv * dr, 4)
             lbl = sc.label or f"Scenario {idx}"
+            ind_gu = round(industry_tiv_m * sc_frac * dr, 4) if industry_tiv_m is not None else None
             scenario_results.append(
-                run_scenario(layer_terms, gross_loss=gu, tiv=sc_tiv, damage_ratio=dr, label=lbl)
+                run_scenario(
+                    layer_terms,
+                    gross_loss=gu,
+                    tiv=sc_tiv,
+                    damage_ratio=dr,
+                    label=lbl,
+                    industry_gross_loss=ind_gu,
+                )
             )
             default_dt = (
                 datetime(contract.treaty_year, 9, 1, 12, 0, tzinfo=timezone.utc) + timedelta(days=idx)
@@ -298,8 +315,16 @@ def push_exposure_through_layers(
             lbl = preset.name
             ev_dt = preset.event_date
 
+        ind_gu = round(industry_tiv_m * exposed_fraction * dr, 4) if industry_tiv_m is not None else None
         scenario_results.append(
-            run_scenario(layer_terms, gross_loss=gu, tiv=exposed_tiv_m, damage_ratio=dr, label=lbl)
+            run_scenario(
+                layer_terms,
+                gross_loss=gu,
+                tiv=exposed_tiv_m,
+                damage_ratio=dr,
+                label=lbl,
+                industry_gross_loss=ind_gu,
+            )
         )
         det_rows.append(
             DeterministicLossRow(
@@ -319,7 +344,12 @@ def push_exposure_through_layers(
     band = lognormal_band(primary_gu, curve.sigma_log_event)
 
     sweep_results = (
-        run_sweep(layer_terms, exposed_tiv_m, DEFAULT_SWEEP_DAMAGE_RATIOS)
+        run_sweep(
+            layer_terms,
+            exposed_tiv_m,
+            DEFAULT_SWEEP_DAMAGE_RATIOS,
+            industry_tiv=(industry_tiv_m * exposed_fraction) if industry_tiv_m is not None else None,
+        )
         if req.include_sweep and layer_terms
         else []
     )
