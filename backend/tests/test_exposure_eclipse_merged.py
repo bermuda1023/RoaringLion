@@ -332,3 +332,11 @@ def test_regression_ilw_attaches_on_industry_index_units():
     assert r_below.status_code == 200
     assert r_below.json()["scenarios"][0]["layers"][0]["cededLossM"] == 0.0
 
+    # Regression: ILW client/portfolio TIV must stay on client scale (never $1T+ industry book distortion)
+    r_ilw_detail = client.get("/api/exposure/programmes/prog-ilw-fl-wind-27")
+    assert r_ilw_detail.status_code == 200
+    assert r_ilw_detail.json()["totalTivM"] < 50_000.0
+    r_port = client.get("/api/exposure/portfolio", params={"statuses": "BOUND"})
+    assert r_port.status_code == 200
+    assert r_ilw_detail.json()["totalTivM"] < r_port.json()["totalTivM"] * 0.25
+

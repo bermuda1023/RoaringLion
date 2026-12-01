@@ -350,13 +350,15 @@ export function ExposureEclipseWorkbench({
     },
   });
 
-  // Auto-run deterministic push when switching client in deal view, always using the deal's own matching preset
+  // Auto-run deterministic push when switching client in deal view, keeping exposedFraction synced with UI
   useEffect(() => {
     if (subView === 'deal' && selectedProgId && detailQ.data?.programmeId === selectedProgId && resolvedPreset) {
+      const presetChanged = resolvedPreset.presetId !== presetId;
+      const effectiveFraction = presetChanged ? resolvedPreset.exposedFraction : exposedFractionPct / 100;
       pushMut.mutate({
         programmeId: selectedProgId,
         presetId: resolvedPreset.presetId,
-        exposedFraction: resolvedPreset.exposedFraction,
+        exposedFraction: effectiveFraction,
       });
     }
   }, [subView, selectedProgId, detailQ.data?.programmeId, resolvedPreset?.presetId]);

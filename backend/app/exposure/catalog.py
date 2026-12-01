@@ -408,19 +408,26 @@ def _effective_region_perils(contract: ContractFull) -> list[str]:
 
 
 def _base_tiv_m_for_contract(contract: ContractFull) -> float:
-    """Deterministic total portfolio TIV ($M) scaled realistically to layer exhaustion."""
+    """Deterministic total client TIV ($M) scaled realistically to layer exhaustion."""
     exhaustion = max(float(contract.limit or 0.0) + float(contract.attachment or 0.0), 50.0)
     # Typical cat treaty covers ~0.5% to ~3.5% of insured TIV at exhaustion
     u = _deterministic_unit(f"tiv:{contract.cedent_name}:{contract.programme_id}")
-    if contract.structure.value == "ILW":
-        # Industry-index deals reference regional industry insured TIV ($Bn scale, e.g. $1.4T-$2.2T)
-        # so realistic cat damage ratios produce industry losses in the $30B-$80B ILW trigger range.
-        trigger_bn = max(float(contract.attachment or 40.0), 20.0)
-        return round(trigger_bn * (32_000.0 + u * 18_000.0), 2)
     multiplier = 42.0 + u * 36.0
     if contract.treaty_year <= 2026:
         multiplier *= 0.91
     return round(exhaustion * multiplier, 2)
+
+
+def industry_index_tiv_m_for_ilw(contract: ContractFull) -> float:
+    """Regional industry insured TIV ($M) for INDUSTRY_INDEX / ILW trigger evaluation.
+
+    Kept separate from client TIV so ILW index contracts never inflate book-wide
+    client TIV or map concentrations, while still evaluating ILW triggers ($Bn)
+    against realistic regional industry insured values ($1.2T-$2.2T).
+    """
+    u = _deterministic_unit(f"ind-tiv:{contract.programme_id}")
+    trigger_bn = max(float(contract.attachment or 40.0), 20.0)
+    return round(trigger_bn * (32_000.0 + u * 18_000.0), 2)
 
 
 def _segment_weights_for_contract(contract: ContractFull) -> dict[str, float]:

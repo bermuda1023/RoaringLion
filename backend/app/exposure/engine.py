@@ -20,7 +20,7 @@ from typing import Literal
 from pydantic import Field
 
 from app.engine.slice_runner import evaluate_deterministic_run
-from app.exposure.catalog import SCENARIO_PRESETS, build_client_exposure_detail
+from app.exposure.catalog import SCENARIO_PRESETS, build_client_exposure_detail, industry_index_tiv_m_for_ilw
 from app.exposure.damage_curves import lognormal_band, resolve_curve_set
 from app.exposure.layer_calc import (
     DEFAULT_SWEEP_DAMAGE_RATIOS,
@@ -171,13 +171,23 @@ def push_exposure_through_layers(
     if not active_rps:
         active_rps = list(detail.granular_tiv_m.keys()) or ["US-FL-WS"]
 
-    # Compute max-across-perils TIV for the evaluated region-perils
-    max_by_geo: dict[str, float] = {}
-    for g in detail.geographies:
-        if g.region_peril in active_rps:
-            if g.tiv_m > max_by_geo.get(g.geography_id, 0.0):
-                max_by_geo[g.geography_id] = g.tiv_m
-    scoped_tiv_m = round(sum(max_by_geo.values()), 2) if max_by_geo else detail.total_tiv_m
+    # Compute max-across-perils TIV for the evaluated region-perils.
+    # For ILW / INDUSTRY_INDEX contracts, evaluate against regional industry insured TIV
+    # so damage ratios produce industry-index losses on the $Bn trigger scale without
+    # inflating client/portfolio TIV in the exposure catalog.
+    is_ilw_contract = contract.structure.value == "ILW" or any(l.is_ilw for l in layer_terms)
+    if is_ilw_contract:
+        scoped_tiv_m = industry_index_tiv_m_for_ilw(contract)
+        notes.append(
+            f"ILW index trigger evaluated against regional industry insured TIV (${scoped_tiv_m / 1000:,.0f}B)."
+        )
+    else:
+        max_by_geo: dict[str, float] = {}
+        for g in detail.geographies:
+            if g.region_peril in active_rps:
+                if g.tiv_m > max_by_geo.get(g.geography_id, 0.0):
+                    max_by_geo[g.geography_id] = g.tiv_m
+        scoped_tiv_m = round(sum(max_by_geo.values()), 2) if max_by_geo else detail.total_tiv_m
 
     seg_total = sum(detail.segment_tiv_m.values()) or 1.0
     scoped_segment_tiv = {

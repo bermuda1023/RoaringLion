@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExposureMap } from '../components/ExposureMap';
 import { ExposureEclipseWorkbench } from './ExposureEclipseWorkbench';
@@ -270,5 +270,19 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
       expect(call.presetId).toBe('preset-ca-eq-m72');
       expect(call.exposedFraction).toBeCloseTo(0.42, 4);
     }
+
+    // Regression: editing Exposed TIV % and switching between programmes sharing a preset keeps screen & engine synced
+    const exposedInput = screen.getByDisplayValue('42') as HTMLInputElement;
+    fireEvent.change(exposedInput, { target: { value: '60' } });
+    expect(exposedInput.value).toBe('60');
+
+    // Toggle Portfolio -> Deal; auto-run must send 0.60 matching the on-screen 60% input
+    fireEvent.click(screen.getByText('Portfolio Exposure View'));
+    fireEvent.click(screen.getByText('Deal Exposure & Layer Calc'));
+
+    await waitFor(() => {
+      const latestCa = pushPayloads.filter((p) => p.programmeId === 'prog-ca').at(-1);
+      expect(latestCa?.exposedFraction).toBeCloseTo(0.60, 4);
+    });
   });
 });
