@@ -103,13 +103,17 @@ def create_extended_router(
     lineage: LineageRegistry,
     base_sim_id: str,
     ind_sim_id: str,
+    cat_orch: CatModelOrchestrator | None = None,
 ) -> APIRouter:
     router = APIRouter()
     claims_svc = ClaimsService()
     branch_svc = BranchService()
     forge_svc = ScenarioForgeService()
-    cat_orch = CatModelOrchestrator()
-    ee_client = ExposureEclipseClient()
+    cat_orch = cat_orch or CatModelOrchestrator()
+    ee_client = ExposureEclipseClient(
+        contract_store=contract_store,
+        get_linked_edm_map=lambda: cat_orch.linked_edms,
+    )
     ops_store = FundOpsStore()
 
     def _bound_deals():
@@ -470,7 +474,7 @@ def create_extended_router(
         if not contract_store.get_contract(req.programme_id):
             raise HTTPException(status_code=404, detail="Programme not found")
         try:
-            return cat_orch.submit_run(req, sim_store, lineage)
+            return cat_orch.submit_run(req, sim_store, lineage, contract_store=contract_store)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -708,17 +712,17 @@ def create_extended_router(
             if other.cedent_name == c.cedent_name and other.programme_id != c.programme_id
         ]
 
-        # Linked ExposureEclipse programme
-        ee_progs = ee_client.list_exposure_programmes()
-        ee_match = next(
-            (
-                ep.model_dump(by_alias=True)
-                for ep in ee_progs
-                if (c.exposure_eclipse_programme_id and ep.programme_id == c.exposure_eclipse_programme_id)
-                or ep.cedent_name.lower() == c.cedent_name.lower()
-            ),
-            None,
-        )
+        # Linked ExposureEclipse programme (embedded unified exposure catalog)
+        from app.exposure.catalog import build_client_exposure_detail
+
+        prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
+        edm_ov, linked_job_id = cat_orch.linked_edms.get(c.programme_id, (None, None))
+        ee_match = build_client_exposure_detail(
+            c,
+            prior_contract=prior_c,
+            linked_edm_override=edm_ov,
+            linked_job_id=linked_job_id,
+        ).model_dump(by_alias=True)
 
         # Linked SimSet + Cat Model API jobs
         sim_detail = next((s.model_dump(by_alias=True) for s in sim_store.list_sim_sets() if s.sim_set_id == c.sim_set_id), None)

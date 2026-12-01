@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
+import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
 import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import { nextLayerCode } from '../utils/nodeLabels';
@@ -132,6 +133,10 @@ interface ContractDossier {
     totalTivM: number;
     granularTivM: Record<string, number>;
     serverName: string;
+    currency?: string;
+    locationCount?: number;
+    linkedViaCatModelJob?: string | null;
+    geographies?: ExposureMapPoint[];
   } | null;
   modelingLink: {
     simSet: any | null;
@@ -150,9 +155,11 @@ interface ContractDossier {
 
 export function ContractManager({
   onSelectProgramme,
+  onOpenExposure,
   expectedCount,
 }: {
   onSelectProgramme: (id: string) => void;
+  onOpenExposure?: (id: string) => void;
   expectedCount?: number;
 }) {
   const qc = useQueryClient();
@@ -1596,16 +1603,26 @@ export function ContractManager({
                   }}
                 >
                   <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>
-                    ExposureEclipse (Peril Vista) Linkage
+                    Exposure &amp; Map (Exposure Eclipse Embedded)
                   </span>
-                  <button
-                    className="btn"
-                    style={{ background: 'var(--teal-strong)' }}
-                    onClick={() => syncEeMut.mutate()}
-                    disabled={syncEeMut.isPending}
-                  >
-                    {syncEeMut.isSuccess ? 'Synced to ExposureEclipse' : 'Sync Bound → ExposureEclipse'}
-                  </button>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {onOpenExposure && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => onOpenExposure(activeId)}
+                      >
+                        Push Exposure Through Layers →
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-ghost"
+                      onClick={() => syncEeMut.mutate()}
+                      disabled={syncEeMut.isPending}
+                    >
+                      {syncEeMut.isSuccess ? 'Synced to ExposureEclipse' : 'Sync Bound → ExposureEclipse'}
+                    </button>
+                  </div>
                 </div>
                 {d.exposureLink ? (
                   <>
@@ -1613,7 +1630,22 @@ export function ContractManager({
                       <strong>EDM:</strong> <code>{d.exposureLink.edmDatabaseName}</code> ·{' '}
                       <strong>Total TIV:</strong> {fmtMoneyB(d.exposureLink.totalTivM / 1000, 2)} ·{' '}
                       <span style={{ color: 'var(--text-muted)' }}>Server: {d.exposureLink.serverName}</span>
+                      {d.exposureLink.linkedViaCatModelJob && (
+                        <span style={{ color: 'var(--teal)', marginLeft: 8 }}>
+                          Linked via {d.exposureLink.linkedViaCatModelJob}
+                        </span>
+                      )}
                     </div>
+                    {d.exposureLink.geographies && d.exposureLink.geographies.length > 0 && (
+                      <div style={{ marginBottom: 10 }}>
+                        <ExposureMap
+                          points={d.exposureLink.geographies}
+                          currency={d.exposureLink.currency ?? d.contract.currency}
+                          title={`${d.contract.cedentName} — Deal Exposure Map`}
+                          height={210}
+                        />
+                      </div>
+                    )}
                     <div className="table-wrap"><table>
                       <thead>
                         <tr>

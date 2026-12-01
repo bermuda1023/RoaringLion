@@ -1,0 +1,48 @@
+{
+  "id": "calibrated-20261020",
+  "label": "Calibrated 2026-10-20 (7 wind-dominant PCS events)",
+  "kind": "calibrated",
+  "createdAt": "2026-10-20T17:07:27+00:00",
+  "bandsMphLo": [41, 51, 61, 71, 81, 91, 101, 111, 121, 131, 141, 151, 161],
+  "segments": {
+    "RESIDENTIAL": [
+      0.00084, 0.002799, 0.0084, 0.022254, 0.050668, 0.101701, 0.168645,
+      0.246306, 0.310942, 0.419222, 0.507648, 0.591085, 0.703273
+    ],
+    "COMMERCIAL": [
+      0.000503, 0.001723, 0.005609, 0.01804, 0.044156, 0.07821, 0.111907,
+      0.146485, 0.1877, 0.256805, 0.313246, 0.366502, 0.438109
+    ],
+    "AUTO": [
+      0.002004, 0.00282, 0.005247, 0.012314, 0.030751, 0.069452, 0.121663,
+      0.150643, 0.196077, 0.277683, 0.348367, 0.417865, 0.514731
+    ]
+  },
+  "windFactor": 0.8,
+  "windExponent": -0.3585,
+  "windFloor": 0.9103,
+  "deductible": {},
+  "sigmaLogCounty": 1.5934,
+  "sigmaLogEvent": 0.8145,
+  "sigmaLogEventWeighted": 0.6283,
+  "fit": {
+    "prior": "kcc",
+    "target": "insured loss (deductible learned in the curve)",
+    "trainingEvents": [
+      {"stormId": "AL022024", "name": "Beryl", "year": 2024, "landfallWindKt": 80},
+      {"stormId": "AL092021", "name": "Ida", "year": 2021, "landfallWindKt": 130},
+      {"stormId": "AL092022", "name": "Ian", "year": 2022, "landfallWindKt": 130},
+      {"stormId": "AL112017", "name": "Irma", "year": 2017, "landfallWindKt": 115},
+      {"stormId": "AL132020", "name": "Laura", "year": 2020, "landfallWindKt": 130},
+      {"stormId": "AL142018", "name": "Michael", "year": 2018, "landfallWindKt": 140},
+      {"stormId": "AL142024", "name": "Milton", "year": 2024, "landfallWindKt": 100}
+    ],
+    "panelBand": {
+      "lowFactor": 0.596,
+      "highFactor": 1.862,
+      "coverageTarget": 0.8,
+      "coveredEvents": 6,
+      "scorableEvents": 7
+    }
+  }
+}

@@ -1113,7 +1113,7 @@ class ContractStore:
             ), start=1):
                 is_farmers = "farmers" in prog.programme_id
                 is_pacific = "pacific" in prog.programme_id
-                ee_id = "ee-prog-farmers-27" if is_farmers else ("ee-prog-pacific-27" if is_pacific else None)
+                ee_id = "ee-prog-farmers-27" if is_farmers else ("ee-prog-pacific-27" if is_pacific else f"ee-{prog.programme_id}")
                 profile = ProgrammeProfile(
                     unique_code=f"RL-{prog.treaty_year}-{idx:03d}",
                     program_code=f"PGM-{idx:03d}",
@@ -1332,6 +1332,7 @@ class ContractStore:
                 collateral_required=0.0,
                 currency="USD",
                 sim_set_id=DEFAULT_INDUSTRY_SIM_SET_ID,
+                exposure_eclipse_programme_id="ee-prog-ilw-fl-wind-27",
                 region_perils=["US-FL-WS"],
                 perils=[PerilCode.WS],
                 custom_tags=["ILW", "Hedge", "FL Wind"],
@@ -1391,6 +1392,7 @@ class ContractStore:
                 collateral_required=0.0,
                 currency="USD",
                 sim_set_id=default_sim_set_id,
+                exposure_eclipse_programme_id="ee-prog-retro-unl-27",
                 region_perils=[],
                 perils=[PerilCode.WS, PerilCode.EQ],
                 custom_tags=["Retro", "Hedge", "UNL"],

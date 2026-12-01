@@ -1,0 +1,242 @@
+"""Tests for the merged Exposure Eclipse (Peril Vista) catalog, map data, cat-model link, and deterministic engines."""
+
+from __future__ import annotations
+
+import resource
+import sys
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def _rss_mb() -> float:
+    # Linux ru_maxrss is in kilobytes
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return raw / (1024 * 1024)
+    return raw / 1024.0
+
+
+def test_all_48_seeded_programmes_have_exposures_and_dossier_link():
+    client = TestClient(app)
+
+    r_contracts = client.get("/api/contracts")
+    assert r_contracts.status_code == 200
+    contracts = r_contracts.json()
+    assert len(contracts) >= 48
+
+    r_clients = client.get("/api/exposure/clients")
+    assert r_clients.status_code == 200
+    ee_clients = r_clients.json()
+    assert len(ee_clients) == len(contracts)
+
+    by_prog = {c["programmeId"]: c for c in ee_clients}
+    for c in contracts:
+        pid = c["programmeId"]
+        assert pid in by_prog, f"Missing Exposure Eclipse record for {pid}"
+        rec = by_prog[pid]
+        assert rec["totalTivM"] > 0
+        assert rec["locationCount"] > 0
+        assert rec["cedentName"] == c["cedentName"]
+        assert rec["exposureEclipseProgrammeId"]
+
+    # Legacy bridge endpoint also exposes all programmes
+    r_legacy = client.get("/api/integrations/exposure-eclipse/programmes")
+    assert r_legacy.status_code == 200
+    assert len(r_legacy.json()) == len(contracts)
+
+    # Dossier for a synthetic book programme has full embedded exposureLink + geographies
+    r_dos = client.get("/api/contracts/prog-syn-001/dossier")
+    assert r_dos.status_code == 200
+    dos = r_dos.json()
+    assert dos["exposureLink"] is not None
+    assert dos["exposureLink"]["totalTivM"] > 0
+    assert len(dos["exposureLink"]["geographies"]) > 0
+
+
+def test_max_across_perils_no_double_counting():
+    client = TestClient(app)
+    # prog-syn-015 covers both US-CA-WF and US-CA-EQ, which overlap on Los Angeles County (US-CA-06037)
+    r = client.get("/api/exposure/programmes/prog-syn-015")
+    assert r.status_code == 200
+    detail = r.json()
+    sum_rp = sum(detail["granularTivM"].values())
+    assert detail["totalTivM"] < sum_rp, "Overlapping perils in same county must use max-across-perils, not sum"
+
+
+def test_cat_model_run_links_exposures_without_binding_deal():
+    client = TestClient(app)
+    # Create a brand new QUOTED deal
+    r_create = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "Harborview Test Mutual",
+            "programmeName": "Florida Wind Cat XL 2027",
+            "treatyYear": 2027,
+            "renewalPeriod": "JU27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Guy Carpenter",
+            "status": "QUOTED",
+            "limit": 30.0,
+            "attachment": 45.0,
+            "depositPremium": 6.0,
+            "rol": 0.20,
+            "writtenLine": 0.15,
+            "signedLine": 0.12,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+        },
+    )
+    assert r_create.status_code == 200
+    prog = r_create.json()
+    pid = prog["programmeId"]
+    assert prog["status"] == "QUOTED"
+
+    # Run Cat Model API (RMS) for this deal
+    r_run = client.post(
+        "/api/model-runs",
+        json={
+            "vendor": "RMS",
+            "programmeId": pid,
+            "edmDatabaseName": "Re_BDA_27_HARBORVIEW_RMS_EDM_01",
+            "modelVersion": "v24",
+            "numTrials": 2000,
+        },
+    )
+    assert r_run.status_code == 200
+    job = r_run.json()
+    assert job["status"] == "completed"
+    assert job["exposureEclipseProgrammeId"] == f"ee-{pid}"
+    assert job["linkedTotalTivM"] > 0
+
+    # Verify exposure detail now shows the linked EDM and cat model job, and contract stays QUOTED (not bound)
+    r_exp = client.get(f"/api/exposure/programmes/{pid}")
+    assert r_exp.status_code == 200
+    exp = r_exp.json()
+    assert exp["edmDatabaseName"] == "Re_BDA_27_HARBORVIEW_RMS_EDM_01"
+    assert exp["linkedViaCatModelJob"] == job["jobId"]
+
+    r_after = client.get(f"/api/contracts/{pid}/dossier")
+    assert r_after.status_code == 200
+    assert r_after.json()["contract"]["status"] == "QUOTED"
+
+    # Clean up test-created contract & sim-set so shared-DB tests like test_phase0_golden stay isolated
+    from app.db.database import get_session
+    from app.db.models import ContractRecord, SimSetRecord
+    from app.main import CAT_ORCH
+
+    with get_session() as db:
+        db.query(ContractRecord).filter(ContractRecord.programme_id == pid).delete()
+        if job.get("simSetId"):
+            db.query(SimSetRecord).filter(SimSetRecord.sim_set_id == job["simSetId"]).delete()
+        db.commit()
+    CAT_ORCH.linked_edms.pop(pid, None)
+
+
+def test_push_exposure_through_layers_across_structures_and_modes():
+    client = TestClient(app)
+
+    # Damage curves endpoint
+    r_curves = client.get("/api/exposure/damage-curves")
+    assert r_curves.status_code == 200
+    curves = r_curves.json()
+    assert curves["defaultId"] == "calibrated-20261020"
+    assert len(curves["curveSets"]) >= 2
+
+    # 1. PRESET mode on Farmers (OCC_XL + AGG_XL), with retired curve fallback check
+    r_farmers = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "mode": "PRESET",
+            "presetId": "preset-ian-2022",
+            "curveSetId": "rms",  # retired -> falls back to calibrated-20261020 with a note
+            "view": "ADJUSTED",
+        },
+    )
+    assert r_farmers.status_code == 200
+    res_f = r_farmers.json()
+    assert res_f["curveSetId"] == "calibrated-20261020"
+    assert any("retired" in n.lower() for n in res_f["notes"])
+    assert res_f["groundUpLossM"] > 0
+    assert len(res_f["scenarios"]) == 1
+    assert len(res_f["scenarios"][0]["layers"]) == 2
+    assert len(res_f["payoutSweep"]) == 11
+    assert res_f["deterministicTrace"] is not None
+    assert res_f["deterministicTrace"]["manifest"]["manifestId"]
+
+    # 2. WIND_CURVE mode on Bayshore (3-layer OCC_XL tower)
+    r_bay = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-syn-001",
+            "mode": "WIND_CURVE",
+            "windMph": 145.0,
+            "exposedFraction": 0.50,
+        },
+    )
+    assert r_bay.status_code == 200
+    assert len(r_bay.json()["scenarios"][0]["layers"]) == 3
+
+    # 3. DAMAGE_RATIO mode on Magnolia (CASCADING_TOWER) and Coral Reef (QUOTA_SHARE) and ILW
+    for pid in ("prog-syn-003", "prog-syn-004", "prog-ilw-fl-wind-27"):
+        r_p = client.post(
+            "/api/exposure/push-through-layers",
+            json={
+                "programmeId": pid,
+                "mode": "DAMAGE_RATIO",
+                "damageRatio": 0.08,
+                "exposedFraction": 0.60,
+            },
+        )
+        assert r_p.status_code == 200, f"Failed for {pid}: {r_p.text}"
+        body = r_p.json()
+        assert body["groundUpLossM"] > 0
+        assert len(body["scenarios"][0]["layers"]) >= 1
+
+    # 4. Direct Exposure Eclipse /api/calc/layers endpoint
+    r_calc = client.post(
+        "/api/calc/layers",
+        json={
+            "layers": [
+                {"name": "1st XL", "deductible": 40.0, "limit": 25.0, "share": 0.2},
+                {"name": "2nd XL", "deductible": 65.0, "limit": 40.0, "share": 0.1},
+            ],
+            "scenarios": [{"grossLoss": 80.0, "label": "Test Storm"}],
+            "sweepTiv": 1000.0,
+        },
+    )
+    assert r_calc.status_code == 200
+    sc0 = r_calc.json()["scenarios"][0]
+    assert sc0["layers"][0]["lossToLayer"] == 25.0
+    assert sc0["layers"][0]["cededLoss"] == 5.0
+    assert sc0["layers"][0]["exhausted"] is True
+    assert sc0["layers"][1]["lossToLayer"] == 15.0
+    assert sc0["layers"][1]["cededLoss"] == 1.5
+    assert sc0["totalCeded"] == 6.5
+    assert sc0["cedentNetLoss"] == 73.5
+    # 1 explicit + 11 sweep points
+    assert len(r_calc.json()["scenarios"]) == 12
+
+
+def test_portfolio_exposure_view_and_render_memory_budget():
+    client = TestClient(app)
+
+    r_port = client.get("/api/exposure/portfolio", params={"statuses": "BOUND"})
+    assert r_port.status_code == 200
+    port = r_port.json()
+    assert port["programmeCount"] >= 20
+    assert port["totalTivM"] > 0
+    assert len(port["mapFeatures"]) > 5
+    assert sum(f["shareOfPortfolioPct"] for f in port["mapFeatures"]) <= 100.5
+
+    # Peril filter narrows portfolio cleanly
+    r_eq = client.get("/api/exposure/portfolio", params={"statuses": "BOUND", "peril": "EQ"})
+    assert r_eq.status_code == 200
+    assert r_eq.json()["totalTivM"] < port["totalTivM"]
+
+    # Check Render RSS budget (peak < 400 MB)
+    peak_rss_mb = _rss_mb()
+    assert peak_rss_mb < 400.0, f"Peak RSS {peak_rss_mb:.1f} MB exceeded 400 MB Render budget"

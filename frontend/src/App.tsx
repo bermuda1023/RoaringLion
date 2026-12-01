@@ -7,6 +7,7 @@ import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
 import { ContractManager } from './pages/ContractManager';
+import { ExposureEclipseWorkbench } from './pages/ExposureEclipseWorkbench';
 import { PortfolioOptimizer } from './pages/PortfolioOptimizer';
 import { PortfolioReturns } from './pages/PortfolioReturns';
 import { SimSetCatalog } from './pages/SimSetCatalog';
@@ -17,6 +18,7 @@ import type { DeterministicLossRow, ViewOfRisk } from './types/contracts';
 type TabKey =
   | 'cms'
   | 'submissions'
+  | 'exposure'
   | 'simsets'
   | 'dag'
   | 'deterministic'
@@ -33,6 +35,7 @@ const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: st
     items: [
       { key: 'cms', label: 'Contracts', icon: 'ledger' },
       { key: 'submissions', label: 'Submissions', icon: 'inbox' },
+      { key: 'exposure', label: 'Exposure & Map', icon: 'globe' },
       { key: 'dag', label: 'Structuring Studio', icon: 'graph' },
       { key: 'deterministic', label: 'Deterministic', icon: 'list' },
     ],
@@ -62,6 +65,7 @@ const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: st
 const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   cms: { title: 'Contract Management', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, and renewal history' },
   submissions: { title: 'Submission Intake', subtitle: 'Drop-in, Email, and Watched Folder intake — draft review before writing to CMS' },
+  exposure: { title: 'Exposure & Impact', subtitle: 'Embedded Exposure Eclipse maps, TIV analytics, cat-model EDM linkage, and deterministic layer payouts' },
   dag: { title: 'Structuring Studio', subtitle: 'Build layer structures and review loss statistics' },
   deterministic: { title: 'Deterministic Scenarios', subtitle: 'Recovery and erosion statements for named events' },
   portfolio: { title: 'Portfolio Returns', subtitle: 'Live EP curves, return-period analytics, timeline comparisons, and capital allocation' },
@@ -214,7 +218,7 @@ export function App() {
             <p className="page-subtitle">{page.subtitle}</p>
           </div>
           <div className="page-meta">
-            {selectedProg && ['dag', 'burnclaims', 'deterministic'].includes(tab) && (
+            {selectedProg && ['dag', 'burnclaims', 'deterministic', 'exposure'].includes(tab) && (
               <span className="meta-chip">
                 Programme <strong>{selectedProg.cedentName}</strong>
               </span>
@@ -245,6 +249,18 @@ export function App() {
               setSelectedProgId(id);
               setTab('dag');
             }}
+            onOpenExposure={(id) => {
+              setSelectedProgId(id);
+              setTab('exposure');
+            }}
+          />
+        )}
+
+        {tab === 'exposure' && (
+          <ExposureEclipseWorkbench
+            programmes={programmesQ.data ?? []}
+            selectedProgId={selectedProgId}
+            onSelectProgramme={setSelectedProgId}
           />
         )}
 

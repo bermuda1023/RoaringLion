@@ -19,7 +19,7 @@ from app.services.sim_sets import SimSetStore
 class ModelRunRequest(CamelModel):
     vendor: str  # RMS | AIR | KCC | OASIS
     programme_id: str
-    edm_database_name: str = "EDM_FARMERS_2027"
+    edm_database_name: str = "EDM_FARMERS_2027_Q1"
     model_version: str = "v23"
     num_trials: int = Field(default=50_000, ge=100, le=200_000)
     currency: str = "USD"
@@ -35,6 +35,8 @@ class ModelRunJob(CamelModel):
     mode: str  # mock | live
     sim_set_id: str | None = None
     manifest_id: str | None = None
+    exposure_eclipse_programme_id: str | None = None
+    linked_total_tiv_m: float | None = None
     created_at: datetime
 
 
@@ -101,12 +103,43 @@ class CatModelOrchestrator:
             "OASIS": MockVendorAdapter("OASIS", 404),
         }
         self.jobs: list[ModelRunJob] = []
+        # programme_id -> (edm_database_name, job_id) from completed cat-model runs
+        self.linked_edms: dict[str, tuple[str, str]] = {}
 
-    def submit_run(self, req: ModelRunRequest, sim_store: SimSetStore, lineage: LineageRegistry) -> ModelRunJob:
+    def submit_run(
+        self,
+        req: ModelRunRequest,
+        sim_store: SimSetStore,
+        lineage: LineageRegistry,
+        contract_store=None,
+    ) -> ModelRunJob:
         vendor = req.vendor.upper()
         if vendor not in self.adapters:
             raise ValueError(f"Unsupported vendor: {vendor}. Supported: {list(self.adapters.keys())}")
         job = self.adapters[vendor].run_analysis(req, sim_store, lineage)
+
+        # Link Exposure Eclipse exposure data for this programme & EDM (read-safe: never binds or changes status)
+        if contract_store is not None:
+            contract = contract_store.get_contract(req.programme_id)
+            if contract is not None:
+                from app.exposure.catalog import build_client_exposure_detail, canonical_ee_programme_id
+                from app.models.phase1 import ContractUpdate
+
+                ee_id = contract.exposure_eclipse_programme_id or canonical_ee_programme_id(contract.programme_id)
+                if contract.exposure_eclipse_programme_id != ee_id:
+                    contract_store.update_contract(
+                        contract.programme_id,
+                        ContractUpdate(exposure_eclipse_programme_id=ee_id),
+                    )
+                self.linked_edms[contract.programme_id] = (req.edm_database_name, job.job_id)
+                detail = build_client_exposure_detail(
+                    contract,
+                    linked_edm_override=req.edm_database_name,
+                    linked_job_id=job.job_id,
+                )
+                job.exposure_eclipse_programme_id = ee_id
+                job.linked_total_tiv_m = detail.total_tiv_m
+
         self.jobs.insert(0, job)
         return job
 
