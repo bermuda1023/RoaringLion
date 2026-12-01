@@ -1,0 +1,11 @@
+{
+  "datasetId": "ds-industry-ws",
+  "currency": "USD",
+  "source": "USWS_TIV_ByLOB_ByState_ByCounty",
+  "counties": 1276,
+  "residentialTiv": 32019108746990,
+  "commercialTiv": 32905391768461,
+  "autoTiv": 2086680827982,
+  "totalTiv": 67011181343433,
+  "note": "Residential, commercial, and auto are informational. Map TIV, market share, and impact losses use the bundled total. The workbook has no building, contents, or BI split and no location counts. Counties absent from the sheet are absent from the book."
+}

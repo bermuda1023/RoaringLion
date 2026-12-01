@@ -344,4 +344,211 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
       expect(latestCa?.exposedFraction).toBeCloseTo(0.60, 4);
     });
   });
+
+  it('scopes Deal sidebar to active programme (hiding other programmes), exposes Industry layer, and connects breadcrumb & overlays', async () => {
+    const pushPayloads: any[] = [];
+    const navCalls: string[] = [];
+    const structCalls: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/exposure/presets')) {
+        return new Response(
+          JSON.stringify([
+            {
+              presetId: 'preset-ian-2022',
+              name: 'Hurricane Ian (Cat 4 FL Landfall)',
+              category: 'Cat 4 Hurricane',
+              peril: 'WS',
+              regionPerils: ['US-FL-WS'],
+              windMph: 150,
+              defaultDamageRatio: 0.042,
+              exposedFraction: 0.45,
+              description: 'FL Wind',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/programmes/prog-fl')) {
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-fl',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            cedentId: 'ced-fl',
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            treatyYear: 2027,
+            office: 'BDA',
+            status: 'BOUND',
+            structure: 'OCC_XL',
+            currency: 'USD',
+            serverName: 'BERMUDA-SQL01',
+            edmDatabaseName: 'EDM_FL_2027',
+            ertStatus: 'ERT_READY',
+            totalTivM: 10000,
+            priorTivM: 9200,
+            yoyTivChangePct: 8.7,
+            locationCount: 25000,
+            limitM: 50,
+            attachmentM: 80,
+            signedLine: 1,
+            regionPerils: ['US-FL-WS'],
+            perils: ['WS'],
+            granularTivM: { 'US-FL-WS': 10000 },
+            segmentTivM: { RESIDENTIAL: 6000, COMMERCIAL: 4000 },
+            linkedEdmDatabaseName: null,
+            linkedViaCatModelJob: null,
+            geographies: [],
+            constructionMix: { Wood: 4200 },
+            distanceToCoastMix: { 'a=> At the Coast': 5000 },
+            layers: [{ layerId: 'l1', layerCode: 'L1', layerType: 'OCC_XL', name: '1st FL XL', attachmentM: 80, limitM: 50, signedLine: 1 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/industry')) {
+        return new Response(
+          JSON.stringify({
+            datasetId: 'ds-industry-ws',
+            cedentId: 'ced-industry',
+            cedentName: 'Industry (US Windstorm)',
+            currency: 'USD',
+            source: 'USWS',
+            segment: 'BUNDLED',
+            countyCount: 1276,
+            totalTivM: 67011181,
+            segmentTotalsM: { BUNDLED: 67011181, RESIDENTIAL: 32019108, COMMERCIAL: 32905391, AUTO: 2086680 },
+            note: 'Industry book',
+            mapFeatures: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/overlays/hurricanes')) {
+        return new Response(
+          JSON.stringify({
+            count: 1,
+            source: 'NOAA HURDAT2',
+            storms: [
+              {
+                stormId: 'AL092022',
+                name: 'IAN',
+                year: 2022,
+                landfallState: 'FL',
+                landfallCategory: 4,
+                peakWindKt: 140,
+                peakWindMph: 161.1,
+                presetId: 'preset-ian-2022',
+                regionPerils: ['US-FL-WS'],
+                track: [{ lat: 26.67, lon: -82.22, windKt: 130, windMph: 149.6, category: 4 }],
+                windSwaths: { type: 'FeatureCollection', features: [] },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/push-through-layers')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        pushPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            programmeId: body.programmeId,
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            currency: 'USD',
+            mode: body.mode,
+            curveSetId: 'calibrated-20261020',
+            curveSetLabel: 'Calibrated',
+            regionPerilsEvaluated: ['US-FL-WS'],
+            totalTivM: 10000,
+            exposedTivM: 4500,
+            exposedFraction: body.exposedFraction,
+            effectiveDamageRatio: 0.04,
+            groundUpLossM: 180,
+            lossBandM: { mean: 180, p10: 70, p50: 140, p90: 360 },
+            tivBySegmentM: {},
+            tivByRegionPerilM: {},
+            scenarios: [
+              {
+                label: 'Hurricane IAN',
+                tivM: 4500,
+                damageRatio: 0.04,
+                groundUpLossM: 180,
+                totalCededM: 50,
+                cedentNetLossM: 130,
+                layers: [
+                  {
+                    layerId: 'l1',
+                    layerCode: 'L1',
+                    layerType: 'OCC_XL',
+                    name: '1st FL XL',
+                    deductibleM: 80,
+                    limitM: 50,
+                    share: 1,
+                    lossToLayerM: 50,
+                    cededLossM: 50,
+                    exhausted: true,
+                  },
+                ],
+              },
+            ],
+            payoutSweep: [],
+            deterministicTrace: null,
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const progs = [
+      { programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' },
+      { programmeId: 'prog-other', cedentName: 'Hidden Other Cedent', programmeName: 'Other Treaty', treatyYear: 2027, status: 'QUOTED' },
+    ] as unknown as ProgrammeDeal[];
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench
+          programmes={progs}
+          selectedProgId="prog-fl"
+          onSelectProgramme={() => {}}
+          onNavigateTab={(t) => navCalls.push(t)}
+          onOpenStructure={(id) => structCalls.push(id)}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Left sidebar shows active programme and does NOT list other programmes
+    const sidebar = await screen.findByTestId('ee-left-sidebar');
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain('Florida Mutual');
+    });
+    expect(sidebar.textContent).not.toContain('Hidden Other Cedent');
+
+    // Industry card is clickable even when scoped to a single programme
+    fireEvent.click(screen.getByTestId('ee-industry-card'));
+    await waitFor(() => {
+      expect(screen.getByText(/Viewing Industry Layer/)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('ee-industry-card'));
+
+    // Enable Hurricane wind field overlay and push exposed TIV through layers
+    fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
+    const pushBtn = await screen.findByRole('button', { name: /Push Exposed TIV Through Layers/ });
+    fireEvent.click(pushBtn);
+    await waitFor(() => {
+      expect(pushPayloads.some((p) => p.mode === 'WIND_CURVE' && p.windMph === 161.1)).toBe(true);
+    });
+
+    // Breadcrumb & Open Structure button preserve programme context
+    fireEvent.click(screen.getByRole('button', { name: 'Structuring Studio' }));
+    expect(navCalls).toContain('dag');
+    fireEvent.click(screen.getByRole('button', { name: 'Open Structure →' }));
+    expect(structCalls).toContain('prog-fl');
+  });
 });

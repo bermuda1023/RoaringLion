@@ -1,9 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
 
-export function CatModelsAndOps() {
+export function CatModelsAndOps({
+  programmes = [],
+  selectedProgId = 'prog-farmers-us-27',
+  onSelectProgramme,
+  onOpenStructure,
+  onOpenExposure,
+}: {
+  programmes?: ProgrammeDeal[];
+  selectedProgId?: string;
+  onSelectProgramme?: (id: string) => void;
+  onOpenStructure?: (id: string) => void;
+  onOpenExposure?: (id: string) => void;
+} = {}) {
   const qc = useQueryClient();
   const [vendor, setVendor] = useState('RMS');
   const [slipText, setSlipText] = useState(
@@ -19,13 +32,15 @@ export function CatModelsAndOps() {
     mutationFn: () =>
       postJson('/api/model-runs', {
         vendor,
-        programmeId: 'prog-farmers-us-27',
-        edmDatabaseName: 'EDM_FARMERS_2027_Q1',
+        programmeId: selectedProgId,
+        edmDatabaseName: `EDM_${selectedProgId.toUpperCase()}`,
         numTrials: 25000,
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['modelRuns'] });
       qc.invalidateQueries({ queryKey: ['simSets'] });
+      qc.invalidateQueries({ queryKey: ['exposureDetail', selectedProgId] });
+      qc.invalidateQueries({ queryKey: ['dossier', selectedProgId] });
     },
   });
 
@@ -53,7 +68,21 @@ export function CatModelsAndOps() {
         <div className="card">
           <div className="card-title">
             <span>Cat Model Orchestrator</span>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              {programmes.length > 0 && onSelectProgramme && (
+                <select
+                  value={selectedProgId}
+                  onChange={(e) => onSelectProgramme(e.target.value)}
+                  aria-label="Target programme for cat model run"
+                  style={{ maxWidth: 220 }}
+                >
+                  {programmes.map((p) => (
+                    <option key={p.programmeId} value={p.programmeId}>
+                      {p.cedentName} — {p.programmeName}
+                    </option>
+                  ))}
+                </select>
+              )}
               <select value={vendor} onChange={(e) => setVendor(e.target.value)}>
                 <option value="RMS">Moody&apos;s RMS IRP</option>
                 <option value="AIR">Verisk AIR Touchstone</option>
@@ -66,6 +95,16 @@ export function CatModelsAndOps() {
               <button className="btn btn-ghost" onClick={() => synthMut.mutate()}>
                 + Synthetic Freq-Sev
               </button>
+              {onOpenStructure && (
+                <button className="btn btn-ghost" onClick={() => onOpenStructure(selectedProgId)}>
+                  Structure →
+                </button>
+              )}
+              {onOpenExposure && (
+                <button className="btn btn-ghost" onClick={() => onOpenExposure(selectedProgId)}>
+                  Exposure &amp; Map →
+                </button>
+              )}
             </div>
           </div>
           <div className="table-wrap"><table>

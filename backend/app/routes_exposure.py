@@ -26,6 +26,13 @@ from app.exposure.catalog import (
     build_portfolio_exposure_rollup,
 )
 from app.exposure.damage_curves import default_curve_set, load_curve_sets
+from app.exposure.overlays import (
+    build_industry_exposure_payload,
+    fetch_live_flood,
+    fetch_live_wildfire,
+    list_hurricane_tracks,
+    load_hazard_grid,
+)
 from app.exposure.engine import (
     PushExposureRequest,
     PushExposureResponse,
@@ -104,23 +111,82 @@ def create_exposure_router(
     def get_portfolio_exposure(
         statuses: str | None = Query(default=None, description="Comma-separated statuses (e.g. BOUND,QUOTED) or ALL"),
         peril: str | None = Query(default=None),
+        perils: str | None = Query(default=None, description="Comma-separated perils (e.g. WS,EQ)"),
         region_peril: str | None = Query(default=None, alias="regionPeril"),
+        regions: str | None = Query(default=None, description="Comma-separated regions (e.g. US-FL,EU-DE)"),
         office: str | None = Query(default=None),
+        offices: str | None = Query(default=None, description="Comma-separated offices (e.g. BDA,LON)"),
+        cedents: str | None = Query(default=None, description="Comma-separated cedent names"),
         search: str | None = Query(default=None),
     ) -> dict:
         contracts = contract_store.list_contracts()
         status_set: set[str] | None = None
         if statuses and statuses.strip().upper() != "ALL":
             status_set = {s.strip().upper() for s in statuses.split(",") if s.strip()}
+        peril_set = {p.strip().upper() for p in perils.split(",") if p.strip()} if perils else None
+        region_set = {r.strip().upper() for r in regions.split(",") if r.strip()} if regions else None
+        office_set = {o.strip().upper() for o in offices.split(",") if o.strip()} if offices else None
+        cedent_set = {c.strip() for c in cedents.split(",") if c.strip()} if cedents else None
         return build_portfolio_exposure_rollup(
             contracts,
             statuses=status_set,
             peril=peril,
+            perils=peril_set,
             region_peril=region_peril,
+            regions=region_set,
             office=office,
+            offices=office_set,
+            cedents=cedent_set,
             search=search,
             linked_edm_by_prog=_edm_map(),
         )
+
+    @router.get("/api/exposure/industry")
+    def get_industry_exposure(
+        segment: str = Query(default="BUNDLED", description="BUNDLED | RESIDENTIAL | COMMERCIAL | AUTO"),
+    ) -> dict:
+        seg = segment.strip().upper()
+        if seg not in {"BUNDLED", "RESIDENTIAL", "COMMERCIAL", "AUTO"}:
+            raise HTTPException(status_code=422, detail="segment must be BUNDLED, RESIDENTIAL, COMMERCIAL, or AUTO")
+        return build_industry_exposure_payload(seg)  # type: ignore[arg-type]
+
+    @router.get("/api/exposure/overlays/hurricanes")
+    def get_hurricane_tracks(
+        year_min: int = Query(default=1950, ge=1950, le=2100, alias="yearMin"),
+        year_max: int = Query(default=2026, ge=1950, le=2100, alias="yearMax"),
+        min_category: int = Query(default=1, ge=-1, le=5, alias="minCategory"),
+        landfall_states: str | None = Query(default=None, alias="landfallStates"),
+    ) -> dict:
+        if year_max < year_min:
+            raise HTTPException(status_code=422, detail="yearMax must be >= yearMin")
+        states = (
+            {s.strip().upper() for s in landfall_states.split(",") if s.strip()}
+            if landfall_states
+            else None
+        )
+        return list_hurricane_tracks(
+            year_min=year_min,
+            year_max=year_max,
+            min_category=min_category,
+            landfall_states=states,
+        )
+
+    @router.get("/api/exposure/overlays/hazards/{hazard}")
+    def get_hazard_overlay(hazard: str) -> dict:
+        h = hazard.strip().lower()
+        if h not in {"tornado", "hail"}:
+            raise HTTPException(status_code=422, detail="hazard must be 'tornado' or 'hail'")
+        return load_hazard_grid(h)  # type: ignore[arg-type]
+
+    @router.get("/api/exposure/overlays/wildfire")
+    def get_wildfire_overlay() -> dict:
+        return fetch_live_wildfire()
+
+    @router.get("/api/exposure/overlays/flood")
+    def get_flood_overlay(
+        min_severity: str = Query(default="Minor", alias="minSeverity"),
+    ) -> dict:
+        return fetch_live_flood(min_severity=min_severity)
 
     @router.get("/api/exposure/clients", response_model=list[ExposureClientSummary])
     def list_exposure_clients(

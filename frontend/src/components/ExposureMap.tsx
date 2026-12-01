@@ -2,7 +2,7 @@ import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import MapboxWorker from 'mapbox-gl/dist/mapbox-gl-csp-worker.js?worker';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { colorForValue, NO_DATA_COLOR, quantileStops } from '../utils/exposureColorRamp';
+import { colorForValue, divergingStops, NO_DATA_COLOR, quantileStops } from '../utils/exposureColorRamp';
 import { fmtMoneyB, fmtMoneyM, fmtNum } from '../utils/format';
 import {
   COUNTY_BAR_HEIGHT_STOPS,
@@ -20,9 +20,9 @@ import {
 } from './exposureMap/fipsToUsps';
 
 // Exposure Eclipse MapView (frontend/src/components/Map/MapView.tsx):
-// Mapbox light-v11, mercator, and the state/county vector tilesets colored
-// with feature-state. Live storm, wildfire, and flood overlays stay in
-// Exposure Eclipse; this surface is the exposure choropleth.
+// Mapbox light-v11, mercator, state/county vector tilesets colored with
+// feature-state, 3D fill-extrusion bars, plus Hurricane wind-field, Hazard
+// risk (tornado/hail), Wildfire, and Flood overlays.
 mapboxgl.workerClass = class extends MapboxWorker {
   constructor(_name?: unknown) {
     super();
@@ -57,6 +57,23 @@ const STATE_ENV: [number, number] = [0, COUNTY_THRESHOLD];
 const COUNTY_ENV: [number, number] = [COUNTY_THRESHOLD, 22];
 const OUTSIDE_US = 'rl-outside-us';
 
+// Overlay source/layer IDs
+const HURR_SWATH_SRC = 'ee-hurricane-swaths';
+const HURR_TRACK_SRC = 'ee-hurricane-track';
+const HAZARD_SRC = 'ee-hazard-grid';
+const WILDFIRE_SRC = 'ee-wildfire-perimeters';
+const FLOOD_SRC = 'ee-flood-alerts';
+
+export const SAFFIR_SIMPSON_COLORS: Record<number, string> = {
+  [-1]: '#94a3b8',
+  0: '#38bdf8',
+  1: '#facc15',
+  2: '#fb923c',
+  3: '#f97316',
+  4: '#ef4444',
+  5: '#991b1b',
+};
+
 export interface ExposureMapPoint {
   geographyId: string;
   name: string;
@@ -71,15 +88,61 @@ export interface ExposureMapPoint {
   perils?: string[];
   peril?: string;
   regionPeril?: string;
+  industryTivM?: number | null;
+  clientMarketSharePct?: number | null;
+  yoyPct?: number | null;
 }
+
+export interface HurricaneOverlayStorm {
+  stormId: string;
+  name: string;
+  year: number;
+  landfallState: string;
+  landfallCategory: number;
+  peakWindKt: number;
+  peakWindMph: number;
+  presetId: string;
+  regionPerils: string[];
+  track: { lat: number; lon: number; windKt: number; windMph: number; category: number }[];
+  windSwaths: GeoJSON.FeatureCollection;
+}
+
+export interface HazardOverlayData {
+  hazard: 'tornado' | 'hail';
+  stepDeg: number;
+  grid: { lat: number; lon: number; raw: number; normalised: number }[];
+  legend: {
+    title: string;
+    unit: string;
+    source: string;
+    rawMin: number;
+    rawMax: number;
+    palette: string[];
+    stops: number[];
+    note?: string;
+  };
+}
+
+export type ExposureMapMetric = 'TIV' | 'LOCATION_COUNT' | 'CONCENTRATION' | 'MARKET_SHARE';
 
 interface ExposureMapProps {
   points: ExposureMapPoint[];
   currency?: string;
   title?: string;
   height?: number;
+  fillContainer?: boolean;
+  hideHeader?: boolean;
   selectedGeoId?: string | null;
   onSelectGeo?: (point: ExposureMapPoint) => void;
+  metric?: ExposureMapMetric;
+  mapDisplay?: 'fill' | 'bars';
+  yoyMode?: boolean;
+  grainOverride?: 'auto' | 'state' | 'county';
+  isIndustryMode?: boolean;
+  hurricaneStorm?: HurricaneOverlayStorm | null;
+  hazardOverlay?: HazardOverlayData | null;
+  wildfireGeoJson?: GeoJSON.FeatureCollection | null;
+  floodGeoJson?: GeoJSON.FeatureCollection | null;
 }
 
 type Grain = 'state' | 'county';
@@ -90,8 +153,11 @@ interface PaintedFeature {
   level: PlaceLevel;
   tileId: string;
   tivM: number;
+  metricValue: number;
   locationCount: number;
   sharePct: number;
+  marketSharePct: number | null;
+  industryTivM: number | null;
   perils: string[];
   programmeCount?: number;
   point: ExposureMapPoint;
@@ -108,6 +174,14 @@ function formatTivShort(tivM: number, currency: string): string {
   return currency === 'USD' ? num : `${currency} ${num.replace(/^\$/, '')}`;
 }
 
+function formatMetricVal(val: number, metric: ExposureMapMetric, currency: string, yoyMode: boolean): string {
+  if (yoyMode) return `${val >= 0 ? '+' : ''}${val.toFixed(1)}%`;
+  if (metric === 'LOCATION_COUNT') return fmtNum(val, 0);
+  if (metric === 'CONCENTRATION') return `${val.toFixed(1)}%`;
+  if (metric === 'MARKET_SHARE') return `${val.toFixed(2)}%`;
+  return formatTivShort(val, currency);
+}
+
 function levelForZoom(zoom: number): Grain {
   return zoom >= COUNTY_THRESHOLD ? 'county' : 'state';
 }
@@ -119,22 +193,47 @@ function stateLabel(stateId: string, stateUsps: string | null, fallback: string)
   return fallback;
 }
 
+function pickMetricValue(
+  f: { tivM: number; locationCount: number; sharePct: number; marketSharePct: number | null; yoyPct?: number | null },
+  metric: ExposureMapMetric,
+  yoyMode: boolean,
+): number {
+  if (yoyMode) return f.yoyPct ?? 0;
+  if (metric === 'LOCATION_COUNT') return f.locationCount;
+  if (metric === 'CONCENTRATION') return f.sharePct;
+  if (metric === 'MARKET_SHARE') return f.marketSharePct ?? 0;
+  return f.tivM;
+}
+
 export function ExposureMap({
   points,
   currency = 'USD',
   title = 'Exposure Footprint Map',
   height = 360,
+  fillContainer = false,
+  hideHeader = false,
   selectedGeoId,
   onSelectGeo,
+  metric = 'TIV',
+  mapDisplay = 'fill',
+  yoyMode = false,
+  grainOverride = 'auto',
+  isIndustryMode = false,
+  hurricaneStorm = null,
+  hazardOverlay = null,
+  wildfireGeoJson = null,
+  floodGeoJson = null,
 }: ExposureMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
-  const [grain, setGrain] = useState<Grain>('state');
+  const [zoomGrain, setZoomGrain] = useState<Grain>('state');
   const [hover, setHover] = useState<HoverInfo | null>(null);
   const onSelectRef = useRef(onSelectGeo);
   onSelectRef.current = onSelectGeo;
   const hasToken = TOKEN.length > 0;
+
+  const grain: Grain = grainOverride === 'auto' ? zoomGrain : grainOverride;
 
   const mergedPoints = useMemo(() => {
     const byId = new Map<string, ExposureMapPoint>();
@@ -171,6 +270,12 @@ export function ExposureMap({
           : totalTivM > 0
             ? (p.tivM / totalTivM) * 100
             : 0;
+      const mktShare =
+        p.clientMarketSharePct !== undefined && p.clientMarketSharePct !== null
+          ? p.clientMarketSharePct
+          : p.industryTivM && p.industryTivM > 0
+            ? (p.tivM / p.industryTivM) * 100
+            : null;
       if (parts.level === 'county' && parts.countyGeoid && parts.stateFips) {
         counties.push({
           geographyId: p.geographyId,
@@ -178,8 +283,15 @@ export function ExposureMap({
           level: 'county',
           tileId: parts.countyGeoid,
           tivM: p.tivM,
+          metricValue: pickMetricValue(
+            { tivM: p.tivM, locationCount: p.locationCount ?? 0, sharePct, marketSharePct: mktShare, yoyPct: p.yoyPct },
+            metric,
+            yoyMode,
+          ),
           locationCount: p.locationCount ?? 0,
           sharePct,
+          marketSharePct: mktShare,
+          industryTivM: p.industryTivM ?? null,
           perils: p.perils ?? [],
           programmeCount: p.programmeCount,
           point: p,
@@ -195,8 +307,11 @@ export function ExposureMap({
               level: 'state',
               tileId: parts.stateFips,
               tivM: p.tivM,
+              metricValue: 0,
               locationCount: p.locationCount ?? 0,
               sharePct: 0,
+              marketSharePct: null,
+              industryTivM: p.industryTivM ?? null,
               perils: [...(p.perils ?? [])],
               programmeCount: p.programmeCount,
               point: { ...p, geographyId: stateId, name: stateName },
@@ -205,6 +320,7 @@ export function ExposureMap({
             const anchorTiv = prev.point.tivM;
             prev.tivM += p.tivM;
             prev.locationCount += p.locationCount ?? 0;
+            if (p.industryTivM) prev.industryTivM = (prev.industryTivM ?? 0) + p.industryTivM;
             prev.perils = [...new Set([...prev.perils, ...(p.perils ?? [])])].sort();
             if (prev.name === stateId || /^US-[A-Z]{2}$/.test(prev.name)) prev.name = stateName;
             if (p.tivM > anchorTiv) {
@@ -224,8 +340,11 @@ export function ExposureMap({
             level: 'state',
             tileId: parts.stateFips,
             tivM: p.tivM,
+            metricValue: 0,
             locationCount: p.locationCount ?? 0,
             sharePct,
+            marketSharePct: mktShare,
+            industryTivM: p.industryTivM ?? null,
             perils: p.perils ?? [],
             programmeCount: p.programmeCount,
             point: { ...p, name: stateName },
@@ -244,25 +363,37 @@ export function ExposureMap({
     }
     for (const feature of states.values()) {
       feature.sharePct = totalTivM > 0 ? (feature.tivM / totalTivM) * 100 : 0;
+      feature.marketSharePct =
+        feature.industryTivM && feature.industryTivM > 0 ? (feature.tivM / feature.industryTivM) * 100 : null;
+      feature.metricValue = pickMetricValue(
+        {
+          tivM: feature.tivM,
+          locationCount: feature.locationCount,
+          sharePct: feature.sharePct,
+          marketSharePct: feature.marketSharePct,
+          yoyPct: feature.point.yoyPct,
+        },
+        metric,
+        yoyMode,
+      );
       feature.point = { ...feature.point, tivM: feature.tivM, locationCount: feature.locationCount };
     }
     return { stateFeatures: [...states.values()], countyFeatures: counties, outsidePoints: outside };
-  }, [mergedPoints, totalTivM]);
+  }, [mergedPoints, totalTivM, metric, yoyMode]);
 
   const painted = grain === 'county' ? countyFeatures : stateFeatures;
-  // Same stops paint the fills and the legend. At state zoom that is the
-  // rolled-up state totals. Outside-US circles use this ramp too, and fall
-  // back to their own values only when nothing is painted on the tiles.
+
   const rampStops = useMemo(() => {
-    const paintedValues = painted.map((f) => f.tivM).filter((v) => v > 0);
+    const paintedValues = painted.map((f) => f.metricValue).filter((v) => Number.isFinite(v) && (yoyMode || v > 0));
+    if (yoyMode) {
+      return divergingStops(paintedValues.length > 0 ? paintedValues : [-10, 0, 10]);
+    }
     if (paintedValues.length > 0) return quantileStops(paintedValues);
     return quantileStops(outsidePoints.map((p) => p.tivM).filter((v) => v > 0));
-  }, [painted, outsidePoints]);
+  }, [painted, outsidePoints, yoyMode]);
 
   const paintedRef = useRef(painted);
   paintedRef.current = painted;
-  const rampRef = useRef(rampStops);
-  rampRef.current = rampStops;
   const outsideRef = useRef(outsidePoints);
   outsideRef.current = outsidePoints;
   const stateIdsRef = useRef<Set<string>>(new Set());
@@ -278,7 +409,7 @@ export function ExposureMap({
     const bounds = new mapboxgl.LngLatBounds();
     for (const p of located) bounds.extend([p.lon, p.lat]);
     map.fitBounds(bounds, {
-      padding: { top: 44, bottom: 54, left: 48, right: 48 },
+      padding: { top: 48, bottom: 56, left: 48, right: 48 },
       maxZoom: 6.2,
       duration: 450,
     });
@@ -310,8 +441,6 @@ export function ExposureMap({
     map.addControl(new mapboxgl.ScaleControl({ unit: 'imperial' }), 'bottom-left');
 
     map.on('load', () => {
-      // Slot the choropleth under the first symbol layer so light-v11
-      // place names stay visible above the fills and boundaries.
       const labelAnchor = map.getStyle()?.layers?.find((l) => l.type === 'symbol')?.id;
       const addChoropleth = (layer: mapboxgl.AnyLayer) => {
         if (labelAnchor && map.getLayer(labelAnchor)) map.addLayer(layer, labelAnchor);
@@ -473,10 +602,112 @@ export function ExposureMap({
         },
       });
 
+      // ── Overlay sources & layers (Hazard grid, Wildfire, Flood, Hurricane swaths & track) ──
+      map.addSource(HAZARD_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${HAZARD_SRC}-circles`,
+        type: 'circle',
+        source: HAZARD_SRC,
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 5, 6, 12, 9, 20],
+          'circle-color': ['get', 'color'],
+          'circle-opacity': 0.45,
+          'circle-blur': 0.5,
+        },
+      });
+
+      map.addSource(WILDFIRE_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${WILDFIRE_SRC}-fill`,
+        type: 'fill',
+        source: WILDFIRE_SRC,
+        paint: { 'fill-color': '#ea580c', 'fill-opacity': 0.42 },
+      });
+      map.addLayer({
+        id: `${WILDFIRE_SRC}-line`,
+        type: 'line',
+        source: WILDFIRE_SRC,
+        paint: { 'line-color': '#9a3412', 'line-width': 1.6 },
+      });
+
+      map.addSource(FLOOD_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${FLOOD_SRC}-fill`,
+        type: 'fill',
+        source: FLOOD_SRC,
+        paint: { 'fill-color': '#1d4ed8', 'fill-opacity': 0.34 },
+      });
+      map.addLayer({
+        id: `${FLOOD_SRC}-line`,
+        type: 'line',
+        source: FLOOD_SRC,
+        paint: { 'line-color': '#1e3a8a', 'line-width': 1.4 },
+      });
+
+      map.addSource(HURR_SWATH_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${HURR_SWATH_SRC}-fill`,
+        type: 'fill',
+        source: HURR_SWATH_SRC,
+        paint: {
+          'fill-color': ['get', 'color'],
+          'fill-opacity': ['get', 'opacity'],
+        },
+      });
+      map.addLayer({
+        id: `${HURR_SWATH_SRC}-line`,
+        type: 'line',
+        source: HURR_SWATH_SRC,
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 1.4,
+          'line-dasharray': [2, 1.5],
+        },
+      });
+
+      map.addSource(HURR_TRACK_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${HURR_TRACK_SRC}-line`,
+        type: 'line',
+        source: HURR_TRACK_SRC,
+        filter: ['==', ['geometry-type'], 'LineString'],
+        paint: {
+          'line-color': '#0f172a',
+          'line-width': 2.6,
+        },
+      });
+      map.addLayer({
+        id: `${HURR_TRACK_SRC}-pts`,
+        type: 'circle',
+        source: HURR_TRACK_SRC,
+        filter: ['==', ['geometry-type'], 'Point'],
+        paint: {
+          'circle-radius': 5.5,
+          'circle-color': ['get', 'color'],
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 1.6,
+        },
+      });
+
       setMapReady(true);
     });
 
-    const onZoom = () => setGrain(levelForZoom(map.getZoom()));
+    const onZoom = () => setZoomGrain(levelForZoom(map.getZoom()));
     map.on('zoomend', onZoom);
     map.on('moveend', onZoom);
 
@@ -500,6 +731,34 @@ export function ExposureMap({
     };
   }, [hasToken]);
 
+  // Toggle 2D fill vs 3D fill-extrusion bars
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const isBars = mapDisplay === 'bars';
+    try {
+      map.setLayoutProperty(STATE_FILL, 'visibility', isBars ? 'none' : 'visible');
+      map.setLayoutProperty(COUNTY_FILL, 'visibility', isBars ? 'none' : 'visible');
+      map.setLayoutProperty(STATE_BARS, 'visibility', isBars ? 'visible' : 'none');
+      map.setLayoutProperty(COUNTY_BARS, 'visibility', isBars ? 'visible' : 'none');
+      map.easeTo({ pitch: isBars ? 48 : 0, duration: 350 });
+    } catch {
+      /* layer not mounted yet */
+    }
+  }, [mapReady, mapDisplay]);
+
+  // When grainOverride is pinned to county, nudge zoom >= 4.4 so vector tileset renders
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    if (grainOverride === 'county' && map.getZoom() < COUNTY_THRESHOLD) {
+      map.easeTo({ zoom: 4.5, duration: 300 });
+    } else if (grainOverride === 'state' && map.getZoom() >= COUNTY_THRESHOLD) {
+      map.easeTo({ zoom: 3.5, duration: 300 });
+    }
+  }, [mapReady, grainOverride]);
+
+  // Paint choropleth feature-state
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -515,7 +774,7 @@ export function ExposureMap({
 
     let maxAbs = 0;
     for (const f of painted) {
-      if (Number.isFinite(f.tivM)) maxAbs = Math.max(maxAbs, Math.abs(f.tivM));
+      if (Number.isFinite(f.metricValue)) maxAbs = Math.max(maxAbs, Math.abs(f.metricValue));
     }
     const desired = new Set<string>();
     for (const f of painted) {
@@ -523,9 +782,9 @@ export function ExposureMap({
       map.setFeatureState(
         { source: targetSrc.src, sourceLayer: targetSrc.layer, id: f.tileId },
         {
-          fill: colorForValue(f.tivM, rampStops),
+          fill: colorForValue(f.metricValue, rampStops),
           hasData: true,
-          bar: maxAbs > 0 ? Math.abs(f.tivM) / maxAbs : 0,
+          bar: maxAbs > 0 ? Math.abs(f.metricValue) / maxAbs : 0,
         },
       );
     }
@@ -553,15 +812,79 @@ export function ExposureMap({
     });
   }, [mapReady, grain, painted, rampStops, outsidePoints]);
 
+  // Sync overlay GeoJSON sources (Hurricane, Hazard, Wildfire, Flood)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const swathSrc = map.getSource(HURR_SWATH_SRC) as mapboxgl.GeoJSONSource | undefined;
+    const trackSrc = map.getSource(HURR_TRACK_SRC) as mapboxgl.GeoJSONSource | undefined;
+    if (hurricaneStorm) {
+      swathSrc?.setData(hurricaneStorm.windSwaths);
+      const lineFeature: GeoJSON.Feature = {
+        type: 'Feature',
+        properties: { stormId: hurricaneStorm.stormId, name: hurricaneStorm.name },
+        geometry: {
+          type: 'LineString',
+          coordinates: hurricaneStorm.track.map((pt) => [pt.lon, pt.lat]),
+        },
+      };
+      const ptFeatures: GeoJSON.Feature[] = hurricaneStorm.track.map((pt) => ({
+        type: 'Feature',
+        properties: {
+          windKt: pt.windKt,
+          category: pt.category,
+          color: SAFFIR_SIMPSON_COLORS[pt.category] ?? '#94a3b8',
+        },
+        geometry: { type: 'Point', coordinates: [pt.lon, pt.lat] },
+      }));
+      trackSrc?.setData({ type: 'FeatureCollection', features: [lineFeature, ...ptFeatures] });
+    } else {
+      swathSrc?.setData({ type: 'FeatureCollection', features: [] });
+      trackSrc?.setData({ type: 'FeatureCollection', features: [] });
+    }
+
+    const hazSrc = map.getSource(HAZARD_SRC) as mapboxgl.GeoJSONSource | undefined;
+    if (hazardOverlay && hazardOverlay.grid.length > 0) {
+      const palette = hazardOverlay.legend.palette;
+      hazSrc?.setData({
+        type: 'FeatureCollection',
+        features: hazardOverlay.grid.map((c) => {
+          const idx = Math.min(palette.length - 1, Math.floor(c.normalised * palette.length));
+          return {
+            type: 'Feature',
+            properties: { raw: c.raw, color: palette[idx] ?? '#f97316' },
+            geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
+          };
+        }),
+      });
+    } else {
+      hazSrc?.setData({ type: 'FeatureCollection', features: [] });
+    }
+
+    const wfSrc = map.getSource(WILDFIRE_SRC) as mapboxgl.GeoJSONSource | undefined;
+    wfSrc?.setData(wildfireGeoJson ?? { type: 'FeatureCollection', features: [] });
+
+    const flSrc = map.getSource(FLOOD_SRC) as mapboxgl.GeoJSONSource | undefined;
+    flSrc?.setData(floodGeoJson ?? { type: 'FeatureCollection', features: [] });
+  }, [mapReady, hurricaneStorm, hazardOverlay, wildfireGeoJson, floodGeoJson]);
+
   const pointsSignature = useMemo(
-    () => mergedPoints.map((p) => `${p.geographyId}:${p.lon}:${p.lat}`).join('|'),
+    () =>
+      mergedPoints.length > 80
+        ? `bulk:${mergedPoints.length}:${mergedPoints[0]?.geographyId ?? ''}`
+        : mergedPoints.map((p) => `${p.geographyId}:${p.lon}:${p.lat}`).join('|'),
     [mergedPoints],
   );
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
+    if (isIndustryMode) {
+      map.easeTo({ center: [-96, 37.8], zoom: 4.2, duration: 400 });
+      return;
+    }
     fitToPoints(map, mergedPoints);
-  }, [mapReady, pointsSignature]);
+  }, [mapReady, pointsSignature, isIndustryMode]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -574,6 +897,7 @@ export function ExposureMap({
       const outsideId = outsideHits[0]?.properties?.geographyId;
       if (outsideId && outsideById.has(String(outsideId))) {
         const p = outsideById.get(String(outsideId))!;
+        const sharePct = p.shareOfPortfolioPct ?? (totalTivM > 0 ? (p.tivM / totalTivM) * 100 : 0);
         setHover({
           feature: {
             geographyId: p.geographyId,
@@ -581,8 +905,15 @@ export function ExposureMap({
             level: placeLevel(p.geographyId),
             tileId: p.geographyId,
             tivM: p.tivM,
+            metricValue: pickMetricValue(
+              { tivM: p.tivM, locationCount: p.locationCount ?? 0, sharePct, marketSharePct: p.clientMarketSharePct ?? null },
+              metric,
+              yoyMode,
+            ),
             locationCount: p.locationCount ?? 0,
-            sharePct: p.shareOfPortfolioPct ?? (totalTivM > 0 ? (p.tivM / totalTivM) * 100 : 0),
+            sharePct,
+            marketSharePct: p.clientMarketSharePct ?? null,
+            industryTivM: p.industryTivM ?? null,
             perils: p.perils ?? [],
             programmeCount: p.programmeCount,
             point: p,
@@ -594,7 +925,10 @@ export function ExposureMap({
         return;
       }
       const isCounty = map.getZoom() >= COUNTY_THRESHOLD;
-      const feats = map.queryRenderedFeatures(e.point, { layers: [isCounty ? COUNTY_FILL : STATE_FILL] });
+      const targetLayer = mapDisplay === 'bars'
+        ? (isCounty ? COUNTY_BARS : STATE_BARS)
+        : (isCounty ? COUNTY_FILL : STATE_FILL);
+      const feats = map.queryRenderedFeatures(e.point, { layers: [targetLayer] });
       const props = feats[0]?.properties as Record<string, unknown> | undefined;
       const gid = isCounty
         ? countyGeographyIdFromGeoid(props?.GEOID as string | undefined)
@@ -621,7 +955,10 @@ export function ExposureMap({
         return;
       }
       const isCounty = map.getZoom() >= COUNTY_THRESHOLD;
-      const feats = map.queryRenderedFeatures(e.point, { layers: [isCounty ? COUNTY_FILL : STATE_FILL] });
+      const targetLayer = mapDisplay === 'bars'
+        ? (isCounty ? COUNTY_BARS : STATE_BARS)
+        : (isCounty ? COUNTY_FILL : STATE_FILL);
+      const feats = map.queryRenderedFeatures(e.point, { layers: [targetLayer] });
       const props = feats[0]?.properties as Record<string, unknown> | undefined;
       const tileId = isCounty ? String(props?.GEOID ?? '').padStart(5, '0') : String(props?.STATE ?? '').padStart(2, '0');
       const match = byTile.get(tileId);
@@ -635,30 +972,44 @@ export function ExposureMap({
       map.off('mouseleave', onLeave);
       map.off('click', onClick);
     };
-  }, [mapReady, totalTivM, painted]);
+  }, [mapReady, totalTivM, painted, mapDisplay, metric, yoyMode]);
 
   const zoneLabel = mergedPoints.length === 1 ? 'zone' : 'zones';
+  const metricTitle = yoyMode
+    ? 'YoY Change'
+    : metric === 'LOCATION_COUNT'
+      ? 'Location Count'
+      : metric === 'CONCENTRATION'
+        ? 'Concentration'
+        : metric === 'MARKET_SHARE'
+          ? 'Client Market Share'
+          : isIndustryMode
+            ? `Industry TIV (${currency})`
+            : `TIV Scale (${currency})`;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>
-          {title} ({mergedPoints.length} {zoneLabel})
-        </span>
-        {hasToken && (
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Zoom-level: <strong>{grain}</strong>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: hideHeader ? 0 : 8, height: fillContainer ? '100%' : undefined }}>
+      {!hideHeader && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>
+            {title} ({mergedPoints.length} {zoneLabel})
           </span>
-        )}
-      </div>
+          {hasToken && (
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Zoom-level: <strong>{grain}</strong>
+            </span>
+          )}
+        </div>
+      )}
       <div
         role="img"
         aria-label={title}
         style={{
           position: 'relative',
-          height,
-          borderRadius: 8,
-          border: '1px solid #cbd5e1',
+          height: fillContainer ? '100%' : height,
+          flex: fillContainer ? '1 1 0%' : undefined,
+          borderRadius: fillContainer ? 0 : 8,
+          border: fillContainer ? 'none' : '1px solid #cbd5e1',
           background: '#e8eef5',
           overflow: 'hidden',
         }}
@@ -667,7 +1018,7 @@ export function ExposureMap({
         {hasToken ? (
           <div ref={containerRef} style={{ position: 'absolute', inset: 0 }} />
         ) : (
-          <div style={{ padding: 12, overflow: 'auto', height: '100%' }}>
+          <div style={{ padding: 12, overflow: 'auto', height: '100%', background: '#ffffff', color: '#0f172a' }}>
             <div
               style={{
                 background: '#fff7ed',
@@ -691,8 +1042,15 @@ export function ExposureMap({
                 </tr>
               </thead>
               <tbody>
-                {mergedPoints.map((p) => (
-                  <tr key={p.geographyId} style={{ background: p.geographyId === selectedGeoId ? '#e0ecff' : undefined }}>
+                {mergedPoints.slice(0, 60).map((p) => (
+                  <tr
+                    key={p.geographyId}
+                    onClick={() => onSelectRef.current?.(p)}
+                    style={{
+                      cursor: onSelectGeo ? 'pointer' : undefined,
+                      background: p.geographyId === selectedGeoId ? '#e0ecff' : undefined,
+                    }}
+                  >
                     <td style={{ padding: '4px 8px' }}>{p.name}</td>
                     <td style={{ padding: '4px 8px', textAlign: 'right' }}>{formatTivShort(p.tivM, currency)}</td>
                     <td style={{ padding: '4px 8px', textAlign: 'right' }}>{fmtNum(p.locationCount ?? 0, 0)}</td>
@@ -708,7 +1066,7 @@ export function ExposureMap({
             style={{
               position: 'absolute',
               left: Math.min(Math.max(hover.x + 14, 8), Math.max(8, (containerRef.current?.clientWidth ?? 520) - 250)),
-              top: Math.min(Math.max(hover.y + 14, 8), Math.max(8, height - 150)),
+              top: Math.min(Math.max(hover.y + 14, 8), Math.max(8, (containerRef.current?.clientHeight ?? height) - 160)),
               background: 'rgba(255,255,255,0.97)',
               border: '1px solid #cbd5e1',
               borderRadius: 6,
@@ -717,7 +1075,7 @@ export function ExposureMap({
               maxWidth: 280,
               boxShadow: '0 4px 10px rgba(15, 23, 42, 0.14)',
               pointerEvents: 'none',
-              zIndex: 5,
+              zIndex: 7,
               lineHeight: 1.4,
               color: '#0f172a',
             }}
@@ -728,15 +1086,29 @@ export function ExposureMap({
             </div>
             <div style={{ background: '#f3f7fc', border: '1px solid #3f80c5', borderRadius: 4, padding: '5px 7px' }}>
               <div style={{ fontSize: '0.66rem', fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: '#173762' }}>
-                TIV
+                {metricTitle}
               </div>
-              <div style={{ fontWeight: 700 }}>{formatTivShort(hover.feature.tivM, currency)}</div>
+              <div style={{ fontWeight: 700 }}>
+                {formatMetricVal(hover.feature.metricValue, metric, currency, yoyMode)}
+              </div>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4, marginTop: 6, fontSize: 11 }}>
+              <span>TIV</span>
+              <strong>{formatTivShort(hover.feature.tivM, currency)}</strong>
               <span>Share</span>
               <strong>{hover.feature.sharePct.toFixed(1)}%</strong>
-              <span>Locations</span>
-              <strong>{fmtNum(hover.feature.locationCount, 0)}</strong>
+              {hover.feature.locationCount > 0 && (
+                <>
+                  <span>Locations</span>
+                  <strong>{fmtNum(hover.feature.locationCount, 0)}</strong>
+                </>
+              )}
+              {hover.feature.marketSharePct !== null && !isIndustryMode && (
+                <>
+                  <span>Client Market Share</span>
+                  <strong>{hover.feature.marketSharePct.toFixed(2)}%</strong>
+                </>
+              )}
               {hover.feature.perils.length > 0 && (
                 <>
                   <span>Perils</span>
@@ -747,6 +1119,7 @@ export function ExposureMap({
           </div>
         )}
 
+        {/* Primary Choropleth Legend */}
         {rampStops.length > 0 && (
           <div
             style={{
@@ -764,16 +1137,83 @@ export function ExposureMap({
             }}
           >
             <div style={{ fontWeight: 700, fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#475569', marginBottom: 4 }}>
-              TIV Scale ({currency})
+              {metricTitle}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               {rampStops.map((s, idx) => (
                 <span key={idx} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <span style={{ width: 11, height: 11, borderRadius: 2, background: s.color, border: '1px solid rgba(15,23,42,0.18)', display: 'inline-block' }} />
-                  <span>{s.value >= 1000 ? fmtMoneyB(s.value / 1000, 1) : fmtMoneyM(s.value, 0)}</span>
+                  <span>
+                    {metric === 'TIV' && !yoyMode
+                      ? s.value >= 1000
+                        ? fmtMoneyB(s.value / 1000, 1)
+                        : fmtMoneyM(s.value, 0)
+                      : formatMetricVal(s.value, metric, currency, yoyMode)}
+                  </span>
                 </span>
               ))}
             </div>
+          </div>
+        )}
+
+        {/* Active Hazard / Overlay Legend (bottom-right) */}
+        {(hazardOverlay || hurricaneStorm || wildfireGeoJson || floodGeoJson) && (
+          <div
+            style={{
+              position: 'absolute',
+              right: 10,
+              bottom: 28,
+              background: 'rgba(255, 255, 255, 0.96)',
+              border: '1px solid #cbd5e1',
+              borderRadius: 6,
+              padding: '6px 9px',
+              boxShadow: '0 2px 6px rgba(15, 23, 42, 0.12)',
+              color: '#0f172a',
+              fontSize: 10.5,
+              zIndex: 5,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4,
+              maxWidth: 260,
+            }}
+          >
+            {hurricaneStorm && (
+              <div>
+                <div style={{ fontWeight: 700, color: '#0f172a' }}>
+                  {hurricaneStorm.name} ({hurricaneStorm.year}) · Cat {hurricaneStorm.landfallCategory} ({hurricaneStorm.peakWindMph} mph)
+                </div>
+                <div style={{ display: 'flex', gap: 6, marginTop: 2, fontSize: 10, color: '#475569' }}>
+                  <span><b style={{ color: '#dc2626' }}>■</b> 64kt</span>
+                  <span><b style={{ color: '#f59e0b' }}>■</b> 50kt</span>
+                  <span><b style={{ color: '#38bdf8' }}>■</b> 34kt</span>
+                </div>
+              </div>
+            )}
+            {hazardOverlay && (
+              <div>
+                <div style={{ fontWeight: 700 }}>{hazardOverlay.legend.title}</div>
+                <div style={{ display: 'flex', gap: 3, marginTop: 3 }}>
+                  {hazardOverlay.legend.palette.map((c, i) => (
+                    <span key={i} style={{ width: 18, height: 7, borderRadius: 2, background: c }} />
+                  ))}
+                </div>
+                <div style={{ fontSize: 9.5, color: '#64748b', marginTop: 2 }}>
+                  {hazardOverlay.legend.rawMin} – {hazardOverlay.legend.rawMax} {hazardOverlay.legend.unit}
+                </div>
+              </div>
+            )}
+            {wildfireGeoJson && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ width: 10, height: 10, background: '#ea580c', borderRadius: 2, display: 'inline-block' }} />
+                <span>Wildfire Perimeters ({wildfireGeoJson.features.length})</span>
+              </div>
+            )}
+            {floodGeoJson && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ width: 10, height: 10, background: '#1d4ed8', borderRadius: 2, display: 'inline-block' }} />
+                <span>Flood Alert Polygons ({floodGeoJson.features.length})</span>
+              </div>
+            )}
           </div>
         )}
       </div>

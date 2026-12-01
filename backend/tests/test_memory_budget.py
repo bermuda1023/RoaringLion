@@ -1,0 +1,72 @@
+"""Render 512 MB RAM memory-budget verification for RoaringLion + embedded Exposure Eclipse."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+
+_PROBE_SCRIPT = """
+import gc, json, resource, sys
+from pathlib import Path
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+r_port = client.get("/api/exposure/portfolio", params={"statuses": "ALL"})
+assert r_port.status_code == 200
+assert r_port.json()["programmeCount"] >= 48
+
+r_ind = client.get("/api/exposure/industry", params={"segment": "BUNDLED"})
+assert r_ind.status_code == 200
+assert r_ind.json()["countyCount"] >= 1000
+
+r_hurr = client.get("/api/exposure/overlays/hurricanes", params={"minCategory": 1})
+assert r_hurr.status_code == 200
+assert r_hurr.json()["count"] >= 10
+
+for hazard in ("tornado", "hail"):
+    r_haz = client.get(f"/api/exposure/overlays/hazards/{hazard}")
+    assert r_haz.status_code == 200
+    assert len(r_haz.json()["grid"]) > 100
+
+r_push = client.post(
+    "/api/exposure/push-through-layers",
+    json={
+        "programmeId": "prog-farmers-us-27",
+        "mode": "PRESET",
+        "presetId": "preset-ian-2022",
+        "exposedFraction": 0.45,
+    },
+)
+assert r_push.status_code == 200
+
+gc.collect()
+raw_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+peak_mb = raw_peak / (1024 * 1024) if sys.platform == "darwin" else raw_peak / 1024.0
+steady_mb = peak_mb
+status_path = Path("/proc/self/status")
+if status_path.exists():
+    for line in status_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                steady_mb = int(parts[1]) / 1024.0
+print(json.dumps({"peakMb": round(peak_mb, 2), "steadyMb": round(steady_mb, 2)}))
+"""
+
+
+def test_peak_rss_stays_within_512mb_render_budget():
+    """Measure isolated backend worker RSS across Exposure Eclipse endpoints under Render's 512 MB cap."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _PROBE_SCRIPT],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    metrics = json.loads(proc.stdout.strip().splitlines()[-1])
+    peak_mb = float(metrics["peakMb"])
+    steady_mb = float(metrics["steadyMb"])
+    assert peak_mb < 400.0, f"Peak RSS {peak_mb:.1f} MB exceeded 400 MB Render budget"
+    assert steady_mb < 300.0, f"Steady RSS {steady_mb:.1f} MB exceeded 300 MB Render budget"
