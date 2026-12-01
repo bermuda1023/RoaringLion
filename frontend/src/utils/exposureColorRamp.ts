@@ -1,6 +1,6 @@
 /**
- * Color ramp helpers ported from ExposureEclipse (frontend/src/components/Map/colorRamp.ts).
- * Sequential ramp for unsigned metrics (TIV); diverging around 0 for signed metrics (YoY change).
+ * Color ramp helpers matching PerilVista / ExposureEclipse (frontend/src/components/Map/colorRamp.ts).
+ * Sequential PuBu ramp for unsigned metrics (TIV); diverging around 0 for signed metrics (YoY change).
  */
 
 export interface RampStop {
@@ -8,21 +8,31 @@ export interface RampStop {
   color: string;
 }
 
-const SEQ_COLORS = ['#74a9cf', '#3b9ab2', '#2b8cbe', '#d4a353', '#c96f32'] as const;
+export const PERILVISTA_SEQ_COLORS = [
+  '#f1eef6',
+  '#bdc9e1',
+  '#74a9cf',
+  '#2b8cbe',
+  '#045a8d',
+] as const;
 
-const DIVERGING_COLORS = [
+export const PERILVISTA_DIVERGING_COLORS = [
   '#b2182b',
   '#ef8a62',
   '#fddbc7',
-  '#e2e8f0',
+  '#f7f7f7',
   '#d1e5f0',
   '#67a9cf',
   '#2166ac',
 ] as const;
 
-export const NO_DATA_COLOR = '#64748b';
+export const NO_DATA_COLOR = '#dddddd';
+export const SELECTED_OUTLINE = '#1565c0';
 
-export function quantileStops(values: number[], colors: readonly string[] = SEQ_COLORS): RampStop[] {
+export function quantileStops(
+  values: number[],
+  colors: readonly string[] = PERILVISTA_SEQ_COLORS,
+): RampStop[] {
   const finite = values.filter((v) => Number.isFinite(v));
   if (finite.length === 0) return [];
   const sorted = [...finite].sort((a, b) => a - b);
@@ -44,9 +54,9 @@ export function divergingStops(values: number[]): RampStop[] {
   const abs = values.map(Math.abs).filter((v) => Number.isFinite(v));
   if (abs.length === 0) return [];
   const max = Math.max(...abs);
-  if (max === 0) return [{ value: 0, color: DIVERGING_COLORS[3]! }];
+  if (max === 0) return [{ value: 0, color: PERILVISTA_DIVERGING_COLORS[3]! }];
   const bounds = [-max, -max / 2, -max / 4, 0, max / 4, max / 2, max];
-  return bounds.map((value, i) => ({ value, color: DIVERGING_COLORS[i]! }));
+  return bounds.map((value, i) => ({ value, color: PERILVISTA_DIVERGING_COLORS[i]! }));
 }
 
 export function colorForValue(value: number | null | undefined, stops: RampStop[]): string {

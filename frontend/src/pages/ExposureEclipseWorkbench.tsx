@@ -462,7 +462,7 @@ export function ExposureEclipseWorkbench({
                 points={detail.geographies}
                 currency={detail.currency}
                 title={`${detail.cedentName} — Exposure Footprint`}
-                height={270}
+                height={380}
               />
             </div>
 
@@ -805,7 +805,7 @@ export function ExposureEclipseWorkbench({
                     points={portfolioQ.data.mapFeatures}
                     currency={portfolioQ.data.currency}
                     title="Portfolio Exposure Map (Across Book)"
-                    height={300}
+                    height={420}
                   />
                 </div>
 

@@ -21,7 +21,7 @@ describe('exposureColorRamp (ported from ExposureEclipse)', () => {
     }
     expect(colorForValue(100, stops)).toBe(stops[0].color);
     expect(colorForValue(5000, stops)).toBe(stops[4].color);
-    expect(colorForValue(null, stops)).toBe('#64748b');
+    expect(colorForValue(null, stops)).toBe('#dddddd');
   });
 
   it('builds symmetric diverging stops around zero for YoY metrics', () => {
@@ -67,7 +67,7 @@ describe('ExposureMap', () => {
     );
     expect(screen.getByText(/Farmers Group — Deal Exposure Map \(2 zones\)/)).toBeTruthy();
     expect(screen.getByRole('img', { name: 'Farmers Group — Deal Exposure Map' })).toBeTruthy();
-    expect(screen.getByText(/TIV Scale \(USD\):/)).toBeTruthy();
+    expect(screen.getByText(/TIV Scale \(USD\)/)).toBeTruthy();
   });
 });
 

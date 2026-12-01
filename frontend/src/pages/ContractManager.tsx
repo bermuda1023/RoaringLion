@@ -1642,7 +1642,7 @@ export function ContractManager({
                           points={d.exposureLink.geographies}
                           currency={d.exposureLink.currency ?? d.contract.currency}
                           title={`${d.contract.cedentName} — Deal Exposure Map`}
-                          height={210}
+                          height={300}
                         />
                       </div>
                     )}
