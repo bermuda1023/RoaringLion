@@ -108,9 +108,21 @@ export function App() {
     if (raw === 'ilw') return 'cms';
     return raw in PAGE_INFO ? (raw as TabKey) : 'dag';
   });
+  const [lastMainTab, setLastMainTab] = useState<TabKey>(() => (tab === 'exposure' ? 'dag' : tab));
   const setTab = (next: TabKey) => {
+    if (tab !== 'exposure') setLastMainTab(tab);
     setTabState(next);
     window.history.replaceState(null, '', `#${next}`);
+  };
+  const [navCollapsed, setNavCollapsedState] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.localStorage?.getItem('kraken-nav-collapsed') === '1',
+  );
+  const setNavCollapsed = (update: (prev: boolean) => boolean) => {
+    setNavCollapsedState((prev) => {
+      const next = update(prev);
+      window.localStorage?.setItem('kraken-nav-collapsed', next ? '1' : '0');
+      return next;
+    });
   };
   const [selectedProgId, setSelectedProgId] = useState<string>('prog-farmers-us-27');
   const [portfolioView, setPortfolioView] = useState<ViewOfRisk>('ADJUSTED');
@@ -178,15 +190,44 @@ export function App() {
   const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'dag', 'exposure'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
 
+  // Exposure swaps out the Kraken menu entirely: its own rail takes the sidebar slot and
+  // the map gets the full viewport. "Back to main menu" returns to the last page.
+  if (tab === 'exposure') {
+    return (
+      <ExposureEclipseWorkbench
+        embedded
+        programmes={programmesQ.data ?? []}
+        selectedProgId={selectedProgId}
+        onSelectProgramme={setSelectedProgId}
+        onNavigateTab={(next) => setTab(next)}
+        onOpenStructure={(id) => {
+          setSelectedProgId(id);
+          setTab('dag');
+        }}
+        onBackToMenu={() => setTab(lastMainTab)}
+      />
+    );
+  }
+
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
+    <div className={`app-shell ${navCollapsed ? 'nav-collapsed' : ''}`}>
+      <aside className="sidebar" data-testid="kraken-sidebar">
         <div className="brand">
           <div className="brand-mark">K</div>
-          <div>
+          <div className="brand-text">
             <div className="brand-name">Kraken</div>
             <div className="brand-sub">Catastrophe reinsurance desk</div>
           </div>
+          <button
+            type="button"
+            className="nav-collapse-btn"
+            onClick={() => setNavCollapsed((v) => !v)}
+            aria-label={navCollapsed ? 'Show menu' : 'Hide menu'}
+            title={navCollapsed ? 'Show menu' : 'Hide menu'}
+            data-testid="kraken-nav-toggle"
+          >
+            {navCollapsed ? '▶' : '◀'}
+          </button>
         </div>
         <nav aria-label="Primary navigation" style={{ display: 'contents' }}>
           {NAV_GROUPS.map((g) => (
@@ -198,9 +239,10 @@ export function App() {
                   className={`nav-item ${tab === item.key ? 'active' : ''}`}
                   onClick={() => setTab(item.key)}
                   aria-current={tab === item.key ? 'page' : undefined}
+                  title={navCollapsed ? item.label : undefined}
                 >
                   <NavIcon name={item.icon} />
-                  {item.label}
+                  <span className="nav-label">{item.label}</span>
                 </button>
               ))}
             </div>
@@ -209,9 +251,11 @@ export function App() {
         <div className="sidebar-footer">
           <div>
             <span className={`status-dot ${healthQ.isPending ? 'pending' : apiUp ? 'ok' : 'down'}`} />
-            {healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline'}
+            <span className="nav-label">
+              {healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline'}
+            </span>
           </div>
-          <div>Simulation &amp; portfolio engine</div>
+          <div className="nav-label">Simulation &amp; portfolio engine</div>
         </div>
       </aside>
 
@@ -255,19 +299,6 @@ export function App() {
             FastAPI + Rust backend via the root <code>Dockerfile</code> (e.g. Render/Railway/Fly.io) and set{' '}
             <code>VITE_API_BASE_URL</code> in Vercel Project Settings, then redeploy.
           </div>
-        )}
-        {tab === 'exposure' && (
-          <ExposureEclipseWorkbench
-            embedded
-            programmes={programmesQ.data ?? []}
-            selectedProgId={selectedProgId}
-            onSelectProgramme={setSelectedProgId}
-            onNavigateTab={(next) => setTab(next)}
-            onOpenStructure={(id) => {
-              setSelectedProgId(id);
-              setTab('dag');
-            }}
-          />
         )}
         {tab === 'cms' && (
           <ContractManager

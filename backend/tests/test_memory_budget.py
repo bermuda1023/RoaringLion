@@ -31,6 +31,19 @@ for hazard in ("tornado", "hail"):
     assert r_haz.status_code == 200
     assert len(r_haz.json()["grid"]) > 100
 
+r_impact = client.post(
+    "/api/exposure/hurricanes/impact",
+    json={"stormId": "AL092022", "scope": "portfolio", "statuses": ["ALL"]},
+)
+assert r_impact.status_code == 200
+assert r_impact.json()["summary"]["countiesImpacted"] > 5
+
+r_stress = client.post(
+    "/api/exposure/portfolio/stress-test",
+    json={"statuses": ["ALL"], "eventKind": "HURRICANE", "stormId": "AL122005"},
+)
+assert r_stress.status_code == 200
+
 r_push = client.post(
     "/api/exposure/push-through-layers",
     json={
