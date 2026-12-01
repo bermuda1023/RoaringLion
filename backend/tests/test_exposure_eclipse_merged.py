@@ -381,3 +381,38 @@ def test_regression_ilw_attaches_on_industry_index_units():
     assert layers_by_type["ILW_OPTION"].ceded_loss_m == 25.0
     assert layers_by_type["ILW_OPTION"].exhausted is True
 
+    # Regression: pure ILW draft whose graph has NO ILW_OPTION node must still use industry-index TIV & ILW trigger units
+    ilw_contract = CONTRACT_STORE.get_contract("prog-ilw-fl-wind-27")
+    assert ilw_contract is not None
+    ilw_draft = ilw_contract.model_copy(deep=True)
+    ilw_draft.graph.nodes = [n for n in ilw_draft.graph.nodes if n.node_type != NodeType.ILW_OPTION]
+    draft_res = push_exposure_through_layers(
+        PushExposureRequest(
+            programme_id=ilw_draft.programme_id,
+            mode="PRESET",
+            preset_id="preset-ian-2022",
+            exposed_fraction=0.45,
+            include_sweep=False,
+            run_roaring_lion_trace=False,
+        ),
+        ilw_draft,
+        LINEAGE,
+    )
+    assert draft_res.ground_up_loss_m >= 40_000.0
+    assert draft_res.scenarios[0].layers[0].layer_type == "ILW_OPTION"
+    assert draft_res.scenarios[0].layers[0].ceded_loss_m == 25.0
+    assert draft_res.scenarios[0].layers[0].exhausted is True
+
+    draft_below = push_exposure_through_layers(
+        PushExposureRequest(
+            programme_id=ilw_draft.programme_id,
+            mode="DIRECT_LOSS",
+            gross_loss_m=20_000.0,
+            include_sweep=False,
+            run_roaring_lion_trace=False,
+        ),
+        ilw_draft,
+        LINEAGE,
+    )
+    assert draft_below.scenarios[0].layers[0].ceded_loss_m == 0.0
+

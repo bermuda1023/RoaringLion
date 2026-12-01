@@ -290,6 +290,14 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
 
     # Fallback if contract has no graph layer nodes yet (e.g. blank draft)
     if not terms and _to_float(contract.limit, 0.0) > 0:
+        fallback_is_ilw = (
+            contract.structure.value == "ILW"
+            or contract.instrument.value == "INDUSTRY_INDEX"
+        )
+        ilw_spec = contract.ilw_spec or {}
+        trigger_type = str(ilw_spec.get("triggerType") or "BINARY") if fallback_is_ilw else None
+        ex_raw = ilw_spec.get("exhaustionBn") if fallback_is_ilw else None
+        exhaustion_bn = _to_float(ex_raw, 0.0) if ex_raw not in (None, "") else None
         terms.append(
             LayerTerms(
                 deductible=max(0.0, _to_float(contract.attachment, 0.0)),
@@ -298,7 +306,10 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                 name=contract.programme_name,
                 layer_id=f"lyr-{contract.programme_id}",
                 layer_code="L1",
-                layer_type=contract.structure.value,
+                layer_type=NodeType.ILW_OPTION.value if fallback_is_ilw else contract.structure.value,
+                is_ilw=fallback_is_ilw,
+                ilw_trigger_type=trigger_type,
+                ilw_exhaustion_bn=exhaustion_bn,
             )
         )
     return terms

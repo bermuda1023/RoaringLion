@@ -177,7 +177,10 @@ def push_exposure_through_layers(
     # (both UNL XOL layers and ILW layers), keep scoped_tiv_m on client TIV and pass
     # industry_tiv separately so ordinary OCC_XL/AGG_XL layers never see industry-scale loss.
     has_ilw_layer = any(l.is_ilw for l in layer_terms)
-    is_pure_ilw = bool(layer_terms) and all(l.is_ilw for l in layer_terms)
+    is_pure_ilw = (
+        (bool(layer_terms) and all(l.is_ilw for l in layer_terms))
+        or (not layer_terms and (contract.structure.value == "ILW" or contract.instrument.value == "INDUSTRY_INDEX"))
+    )
     industry_tiv_m: float | None = None
     if is_pure_ilw:
         scoped_tiv_m = industry_index_tiv_m_for_ilw(contract)
