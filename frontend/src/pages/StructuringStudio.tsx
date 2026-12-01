@@ -92,10 +92,16 @@ export function StructuringStudio({
   const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
   const draftRef = useRef(draftGraph);
   const dirtyRef = useRef(dirty);
-  const saveGeneration = useRef(0);
   const seenProgrammeId = useRef(selectedProg.programmeId);
+  const activeProgrammeRef = useRef(selectedProg.programmeId);
+  const flightRef = useRef<{
+    running: boolean;
+    generation: number;
+    queued: { programmeId: string; graph: GraphSpec } | null;
+  }>({ running: false, generation: 0, queued: null });
   draftRef.current = draftGraph;
   dirtyRef.current = dirty;
+  activeProgrammeRef.current = selectedProg.programmeId;
 
   useEffect(() => {
     setSelectedNodeId(null);
@@ -106,6 +112,12 @@ export function StructuringStudio({
   useEffect(() => {
     const switched = seenProgrammeId.current !== selectedProg.programmeId;
     seenProgrammeId.current = selectedProg.programmeId;
+    if (switched) {
+      // The in-flight PUT keeps the programme it started with. Drop any coalesced retry
+      // so the new programme's draft is never written onto the previous one.
+      flightRef.current.queued = null;
+      flightRef.current.generation += 1;
+    }
     // A delete save's refetch must not wipe edits made while that save was in flight.
     if (!switched && dirtyRef.current) return;
     draftRef.current = selectedProg.graph;
@@ -163,32 +175,53 @@ export function StructuringStudio({
 
   const graphSnapshot = (graph: GraphSpec) => JSON.stringify({ nodes: graph.nodes, edges: graph.edges });
 
-  const persistGraph = (graph: GraphSpec) => {
-    const generation = ++saveGeneration.current;
-    setGraphSavePending((count) => count + 1);
+  const settleSave = (programmeId: string, graph: GraphSpec, generation: number, error: Error | null) => {
+    const flight = flightRef.current;
+    const queued = flight.queued;
+    flight.queued = null;
+    if (queued && queued.programmeId === activeProgrammeRef.current) {
+      // One follow-up for the latest graph of the programme now on screen. It uses the
+      // generation already assigned when that graph was queued, so it does not invalidate itself.
+      startSave(queued.programmeId, queued.graph, flight.generation);
+      return;
+    }
+    flight.running = false;
+    setGraphSavePending(0);
+    if (programmeId !== activeProgrammeRef.current || generation !== flight.generation) return;
+    if (error) {
+      setGraphSaveError(error);
+      return;
+    }
+    if (graphSnapshot(draftRef.current) === graphSnapshot(graph)) {
+      dirtyRef.current = false;
+      setDirty(false);
+    }
+    refreshAfterGraphSave();
+  };
+
+  const startSave = (programmeId: string, graph: GraphSpec, generation: number) => {
+    flightRef.current.running = true;
+    setGraphSavePending(1);
     setGraphSaveError(null);
     void api
-      .updateGraph(selectedProg.programmeId, cleanGraphForSave(graph))
+      .updateGraph(programmeId, cleanGraphForSave(graph))
       .then(() => {
-        if (generation !== saveGeneration.current) {
-          // An older PUT can land after a delete and put the node back. Write the current draft last.
-          persistGraph(draftRef.current);
-          return;
-        }
-        if (graphSnapshot(draftRef.current) === graphSnapshot(graph)) {
-          dirtyRef.current = false;
-          setDirty(false);
-        }
-        refreshAfterGraphSave();
+        settleSave(programmeId, graph, generation, null);
       })
       .catch((err: unknown) => {
-        if (generation === saveGeneration.current) {
-          setGraphSaveError(err instanceof Error ? err : new Error(String(err)));
-        }
-      })
-      .finally(() => {
-        setGraphSavePending((count) => count - 1);
+        settleSave(programmeId, graph, generation, err instanceof Error ? err : new Error(String(err)));
       });
+  };
+
+  const persistGraph = (graph: GraphSpec) => {
+    const programmeId = activeProgrammeRef.current;
+    const flight = flightRef.current;
+    flight.generation += 1;
+    if (flight.running) {
+      flight.queued = { programmeId, graph };
+      return;
+    }
+    startSave(programmeId, graph, flight.generation);
   };
 
   const upliftMut = useMutation({

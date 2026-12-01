@@ -216,13 +216,61 @@ describe('StructuringStudio node delete', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save & Re-Price DAG' }));
     fireEvent.click(screen.getAllByText('YELT Output (Agg XL)')[0]);
     fireEvent.click(screen.getByRole('button', { name: 'Delete Node' }));
-    expect(pending).toHaveLength(2);
-    pending[1]();
+    expect(updateGraph).toHaveBeenCalledTimes(1);
     pending[0]();
 
-    await waitFor(() => expect(updateGraph).toHaveBeenCalledTimes(3));
-    const last = updateGraph.mock.calls[2][1] as SavedGraph;
+    await waitFor(() => expect(updateGraph).toHaveBeenCalledTimes(2));
+    pending[1]();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save & Re-Price DAG' })).toBeTruthy());
+    await Promise.resolve();
+    expect(updateGraph).toHaveBeenCalledTimes(2);
+    const last = updateGraph.mock.calls[1][1] as SavedGraph;
     expect(last.nodes.map((n) => n.nodeId)).toEqual(['lyr-agg-1']);
     expect(last.edges).toEqual([]);
+    expect(updateGraph.mock.calls[0][0]).toBe('prog-farmers-us-27');
+    expect(updateGraph.mock.calls[1][0]).toBe('prog-farmers-us-27');
+  });
+
+  it('does not write the current draft onto the previous programme when a save is in flight', async () => {
+    let resolveSave: () => void = () => {};
+    updateGraph.mockImplementation(
+      (_id, graph) =>
+        new Promise((resolve) => {
+          resolveSave = () => resolve({ graph });
+        }),
+    );
+    const other = {
+      ...programme,
+      programmeId: 'prog-other',
+      programmeName: 'Other Tower',
+      graph: {
+        ...programme.graph,
+        graphId: 'grp-other',
+        version: 1,
+        nodes: [{ nodeId: 'lyr-other', nodeType: 'OCC_XL', label: 'Other Layer', params: { layerCode: 'L1' }, position: { x: 0, y: 0 } }],
+        edges: [],
+      },
+    } as ProgrammeDeal;
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <StructuringStudio selectedProg={programme} onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save & Re-Price DAG' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Save & Re-Price DAG' }));
+    rerender(
+      <QueryClientProvider client={qc}>
+        <StructuringStudio selectedProg={other} onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+    resolveSave();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save & Re-Price DAG' })).toBeTruthy());
+    await Promise.resolve();
+    expect(updateGraph).toHaveBeenCalledTimes(1);
+    expect(updateGraph.mock.calls[0][0]).toBe('prog-farmers-us-27');
+    const saved = updateGraph.mock.calls[0][1] as SavedGraph;
+    expect(saved.nodes.some((n) => n.nodeId === 'lyr-other')).toBe(false);
   });
 });
