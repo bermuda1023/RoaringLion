@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import {
@@ -9,10 +8,11 @@ import {
   type ExposureMapPoint,
   type HazardOverlayData,
   type HurricaneOverlayStorm,
+  type ReconOverlayData,
 } from '../components/ExposureMap';
 import { ProgrammeBreadcrumb, type WorkflowTab } from '../components/ProgrammeBreadcrumb';
 import '../styles/exposure-eclipse.css';
-import type { ProgrammeDeal, ViewOfRisk } from '../types/contracts';
+import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 
 interface ExposureGeoRow extends ExposureMapPoint {
@@ -85,6 +85,10 @@ interface PushExposureResponse {
   curveSetId: string;
   curveSetLabel: string;
   regionPerilsEvaluated: string[];
+  eventPeril?: string | null;
+  eventRegions?: string[];
+  eventRegionPerils?: string[];
+  filteredOutLayerCount?: number;
   totalTivM: number;
   exposedTivM: number;
   exposedFraction: number;
@@ -111,6 +115,9 @@ interface PushExposureResponse {
       lossToLayerM: number;
       cededLossM: number;
       exhausted: boolean;
+      filteredOut?: boolean;
+      filterReason?: string | null;
+      upstreamFilters?: string[];
     }[];
   }[];
   payoutSweep: {
@@ -202,10 +209,46 @@ interface IndustryExposureResponse {
 }
 
 interface HurricaneListResponse {
+  live?: boolean;
   count: number;
+  matchedTotal?: number;
+  catalogTotal?: number;
   storms: HurricaneOverlayStorm[];
   source: string;
 }
+
+const EVENT_PERIL_OPTIONS: { code: string; label: string }[] = [
+  { code: 'WS', label: 'WS · Hurricane / Windstorm' },
+  { code: 'EQ', label: 'EQ · Earthquake' },
+  { code: 'WF', label: 'WF · Wildfire' },
+  { code: 'FL', label: 'FL · Flood' },
+  { code: 'CS', label: 'CS · Convective Storm' },
+  { code: 'CY', label: 'CY · Cyber' },
+];
+
+const EVENT_REGION_OPTIONS: { code: string; label: string }[] = [
+  { code: 'US-FL', label: 'US-FL · Florida' },
+  { code: 'US-TX', label: 'US-TX · Texas / Gulf' },
+  { code: 'US-SE', label: 'US-SE · US Southeast' },
+  { code: 'US-NE', label: 'US-NE · US Northeast' },
+  { code: 'US-CA', label: 'US-CA · California' },
+  { code: 'US-PNW', label: 'US-PNW · Pacific NW' },
+  { code: 'US-MW', label: 'US-MW · US Midwest' },
+  { code: 'EU-DE', label: 'EU-DE · Europe' },
+  { code: 'JP-TY', label: 'JP-TY · Japan Wind' },
+  { code: 'JP-KANTO', label: 'JP-KANTO · Japan Kanto' },
+  { code: 'AU-QLD', label: 'AU-QLD · Australia QLD' },
+  { code: 'GL-CY', label: 'GL-CY · Global' },
+];
+
+const WIND_GEN_HUBS: { label: string; lat: number; lon: number; heading: number }[] = [
+  { label: 'Miami, FL', lat: 25.76, lon: -80.19, heading: 305 },
+  { label: 'Tampa Bay, FL', lat: 27.77, lon: -82.64, heading: 40 },
+  { label: 'Houston / Galveston, TX', lat: 29.30, lon: -94.80, heading: 340 },
+  { label: 'New Orleans, LA', lat: 29.95, lon: -90.07, heading: 350 },
+  { label: 'Charleston, SC', lat: 32.78, lon: -79.93, heading: 325 },
+  { label: 'Long Island, NY', lat: 40.65, lon: -73.50, heading: 15 },
+];
 
 interface WildfireOverlayResponse {
   live: boolean;
@@ -226,64 +269,6 @@ interface FloodOverlayResponse {
 }
 
 const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF', 'CY'];
-
-function PayoutSweepChart({ sweep, currency }: { sweep: PushExposureResponse['payoutSweep']; currency: string }) {
-  const ref = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!ref.current || !sweep.length) return;
-    const chart = echarts.init(ref.current);
-    chart.setOption({
-      backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis' },
-      legend: { top: 2, textStyle: { color: '#475569', fontSize: 11 } },
-      grid: { left: 54, right: 18, top: 30, bottom: 30 },
-      xAxis: {
-        type: 'category',
-        data: sweep.map((s) => `${((s.damageRatio ?? 0) * 100).toFixed(1)}%`),
-        axisLabel: { color: '#475569', fontSize: 10 },
-        name: 'Damage Ratio',
-        nameLocation: 'middle',
-        nameGap: 20,
-        nameTextStyle: { color: '#64748b', fontSize: 10 },
-      },
-      yAxis: {
-        type: 'value',
-        axisLabel: { color: '#475569', fontSize: 10, formatter: (v: number) => `${v}M` },
-        splitLine: { lineStyle: { color: '#e2e8f0' } },
-        name: `${currency} ($M)`,
-        nameTextStyle: { color: '#64748b', fontSize: 10 },
-      },
-      series: [
-        {
-          name: 'Ceded Loss (Our Share)',
-          type: 'line',
-          smooth: true,
-          data: sweep.map((s) => s.totalCededM),
-          lineStyle: { color: '#173762', width: 2.5 },
-          itemStyle: { color: '#173762' },
-          areaStyle: { color: 'rgba(23, 55, 98, 0.14)' },
-        },
-        {
-          name: 'Ground-Up Loss',
-          type: 'line',
-          smooth: true,
-          data: sweep.map((s) => s.groundUpLossM),
-          lineStyle: { color: '#d97706', width: 1.6, type: 'dashed' },
-          itemStyle: { color: '#d97706' },
-        },
-      ],
-    });
-    const onResize = () => chart.resize();
-    window.addEventListener('resize', onResize);
-    return () => {
-      window.removeEventListener('resize', onResize);
-      chart.dispose();
-    };
-  }, [sweep, currency]);
-
-  return <div ref={ref} style={{ width: '100%', height: 210 }} />;
-}
 
 function statusBadgeClass(status: string): string {
   const s = status.toUpperCase();
@@ -378,23 +363,34 @@ export function ExposureEclipseWorkbench({
   const [yoyMode, setYoyMode] = useState(false);
   const [selectedGeo, setSelectedGeo] = useState<ExposureMapPoint | null>(null);
 
-  // Overlays: Hurricanes, Hazard (Tornado/Hail), Live Wildfire, Live Flood
+  // Overlays: HURDAT2 Hurricanes, Parametric Wind Field Generator, Live Hurricane Hunters (Recon), Hazard (Tornado/Hail), Live Wildfire, Live Flood
   const [hurrEnabled, setHurrEnabled] = useState(false);
   const [hurrMinCat, setHurrMinCat] = useState(1);
+  const [hurrSearch, setHurrSearch] = useState('');
+  const [hurrStateFilter, setHurrStateFilter] = useState('');
   const [selectedStormId, setSelectedStormId] = useState<string>('AL092022'); // Ian default
+  const [generatedStorm, setGeneratedStorm] = useState<HurricaneOverlayStorm | null>(null);
+  const [windGenOpen, setWindGenOpen] = useState(false);
+  const [windGenName, setWindGenName] = useState('MIAMI CAT 4');
+  const [windGenHubIdx, setWindGenHubIdx] = useState(0);
+  const [windGenPeakKt, setWindGenPeakKt] = useState(130);
+  const [windGenRmaxNm, setWindGenRmaxNm] = useState(20);
+  const [windGenHollandB, setWindGenHollandB] = useState(1.4);
+  const [reconEnabled, setReconEnabled] = useState(false);
   const [activeHazard, setActiveHazard] = useState<'tornado' | 'hail' | null>(null);
   const [wildfireEnabled, setWildfireEnabled] = useState(false);
   const [floodEnabled, setFloodEnabled] = useState(false);
   const [floodMinSeverity, setFloodMinSeverity] = useState<'Minor' | 'Moderate' | 'Severe'>('Minor');
 
-  // Deterministic push-through-layers controls
+  // Simplified deterministic push-through-layers state (Event -> Loss Type Tag -> Push)
   const [mode, setMode] = useState<'PRESET' | 'WIND_CURVE' | 'DAMAGE_RATIO' | 'DIRECT_LOSS'>('PRESET');
   const [presetId, setPresetId] = useState<string>('');
   const [windMph, setWindMph] = useState<number>(145);
   const [damageRatioPct, setDamageRatioPct] = useState<number>(4.5);
   const [directLossM, setDirectLossM] = useState<number>(120);
   const [exposedFractionPct, setExposedFractionPct] = useState<number>(45);
-  const [riskView, setRiskView] = useState<ViewOfRisk>('ADJUSTED');
+  const [eventPeril, setEventPeril] = useState<string>('WS');
+  const [eventRegion, setEventRegion] = useState<string>('US-FL');
   const [vendor, setVendor] = useState<string>('RMS');
 
   // Portfolio slice-and-dice filters (multi-select across ALL RoaringLion statuses, perils, regions, offices, cedents)
@@ -439,9 +435,44 @@ export function ExposureEclipseWorkbench({
   });
 
   const hurricanesQ = useQuery({
-    queryKey: ['exposureHurricanes', hurrMinCat],
-    queryFn: () => fetchJson<HurricaneListResponse>(`/api/exposure/overlays/hurricanes?minCategory=${hurrMinCat}`),
+    queryKey: ['exposureHurricanes', hurrMinCat, hurrSearch, hurrStateFilter],
+    queryFn: () => {
+      const qs = new URLSearchParams();
+      qs.set('minCategory', String(hurrMinCat));
+      qs.set('limit', '80');
+      if (hurrSearch.trim()) qs.set('search', hurrSearch.trim());
+      if (hurrStateFilter) qs.set('landfallStates', hurrStateFilter);
+      return fetchJson<HurricaneListResponse>(`/api/exposure/overlays/hurricanes?${qs.toString()}`);
+    },
     enabled: hurrEnabled,
+  });
+
+  const reconQ = useQuery({
+    queryKey: ['exposureRecon'],
+    queryFn: () => fetchJson<ReconOverlayData>('/api/exposure/overlays/recon'),
+    enabled: reconEnabled,
+    refetchInterval: reconEnabled ? 30_000 : false,
+  });
+
+  const generateWindFieldMut = useMutation({
+    mutationFn: async () => {
+      const hub = WIND_GEN_HUBS[windGenHubIdx] ?? WIND_GEN_HUBS[0];
+      return postJson<HurricaneOverlayStorm>('/api/exposure/overlays/wind-field/generate', {
+        name: windGenName.trim() || 'CUSTOM STORM',
+        landfallLat: hub.lat,
+        landfallLon: hub.lon,
+        headingDeg: hub.heading,
+        forwardSpeedKt: 12,
+        peakWindKt: windGenPeakKt,
+        rmaxNm: windGenRmaxNm,
+        hollandB: windGenHollandB,
+      });
+    },
+    onSuccess: (storm) => {
+      setGeneratedStorm(storm);
+      setHurrEnabled(true);
+      setWindGenOpen(false);
+    },
   });
 
   const hazardQ = useQuery({
@@ -490,6 +521,11 @@ export function ExposureEclipseWorkbench({
     if (resolvedPreset && resolvedPreset.presetId !== presetId) {
       setPresetId(resolvedPreset.presetId);
       setExposedFractionPct(Math.round(resolvedPreset.exposedFraction * 100));
+      setEventPeril(resolvedPreset.peril || 'WS');
+      const firstRp = resolvedPreset.regionPerils[0];
+      if (firstRp && firstRp.includes('-')) {
+        setEventRegion(firstRp.split('-').slice(0, -1).join('-'));
+      }
     }
   }, [resolvedPreset, presetId]);
 
@@ -498,6 +534,9 @@ export function ExposureEclipseWorkbench({
       programmeId?: string;
       mode?: 'PRESET' | 'WIND_CURVE' | 'DAMAGE_RATIO' | 'DIRECT_LOSS';
       presetId?: string;
+      eventName?: string;
+      eventPeril?: string;
+      eventRegions?: string[];
       windMph?: number;
       damageRatio?: number;
       grossLossM?: number;
@@ -508,16 +547,23 @@ export function ExposureEclipseWorkbench({
       const targetMode = overrides?.mode ?? mode;
       const targetPresetId = overrides?.presetId ?? resolvedPreset?.presetId;
       const targetFraction = overrides?.exposedFraction ?? exposedFractionPct / 100;
+      const targetPeril = overrides?.eventPeril ?? eventPeril;
+      const targetRegions = overrides?.eventRegions ?? (eventRegion ? [eventRegion] : []);
       const data = await postJson<PushExposureResponse>('/api/exposure/push-through-layers', {
         programmeId: targetProgId,
         mode: targetMode,
         presetId: targetMode === 'PRESET' ? targetPresetId || undefined : undefined,
+        eventName: overrides?.eventName,
+        eventPeril: targetPeril || undefined,
+        eventRegions: targetRegions.length ? targetRegions : undefined,
+        eventRegionPerils:
+          targetPeril && targetRegions.length ? targetRegions.map((r) => `${r}-${targetPeril}`) : undefined,
         windMph: targetMode === 'WIND_CURVE' ? (overrides?.windMph ?? windMph) : undefined,
         damageRatio: targetMode === 'DAMAGE_RATIO' ? (overrides?.damageRatio ?? damageRatioPct / 100) : undefined,
         grossLossM: targetMode === 'DIRECT_LOSS' ? (overrides?.grossLossM ?? directLossM) : undefined,
         exposedFraction: targetFraction,
-        view: riskView,
-        includeSweep: true,
+        view: 'ADJUSTED',
+        includeSweep: false,
         runRoaringLionTrace: true,
       });
       return { seq, data };
@@ -545,15 +591,20 @@ export function ExposureEclipseWorkbench({
     },
   });
 
-  // Auto-run deterministic push when switching client in deal view, keeping exposedFraction synced with UI
+  // Auto-run deterministic push when switching client in deal view, keeping exposedFraction & loss tag synced with UI
   useEffect(() => {
     if (subView === 'deal' && selectedProgId && detailQ.data?.programmeId === selectedProgId && resolvedPreset) {
       const presetChanged = resolvedPreset.presetId !== presetId;
       const effectiveFraction = presetChanged ? resolvedPreset.exposedFraction : exposedFractionPct / 100;
+      const firstRp = resolvedPreset.regionPerils[0];
+      const presetRegion = firstRp && firstRp.includes('-') ? firstRp.split('-').slice(0, -1).join('-') : eventRegion;
       pushMut.mutate({
         programmeId: selectedProgId,
         mode: 'PRESET',
         presetId: resolvedPreset.presetId,
+        eventName: resolvedPreset.name,
+        eventPeril: resolvedPreset.peril || 'WS',
+        eventRegions: presetRegion ? [presetRegion] : [],
         exposedFraction: effectiveFraction,
       });
     }
@@ -564,10 +615,32 @@ export function ExposureEclipseWorkbench({
   const pushRes = pushResult?.programmeId === selectedProgId ? pushResult : null;
   const primaryScenario = pushRes?.scenarios?.[0];
 
-  const selectedStorm: HurricaneOverlayStorm | null = useMemo(() => {
-    if (!hurrEnabled || !hurricanesQ.data?.storms?.length) return null;
+  const baseSelectedStorm: HurricaneOverlayStorm | null = useMemo(() => {
+    if (!hurrEnabled) return null;
+    if (generatedStorm) return generatedStorm;
+    if (!hurricanesQ.data?.storms?.length) return null;
     return hurricanesQ.data.storms.find((s) => s.stormId === selectedStormId) ?? hurricanesQ.data.storms[0] ?? null;
-  }, [hurrEnabled, hurricanesQ.data, selectedStormId]);
+  }, [hurrEnabled, generatedStorm, hurricanesQ.data, selectedStormId]);
+
+  const needsOnDemandSwath = Boolean(
+    baseSelectedStorm &&
+      !baseSelectedStorm.synthetic &&
+      (baseSelectedStorm.windSwaths?.features?.length ?? 0) === 0,
+  );
+  const onDemandSwathQ = useQuery({
+    queryKey: ['exposureHurricaneSwath', baseSelectedStorm?.stormId],
+    queryFn: () =>
+      fetchJson<HurricaneOverlayStorm>(`/api/exposure/overlays/hurricanes/${baseSelectedStorm!.stormId}/wind-field`),
+    enabled: needsOnDemandSwath,
+  });
+
+  const selectedStorm: HurricaneOverlayStorm | null = useMemo(() => {
+    if (!baseSelectedStorm) return null;
+    if (needsOnDemandSwath && onDemandSwathQ.data?.stormId === baseSelectedStorm.stormId) {
+      return onDemandSwathQ.data;
+    }
+    return baseSelectedStorm;
+  }, [baseSelectedStorm, needsOnDemandSwath, onDemandSwathQ.data]);
 
   // Available perils for PerilSelector
   const availablePerils = useMemo(() => {
@@ -629,6 +702,11 @@ export function ExposureEclipseWorkbench({
         exposedFraction: Number(frac.toFixed(4)),
         windMph: selectedStorm.peakWindMph,
         presetId: selectedStorm.presetId,
+        eventPeril: 'WS',
+        eventRegion:
+          selectedStorm.regionPerils[0]?.includes('-')
+            ? selectedStorm.regionPerils[0].split('-').slice(0, -1).join('-')
+            : `US-${selectedStorm.landfallState || 'FL'}`,
       };
     }
     if (wildfireEnabled && wildfireQ.data) {
@@ -642,6 +720,7 @@ export function ExposureEclipseWorkbench({
       const hasOverlap = matchedTiv > 0;
       const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.28) : 0;
       const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
+      const topWfState = wildfireQ.data.affectedStates[0]?.state?.toUpperCase() || 'CA';
       return {
         kind: 'WILDFIRE' as const,
         hasOverlap,
@@ -649,6 +728,8 @@ export function ExposureEclipseWorkbench({
         exposedTivM: Math.round(exposedTivM),
         exposedFraction: Number(frac.toFixed(4)),
         damageRatio: 0.045,
+        eventPeril: 'WF',
+        eventRegion: `US-${topWfState}`,
       };
     }
     if (floodEnabled && floodQ.data) {
@@ -666,6 +747,7 @@ export function ExposureEclipseWorkbench({
       const hasOverlap = matchedTiv > 0;
       const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.22) : 0;
       const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
+      const firstAlertRegion = [...alertStates][0] || 'US-FL';
       return {
         kind: 'FLOOD' as const,
         hasOverlap,
@@ -673,10 +755,20 @@ export function ExposureEclipseWorkbench({
         exposedTivM: Math.round(exposedTivM),
         exposedFraction: Number(frac.toFixed(4)),
         damageRatio: 0.03,
+        eventPeril: 'FL',
+        eventRegion: firstAlertRegion,
       };
     }
     return null;
   }, [detail, subView, industryActive, selectedStorm, wildfireEnabled, wildfireQ.data, floodEnabled, floodQ.data, floodMinSeverity]);
+
+  // Auto-populate the editable event loss-type tag (Peril + Region) when an active map overlay changes
+  useEffect(() => {
+    if (activeOverlayImpact) {
+      setEventPeril(activeOverlayImpact.eventPeril);
+      setEventRegion(activeOverlayImpact.eventRegion);
+    }
+  }, [activeOverlayImpact?.kind, activeOverlayImpact?.eventPeril, activeOverlayImpact?.eventRegion]);
 
   const handlePushOverlayThroughLayers = () => {
     if (!activeOverlayImpact || !activeOverlayImpact.hasOverlap || !detail) return;
@@ -684,12 +776,17 @@ export function ExposureEclipseWorkbench({
     setDrawerTab('layers');
     const pct = Math.max(1, Math.round(activeOverlayImpact.exposedFraction * 100));
     setExposedFractionPct(pct);
+    setEventPeril(activeOverlayImpact.eventPeril);
+    setEventRegion(activeOverlayImpact.eventRegion);
     if (activeOverlayImpact.kind === 'HURRICANE') {
       setMode('WIND_CURVE');
       setWindMph(activeOverlayImpact.windMph);
       pushMut.mutate({
         programmeId: detail.programmeId,
         mode: 'WIND_CURVE',
+        eventName: activeOverlayImpact.title,
+        eventPeril: activeOverlayImpact.eventPeril,
+        eventRegions: [activeOverlayImpact.eventRegion],
         windMph: activeOverlayImpact.windMph,
         exposedFraction: activeOverlayImpact.exposedFraction,
       });
@@ -700,6 +797,9 @@ export function ExposureEclipseWorkbench({
       pushMut.mutate({
         programmeId: detail.programmeId,
         mode: 'DAMAGE_RATIO',
+        eventName: activeOverlayImpact.title,
+        eventPeril: activeOverlayImpact.eventPeril,
+        eventRegions: [activeOverlayImpact.eventRegion],
         damageRatio: dr,
         exposedFraction: activeOverlayImpact.exposedFraction,
       });
@@ -1293,12 +1393,15 @@ export function ExposureEclipseWorkbench({
                 })}
               </div>
 
-              {/* Hurricanes wind-field toggle & storm picker */}
+              {/* Hurricanes (NOAA HURDAT2) + Parametric Wind Field Generator + Live Hurricane Hunters */}
               <button
                 type="button"
                 className={`ee-btn ${hurrEnabled ? 'ee-btn-amber' : ''}`}
                 aria-pressed={hurrEnabled}
-                onClick={() => setHurrEnabled((v) => !v)}
+                onClick={() => {
+                  setHurrEnabled((v) => !v);
+                  if (hurrEnabled) setGeneratedStorm(null);
+                }}
                 style={{ padding: '3px 9px', fontSize: 11.5 }}
               >
                 Hurricanes
@@ -1307,11 +1410,20 @@ export function ExposureEclipseWorkbench({
                 <>
                   <select
                     className="ee-select"
-                    value={selectedStorm?.stormId ?? selectedStormId}
-                    onChange={(e) => setSelectedStormId(e.target.value)}
+                    value={generatedStorm ? '__custom__' : selectedStorm?.stormId ?? selectedStormId}
+                    onChange={(e) => {
+                      if (e.target.value === '__custom__') return;
+                      setGeneratedStorm(null);
+                      setSelectedStormId(e.target.value);
+                    }}
                     aria-label="Select hurricane wind field"
-                    style={{ fontSize: 11.5, padding: '3px 6px' }}
+                    style={{ fontSize: 11.5, padding: '3px 6px', maxWidth: 215 }}
                   >
+                    {generatedStorm && (
+                      <option value="__custom__">
+                        [Custom] {generatedStorm.name} · Cat {generatedStorm.landfallCategory} {generatedStorm.landfallState}
+                      </option>
+                    )}
                     {(hurricanesQ.data?.storms ?? []).map((s) => (
                       <option key={s.stormId} value={s.stormId}>
                         {s.name} ({s.year}) · Cat {s.landfallCategory} {s.landfallState}
@@ -1323,26 +1435,78 @@ export function ExposureEclipseWorkbench({
                     value={hurrMinCat}
                     onChange={(e) => setHurrMinCat(Number(e.target.value))}
                     aria-label="Minimum hurricane category"
-                    style={{ fontSize: 11.5, padding: '3px 6px' }}
+                    style={{ fontSize: 11.5, padding: '3px 5px' }}
                   >
                     <option value={1}>≥ Cat 1</option>
                     <option value={3}>≥ Cat 3</option>
                     <option value={4}>≥ Cat 4</option>
                     <option value={5}>Cat 5</option>
                   </select>
+                  <select
+                    className="ee-select"
+                    value={hurrStateFilter}
+                    onChange={(e) => setHurrStateFilter(e.target.value)}
+                    aria-label="Filter HURDAT2 by landfall state"
+                    style={{ fontSize: 11, padding: '3px 5px' }}
+                  >
+                    <option value="">All States</option>
+                    {['FL', 'TX', 'LA', 'NC', 'SC', 'GA', 'AL', 'MS', 'NJ', 'NY'].map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="ee-input"
+                    type="search"
+                    placeholder="HURDAT2 search…"
+                    aria-label="Search HURDAT2 storms"
+                    value={hurrSearch}
+                    onChange={(e) => setHurrSearch(e.target.value)}
+                    style={{ width: 108, fontSize: 11, padding: '2px 6px' }}
+                  />
                   <span
-                    title="Saffir-Simpson wind scale"
+                    title={hurricanesQ.data?.source ?? 'NOAA HURDAT2'}
                     style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 10, color: 'var(--ee-ink-500)' }}
                   >
                     {[1, 2, 3, 4, 5].map((c) => (
                       <span
                         key={c}
-                        style={{ width: 10, height: 7, borderRadius: 2, background: SAFFIR_SIMPSON_COLORS[c], display: 'inline-block' }}
+                        style={{ width: 9, height: 7, borderRadius: 2, background: SAFFIR_SIMPSON_COLORS[c], display: 'inline-block' }}
                       />
                     ))}
                   </span>
                 </>
               )}
+
+              <button
+                type="button"
+                className={`ee-chip ${windGenOpen || generatedStorm ? 'active' : ''}`}
+                style={
+                  windGenOpen || generatedStorm
+                    ? { background: '#b45309', borderColor: '#b45309', color: '#fff' }
+                    : undefined
+                }
+                onClick={() => setWindGenOpen((v) => !v)}
+                title="Generate a parametric Holland / Willoughby hurricane wind field"
+              >
+                Wind Field Gen
+              </button>
+
+              <button
+                type="button"
+                className="ee-chip"
+                style={
+                  reconEnabled
+                    ? { background: '#a21caf', borderColor: '#a21caf', color: '#fff' }
+                    : undefined
+                }
+                aria-pressed={reconEnabled}
+                onClick={() => setReconEnabled((v) => !v)}
+                title="Live USAF WC-130J & NOAA WP-3D Hurricane Hunter aircraft (NHC HDOB + VDM)"
+              >
+                Hunters (live)
+              </button>
 
               {/* Hazard Risk Overlays (Tornado / Hail) */}
               <div
@@ -1506,6 +1670,128 @@ export function ExposureEclipseWorkbench({
             </div>
           </div>
 
+          {/* Inline Parametric Wind Field Generator Bar */}
+          {windGenOpen && (
+            <div
+              data-testid="ee-wind-field-generator"
+              style={{
+                display: 'flex',
+                gap: 8,
+                flexWrap: 'wrap',
+                alignItems: 'flex-end',
+                padding: '7px 12px',
+                background: '#fffbeb',
+                borderBottom: '1px solid #fcd34d',
+                fontSize: 11.5,
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Storm Name</div>
+                <input
+                  className="ee-input"
+                  value={windGenName}
+                  onChange={(e) => setWindGenName(e.target.value)}
+                  aria-label="Synthetic storm name"
+                  style={{ width: 120, fontSize: 11.5 }}
+                />
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Landfall Hub</div>
+                <select
+                  className="ee-select"
+                  value={windGenHubIdx}
+                  onChange={(e) => setWindGenHubIdx(Number(e.target.value))}
+                  aria-label="Wind field landfall hub"
+                  style={{ fontSize: 11.5 }}
+                >
+                  {WIND_GEN_HUBS.map((h, i) => (
+                    <option key={h.label} value={i}>
+                      {h.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Peak Wind (kt)</div>
+                <input
+                  className="ee-input"
+                  type="number"
+                  min={40}
+                  max={180}
+                  value={windGenPeakKt}
+                  onChange={(e) => setWindGenPeakKt(Number(e.target.value) || 120)}
+                  aria-label="Peak wind knots"
+                  style={{ width: 68, fontSize: 11.5 }}
+                />
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Rmax (nm)</div>
+                <input
+                  className="ee-input"
+                  type="number"
+                  min={8}
+                  max={65}
+                  value={windGenRmaxNm}
+                  onChange={(e) => setWindGenRmaxNm(Number(e.target.value) || 20)}
+                  aria-label="Radius of max winds"
+                  style={{ width: 62, fontSize: 11.5 }}
+                />
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Holland B</div>
+                <input
+                  className="ee-input"
+                  type="number"
+                  min={0.8}
+                  max={2.4}
+                  step={0.05}
+                  value={windGenHollandB}
+                  onChange={(e) => setWindGenHollandB(Number(e.target.value) || 1.35)}
+                  aria-label="Holland B parameter"
+                  style={{ width: 62, fontSize: 11.5 }}
+                />
+              </div>
+              <button
+                type="button"
+                className="ee-btn ee-btn-amber"
+                onClick={() => generateWindFieldMut.mutate()}
+                disabled={generateWindFieldMut.isPending}
+              >
+                {generateWindFieldMut.isPending ? 'Generating…' : 'Generate Wind Field'}
+              </button>
+              <button type="button" className="ee-btn" onClick={() => setWindGenOpen(false)}>
+                Close
+              </button>
+            </div>
+          )}
+
+          {/* Live Hurricane Hunter Recon Status Strip */}
+          {reconEnabled && reconQ.data && (
+            <div
+              data-testid="ee-recon-status-bar"
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                padding: '5px 12px',
+                background: '#fdf4ff',
+                borderBottom: '1px solid #e879f9',
+                fontSize: 11,
+                color: '#701a75',
+              }}
+            >
+              <div>
+                <strong>{reconQ.data.live ? 'LIVE RECON' : 'REPLAY RECON'}</strong> ·{' '}
+                {reconQ.data.aircraft.map((a) => `${a.aircraft} (${Math.round(a.peakSurfaceKt)} kt)`).join(' · ') ||
+                  'No active aircraft'}{' '}
+                · {reconQ.data.counts.fixes} HDOB fixes
+                {reconQ.data.counts.vortexFixes > 0 ? ` · ${reconQ.data.counts.vortexFixes} VDM eye fix` : ''}
+              </div>
+              <span style={{ opacity: 0.8 }}>{reconQ.data.source}</span>
+            </div>
+          )}
+
           {/* MAP STAGE */}
           <div className="ee-map-stage">
             {activeOverlayImpact && (
@@ -1565,6 +1851,7 @@ export function ExposureEclipseWorkbench({
               hazardOverlay={activeHazard ? hazardQ.data ?? null : null}
               wildfireGeoJson={wildfireEnabled ? wildfireQ.data?.perimeters ?? null : null}
               floodGeoJson={floodEnabled ? floodQ.data?.alerts ?? null : null}
+              reconOverlay={reconEnabled ? reconQ.data ?? null : null}
             />
           </div>
 
@@ -1623,26 +1910,24 @@ export function ExposureEclipseWorkbench({
 
             {drawerOpen && (
               <div className="ee-drawer-body">
-                {/* ── TAB 1: DETERMINISTIC LAYER CALC (DEAL SCOPE) ── */}
+                {/* ── TAB 1: SIMPLIFIED DETERMINISTIC EVENT PUSH (FILTER-NODE AWARE) ── */}
                 {drawerTab === 'layers' && subView === 'deal' && detail && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} data-testid="ee-deterministic-panel">
+                    {/* Single-row KPI strip */}
                     <div className="ee-kpi-strip">
                       <div className="ee-kpi-box">
-                        <div className="ee-kpi-box-label">Total Client TIV</div>
+                        <div className="ee-kpi-box-label">Exposed TIV</div>
                         <div className="ee-kpi-box-val">
-                          {detail.totalTivM >= 1000 ? fmtMoneyB(detail.totalTivM / 1000, 2) : fmtMoneyM(detail.totalTivM, 1)}
+                          {pushRes
+                            ? pushRes.exposedTivM >= 1000
+                              ? fmtMoneyB(pushRes.exposedTivM / 1000, 2)
+                              : fmtMoneyM(pushRes.exposedTivM, 1)
+                            : detail.totalTivM >= 1000
+                              ? fmtMoneyB(detail.totalTivM / 1000, 2)
+                              : fmtMoneyM(detail.totalTivM, 1)}
                         </div>
                         <div className="ee-kpi-box-sub">
-                          {detail.currency} · {fmtNum(detail.locationCount, 0)} locs
-                        </div>
-                      </div>
-                      <div className="ee-kpi-box">
-                        <div className="ee-kpi-box-label">Layer Structure ({detail.structure})</div>
-                        <div className="ee-kpi-box-val">
-                          {fmtMoneyM(detail.limitM, 0)} xs {fmtMoneyM(detail.attachmentM, 0)}
-                        </div>
-                        <div className="ee-kpi-box-sub">
-                          Signed {fmtRatioPct(detail.signedLine, 1)} · {detail.layers.length} layers
+                          {pushRes ? `${Math.round(pushRes.exposedFraction * 100)}% of ${fmtMoneyM(detail.totalTivM, 0)}` : `${detail.currency} · ${fmtNum(detail.locationCount, 0)} locs`}
                         </div>
                       </div>
                       <div className="ee-kpi-box">
@@ -1650,8 +1935,8 @@ export function ExposureEclipseWorkbench({
                         <div className="ee-kpi-box-val">{pushRes ? fmtMoneyM(pushRes.groundUpLossM, 2) : '—'}</div>
                         <div className="ee-kpi-box-sub">
                           {pushRes
-                            ? `DR ${fmtPct(pushRes.effectiveDamageRatio * 100, 2)} on ${fmtMoneyM(pushRes.exposedTivM, 0)}`
-                            : 'Select footprint below'}
+                            ? `DR ${fmtPct(pushRes.effectiveDamageRatio * 100, 2)} · Tag ${eventRegion}-${eventPeril}`
+                            : 'Select event & push'}
                         </div>
                       </div>
                       <div className="ee-kpi-box">
@@ -1660,93 +1945,93 @@ export function ExposureEclipseWorkbench({
                           {primaryScenario ? fmtMoneyM(primaryScenario.totalCededM, 2) : '—'}
                         </div>
                         <div className="ee-kpi-box-sub">
-                          {pushRes?.deterministicTrace
-                            ? `RIP ${fmtMoneyM(pushRes.deterministicTrace.totalRipDue, 2)} · Net ${fmtMoneyM(primaryScenario?.cedentNetLossM ?? 0, 1)}`
-                            : 'Read-only · Does not modify CMS'}
+                          {primaryScenario
+                            ? `Net Retained ${fmtMoneyM(primaryScenario.cedentNetLossM, 1)}`
+                            : `${detail.layers.length} layers`}
+                        </div>
+                      </div>
+                      <div className="ee-kpi-box">
+                        <div className="ee-kpi-box-label">Filter-Node Routing</div>
+                        <div
+                          className="ee-kpi-box-val"
+                          style={{
+                            color: (pushRes?.filteredOutLayerCount ?? 0) > 0 ? '#b45309' : 'var(--ee-ok-700)',
+                            fontSize: 15,
+                          }}
+                        >
+                          {primaryScenario
+                            ? `${primaryScenario.layers.filter((l) => !l.filteredOut).length} / ${primaryScenario.layers.length} Matched`
+                            : `${detail.layers.length} Layers`}
+                        </div>
+                        <div className="ee-kpi-box-sub">
+                          {(pushRes?.filteredOutLayerCount ?? 0) > 0
+                            ? `${pushRes?.filteredOutLayerCount} filtered out by DAG`
+                            : 'Respects Structuring Studio filters'}
                         </div>
                       </div>
                     </div>
 
-                    {/* Controls row */}
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                    {/* Streamlined single-row Event -> Loss Type (Peril + Region) -> Push bar */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        alignItems: 'flex-end',
+                        padding: '8px 10px',
+                        background: 'var(--ee-ink-50)',
+                        border: '1px solid var(--ee-ink-200)',
+                        borderRadius: 6,
+                      }}
+                    >
                       <div>
-                        <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginBottom: 2 }}>Engine Mode</div>
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                          1. Event / Scenario
+                        </div>
                         <select
                           className="ee-select"
-                          value={mode}
-                          onChange={(e) => setMode(e.target.value as typeof mode)}
+                          aria-label="Deterministic event scenario"
+                          value={mode === 'DIRECT_LOSS' ? '__direct__' : resolvedPreset?.presetId ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '__direct__') {
+                              setMode('DIRECT_LOSS');
+                              return;
+                            }
+                            setMode('PRESET');
+                            setPresetId(val);
+                            const nextPreset = matchingPresets.find((p) => p.presetId === val);
+                            if (nextPreset) {
+                              setExposedFractionPct(Math.round(nextPreset.exposedFraction * 100));
+                              setEventPeril(nextPreset.peril || 'WS');
+                              const firstRp = nextPreset.regionPerils[0];
+                              if (firstRp && firstRp.includes('-')) {
+                                setEventRegion(firstRp.split('-').slice(0, -1).join('-'));
+                              }
+                            }
+                          }}
+                          style={{ minWidth: 220 }}
                         >
-                          <option value="PRESET">Storm / Event Preset (PCS-Calibrated)</option>
-                          <option value="WIND_CURVE">Custom Wind Speed (mph)</option>
-                          <option value="DAMAGE_RATIO">Damage Ratio (% of Exposed TIV)</option>
-                          <option value="DIRECT_LOSS">Direct Ground-Up Loss ($M)</option>
+                          {matchingPresets.map((p) => (
+                            <option key={p.presetId} value={p.presetId}>
+                              {p.name}
+                            </option>
+                          ))}
+                          <option value="__direct__">Custom Direct Loss ($M)…</option>
                         </select>
                       </div>
 
-                      {mode === 'PRESET' && (
-                        <div>
-                          <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginBottom: 2 }}>Footprint Preset</div>
-                          <select
-                            className="ee-select"
-                            value={resolvedPreset?.presetId ?? ''}
-                            onChange={(e) => {
-                              const nextId = e.target.value;
-                              setPresetId(nextId);
-                              const nextPreset = matchingPresets.find((p) => p.presetId === nextId);
-                              if (nextPreset) {
-                                setExposedFractionPct(Math.round(nextPreset.exposedFraction * 100));
-                              }
-                            }}
-                            style={{ minWidth: 230 }}
-                          >
-                            {matchingPresets.map((p) => (
-                              <option key={p.presetId} value={p.presetId}>
-                                {p.name} ({p.category})
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-
-                      {mode === 'WIND_CURVE' && (
-                        <div>
-                          <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginBottom: 2 }}>Wind (mph)</div>
-                          <input
-                            className="ee-input"
-                            type="number"
-                            min={40}
-                            max={200}
-                            value={windMph}
-                            onChange={(e) => setWindMph(Number(e.target.value) || 0)}
-                            style={{ width: 82 }}
-                          />
-                        </div>
-                      )}
-
-                      {mode === 'DAMAGE_RATIO' && (
-                        <div>
-                          <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginBottom: 2 }}>Damage Ratio (%)</div>
-                          <input
-                            className="ee-input"
-                            type="number"
-                            min={0.1}
-                            max={100}
-                            step={0.5}
-                            value={damageRatioPct}
-                            onChange={(e) => setDamageRatioPct(Number(e.target.value) || 0)}
-                            style={{ width: 85 }}
-                          />
-                        </div>
-                      )}
-
                       {mode === 'DIRECT_LOSS' && (
                         <div>
-                          <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginBottom: 2 }}>Loss ($M)</div>
+                          <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                            Ground-Up Loss ($M)
+                          </div>
                           <input
                             className="ee-input"
                             type="number"
                             min={0}
                             step={5}
+                            aria-label="Custom direct loss ($M)"
                             value={directLossM}
                             onChange={(e) => setDirectLossM(Number(e.target.value) || 0)}
                             style={{ width: 92 }}
@@ -1755,72 +2040,154 @@ export function ExposureEclipseWorkbench({
                       )}
 
                       <div>
-                        <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginBottom: 2 }}>Exposed TIV (%)</div>
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                          Exposed TIV (%)
+                        </div>
                         <input
                           className="ee-input"
                           type="number"
                           min={1}
                           max={100}
+                          aria-label="Exposed TIV percent"
                           value={exposedFractionPct}
                           onChange={(e) => setExposedFractionPct(Math.max(1, Math.min(100, Number(e.target.value) || 45)))}
-                          style={{ width: 76 }}
+                          style={{ width: 72 }}
                         />
                       </div>
 
                       <div>
-                        <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginBottom: 2 }}>View</div>
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                          2. Loss Type: Peril
+                        </div>
                         <select
                           className="ee-select"
-                          value={riskView}
-                          onChange={(e) => setRiskView(e.target.value as ViewOfRisk)}
+                          aria-label="Event loss peril tag"
+                          data-testid="ee-event-peril-select"
+                          value={eventPeril}
+                          onChange={(e) => setEventPeril(e.target.value)}
                         >
-                          <option value="ADJUSTED">ADJUSTED</option>
-                          <option value="UNADJUSTED">UNADJUSTED</option>
+                          {EVENT_PERIL_OPTIONS.map((opt) => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.label}
+                            </option>
+                          ))}
                         </select>
                       </div>
 
-                      <button
-                        type="button"
-                        className="ee-btn ee-btn-primary"
-                        onClick={() => pushMut.mutate(undefined)}
-                        disabled={pushMut.isPending}
-                      >
-                        {pushMut.isPending ? 'Evaluating…' : 'Push Through Client Layers'}
-                      </button>
+                      <div>
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                          Region / State
+                        </div>
+                        <select
+                          className="ee-select"
+                          aria-label="Event loss region tag"
+                          data-testid="ee-event-region-select"
+                          value={eventRegion}
+                          onChange={(e) => setEventRegion(e.target.value)}
+                        >
+                          {EVENT_REGION_OPTIONS.map((opt) => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+                        <button
+                          type="button"
+                          className="ee-btn ee-btn-primary"
+                          onClick={() => pushMut.mutate(undefined)}
+                          disabled={pushMut.isPending}
+                          data-testid="ee-push-layers-btn"
+                        >
+                          {pushMut.isPending ? 'Evaluating…' : '3. Push Through Layers →'}
+                        </button>
+                        {onOpenStructure && (
+                          <button
+                            type="button"
+                            className="ee-btn"
+                            onClick={() => onOpenStructure(detail.programmeId)}
+                          >
+                            Edit Filters in Studio →
+                          </button>
+                        )}
+                      </div>
                     </div>
 
+                    {/* Clean Layer-by-Layer Impact Table */}
                     {pushRes && primaryScenario && (
-                      <div style={{ display: 'grid', gridTemplateColumns: '1.25fr 1fr', gap: 14, alignItems: 'start' }}>
-                        <div>
-                          <div style={{ fontWeight: 700, fontSize: 11.5, color: 'var(--ee-brand-700)', marginBottom: 5 }}>
-                            Layer-by-Layer Payout — {primaryScenario.label}
-                          </div>
-                          <table className="ee-table">
-                            <thead>
-                              <tr>
-                                <th>Layer</th>
-                                <th>Type</th>
-                                <th className="num">Attach</th>
-                                <th className="num">Limit</th>
-                                <th className="num">Line</th>
-                                <th className="num">Loss to Layer</th>
-                                <th className="num">Ceded</th>
-                                <th className="num">Status</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {primaryScenario.layers.map((l, i) => (
-                                <tr key={l.layerId ?? i}>
-                                  <td style={{ fontWeight: 600 }}>{l.name ?? l.layerCode}</td>
-                                  <td style={{ color: 'var(--ee-ink-500)', fontSize: 11 }}>{l.layerType}</td>
-                                  <td className="num">{fmtMoneyM(l.deductibleM, 1)}</td>
-                                  <td className="num">{fmtMoneyM(l.limitM, 1)}</td>
-                                  <td className="num">{fmtRatioPct(l.share, 1)}</td>
-                                  <td className="num">{fmtMoneyM(l.lossToLayerM, 2)}</td>
-                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>
-                                    {fmtMoneyM(l.cededLossM, 2)}
-                                  </td>
-                                  <td className="num">
+                      <div>
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            marginBottom: 5,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <strong style={{ color: 'var(--ee-brand-700)' }}>
+                            Layer-by-Layer Impact — {primaryScenario.label} ({eventRegion}-{eventPeril})
+                          </strong>
+                          <span style={{ fontSize: 11, color: 'var(--ee-ink-500)' }}>
+                            PCS P10–P90: {fmtMoneyM(pushRes.lossBandM.p10, 1)}–{fmtMoneyM(pushRes.lossBandM.p90, 1)}
+                            {pushRes.deterministicTrace && (
+                              <> · Manifest <code>{pushRes.deterministicTrace.manifest.manifestId}</code></>
+                            )}
+                          </span>
+                        </div>
+                        <table className="ee-table" data-testid="ee-layer-impact-table">
+                          <thead>
+                            <tr>
+                              <th>Layer</th>
+                              <th>Type</th>
+                              <th className="num">Attach</th>
+                              <th className="num">Limit</th>
+                              <th className="num">Line</th>
+                              <th className="num">Loss to Layer</th>
+                              <th className="num">Ceded</th>
+                              <th className="num">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {primaryScenario.layers.map((l, i) => (
+                              <tr
+                                key={l.layerId ?? i}
+                                style={l.filteredOut ? { opacity: 0.62, background: '#f8fafc' } : undefined}
+                              >
+                                <td>
+                                  <div style={{ fontWeight: 600 }}>{l.name ?? l.layerCode}</div>
+                                  {l.filteredOut && l.filterReason && (
+                                    <div style={{ fontSize: 10.5, color: '#b45309', marginTop: 1 }}>
+                                      {l.filterReason}
+                                    </div>
+                                  )}
+                                </td>
+                                <td style={{ color: 'var(--ee-ink-500)', fontSize: 11 }}>{l.layerType}</td>
+                                <td className="num">{fmtMoneyM(l.deductibleM, 1)}</td>
+                                <td className="num">{fmtMoneyM(l.limitM, 1)}</td>
+                                <td className="num">{fmtRatioPct(l.share, 1)}</td>
+                                <td className="num">{fmtMoneyM(l.lossToLayerM, 2)}</td>
+                                <td
+                                  className="num"
+                                  style={{
+                                    fontWeight: 700,
+                                    color: l.filteredOut ? 'var(--ee-ink-400)' : 'var(--ee-brand-700)',
+                                  }}
+                                >
+                                  {fmtMoneyM(l.cededLossM, 2)}
+                                </td>
+                                <td className="num">
+                                  {l.filteredOut ? (
+                                    <span
+                                      className="ee-badge"
+                                      style={{ background: '#e2e8f0', color: '#475569' }}
+                                      title={l.filterReason ?? 'Filtered out by Structuring Studio filter node'}
+                                    >
+                                      Filtered Out
+                                    </span>
+                                  ) : (
                                     <span
                                       className={
                                         l.exhausted
@@ -1832,35 +2199,12 @@ export function ExposureEclipseWorkbench({
                                     >
                                       {l.exhausted ? 'Exhausted' : l.lossToLayerM > 0 ? 'Attached' : 'Clean'}
                                     </span>
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-
-                          <div style={{ marginTop: 7, fontSize: 11, color: 'var(--ee-ink-600)', display: 'grid', gap: 2 }}>
-                            <div>
-                              <strong>PCS Band ({pushRes.curveSetId}):</strong> P10 {fmtMoneyM(pushRes.lossBandM.p10, 1)} ·
-                              P50 {fmtMoneyM(pushRes.lossBandM.p50, 1)} · Mean {fmtMoneyM(pushRes.lossBandM.mean, 1)} · P90{' '}
-                              {fmtMoneyM(pushRes.lossBandM.p90, 1)}
-                            </div>
-                            {pushRes.deterministicTrace && (
-                              <div>
-                                <strong>RoaringLion Rust Trace:</strong> Ceded{' '}
-                                {fmtMoneyM(pushRes.deterministicTrace.totalCeded, 2)} · RIP{' '}
-                                {fmtMoneyM(pushRes.deterministicTrace.totalRipDue, 2)} · Manifest{' '}
-                                <code>{pushRes.deterministicTrace.manifest.manifestId}</code>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        <div>
-                          <div style={{ fontWeight: 700, fontSize: 11.5, color: 'var(--ee-brand-700)', marginBottom: 4 }}>
-                            Damage-Ratio Payout Curve ({fmtMoneyM(pushRes.exposedTivM, 0)} Exposed TIV)
-                          </div>
-                          <PayoutSweepChart sweep={pushRes.payoutSweep} currency={pushRes.currency} />
-                        </div>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
                     )}
                   </div>

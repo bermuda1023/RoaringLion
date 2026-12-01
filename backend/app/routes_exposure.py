@@ -26,6 +26,7 @@ from app.exposure.catalog import (
     build_portfolio_exposure_rollup,
 )
 from app.exposure.damage_curves import default_curve_set, load_curve_sets
+from app.exposure.hurdat2 import generate_parametric_wind_field
 from app.exposure.overlays import (
     build_industry_exposure_payload,
     fetch_live_flood,
@@ -33,6 +34,7 @@ from app.exposure.overlays import (
     list_hurricane_tracks,
     load_hazard_grid,
 )
+from app.exposure.recon import fetch_live_recon
 from app.exposure.engine import (
     PushExposureRequest,
     PushExposureResponse,
@@ -90,6 +92,19 @@ class LayerCalcRequest(CamelModel):
     layers: list[CalcLayerTermsIn]
     scenarios: list[CalcScenarioIn] = Field(default_factory=list)
     sweep_tiv: float | None = Field(default=None, ge=0)
+
+
+class WindFieldGenerateRequest(CamelModel):
+    storm_id: str | None = None
+    name: str | None = None
+    landfall_lat: float | None = Field(default=None, ge=-60.0, le=65.0)
+    landfall_lon: float | None = Field(default=None, ge=-180.0, le=180.0)
+    heading_deg: float = Field(default=330.0, ge=0.0, le=360.0)
+    forward_speed_kt: float = Field(default=12.0, ge=1.0, le=50.0)
+    peak_wind_kt: int = Field(default=130, ge=34, le=185)
+    central_pressure_mb: int | None = Field(default=None, ge=850, le=1020)
+    rmax_nm: float | None = Field(default=None, ge=5.0, le=120.0)
+    holland_b: float = Field(default=1.35, ge=0.8, le=2.5)
 
 
 class LayerCalcResponse(CamelModel):
@@ -155,7 +170,11 @@ def create_exposure_router(
         year_min: int = Query(default=1950, ge=1950, le=2100, alias="yearMin"),
         year_max: int = Query(default=2026, ge=1950, le=2100, alias="yearMax"),
         min_category: int = Query(default=1, ge=-1, le=5, alias="minCategory"),
+        landfall_only: bool = Query(default=True, alias="landfallOnly"),
         landfall_states: str | None = Query(default=None, alias="landfallStates"),
+        search: str | None = Query(default=None),
+        limit: int = Query(default=60, ge=1, le=250),
+        refresh: bool = Query(default=False),
     ) -> dict:
         if year_max < year_min:
             raise HTTPException(status_code=422, detail="yearMax must be >= yearMin")
@@ -168,8 +187,45 @@ def create_exposure_router(
             year_min=year_min,
             year_max=year_max,
             min_category=min_category,
+            landfall_only=landfall_only,
             landfall_states=states,
+            search=search,
+            limit=limit,
+            force_refresh=refresh,
         )
+
+    @router.get("/api/exposure/overlays/hurricanes/{storm_id}/wind-field")
+    def get_hurricane_wind_field(
+        storm_id: str,
+        rmax_nm: float | None = Query(default=None, ge=5.0, le=120.0, alias="rmaxNm"),
+        holland_b: float = Query(default=1.35, ge=0.8, le=2.5, alias="hollandB"),
+    ) -> dict:
+        return generate_parametric_wind_field(
+            storm_id=storm_id,
+            rmax_nm=rmax_nm,
+            holland_b=holland_b,
+        )
+
+    @router.post("/api/exposure/overlays/wind-field/generate")
+    def post_generate_wind_field(payload: WindFieldGenerateRequest) -> dict:
+        return generate_parametric_wind_field(
+            storm_id=payload.storm_id,
+            name=payload.name,
+            landfall_lat=payload.landfall_lat,
+            landfall_lon=payload.landfall_lon,
+            heading_deg=payload.heading_deg,
+            forward_speed_kt=payload.forward_speed_kt,
+            peak_wind_kt=payload.peak_wind_kt,
+            central_pressure_mb=payload.central_pressure_mb,
+            rmax_nm=payload.rmax_nm,
+            holland_b=payload.holland_b,
+        )
+
+    @router.get("/api/exposure/overlays/recon")
+    def get_live_recon_overlay(
+        include_replay_fallback: bool = Query(default=True, alias="includeReplayFallback"),
+    ) -> dict:
+        return fetch_live_recon(include_replay_fallback=include_replay_fallback)
 
     @router.get("/api/exposure/overlays/hazards/{hazard}")
     def get_hazard_overlay(hazard: str) -> dict:

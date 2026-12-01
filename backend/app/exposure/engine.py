@@ -26,7 +26,9 @@ from app.exposure.layer_calc import (
     DEFAULT_SWEEP_DAMAGE_RATIOS,
     LayerOutcome,
     ScenarioResult,
+    evaluate_layer_filter_routing,
     layers_from_contract,
+    normalize_event_region_perils,
     run_scenario,
     run_sweep,
 )
@@ -52,6 +54,10 @@ class PushExposureRequest(CamelModel):
     programme_id: str
     mode: Literal["PRESET", "WIND_CURVE", "DAMAGE_RATIO", "DIRECT_LOSS"] = "PRESET"
     preset_id: str | None = None
+    event_name: str | None = None
+    event_peril: str | None = None
+    event_regions: list[str] | None = None
+    event_region_perils: list[str] | None = None
     wind_mph: float | None = Field(default=None, ge=0.0, le=250.0)
     damage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     gross_loss_m: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
@@ -76,6 +82,9 @@ class LayerOutcomeWire(CamelModel):
     loss_to_layer_m: float
     ceded_loss_m: float
     exhausted: bool
+    filtered_out: bool = False
+    filter_reason: str | None = None
+    upstream_filters: list[str] = Field(default_factory=list)
 
 
 class ScenarioResultWire(CamelModel):
@@ -98,6 +107,10 @@ class PushExposureResponse(CamelModel):
     curve_set_id: str
     curve_set_label: str
     region_perils_evaluated: list[str]
+    event_peril: str | None = None
+    event_regions: list[str] = Field(default_factory=list)
+    event_region_perils: list[str] = Field(default_factory=list)
+    filtered_out_layer_count: int = 0
     total_tiv_m: float
     exposed_tiv_m: float
     exposed_fraction: float
@@ -124,6 +137,9 @@ def _to_wire_outcome(o: LayerOutcome) -> LayerOutcomeWire:
         loss_to_layer_m=o.loss_to_layer,
         ceded_loss_m=o.ceded_loss,
         exhausted=o.exhausted,
+        filtered_out=o.filtered_out,
+        filter_reason=o.filter_reason,
+        upstream_filters=list(o.upstream_filters),
     )
 
 
@@ -234,11 +250,39 @@ def push_exposure_through_layers(
         dr = loss_m / tiv_exp if tiv_exp > 0 else 0.0
         return round(loss_m, 4), round(dr, 6)
 
+    # Resolve explicit event loss-type tags (peril + region(s)) and evaluate Structuring Studio filter nodes
+    ev_peril, ev_regions, ev_rps = normalize_event_region_perils(
+        event_peril=req.event_peril,
+        event_regions=req.event_regions,
+        event_region_perils=req.event_region_perils,
+    )
+    if not ev_rps and preset is not None and req.mode == "PRESET":
+        ev_peril, ev_regions, ev_rps = normalize_event_region_perils(
+            event_peril=preset.peril,
+            event_region_perils=list(preset.region_perils),
+        )
+
+    filter_routing = evaluate_layer_filter_routing(
+        contract,
+        event_peril=ev_peril,
+        event_regions=ev_regions,
+        event_region_perils=ev_rps,
+    )
+    filtered_out_count = sum(1 for l in layer_terms if (r := filter_routing.get(l.layer_id or "")) is not None and not r.passed)
+    if filtered_out_count > 0:
+        tag_label = ", ".join(ev_rps) if ev_rps else " / ".join(filter(None, [ev_peril, ", ".join(ev_regions)]))
+        notes.append(
+            f"Structuring Studio filter nodes excluded {filtered_out_count} of {len(layer_terms)} layer(s) for event tag '{tag_label}'."
+        )
+
     # Determine primary scenario(s)
     scenario_results: list[ScenarioResult] = []
     det_rows: list[DeterministicLossRow] = []
     primary_rp = active_rps[0]
-    if preset is not None:
+    if ev_rps:
+        overlap_ev = [rp for rp in ev_rps if rp in active_rps]
+        primary_rp = overlap_ev[0] if overlap_ev else ev_rps[0]
+    elif preset is not None:
         overlap = [rp for rp in preset.region_perils if rp in active_rps]
         if overlap:
             primary_rp = overlap[0]
@@ -260,6 +304,11 @@ def push_exposure_through_layers(
                 gu = round(sc_tiv * dr, 4)
             lbl = sc.label or f"Scenario {idx}"
             ind_gu = round(industry_tiv_m * sc_frac * dr, 4) if industry_tiv_m is not None else None
+            sc_routing = (
+                evaluate_layer_filter_routing(contract, event_region_perils=[sc.region_peril_key])
+                if sc.region_peril_key
+                else filter_routing
+            )
             scenario_results.append(
                 run_scenario(
                     layer_terms,
@@ -268,6 +317,7 @@ def push_exposure_through_layers(
                     damage_ratio=dr,
                     label=lbl,
                     industry_gross_loss=ind_gu,
+                    filter_routing=sc_routing,
                 )
             )
             default_dt = (
@@ -289,17 +339,17 @@ def push_exposure_through_layers(
         if req.mode == "DIRECT_LOSS" and req.gross_loss_m is not None:
             gu = round(req.gross_loss_m, 4)
             dr = round(gu / exposed_tiv_m, 6) if exposed_tiv_m > 0 else 0.0
-            lbl = f"Direct Loss ({contract.currency} {gu:g}M)"
+            lbl = req.event_name or f"Direct Loss ({contract.currency} {gu:g}M)"
             ev_dt = f"{contract.treaty_year}-09-15T12:00:00Z"
         elif req.mode == "DAMAGE_RATIO":
             dr = req.damage_ratio if req.damage_ratio is not None else 0.05
             gu = round(exposed_tiv_m * dr, 4)
-            lbl = f"{dr * 100:.2f}% Damage Ratio on Exposed TIV"
+            lbl = req.event_name or f"{dr * 100:.2f}% Damage Ratio on Exposed TIV"
             ev_dt = f"{contract.treaty_year}-09-15T12:00:00Z"
         elif req.mode == "WIND_CURVE":
             wind = req.wind_mph if req.wind_mph is not None else 130.0
             gu, dr = _compute_wind_loss_m(wind, exposed_fraction)
-            lbl = f"Wind Footprint {wind:g} mph ({curve.id})"
+            lbl = req.event_name or f"Wind Footprint {wind:g} mph ({curve.id})"
             ev_dt = f"{contract.treaty_year}-09-15T12:00:00Z"
         else:
             # PRESET mode
@@ -315,7 +365,7 @@ def push_exposure_through_layers(
                 notes.append(
                     f"Applied {preset.name} deterministic damage ratio ({dr * 100:.2f}%) to exposed TIV."
                 )
-            lbl = preset.name
+            lbl = req.event_name or preset.name
             ev_dt = preset.event_date
 
         ind_gu = round(industry_tiv_m * exposed_fraction * dr, 4) if industry_tiv_m is not None else None
@@ -327,6 +377,7 @@ def push_exposure_through_layers(
                 damage_ratio=dr,
                 label=lbl,
                 industry_gross_loss=ind_gu,
+                filter_routing=filter_routing,
             )
         )
         det_rows.append(
@@ -352,6 +403,7 @@ def push_exposure_through_layers(
             exposed_tiv_m,
             DEFAULT_SWEEP_DAMAGE_RATIOS,
             industry_tiv=(industry_tiv_m * exposed_fraction) if industry_tiv_m is not None else None,
+            filter_routing=filter_routing,
         )
         if req.include_sweep and layer_terms
         else []
@@ -381,6 +433,10 @@ def push_exposure_through_layers(
         curve_set_id=curve.id,
         curve_set_label=curve.label,
         region_perils_evaluated=active_rps,
+        event_peril=ev_peril,
+        event_regions=ev_regions,
+        event_region_perils=ev_rps,
+        filtered_out_layer_count=filtered_out_count,
         total_tiv_m=detail.total_tiv_m,
         exposed_tiv_m=exposed_tiv_m,
         exposed_fraction=exposed_fraction,

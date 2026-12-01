@@ -534,49 +534,98 @@ def list_hurricane_tracks(
     year_min: int = 1950,
     year_max: int = 2026,
     min_category: int = 1,
+    landfall_only: bool = True,
     landfall_states: set[str] | None = None,
+    search: str | None = None,
+    limit: int = 60,
+    include_swaths: bool = True,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Return historical hurricane tracks + wind swaths shaped for Mapbox GL JS."""
+    """Return NOAA HURDAT2 historical hurricane tracks + Holland/Willoughby wind swaths."""
+    from app.exposure.hurdat2 import (
+        KT_TO_MPH,
+        STATE_PRESET_ID,
+        build_track_wind_swaths,
+        category_for_wind,
+        fetch_hurdat2_catalog,
+        region_perils_for_states,
+        state_for_point,
+    )
+
+    catalog, is_live, source_label = fetch_hurdat2_catalog(force_refresh=force_refresh)
+    search_u = (search or "").strip().upper()
     storms_out: list[dict[str, Any]] = []
-    for s in HISTORICAL_HURRICANES:
-        if s["year"] < year_min or s["year"] > year_max:
+    matched_total = 0
+
+    for s in catalog:
+        if s.year < year_min or s.year > year_max:
             continue
-        if s["landfallCategory"] < min_category:
+        peak_cat = category_for_wind(s.peak_wind_kt)
+        effective_cat = s.landfall_category if s.landfall_category != -2 else peak_cat
+        if landfall_only and s.landfall_category == -2:
             continue
-        if landfall_states and s["landfallState"] not in landfall_states:
+        if landfall_states and (not s.landfall_state or s.landfall_state not in landfall_states):
             continue
+        if effective_cat < min_category:
+            continue
+        if search_u and search_u not in s.name.upper() and search_u not in s.storm_id.upper():
+            continue
+
+        matched_total += 1
+        if len(storms_out) >= max(1, min(limit, 250)):
+            continue
+
+        affected_states = sorted(
+            {st for p in s.track if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))}
+        )
+        if s.landfall_state and s.landfall_state not in affected_states:
+            affected_states.insert(0, s.landfall_state)
+        rps = region_perils_for_states(affected_states)
+
         track_pts = [
             {
-                "lat": pt[0],
-                "lon": pt[1],
-                "windKt": pt[2],
-                "windMph": round(pt[2] * 1.15078, 1),
-                "category": _cat_for_kt(pt[2]),
+                "lat": pt.lat,
+                "lon": pt.lon,
+                "windKt": pt.wind_kt,
+                "windMph": round(pt.wind_kt * KT_TO_MPH, 1),
+                "pressureMb": pt.pressure_mb,
+                "category": category_for_wind(pt.wind_kt),
+                "status": pt.status,
+                "datetime": pt.datetime_utc,
+                "isLandfall": "L" in pt.record_id,
             }
-            for pt in s["track"]
+            for pt in s.track
         ]
+        # Compute full parametric wind swaths for the first 20 returned storms (others load on-demand)
+        swaths = (
+            build_track_wind_swaths(s.storm_id, s.name, s.track)
+            if (include_swaths and len(storms_out) < 20)
+            else {"type": "FeatureCollection", "features": []}
+        )
         storms_out.append(
             {
-                "stormId": s["stormId"],
-                "name": s["name"],
-                "year": s["year"],
-                "landfallState": s["landfallState"],
-                "landfallCategory": s["landfallCategory"],
-                "peakWindKt": s["peakWindKt"],
-                "peakWindMph": round(s["peakWindKt"] * 1.15078, 1),
-                "presetId": s["presetId"],
-                "regionPerils": s["regionPerils"],
+                "stormId": s.storm_id,
+                "name": s.name,
+                "year": s.year,
+                "landfallState": s.landfall_state or (affected_states[0] if affected_states else ""),
+                "landfallCategory": max(0, effective_cat),
+                "peakWindKt": s.peak_wind_kt,
+                "peakWindMph": round(s.peak_wind_kt * KT_TO_MPH, 1),
+                "presetId": STATE_PRESET_ID.get(s.landfall_state or "FL", "preset-ian-2022"),
+                "regionPerils": rps,
+                "affectedStates": affected_states,
                 "track": track_pts,
-                "windSwaths": {
-                    "type": "FeatureCollection",
-                    "features": _wind_swath_features(s),
-                },
+                "windSwaths": swaths,
             }
         )
+
     return {
+        "live": is_live,
         "count": len(storms_out),
+        "matchedTotal": matched_total,
+        "catalogTotal": len(catalog),
         "storms": storms_out,
-        "source": "NOAA HURDAT2 / Exposure Eclipse Wind Field",
+        "source": source_label,
     }
 
 
