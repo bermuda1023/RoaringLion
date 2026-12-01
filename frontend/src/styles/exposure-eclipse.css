@@ -1,0 +1,504 @@
+/* Scoped Exposure Eclipse (Peril Vista) visual system.
+ * Lives exclusively inside .ee-workspace so RoaringLion's dark ink-and-brass
+ * theme on all other tabs remains completely untouched.
+ */
+
+.ee-workspace {
+  --ee-brand-900: #0a1f3a;
+  --ee-brand-800: #102a4c;
+  --ee-brand-700: #173762;
+  --ee-brand-600: #1f4a85;
+  --ee-brand-500: #2563a8;
+  --ee-brand-400: #3f80c5;
+  --ee-brand-100: #e5eef9;
+  --ee-brand-50: #f3f7fc;
+
+  --ee-ink-900: #0f172a;
+  --ee-ink-700: #334155;
+  --ee-ink-600: #475569;
+  --ee-ink-500: #64748b;
+  --ee-ink-400: #94a3b8;
+  --ee-ink-300: #cbd5e1;
+  --ee-ink-200: #e2e8f0;
+  --ee-ink-100: #f1f5f9;
+  --ee-ink-50: #f8fafc;
+  --ee-ink-0: #ffffff;
+
+  --ee-ok-700: #166534;
+  --ee-ok-500: #16a34a;
+  --ee-ok-100: #dcfce7;
+  --ee-warn-700: #92400e;
+  --ee-warn-500: #d97706;
+  --ee-warn-100: #fef3c7;
+  --ee-error-700: #991b1b;
+  --ee-error-500: #dc2626;
+  --ee-error-100: #fee2e2;
+  --ee-accent-500: #d97706;
+
+  --ee-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --ee-shadow: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+
+  display: grid;
+  grid-template-rows: auto 1fr;
+  height: 100vh;
+  width: 100%;
+  background: var(--ee-ink-100);
+  color: var(--ee-ink-900);
+  font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.ee-workspace * {
+  box-sizing: border-box;
+}
+
+.ee-header {
+  min-height: 54px;
+  background: linear-gradient(180deg, var(--ee-brand-900) 0%, var(--ee-brand-800) 100%);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-wrap: wrap;
+}
+
+.ee-body {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.ee-left-rail {
+  width: 300px;
+  min-width: 260px;
+  max-width: 340px;
+  background: var(--ee-ink-0);
+  border-right: 1px solid var(--ee-ink-200);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 12px 13px 16px;
+  gap: 11px;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.ee-center {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ee-ink-0);
+  overflow: hidden;
+}
+
+.ee-right-rail {
+  width: 320px;
+  min-width: 280px;
+  max-width: 360px;
+  background: var(--ee-ink-50);
+  border-left: 1px solid var(--ee-ink-200);
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ee-collapsed-rail {
+  width: 28px;
+  background: var(--ee-ink-100);
+  display: grid;
+  place-items: center;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.ee-collapsed-btn {
+  all: unset;
+  cursor: pointer;
+  padding: 12px 4px;
+  color: var(--ee-ink-700);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+}
+
+.ee-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--ee-ink-200);
+  background: var(--ee-ink-50);
+  gap: 8px;
+  row-gap: 6px;
+  flex-shrink: 0;
+}
+
+.ee-map-stage {
+  position: relative;
+  flex: 1 1 0%;
+  min-height: 240px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ee-bottom-drawer {
+  border-top: 1px solid var(--ee-ink-200);
+  background: var(--ee-ink-0);
+  display: flex;
+  flex-direction: column;
+  max-height: 44vh;
+  flex-shrink: 0;
+}
+
+.ee-bottom-drawer.collapsed {
+  max-height: none;
+}
+
+.ee-drawer-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 12px;
+  background: var(--ee-ink-50);
+  border-bottom: 1px solid var(--ee-ink-200);
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ee-drawer-body {
+  overflow-y: auto;
+  padding: 10px 14px 14px;
+}
+
+.ee-card {
+  background: var(--ee-ink-0);
+  border: 1px solid var(--ee-ink-200);
+  border-radius: 6px;
+  padding: 10px 11px;
+  box-shadow: var(--ee-shadow-sm);
+}
+
+.ee-card-active {
+  border-color: var(--ee-brand-500);
+  box-shadow: 0 0 0 2px var(--ee-brand-100);
+}
+
+.ee-section-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ee-ink-500);
+  margin: 0 0 6px;
+}
+
+.ee-btn {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--ee-ink-300);
+  background: var(--ee-ink-0);
+  color: var(--ee-ink-700);
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+
+.ee-btn:hover:not(:disabled) {
+  background: var(--ee-ink-50);
+  border-color: var(--ee-ink-400);
+}
+
+.ee-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ee-btn-primary {
+  background: var(--ee-brand-700);
+  border-color: var(--ee-brand-700);
+  color: #ffffff;
+}
+
+.ee-btn-primary:hover:not(:disabled) {
+  background: var(--ee-brand-600);
+  border-color: var(--ee-brand-600);
+}
+
+.ee-btn-amber {
+  background: var(--ee-accent-500);
+  border-color: var(--ee-accent-500);
+  color: #ffffff;
+}
+
+.ee-btn-amber:hover:not(:disabled) {
+  background: #b45309;
+  border-color: #b45309;
+}
+
+.ee-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ee-brand-600);
+}
+
+.ee-btn-ghost:hover:not(:disabled) {
+  background: var(--ee-brand-50);
+}
+
+.ee-btn-header {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ee-btn-header:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.ee-chip {
+  all: unset;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  color: var(--ee-ink-600);
+  background: var(--ee-ink-0);
+  border: 1px solid var(--ee-ink-300);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 80ms, color 80ms, border-color 80ms;
+}
+
+.ee-chip.active {
+  background: var(--ee-brand-700);
+  border-color: var(--ee-brand-700);
+  color: #ffffff;
+}
+
+.ee-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ee-input,
+.ee-select {
+  font: inherit;
+  font-size: 12px;
+  border: 1px solid var(--ee-ink-300);
+  background: var(--ee-ink-0);
+  color: var(--ee-ink-900);
+  padding: 4px 8px;
+  border-radius: 5px;
+}
+
+.ee-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ee-table th {
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ee-ink-500);
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--ee-ink-200);
+  background: var(--ee-ink-50);
+  position: sticky;
+  top: 0;
+}
+
+.ee-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--ee-ink-100);
+  color: var(--ee-ink-900);
+}
+
+.ee-table tr:hover td {
+  background: var(--ee-brand-50);
+}
+
+.ee-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ee-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ee-badge-ok {
+  background: var(--ee-ok-100);
+  color: var(--ee-ok-700);
+}
+
+.ee-badge-warn {
+  background: var(--ee-warn-100);
+  color: var(--ee-warn-700);
+}
+
+.ee-badge-err {
+  background: var(--ee-error-100);
+  color: var(--ee-error-700);
+}
+
+.ee-badge-info {
+  background: var(--ee-brand-100);
+  color: var(--ee-brand-700);
+}
+
+.ee-impact-bar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 52px;
+  z-index: 6;
+  background: rgba(10, 31, 58, 0.94);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  box-shadow: 0 6px 16px rgba(10, 31, 58, 0.28);
+}
+
+.ee-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ee-kpi-box {
+  background: var(--ee-ink-50);
+  border: 1px solid var(--ee-ink-200);
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+
+.ee-kpi-box-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ee-ink-500);
+}
+
+.ee-kpi-box-val {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ee-ink-900);
+  margin-top: 2px;
+}
+
+.ee-kpi-box-sub {
+  font-size: 11px;
+  color: var(--ee-ink-500);
+  margin-top: 1px;
+}
+
+/* Programme workflow breadcrumb (both dark RoaringLion and navy Exposure Eclipse variants) */
+.rl-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.rl-breadcrumb-dark {
+  padding: 7px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 12px;
+  justify-content: space-between;
+}
+
+.rl-breadcrumb-step {
+  all: unset;
+  cursor: pointer;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: background 80ms, color 80ms, border-color 80ms;
+}
+
+.rl-breadcrumb-dark .rl-breadcrumb-step {
+  color: var(--text-muted);
+  border: 1px solid transparent;
+}
+
+.rl-breadcrumb-dark .rl-breadcrumb-step:hover {
+  color: var(--text-strong);
+  background: var(--surface-2);
+}
+
+.rl-breadcrumb-dark .rl-breadcrumb-step.active {
+  color: #1c1408;
+  background: var(--accent);
+}
+
+.rl-breadcrumb-ee .rl-breadcrumb-step {
+  color: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.rl-breadcrumb-ee .rl-breadcrumb-step:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.rl-breadcrumb-ee .rl-breadcrumb-step.active {
+  color: #0a1f3a;
+  background: #f5b301;
+  border-color: #f5b301;
+}

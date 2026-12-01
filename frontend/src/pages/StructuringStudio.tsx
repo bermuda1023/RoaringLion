@@ -76,9 +76,11 @@ function nodeStyle(nodeType: string, selected: boolean): React.CSSProperties {
 export function StructuringStudio({
   selectedProg,
   onSelectProgramme,
+  onOpenExposure,
 }: {
   selectedProg: ProgrammeDeal;
   onSelectProgramme: (id: string) => void;
+  onOpenExposure?: (id: string) => void;
 }) {
   const qc = useQueryClient();
   const [draftGraph, setDraftGraph] = useState<GraphSpec>(selectedProg.graph);
@@ -517,6 +519,15 @@ export function StructuringStudio({
             >
               Deal Tear-Sheet
             </a>
+            {onOpenExposure && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => onOpenExposure(selectedProg.programmeId)}
+              >
+                Exposure &amp; Map →
+              </button>
+            )}
           </div>
         </div>
 

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { API_BASE, api, fetchJson } from './api/client';
 import { NavIcon } from './components/NavIcon';
+import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
 import { fmtMoneyM, fmtNum } from './utils/format';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
@@ -174,6 +175,28 @@ export function App() {
   const page = PAGE_INFO[tab];
   const apiUp = healthQ.isSuccess;
 
+  // Full left-sidebar swap on the Exposure tab: Exposure Eclipse owns the full
+  // viewport with its own left rail, navy header, breadcrumb trail, and clean
+  // return path back to RoaringLion.
+  if (tab === 'exposure') {
+    return (
+      <ExposureEclipseWorkbench
+        programmes={programmesQ.data ?? []}
+        selectedProgId={selectedProgId}
+        onSelectProgramme={setSelectedProgId}
+        onNavigateTab={(next) => setTab(next)}
+        onOpenStructure={(id) => {
+          setSelectedProgId(id);
+          setTab('dag');
+        }}
+        onExitToRoaringLion={() => setTab('dag')}
+      />
+    );
+  }
+
+  const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'dag', 'exposure'];
+  const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -234,6 +257,16 @@ export function App() {
         </header>
 
       <main className="main">
+        {isWorkflowTab && (
+          <ProgrammeBreadcrumb
+            current={tab as WorkflowTab}
+            programmeId={selectedProg?.programmeId ?? selectedProgId}
+            cedentName={selectedProg?.cedentName}
+            programmeName={selectedProg?.programmeName}
+            status={selectedProg?.status}
+            onNavigate={(next) => setTab(next)}
+          />
+        )}
         {programmesQ.isError && (
           <div className="error-banner">
             <strong>Backend API unreachable</strong> ({API_BASE || 'same-origin /api'}):{' '}
@@ -256,14 +289,6 @@ export function App() {
           />
         )}
 
-        {tab === 'exposure' && (
-          <ExposureEclipseWorkbench
-            programmes={programmesQ.data ?? []}
-            selectedProgId={selectedProgId}
-            onSelectProgramme={setSelectedProgId}
-          />
-        )}
-
         {tab === 'simsets' && <SimSetCatalog />}
 
         {tab === 'burnclaims' && selectedProg && <BurnAndClaims programme={selectedProg} />}
@@ -274,7 +299,21 @@ export function App() {
           <PortfolioOptimizer totalCapital={totalCapital} onChangeCapital={setTotalCapital} />
         )}
 
-        {tab === 'modelsops' && <CatModelsAndOps />}
+        {tab === 'modelsops' && (
+          <CatModelsAndOps
+            programmes={programmesQ.data ?? []}
+            selectedProgId={selectedProgId}
+            onSelectProgramme={setSelectedProgId}
+            onOpenStructure={(id) => {
+              setSelectedProgId(id);
+              setTab('dag');
+            }}
+            onOpenExposure={(id) => {
+              setSelectedProgId(id);
+              setTab('exposure');
+            }}
+          />
+        )}
 
         {tab === 'submissions' && (
           <SubmissionsInbox
@@ -286,7 +325,14 @@ export function App() {
         )}
 
         {tab === 'dag' && selectedProg && programmesQ.data && (
-          <StructuringStudio selectedProg={selectedProg} onSelectProgramme={setSelectedProgId} />
+          <StructuringStudio
+            selectedProg={selectedProg}
+            onSelectProgramme={setSelectedProgId}
+            onOpenExposure={(id) => {
+              setSelectedProgId(id);
+              setTab('exposure');
+            }}
+          />
         )}
 
         {tab === 'portfolio' && (

@@ -2,8 +2,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ExposureMap } from '../components/ExposureMap';
+import {
+  ExposureMap,
+  resolveActiveChoroplethLayer,
+  resolveChoroplethLayerConfig,
+} from '../components/ExposureMap';
 import { placeLevel, stateNameFromUsps } from '../components/exposureMap/fipsToUsps';
+import { resolveEdmDatabaseName } from './CatModelsAndOps';
 import { ExposureEclipseWorkbench } from './ExposureEclipseWorkbench';
 import { colorForValue, divergingStops, quantileStops } from '../utils/exposureColorRamp';
 import type { ProgrammeDeal } from '../types/contracts';
@@ -343,5 +348,451 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
       const latestCa = pushPayloads.filter((p) => p.programmeId === 'prog-ca').at(-1);
       expect(latestCa?.exposedFraction).toBeCloseTo(0.60, 4);
     });
+  });
+
+  it('scopes Deal sidebar to active programme (hiding other programmes), exposes Industry layer, and connects breadcrumb & overlays', async () => {
+    const pushPayloads: any[] = [];
+    const navCalls: string[] = [];
+    const structCalls: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/exposure/presets')) {
+        return new Response(
+          JSON.stringify([
+            {
+              presetId: 'preset-ian-2022',
+              name: 'Hurricane Ian (Cat 4 FL Landfall)',
+              category: 'Cat 4 Hurricane',
+              peril: 'WS',
+              regionPerils: ['US-FL-WS'],
+              windMph: 150,
+              defaultDamageRatio: 0.042,
+              exposedFraction: 0.45,
+              description: 'FL Wind',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/programmes/prog-fl')) {
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-fl',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            cedentId: 'ced-fl',
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            treatyYear: 2027,
+            office: 'BDA',
+            status: 'BOUND',
+            structure: 'OCC_XL',
+            currency: 'USD',
+            serverName: 'BERMUDA-SQL01',
+            edmDatabaseName: 'EDM_FL_2027',
+            ertStatus: 'ERT_READY',
+            totalTivM: 10000,
+            priorTivM: 9200,
+            yoyTivChangePct: 8.7,
+            locationCount: 25000,
+            limitM: 50,
+            attachmentM: 80,
+            signedLine: 1,
+            regionPerils: ['US-FL-WS'],
+            perils: ['WS'],
+            granularTivM: { 'US-FL-WS': 10000 },
+            segmentTivM: { RESIDENTIAL: 6000, COMMERCIAL: 4000 },
+            linkedEdmDatabaseName: null,
+            linkedViaCatModelJob: null,
+            geographies: [],
+            constructionMix: { Wood: 4200 },
+            distanceToCoastMix: { 'a=> At the Coast': 5000 },
+            layers: [{ layerId: 'l1', layerCode: 'L1', layerType: 'OCC_XL', name: '1st FL XL', attachmentM: 80, limitM: 50, signedLine: 1 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/industry')) {
+        return new Response(
+          JSON.stringify({
+            datasetId: 'ds-industry-ws',
+            cedentId: 'ced-industry',
+            cedentName: 'Industry (US Windstorm)',
+            currency: 'USD',
+            source: 'USWS',
+            segment: 'BUNDLED',
+            countyCount: 1276,
+            totalTivM: 67011181,
+            segmentTotalsM: { BUNDLED: 67011181, RESIDENTIAL: 32019108, COMMERCIAL: 32905391, AUTO: 2086680 },
+            note: 'Industry book',
+            mapFeatures: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/overlays/hurricanes')) {
+        return new Response(
+          JSON.stringify({
+            count: 1,
+            source: 'NOAA HURDAT2',
+            storms: [
+              {
+                stormId: 'AL092022',
+                name: 'IAN',
+                year: 2022,
+                landfallState: 'FL',
+                landfallCategory: 4,
+                peakWindKt: 140,
+                peakWindMph: 161.1,
+                presetId: 'preset-ian-2022',
+                regionPerils: ['US-FL-WS'],
+                track: [{ lat: 26.67, lon: -82.22, windKt: 130, windMph: 149.6, category: 4 }],
+                windSwaths: { type: 'FeatureCollection', features: [] },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/push-through-layers')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        pushPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            programmeId: body.programmeId,
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            currency: 'USD',
+            mode: body.mode,
+            curveSetId: 'calibrated-20261020',
+            curveSetLabel: 'Calibrated',
+            regionPerilsEvaluated: ['US-FL-WS'],
+            totalTivM: 10000,
+            exposedTivM: 4500,
+            exposedFraction: body.exposedFraction,
+            effectiveDamageRatio: 0.04,
+            groundUpLossM: 180,
+            lossBandM: { mean: 180, p10: 70, p50: 140, p90: 360 },
+            tivBySegmentM: {},
+            tivByRegionPerilM: {},
+            scenarios: [
+              {
+                label: 'Hurricane IAN',
+                tivM: 4500,
+                damageRatio: 0.04,
+                groundUpLossM: 180,
+                totalCededM: 50,
+                cedentNetLossM: 130,
+                layers: [
+                  {
+                    layerId: 'l1',
+                    layerCode: 'L1',
+                    layerType: 'OCC_XL',
+                    name: '1st FL XL',
+                    deductibleM: 80,
+                    limitM: 50,
+                    share: 1,
+                    lossToLayerM: 50,
+                    cededLossM: 50,
+                    exhausted: true,
+                  },
+                ],
+              },
+            ],
+            payoutSweep: [],
+            deterministicTrace: null,
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const progs = [
+      { programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' },
+      { programmeId: 'prog-other', cedentName: 'Hidden Other Cedent', programmeName: 'Other Treaty', treatyYear: 2027, status: 'QUOTED' },
+    ] as unknown as ProgrammeDeal[];
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench
+          programmes={progs}
+          selectedProgId="prog-fl"
+          onSelectProgramme={() => {}}
+          onNavigateTab={(t) => navCalls.push(t)}
+          onOpenStructure={(id) => structCalls.push(id)}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Left sidebar shows active programme and does NOT list other programmes
+    const sidebar = await screen.findByTestId('ee-left-sidebar');
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain('Florida Mutual');
+    });
+    expect(sidebar.textContent).not.toContain('Hidden Other Cedent');
+
+    // Industry card is clickable even when scoped to a single programme
+    fireEvent.click(screen.getByTestId('ee-industry-card'));
+    await waitFor(() => {
+      expect(screen.getByText(/Viewing Industry Layer/)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('ee-industry-card'));
+
+    // Enable Hurricane wind field overlay and push exposed TIV through layers
+    fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
+    const pushBtn = await screen.findByRole('button', { name: /Push Exposed TIV Through Layers/ });
+    fireEvent.click(pushBtn);
+    await waitFor(() => {
+      expect(pushPayloads.some((p) => p.mode === 'WIND_CURVE' && p.windMph === 161.1)).toBe(true);
+    });
+
+    // Breadcrumb & Open Structure button preserve programme context
+    fireEvent.click(screen.getByRole('button', { name: 'Structuring Studio' }));
+    expect(navCalls).toContain('dag');
+    fireEvent.click(screen.getByRole('button', { name: 'Open Structure →' }));
+    expect(structCalls).toContain('prog-fl');
+  });
+
+  it('Bugbot #1: shows $0 / No geographic overlap and disables push when hurricane, wildfire, or flood does not intersect the programme', async () => {
+    const pushPayloads: any[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/exposure/presets')) {
+        return new Response(
+          JSON.stringify([
+            {
+              presetId: 'preset-ca-eq-m72',
+              name: 'CA EQ',
+              category: 'M7.2 Earthquake',
+              peril: 'EQ',
+              regionPerils: ['US-CA-EQ'],
+              windMph: null,
+              defaultDamageRatio: 0.035,
+              exposedFraction: 0.42,
+              description: 'CA EQ',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/programmes/prog-ca')) {
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-ca',
+            exposureEclipseProgrammeId: 'ee-prog-ca',
+            cedentId: 'ced-ca',
+            cedentName: 'Golden Gate EQ',
+            programmeName: 'CA EQ Tower',
+            treatyYear: 2027,
+            office: 'BDA',
+            status: 'BOUND',
+            structure: 'OCC_XL',
+            currency: 'USD',
+            serverName: 'BERMUDA-SQL01',
+            edmDatabaseName: 'EDM_PACIFIC_EQ_2027',
+            ertStatus: 'ERT_READY',
+            totalTivM: 12000,
+            priorTivM: null,
+            yoyTivChangePct: null,
+            locationCount: 30000,
+            limitM: 60,
+            attachmentM: 100,
+            signedLine: 1,
+            regionPerils: ['US-CA-EQ'],
+            perils: ['EQ'],
+            granularTivM: { 'US-CA-EQ': 12000 },
+            segmentTivM: { RESIDENTIAL: 7000, COMMERCIAL: 5000 },
+            linkedEdmDatabaseName: null,
+            linkedViaCatModelJob: null,
+            geographies: [
+              {
+                geographyId: 'US-CA-06037',
+                name: 'Los Angeles, CA',
+                country: 'US',
+                region: 'US-CA',
+                lat: 34.05,
+                lon: -118.24,
+                regionPeril: 'US-CA-EQ',
+                peril: 'EQ',
+                tivM: 12000,
+                buildingM: 7200,
+                contentsM: 3600,
+                biM: 1200,
+                locationCount: 30000,
+                coastalBand: 'e=> 2.0 - 5 Miles from Coast',
+              },
+            ],
+            constructionMix: {},
+            distanceToCoastMix: {},
+            layers: [{ layerId: 'l-ca', layerCode: 'L1', layerType: 'OCC_XL', name: '1st CA EQ XL', attachmentM: 100, limitM: 60, signedLine: 1 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/overlays/hurricanes')) {
+        return new Response(
+          JSON.stringify({
+            count: 1,
+            source: 'NOAA HURDAT2',
+            storms: [
+              {
+                stormId: 'AL092022',
+                name: 'IAN',
+                year: 2022,
+                landfallState: 'FL',
+                landfallCategory: 4,
+                peakWindKt: 140,
+                peakWindMph: 161.1,
+                presetId: 'preset-ian-2022',
+                regionPerils: ['US-FL-WS'],
+                track: [{ lat: 26.67, lon: -82.22, windKt: 130, windMph: 149.6, category: 4 }],
+                windSwaths: {
+                  type: 'FeatureCollection',
+                  features: [
+                    {
+                      type: 'Feature',
+                      properties: { bandKt: 64 },
+                      geometry: {
+                        type: 'Polygon',
+                        coordinates: [[[-83, 25], [-80, 25], [-80, 28], [-83, 28], [-83, 25]]],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/overlays/flood')) {
+        return new Response(
+          JSON.stringify({
+            live: false,
+            minSeverity: 'Minor',
+            source: 'NWS',
+            counts: { alerts: 1 },
+            notes: [],
+            alerts: {
+              type: 'FeatureCollection',
+              features: [
+                {
+                  type: 'Feature',
+                  properties: { event: 'Flood Warning', severity: 'Severe', state: 'FL' },
+                  geometry: {
+                    type: 'Polygon',
+                    coordinates: [[[-81, 25], [-79, 25], [-79, 27], [-81, 27], [-81, 25]]],
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/push-through-layers')) {
+        pushPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-ca',
+            cedentName: 'Golden Gate EQ',
+            programmeName: 'CA EQ Tower',
+            exposureEclipseProgrammeId: 'ee-prog-ca',
+            currency: 'USD',
+            mode: 'PRESET',
+            curveSetId: 'calibrated-20261020',
+            curveSetLabel: 'Calibrated',
+            regionPerilsEvaluated: ['US-CA-EQ'],
+            totalTivM: 12000,
+            exposedTivM: 5040,
+            exposedFraction: 0.42,
+            effectiveDamageRatio: 0.035,
+            groundUpLossM: 176.4,
+            lossBandM: { mean: 176.4, p10: 60, p50: 120, p90: 350 },
+            tivBySegmentM: {},
+            tivByRegionPerilM: {},
+            scenarios: [],
+            payoutSweep: [],
+            deterministicTrace: null,
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const progs = [
+      { programmeId: 'prog-ca', cedentName: 'Golden Gate EQ', programmeName: 'CA EQ Tower', treatyYear: 2027, status: 'BOUND' },
+    ] as unknown as ProgrammeDeal[];
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench programmes={progs} selectedProgId="prog-ca" onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ee-active-programme-card').textContent).toContain('Golden Gate EQ');
+    });
+
+    // Enable FL Hurricane Ian on a CA-only programme -> must report $0 / No geographic overlap and disable push
+    fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
+    const impactBar = await screen.findByTestId('ee-overlay-impact-bar');
+    expect(impactBar.textContent).toContain('No geographic overlap');
+    expect(impactBar.textContent).toContain('$0.0m');
+    const noOverlapBtn = screen.getByRole('button', { name: 'No Geographic Overlap' }) as HTMLButtonElement;
+    expect(noOverlapBtn.disabled).toBe(true);
+
+    // Disable Hurricanes, enable FL Flood -> also must report $0 / No geographic overlap
+    fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Flood (live)' }));
+    await waitFor(() => {
+      const bar = screen.getByTestId('ee-overlay-impact-bar');
+      expect(bar.textContent).toContain('Flood Alert Footprint');
+      expect(bar.textContent).toContain('No geographic overlap');
+    });
+    expect(pushPayloads.some((p) => p.mode === 'WIND_CURVE' || p.mode === 'DAMAGE_RATIO')).toBe(false);
+  });
+});
+
+describe('Bugbot #2 & #3 helpers', () => {
+  it('Bugbot #2: resolves real programme EDM database name from catalog, prior jobs, or canonical map', () => {
+    expect(
+      resolveEdmDatabaseName(
+        'prog-syn-001',
+        [{ programmeId: 'prog-syn-001', edmDatabaseName: 'Re_BDA_27_BAYSHORE_WS_EDM_01' }],
+        [],
+      ),
+    ).toBe('Re_BDA_27_BAYSHORE_WS_EDM_01');
+    expect(
+      resolveEdmDatabaseName(
+        'prog-custom',
+        [],
+        [{ programmeId: 'prog-custom', edmDatabaseName: 'EDM_PRIOR_RUN_01' }],
+      ),
+    ).toBe('EDM_PRIOR_RUN_01');
+    expect(resolveEdmDatabaseName('prog-farmers-us-27', [], [])).toBe('EDM_FARMERS_2027_Q1');
+    expect(resolveEdmDatabaseName('prog-unknown-99', [], [])).toBe('EDM_PROG-UNKNOWN-99');
+  });
+
+  it('Bugbot #3: pinned map grain spans full zoom range and matches active hover/click layer', () => {
+    const pinnedState = resolveChoroplethLayerConfig('state', 'fill');
+    expect(pinnedState.stateZoomRange).toEqual([0, 22]);
+    expect(pinnedState.stateFillVis).toBe('visible');
+    expect(pinnedState.countyFillVis).toBe('none');
+    expect(resolveActiveChoroplethLayer('state', 'fill')).toBe('state-fill');
+
+    const pinnedCountyBars = resolveChoroplethLayerConfig('county', 'bars');
+    expect(pinnedCountyBars.countyZoomRange).toEqual([0, 22]);
+    expect(pinnedCountyBars.countyBarsVis).toBe('visible');
+    expect(pinnedCountyBars.stateBarsVis).toBe('none');
+    expect(resolveActiveChoroplethLayer('county', 'bars')).toBe('county-bars');
   });
 });

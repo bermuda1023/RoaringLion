@@ -133,6 +133,8 @@ class ExposureGeoRow(CamelModel):
     bi_m: float
     location_count: int
     coastal_band: str
+    industry_tiv_m: float | None = None
+    client_market_share_pct: float | None = None
 
 
 class ExposureClientSummary(CamelModel):
@@ -448,6 +450,7 @@ def build_client_exposure_detail(
 ) -> ExposureClientDetail:
     """Build a complete Exposure Eclipse exposure profile for any RoaringLion contract."""
     from app.exposure.layer_calc import layers_from_contract
+    from app.exposure.overlays import county_industry_tiv_m
 
     rps = _effective_region_perils(contract)
     base_tiv_m = _base_tiv_m_for_contract(contract)
@@ -472,6 +475,8 @@ def build_client_exposure_detail(
             jitter = 0.88 + 0.24 * _deterministic_unit(f"geo:{contract.programme_id}:{rp}:{anchor.geography_id}")
             tiv_g = round(rp_tiv * anchor.weight * jitter, 2)
             locs = max(25, int((tiv_g * 1_000_000) / 360_000))
+            ind_tiv = county_industry_tiv_m(anchor.geography_id)
+            mkt_share = round((tiv_g / ind_tiv) * 100.0, 4) if (ind_tiv and ind_tiv > 0) else None
             row = ExposureGeoRow(
                 geography_id=anchor.geography_id,
                 name=anchor.name,
@@ -487,6 +492,8 @@ def build_client_exposure_detail(
                 bi_m=round(tiv_g * 0.10, 2),
                 location_count=locs,
                 coastal_band=anchor.coastal_band,
+                industry_tiv_m=ind_tiv,
+                client_market_share_pct=mkt_share,
             )
             geo_rows.append(row)
             prev_row = max_row_by_geo.get(anchor.geography_id)
@@ -596,8 +603,12 @@ def build_portfolio_exposure_rollup(
     *,
     statuses: set[str] | None = None,
     peril: str | None = None,
+    perils: set[str] | None = None,
     region_peril: str | None = None,
+    regions: set[str] | None = None,
     office: str | None = None,
+    offices: set[str] | None = None,
+    cedents: set[str] | None = None,
     search: str | None = None,
     linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
@@ -605,23 +616,62 @@ def build_portfolio_exposure_rollup(
     by_id = {c.programme_id: c for c in contracts}
     linked_map = linked_edm_by_prog or {}
 
+    # Compute available facets across the full RoaringLion book so the slice-and-dice UI
+    # always knows every status, peril, region, office, and cedent captured in CMS.
+    status_counts: dict[str, int] = {}
+    avail_perils: set[str] = set()
+    avail_regions: set[str] = set()
+    avail_offices: set[str] = set()
+    avail_cedents: set[str] = set()
+    for c in contracts:
+        st = c.status.value
+        status_counts[st] = status_counts.get(st, 0) + 1
+        for p in c.perils:
+            avail_perils.add(p.value)
+        for rp in _effective_region_perils(c):
+            parts = rp.split("-")
+            avail_regions.add(f"{parts[0]}-{parts[1]}" if len(parts) >= 2 else parts[0])
+        if c.office:
+            avail_offices.add(c.office.upper())
+        if c.cedent_name:
+            avail_cedents.add(c.cedent_name)
+
     filtered: list[ContractFull] = []
     search_l = (search or "").strip().lower()
     peril_u = (peril or "").strip().upper()
+    peril_set: set[str] | None = set(perils) if perils else None
+    if peril_u and peril_u != "ALL":
+        peril_set = (peril_set or set()) | {peril_u}
     rp_u = (region_peril or "").strip().upper()
     office_u = (office or "").strip().upper()
+    office_set: set[str] | None = {o.upper() for o in offices} if offices else None
+    if office_u and office_u != "ALL":
+        office_set = (office_set or set()) | {office_u}
+    region_set: set[str] | None = {r.upper() for r in regions} if regions else None
+    cedent_set: set[str] | None = {c.strip().lower() for c in cedents if c.strip()} if cedents else None
 
     for c in contracts:
         if statuses and c.status.value not in statuses:
             continue
-        if office_u and office_u != "ALL" and c.office.upper() != office_u:
+        if office_set and c.office.upper() not in office_set:
+            continue
+        if cedent_set and c.cedent_name.lower() not in cedent_set:
             continue
         if search_l and search_l not in c.cedent_name.lower() and search_l not in c.programme_name.lower() and search_l not in c.programme_id.lower():
             continue
-        if peril_u and peril_u != "ALL" and peril_u not in {p.value for p in c.perils}:
+        c_perils = {p.value for p in c.perils}
+        if peril_set and not c_perils.intersection(peril_set):
             continue
-        if rp_u and rp_u != "ALL" and rp_u not in _effective_region_perils(c):
+        c_rps = _effective_region_perils(c)
+        if rp_u and rp_u != "ALL" and rp_u not in c_rps:
             continue
+        if region_set:
+            c_regs = {
+                f"{rp.split('-')[0]}-{rp.split('-')[1]}" if len(rp.split("-")) >= 2 else rp
+                for rp in c_rps
+            }
+            if not any(any(cr == r or cr.startswith(r + "-") for r in region_set) for cr in c_regs):
+                continue
         filtered.append(c)
 
     clients: list[ExposureClientSummary] = []
@@ -630,6 +680,7 @@ def build_portfolio_exposure_rollup(
     rp_totals: dict[str, float] = {}
     peril_totals: dict[str, float] = {}
     segment_totals: dict[str, float] = {}
+    status_totals: dict[str, float] = {}
 
     for c in filtered:
         prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
@@ -645,15 +696,20 @@ def build_portfolio_exposure_rollup(
         # Per-programme max across perils at geography grain
         prog_geo_max: dict[str, ExposureGeoRow] = {}
         for g in detail.geographies:
-            if peril_u and peril_u != "ALL" and g.peril != peril_u:
+            if peril_set and g.peril not in peril_set:
                 continue
             if rp_u and rp_u != "ALL" and g.region_peril != rp_u:
+                continue
+            if region_set and not any(g.region.upper() == r or g.region.upper().startswith(r + "-") or g.country.upper() == r for r in region_set):
                 continue
             rp_totals[g.region_peril] = round(rp_totals.get(g.region_peril, 0.0) + g.tiv_m, 2)
             peril_totals[g.peril] = round(peril_totals.get(g.peril, 0.0) + g.tiv_m, 2)
             prev = prog_geo_max.get(g.geography_id)
             if prev is None or g.tiv_m > prev.tiv_m:
                 prog_geo_max[g.geography_id] = g
+
+        prog_scoped_tiv = round(sum(g.tiv_m for g in prog_geo_max.values()), 2)
+        status_totals[c.status.value] = round(status_totals.get(c.status.value, 0.0) + prog_scoped_tiv, 2)
 
         for gid, g in prog_geo_max.items():
             slot = geo_accum.get(gid)
@@ -670,6 +726,7 @@ def build_portfolio_exposure_rollup(
                     "programmeCount": 0,
                     "perils": set(),
                     "cedents": set(),
+                    "industryTivM": g.industry_tiv_m,
                 }
                 geo_accum[gid] = slot
             slot["tivM"] = round(slot["tivM"] + g.tiv_m, 2)
@@ -687,6 +744,8 @@ def build_portfolio_exposure_rollup(
     map_features = []
     for slot in sorted(geo_accum.values(), key=lambda x: -x["tivM"]):
         share = round((slot["tivM"] / total_tiv_m) * 100.0, 2) if total_tiv_m > 0 else 0.0
+        ind_tiv = slot.get("industryTivM")
+        mkt_share = round((slot["tivM"] / ind_tiv) * 100.0, 4) if (ind_tiv and ind_tiv > 0) else None
         map_features.append(
             {
                 "geographyId": slot["geographyId"],
@@ -701,6 +760,8 @@ def build_portfolio_exposure_rollup(
                 "programmeCount": slot["programmeCount"],
                 "perils": sorted(slot["perils"]),
                 "topCedents": sorted(slot["cedents"])[:5],
+                "industryTivM": ind_tiv,
+                "clientMarketSharePct": mkt_share,
             }
         )
 
@@ -713,6 +774,13 @@ def build_portfolio_exposure_rollup(
         "byRegionPerilM": dict(sorted(rp_totals.items(), key=lambda kv: -kv[1])),
         "byPerilM": dict(sorted(peril_totals.items(), key=lambda kv: -kv[1])),
         "bySegmentM": segment_totals,
+        "byStatusM": dict(sorted(status_totals.items(), key=lambda kv: -kv[1])),
+        "availableStatuses": sorted(status_counts.keys()),
+        "statusCounts": status_counts,
+        "availablePerils": sorted(avail_perils),
+        "availableRegions": sorted(avail_regions),
+        "availableOffices": sorted(avail_offices),
+        "availableCedents": sorted(avail_cedents),
         "mapFeatures": map_features,
         "clients": [c.model_dump(by_alias=True) for c in clients],
     }

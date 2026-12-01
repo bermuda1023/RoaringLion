@@ -416,3 +416,58 @@ def test_regression_ilw_attaches_on_industry_index_units():
     )
     assert draft_below.scenarios[0].layers[0].ceded_loss_m == 0.0
 
+
+def test_embedded_exposure_eclipse_overlays_industry_and_portfolio_slice_and_dice():
+    client = TestClient(app)
+
+    # 1. Portfolio slice & dice across statuses, perils, regions, offices, and cedents
+    r_all = client.get("/api/exposure/portfolio", params={"statuses": "ALL"})
+    assert r_all.status_code == 200
+    all_port = r_all.json()
+    assert len(all_port["availableStatuses"]) >= 2
+    assert len(all_port["availableRegions"]) >= 4
+    assert len(all_port["availableOffices"]) >= 2
+    assert len(all_port["availableCedents"]) >= 10
+    assert sum(all_port["statusCounts"].values()) == all_port["programmeCount"]
+
+    r_sliced = client.get(
+        "/api/exposure/portfolio",
+        params={"statuses": "BOUND,QUOTED", "perils": "WS,EQ", "offices": "BDA"},
+    )
+    assert r_sliced.status_code == 200
+    sliced = r_sliced.json()
+    assert sliced["programmeCount"] > 0
+    assert sliced["programmeCount"] <= all_port["programmeCount"]
+    for c in sliced["clients"]:
+        assert c["status"] in {"BOUND", "QUOTED"}
+        assert c["office"] == "BDA"
+
+    # 2. Industry exposure book (1,276 US counties, segment splits, never summed into portfolio TIV)
+    r_ind_b = client.get("/api/exposure/industry", params={"segment": "BUNDLED"})
+    r_ind_r = client.get("/api/exposure/industry", params={"segment": "RESIDENTIAL"})
+    assert r_ind_b.status_code == 200
+    assert r_ind_r.status_code == 200
+    ind_b = r_ind_b.json()
+    ind_r = r_ind_r.json()
+    assert ind_b["countyCount"] == 1276
+    assert ind_b["totalTivM"] > ind_r["totalTivM"] > 0
+    assert all_port["totalTivM"] < ind_b["totalTivM"] * 0.1  # Industry book never contaminates client portfolio
+
+    # 3. Hurricane tracks & wind-field swaths
+    r_h = client.get("/api/exposure/overlays/hurricanes", params={"minCategory": 3})
+    assert r_h.status_code == 200
+    h = r_h.json()
+    assert h["count"] >= 8
+    assert all(s["landfallCategory"] >= 3 for s in h["storms"])
+    assert len(h["storms"][0]["windSwaths"]["features"]) >= 2
+
+    # 4. Hazard risk grids (tornado & hail)
+    for hz in ("tornado", "hail"):
+        r_hz = client.get(f"/api/exposure/overlays/hazards/{hz}")
+        assert r_hz.status_code == 200
+        body = r_hz.json()
+        assert body["hazard"] == hz
+        assert len(body["grid"]) > 100
+        assert len(body["legend"]["palette"]) == 5
+
+
