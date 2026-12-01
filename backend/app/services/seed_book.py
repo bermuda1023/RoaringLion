@@ -1624,6 +1624,7 @@ def build_synthetic_book_records(
             collateral_required=0.0,
             currency="USD",
             sim_set_id=sim_id,
+            exposure_eclipse_programme_id=f"ee-{spec.programme_id}",
             region_perils_json=json.dumps(spec.region_perils),
             perils_json=json.dumps([p.value for p in spec.perils]),
             custom_tags_json=json.dumps(spec.custom_tags),

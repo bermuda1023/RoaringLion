@@ -72,6 +72,8 @@ from app.services.portfolio_snapshot import (
     snapshot_loss_files,
 )
 from app.services.sim_sets import SimSetStore
+from app.adapters.cat_models import CatModelOrchestrator
+from app.routes_exposure import create_exposure_router
 from app.routes_extended import create_extended_router
 from app.routes_intake import create_intake_router
 
@@ -967,6 +969,8 @@ def get_benchmarks() -> dict:
     return json.loads(bench_file.read_text())
 
 
+CAT_ORCH = CatModelOrchestrator()
+
 app.include_router(
     create_extended_router(
         contract_store=CONTRACT_STORE,
@@ -974,6 +978,15 @@ app.include_router(
         lineage=LINEAGE,
         base_sim_id=_base_yelt.sim_set_id,
         ind_sim_id=_ind_yelt.sim_set_id,
+        cat_orch=CAT_ORCH,
+    )
+)
+
+app.include_router(
+    create_exposure_router(
+        contract_store=CONTRACT_STORE,
+        lineage=LINEAGE,
+        get_linked_edm_map=lambda: CAT_ORCH.linked_edms,
     )
 )
 

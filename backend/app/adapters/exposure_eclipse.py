@@ -1,13 +1,16 @@
-"""Phase 6: Bi-Directional ExposureEclipse (Peril Vista) Integration Adapter."""
+"""Unified ExposureEclipse (Peril Vista) adapter backed by the embedded exposure engine.
+
+Retains the ``ExposureProgrammeRef`` / ``BoundDealSyncEvent`` / ``ExposureEclipseClient``
+surface for backward compatibility with existing routes and tests, while serving every
+RoaringLion programme directly from the merged ``app.exposure.catalog`` engine.
+"""
 
 from __future__ import annotations
 
-import os
 from datetime import datetime, timezone
-from typing import Any
+from typing import Callable
 
-import httpx
-
+from app.exposure.catalog import build_client_exposure_detail
 from app.models.common import CamelModel
 
 
@@ -38,74 +41,60 @@ class BoundDealSyncEvent(CamelModel):
 
 
 class ExposureEclipseClient:
-    """Calls ExposureEclipse over HTTP when EXPOSURE_ECLIPSE_BASE_URL is configured; mock fixtures otherwise."""
+    """Embedded Exposure Eclipse client backed by RoaringLion's ContractStore."""
 
-    def __init__(self) -> None:
-        self.base_url = os.getenv("EXPOSURE_ECLIPSE_BASE_URL", "").rstrip("/")
-        self.token = os.getenv("EXPOSURE_ECLIPSE_API_TOKEN", "")
+    def __init__(
+        self,
+        contract_store=None,
+        get_linked_edm_map: Callable[[], dict[str, tuple[str, str]]] | None = None,
+    ) -> None:
+        self._contract_store = contract_store
+        self._get_linked_edm_map = get_linked_edm_map
         self.sync_outbox: list[BoundDealSyncEvent] = []
 
     def list_exposure_programmes(self) -> list[ExposureProgrammeRef]:
-        if self.base_url:
-            try:
-                headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-                r = httpx.get(f"{self.base_url}/api/cedents", headers=headers, timeout=5.0)
-                if r.status_code == 200:
-                    data = r.json().get("cedents", [])
-                    out: list[ExposureProgrammeRef] = []
-                    for ced in data:
-                        for ch in ced.get("chains", []):
-                            for p in ch.get("programmes", []):
-                                edm = p.get("edm", {})
-                                out.append(
-                                    ExposureProgrammeRef(
-                                        cedent_id=ced["cedentId"],
-                                        cedent_name=ced["cedentName"],
-                                        chain_id=ch["chainId"],
-                                        programme_id=p["programmeId"],
-                                        programme_name=p["programmeName"],
-                                        treaty_year=p["treatyYear"],
-                                        office=p.get("office", "BDA"),
-                                        server_name=edm.get("serverName", "SQL-PROD-01"),
-                                        edm_database_name=edm.get("edmDatabaseName", "EDM_LIVE"),
-                                        currency=edm.get("currency", "USD"),
-                                        total_tiv_m=0.0,
-                                        granular_tiv_m={},
-                                    )
-                                )
-                    return out
-            except Exception:
-                pass
+        if self._contract_store is not None:
+            linked = self._get_linked_edm_map() if self._get_linked_edm_map else {}
+            out: list[ExposureProgrammeRef] = []
+            for c in self._contract_store.list_contracts():
+                edm_ov, job_id = linked.get(c.programme_id, (None, None))
+                detail = build_client_exposure_detail(
+                    c,
+                    linked_edm_override=edm_ov,
+                    linked_job_id=job_id,
+                )
+                out.append(
+                    ExposureProgrammeRef(
+                        cedent_id=detail.cedent_id,
+                        cedent_name=detail.cedent_name,
+                        chain_id=detail.chain_id,
+                        programme_id=detail.exposure_eclipse_programme_id,
+                        programme_name=detail.programme_name,
+                        treaty_year=detail.treaty_year,
+                        office=detail.office,
+                        server_name=detail.server_name,
+                        edm_database_name=detail.edm_database_name,
+                        currency=detail.currency,
+                        total_tiv_m=detail.total_tiv_m,
+                        granular_tiv_m=detail.granular_tiv_m,
+                    )
+                )
+            return out
 
-        # Mock ExposureEclipse catalogue mirroring bermuda1023/ExposureEclipse schema
         return [
             ExposureProgrammeRef(
-                cedent_id="ced-farmers",
+                cedent_id="ced-farmers-group",
                 cedent_name="Farmers Group",
-                chain_id="ch-farmers-bda-nat",
-                programme_id="ee-farmers-2027",
-                programme_name="Farmers Nationwide Multi-Peril 2027",
+                chain_id="chain-prog-farmers-us",
+                programme_id="ee-prog-farmers-us-27",
+                programme_name="US Wind Occ + Agg Tower",
                 treaty_year=2027,
                 office="BDA",
-                server_name="SQL-CAT-01",
-                edm_database_name="EDM_FARMERS_2027_Q1",
+                server_name="BERMUDA-SQL01",
+                edm_database_name="Re_BDA_27_FARMERS_GROUP_WS_EDM_01",
                 currency="USD",
                 total_tiv_m=48_500.0,
                 granular_tiv_m={"US-FL-WS": 14_200.0, "US-TX-WS": 11_800.0, "US-SE-WS": 9_400.0, "US-CA-EQ": 13_100.0},
-            ),
-            ExposureProgrammeRef(
-                cedent_id="ced-pacific",
-                cedent_name="Pacific Re",
-                chain_id="ch-pacific-eq",
-                programme_id="ee-pacific-2027",
-                programme_name="Pacific Rim EQ 2027",
-                treaty_year=2027,
-                office="BDA",
-                server_name="SQL-CAT-02",
-                edm_database_name="EDM_PACIFIC_EQ_2027",
-                currency="USD",
-                total_tiv_m=31_000.0,
-                granular_tiv_m={"US-CA-EQ": 16_500.0, "JP-KANTO-EQ": 14_500.0},
             ),
         ]
 
@@ -127,7 +116,7 @@ class ExposureEclipseClient:
             limit_m=limit_m,
             rol=rol,
             synced_at=datetime.now(timezone.utc),
-            mode="http" if self.base_url else "mock_outbox",
+            mode="embedded",
         )
         self.sync_outbox.insert(0, evt)
         return evt

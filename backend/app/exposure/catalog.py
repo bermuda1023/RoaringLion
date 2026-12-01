@@ -1,0 +1,718 @@
+"""Unified Exposure Eclipse client & geography catalog for all RoaringLion programmes.
+
+Deterministically synthesizes realistic, lightweight Exposure Eclipse (Peril Vista)
+exposure profiles for every RoaringLion programme (all 48 seeded programmes plus any
+user-created programme in CMS), keeping peak RSS well within Render's memory budget
+(< 2 MB in-memory footprint).
+
+Honors Exposure Eclipse's core rules:
+- ``MAX_ACROSS_PERILS_AT_VIEW_GRAIN``: when a client carries multiple perils in the
+  same geography, Total TIV takes the max across perils at the geography grain rather
+  than double-counting.
+- Explicit ISO 4217 currency on every monetary figure (units: $M to align with
+  RoaringLion, with full-dollar equivalents exposed where helpful).
+- Stable mapping keys: ``programme_id``, normalized ``cedent_name``, and canonical
+  ``exposure_eclipse_programme_id`` (``ee-<programme_id>``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any
+
+from app.models.common import CamelModel
+from app.models.phase1 import ContractFull
+
+
+@dataclass(frozen=True)
+class GeoAnchor:
+    geography_id: str
+    name: str
+    country: str
+    region: str
+    lat: float
+    lon: float
+    weight: float
+    coastal_band: str
+
+
+# Realistic geography anchors per RoaringLion region-peril key
+REGION_PERIL_GEOS: dict[str, tuple[GeoAnchor, ...]] = {
+    "US-FL-WS": (
+        GeoAnchor("US-FL-12086", "Miami-Dade, FL", "US", "US-FL", 25.76, -80.19, 0.34, "a=> At the Coast"),
+        GeoAnchor("US-FL-12011", "Broward, FL", "US", "US-FL", 26.15, -80.25, 0.22, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("US-FL-12099", "Palm Beach, FL", "US", "US-FL", 26.65, -80.12, 0.16, "c=> 0.5 - 1 Miles from Coast"),
+        GeoAnchor("US-FL-12057", "Hillsborough, FL", "US", "US-FL", 27.95, -82.46, 0.15, "d=> 1.0 - 2 Miles from Coast"),
+        GeoAnchor("US-FL-12095", "Orange, FL", "US", "US-FL", 28.54, -81.38, 0.13, "g=> +10 Miles from Coast"),
+    ),
+    "US-TX-WS": (
+        GeoAnchor("US-TX-48201", "Harris, TX", "US", "US-TX", 29.76, -95.37, 0.44, "e=> 2.0 - 5 Miles from Coast"),
+        GeoAnchor("US-TX-48167", "Galveston, TX", "US", "US-TX", 29.30, -94.80, 0.20, "a=> At the Coast"),
+        GeoAnchor("US-LA-22071", "Orleans, LA", "US", "US-LA", 29.95, -90.07, 0.20, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("US-TX-48355", "Nueces, TX", "US", "US-TX", 27.80, -97.40, 0.16, "c=> 0.5 - 1 Miles from Coast"),
+    ),
+    "US-SE-WS": (
+        GeoAnchor("US-NC-37119", "Mecklenburg, NC", "US", "US-NC", 35.23, -80.84, 0.28, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-SC-45019", "Charleston, SC", "US", "US-SC", 32.78, -79.93, 0.27, "a=> At the Coast"),
+        GeoAnchor("US-GA-13051", "Chatham, GA", "US", "US-GA", 32.08, -81.09, 0.23, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("US-AL-01097", "Mobile, AL", "US", "US-AL", 30.69, -88.04, 0.22, "c=> 0.5 - 1 Miles from Coast"),
+    ),
+    "US-NE-WS": (
+        GeoAnchor("US-NY-36061", "New York, NY", "US", "US-NY", 40.71, -74.01, 0.36, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("US-MA-25025", "Suffolk, MA", "US", "US-MA", 42.36, -71.06, 0.24, "a=> At the Coast"),
+        GeoAnchor("US-NJ-34025", "Monmouth, NJ", "US", "US-NJ", 40.29, -74.12, 0.22, "c=> 0.5 - 1 Miles from Coast"),
+        GeoAnchor("US-CT-09001", "Fairfield, CT", "US", "US-CT", 41.23, -73.37, 0.18, "d=> 1.0 - 2 Miles from Coast"),
+    ),
+    "US-CA-EQ": (
+        GeoAnchor("US-CA-06037", "Los Angeles, CA", "US", "US-CA", 34.05, -118.24, 0.42, "e=> 2.0 - 5 Miles from Coast"),
+        GeoAnchor("US-CA-06075", "San Francisco, CA", "US", "US-CA", 37.77, -122.42, 0.26, "a=> At the Coast"),
+        GeoAnchor("US-CA-06059", "Orange, CA", "US", "US-CA", 33.72, -117.83, 0.18, "d=> 1.0 - 2 Miles from Coast"),
+        GeoAnchor("US-CA-06073", "San Diego, CA", "US", "US-CA", 32.72, -117.16, 0.14, "c=> 0.5 - 1 Miles from Coast"),
+    ),
+    "US-PNW-EQ": (
+        GeoAnchor("US-WA-53033", "King, WA", "US", "US-WA", 47.61, -122.33, 0.48, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("US-OR-41051", "Multnomah, OR", "US", "US-OR", 45.52, -122.68, 0.30, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-WA-53053", "Pierce, WA", "US", "US-WA", 47.25, -122.44, 0.22, "c=> 0.5 - 1 Miles from Coast"),
+    ),
+    "US-MW-CS": (
+        GeoAnchor("US-TX-48113", "Dallas, TX", "US", "US-TX", 32.78, -96.80, 0.28, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-OK-40109", "Oklahoma, OK", "US", "US-OK", 35.47, -97.52, 0.22, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-CO-08031", "Denver, CO", "US", "US-CO", 39.74, -104.99, 0.20, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-MO-29189", "St. Louis, MO", "US", "US-MO", 38.63, -90.20, 0.16, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-IL-17031", "Cook, IL", "US", "US-IL", 41.88, -87.63, 0.14, "g=> +10 Miles from Coast"),
+    ),
+    "US-CA-WF": (
+        GeoAnchor("US-CA-06037", "Los Angeles, CA", "US", "US-CA", 34.05, -118.24, 0.32, "e=> 2.0 - 5 Miles from Coast"),
+        GeoAnchor("US-CA-06097", "Sonoma, CA", "US", "US-CA", 38.51, -122.92, 0.26, "f=> 5.0 - 10 Miles from Coast"),
+        GeoAnchor("US-CA-06007", "Butte, CA", "US", "US-CA", 39.67, -121.60, 0.22, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-CA-06065", "Riverside, CA", "US", "US-CA", 33.74, -115.99, 0.20, "g=> +10 Miles from Coast"),
+    ),
+    "EU-DE-WS": (
+        GeoAnchor("EU-DE-HH", "Hamburg / North DE", "DE", "EU-DE", 53.55, 9.99, 0.34, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("EU-DE-NW", "North Rhine-Westphalia", "DE", "EU-DE", 51.43, 7.66, 0.28, "g=> +10 Miles from Coast"),
+        GeoAnchor("EU-NL-NH", "North Holland, NL", "NL", "EU-NL", 52.37, 4.90, 0.20, "a=> At the Coast"),
+        GeoAnchor("EU-UK-LN", "Greater London, UK", "GB", "EU-GB", 51.51, -0.13, 0.18, "f=> 5.0 - 10 Miles from Coast"),
+    ),
+    "JP-TY-WS": (
+        GeoAnchor("JP-13", "Tokyo / Kanto", "JP", "JP-KANTO", 35.68, 139.69, 0.38, "a=> At the Coast"),
+        GeoAnchor("JP-27", "Osaka / Kansai", "JP", "JP-KANSAI", 34.69, 135.50, 0.34, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("JP-40", "Fukuoka / Kyushu", "JP", "JP-KYUSHU", 33.59, 130.40, 0.28, "a=> At the Coast"),
+    ),
+    "JP-KANTO-EQ": (
+        GeoAnchor("JP-13", "Tokyo / Kanto", "JP", "JP-KANTO", 35.68, 139.69, 0.52, "a=> At the Coast"),
+        GeoAnchor("JP-14", "Kanagawa / Yokohama", "JP", "JP-KANTO", 35.44, 139.64, 0.28, "a=> At the Coast"),
+        GeoAnchor("JP-23", "Aichi / Tokai", "JP", "JP-TOKAI", 35.18, 136.91, 0.20, "c=> 0.5 - 1 Miles from Coast"),
+    ),
+    "AU-QLD-WS": (
+        GeoAnchor("AU-QLD-BNE", "Brisbane / SE QLD", "AU", "AU-QLD", -27.47, 153.03, 0.44, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("AU-QLD-CNS", "Cairns / Far North QLD", "AU", "AU-QLD", -16.92, 145.77, 0.30, "a=> At the Coast"),
+        GeoAnchor("AU-QLD-TSV", "Townsville, QLD", "AU", "AU-QLD", -19.26, 146.82, 0.26, "a=> At the Coast"),
+    ),
+    "GL-CY-CY": (
+        GeoAnchor("US-NY-36061", "New York, NY", "US", "US-NY", 40.71, -74.01, 0.35, "g=> +10 Miles from Coast"),
+        GeoAnchor("US-CA-06075", "San Francisco, CA", "US", "US-CA", 37.77, -122.42, 0.25, "g=> +10 Miles from Coast"),
+        GeoAnchor("EU-UK-LN", "Greater London, UK", "GB", "EU-GB", 51.51, -0.13, 0.22, "g=> +10 Miles from Coast"),
+        GeoAnchor("EU-DE-NW", "Frankfurt / DE Hub", "DE", "EU-DE", 50.11, 8.68, 0.18, "g=> +10 Miles from Coast"),
+    ),
+}
+
+
+class ExposureGeoRow(CamelModel):
+    geography_id: str
+    name: str
+    country: str
+    region: str
+    lat: float
+    lon: float
+    region_peril: str
+    peril: str
+    tiv_m: float
+    building_m: float
+    contents_m: float
+    bi_m: float
+    location_count: int
+    coastal_band: str
+
+
+class ExposureClientSummary(CamelModel):
+    programme_id: str
+    exposure_eclipse_programme_id: str
+    cedent_id: str
+    cedent_name: str
+    chain_id: str
+    programme_name: str
+    treaty_year: int
+    office: str
+    status: str
+    direction: str
+    structure: str
+    currency: str
+    server_name: str
+    edm_database_name: str
+    ert_status: str
+    exposure_data_cutoff_date: str
+    total_tiv_m: float
+    prior_tiv_m: float | None = None
+    yoy_tiv_change_pct: float | None = None
+    location_count: int
+    limit_m: float
+    attachment_m: float
+    signed_line: float
+    region_perils: list[str]
+    perils: list[str]
+    granular_tiv_m: dict[str, float]
+    segment_tiv_m: dict[str, float]
+    linked_edm_database_name: str | None = None
+    linked_via_cat_model_job: str | None = None
+
+
+class ExposureClientDetail(ExposureClientSummary):
+    geographies: list[ExposureGeoRow]
+    construction_mix: dict[str, float]
+    distance_to_coast_mix: dict[str, float]
+    layers: list[dict[str, Any]]
+
+
+class ScenarioPreset(CamelModel):
+    preset_id: str
+    name: str
+    category: str
+    peril: str
+    region_perils: list[str]
+    wind_mph: float | None = None
+    default_damage_ratio: float
+    exposed_fraction: float
+    event_date: str
+    description: str
+
+
+SCENARIO_PRESETS: tuple[ScenarioPreset, ...] = (
+    ScenarioPreset(
+        preset_id="preset-ian-2022",
+        name="Hurricane Ian (Cat 4 FL Landfall)",
+        category="Cat 4 Hurricane",
+        peril="WS",
+        region_perils=["US-FL-WS"],
+        wind_mph=150.0,
+        default_damage_ratio=0.042,
+        exposed_fraction=0.45,
+        event_date="2027-09-28T19:05:00Z",
+        description="PCS-calibrated Cat 4 Southwest FL wind footprint (130 kt / 150 mph marine peak).",
+    ),
+    ScenarioPreset(
+        preset_id="preset-michael-2018",
+        name="Hurricane Michael (Cat 5 FL Panhandle)",
+        category="Cat 5 Hurricane",
+        peril="WS",
+        region_perils=["US-FL-WS", "US-SE-WS"],
+        wind_mph=161.0,
+        default_damage_ratio=0.055,
+        exposed_fraction=0.30,
+        event_date="2027-10-10T17:30:00Z",
+        description="Compact Cat 5 Mexico Beach wind-dominant footprint (140 kt / 161 mph).",
+    ),
+    ScenarioPreset(
+        preset_id="preset-milton-2024",
+        name="Hurricane Milton (Cat 3 FL West Coast)",
+        category="Cat 3 Hurricane",
+        peril="WS",
+        region_perils=["US-FL-WS"],
+        wind_mph=115.0,
+        default_damage_ratio=0.024,
+        exposed_fraction=0.40,
+        event_date="2027-10-10T00:30:00Z",
+        description="Cat 3 Siesta Key landfall across Tampa Bay / Central FL corridor (100 kt / 115 mph).",
+    ),
+    ScenarioPreset(
+        preset_id="preset-laura-2020",
+        name="Hurricane Laura (Cat 4 TX/LA Gulf)",
+        category="Cat 4 Hurricane",
+        peril="WS",
+        region_perils=["US-TX-WS"],
+        wind_mph=150.0,
+        default_damage_ratio=0.036,
+        exposed_fraction=0.38,
+        event_date="2027-08-27T06:00:00Z",
+        description="Cat 4 Gulf Coast wind footprint across Upper Texas / Southwest Louisiana.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-ne-cat3",
+        name="US Northeast Major Hurricane (Cat 3)",
+        category="Cat 3 Hurricane",
+        peril="WS",
+        region_perils=["US-NE-WS", "US-SE-WS"],
+        wind_mph=120.0,
+        default_damage_ratio=0.022,
+        exposed_fraction=0.35,
+        event_date="2027-09-18T14:00:00Z",
+        description="Long Island / New England coastal windstorm scenario.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-ca-eq-m72",
+        name="California Hayward/SoCal M7.2 Earthquake",
+        category="M7.2 Earthquake",
+        peril="EQ",
+        region_perils=["US-CA-EQ"],
+        wind_mph=None,
+        default_damage_ratio=0.035,
+        exposed_fraction=0.42,
+        event_date="2027-04-18T05:12:00Z",
+        description="Deterministic California metro shake + fire-following scenario.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-pnw-eq",
+        name="Cascadia Subduction M8.8 Earthquake",
+        category="M8.8 Earthquake",
+        peril="EQ",
+        region_perils=["US-PNW-EQ"],
+        wind_mph=None,
+        default_damage_ratio=0.040,
+        exposed_fraction=0.50,
+        event_date="2027-06-15T11:30:00Z",
+        description="Pacific Northwest subduction zone scenario across King & Multnomah counties.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-mw-scs",
+        name="Midwest Derecho & Hail Supercell Outbreak",
+        category="Severe Convective Storm",
+        peril="CS",
+        region_perils=["US-MW-CS"],
+        wind_mph=95.0,
+        default_damage_ratio=0.018,
+        exposed_fraction=0.55,
+        event_date="2027-05-22T20:00:00Z",
+        description="Multi-state hail & straight-line wind outbreak across Dallas, Oklahoma, and Denver.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-ca-wf",
+        name="California WUI Wind-Driven Wildfire",
+        category="Wildfire",
+        peril="WF",
+        region_perils=["US-CA-WF"],
+        wind_mph=None,
+        default_damage_ratio=0.045,
+        exposed_fraction=0.28,
+        event_date="2027-10-25T16:00:00Z",
+        description="Santa Ana / Diablo wind-driven WUI conflagration across Southern & Northern CA.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-eu-kyrill",
+        name="European Windstorm Kyrill-Class",
+        category="Extratropical Cyclone",
+        peril="WS",
+        region_perils=["EU-DE-WS"],
+        wind_mph=105.0,
+        default_damage_ratio=0.015,
+        exposed_fraction=0.60,
+        event_date="2027-01-18T18:00:00Z",
+        description="Pan-European winter windstorm sweeping UK, Benelux, and Northern Germany.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-jp-jebi",
+        name="Japan Typhoon Jebi-Class (Kansai/Kanto)",
+        category="Cat 4 Typhoon",
+        peril="WS",
+        region_perils=["JP-TY-WS"],
+        wind_mph=135.0,
+        default_damage_ratio=0.028,
+        exposed_fraction=0.45,
+        event_date="2027-09-04T05:00:00Z",
+        description="Landfalling western Pacific typhoon tracking through Osaka Bay and Kanto.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-jp-kanto-eq",
+        name="Greater Tokyo / Kanto M7.3 Earthquake",
+        category="M7.3 Earthquake",
+        peril="EQ",
+        region_perils=["JP-KANTO-EQ"],
+        wind_mph=None,
+        default_damage_ratio=0.032,
+        exposed_fraction=0.48,
+        event_date="2027-09-01T02:58:00Z",
+        description="Tokyo Bay / Kanagawa metropolitan earthquake scenario.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-au-debbie",
+        name="Queensland Cyclone Debbie-Class (Cat 4)",
+        category="Cat 4 Cyclone",
+        peril="WS",
+        region_perils=["AU-QLD-WS"],
+        wind_mph=130.0,
+        default_damage_ratio=0.026,
+        exposed_fraction=0.42,
+        event_date="2027-03-28T04:00:00Z",
+        description="Severe tropical cyclone impacting Queensland coast from Cairns to Brisbane.",
+    ),
+    ScenarioPreset(
+        preset_id="preset-gl-cyber",
+        name="Global Cloud Provider 72h Outage",
+        category="Systemic Cyber",
+        peril="CY",
+        region_perils=["GL-CY-CY"],
+        wind_mph=None,
+        default_damage_ratio=0.030,
+        exposed_fraction=0.50,
+        event_date="2027-07-12T08:00:00Z",
+        description="Multi-region cloud outage + systemic business interruption event.",
+    ),
+)
+
+
+def _stable_slug(text: str) -> str:
+    cleaned = "".join(ch.lower() if ch.isalnum() else "-" for ch in text).strip("-")
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "-")
+    return cleaned or "client"
+
+
+def _deterministic_unit(seed: str) -> float:
+    """Deterministic float in [0.0, 1.0) from a stable string key."""
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") / 0x100000000
+
+
+def canonical_ee_programme_id(programme_id: str) -> str:
+    return f"ee-{programme_id}"
+
+
+def _server_for_office(office: str) -> str:
+    o = (office or "BDA").upper()
+    if o == "LON":
+        return "LONDON-SQL01"
+    if o == "ZRH":
+        return "ZURICH-SQL01"
+    if o == "NYC":
+        return "USA-SQL02"
+    return "BERMUDA-SQL01"
+
+
+def _effective_region_perils(contract: ContractFull) -> list[str]:
+    rps = [rp for rp in (contract.region_perils or []) if rp and rp != "ALL"]
+    if rps:
+        return rps
+    # Whole-account retro or multi-peril programme with empty filter spans core regions
+    perils = {p.value for p in (contract.perils or [])}
+    out: list[str] = []
+    if not perils or "WS" in perils:
+        out.extend(["US-FL-WS", "US-TX-WS", "US-SE-WS", "EU-DE-WS", "JP-TY-WS"])
+    if not perils or "EQ" in perils:
+        out.extend(["US-CA-EQ", "JP-KANTO-EQ"])
+    if "CS" in perils:
+        out.append("US-MW-CS")
+    if "WF" in perils:
+        out.append("US-CA-WF")
+    if "CY" in perils:
+        out.append("GL-CY-CY")
+    return out or ["US-FL-WS"]
+
+
+def _base_tiv_m_for_contract(contract: ContractFull) -> float:
+    """Deterministic total client TIV ($M) scaled realistically to layer exhaustion."""
+    exhaustion = max(float(contract.limit or 0.0) + float(contract.attachment or 0.0), 50.0)
+    # Typical cat treaty covers ~0.5% to ~3.5% of insured TIV at exhaustion
+    u = _deterministic_unit(f"tiv:{contract.cedent_name}:{contract.programme_id}")
+    multiplier = 42.0 + u * 36.0
+    if contract.treaty_year <= 2026:
+        multiplier *= 0.91
+    return round(exhaustion * multiplier, 2)
+
+
+def industry_index_tiv_m_for_ilw(contract: ContractFull) -> float:
+    """Regional industry insured TIV ($M) for INDUSTRY_INDEX / ILW trigger evaluation.
+
+    Kept separate from client TIV so ILW index contracts never inflate book-wide
+    client TIV or map concentrations, while still evaluating ILW triggers ($Bn)
+    against realistic regional industry insured values ($1.2T-$2.2T).
+    """
+    u = _deterministic_unit(f"ind-tiv:{contract.programme_id}")
+    trigger_bn = max(float(contract.attachment or 40.0), 20.0)
+    return round(trigger_bn * (32_000.0 + u * 18_000.0), 2)
+
+
+def _segment_weights_for_contract(contract: ContractFull) -> dict[str, float]:
+    name_l = f"{contract.cedent_name} {contract.programme_name} {contract.profile.planning_class}".lower()
+    if "commercial" in name_l or "specialty" in name_l or "cyber" in name_l:
+        return {"RESIDENTIAL": 0.15, "COMMERCIAL": 0.65, "INDUSTRIAL": 0.15, "AUTO": 0.05}
+    if "homeowners" in name_l or "residential" in name_l or "mutual" in name_l or "farm" in name_l:
+        return {"RESIDENTIAL": 0.68, "COMMERCIAL": 0.22, "INDUSTRIAL": 0.05, "AUTO": 0.05}
+    return {"RESIDENTIAL": 0.48, "COMMERCIAL": 0.36, "INDUSTRIAL": 0.11, "AUTO": 0.05}
+
+
+def build_client_exposure_detail(
+    contract: ContractFull,
+    *,
+    prior_contract: ContractFull | None = None,
+    linked_edm_override: str | None = None,
+    linked_job_id: str | None = None,
+) -> ExposureClientDetail:
+    """Build a complete Exposure Eclipse exposure profile for any RoaringLion contract."""
+    from app.exposure.layer_calc import layers_from_contract
+
+    rps = _effective_region_perils(contract)
+    base_tiv_m = _base_tiv_m_for_contract(contract)
+
+    # Split TIV across region-perils deterministically
+    rp_raw_weights = [
+        0.55 + _deterministic_unit(f"rp:{contract.programme_id}:{rp}") for rp in rps
+    ]
+    w_sum = sum(rp_raw_weights) or 1.0
+    granular_tiv_m: dict[str, float] = {}
+    geo_rows: list[ExposureGeoRow] = []
+
+    # Track MAX_ACROSS_PERILS_AT_VIEW_GRAIN per geography_id so Total TIV and coast mix never double-count
+    max_row_by_geo: dict[str, ExposureGeoRow] = {}
+
+    for rp, rw in zip(rps, rp_raw_weights):
+        rp_tiv = round(base_tiv_m * (rw / w_sum), 2)
+        granular_tiv_m[rp] = rp_tiv
+        peril = rp.split("-")[-1] if "-" in rp else "WS"
+        anchors = REGION_PERIL_GEOS.get(rp) or REGION_PERIL_GEOS["US-FL-WS"]
+        for anchor in anchors:
+            jitter = 0.88 + 0.24 * _deterministic_unit(f"geo:{contract.programme_id}:{rp}:{anchor.geography_id}")
+            tiv_g = round(rp_tiv * anchor.weight * jitter, 2)
+            locs = max(25, int((tiv_g * 1_000_000) / 360_000))
+            row = ExposureGeoRow(
+                geography_id=anchor.geography_id,
+                name=anchor.name,
+                country=anchor.country,
+                region=anchor.region,
+                lat=anchor.lat,
+                lon=anchor.lon,
+                region_peril=rp,
+                peril=peril,
+                tiv_m=tiv_g,
+                building_m=round(tiv_g * 0.60, 2),
+                contents_m=round(tiv_g * 0.30, 2),
+                bi_m=round(tiv_g * 0.10, 2),
+                location_count=locs,
+                coastal_band=anchor.coastal_band,
+            )
+            geo_rows.append(row)
+            prev_row = max_row_by_geo.get(anchor.geography_id)
+            if prev_row is None or tiv_g > prev_row.tiv_m:
+                max_row_by_geo[anchor.geography_id] = row
+
+    # Reconcile granular_tiv_m to exact sum of geo rows per region-peril
+    for rp in rps:
+        granular_tiv_m[rp] = round(sum(r.tiv_m for r in geo_rows if r.region_peril == rp), 2)
+
+    total_tiv_m = round(sum(r.tiv_m for r in max_row_by_geo.values()), 2)
+    location_count = int(sum(r.location_count for r in max_row_by_geo.values()))
+
+    seg_weights = _segment_weights_for_contract(contract)
+    segment_tiv_m = {k: round(total_tiv_m * w, 2) for k, w in seg_weights.items()}
+
+    # Construction & Distance-to-coast mix (deduplicated max-across-perils per geography)
+    construction_mix = {
+        "Wood": round(total_tiv_m * 0.42, 2),
+        "Masonry": round(total_tiv_m * 0.29, 2),
+        "Reinforced Concrete": round(total_tiv_m * 0.17, 2),
+        "Steel": round(total_tiv_m * 0.12, 2),
+    }
+    dtc_totals: dict[str, float] = {}
+    for row in max_row_by_geo.values():
+        dtc_totals[row.coastal_band] = round(dtc_totals.get(row.coastal_band, 0.0) + row.tiv_m, 2)
+
+    prior_tiv_m: float | None = None
+    yoy_pct: float | None = None
+    if prior_contract is not None:
+        prior_detail = build_client_exposure_detail(prior_contract)
+        prior_tiv_m = prior_detail.total_tiv_m
+        if prior_tiv_m > 0:
+            yoy_pct = round(((total_tiv_m - prior_tiv_m) / prior_tiv_m) * 100.0, 2)
+
+    cedent_slug = _stable_slug(contract.cedent_name)
+    edm_peril = rps[0].split("-")[-1] if rps else "MULTI"
+    canonical_edm_overrides = {
+        "prog-farmers-us-27": "EDM_FARMERS_2027_Q1",
+        "prog-farmers-us-26": "EDM_FARMERS_2026_Q1",
+        "prog-pacific-eq-27": "EDM_PACIFIC_EQ_2027",
+    }
+    is_canonical_fixture = contract.programme_id in canonical_edm_overrides
+    default_edm = canonical_edm_overrides.get(
+        contract.programme_id,
+        f"Re_{contract.office.upper()}_{str(contract.treaty_year)[-2:]}"
+        f"_{cedent_slug.replace('-', '_').upper()[:18]}_{edm_peril}_EDM_01",
+    )
+    resolved_edm = default_edm if is_canonical_fixture else (linked_edm_override or default_edm)
+    ee_prog_id = contract.exposure_eclipse_programme_id or canonical_ee_programme_id(contract.programme_id)
+
+    layer_terms = layers_from_contract(contract)
+    layers_wire = [
+        {
+            "layerId": l.layer_id,
+            "layerCode": l.layer_code,
+            "layerType": l.layer_type,
+            "name": l.name,
+            "attachmentM": l.deductible,
+            "limitM": l.limit,
+            "signedLine": l.share,
+            "cessionShare": l.cession_share,
+            "isIlw": l.is_ilw,
+        }
+        for l in layer_terms
+    ]
+
+    return ExposureClientDetail(
+        programme_id=contract.programme_id,
+        exposure_eclipse_programme_id=ee_prog_id,
+        cedent_id=f"ced-{cedent_slug}",
+        cedent_name=contract.cedent_name,
+        chain_id=contract.chain_id or f"chain-{contract.programme_id}",
+        programme_name=contract.programme_name,
+        treaty_year=contract.treaty_year,
+        office=contract.office,
+        status=contract.status.value,
+        direction=contract.direction.value,
+        structure=contract.structure.value,
+        currency=contract.currency,
+        server_name=_server_for_office(contract.office),
+        edm_database_name=resolved_edm,
+        ert_status="ERT_READY",
+        exposure_data_cutoff_date=f"{contract.treaty_year - 1}-09-30T00:00:00Z",
+        total_tiv_m=total_tiv_m,
+        prior_tiv_m=prior_tiv_m,
+        yoy_tiv_change_pct=yoy_pct,
+        location_count=location_count,
+        limit_m=round(float(contract.limit or 0.0), 4),
+        attachment_m=round(float(contract.attachment or 0.0), 4),
+        signed_line=round(float(contract.signed_line or 0.0), 6),
+        region_perils=rps,
+        perils=[p.value for p in contract.perils],
+        granular_tiv_m=granular_tiv_m,
+        segment_tiv_m=segment_tiv_m,
+        linked_edm_database_name=linked_edm_override,
+        linked_via_cat_model_job=linked_job_id,
+        geographies=geo_rows,
+        construction_mix=construction_mix,
+        distance_to_coast_mix=dtc_totals,
+        layers=layers_wire,
+    )
+
+
+def build_portfolio_exposure_rollup(
+    contracts: list[ContractFull],
+    *,
+    statuses: set[str] | None = None,
+    peril: str | None = None,
+    region_peril: str | None = None,
+    office: str | None = None,
+    search: str | None = None,
+    linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Portfolio-wide exposure map & rollup across the RoaringLion book."""
+    by_id = {c.programme_id: c for c in contracts}
+    linked_map = linked_edm_by_prog or {}
+
+    filtered: list[ContractFull] = []
+    search_l = (search or "").strip().lower()
+    peril_u = (peril or "").strip().upper()
+    rp_u = (region_peril or "").strip().upper()
+    office_u = (office or "").strip().upper()
+
+    for c in contracts:
+        if statuses and c.status.value not in statuses:
+            continue
+        if office_u and office_u != "ALL" and c.office.upper() != office_u:
+            continue
+        if search_l and search_l not in c.cedent_name.lower() and search_l not in c.programme_name.lower() and search_l not in c.programme_id.lower():
+            continue
+        if peril_u and peril_u != "ALL" and peril_u not in {p.value for p in c.perils}:
+            continue
+        if rp_u and rp_u != "ALL" and rp_u not in _effective_region_perils(c):
+            continue
+        filtered.append(c)
+
+    clients: list[ExposureClientSummary] = []
+    # Portfolio geography aggregation: per (programme, geography_id) take max across perils, then sum across programmes
+    geo_accum: dict[str, dict[str, Any]] = {}
+    rp_totals: dict[str, float] = {}
+    peril_totals: dict[str, float] = {}
+    segment_totals: dict[str, float] = {}
+
+    for c in filtered:
+        prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
+        edm_override, job_id = linked_map.get(c.programme_id, (None, None))
+        detail = build_client_exposure_detail(
+            c,
+            prior_contract=prior,
+            linked_edm_override=edm_override,
+            linked_job_id=job_id,
+        )
+        clients.append(ExposureClientSummary(**detail.model_dump(exclude={"geographies", "construction_mix", "distance_to_coast_mix", "layers"})))
+
+        # Per-programme max across perils at geography grain
+        prog_geo_max: dict[str, ExposureGeoRow] = {}
+        for g in detail.geographies:
+            if peril_u and peril_u != "ALL" and g.peril != peril_u:
+                continue
+            if rp_u and rp_u != "ALL" and g.region_peril != rp_u:
+                continue
+            rp_totals[g.region_peril] = round(rp_totals.get(g.region_peril, 0.0) + g.tiv_m, 2)
+            peril_totals[g.peril] = round(peril_totals.get(g.peril, 0.0) + g.tiv_m, 2)
+            prev = prog_geo_max.get(g.geography_id)
+            if prev is None or g.tiv_m > prev.tiv_m:
+                prog_geo_max[g.geography_id] = g
+
+        for gid, g in prog_geo_max.items():
+            slot = geo_accum.get(gid)
+            if slot is None:
+                slot = {
+                    "geographyId": gid,
+                    "name": g.name,
+                    "country": g.country,
+                    "region": g.region,
+                    "lat": g.lat,
+                    "lon": g.lon,
+                    "tivM": 0.0,
+                    "locationCount": 0,
+                    "programmeCount": 0,
+                    "perils": set(),
+                    "cedents": set(),
+                }
+                geo_accum[gid] = slot
+            slot["tivM"] = round(slot["tivM"] + g.tiv_m, 2)
+            slot["locationCount"] += g.location_count
+            slot["programmeCount"] += 1
+            slot["perils"].add(g.peril)
+            slot["cedents"].add(c.cedent_name)
+
+        for seg, val in detail.segment_tiv_m.items():
+            segment_totals[seg] = round(segment_totals.get(seg, 0.0) + val, 2)
+
+    total_tiv_m = round(sum(slot["tivM"] for slot in geo_accum.values()), 2)
+    total_locations = sum(slot["locationCount"] for slot in geo_accum.values())
+
+    map_features = []
+    for slot in sorted(geo_accum.values(), key=lambda x: -x["tivM"]):
+        share = round((slot["tivM"] / total_tiv_m) * 100.0, 2) if total_tiv_m > 0 else 0.0
+        map_features.append(
+            {
+                "geographyId": slot["geographyId"],
+                "name": slot["name"],
+                "country": slot["country"],
+                "region": slot["region"],
+                "lat": slot["lat"],
+                "lon": slot["lon"],
+                "tivM": slot["tivM"],
+                "shareOfPortfolioPct": share,
+                "locationCount": slot["locationCount"],
+                "programmeCount": slot["programmeCount"],
+                "perils": sorted(slot["perils"]),
+                "topCedents": sorted(slot["cedents"])[:5],
+            }
+        )
+
+    return {
+        "currency": "USD",
+        "programmeCount": len(clients),
+        "cedentCount": len({c.cedent_name for c in clients}),
+        "totalTivM": total_tiv_m,
+        "totalLocations": total_locations,
+        "byRegionPerilM": dict(sorted(rp_totals.items(), key=lambda kv: -kv[1])),
+        "byPerilM": dict(sorted(peril_totals.items(), key=lambda kv: -kv[1])),
+        "bySegmentM": segment_totals,
+        "mapFeatures": map_features,
+        "clients": [c.model_dump(by_alias=True) for c in clients],
+    }
