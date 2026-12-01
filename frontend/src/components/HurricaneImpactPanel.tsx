@@ -140,7 +140,9 @@ export function HurricaneImpactPanel({
 }) {
   const [showAssumptions, setShowAssumptions] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  const [expandedGeoid, setExpandedGeoid] = useState<string | null>(null);
+  // Expansion follows the map focus. Storm changes clear focusedCounty, which
+  // collapses any leftover row so the next click focuses that county again.
+  const expandedGeoid = selectedCountyGeoid ?? null;
 
   const floatingBox: React.CSSProperties | undefined = floating
     ? {
@@ -339,9 +341,7 @@ export function HurricaneImpactPanel({
                 canExpand={canExpand}
                 effDr={effDr}
                 onToggle={() => {
-                  const next = isExpanded ? null : c.geoid;
-                  setExpandedGeoid(next);
-                  onSelectCounty?.(next ? c : null);
+                  onSelectCounty?.(isExpanded ? null : c);
                 }}
                 onCountyExposure={onCountyExposure}
                 onOpenProgramme={onOpenProgramme}
