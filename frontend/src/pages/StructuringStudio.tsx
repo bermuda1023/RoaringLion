@@ -171,11 +171,7 @@ export function StructuringStudio({
   const rememberSavedGraph = (programmeId: string, graph: GraphSpec) => {
     qc.setQueryData<ProgrammeDeal[]>(['programmes'], (current) => {
       if (!current) return current;
-      return current.map((prog) => {
-        if (prog.programmeId !== programmeId) return prog;
-        const version = Math.max(prog.graph.version, graph.version) + 1;
-        return { ...prog, graph: { ...graph, version } };
-      });
+      return current.map((prog) => (prog.programmeId === programmeId ? { ...prog, graph } : prog));
     });
   };
 
@@ -193,15 +189,21 @@ export function StructuringStudio({
     setGraphSaveError(null);
     void api
       .updateGraph(programmeId, cleanGraphForSave(pending.graph))
-      .then(() => {
+      .then((saved) => {
         const superseded = pendingByProgramme.current.has(programmeId);
-        if (!superseded) rememberSavedGraph(programmeId, pending.graph);
+        const serverGraph = saved?.graph;
         const onScreen =
           programmeId === activeProgrammeRef.current &&
           !superseded &&
+          serverGraph != null &&
           graphSnapshot(draftRef.current) === graphSnapshot(pending.graph);
         if (onScreen) {
+          draftRef.current = serverGraph;
           dirtyRef.current = false;
+        }
+        if (!superseded && serverGraph) rememberSavedGraph(programmeId, serverGraph);
+        if (onScreen) {
+          setDraftGraph(serverGraph);
           setDirty(false);
         }
         if (!superseded) refreshAfterGraphSave();

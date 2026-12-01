@@ -341,4 +341,75 @@ describe('StructuringStudio node delete', () => {
       updateGraph.mock.calls.every((call) => !(call[1] as SavedGraph).nodes.some((node) => node.nodeId === 'out-yelt-agg')),
     ).toBe(true);
   });
+
+  it('keeps the server graph, including codes, labels, normalized params, and version', async () => {
+    const clientNode = {
+      nodeId: 'lyr-agg-1',
+      nodeType: 'AGG_XL',
+      label: 'Client draft layer',
+      params: { layerCode: '', aggLimit: '50', aggAttachment: '10.0' },
+      position: { x: 0, y: 0 },
+    };
+    const draftProgramme = {
+      ...programme,
+      graph: {
+        ...programme.graph,
+        version: 1,
+        contentHash: 'client-hash',
+        nodes: [clientNode],
+        edges: [],
+      },
+    } as ProgrammeDeal;
+    const serverGraph = {
+      ...draftProgramme.graph,
+      version: 7,
+      contentHash: 'server-hash',
+      nodes: [
+        {
+          ...clientNode,
+          label: 'Server Agg XL',
+          params: { layerCode: 'L4', aggLimit: 50, aggAttachment: 10 },
+          position: { x: 12, y: 24 },
+        },
+      ],
+    };
+    updateGraph.mockImplementation(async () => ({ ...draftProgramme, graph: serverGraph }));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(['programmes'], [draftProgramme]);
+
+    function Harness() {
+      const { data } = useQuery({
+        queryKey: ['programmes'],
+        queryFn: () => new Promise<ProgrammeDeal[]>(() => undefined),
+        initialData: [draftProgramme],
+      });
+      return <StructuringStudio selectedProg={data[0]} onSelectProgramme={() => {}} />;
+    }
+
+    render(
+      <QueryClientProvider client={qc}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('Client draft layer')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Save & Re-Price DAG' }));
+
+    await waitFor(() => expect(screen.getByText('Server Agg XL')).toBeTruthy());
+    expect(screen.queryByText('Client draft layer')).toBeNull();
+    expect(screen.getAllByText('L4').length).toBeGreaterThan(0);
+
+    const cached = qc.getQueryData<ProgrammeDeal[]>(['programmes']);
+    expect(cached?.[0].graph).toEqual(serverGraph);
+
+    fireEvent.click(screen.getByText('Server Agg XL'));
+    expect(screen.getByPlaceholderText('e.g. L1')).toHaveProperty('value', 'L4');
+    expect(screen.getByPlaceholderText('e.g. 95')).toHaveProperty('value', '10');
+    expect(screen.getByPlaceholderText('e.g. 35')).toHaveProperty('value', '50');
+
+    const sent = updateGraph.mock.calls[0][1] as { version: number; nodes: { label: string; params: { layerCode: string } }[] };
+    expect(sent.version).toBe(1);
+    expect(sent.nodes[0].label).toBe('Client draft layer');
+    expect(sent.nodes[0].params.layerCode).toBe('');
+  });
 });
