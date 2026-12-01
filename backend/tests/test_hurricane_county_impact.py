@@ -108,3 +108,30 @@ def test_book_stress_test_ranks_real_counties_from_the_wind_field():
     assert custom["summary"]["totalGroundUpLossM"] > 0
     assert pcs["summary"]["totalGroundUpLossM"] > 0
     assert pcs["summary"]["totalGroundUpLossM"] != custom["summary"]["totalGroundUpLossM"]
+
+
+def test_portfolio_geography_detail_and_attribute_filters():
+    client = TestClient(app)
+
+    full = client.get("/api/exposure/portfolio", params={"statuses": "ALL"}).json()
+    filtered = client.get(
+        "/api/exposure/portfolio",
+        params={"statuses": "ALL", "occupancies": "RESIDENTIAL", "constructions": "Wood", "yearBuilt": "Pre-1970"},
+    ).json()
+    assert 0 < filtered["totalTivM"] < full["totalTivM"]
+    assert "byOccupancyM" in full and "byConstructionM" in full and "byYearBuiltM" in full and "byStoriesM" in full
+
+    # State-level click (US-FL) returns every programme with Florida exposure
+    fl = client.get("/api/exposure/portfolio/geography/US-FL", params={"statuses": "ALL"}).json()
+    assert fl["level"] == "state"
+    assert fl["programmeCount"] >= 3
+    assert fl["totalTivM"] > 0
+    assert abs(sum(p["shareOfAreaPct"] for p in fl["programmes"]) - 100.0) < 0.5
+    assert fl["byConstructionM"] and fl["byYearBuiltM"] and fl["byStoriesM"]
+
+    # County-level click (Miami-Dade US-FL-12086) returns every programme in Miami-Dade
+    dade = client.get("/api/exposure/portfolio/geography/US-FL-12086", params={"statuses": "ALL"}).json()
+    assert dade["level"] == "county"
+    assert dade["programmeCount"] >= 3
+    assert 0 < dade["totalTivM"] < fl["totalTivM"]
+

@@ -1292,7 +1292,8 @@ describe('Exposure Eclipse county hurricane impact + sidebar swap', () => {
               maxWindMph: 155.4, maxCategory: 4, closestDistanceNm: 5, rmaxAtClosestNm: 15, rmaxSource: 'willoughby',
               windBands: [{ category: 1, areaFraction: 0.5, maxWindKt: 80 }, { category: 4, areaFraction: 0.5, maxWindKt: 135 }],
               speedBins: [], hasTiv: true, tivM: 100, residentialTivM: 100, commercialTivM: 0, autoTivM: 0,
-              pcsLossM: 6, customLossM: 7.8, programmeCount: 1, byProgramme: [] },
+              pcsLossM: 6, customLossM: 7.8, programmeCount: 1,
+              byProgramme: [{ programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', tivM: 100, lossMeanM: 7.8 }], },
             { geoid: '12015', geographyId: 'US-FL-12015', name: 'Charlotte', state: 'FL', lat: 26.9, lon: -82.0, maxWindKt: 133,
               maxWindMph: 153, maxCategory: 4, closestDistanceNm: 8, rmaxAtClosestNm: 15, rmaxSource: 'willoughby',
               windBands: [{ category: 4, areaFraction: 1, maxWindKt: 133 }], speedBins: [], hasTiv: false, tivM: 0,
@@ -1336,6 +1337,11 @@ describe('Exposure Eclipse county hurricane impact + sidebar swap', () => {
     // Lee: 100 x (0.5 x 1.4% + 0.5 x 14.2%) = $7.8m; Charlotte has no TIV
     await waitFor(() => expect(screen.getByTestId('ee-impact-loss-mean').textContent).toContain('7.8'));
     expect(screen.getByTestId('ee-impact-county-table').textContent).toContain('Charlotte');
+
+    // Clicking a county row expands its client/programme exposure & loss breakdown
+    fireEvent.click(screen.getByTestId('ee-impact-county-row-12071'));
+    expect(await screen.findByTestId('ee-impact-county-clients-12071')).toBeTruthy();
+    expect(screen.getByTestId('ee-impact-county-clients-12071').textContent).toContain('Florida Mutual');
 
     // Dock floating panel to right-hand Detail rail and pop back to map
     fireEvent.click(screen.getByRole('button', { name: '→ detail' }));

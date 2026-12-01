@@ -112,6 +112,9 @@ export function HurricaneImpactPanel({
   onDockToDetail,
   onPopToMap,
   onClose,
+  selectedCountyGeoid = null,
+  onSelectCounty,
+  onOpenProgramme,
 }: {
   data: HurricaneImpactResponse | undefined;
   rows: PricedCounty[];
@@ -131,9 +134,13 @@ export function HurricaneImpactPanel({
   onDockToDetail?: () => void;
   onPopToMap?: () => void;
   onClose?: () => void;
+  selectedCountyGeoid?: string | null;
+  onSelectCounty?: (county: PricedCounty | null) => void;
+  onOpenProgramme?: (programmeId: string) => void;
 }) {
   const [showAssumptions, setShowAssumptions] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  const [expandedGeoid, setExpandedGeoid] = useState<string | null>(null);
 
   const floatingBox: React.CSSProperties | undefined = floating
     ? {
@@ -317,58 +324,28 @@ export function HurricaneImpactPanel({
             const main = representativeBand(c.windBands);
             const chipCat = main?.category ?? c.maxCategory;
             const chipKt = main?.maxWindKt || c.maxWindKt;
+            const isExpanded = expandedGeoid === c.geoid;
+            const isSelected = selectedCountyGeoid === c.geoid;
+            const canExpand = c.byProgramme.length > 0;
+            const effDr = c.tivM > 0 ? c.loss.mean / c.tivM : 0;
             return (
-              <tr key={c.geoid} style={c.hasTiv ? undefined : { opacity: 0.6 }}>
-                <td>
-                  <div style={{ fontWeight: c.hasTiv ? 600 : 400 }}>
-                    {c.name} <span style={{ color: 'var(--ee-ink-500)', fontWeight: 400 }}>· {c.state}</span>
-                  </div>
-                  <div style={{ fontSize: 9.5, color: 'var(--ee-ink-500)' }}>
-                    {c.closestDistanceNm.toFixed(0)} nm from eye · Rmax {c.rmaxAtClosestNm.toFixed(0)} nm
-                  </div>
-                  <WindSlices bands={c.windBands} />
-                </td>
-                <td className="num">
-                  <span
-                    title={c.maxWindKt > chipKt ? `Most of the county ${chipKt} kt; peak ${c.maxWindKt} kt` : 'Wind over most of the county'}
-                    style={{
-                      display: 'inline-block',
-                      padding: '1px 6px',
-                      borderRadius: 999,
-                      fontSize: 10,
-                      fontWeight: 700,
-                      background: SAFFIR_SIMPSON_COLORS[chipCat] ?? '#cbd5e1',
-                      color: chipCat >= 3 ? '#fff' : '#0f172a',
-                    }}
-                  >
-                    {chipKt} kt
-                  </span>
-                </td>
-                <td className="num">
-                  <div>{c.hasTiv ? money(c.tivM) : '—'}</div>
-                  {c.hasTiv && (
-                    <>
-                      <div style={{ color: '#b91c1c', fontWeight: 700, fontSize: 10.5 }}>{money(c.loss.mean)}</div>
-                      <label style={{ fontSize: 9.5, color: 'var(--ee-ink-500)', display: 'inline-flex', gap: 2, alignItems: 'center' }}>
-                        exp
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          aria-label={`${c.name} exposed %`}
-                          value={Math.round(c.exposedFraction * 100)}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            onCountyExposure(c.geoid, Number.isFinite(v) && v !== 100 ? Math.max(0, Math.min(100, v)) / 100 : null);
-                          }}
-                          style={{ width: 46, fontSize: 10, padding: '1px 3px' }}
-                        />
-                        %
-                      </label>
-                    </>
-                  )}
-                </td>
-              </tr>
+              <CountyImpactRow
+                key={c.geoid}
+                c={c}
+                chipCat={chipCat}
+                chipKt={chipKt}
+                isExpanded={isExpanded}
+                isSelected={isSelected}
+                canExpand={canExpand}
+                effDr={effDr}
+                onToggle={() => {
+                  const next = isExpanded ? null : c.geoid;
+                  setExpandedGeoid(next);
+                  onSelectCounty?.(next ? c : null);
+                }}
+                onCountyExposure={onCountyExposure}
+                onOpenProgramme={onOpenProgramme}
+              />
             );
           })}
         </tbody>
@@ -383,6 +360,159 @@ export function HurricaneImpactPanel({
         else 2.5×Rmax. Each county is split by the peak wind at sample points across its area. {data.tivBasis}
       </div>
     </div>
+  );
+}
+
+function CountyImpactRow({
+  c,
+  chipCat,
+  chipKt,
+  isExpanded,
+  isSelected,
+  canExpand,
+  effDr,
+  onToggle,
+  onCountyExposure,
+  onOpenProgramme,
+}: {
+  c: PricedCounty;
+  chipCat: number;
+  chipKt: number;
+  isExpanded: boolean;
+  isSelected: boolean;
+  canExpand: boolean;
+  effDr: number;
+  onToggle: () => void;
+  onCountyExposure: (geoid: string, fraction: number | null) => void;
+  onOpenProgramme?: (programmeId: string) => void;
+}) {
+  return (
+    <>
+      <tr
+        data-testid={`ee-impact-county-row-${c.geoid}`}
+        onClick={onToggle}
+        style={{
+          cursor: 'pointer',
+          opacity: c.hasTiv ? 1 : 0.6,
+          background: isSelected ? '#fef3c7' : undefined,
+        }}
+        title="Click to highlight county on map and view exposure/loss by client"
+      >
+        <td>
+          <div style={{ fontWeight: c.hasTiv ? 600 : 400, display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span style={{ fontSize: 9, color: 'var(--ee-brand-600)', width: 10 }}>
+              {canExpand ? (isExpanded ? '▾' : '▸') : '·'}
+            </span>
+            <span>
+              {c.name} <span style={{ color: 'var(--ee-ink-500)', fontWeight: 400 }}>· {c.state}</span>
+            </span>
+            {c.programmeCount > 1 && (
+              <span style={{ fontSize: 9.5, color: 'var(--ee-brand-700)', background: 'var(--ee-brand-50)', padding: '0 4px', borderRadius: 999 }}>
+                {c.programmeCount} deals
+              </span>
+            )}
+          </div>
+          <div style={{ fontSize: 9.5, color: 'var(--ee-ink-500)', paddingLeft: 14 }}>
+            {c.closestDistanceNm.toFixed(0)} nm from eye · Rmax {c.rmaxAtClosestNm.toFixed(0)} nm
+          </div>
+          <div style={{ paddingLeft: 14 }}>
+            <WindSlices bands={c.windBands} />
+          </div>
+        </td>
+        <td className="num">
+          <span
+            title={c.maxWindKt > chipKt ? `Most of the county ${chipKt} kt; peak ${c.maxWindKt} kt` : 'Wind over most of the county'}
+            style={{
+              display: 'inline-block',
+              padding: '1px 6px',
+              borderRadius: 999,
+              fontSize: 10,
+              fontWeight: 700,
+              background: SAFFIR_SIMPSON_COLORS[chipCat] ?? '#cbd5e1',
+              color: chipCat >= 3 ? '#fff' : '#0f172a',
+            }}
+          >
+            {chipKt} kt
+          </span>
+        </td>
+        <td className="num" onClick={(e) => e.stopPropagation()}>
+          <div>{c.hasTiv ? money(c.tivM) : '—'}</div>
+          {c.hasTiv && (
+            <>
+              <div style={{ color: '#b91c1c', fontWeight: 700, fontSize: 10.5 }}>{money(c.loss.mean)}</div>
+              <label style={{ fontSize: 9.5, color: 'var(--ee-ink-500)', display: 'inline-flex', gap: 2, alignItems: 'center' }}>
+                exp
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  aria-label={`${c.name} exposed %`}
+                  value={Math.round(c.exposedFraction * 100)}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    onCountyExposure(c.geoid, Number.isFinite(v) && v !== 100 ? Math.max(0, Math.min(100, v)) / 100 : null);
+                  }}
+                  style={{ width: 46, fontSize: 10, padding: '1px 3px' }}
+                />
+                %
+              </label>
+            </>
+          )}
+        </td>
+      </tr>
+      {isExpanded && canExpand && (
+        <tr data-testid={`ee-impact-county-clients-${c.geoid}`}>
+          <td colSpan={3} style={{ background: '#f8fafc', padding: '6px 8px 6px 18px', borderTop: 'none' }}>
+            <div style={{ fontSize: 9.5, fontWeight: 700, textTransform: 'uppercase', color: 'var(--ee-ink-500)', marginBottom: 4 }}>
+              Clients &amp; Programmes in {c.name}, {c.state}
+            </div>
+            <div style={{ display: 'grid', gap: 4 }}>
+              {c.byProgramme.map((p) => {
+                const clientLoss = p.tivM * effDr;
+                return (
+                  <div
+                    key={p.programmeId}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontSize: 10.5,
+                      paddingBottom: 3,
+                      borderBottom: '1px solid var(--ee-ink-200)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, color: 'var(--ee-ink-900)' }}>{p.cedentName}</div>
+                      <div style={{ fontSize: 9.5, color: 'var(--ee-ink-500)' }}>{p.programmeName}</div>
+                    </div>
+                    <div style={{ textAlign: 'right', flexShrink: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div>
+                        <div style={{ fontWeight: 600 }}>{money(p.tivM)}</div>
+                        <div style={{ color: '#b91c1c', fontWeight: 700, fontSize: 10 }}>{money(clientLoss)}</div>
+                      </div>
+                      {onOpenProgramme && (
+                        <button
+                          type="button"
+                          className="ee-btn"
+                          style={{ fontSize: 9.5, padding: '1px 5px' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenProgramme(p.programmeId);
+                          }}
+                        >
+                          Deal →
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
   );
 }
 

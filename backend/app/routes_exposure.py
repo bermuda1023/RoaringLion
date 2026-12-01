@@ -24,6 +24,7 @@ from app.exposure.catalog import (
     ScenarioPreset,
     build_client_exposure_detail,
     build_portfolio_exposure_rollup,
+    build_portfolio_geography_detail,
 )
 from app.exposure.damage_curves import default_curve_set, load_curve_sets
 from app.exposure.hurdat2 import generate_parametric_wind_field
@@ -135,6 +136,11 @@ def create_exposure_router(
         offices: str | None = Query(default=None, description="Comma-separated offices (e.g. BDA,LON)"),
         cedents: str | None = Query(default=None, description="Comma-separated cedent names"),
         search: str | None = Query(default=None),
+        occupancies: str | None = Query(default=None, description="Comma-separated occupancies (RESIDENTIAL,COMMERCIAL,INDUSTRIAL,AUTO)"),
+        constructions: str | None = Query(default=None, description="Comma-separated build materials (Wood,Masonry,Reinforced Concrete,Steel)"),
+        year_built: str | None = Query(default=None, alias="yearBuilt", description="Comma-separated property age bands"),
+        stories: str | None = Query(default=None, description="Comma-separated story bands"),
+        coastal_bands: str | None = Query(default=None, alias="coastalBands", description="Comma-separated distance-to-coast bands"),
     ) -> dict:
         contracts = contract_store.list_contracts()
         status_set: set[str] | None = None
@@ -144,6 +150,11 @@ def create_exposure_router(
         region_set = {r.strip().upper() for r in regions.split(",") if r.strip()} if regions else None
         office_set = {o.strip().upper() for o in offices.split(",") if o.strip()} if offices else None
         cedent_set = {c.strip() for c in cedents.split(",") if c.strip()} if cedents else None
+        occ_set = {x.strip().upper() for x in occupancies.split(",") if x.strip()} if occupancies else None
+        const_set = {x.strip() for x in constructions.split(",") if x.strip()} if constructions else None
+        yb_set = {x.strip() for x in year_built.split(",") if x.strip()} if year_built else None
+        st_set = {x.strip() for x in stories.split(",") if x.strip()} if stories else None
+        coast_set = {x.strip() for x in coastal_bands.split(",") if x.strip()} if coastal_bands else None
         return build_portfolio_exposure_rollup(
             contracts,
             statuses=status_set,
@@ -155,6 +166,56 @@ def create_exposure_router(
             offices=office_set,
             cedents=cedent_set,
             search=search,
+            occupancies=occ_set,
+            constructions=const_set,
+            year_built=yb_set,
+            stories=st_set,
+            coastal_bands=coast_set,
+            linked_edm_by_prog=_edm_map(),
+        )
+
+    @router.get("/api/exposure/portfolio/geography/{geography_id}")
+    def get_portfolio_geography_detail(
+        geography_id: str,
+        statuses: str | None = Query(default=None),
+        perils: str | None = Query(default=None),
+        regions: str | None = Query(default=None),
+        offices: str | None = Query(default=None),
+        cedents: str | None = Query(default=None),
+        search: str | None = Query(default=None),
+        occupancies: str | None = Query(default=None),
+        constructions: str | None = Query(default=None),
+        year_built: str | None = Query(default=None, alias="yearBuilt"),
+        stories: str | None = Query(default=None),
+        coastal_bands: str | None = Query(default=None, alias="coastalBands"),
+    ) -> dict:
+        contracts = contract_store.list_contracts()
+        status_set: set[str] | None = None
+        if statuses and statuses.strip().upper() != "ALL":
+            status_set = {s.strip().upper() for s in statuses.split(",") if s.strip()}
+        peril_set = {p.strip().upper() for p in perils.split(",") if p.strip()} if perils else None
+        region_set = {r.strip().upper() for r in regions.split(",") if r.strip()} if regions else None
+        office_set = {o.strip().upper() for o in offices.split(",") if o.strip()} if offices else None
+        cedent_set = {c.strip() for c in cedents.split(",") if c.strip()} if cedents else None
+        occ_set = {x.strip().upper() for x in occupancies.split(",") if x.strip()} if occupancies else None
+        const_set = {x.strip() for x in constructions.split(",") if x.strip()} if constructions else None
+        yb_set = {x.strip() for x in year_built.split(",") if x.strip()} if year_built else None
+        st_set = {x.strip() for x in stories.split(",") if x.strip()} if stories else None
+        coast_set = {x.strip() for x in coastal_bands.split(",") if x.strip()} if coastal_bands else None
+        return build_portfolio_geography_detail(
+            contracts,
+            geography_id,
+            statuses=status_set,
+            perils=peril_set,
+            regions=region_set,
+            offices=office_set,
+            cedents=cedent_set,
+            search=search,
+            occupancies=occ_set,
+            constructions=const_set,
+            year_built=yb_set,
+            stories=st_set,
+            coastal_bands=coast_set,
             linked_edm_by_prog=_edm_map(),
         )
 
