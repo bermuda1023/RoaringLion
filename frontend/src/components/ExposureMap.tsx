@@ -13,7 +13,10 @@ import { countyLineOpacityExpression } from './exposureMap/countyLine';
 import {
   countyGeographyIdFromGeoid,
   partsFromGeographyId,
+  placeLevel,
   stateGeographyIdFromFips,
+  stateNameFromUsps,
+  type PlaceLevel,
 } from './exposureMap/fipsToUsps';
 
 // Exposure Eclipse MapView (frontend/src/components/Map/MapView.tsx):
@@ -84,7 +87,7 @@ type Grain = 'state' | 'county';
 interface PaintedFeature {
   geographyId: string;
   name: string;
-  level: Grain;
+  level: PlaceLevel;
   tileId: string;
   tivM: number;
   locationCount: number;
@@ -107,6 +110,13 @@ function formatTivShort(tivM: number, currency: string): string {
 
 function levelForZoom(zoom: number): Grain {
   return zoom >= COUNTY_THRESHOLD ? 'county' : 'state';
+}
+
+function stateLabel(stateId: string, stateUsps: string | null, fallback: string): string {
+  const named = stateNameFromUsps(stateUsps);
+  if (!named) return fallback || stateId;
+  if (!fallback || fallback === stateId || /^US-[A-Z]{2}$/.test(fallback)) return named;
+  return fallback;
 }
 
 export function ExposureMap({
@@ -176,11 +186,12 @@ export function ExposureMap({
         });
         const stateId = stateGeographyIdFromFips(parts.stateFips);
         if (stateId && parts.stateFips) {
+          const stateName = stateLabel(stateId, parts.stateUsps, p.region);
           const prev = states.get(stateId);
           if (!prev) {
             states.set(stateId, {
               geographyId: stateId,
-              name: p.region || stateId,
+              name: stateName,
               level: 'state',
               tileId: parts.stateFips,
               tivM: p.tivM,
@@ -188,24 +199,28 @@ export function ExposureMap({
               sharePct: 0,
               perils: [...(p.perils ?? [])],
               programmeCount: p.programmeCount,
-              point: { ...p, geographyId: stateId, name: p.region || stateId },
+              point: { ...p, geographyId: stateId, name: stateName },
             });
           } else {
             const anchorTiv = prev.point.tivM;
             prev.tivM += p.tivM;
             prev.locationCount += p.locationCount ?? 0;
             prev.perils = [...new Set([...prev.perils, ...(p.perils ?? [])])].sort();
+            if (prev.name === stateId || /^US-[A-Z]{2}$/.test(prev.name)) prev.name = stateName;
             if (p.tivM > anchorTiv) {
               prev.point = { ...p, geographyId: stateId, name: prev.name };
+            } else {
+              prev.point = { ...prev.point, name: prev.name };
             }
           }
         }
       } else if (parts.level === 'state' && parts.stateFips) {
+        const stateName = stateLabel(p.geographyId, parts.stateUsps, p.name);
         const prev = states.get(p.geographyId);
         if (!prev) {
           states.set(p.geographyId, {
             geographyId: p.geographyId,
-            name: p.name,
+            name: stateName,
             level: 'state',
             tileId: parts.stateFips,
             tivM: p.tivM,
@@ -213,11 +228,15 @@ export function ExposureMap({
             sharePct,
             perils: p.perils ?? [],
             programmeCount: p.programmeCount,
-            point: p,
+            point: { ...p, name: stateName },
           });
         } else {
           prev.tivM += p.tivM;
           prev.locationCount += p.locationCount ?? 0;
+          if (prev.name === p.geographyId || /^US-[A-Z]{2}$/.test(prev.name)) {
+            prev.name = stateName;
+            prev.point = { ...prev.point, name: stateName };
+          }
         }
       } else {
         outside.push(p);
@@ -231,14 +250,14 @@ export function ExposureMap({
   }, [mergedPoints, totalTivM]);
 
   const painted = grain === 'county' ? countyFeatures : stateFeatures;
-  const rampStops = useMemo(
-    () => quantileStops(painted.map((f) => f.tivM).filter((v) => v > 0)),
-    [painted],
-  );
-  const legendStops = useMemo(() => {
-    const vals = mergedPoints.map((p) => p.tivM).filter((v) => v > 0);
-    return quantileStops(vals);
-  }, [mergedPoints]);
+  // Same stops paint the fills and the legend. At state zoom that is the
+  // rolled-up state totals. Outside-US circles use this ramp too, and fall
+  // back to their own values only when nothing is painted on the tiles.
+  const rampStops = useMemo(() => {
+    const paintedValues = painted.map((f) => f.tivM).filter((v) => v > 0);
+    if (paintedValues.length > 0) return quantileStops(paintedValues);
+    return quantileStops(outsidePoints.map((p) => p.tivM).filter((v) => v > 0));
+  }, [painted, outsidePoints]);
 
   const paintedRef = useRef(painted);
   paintedRef.current = painted;
@@ -291,12 +310,19 @@ export function ExposureMap({
     map.addControl(new mapboxgl.ScaleControl({ unit: 'imperial' }), 'bottom-left');
 
     map.on('load', () => {
+      // Slot the choropleth under the first symbol layer so light-v11
+      // place names stay visible above the fills and boundaries.
+      const labelAnchor = map.getStyle()?.layers?.find((l) => l.type === 'symbol')?.id;
+      const addChoropleth = (layer: mapboxgl.AnyLayer) => {
+        if (labelAnchor && map.getLayer(labelAnchor)) map.addLayer(layer, labelAnchor);
+        else map.addLayer(layer);
+      };
       map.addSource(STATE_TILESET.src, {
         type: 'vector',
         url: STATE_TILESET.url,
         promoteId: { [STATE_TILESET.layer]: STATE_TILESET.keyField },
       });
-      map.addLayer({
+      addChoropleth({
         id: STATE_FILL,
         type: 'fill',
         source: STATE_TILESET.src,
@@ -313,7 +339,7 @@ export function ExposureMap({
         url: COUNTY_TILESET.url,
         promoteId: { [COUNTY_TILESET.layer]: COUNTY_TILESET.keyField },
       });
-      map.addLayer({
+      addChoropleth({
         id: COUNTY_FILL,
         type: 'fill',
         source: COUNTY_TILESET.src,
@@ -325,7 +351,7 @@ export function ExposureMap({
           'fill-opacity': ['case', ['boolean', ['feature-state', 'hasData'], false], 0.8, 0.04],
         },
       });
-      map.addLayer({
+      addChoropleth({
         id: COUNTY_LINE,
         type: 'line',
         source: COUNTY_TILESET.src,
@@ -338,7 +364,7 @@ export function ExposureMap({
           'line-opacity': countyLineOpacityExpression(COUNTY_THRESHOLD),
         },
       });
-      map.addLayer({
+      addChoropleth({
         id: STATE_LINE_CASING,
         type: 'line',
         source: STATE_TILESET.src,
@@ -352,7 +378,7 @@ export function ExposureMap({
           'line-opacity': 0.95,
         },
       });
-      map.addLayer({
+      addChoropleth({
         id: STATE_LINE,
         type: 'line',
         source: STATE_TILESET.src,
@@ -381,7 +407,6 @@ export function ExposureMap({
         | undefined;
       const landRaw = bg?.paint?.['background-color'];
       const land = typeof landRaw === 'string' ? landRaw : BAR_FALLBACK_LAND;
-      const firstSymbol = map.getStyle()?.layers?.find((l) => l.type === 'symbol')?.id;
       const barColor = [
         'case',
         ['boolean', ['feature-state', 'hasData'], false],
@@ -392,25 +417,22 @@ export function ExposureMap({
         [STATE_BARS, STATE_TILESET, STATE_ENV, STATE_BAR_HEIGHT_STOPS],
         [COUNTY_BARS, COUNTY_TILESET, COUNTY_ENV, COUNTY_BAR_HEIGHT_STOPS],
       ] as const) {
-        map.addLayer(
-          {
-            id,
-            type: 'fill-extrusion',
-            source: tiles.src,
-            'source-layer': tiles.layer,
-            minzoom: env[0],
-            maxzoom: env[1],
-            layout: { visibility: 'none' },
-            paint: {
-              'fill-extrusion-color': barColor,
-              'fill-extrusion-height': barHeightExpression(heightStops),
-              'fill-extrusion-base': 0,
-              'fill-extrusion-opacity': 0.84,
-              'fill-extrusion-vertical-gradient': true,
-            },
+        addChoropleth({
+          id,
+          type: 'fill-extrusion',
+          source: tiles.src,
+          'source-layer': tiles.layer,
+          minzoom: env[0],
+          maxzoom: env[1],
+          layout: { visibility: 'none' },
+          paint: {
+            'fill-extrusion-color': barColor,
+            'fill-extrusion-height': barHeightExpression(heightStops),
+            'fill-extrusion-base': 0,
+            'fill-extrusion-opacity': 0.84,
+            'fill-extrusion-vertical-gradient': true,
           },
-          firstSymbol,
-        );
+        });
       }
 
       map.addSource(OUTSIDE_US, {
@@ -524,12 +546,12 @@ export function ExposureMap({
         properties: {
           geographyId: p.geographyId,
           name: p.name.split(',')[0] ?? p.name,
-          fill: colorForValue(p.tivM, rampStops.length ? rampStops : legendStops),
+          fill: colorForValue(p.tivM, rampStops),
           radius: 5.5 + 8.5 * Math.sqrt(Math.max(p.tivM, 0) / maxOutside),
         },
       })),
     });
-  }, [mapReady, grain, painted, rampStops, outsidePoints, legendStops]);
+  }, [mapReady, grain, painted, rampStops, outsidePoints]);
 
   const pointsSignature = useMemo(
     () => mergedPoints.map((p) => `${p.geographyId}:${p.lon}:${p.lat}`).join('|'),
@@ -556,7 +578,7 @@ export function ExposureMap({
           feature: {
             geographyId: p.geographyId,
             name: p.name,
-            level: 'county',
+            level: placeLevel(p.geographyId),
             tileId: p.geographyId,
             tivM: p.tivM,
             locationCount: p.locationCount ?? 0,
@@ -725,7 +747,7 @@ export function ExposureMap({
           </div>
         )}
 
-        {legendStops.length > 0 && (
+        {rampStops.length > 0 && (
           <div
             style={{
               position: 'absolute',
@@ -745,7 +767,7 @@ export function ExposureMap({
               TIV Scale ({currency})
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              {legendStops.map((s, idx) => (
+              {rampStops.map((s, idx) => (
                 <span key={idx} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <span style={{ width: 11, height: 11, borderRadius: 2, background: s.color, border: '1px solid rgba(15,23,42,0.18)', display: 'inline-block' }} />
                   <span>{s.value >= 1000 ? fmtMoneyB(s.value / 1000, 1) : fmtMoneyM(s.value, 0)}</span>

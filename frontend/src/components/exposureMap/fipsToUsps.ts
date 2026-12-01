@@ -56,3 +56,39 @@ export function partsFromGeographyId(id: string): {
   }
   return { level: null, stateUsps: null, stateFips: null, countyGeoid: null };
 }
+
+/** Full state name for a USPS abbreviation. Rolled-up tooltips use this, not `US-FL`. */
+export const USPS_TO_NAME: Record<string, string> = {
+  AL: "Alabama", AK: "Alaska", AZ: "Arizona", AR: "Arkansas", CA: "California",
+  CO: "Colorado", CT: "Connecticut", DE: "Delaware", DC: "District of Columbia", FL: "Florida",
+  GA: "Georgia", HI: "Hawaii", ID: "Idaho", IL: "Illinois", IN: "Indiana",
+  IA: "Iowa", KS: "Kansas", KY: "Kentucky", LA: "Louisiana", ME: "Maine",
+  MD: "Maryland", MA: "Massachusetts", MI: "Michigan", MN: "Minnesota", MS: "Mississippi",
+  MO: "Missouri", MT: "Montana", NE: "Nebraska", NV: "Nevada", NH: "New Hampshire",
+  NJ: "New Jersey", NM: "New Mexico", NY: "New York", NC: "North Carolina", ND: "North Dakota",
+  OH: "Ohio", OK: "Oklahoma", OR: "Oregon", PA: "Pennsylvania", RI: "Rhode Island",
+  SC: "South Carolina", SD: "South Dakota", TN: "Tennessee", TX: "Texas", UT: "Utah",
+  VT: "Vermont", VA: "Virginia", WA: "Washington", WV: "West Virginia", WI: "Wisconsin",
+  WY: "Wyoming",
+};
+
+export function stateNameFromUsps(usps: string | null | undefined): string | null {
+  if (!usps) return null;
+  return USPS_TO_NAME[usps] ?? null;
+}
+
+export type PlaceLevel = "country" | "state" | "county" | "region" | "zone";
+
+/**
+ * Grain of a geography id. US ids are state or county. Other ids keep their own
+ * grain: a single code is a country, two parts (JP-13) a region, longer ids
+ * (EU-UK-LN, AU-QLD-BNE) a zone.
+ */
+export function placeLevel(geographyId: string): PlaceLevel {
+  const parts = partsFromGeographyId(geographyId);
+  if (parts.level) return parts.level;
+  const segs = geographyId.split("-").filter(Boolean);
+  if (segs.length <= 1) return "country";
+  if (segs.length === 2) return "region";
+  return "zone";
+}

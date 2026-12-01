@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExposureMap } from '../components/ExposureMap';
+import { placeLevel, stateNameFromUsps } from '../components/exposureMap/fipsToUsps';
 import { ExposureEclipseWorkbench } from './ExposureEclipseWorkbench';
 import { colorForValue, divergingStops, quantileStops } from '../utils/exposureColorRamp';
 import type { ProgrammeDeal } from '../types/contracts';
@@ -68,6 +69,64 @@ describe('ExposureMap', () => {
     expect(screen.getByText(/Farmers Group — Deal Exposure Map \(2 zones\)/)).toBeTruthy();
     expect(screen.getByRole('img', { name: 'Farmers Group — Deal Exposure Map' })).toBeTruthy();
     expect(screen.getByText(/TIV Scale \(USD\)/)).toBeTruthy();
+  });
+
+  it('scales the legend to the state grain on screen, not the raw zone TIV', () => {
+    render(
+      <ExposureMap
+        currency="USD"
+        title="Legend grain"
+        points={[
+          {
+            geographyId: 'US-FL-12086',
+            name: 'Miami-Dade, FL',
+            country: 'US',
+            region: 'US-FL',
+            lat: 25.76,
+            lon: -80.19,
+            tivM: 4200,
+            locationCount: 1,
+          },
+          {
+            geographyId: 'US-FL-12011',
+            name: 'Broward, FL',
+            country: 'US',
+            region: 'US-FL',
+            lat: 26.15,
+            lon: -80.25,
+            tivM: 800,
+            locationCount: 1,
+          },
+          {
+            geographyId: 'US-TX-48201',
+            name: 'Harris, TX',
+            country: 'US',
+            region: 'US-TX',
+            lat: 29.76,
+            lon: -95.37,
+            tivM: 2800,
+            locationCount: 1,
+          },
+        ]}
+      />,
+    );
+    const legend = screen.getByText(/TIV Scale \(USD\)/).parentElement;
+    expect(legend?.textContent).toContain('$5.0B');
+    expect(legend?.textContent).toContain('$2.8B');
+    expect(legend?.textContent).not.toContain('$800m');
+    expect(legend?.textContent).not.toContain('$4.2B');
+  });
+});
+
+describe('exposure map geography labels', () => {
+  it('names rolled-up states and keeps non-US places off the county grain', () => {
+    expect(stateNameFromUsps('FL')).toBe('Florida');
+    expect(stateNameFromUsps('TX')).toBe('Texas');
+    expect(placeLevel('US-FL')).toBe('state');
+    expect(placeLevel('US-FL-12086')).toBe('county');
+    expect(placeLevel('EU-UK-LN')).toBe('zone');
+    expect(placeLevel('JP-13')).toBe('region');
+    expect(placeLevel('AU-QLD-BNE')).toBe('zone');
   });
 });
 
