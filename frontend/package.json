@@ -14,11 +14,13 @@
     "@xyflow/react": "^12.3.5",
     "echarts": "^5.5.1",
     "lucide-react": "^0.460.0",
+    "mapbox-gl": "^3.36.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
+    "@types/mapbox-gl": "^3.4.1",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.3",
