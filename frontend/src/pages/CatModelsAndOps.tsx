@@ -4,6 +4,25 @@ import { fetchJson, postJson } from '../api/client';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
 
+const CANONICAL_EDM_BY_PROGRAMME: Record<string, string> = {
+  'prog-farmers-us-27': 'EDM_FARMERS_2027_Q1',
+  'prog-farmers-us-26': 'EDM_FARMERS_2026_Q1',
+  'prog-pacific-eq-27': 'EDM_PACIFIC_EQ_2027',
+};
+
+export function resolveEdmDatabaseName(
+  programmeId: string,
+  eeProgrammes?: { programmeId?: string; edmDatabaseName?: string }[],
+  existingJobs?: { programmeId?: string; edmDatabaseName?: string }[],
+): string {
+  const fromEe = eeProgrammes?.find((p) => p.programmeId === programmeId && p.edmDatabaseName)?.edmDatabaseName;
+  if (fromEe) return fromEe;
+  const fromJobs = existingJobs?.find((j) => j.programmeId === programmeId && j.edmDatabaseName)?.edmDatabaseName;
+  if (fromJobs) return fromJobs;
+  if (CANONICAL_EDM_BY_PROGRAMME[programmeId]) return CANONICAL_EDM_BY_PROGRAMME[programmeId];
+  return `EDM_${programmeId.toUpperCase()}`;
+}
+
 export function CatModelsAndOps({
   programmes = [],
   selectedProgId = 'prog-farmers-us-27',
@@ -28,12 +47,14 @@ export function CatModelsAndOps({
   const invQ = useQuery({ queryKey: ['investors'], queryFn: () => fetchJson<any[]>('/api/fund-ops/investors') });
   const marksQ = useQuery({ queryKey: ['marks'], queryFn: () => fetchJson<any[]>('/api/market-marks') });
 
+  const resolvedEdmName = resolveEdmDatabaseName(selectedProgId, eeQ.data, jobsQ.data);
+
   const runModelMut = useMutation({
     mutationFn: () =>
       postJson('/api/model-runs', {
         vendor,
         programmeId: selectedProgId,
-        edmDatabaseName: `EDM_${selectedProgId.toUpperCase()}`,
+        edmDatabaseName: resolvedEdmName,
         numTrials: 25000,
       }),
     onSuccess: () => {

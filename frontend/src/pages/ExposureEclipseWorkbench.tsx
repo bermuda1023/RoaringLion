@@ -297,6 +297,50 @@ function toggleInList(list: string[], item: string): string[] {
   return list.includes(item) ? list.filter((x) => x !== item) : [...list, item];
 }
 
+function pointInRing(lon: number, lat: number, ring: number[][]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i]?.[0];
+    const yi = ring[i]?.[1];
+    const xj = ring[j]?.[0];
+    const yj = ring[j]?.[1];
+    if (xi === undefined || yi === undefined || xj === undefined || yj === undefined) continue;
+    const intersect = yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function pointInFeatureCollection(
+  lon: number,
+  lat: number,
+  fc: GeoJSON.FeatureCollection | null | undefined,
+): boolean {
+  if (!fc?.features?.length || !Number.isFinite(lon) || !Number.isFinite(lat)) return false;
+  for (const feat of fc.features) {
+    const geom = feat.geometry;
+    if (!geom) continue;
+    if (geom.type === 'Polygon') {
+      const outer = geom.coordinates[0];
+      if (outer && pointInRing(lon, lat, outer)) return true;
+    } else if (geom.type === 'MultiPolygon') {
+      for (const poly of geom.coordinates) {
+        if (poly[0] && pointInRing(lon, lat, poly[0])) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function dedupGeoMaxTiv(geos: ExposureGeoRow[]): ExposureGeoRow[] {
+  const byGeo = new Map<string, ExposureGeoRow>();
+  for (const g of geos) {
+    const prev = byGeo.get(g.geographyId);
+    if (!prev || g.tivM > prev.tivM) byGeo.set(g.geographyId, g);
+  }
+  return [...byGeo.values()];
+}
+
 export function ExposureEclipseWorkbench({
   programmes,
   selectedProgId,
@@ -553,47 +597,81 @@ export function ExposureEclipseWorkbench({
     });
   }, [industryActive, industryQ.data, subView, portfolioQ.data, detail, activePerils]);
 
-  // Compute overlay-exposed TIV for the current programme so user can push it straight through layers!
+  // Compute overlay-exposed TIV strictly from real geographic overlap with the active programme.
+  // Never fall back to a fabricated percentage of totalTivM when there is zero overlap.
   const activeOverlayImpact = useMemo(() => {
     if (!detail || subView !== 'deal' || industryActive) return null;
+    const uniqueGeos = dedupGeoMaxTiv(detail.geographies);
+
     if (selectedStorm) {
       const rpSet = new Set(selectedStorm.regionPerils);
-      const matchingTiv = Object.entries(detail.granularTivM)
-        .filter(([rp]) => rpSet.has(rp))
-        .reduce((acc, [, v]) => acc + v, 0);
-      const exposedTivM = matchingTiv > 0 ? matchingTiv * 0.45 : detail.totalTivM * 0.35;
-      const frac = detail.totalTivM > 0 ? Math.min(1, Math.max(0.05, exposedTivM / detail.totalTivM)) : 0.45;
+      let matchedTiv = 0;
+      if (uniqueGeos.length > 0) {
+        const hasSwaths = (selectedStorm.windSwaths?.features?.length ?? 0) > 0;
+        for (const g of uniqueGeos) {
+          const inSwath = hasSwaths && pointInFeatureCollection(g.lon, g.lat, selectedStorm.windSwaths);
+          const inRp = Boolean(g.regionPeril && rpSet.has(g.regionPeril));
+          if (inSwath || inRp) matchedTiv += g.tivM;
+        }
+      } else {
+        matchedTiv = Object.entries(detail.granularTivM)
+          .filter(([rp]) => rpSet.has(rp))
+          .reduce((acc, [, v]) => acc + v, 0);
+      }
+      const hasOverlap = matchedTiv > 0;
+      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.45) : 0;
+      const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
       return {
         kind: 'HURRICANE' as const,
+        hasOverlap,
         title: `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · Cat ${selectedStorm.landfallCategory} (${selectedStorm.peakWindMph} mph)`,
         exposedTivM: Math.round(exposedTivM),
-        exposedFraction: Number(frac.toFixed(2)),
+        exposedFraction: Number(frac.toFixed(4)),
         windMph: selectedStorm.peakWindMph,
         presetId: selectedStorm.presetId,
       };
     }
     if (wildfireEnabled && wildfireQ.data) {
-      const states = new Set(wildfireQ.data.affectedStates.map((s) => `US-${s.state}`));
-      const stateTiv = detail.geographies
-        .filter((g) => states.has(g.region))
-        .reduce((acc, g) => acc + g.tivM, 0);
-      const exposedTivM = stateTiv > 0 ? stateTiv * 0.28 : detail.totalTivM * 0.28;
-      const frac = detail.totalTivM > 0 ? Math.min(1, Math.max(0.05, exposedTivM / detail.totalTivM)) : 0.28;
+      const states = new Set(wildfireQ.data.affectedStates.map((s) => `US-${s.state.toUpperCase()}`));
+      let matchedTiv = 0;
+      for (const g of uniqueGeos) {
+        const inPerimeter = pointInFeatureCollection(g.lon, g.lat, wildfireQ.data.perimeters);
+        const inState = states.has(g.region.toUpperCase());
+        if (inPerimeter || inState) matchedTiv += g.tivM;
+      }
+      const hasOverlap = matchedTiv > 0;
+      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.28) : 0;
+      const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
       return {
         kind: 'WILDFIRE' as const,
+        hasOverlap,
         title: `Wildfire Footprint (${wildfireQ.data.counts.perimeters} active perimeters)`,
         exposedTivM: Math.round(exposedTivM),
-        exposedFraction: Number(frac.toFixed(2)),
+        exposedFraction: Number(frac.toFixed(4)),
         damageRatio: 0.045,
       };
     }
     if (floodEnabled && floodQ.data) {
-      const exposedTivM = detail.totalTivM * 0.22;
+      const alertStates = new Set<string>();
+      for (const feat of floodQ.data.alerts?.features ?? []) {
+        const st = (feat.properties as Record<string, unknown> | null)?.state;
+        if (typeof st === 'string' && st.trim()) alertStates.add(`US-${st.trim().toUpperCase()}`);
+      }
+      let matchedTiv = 0;
+      for (const g of uniqueGeos) {
+        const inAlertPoly = pointInFeatureCollection(g.lon, g.lat, floodQ.data.alerts);
+        const inAlertState = alertStates.size > 0 && alertStates.has(g.region.toUpperCase());
+        if (inAlertPoly || inAlertState) matchedTiv += g.tivM;
+      }
+      const hasOverlap = matchedTiv > 0;
+      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.22) : 0;
+      const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
       return {
         kind: 'FLOOD' as const,
+        hasOverlap,
         title: `Flood Alert Footprint (${floodQ.data.counts.alerts} ${floodMinSeverity}+ alerts)`,
         exposedTivM: Math.round(exposedTivM),
-        exposedFraction: 0.22,
+        exposedFraction: Number(frac.toFixed(4)),
         damageRatio: 0.03,
       };
     }
@@ -601,10 +679,10 @@ export function ExposureEclipseWorkbench({
   }, [detail, subView, industryActive, selectedStorm, wildfireEnabled, wildfireQ.data, floodEnabled, floodQ.data, floodMinSeverity]);
 
   const handlePushOverlayThroughLayers = () => {
-    if (!activeOverlayImpact || !detail) return;
+    if (!activeOverlayImpact || !activeOverlayImpact.hasOverlap || !detail) return;
     setDrawerOpen(true);
     setDrawerTab('layers');
-    const pct = Math.round(activeOverlayImpact.exposedFraction * 100);
+    const pct = Math.max(1, Math.round(activeOverlayImpact.exposedFraction * 100));
     setExposedFractionPct(pct);
     if (activeOverlayImpact.kind === 'HURRICANE') {
       setMode('WIND_CURVE');
@@ -1433,17 +1511,36 @@ export function ExposureEclipseWorkbench({
             {activeOverlayImpact && (
               <div className="ee-impact-bar" data-testid="ee-overlay-impact-bar">
                 <div style={{ fontSize: 12 }}>
-                  <strong>{activeOverlayImpact.title}</strong> · Estimated Exposed TIV:{' '}
-                  <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
-                  {Math.round(activeOverlayImpact.exposedFraction * 100)}% of {detail?.cedentName})
+                  <strong>{activeOverlayImpact.title}</strong> ·{' '}
+                  {activeOverlayImpact.hasOverlap ? (
+                    <>
+                      Estimated Exposed TIV:{' '}
+                      <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
+                      {Math.round(activeOverlayImpact.exposedFraction * 100)}% of {detail?.cedentName})
+                    </>
+                  ) : (
+                    <>
+                      No geographic overlap with {detail?.cedentName} · Exposed TIV:{' '}
+                      <strong style={{ color: '#cbd5e1' }}>$0.0m</strong> (0%)
+                    </>
+                  )}
                 </div>
                 <button
                   type="button"
                   className="ee-btn ee-btn-amber"
                   onClick={handlePushOverlayThroughLayers}
-                  disabled={pushMut.isPending}
+                  disabled={!activeOverlayImpact.hasOverlap || pushMut.isPending}
+                  title={
+                    activeOverlayImpact.hasOverlap
+                      ? 'Push exposed TIV through programme layers deterministically'
+                      : 'Overlay footprint does not intersect this programme’s geographies'
+                  }
                 >
-                  {pushMut.isPending ? 'Evaluating…' : 'Push Exposed TIV Through Layers →'}
+                  {pushMut.isPending
+                    ? 'Evaluating…'
+                    : activeOverlayImpact.hasOverlap
+                      ? 'Push Exposed TIV Through Layers →'
+                      : 'No Geographic Overlap'}
                 </button>
               </div>
             )}

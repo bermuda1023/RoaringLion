@@ -182,6 +182,57 @@ function formatMetricVal(val: number, metric: ExposureMapMetric, currency: strin
   return formatTivShort(val, currency);
 }
 
+export type ExposureMapGrainOverride = 'auto' | 'state' | 'county';
+
+export function resolveChoroplethLayerConfig(
+  grainOverride: ExposureMapGrainOverride,
+  mapDisplay: 'fill' | 'bars',
+): {
+  stateFillVis: 'visible' | 'none';
+  countyFillVis: 'visible' | 'none';
+  stateBarsVis: 'visible' | 'none';
+  countyBarsVis: 'visible' | 'none';
+  stateZoomRange: [number, number];
+  countyZoomRange: [number, number];
+} {
+  const isBars = mapDisplay === 'bars';
+  if (grainOverride === 'state') {
+    return {
+      stateFillVis: isBars ? 'none' : 'visible',
+      countyFillVis: 'none',
+      stateBarsVis: isBars ? 'visible' : 'none',
+      countyBarsVis: 'none',
+      stateZoomRange: [0, 22],
+      countyZoomRange: COUNTY_ENV,
+    };
+  }
+  if (grainOverride === 'county') {
+    return {
+      stateFillVis: 'none',
+      countyFillVis: isBars ? 'none' : 'visible',
+      stateBarsVis: 'none',
+      countyBarsVis: isBars ? 'visible' : 'none',
+      stateZoomRange: STATE_ENV,
+      countyZoomRange: [0, 22],
+    };
+  }
+  return {
+    stateFillVis: isBars ? 'none' : 'visible',
+    countyFillVis: isBars ? 'none' : 'visible',
+    stateBarsVis: isBars ? 'visible' : 'none',
+    countyBarsVis: isBars ? 'visible' : 'none',
+    stateZoomRange: STATE_ENV,
+    countyZoomRange: COUNTY_ENV,
+  };
+}
+
+export function resolveActiveChoroplethLayer(grain: 'state' | 'county', mapDisplay: 'fill' | 'bars'): string {
+  const isCounty = grain === 'county';
+  return mapDisplay === 'bars'
+    ? (isCounty ? COUNTY_BARS : STATE_BARS)
+    : (isCounty ? COUNTY_FILL : STATE_FILL);
+}
+
 function levelForZoom(zoom: number): Grain {
   return zoom >= COUNTY_THRESHOLD ? 'county' : 'state';
 }
@@ -731,32 +782,25 @@ export function ExposureMap({
     };
   }, [hasToken]);
 
-  // Toggle 2D fill vs 3D fill-extrusion bars
+  // Synchronize 2D fill vs 3D bars AND pinned grainOverride zoom ranges / visibility
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-    const isBars = mapDisplay === 'bars';
+    const cfg = resolveChoroplethLayerConfig(grainOverride, mapDisplay);
     try {
-      map.setLayoutProperty(STATE_FILL, 'visibility', isBars ? 'none' : 'visible');
-      map.setLayoutProperty(COUNTY_FILL, 'visibility', isBars ? 'none' : 'visible');
-      map.setLayoutProperty(STATE_BARS, 'visibility', isBars ? 'visible' : 'none');
-      map.setLayoutProperty(COUNTY_BARS, 'visibility', isBars ? 'visible' : 'none');
-      map.easeTo({ pitch: isBars ? 48 : 0, duration: 350 });
+      map.setLayerZoomRange(STATE_FILL, cfg.stateZoomRange[0], cfg.stateZoomRange[1]);
+      map.setLayerZoomRange(STATE_BARS, cfg.stateZoomRange[0], cfg.stateZoomRange[1]);
+      map.setLayerZoomRange(COUNTY_FILL, cfg.countyZoomRange[0], cfg.countyZoomRange[1]);
+      map.setLayerZoomRange(COUNTY_BARS, cfg.countyZoomRange[0], cfg.countyZoomRange[1]);
+      map.setLayoutProperty(STATE_FILL, 'visibility', cfg.stateFillVis);
+      map.setLayoutProperty(COUNTY_FILL, 'visibility', cfg.countyFillVis);
+      map.setLayoutProperty(STATE_BARS, 'visibility', cfg.stateBarsVis);
+      map.setLayoutProperty(COUNTY_BARS, 'visibility', cfg.countyBarsVis);
+      map.easeTo({ pitch: mapDisplay === 'bars' ? 48 : 0, duration: 350 });
     } catch {
       /* layer not mounted yet */
     }
-  }, [mapReady, mapDisplay]);
-
-  // When grainOverride is pinned to county, nudge zoom >= 4.4 so vector tileset renders
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !mapReady) return;
-    if (grainOverride === 'county' && map.getZoom() < COUNTY_THRESHOLD) {
-      map.easeTo({ zoom: 4.5, duration: 300 });
-    } else if (grainOverride === 'state' && map.getZoom() >= COUNTY_THRESHOLD) {
-      map.easeTo({ zoom: 3.5, duration: 300 });
-    }
-  }, [mapReady, grainOverride]);
+  }, [mapReady, mapDisplay, grainOverride]);
 
   // Paint choropleth feature-state
   useEffect(() => {
@@ -924,10 +968,8 @@ export function ExposureMap({
         map.getCanvas().style.cursor = 'pointer';
         return;
       }
-      const isCounty = map.getZoom() >= COUNTY_THRESHOLD;
-      const targetLayer = mapDisplay === 'bars'
-        ? (isCounty ? COUNTY_BARS : STATE_BARS)
-        : (isCounty ? COUNTY_FILL : STATE_FILL);
+      const isCounty = grain === 'county';
+      const targetLayer = resolveActiveChoroplethLayer(grain, mapDisplay);
       const feats = map.queryRenderedFeatures(e.point, { layers: [targetLayer] });
       const props = feats[0]?.properties as Record<string, unknown> | undefined;
       const gid = isCounty
@@ -954,10 +996,8 @@ export function ExposureMap({
         onSelectRef.current?.(outsideById.get(String(outsideId))!);
         return;
       }
-      const isCounty = map.getZoom() >= COUNTY_THRESHOLD;
-      const targetLayer = mapDisplay === 'bars'
-        ? (isCounty ? COUNTY_BARS : STATE_BARS)
-        : (isCounty ? COUNTY_FILL : STATE_FILL);
+      const isCounty = grain === 'county';
+      const targetLayer = resolveActiveChoroplethLayer(grain, mapDisplay);
       const feats = map.queryRenderedFeatures(e.point, { layers: [targetLayer] });
       const props = feats[0]?.properties as Record<string, unknown> | undefined;
       const tileId = isCounty ? String(props?.GEOID ?? '').padStart(5, '0') : String(props?.STATE ?? '').padStart(2, '0');
@@ -972,7 +1012,7 @@ export function ExposureMap({
       map.off('mouseleave', onLeave);
       map.off('click', onClick);
     };
-  }, [mapReady, totalTivM, painted, mapDisplay, metric, yoyMode]);
+  }, [mapReady, totalTivM, painted, grain, mapDisplay, metric, yoyMode]);
 
   const zoneLabel = mergedPoints.length === 1 ? 'zone' : 'zones';
   const metricTitle = yoyMode
