@@ -24,7 +24,7 @@ def test_phase2_dag_cache_hits_on_downstream_edit():
     r2 = client.post("/api/programmes/prog-farmers-us-27/evaluate")
     assert r2.status_code == 200
     assert r2.json()["cacheMisses"] == 0
-    assert r2.json()["cacheHits"] >= 12  # 6 nodes x 2 views
+    assert r2.json()["cacheHits"] >= 10  # 5 nodes x 2 views
 
     # Edit downstream lyr-occ-1 attachment -> upstream src-1 and flt-us-wind stay cached
     prog = client.get("/api/programmes/prog-farmers-us-27").json()
@@ -38,7 +38,7 @@ def test_phase2_dag_cache_hits_on_downstream_edit():
 
     r3 = client.post("/api/programmes/prog-farmers-us-27/evaluate")
     assert r3.status_code == 200
-    assert r3.json()["cacheHits"] >= 4  # src-1, flt-us-wind, lyr-agg-1, out-yelt-agg across both views
+    assert r3.json()["cacheHits"] >= 4  # src-1, flt-us-wind, lyr-agg-1 across both views
     assert r3.json()["cacheMisses"] >= 2
 
 
