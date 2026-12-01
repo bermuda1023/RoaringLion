@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExposureMap } from '../components/ExposureMap';
+import { ExposureEclipseWorkbench } from './ExposureEclipseWorkbench';
 import { colorForValue, divergingStops, quantileStops } from '../utils/exposureColorRamp';
+import type { ProgrammeDeal } from '../types/contracts';
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe('exposureColorRamp (ported from ExposureEclipse)', () => {
   it('builds strictly ascending quantile stops and maps values deterministically', () => {
@@ -60,5 +68,207 @@ describe('ExposureMap', () => {
     expect(screen.getByText(/Farmers Group — Deal Exposure Map \(2 zones\)/)).toBeTruthy();
     expect(screen.getByRole('img', { name: 'Farmers Group — Deal Exposure Map' })).toBeTruthy();
     expect(screen.getByText(/TIV Scale \(USD\):/)).toBeTruthy();
+  });
+});
+
+describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
+  it('switches presets cleanly when changing programmes and scopes results to selected programme', async () => {
+    const pushPayloads: any[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/exposure/presets')) {
+        return new Response(
+          JSON.stringify([
+            {
+              presetId: 'preset-ian-2022',
+              name: 'Hurricane Ian (Cat 4 FL Landfall)',
+              category: 'Cat 4 Hurricane',
+              peril: 'WS',
+              regionPerils: ['US-FL-WS'],
+              windMph: 150,
+              defaultDamageRatio: 0.042,
+              exposedFraction: 0.45,
+              description: 'FL Wind',
+            },
+            {
+              presetId: 'preset-ca-eq-m72',
+              name: 'California Hayward/SoCal M7.2 Earthquake',
+              category: 'M7.2 Earthquake',
+              peril: 'EQ',
+              regionPerils: ['US-CA-EQ'],
+              windMph: null,
+              defaultDamageRatio: 0.035,
+              exposedFraction: 0.42,
+              description: 'CA EQ',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/programmes/prog-fl')) {
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-fl',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            cedentId: 'ced-fl',
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            treatyYear: 2027,
+            office: 'BDA',
+            status: 'BOUND',
+            structure: 'OCC_XL',
+            currency: 'USD',
+            serverName: 'BERMUDA-SQL01',
+            edmDatabaseName: 'EDM_FL_2027',
+            ertStatus: 'ERT_READY',
+            totalTivM: 10000,
+            priorTivM: null,
+            yoyTivChangePct: null,
+            locationCount: 25000,
+            limitM: 50,
+            attachmentM: 80,
+            signedLine: 1,
+            regionPerils: ['US-FL-WS'],
+            perils: ['WS'],
+            granularTivM: { 'US-FL-WS': 10000 },
+            segmentTivM: { RESIDENTIAL: 6000, COMMERCIAL: 4000 },
+            linkedEdmDatabaseName: null,
+            linkedViaCatModelJob: null,
+            geographies: [],
+            constructionMix: {},
+            distanceToCoastMix: {},
+            layers: [{ layerId: 'l1', layerCode: 'L1', layerType: 'OCC_XL', name: '1st FL XL', attachmentM: 80, limitM: 50, signedLine: 1 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/programmes/prog-ca')) {
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-ca',
+            exposureEclipseProgrammeId: 'ee-prog-ca',
+            cedentId: 'ced-ca',
+            cedentName: 'Golden Gate EQ',
+            programmeName: 'CA EQ Tower',
+            treatyYear: 2027,
+            office: 'BDA',
+            status: 'BOUND',
+            structure: 'OCC_XL',
+            currency: 'USD',
+            serverName: 'BERMUDA-SQL01',
+            edmDatabaseName: 'EDM_CA_2027',
+            ertStatus: 'ERT_READY',
+            totalTivM: 12000,
+            priorTivM: null,
+            yoyTivChangePct: null,
+            locationCount: 30000,
+            limitM: 60,
+            attachmentM: 100,
+            signedLine: 1,
+            regionPerils: ['US-CA-EQ'],
+            perils: ['EQ'],
+            granularTivM: { 'US-CA-EQ': 12000 },
+            segmentTivM: { RESIDENTIAL: 7000, COMMERCIAL: 5000 },
+            linkedEdmDatabaseName: null,
+            linkedViaCatModelJob: null,
+            geographies: [],
+            constructionMix: {},
+            distanceToCoastMix: {},
+            layers: [{ layerId: 'l-ca', layerCode: 'L1', layerType: 'OCC_XL', name: '1st CA EQ XL', attachmentM: 100, limitM: 60, signedLine: 1 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/push-through-layers')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        pushPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            programmeId: body.programmeId,
+            cedentName: body.programmeId === 'prog-ca' ? 'Golden Gate EQ' : 'Florida Mutual',
+            programmeName: body.programmeId === 'prog-ca' ? 'CA EQ Tower' : 'FL Wind XL',
+            exposureEclipseProgrammeId: `ee-${body.programmeId}`,
+            currency: 'USD',
+            mode: body.mode,
+            curveSetId: 'calibrated-20261020',
+            curveSetLabel: 'Calibrated',
+            regionPerilsEvaluated: body.programmeId === 'prog-ca' ? ['US-CA-EQ'] : ['US-FL-WS'],
+            totalTivM: 12000,
+            exposedTivM: 5040,
+            exposedFraction: body.exposedFraction,
+            effectiveDamageRatio: 0.035,
+            groundUpLossM: 176.4,
+            lossBandM: { mean: 176.4, p10: 60, p50: 120, p90: 350 },
+            tivBySegmentM: {},
+            tivByRegionPerilM: {},
+            scenarios: [
+              {
+                label: body.presetId,
+                tivM: 5040,
+                damageRatio: 0.035,
+                groundUpLossM: 176.4,
+                totalCededM: 60,
+                cedentNetLossM: 116.4,
+                layers: [
+                  {
+                    layerId: 'l1',
+                    layerCode: 'L1',
+                    layerType: 'OCC_XL',
+                    name: body.programmeId === 'prog-ca' ? '1st CA EQ XL' : '1st FL XL',
+                    deductibleM: 100,
+                    limitM: 60,
+                    share: 1,
+                    lossToLayerM: 60,
+                    cededLossM: 60,
+                    exhausted: true,
+                  },
+                ],
+              },
+            ],
+            payoutSweep: [],
+            deterministicTrace: null,
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const progs = [
+      { programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' },
+      { programmeId: 'prog-ca', cedentName: 'Golden Gate EQ', programmeName: 'CA EQ Tower', treatyYear: 2027, status: 'BOUND' },
+    ] as unknown as ProgrammeDeal[];
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench programmes={progs} selectedProgId="prog-fl" onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(pushPayloads.some((p) => p.programmeId === 'prog-fl' && p.presetId === 'preset-ian-2022')).toBe(true);
+    });
+
+    // Switch to California EQ programme
+    rerender(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench programmes={progs} selectedProgId="prog-ca" onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(pushPayloads.some((p) => p.programmeId === 'prog-ca')).toBe(true);
+    });
+
+    // Every auto-run for prog-ca must use the California EQ preset (never the previous deal's FL hurricane preset)
+    const caCalls = pushPayloads.filter((p) => p.programmeId === 'prog-ca');
+    expect(caCalls.length).toBeGreaterThan(0);
+    for (const call of caCalls) {
+      expect(call.presetId).toBe('preset-ca-eq-m72');
+      expect(call.exposedFraction).toBeCloseTo(0.42, 4);
+    }
   });
 });

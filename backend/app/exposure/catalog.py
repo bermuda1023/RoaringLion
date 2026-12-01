@@ -412,11 +412,13 @@ def _base_tiv_m_for_contract(contract: ContractFull) -> float:
     exhaustion = max(float(contract.limit or 0.0) + float(contract.attachment or 0.0), 50.0)
     # Typical cat treaty covers ~0.5% to ~3.5% of insured TIV at exhaustion
     u = _deterministic_unit(f"tiv:{contract.cedent_name}:{contract.programme_id}")
-    multiplier = 42.0 + u * 36.0
     if contract.structure.value == "ILW":
-        # Industry-index deals reference broader regional exposure pools
-        multiplier = 120.0 + u * 60.0
-    elif contract.treaty_year <= 2026:
+        # Industry-index deals reference regional industry insured TIV ($Bn scale, e.g. $1.4T-$2.2T)
+        # so realistic cat damage ratios produce industry losses in the $30B-$80B ILW trigger range.
+        trigger_bn = max(float(contract.attachment or 40.0), 20.0)
+        return round(trigger_bn * (32_000.0 + u * 18_000.0), 2)
+    multiplier = 42.0 + u * 36.0
+    if contract.treaty_year <= 2026:
         multiplier *= 0.91
     return round(exhaustion * multiplier, 2)
 
@@ -451,9 +453,8 @@ def build_client_exposure_detail(
     granular_tiv_m: dict[str, float] = {}
     geo_rows: list[ExposureGeoRow] = []
 
-    # Track MAX_ACROSS_PERILS_AT_VIEW_GRAIN per geography_id so Total TIV never double-counts
-    max_tiv_by_geo: dict[str, float] = {}
-    max_locs_by_geo: dict[str, int] = {}
+    # Track MAX_ACROSS_PERILS_AT_VIEW_GRAIN per geography_id so Total TIV and coast mix never double-count
+    max_row_by_geo: dict[str, ExposureGeoRow] = {}
 
     for rp, rw in zip(rps, rp_raw_weights):
         rp_tiv = round(base_tiv_m * (rw / w_sum), 2)
@@ -464,39 +465,38 @@ def build_client_exposure_detail(
             jitter = 0.88 + 0.24 * _deterministic_unit(f"geo:{contract.programme_id}:{rp}:{anchor.geography_id}")
             tiv_g = round(rp_tiv * anchor.weight * jitter, 2)
             locs = max(25, int((tiv_g * 1_000_000) / 360_000))
-            geo_rows.append(
-                ExposureGeoRow(
-                    geography_id=anchor.geography_id,
-                    name=anchor.name,
-                    country=anchor.country,
-                    region=anchor.region,
-                    lat=anchor.lat,
-                    lon=anchor.lon,
-                    region_peril=rp,
-                    peril=peril,
-                    tiv_m=tiv_g,
-                    building_m=round(tiv_g * 0.60, 2),
-                    contents_m=round(tiv_g * 0.30, 2),
-                    bi_m=round(tiv_g * 0.10, 2),
-                    location_count=locs,
-                    coastal_band=anchor.coastal_band,
-                )
+            row = ExposureGeoRow(
+                geography_id=anchor.geography_id,
+                name=anchor.name,
+                country=anchor.country,
+                region=anchor.region,
+                lat=anchor.lat,
+                lon=anchor.lon,
+                region_peril=rp,
+                peril=peril,
+                tiv_m=tiv_g,
+                building_m=round(tiv_g * 0.60, 2),
+                contents_m=round(tiv_g * 0.30, 2),
+                bi_m=round(tiv_g * 0.10, 2),
+                location_count=locs,
+                coastal_band=anchor.coastal_band,
             )
-            if tiv_g > max_tiv_by_geo.get(anchor.geography_id, 0.0):
-                max_tiv_by_geo[anchor.geography_id] = tiv_g
-                max_locs_by_geo[anchor.geography_id] = locs
+            geo_rows.append(row)
+            prev_row = max_row_by_geo.get(anchor.geography_id)
+            if prev_row is None or tiv_g > prev_row.tiv_m:
+                max_row_by_geo[anchor.geography_id] = row
 
     # Reconcile granular_tiv_m to exact sum of geo rows per region-peril
     for rp in rps:
         granular_tiv_m[rp] = round(sum(r.tiv_m for r in geo_rows if r.region_peril == rp), 2)
 
-    total_tiv_m = round(sum(max_tiv_by_geo.values()), 2)
-    location_count = int(sum(max_locs_by_geo.values()))
+    total_tiv_m = round(sum(r.tiv_m for r in max_row_by_geo.values()), 2)
+    location_count = int(sum(r.location_count for r in max_row_by_geo.values()))
 
     seg_weights = _segment_weights_for_contract(contract)
     segment_tiv_m = {k: round(total_tiv_m * w, 2) for k, w in seg_weights.items()}
 
-    # Construction & Distance-to-coast mix
+    # Construction & Distance-to-coast mix (deduplicated max-across-perils per geography)
     construction_mix = {
         "Wood": round(total_tiv_m * 0.42, 2),
         "Masonry": round(total_tiv_m * 0.29, 2),
@@ -504,7 +504,7 @@ def build_client_exposure_detail(
         "Steel": round(total_tiv_m * 0.12, 2),
     }
     dtc_totals: dict[str, float] = {}
-    for row in geo_rows:
+    for row in max_row_by_geo.values():
         dtc_totals[row.coastal_band] = round(dtc_totals.get(row.coastal_band, 0.0) + row.tiv_m, 2)
 
     prior_tiv_m: float | None = None

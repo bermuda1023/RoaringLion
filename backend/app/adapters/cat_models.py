@@ -118,19 +118,22 @@ class CatModelOrchestrator:
             raise ValueError(f"Unsupported vendor: {vendor}. Supported: {list(self.adapters.keys())}")
         job = self.adapters[vendor].run_analysis(req, sim_store, lineage)
 
-        # Link Exposure Eclipse exposure data for this programme & EDM (read-safe: never binds or changes status)
+        # Link Exposure Eclipse exposure data for this programme & EDM without bumping
+        # contract version or content_hash (read-safe: never binds, amends, or stales manifests)
         if contract_store is not None:
             contract = contract_store.get_contract(req.programme_id)
             if contract is not None:
+                from app.db.database import get_session
+                from app.db.models import ContractRecord
                 from app.exposure.catalog import build_client_exposure_detail, canonical_ee_programme_id
-                from app.models.phase1 import ContractUpdate
 
                 ee_id = contract.exposure_eclipse_programme_id or canonical_ee_programme_id(contract.programme_id)
                 if contract.exposure_eclipse_programme_id != ee_id:
-                    contract_store.update_contract(
-                        contract.programme_id,
-                        ContractUpdate(exposure_eclipse_programme_id=ee_id),
-                    )
+                    with get_session() as db:
+                        rec = db.get(ContractRecord, contract.programme_id)
+                        if rec is not None:
+                            rec.exposure_eclipse_programme_id = ee_id
+                            db.commit()
                 self.linked_edms[contract.programme_id] = (req.edm_database_name, job.job_id)
                 detail = build_client_exposure_detail(
                     contract,

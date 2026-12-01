@@ -120,7 +120,11 @@ def test_cat_model_run_links_exposures_without_binding_deal():
 
     r_after = client.get(f"/api/contracts/{pid}/dossier")
     assert r_after.status_code == 200
-    assert r_after.json()["contract"]["status"] == "QUOTED"
+    after_contract = r_after.json()["contract"]
+    assert after_contract["status"] == "QUOTED"
+    # Regression (#4): linking exposures via cat-model run must NOT bump version or rewrite contentHash
+    assert after_contract["version"] == prog["version"]
+    assert after_contract["contentHash"] == prog["contentHash"]
 
     # Clean up test-created contract & sim-set so shared-DB tests like test_phase0_golden stay isolated
     from app.db.database import get_session
@@ -240,3 +244,91 @@ def test_portfolio_exposure_view_and_render_memory_budget():
     # Check Render RSS budget (peak < 400 MB)
     peak_rss_mb = _rss_mb()
     assert peak_rss_mb < 400.0, f"Peak RSS {peak_rss_mb:.1f} MB exceeded 400 MB Render budget"
+
+
+def test_regression_preset_explicit_45_percent_and_coast_mix_and_25_scenarios():
+    client = TestClient(app)
+
+    # High #1: PRESET mode must honor an explicit exposedFraction=0.45 even when preset default is 0.30 (Michael)
+    r_default = client.post(
+        "/api/exposure/push-through-layers",
+        json={"programmeId": "prog-farmers-us-27", "mode": "PRESET", "presetId": "preset-michael-2018"},
+    )
+    assert r_default.status_code == 200
+    assert abs(r_default.json()["exposedFraction"] - 0.30) < 1e-6
+
+    r_explicit = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "mode": "PRESET",
+            "presetId": "preset-michael-2018",
+            "exposedFraction": 0.45,
+        },
+    )
+    assert r_explicit.status_code == 200
+    assert abs(r_explicit.json()["exposedFraction"] - 0.45) < 1e-6
+    assert r_explicit.json()["exposedTivM"] > r_default.json()["exposedTivM"]
+    assert r_explicit.json()["groundUpLossM"] > r_default.json()["groundUpLossM"]
+
+    # Low #6: 25 scenarios without occurrenceDatetime must produce valid calendar dates (no Sept 31-35)
+    from datetime import datetime
+
+    r_25 = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "mode": "DIRECT_LOSS",
+            "includeSweep": False,
+            "scenarios": [{"label": f"Event {i}", "grossLossM": 50.0} for i in range(1, 26)],
+        },
+    )
+    assert r_25.status_code == 200
+    steps = r_25.json()["deterministicTrace"]["layerStatements"][0]["steps"]
+    assert len(steps) == 25
+    for st in steps:
+        parsed = datetime.fromisoformat(st["occurrenceDatetime"].replace("Z", "+00:00"))
+        assert parsed.year == 2027
+
+    # Low #7: distanceToCoastMix must use max-across-perils grain and equal totalTivM on multi-peril overlap
+    r_multi = client.get("/api/exposure/programmes/prog-syn-015")
+    assert r_multi.status_code == 200
+    detail = r_multi.json()
+    coast_sum = sum(detail["distanceToCoastMix"].values())
+    assert abs(coast_sum - detail["totalTivM"]) < 0.05
+
+
+def test_regression_ilw_attaches_on_industry_index_units():
+    client = TestClient(app)
+
+    # Medium #5: prog-ilw-fl-wind-27 ($40B binary trigger, $25M limit) must attach under a Cat 4/5 FL hurricane
+    r_ilw = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-ilw-fl-wind-27",
+            "mode": "PRESET",
+            "presetId": "preset-ian-2022",
+            "exposedFraction": 0.45,
+        },
+    )
+    assert r_ilw.status_code == 200
+    body = r_ilw.json()
+    assert body["groundUpLossM"] >= 40_000.0  # >= $40B industry loss
+    lyr = body["scenarios"][0]["layers"][0]
+    assert lyr["lossToLayerM"] == 25.0
+    assert lyr["cededLossM"] == 25.0
+    assert lyr["exhausted"] is True
+
+    # Below-trigger loss ($20B = 20,000M) does not attach
+    r_below = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-ilw-fl-wind-27",
+            "mode": "DIRECT_LOSS",
+            "grossLossM": 20_000.0,
+            "includeSweep": False,
+        },
+    )
+    assert r_below.status_code == 200
+    assert r_below.json()["scenarios"][0]["layers"][0]["cededLossM"] == 0.0
+

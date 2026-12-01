@@ -14,6 +14,7 @@ Read-only with respect to CMS: never binds or mutates live contracts.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from pydantic import Field
@@ -54,7 +55,7 @@ class PushExposureRequest(CamelModel):
     wind_mph: float | None = Field(default=None, ge=0.0, le=250.0)
     damage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     gross_loss_m: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
-    exposed_fraction: float = Field(default=0.45, ge=0.0, le=1.0)
+    exposed_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
     region_perils: list[str] | None = None
     curve_set_id: str | None = None
     view: ViewOfRisk = ViewOfRisk.ADJUSTED
@@ -192,9 +193,12 @@ def push_exposure_through_layers(
     elif req.mode == "PRESET":
         preset = _select_default_preset(active_rps)
 
-    exposed_fraction = req.exposed_fraction
-    if preset is not None and req.mode == "PRESET" and req.exposed_fraction == 0.45:
+    if req.exposed_fraction is not None:
+        exposed_fraction = req.exposed_fraction
+    elif preset is not None and req.mode == "PRESET":
         exposed_fraction = preset.exposed_fraction
+    else:
+        exposed_fraction = 0.45
     exposed_tiv_m = round(scoped_tiv_m * exposed_fraction, 4)
 
     def _compute_wind_loss_m(wind_mph: float, frac: float) -> tuple[float, float]:
@@ -236,11 +240,14 @@ def push_exposure_through_layers(
             scenario_results.append(
                 run_scenario(layer_terms, gross_loss=gu, tiv=sc_tiv, damage_ratio=dr, label=lbl)
             )
+            default_dt = (
+                datetime(contract.treaty_year, 9, 1, 12, 0, tzinfo=timezone.utc) + timedelta(days=idx)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
             det_rows.append(
                 DeterministicLossRow(
                     loss_id=f"EE-{idx}",
                     event_name=lbl,
-                    occurrence_datetime=sc.occurrence_datetime or f"{contract.treaty_year}-09-{10 + idx:02d}T12:00:00Z",
+                    occurrence_datetime=sc.occurrence_datetime or default_dt,
                     region_peril_key=sc.region_peril_key or primary_rp,
                     ground_up_loss=gu,
                     currency=contract.currency,

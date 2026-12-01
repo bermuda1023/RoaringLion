@@ -285,26 +285,53 @@ export function ExposureEclipseWorkbench({
     return matched.length ? matched : all;
   }, [presetsQ.data, detailQ.data?.regionPerils]);
 
+  const resolvedPreset = useMemo(
+    () => matchingPresets.find((p) => p.presetId === presetId) ?? matchingPresets[0] ?? null,
+    [matchingPresets, presetId],
+  );
+
+  // Scope deterministic layer results strictly to the currently selected programme & latest request
+  const [pushResult, setPushResult] = useState<PushExposureResponse | null>(null);
+  const runSeqRef = useRef(0);
+  const selectedProgRef = useRef(selectedProgId);
+  selectedProgRef.current = selectedProgId;
+
   useEffect(() => {
-    if (matchingPresets.length && !matchingPresets.some((p) => p.presetId === presetId)) {
-      setPresetId(matchingPresets[0].presetId);
+    setPushResult(null);
+  }, [selectedProgId]);
+
+  useEffect(() => {
+    if (resolvedPreset && resolvedPreset.presetId !== presetId) {
+      setPresetId(resolvedPreset.presetId);
+      setExposedFractionPct(Math.round(resolvedPreset.exposedFraction * 100));
     }
-  }, [matchingPresets, presetId]);
+  }, [resolvedPreset, presetId]);
 
   const pushMut = useMutation({
-    mutationFn: () =>
-      postJson<PushExposureResponse>('/api/exposure/push-through-layers', {
-        programmeId: selectedProgId,
+    mutationFn: async (overrides?: { programmeId?: string; presetId?: string; exposedFraction?: number }) => {
+      const seq = ++runSeqRef.current;
+      const targetProgId = overrides?.programmeId ?? selectedProgId;
+      const targetPresetId = overrides?.presetId ?? resolvedPreset?.presetId;
+      const targetFraction = overrides?.exposedFraction ?? exposedFractionPct / 100;
+      const data = await postJson<PushExposureResponse>('/api/exposure/push-through-layers', {
+        programmeId: targetProgId,
         mode,
-        presetId: mode === 'PRESET' ? presetId || undefined : undefined,
+        presetId: mode === 'PRESET' ? targetPresetId || undefined : undefined,
         windMph: mode === 'WIND_CURVE' ? windMph : undefined,
         damageRatio: mode === 'DAMAGE_RATIO' ? damageRatioPct / 100 : undefined,
         grossLossM: mode === 'DIRECT_LOSS' ? directLossM : undefined,
-        exposedFraction: exposedFractionPct / 100,
+        exposedFraction: targetFraction,
         view: riskView,
         includeSweep: true,
         runRoaringLionTrace: true,
-      }),
+      });
+      return { seq, data };
+    },
+    onSuccess: ({ seq, data }) => {
+      if (seq === runSeqRef.current && data.programmeId === selectedProgRef.current) {
+        setPushResult(data);
+      }
+    },
   });
 
   const runCatModelMut = useMutation({
@@ -323,15 +350,19 @@ export function ExposureEclipseWorkbench({
     },
   });
 
-  // Auto-run deterministic push when switching client in deal view
+  // Auto-run deterministic push when switching client in deal view, always using the deal's own matching preset
   useEffect(() => {
-    if (subView === 'deal' && selectedProgId && detailQ.data) {
-      pushMut.mutate();
+    if (subView === 'deal' && selectedProgId && detailQ.data?.programmeId === selectedProgId && resolvedPreset) {
+      pushMut.mutate({
+        programmeId: selectedProgId,
+        presetId: resolvedPreset.presetId,
+        exposedFraction: resolvedPreset.exposedFraction,
+      });
     }
-  }, [subView, selectedProgId, detailQ.data?.programmeId]);
+  }, [subView, selectedProgId, detailQ.data?.programmeId, resolvedPreset?.presetId]);
 
-  const detail = detailQ.data;
-  const pushRes = pushMut.data;
+  const detail = detailQ.data?.programmeId === selectedProgId ? detailQ.data : undefined;
+  const pushRes = pushResult?.programmeId === selectedProgId ? pushResult : null;
   const primaryScenario = pushRes?.scenarios?.[0];
 
   return (
@@ -526,7 +557,18 @@ export function ExposureEclipseWorkbench({
               {mode === 'PRESET' && (
                 <div>
                   <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>Footprint Preset</div>
-                  <select value={presetId} onChange={(e) => setPresetId(e.target.value)} style={{ minWidth: 260 }}>
+                  <select
+                    value={resolvedPreset?.presetId ?? ''}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setPresetId(nextId);
+                      const nextPreset = matchingPresets.find((p) => p.presetId === nextId);
+                      if (nextPreset) {
+                        setExposedFractionPct(Math.round(nextPreset.exposedFraction * 100));
+                      }
+                    }}
+                    style={{ minWidth: 260 }}
+                  >
                     {matchingPresets.map((p) => (
                       <option key={p.presetId} value={p.presetId}>
                         {p.name} ({p.category})
@@ -602,7 +644,7 @@ export function ExposureEclipseWorkbench({
               <button
                 type="button"
                 className="btn"
-                onClick={() => pushMut.mutate()}
+                onClick={() => pushMut.mutate(undefined)}
                 disabled={pushMut.isPending}
               >
                 {pushMut.isPending ? 'Evaluating…' : 'Push Through Client Layers'}
