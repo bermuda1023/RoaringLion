@@ -100,20 +100,12 @@ def _build_farmers_programme(sim_set_id: str) -> ProgrammeDeal:
             params={},
             position={"x": 920, "y": 40},
         ),
-        GraphNodeSpec(
-            node_id="out-yelt-agg",
-            node_type=NodeType.YELT_OUTPUT,
-            label="YELT Output (Agg XL)",
-            params={},
-            position={"x": 920, "y": 240},
-        ),
     ]
     edges = [
         GraphEdgeSpec(edge_id="e1", source="src-1", target="flt-us-wind", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="e2", source="flt-us-wind", target="lyr-occ-1", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="e3", source="flt-us-wind", target="lyr-agg-1", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="e4", source="lyr-occ-1", target="out-pricing-occ", sign=1, weight=1.0),
-        GraphEdgeSpec(edge_id="e5", source="lyr-agg-1", target="out-yelt-agg", sign=1, weight=1.0),
     ]
     graph = GraphSpec(
         graph_id="grp-farmers-us-27",

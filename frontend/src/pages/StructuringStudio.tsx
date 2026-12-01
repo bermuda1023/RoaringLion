@@ -138,7 +138,8 @@ export function StructuringStudio({
   });
 
   const saveGraphMut = useMutation({
-    mutationFn: () => api.updateGraph(selectedProg.programmeId, cleanGraphForSave(draftGraph)),
+    mutationFn: (graph?: GraphSpec) =>
+      api.updateGraph(selectedProg.programmeId, cleanGraphForSave(graph ?? draftGraph)),
     onSuccess: () => {
       setDirty(false);
       qc.invalidateQueries({ queryKey: ['programmes'] });
@@ -362,13 +363,17 @@ export function StructuringStudio({
 
   const deleteSelectedNode = () => {
     if (!selectedNode) return;
-    setDraftGraph((g) => ({
-      ...g,
-      nodes: g.nodes.filter((n) => n.nodeId !== selectedNode.nodeId),
-      edges: g.edges.filter((e) => e.source !== selectedNode.nodeId && e.target !== selectedNode.nodeId),
-    }));
+    const removedId = selectedNode.nodeId;
+    const next: GraphSpec = {
+      ...draftGraph,
+      nodes: draftGraph.nodes.filter((n) => n.nodeId !== removedId),
+      edges: draftGraph.edges.filter((e) => e.source !== removedId && e.target !== removedId),
+    };
+    setDraftGraph(next);
     setSelectedNodeId(null);
     setDirty(true);
+    // Persist immediately. A refresh reloads the saved graph, so a local-only delete comes back.
+    saveGraphMut.mutate(next);
   };
 
   return (
