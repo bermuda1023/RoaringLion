@@ -9,7 +9,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
@@ -88,6 +88,14 @@ export function StructuringStudio({
   const [flUplift, setFlUplift] = useState<number | string>(selectedProg.upliftSet.rules[0]?.flatSeverityFactor ?? 1.1);
   const [dirty, setDirty] = useState(false);
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
+  const [graphSavePending, setGraphSavePending] = useState(0);
+  const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
+  const draftRef = useRef(draftGraph);
+  const dirtyRef = useRef(dirty);
+  const saveGeneration = useRef(0);
+  const seenProgrammeId = useRef(selectedProg.programmeId);
+  draftRef.current = draftGraph;
+  dirtyRef.current = dirty;
 
   useEffect(() => {
     setSelectedNodeId(null);
@@ -96,6 +104,12 @@ export function StructuringStudio({
   }, [selectedProg.programmeId]);
 
   useEffect(() => {
+    const switched = seenProgrammeId.current !== selectedProg.programmeId;
+    seenProgrammeId.current = selectedProg.programmeId;
+    // A delete save's refetch must not wipe edits made while that save was in flight.
+    if (!switched && dirtyRef.current) return;
+    draftRef.current = selectedProg.graph;
+    dirtyRef.current = false;
     setDraftGraph(selectedProg.graph);
     setFlUplift(selectedProg.upliftSet.rules[0]?.flatSeverityFactor ?? 1.1);
     setSelectedNodeId((id) => (id && selectedProg.graph.nodes.some((n) => n.nodeId === id) ? id : null));
@@ -137,20 +151,45 @@ export function StructuringStudio({
     queryFn: () => api.evaluateProgramme(selectedProg.programmeId),
   });
 
-  const saveGraphMut = useMutation({
-    mutationFn: (graph?: GraphSpec) =>
-      api.updateGraph(selectedProg.programmeId, cleanGraphForSave(graph ?? draftGraph)),
-    onSuccess: () => {
-      setDirty(false);
-      qc.invalidateQueries({ queryKey: ['programmes'] });
-      qc.invalidateQueries({ queryKey: ['contracts'] });
-      qc.invalidateQueries({ queryKey: ['dagEval'] });
-      qc.invalidateQueries({ queryKey: ['portfolio'] });
-      qc.invalidateQueries({ queryKey: ['staleness'] });
-      qc.invalidateQueries({ queryKey: ['contractLayers'] });
-      qc.invalidateQueries({ queryKey: ['graphTemplates'] });
-    },
-  });
+  const refreshAfterGraphSave = () => {
+    qc.invalidateQueries({ queryKey: ['programmes'] });
+    qc.invalidateQueries({ queryKey: ['contracts'] });
+    qc.invalidateQueries({ queryKey: ['dagEval'] });
+    qc.invalidateQueries({ queryKey: ['portfolio'] });
+    qc.invalidateQueries({ queryKey: ['staleness'] });
+    qc.invalidateQueries({ queryKey: ['contractLayers'] });
+    qc.invalidateQueries({ queryKey: ['graphTemplates'] });
+  };
+
+  const graphSnapshot = (graph: GraphSpec) => JSON.stringify({ nodes: graph.nodes, edges: graph.edges });
+
+  const persistGraph = (graph: GraphSpec) => {
+    const generation = ++saveGeneration.current;
+    setGraphSavePending((count) => count + 1);
+    setGraphSaveError(null);
+    void api
+      .updateGraph(selectedProg.programmeId, cleanGraphForSave(graph))
+      .then(() => {
+        if (generation !== saveGeneration.current) {
+          // An older PUT can land after a delete and put the node back. Write the current draft last.
+          persistGraph(draftRef.current);
+          return;
+        }
+        if (graphSnapshot(draftRef.current) === graphSnapshot(graph)) {
+          dirtyRef.current = false;
+          setDirty(false);
+        }
+        refreshAfterGraphSave();
+      })
+      .catch((err: unknown) => {
+        if (generation === saveGeneration.current) {
+          setGraphSaveError(err instanceof Error ? err : new Error(String(err)));
+        }
+      })
+      .finally(() => {
+        setGraphSavePending((count) => count - 1);
+      });
+  };
 
   const upliftMut = useMutation({
     mutationFn: async () => {
@@ -369,11 +408,13 @@ export function StructuringStudio({
       nodes: draftGraph.nodes.filter((n) => n.nodeId !== removedId),
       edges: draftGraph.edges.filter((e) => e.source !== removedId && e.target !== removedId),
     };
+    draftRef.current = next;
+    dirtyRef.current = true;
     setDraftGraph(next);
     setSelectedNodeId(null);
     setDirty(true);
     // Persist immediately. A refresh reloads the saved graph, so a local-only delete comes back.
-    saveGraphMut.mutate(next);
+    persistGraph(next);
   };
 
   return (
@@ -422,8 +463,8 @@ export function StructuringStudio({
             <button className="btn btn-ghost" onClick={() => upliftMut.mutate()}>
               Apply Uplift
             </button>
-            <button className="btn" onClick={() => saveGraphMut.mutate()} disabled={saveGraphMut.isPending}>
-              {saveGraphMut.isPending ? 'Evaluating...' : 'Save & Re-Price DAG'}
+            <button className="btn" onClick={() => persistGraph(draftRef.current)} disabled={graphSavePending > 0}>
+              {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
             </button>
             <button
               className="btn"
@@ -445,10 +486,10 @@ export function StructuringStudio({
           </div>
         </div>
 
-        {(saveGraphMut.error || upliftMut.error || bindMut.error || dagEvalQ.error) && (
+        {(graphSaveError || upliftMut.error || bindMut.error || dagEvalQ.error) && (
           <div className="error-banner">
             {String(
-              (saveGraphMut.error as Error | null)?.message ??
+              graphSaveError?.message ??
                 (upliftMut.error as Error | null)?.message ??
                 (bindMut.error as Error | null)?.message ??
                 (dagEvalQ.error as Error | null)?.message ??
