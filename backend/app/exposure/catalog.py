@@ -172,6 +172,8 @@ class ExposureClientSummary(CamelModel):
 class ExposureClientDetail(ExposureClientSummary):
     geographies: list[ExposureGeoRow]
     construction_mix: dict[str, float]
+    year_built_mix: dict[str, float] = {}
+    stories_mix: dict[str, float] = {}
     distance_to_coast_mix: dict[str, float]
     layers: list[dict[str, Any]]
 
@@ -473,6 +475,12 @@ def _stories_weights_for_contract(contract: ContractFull) -> dict[str, float]:
     return {"1–3 Stories": 0.64, "4–7 Stories": 0.24, "8+ Stories": 0.12}
 
 
+def _weighted_tiv_mix(total_tiv_m: float, weights: dict[str, float]) -> dict[str, float]:
+    """Spread programme TIV by the same normalized weights the portfolio pivot uses."""
+    w_sum = sum(weights.values()) or 1.0
+    return {k: round(total_tiv_m * (v / w_sum), 2) for k, v in weights.items()}
+
+
 def _attribute_scale_factor(
     contract: ContractFull,
     *,
@@ -570,13 +578,10 @@ def build_client_exposure_detail(
     seg_weights = _segment_weights_for_contract(contract)
     segment_tiv_m = {k: round(total_tiv_m * w, 2) for k, w in seg_weights.items()}
 
-    # Construction & Distance-to-coast mix (deduplicated max-across-perils per geography)
-    construction_mix = {
-        "Wood": round(total_tiv_m * 0.42, 2),
-        "Masonry": round(total_tiv_m * 0.29, 2),
-        "Reinforced Concrete": round(total_tiv_m * 0.17, 2),
-        "Steel": round(total_tiv_m * 0.12, 2),
-    }
+    # Same normalized weights as the portfolio pivot, so one programme reports identical shares.
+    construction_mix = _weighted_tiv_mix(total_tiv_m, _construction_weights_for_contract(contract))
+    year_built_mix = _weighted_tiv_mix(total_tiv_m, _year_built_weights_for_contract(contract))
+    stories_mix = _weighted_tiv_mix(total_tiv_m, _stories_weights_for_contract(contract))
     dtc_totals: dict[str, float] = {}
     for row in max_row_by_geo.values():
         dtc_totals[row.coastal_band] = round(dtc_totals.get(row.coastal_band, 0.0) + row.tiv_m, 2)
@@ -653,6 +658,8 @@ def build_client_exposure_detail(
         linked_via_cat_model_job=linked_job_id,
         geographies=geo_rows,
         construction_mix=construction_mix,
+        year_built_mix=year_built_mix,
+        stories_mix=stories_mix,
         distance_to_coast_mix=dtc_totals,
         layers=layers_wire,
     )
@@ -797,7 +804,7 @@ def build_portfolio_exposure_rollup(
         if not prog_geo_max:
             continue
 
-        clients.append(ExposureClientSummary(**detail.model_dump(exclude={"geographies", "construction_mix", "distance_to_coast_mix", "layers"})))
+        clients.append(ExposureClientSummary(**detail.model_dump(exclude={"geographies", "construction_mix", "year_built_mix", "stories_mix", "distance_to_coast_mix", "layers"})))
         prog_scoped_tiv = round(sum(g.tiv_m * attr_scale for g in prog_geo_max.values()), 2)
         status_totals[c.status.value] = round(status_totals.get(c.status.value, 0.0) + prog_scoped_tiv, 2)
 

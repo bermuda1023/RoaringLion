@@ -1434,11 +1434,32 @@ export function ExposureMap({
           },
         ],
       });
-      map.easeTo({ center: [focusedCounty.lon, focusedCounty.lat], zoom: Math.max(map.getZoom(), 6.8), duration: 450 });
     } else {
       focusSrc?.setData({ type: 'FeatureCollection', features: [] });
     }
   }, [mapReady, hurricaneStorm, hurricaneTracks, activeHurricaneStormId, hurricaneImpact, focusedCounty, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
+
+  // Pan/zoom only when the focused county identity changes. Overlay refreshes and recon
+  // polls re-enter the sync effect above and must not call easeTo or force zoom.
+  const lastFocusedGeoidRef = useRef<string | null>(null);
+  const focusedGeoid = focusedCounty?.geoid ?? null;
+  const focusedLat = focusedCounty?.lat;
+  const focusedLon = focusedCounty?.lon;
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!focusedGeoid) {
+      lastFocusedGeoidRef.current = null;
+      return;
+    }
+    if (!map || !mapReady || focusedLat == null || focusedLon == null) return;
+    if (focusedGeoid === lastFocusedGeoidRef.current) return;
+    lastFocusedGeoidRef.current = focusedGeoid;
+    map.easeTo({
+      center: [focusedLon, focusedLat],
+      zoom: Math.max(map.getZoom(), 6.8),
+      duration: 450,
+    });
+  }, [mapReady, focusedGeoid, focusedLat, focusedLon]);
 
   const pointsSignature = useMemo(
     () =>

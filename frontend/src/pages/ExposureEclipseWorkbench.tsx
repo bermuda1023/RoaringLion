@@ -66,6 +66,8 @@ interface ExposureClientDetail {
   linkedViaCatModelJob: string | null;
   geographies: ExposureGeoRow[];
   constructionMix: Record<string, number>;
+  yearBuiltMix?: Record<string, number>;
+  storiesMix?: Record<string, number>;
   distanceToCoastMix: Record<string, number>;
   layers: {
     layerId: string;
@@ -736,6 +738,7 @@ export function ExposureEclipseWorkbench({
     onSuccess: (storm) => {
       setGeneratedStorm(storm);
       setSelectedStormId(storm.stormId);
+      setFocusedCounty(null);
       setLiveStormCollapsed(true);
     },
   });
@@ -1007,6 +1010,7 @@ export function ExposureEclipseWorkbench({
 
   useEffect(() => {
     setCountyExposure({});
+    setFocusedCounty(null);
   }, [selectedStorm?.stormId]);
 
   const pricedCounties: PricedCounty[] = useMemo(() => {
@@ -2004,6 +2008,7 @@ export function ExposureEclipseWorkbench({
                   if (!next) {
                     setSelectedStormId(null);
                     setGeneratedStorm(null);
+                    setFocusedCounty(null);
                     setImpactDocked(false);
                   }
                 }}
@@ -2025,6 +2030,7 @@ export function ExposureEclipseWorkbench({
                 onSelectStorm={(sid) => {
                   setGeneratedStorm(null);
                   setSelectedStormId(sid);
+                  setFocusedCounty(null);
                   if (!sid) setImpactDocked(false);
                 }}
                 loading={hurricanesQ.isFetching}
@@ -2297,6 +2303,7 @@ export function ExposureEclipseWorkbench({
                 if (!hurrEnabled) {
                   setSelectedStormId(null);
                   setGeneratedStorm(null);
+                  setFocusedCounty(null);
                 }
               }}
               listData={liveStormsQ.data}
@@ -2306,6 +2313,7 @@ export function ExposureEclipseWorkbench({
               onPickStorm={(sid) => {
                 setGeneratedStorm(null);
                 setSelectedStormId(sid);
+                setFocusedCounty(null);
                 setImpactDocked(false);
               }}
               reconEnabled={reconEnabled}
@@ -2402,6 +2410,7 @@ export function ExposureEclipseWorkbench({
               onSelectHurricaneStorm={(sid) => {
                 setGeneratedStorm(null);
                 setSelectedStormId(sid);
+                setFocusedCounty(null);
                 setImpactDocked(false);
               }}
               hazardOverlay={activeHazard ? hazardQ.data ?? null : null}
@@ -3280,9 +3289,9 @@ export function ExposureEclipseWorkbench({
                                   : pivotGroupBy === 'construction'
                                     ? (subView === 'portfolio' ? portfolioQ.data?.byConstructionM : detail?.constructionMix) ?? {}
                                     : pivotGroupBy === 'yearBuilt'
-                                      ? portfolioQ.data?.byYearBuiltM ?? {}
+                                      ? (subView === 'portfolio' ? portfolioQ.data?.byYearBuiltM : detail?.yearBuiltMix) ?? {}
                                       : pivotGroupBy === 'stories'
-                                        ? portfolioQ.data?.byStoriesM ?? {}
+                                        ? (subView === 'portfolio' ? portfolioQ.data?.byStoriesM : detail?.storiesMix) ?? {}
                                         : (subView === 'portfolio' ? portfolioQ.data?.byOccupancyM ?? portfolioQ.data?.bySegmentM : detail?.segmentTivM) ?? {},
                             );
                             const sumVal = entries.reduce((acc, [, v]) => acc + v, 0) || 1;

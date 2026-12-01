@@ -135,3 +135,40 @@ def test_portfolio_geography_detail_and_attribute_filters():
     assert dade["programmeCount"] >= 3
     assert 0 < dade["totalTivM"] < fl["totalTivM"]
 
+
+def _assert_mix_matches(deal_mix: dict, book_mix: dict) -> None:
+    assert deal_mix and set(deal_mix) == set(book_mix)
+    for key, value in deal_mix.items():
+        assert abs(value - book_mix[key]) < 0.02
+
+
+def test_deal_attribute_mixes_match_portfolio_for_the_same_programme():
+    """Deal construction/age/stories mixes use the same weights as the portfolio pivot."""
+    client = TestClient(app)
+
+    commercial = client.get("/api/exposure/programmes/prog-syn-010")
+    assert commercial.status_code == 200
+    deal = commercial.json()
+    book = client.get("/api/exposure/portfolio", params={"statuses": "ALL", "search": "prog-syn-010"}).json()
+    assert book["programmeCount"] == 1
+    tiv = deal["totalTivM"]
+    assert tiv > 0
+    # Commercial programmes are not the flat 42/29/17/12 split.
+    assert deal["constructionMix"]["Wood"] == round(tiv * 0.14, 2)
+    assert deal["constructionMix"]["Reinforced Concrete"] == round(tiv * 0.34, 2)
+    assert deal["constructionMix"]["Steel"] == round(tiv * 0.24, 2)
+    assert deal["constructionMix"]["Wood"] != round(tiv * 0.42, 2)
+    _assert_mix_matches(deal["constructionMix"], book["byConstructionM"])
+    _assert_mix_matches(deal["yearBuiltMix"], book["byYearBuiltM"])
+    _assert_mix_matches(deal["storiesMix"], book["byStoriesM"])
+    assert deal["storiesMix"]["8+ Stories"] == round(tiv * 0.28, 2)
+
+    homeowners = client.get("/api/exposure/programmes/prog-syn-004").json()
+    ho_book = client.get("/api/exposure/portfolio", params={"statuses": "ALL", "search": "prog-syn-004"}).json()
+    assert ho_book["programmeCount"] == 1
+    ho_tiv = homeowners["totalTivM"]
+    assert homeowners["constructionMix"]["Wood"] == round(ho_tiv * 0.56, 2)
+    _assert_mix_matches(homeowners["constructionMix"], ho_book["byConstructionM"])
+    _assert_mix_matches(homeowners["yearBuiltMix"], ho_book["byYearBuiltM"])
+    _assert_mix_matches(homeowners["storiesMix"], ho_book["byStoriesM"])
+

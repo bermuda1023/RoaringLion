@@ -387,7 +387,7 @@ def create_exposure_router(
             )
             out.append(
                 ExposureClientSummary(
-                    **detail.model_dump(exclude={"geographies", "construction_mix", "distance_to_coast_mix", "layers"})
+                    **detail.model_dump(exclude={"geographies", "construction_mix", "year_built_mix", "stories_mix", "distance_to_coast_mix", "layers"})
                 )
             )
         return out
