@@ -1,6 +1,12 @@
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import * as maplibregl from 'maplibre-gl';
 import type { Map as MlMap } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
+
+// MapLibre v6 looks for its worker beside the library module. Vite folds that
+// module into the app chunk, so the sibling URL 404s and the map stays blank.
+// Point at the worker file Vite actually emits, once, before any Map is created.
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { feature as topoToGeo } from 'topojson-client';
 import type { Topology } from 'topojson-specification';
