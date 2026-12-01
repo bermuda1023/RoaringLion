@@ -268,6 +268,111 @@ interface FloodOverlayResponse {
   notes: string[];
 }
 
+interface StressDimensionRow {
+  key: string;
+  programmeCount: number;
+  impactedCount: number;
+  exposedTivM: number;
+  groundUpLossM: number;
+  grossCededLossM: number;
+  retroRecoveryM: number;
+  netBookLossM: number;
+}
+
+interface PortfolioStressTestResponse {
+  currency: string;
+  eventKind: string;
+  eventName: string;
+  eventPeril: string | null;
+  eventRegions: string[];
+  eventRegionPerils: string[];
+  curveSetId: string;
+  summary: {
+    programmesEvaluated: number;
+    programmesImpacted: number;
+    programmesFilteredOut: number;
+    programmesNoOverlap: number;
+    layersAttached: number;
+    layersExhausted: number;
+    layersFilteredOut: number;
+    totalBookTivM: number;
+    exposedTivM: number;
+    totalGroundUpLossM: number;
+    grossCededLossM: number;
+    retroRecoveryM: number;
+    netBookLossM: number;
+    lossBandM: { mean: number; p10: number; p50: number; p90: number };
+  };
+  byCounty: {
+    geographyId: string;
+    name: string;
+    state: string;
+    region: string;
+    lat: number;
+    lon: number;
+    peakWindMph: number;
+    exposedTivM: number;
+    groundUpLossM: number;
+    attributedCededLossM: number;
+    shareOfLossPct: number;
+    programmeCount: number;
+    cedents: string[];
+  }[];
+  byState: {
+    state: string;
+    region: string;
+    peakWindMph: number;
+    exposedTivM: number;
+    groundUpLossM: number;
+    attributedCededLossM: number;
+    shareOfLossPct: number;
+    countyCount: number;
+    programmeCount: number;
+  }[];
+  byOffice: StressDimensionRow[];
+  byCedent: StressDimensionRow[];
+  byStatus: StressDimensionRow[];
+  byStructure: StressDimensionRow[];
+  programmes: {
+    programmeId: string;
+    cedentName: string;
+    programmeName: string;
+    treatyYear: number;
+    office: string;
+    status: string;
+    direction: string;
+    structure: string;
+    currency: string;
+    totalTivM: number;
+    exposedTivM: number;
+    peakWindMph: number;
+    groundUpLossM: number;
+    cededLossM: number;
+    impactStatus: 'EXHAUSTED' | 'ATTACHED' | 'CLEAN' | 'FILTERED_OUT' | 'NO_OVERLAP';
+    layersTotal: number;
+    layersAttached: number;
+    layersExhausted: number;
+    layersFilteredOut: number;
+    topCounty: string | null;
+  }[];
+  notes: string[];
+}
+
+const BACKTEST_HURRICANES: { stormId: string; label: string; region: string }[] = [
+  { stormId: 'AL092022', label: 'Hurricane Ian (2022 · Cat 4 FL)', region: 'US-FL' },
+  { stormId: 'AL142024', label: 'Hurricane Milton (2024 · Cat 3 FL)', region: 'US-FL' },
+  { stormId: 'AL092024', label: 'Hurricane Helene (2024 · Cat 4 FL/SE)', region: 'US-FL' },
+  { stormId: 'AL041992', label: 'Hurricane Andrew (1992 · Cat 5 FL/LA)', region: 'US-FL' },
+  { stormId: 'AL142018', label: 'Hurricane Michael (2018 · Cat 5 FL)', region: 'US-FL' },
+  { stormId: 'AL112017', label: 'Hurricane Irma (2017 · Cat 4 FL)', region: 'US-FL' },
+  { stormId: 'AL122005', label: 'Hurricane Katrina (2005 · Cat 3 LA/MS)', region: 'US-TX' },
+  { stormId: 'AL092021', label: 'Hurricane Ida (2021 · Cat 4 LA)', region: 'US-TX' },
+  { stormId: 'AL132020', label: 'Hurricane Laura (2020 · Cat 4 LA/TX)', region: 'US-TX' },
+  { stormId: 'AL092017', label: 'Hurricane Harvey (2017 · Cat 4 TX)', region: 'US-TX' },
+  { stormId: 'AL092008', label: 'Hurricane Ike (2008 · Cat 2 TX)', region: 'US-TX' },
+  { stormId: 'AL182012', label: 'Hurricane Sandy (2012 · NE)', region: 'US-NE' },
+];
+
 const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF', 'CY'];
 
 function statusBadgeClass(status: string): string {
@@ -331,14 +436,15 @@ export function ExposureEclipseWorkbench({
   selectedProgId,
   onSelectProgramme,
   initialSubView = 'deal',
+  embedded = false,
   onNavigateTab,
   onOpenStructure,
-  onExitToRoaringLion,
 }: {
   programmes: ProgrammeDeal[];
   selectedProgId: string;
   onSelectProgramme: (id: string) => void;
   initialSubView?: 'deal' | 'portfolio';
+  embedded?: boolean;
   onNavigateTab?: (tab: WorkflowTab) => void;
   onOpenStructure?: (programmeId: string) => void;
   onExitToRoaringLion?: () => void;
@@ -352,8 +458,12 @@ export function ExposureEclipseWorkbench({
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const [drawerTab, setDrawerTab] = useState<'layers' | 'pivot' | 'ledger'>('layers');
+  const [drawerTab, setDrawerTab] = useState<'layers' | 'stress' | 'pivot' | 'ledger'>('layers');
   const [pivotGroupBy, setPivotGroupBy] = useState<'geo' | 'regionPeril' | 'coastal' | 'construction' | 'segment'>('geo');
+  const [stressSlice, setStressSlice] = useState<'programmes' | 'counties' | 'states' | 'cedents' | 'offices' | 'statuses' | 'structures'>('programmes');
+  const [stressStatusFilter, setStressStatusFilter] = useState<'ALL' | 'IMPACTED' | 'EXHAUSTED' | 'FILTERED_OUT' | 'NO_OVERLAP'>('ALL');
+  const [stressStormId, setStressStormId] = useState<string>('AL092022');
+  const [stressResult, setStressResult] = useState<PortfolioStressTestResponse | null>(null);
 
   // Map toolbar controls (true Exposure Eclipse feature set)
   const [activePerils, setActivePerils] = useState<string[]>([]);
@@ -494,7 +604,7 @@ export function ExposureEclipseWorkbench({
   });
 
   const matchingPresets = useMemo(() => {
-    const all = presetsQ.data ?? [];
+    const all = Array.isArray(presetsQ.data) ? presetsQ.data : [];
     const rps = new Set(detailQ.data?.regionPerils ?? []);
     if (!rps.size) return all;
     const matched = all.filter((p) => p.regionPerils.some((rp) => rps.has(rp)));
@@ -572,6 +682,57 @@ export function ExposureEclipseWorkbench({
       if (seq === runSeqRef.current && data.programmeId === selectedProgRef.current) {
         setPushResult(data);
       }
+    },
+  });
+
+  const stressMut = useMutation({
+    mutationFn: async (overrides?: {
+      eventKind?: 'HURRICANE' | 'WILDFIRE' | 'FLOOD' | 'PRESET' | 'CUSTOM';
+      stormId?: string;
+      customStorm?: HurricaneOverlayStorm;
+      presetId?: string;
+      eventName?: string;
+      eventPeril?: string;
+      eventRegions?: string[];
+    }) => {
+      const kind = overrides?.eventKind ?? 'HURRICANE';
+      const payload: Record<string, unknown> = {
+        statuses: portStatuses.length ? portStatuses : ['ALL'],
+        perils: portPerils.length ? portPerils : undefined,
+        regions: portRegions.length ? portRegions : undefined,
+        offices: portOffices.length ? portOffices : undefined,
+        cedents: portCedent ? [portCedent] : undefined,
+        search: portSearch.trim() || undefined,
+        eventKind: kind,
+        eventName: overrides?.eventName,
+        eventPeril: overrides?.eventPeril,
+        eventRegions: overrides?.eventRegions,
+      };
+      if (kind === 'HURRICANE') {
+        if (overrides?.customStorm) {
+          payload.customStorm = {
+            stormId: overrides.customStorm.stormId,
+            name: overrides.customStorm.name,
+            year: overrides.customStorm.year,
+            landfallState: overrides.customStorm.landfallState,
+            peakWindKt: overrides.customStorm.peakWindKt,
+            peakWindMph: overrides.customStorm.peakWindMph,
+            rmaxNm: overrides.customStorm.rmaxNm,
+            hollandB: overrides.customStorm.hollandB ?? 1.35,
+            regionPerils: overrides.customStorm.regionPerils,
+            affectedStates: overrides.customStorm.affectedStates ?? [],
+            track: overrides.customStorm.track,
+          };
+        } else {
+          payload.stormId = overrides?.stormId ?? stressStormId;
+        }
+      } else if (kind === 'PRESET') {
+        payload.presetId = overrides?.presetId;
+      }
+      return postJson<PortfolioStressTestResponse>('/api/exposure/portfolio/stress-test', payload);
+    },
+    onSuccess: (data) => {
+      setStressResult(data);
     },
   });
 
@@ -806,6 +967,80 @@ export function ExposureEclipseWorkbench({
     }
   };
 
+  const handleStressTestFromOverlay = () => {
+    setDrawerOpen(true);
+    setDrawerTab('stress');
+    if (selectedStorm) {
+      if (selectedStorm.synthetic) {
+        stressMut.mutate({
+          eventKind: 'HURRICANE',
+          customStorm: selectedStorm,
+          eventName: `Hurricane ${selectedStorm.name} (${selectedStorm.year})`,
+        });
+      } else {
+        setStressStormId(selectedStorm.stormId);
+        stressMut.mutate({
+          eventKind: 'HURRICANE',
+          stormId: selectedStorm.stormId,
+          eventName: `Hurricane ${selectedStorm.name} (${selectedStorm.year})`,
+        });
+      }
+    } else if (wildfireEnabled && wildfireQ.data) {
+      const wfRegions = wildfireQ.data.affectedStates.map((s) => `US-${s.state.toUpperCase()}`);
+      stressMut.mutate({
+        eventKind: 'WILDFIRE',
+        eventName: `Wildfire Footprint (${wildfireQ.data.counts.perimeters} perimeters)`,
+        eventPeril: 'WF',
+        eventRegions: wfRegions.length ? wfRegions : ['US-CA'],
+      });
+    } else if (floodEnabled && floodQ.data) {
+      const flRegions = [
+        ...new Set(
+          (floodQ.data.alerts?.features ?? [])
+            .map((f) => (f.properties as Record<string, unknown> | null)?.state)
+            .filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+            .map((s) => `US-${s.trim().toUpperCase()}`),
+        ),
+      ];
+      stressMut.mutate({
+        eventKind: 'FLOOD',
+        eventName: `Flood Alert Footprint (${floodQ.data.counts.alerts} ${floodMinSeverity}+ alerts)`,
+        eventPeril: 'FL',
+        eventRegions: flRegions.length ? flRegions : ['US-FL', 'US-TX'],
+      });
+    }
+  };
+
+  const handleExportStressCsv = () => {
+    if (!stressResult) return;
+    const rows = [
+      ['Programme ID', 'Cedent', 'Programme', 'Office', 'Status', 'Direction', 'Structure', 'Exposed TIV ($M)', 'Peak Wind (mph)', 'Ground-Up Loss ($M)', 'Ceded Loss ($M)', 'Impact Status', 'Top County'],
+      ...stressResult.programmes.map((p) => [
+        p.programmeId,
+        `"${p.cedentName.replace(/"/g, '""')}"`,
+        `"${p.programmeName.replace(/"/g, '""')}"`,
+        p.office,
+        p.status,
+        p.direction,
+        p.structure,
+        String(p.exposedTivM),
+        String(p.peakWindMph),
+        String(p.groundUpLossM),
+        String(p.cededLossM),
+        p.impactStatus,
+        `"${(p.topCounty ?? '').replace(/"/g, '""')}"`,
+      ]),
+    ];
+    const csv = rows.map((r) => r.join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `portfolio-stress-test-${stressResult.eventName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleExportCsv = () => {
     const rows = [
       ['Geography ID', 'Name', 'Region', 'TIV ($M)', 'Locations', 'Perils'],
@@ -844,21 +1079,11 @@ export function ExposureEclipseWorkbench({
     portPerils.length + portRegions.length + portOffices.length + (portCedent ? 1 : 0) + (portSearch.trim() ? 1 : 0);
 
   return (
-    <div className="ee-workspace" data-testid="exposure-eclipse-workspace">
-      {/* ────────────────── EXPOSURE ECLIPSE NAVY HEADER + BREADCRUMB ────────────────── */}
-      <header className="ee-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          {onExitToRoaringLion && (
-            <button
-              type="button"
-              className="ee-btn-header"
-              onClick={onExitToRoaringLion}
-              title="Return to RoaringLion main workspace"
-            >
-              ← RoaringLion
-            </button>
-          )}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+    <div className={`ee-workspace ${embedded ? 'ee-embedded' : ''}`} data-testid="exposure-eclipse-workspace">
+      {/* Compact top bar only when rendered standalone (when embedded in Kraken, Kraken's shell header sits above) */}
+      {!embedded && (
+        <header className="ee-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div
               style={{
                 width: 28,
@@ -867,54 +1092,54 @@ export function ExposureEclipseWorkbench({
                 background: 'linear-gradient(135deg, #f5b301 0%, #d97706 100%)',
                 color: '#0a1f3a',
                 fontWeight: 800,
-                fontSize: 12,
+                fontSize: 13,
                 display: 'grid',
                 placeItems: 'center',
               }}
             >
-              EE
+              K
             </div>
             <div>
               <div style={{ fontWeight: 700, fontSize: 14, letterSpacing: '0.01em', lineHeight: 1.15 }}>
-                Exposure Eclipse <span style={{ fontWeight: 400, opacity: 0.72, fontSize: 12 }}>· Peril Vista</span>
+                Kraken <span style={{ fontWeight: 400, opacity: 0.72, fontSize: 12 }}>· Exposure &amp; Impact</span>
               </div>
               <div style={{ fontSize: 10.5, opacity: 0.7 }}>
                 {industryActive
                   ? 'Industry Exposure Layer (US Windstorm · 1,276 Counties)'
                   : subView === 'portfolio'
-                    ? 'Portfolio Exposure Slice & Dice'
+                    ? 'Portfolio Exposure, Stress Testing & Backtesting'
                     : detail
                       ? `${detail.cedentName} · ${detail.programmeName} (${detail.treatyYear})`
-                      : 'Embedded Property Cat Exposure Workbench'}
+                      : 'Property Cat Exposure Workbench'}
               </div>
             </div>
           </div>
-        </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          {onNavigateTab && (
-            <ProgrammeBreadcrumb
-              current="exposure"
-              variant="ee"
-              programmeId={selectedProgId}
-              cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
-              programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
-              status={detail?.status ?? activeProgMeta?.status}
-              onNavigate={onNavigateTab}
-            />
-          )}
-          {onOpenStructure && selectedProgId && (
-            <button
-              type="button"
-              className="ee-btn-header"
-              onClick={() => onOpenStructure(selectedProgId)}
-              style={{ background: '#f5b301', color: '#0a1f3a', borderColor: '#f5b301', fontWeight: 700 }}
-            >
-              Open Structure →
-            </button>
-          )}
-        </div>
-      </header>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            {onNavigateTab && (
+              <ProgrammeBreadcrumb
+                current="exposure"
+                variant="ee"
+                programmeId={selectedProgId}
+                cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
+                programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
+                status={detail?.status ?? activeProgMeta?.status}
+                onNavigate={onNavigateTab}
+              />
+            )}
+            {onOpenStructure && selectedProgId && (
+              <button
+                type="button"
+                className="ee-btn-header"
+                onClick={() => onOpenStructure(selectedProgId)}
+                style={{ background: '#f5b301', color: '#0a1f3a', borderColor: '#f5b301', fontWeight: 700 }}
+              >
+                Open Structure →
+              </button>
+            )}
+          </div>
+        </header>
+      )}
 
       {/* ────────────────── 3-PANE EXPOSURE ECLIPSE SHELL ────────────────── */}
       <div className="ee-body">
@@ -970,7 +1195,7 @@ export function ExposureEclipseWorkbench({
                 onClick={() => {
                   setSubView('portfolio');
                   setIndustryActive(false);
-                  setDrawerTab('ledger');
+                  setDrawerTab('stress');
                 }}
               >
                 Portfolio Exposure View
@@ -1794,6 +2019,37 @@ export function ExposureEclipseWorkbench({
 
           {/* MAP STAGE */}
           <div className="ee-map-stage">
+            {subView === 'portfolio' && !industryActive && (selectedStorm || (wildfireEnabled && wildfireQ.data) || (floodEnabled && floodQ.data)) && (
+              <div className="ee-impact-bar" data-testid="ee-portfolio-overlay-bar">
+                <div style={{ fontSize: 12 }}>
+                  <strong>
+                    {selectedStorm
+                      ? `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · Cat ${selectedStorm.landfallCategory} (${selectedStorm.peakWindMph} mph)`
+                      : wildfireEnabled && wildfireQ.data
+                        ? `Wildfire Footprint (${wildfireQ.data.counts.perimeters} active perimeters)`
+                        : `Flood Alert Footprint (${floodQ.data?.counts.alerts ?? 0} ${floodMinSeverity}+ alerts)`}
+                  </strong>{' '}
+                  · Portfolio Scope: <strong>{portfolioQ.data?.programmeCount ?? '—'} programmes</strong>
+                  {stressResult && (
+                    <>
+                      {' '}· Net Book Loss:{' '}
+                      <strong style={{ color: '#f5b301' }}>{fmtMoneyM(stressResult.summary.netBookLossM, 1)}</strong> (
+                      {stressResult.summary.programmesImpacted} impacted)
+                    </>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="ee-btn ee-btn-amber"
+                  onClick={handleStressTestFromOverlay}
+                  disabled={stressMut.isPending}
+                  data-testid="ee-portfolio-overlay-stress-btn"
+                >
+                  {stressMut.isPending ? 'Running Book Stress Test…' : 'Stress Test Full Book →'}
+                </button>
+              </div>
+            )}
+
             {activeOverlayImpact && (
               <div className="ee-impact-bar" data-testid="ee-overlay-impact-bar">
                 <div style={{ fontSize: 12 }}>
@@ -1870,6 +2126,19 @@ export function ExposureEclipseWorkbench({
                     }}
                   >
                     Deterministic Layer Calc
+                  </button>
+                )}
+                {subView === 'portfolio' && (
+                  <button
+                    type="button"
+                    className={`ee-btn ${drawerOpen && drawerTab === 'stress' ? 'ee-btn-primary' : ''}`}
+                    style={{ fontSize: 11.5, padding: '3px 9px' }}
+                    onClick={() => {
+                      setDrawerOpen(true);
+                      setDrawerTab('stress');
+                    }}
+                  >
+                    Book Stress Test &amp; Backtest
                   </button>
                 )}
                 <button
@@ -2205,6 +2474,408 @@ export function ExposureEclipseWorkbench({
                             ))}
                           </tbody>
                         </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ── TAB 1B: PORTFOLIO BOOK STRESS TEST & HISTORICAL BACKTEST ── */}
+                {drawerTab === 'stress' && subView === 'portfolio' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} data-testid="ee-portfolio-stress-panel">
+                    {/* 3-step controls: Backtest/Stress Event -> Loss Type Tag -> Run Full Book */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        alignItems: 'flex-end',
+                        padding: '8px 10px',
+                        background: 'var(--ee-ink-50)',
+                        border: '1px solid var(--ee-ink-200)',
+                        borderRadius: 6,
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                          1. Historical Backtest / Active Storm
+                        </div>
+                        <select
+                          className="ee-select"
+                          aria-label="Portfolio backtest storm"
+                          data-testid="ee-stress-storm-select"
+                          value={stressStormId}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            setStressStormId(nextId);
+                            const match = BACKTEST_HURRICANES.find((b) => b.stormId === nextId);
+                            if (match) {
+                              setEventPeril('WS');
+                              setEventRegion(match.region);
+                            }
+                          }}
+                          style={{ minWidth: 245 }}
+                        >
+                          {selectedStorm?.synthetic && (
+                            <option value="__active_custom__">
+                              [Active Custom] {selectedStorm.name} ({selectedStorm.peakWindMph} mph)
+                            </option>
+                          )}
+                          {BACKTEST_HURRICANES.map((h) => (
+                            <option key={h.stormId} value={h.stormId}>
+                              {h.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                          2. Filter Tag: Peril
+                        </div>
+                        <select
+                          className="ee-select"
+                          aria-label="Portfolio stress peril tag"
+                          value={eventPeril}
+                          onChange={(e) => setEventPeril(e.target.value)}
+                        >
+                          {EVENT_PERIL_OPTIONS.map((opt) => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
+                          Region Override
+                        </div>
+                        <select
+                          className="ee-select"
+                          aria-label="Portfolio stress region tag"
+                          value={eventRegion}
+                          onChange={(e) => setEventRegion(e.target.value)}
+                        >
+                          <option value="">Auto (from storm track)</option>
+                          {EVENT_REGION_OPTIONS.map((opt) => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+                        <button
+                          type="button"
+                          className="ee-btn ee-btn-primary"
+                          data-testid="ee-run-book-stress-btn"
+                          disabled={stressMut.isPending}
+                          onClick={() => {
+                            if (stressStormId === '__active_custom__' && selectedStorm?.synthetic) {
+                              stressMut.mutate({
+                                eventKind: 'HURRICANE',
+                                customStorm: selectedStorm,
+                                eventName: `Hurricane ${selectedStorm.name} (${selectedStorm.year})`,
+                                eventPeril,
+                                eventRegions: eventRegion ? [eventRegion] : undefined,
+                              });
+                            } else {
+                              stressMut.mutate({
+                                eventKind: 'HURRICANE',
+                                stormId: stressStormId,
+                                eventPeril,
+                                eventRegions: eventRegion ? [eventRegion] : undefined,
+                              });
+                            }
+                          }}
+                        >
+                          {stressMut.isPending ? 'Running Book…' : '3. Run Book Stress Test →'}
+                        </button>
+                        {stressResult && (
+                          <button type="button" className="ee-btn" onClick={handleExportStressCsv}>
+                            Export Report CSV
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {stressResult ? (
+                      <>
+                        {/* Single-row 4-KPI Book Summary Strip */}
+                        <div className="ee-kpi-strip" data-testid="ee-portfolio-stress-kpis">
+                          <div className="ee-kpi-box">
+                            <div className="ee-kpi-box-label">Exposed Book TIV</div>
+                            <div className="ee-kpi-box-val">
+                              {stressResult.summary.exposedTivM >= 1000
+                                ? fmtMoneyB(stressResult.summary.exposedTivM / 1000, 2)
+                                : fmtMoneyM(stressResult.summary.exposedTivM, 1)}
+                            </div>
+                            <div className="ee-kpi-box-sub">
+                              {stressResult.summary.programmesEvaluated} programmes · {stressResult.summary.programmesImpacted} impacted
+                            </div>
+                          </div>
+                          <div className="ee-kpi-box">
+                            <div className="ee-kpi-box-label">Total Ground-Up Loss</div>
+                            <div className="ee-kpi-box-val">{fmtMoneyM(stressResult.summary.totalGroundUpLossM, 1)}</div>
+                            <div className="ee-kpi-box-sub">
+                              P10–P90: {fmtMoneyM(stressResult.summary.lossBandM.p10, 0)}–{fmtMoneyM(stressResult.summary.lossBandM.p90, 0)}
+                            </div>
+                          </div>
+                          <div className="ee-kpi-box">
+                            <div className="ee-kpi-box-label">Gross Assumed / Retro</div>
+                            <div className="ee-kpi-box-val" style={{ color: 'var(--ee-brand-700)' }}>
+                              {fmtMoneyM(stressResult.summary.grossCededLossM, 2)}
+                            </div>
+                            <div className="ee-kpi-box-sub">
+                              Retro Recovery: {fmtMoneyM(stressResult.summary.retroRecoveryM, 2)}
+                            </div>
+                          </div>
+                          <div className="ee-kpi-box">
+                            <div className="ee-kpi-box-label">Net Book Loss</div>
+                            <div className="ee-kpi-box-val" style={{ color: stressResult.summary.netBookLossM > 0 ? '#991b1b' : 'var(--ee-ok-700)' }}>
+                              {fmtMoneyM(stressResult.summary.netBookLossM, 2)}
+                            </div>
+                            <div className="ee-kpi-box-sub">
+                              {stressResult.summary.layersAttached} att · {stressResult.summary.layersExhausted} exh · {stressResult.summary.layersFilteredOut} filtered
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Slice & Dice Dimension Selector */}
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--ee-ink-500)' }}>Slice by:</span>
+                            {(
+                              [
+                                ['programmes', `Programmes (${stressResult.programmes.length})`],
+                                ['counties', `Top Counties (${stressResult.byCounty.length})`],
+                                ['states', `States (${stressResult.byState.length})`],
+                                ['cedents', `Cedents (${stressResult.byCedent.length})`],
+                                ['offices', `Offices (${stressResult.byOffice.length})`],
+                                ['statuses', `Status (${stressResult.byStatus.length})`],
+                                ['structures', `Structure (${stressResult.byStructure.length})`],
+                              ] as const
+                            ).map(([k, lbl]) => (
+                              <button
+                                key={k}
+                                type="button"
+                                className={`ee-chip ${stressSlice === k ? 'active' : ''}`}
+                                onClick={() => setStressSlice(k)}
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+
+                          {stressSlice === 'programmes' && (
+                            <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                              {(['ALL', 'IMPACTED', 'EXHAUSTED', 'FILTERED_OUT', 'NO_OVERLAP'] as const).map((st) => (
+                                <button
+                                  key={st}
+                                  type="button"
+                                  className={`ee-chip ${stressStatusFilter === st ? 'active' : ''}`}
+                                  onClick={() => setStressStatusFilter(st)}
+                                >
+                                  {st.replace('_', ' ')}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Slice Table: Programmes */}
+                        {stressSlice === 'programmes' && (
+                          <table className="ee-table" data-testid="ee-stress-programmes-table">
+                            <thead>
+                              <tr>
+                                <th>Cedent / Programme</th>
+                                <th>Office</th>
+                                <th>Status</th>
+                                <th>Top County</th>
+                                <th className="num">Peak Wind</th>
+                                <th className="num">Exposed TIV</th>
+                                <th className="num">Ground-Up</th>
+                                <th className="num">Ceded (Ours)</th>
+                                <th className="num">Impact</th>
+                                <th />
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {stressResult.programmes
+                                .filter((p) => {
+                                  if (stressStatusFilter === 'ALL') return true;
+                                  if (stressStatusFilter === 'IMPACTED') return p.impactStatus === 'ATTACHED' || p.impactStatus === 'EXHAUSTED';
+                                  return p.impactStatus === stressStatusFilter;
+                                })
+                                .map((p) => (
+                                  <tr key={p.programmeId} style={p.impactStatus === 'FILTERED_OUT' || p.impactStatus === 'NO_OVERLAP' ? { opacity: 0.65 } : undefined}>
+                                    <td>
+                                      <div style={{ fontWeight: 600 }}>{p.cedentName}</div>
+                                      <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)' }}>{p.programmeName}</div>
+                                    </td>
+                                    <td>{p.office}</td>
+                                    <td><span className={statusBadgeClass(p.status)}>{p.status}</span></td>
+                                    <td style={{ fontSize: 11 }}>{p.topCounty ?? '—'}</td>
+                                    <td className="num">{p.peakWindMph > 0 ? `${p.peakWindMph.toFixed(0)} mph` : '—'}</td>
+                                    <td className="num">{fmtMoneyM(p.exposedTivM, 0)}</td>
+                                    <td className="num">{fmtMoneyM(p.groundUpLossM, 2)}</td>
+                                    <td className="num" style={{ fontWeight: 700, color: p.cededLossM > 0 ? 'var(--ee-brand-700)' : 'var(--ee-ink-400)' }}>
+                                      {fmtMoneyM(p.cededLossM, 2)}
+                                    </td>
+                                    <td className="num">
+                                      <span
+                                        className={
+                                          p.impactStatus === 'EXHAUSTED'
+                                            ? 'ee-badge ee-badge-err'
+                                            : p.impactStatus === 'ATTACHED'
+                                              ? 'ee-badge ee-badge-warn'
+                                              : p.impactStatus === 'CLEAN'
+                                                ? 'ee-badge ee-badge-ok'
+                                                : 'ee-badge'
+                                        }
+                                        style={p.impactStatus === 'FILTERED_OUT' || p.impactStatus === 'NO_OVERLAP' ? { background: '#e2e8f0', color: '#475569' } : undefined}
+                                      >
+                                        {p.impactStatus.replace('_', ' ')}
+                                      </span>
+                                    </td>
+                                    <td style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
+                                      <button
+                                        type="button"
+                                        className="ee-btn"
+                                        style={{ fontSize: 10.5, padding: '2px 6px' }}
+                                        onClick={() => {
+                                          onSelectProgramme(p.programmeId);
+                                          setSubView('deal');
+                                          setDrawerTab('layers');
+                                        }}
+                                      >
+                                        Deal →
+                                      </button>
+                                      {onOpenStructure && (
+                                        <button
+                                          type="button"
+                                          className="ee-btn ee-btn-primary"
+                                          style={{ fontSize: 10.5, padding: '2px 6px' }}
+                                          onClick={() => onOpenStructure(p.programmeId)}
+                                        >
+                                          Studio
+                                        </button>
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))}
+                            </tbody>
+                          </table>
+                        )}
+
+                        {/* Slice Table: Top Counties */}
+                        {stressSlice === 'counties' && (
+                          <table className="ee-table" data-testid="ee-stress-counties-table">
+                            <thead>
+                              <tr>
+                                <th>County / Geography</th>
+                                <th>State</th>
+                                <th className="num">Peak Wind</th>
+                                <th className="num">Exposed TIV</th>
+                                <th className="num">Ground-Up Loss</th>
+                                <th className="num">Attributed Ceded</th>
+                                <th className="num">Share of Loss</th>
+                                <th className="num">Programmes</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {stressResult.byCounty.map((c) => (
+                                <tr key={c.geographyId}>
+                                  <td style={{ fontWeight: 600 }}>{c.name}</td>
+                                  <td>{c.state}</td>
+                                  <td className="num">{c.peakWindMph > 0 ? `${c.peakWindMph.toFixed(1)} mph` : '—'}</td>
+                                  <td className="num">{fmtMoneyM(c.exposedTivM, 0)}</td>
+                                  <td className="num" style={{ fontWeight: 700 }}>{fmtMoneyM(c.groundUpLossM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{fmtMoneyM(c.attributedCededLossM, 2)}</td>
+                                  <td className="num">{c.shareOfLossPct.toFixed(1)}%</td>
+                                  <td className="num">{c.programmeCount}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )}
+
+                        {/* Slice Table: States */}
+                        {stressSlice === 'states' && (
+                          <table className="ee-table" data-testid="ee-stress-states-table">
+                            <thead>
+                              <tr>
+                                <th>State / Region</th>
+                                <th className="num">Peak Wind</th>
+                                <th className="num">Counties</th>
+                                <th className="num">Programmes</th>
+                                <th className="num">Exposed TIV</th>
+                                <th className="num">Ground-Up Loss</th>
+                                <th className="num">Attributed Ceded</th>
+                                <th className="num">Share of Loss</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {stressResult.byState.map((s) => (
+                                <tr key={s.state}>
+                                  <td style={{ fontWeight: 700 }}>{s.state} <span style={{ fontWeight: 400, color: 'var(--ee-ink-500)', fontSize: 11 }}>({s.region})</span></td>
+                                  <td className="num">{s.peakWindMph > 0 ? `${s.peakWindMph.toFixed(1)} mph` : '—'}</td>
+                                  <td className="num">{s.countyCount}</td>
+                                  <td className="num">{s.programmeCount}</td>
+                                  <td className="num">{fmtMoneyM(s.exposedTivM, 0)}</td>
+                                  <td className="num" style={{ fontWeight: 700 }}>{fmtMoneyM(s.groundUpLossM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{fmtMoneyM(s.attributedCededLossM, 2)}</td>
+                                  <td className="num">{s.shareOfLossPct.toFixed(1)}%</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )}
+
+                        {/* Slice Table: Cedents / Offices / Statuses / Structures */}
+                        {(stressSlice === 'cedents' || stressSlice === 'offices' || stressSlice === 'statuses' || stressSlice === 'structures') && (
+                          <table className="ee-table" data-testid={`ee-stress-${stressSlice}-table`}>
+                            <thead>
+                              <tr>
+                                <th>{stressSlice === 'cedents' ? 'Cedent' : stressSlice === 'offices' ? 'Office' : stressSlice === 'statuses' ? 'Status' : 'Structure'}</th>
+                                <th className="num">Programmes</th>
+                                <th className="num">Impacted</th>
+                                <th className="num">Exposed TIV</th>
+                                <th className="num">Ground-Up Loss</th>
+                                <th className="num">Gross Assumed</th>
+                                <th className="num">Retro Recovery</th>
+                                <th className="num">Net Book Loss</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(stressSlice === 'cedents'
+                                ? stressResult.byCedent
+                                : stressSlice === 'offices'
+                                  ? stressResult.byOffice
+                                  : stressSlice === 'statuses'
+                                    ? stressResult.byStatus
+                                    : stressResult.byStructure
+                              ).map((row) => (
+                                <tr key={row.key}>
+                                  <td style={{ fontWeight: 600 }}>{row.key}</td>
+                                  <td className="num">{row.programmeCount}</td>
+                                  <td className="num">{row.impactedCount}</td>
+                                  <td className="num">{fmtMoneyM(row.exposedTivM, 0)}</td>
+                                  <td className="num">{fmtMoneyM(row.groundUpLossM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{fmtMoneyM(row.grossCededLossM, 2)}</td>
+                                  <td className="num" style={{ color: 'var(--ee-ok-700)' }}>{fmtMoneyM(row.retroRecoveryM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700 }}>{fmtMoneyM(row.netBookLossM, 2)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )}
+                      </>
+                    ) : (
+                      <div className="ee-card" style={{ fontSize: 12, color: 'var(--ee-ink-600)' }}>
+                        Pick any historical HURDAT2 storm (or toggle a Hurricane / Wind Field / Wildfire / Flood overlay on the map) and click{' '}
+                        <strong>3. Run Book Stress Test →</strong> to evaluate all scoped programmes simultaneously and slice loss drivers by county, state, cedent, office, status, and structure.
                       </div>
                     )}
                   </div>

@@ -306,3 +306,63 @@ def test_seeded_farmers_programme_filters_out_non_matching_ca_eq_event():
     assert all(l["filteredOut"] is True and l["cededLossM"] == 0.0 for l in body["scenarios"][0]["layers"])
     # Rust deterministic trace also receives 0 ceded loss because flt-us-wind blocks US-CA-EQ
     assert body["deterministicTrace"]["totalCeded"] == 0.0
+
+
+def test_portfolio_stress_test_and_backtest_slice_and_dice():
+    client = TestClient(app)
+
+    # 1. Historical HURDAT2 backtest (Hurricane Ian 2022) across full book
+    r = client.post(
+        "/api/exposure/portfolio/stress-test",
+        json={
+            "statuses": ["ALL"],
+            "eventKind": "HURRICANE",
+            "stormId": "AL092022",
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    summary = body["summary"]
+    assert summary["programmesEvaluated"] >= 48
+    assert summary["totalGroundUpLossM"] > 0
+    assert summary["programmesNoOverlap"] > 0
+    assert summary["netBookLossM"] == round(max(0.0, summary["grossCededLossM"] - summary["retroRecoveryM"]), 2)
+    assert len(body["byCounty"]) > 0
+    assert len(body["byState"]) > 0
+    assert any(st["state"] == "FL" for st in body["byState"])
+    assert len(body["byOffice"]) >= 1
+    assert len(body["byCedent"]) >= 1
+    assert len(body["byStatus"]) >= 1
+    assert len(body["byStructure"]) >= 1
+
+    # Strict zero-overlap invariant: every NO_OVERLAP programme has $0 exposed TIV and $0 loss
+    for p in body["programmes"]:
+        if p["impactStatus"] == "NO_OVERLAP":
+            assert p["exposedTivM"] == 0.0
+            assert p["groundUpLossM"] == 0.0
+            assert p["cededLossM"] == 0.0
+
+    # 2. Custom synthetic hurricane wind field stress test across BOUND book
+    gen = generate_parametric_wind_field(
+        name="MIAMI CAT 5",
+        landfall_lat=25.76,
+        landfall_lon=-80.19,
+        heading_deg=305.0,
+        peak_wind_kt=150,
+        rmax_nm=22.0,
+        holland_b=1.4,
+    )
+    r_syn = client.post(
+        "/api/exposure/portfolio/stress-test",
+        json={
+            "statuses": ["BOUND"],
+            "eventKind": "HURRICANE",
+            "customStorm": gen,
+        },
+    )
+    assert r_syn.status_code == 200
+    syn_body = r_syn.json()
+    assert syn_body["summary"]["totalGroundUpLossM"] > 0
+    assert syn_body["summary"]["grossCededLossM"] > 0
+    assert syn_body["byCounty"][0]["state"] == "FL"
+

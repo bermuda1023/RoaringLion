@@ -44,10 +44,19 @@
   width: 100%;
   background: var(--ee-ink-100);
   color: var(--ee-ink-900);
-  font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-family: var(--font, 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif);
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
+}
+
+.ee-workspace.ee-embedded {
+  grid-template-rows: 1fr;
+  height: calc(100vh - 118px);
+  min-height: 620px;
+  border: 1px solid var(--ee-ink-200);
+  border-radius: 10px;
+  box-shadow: var(--ee-shadow);
 }
 
 .ee-workspace * {

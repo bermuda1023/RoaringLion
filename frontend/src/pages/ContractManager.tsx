@@ -1603,7 +1603,7 @@ export function ContractManager({
                   }}
                 >
                   <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>
-                    Exposure &amp; Map (Exposure Eclipse Embedded)
+                    Exposure &amp; Map
                   </span>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     {onOpenExposure && (

@@ -1035,4 +1035,175 @@ describe('Exposure Eclipse parity & filter-node deterministic push UI', () => {
       expect(screen.getByTestId('ee-layer-impact-table').textContent).toContain('Filtered Out');
     });
   });
+
+  it('runs Portfolio Book Stress Test & Backtest and slices by Programmes, Counties, States, and Offices (and embeds cleanly in Kraken)', async () => {
+    const stressPayloads: any[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/exposure/portfolio/stress-test')) {
+        stressPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(
+          JSON.stringify({
+            currency: 'USD',
+            eventKind: 'HURRICANE',
+            eventName: 'Hurricane IAN (2022)',
+            eventPeril: 'WS',
+            eventRegions: ['US-FL'],
+            eventRegionPerils: ['US-FL-WS'],
+            curveSetId: 'calibrated-20261020',
+            summary: {
+              programmesEvaluated: 34,
+              programmesImpacted: 6,
+              programmesFilteredOut: 4,
+              programmesNoOverlap: 24,
+              layersAttached: 8,
+              layersExhausted: 2,
+              layersFilteredOut: 12,
+              totalBookTivM: 250000,
+              exposedTivM: 48000,
+              totalGroundUpLossM: 640,
+              grossCededLossM: 125.5,
+              retroRecoveryM: 25.5,
+              netBookLossM: 100.0,
+              lossBandM: { mean: 640, p10: 210, p50: 480, p90: 1280 },
+            },
+            byCounty: [
+              {
+                geographyId: 'US-FL-12086',
+                name: 'Miami-Dade, FL',
+                state: 'FL',
+                region: 'US-FL',
+                lat: 25.76,
+                lon: -80.19,
+                peakWindMph: 142.5,
+                exposedTivM: 22000,
+                groundUpLossM: 410,
+                attributedCededLossM: 82.0,
+                shareOfLossPct: 64.1,
+                programmeCount: 6,
+                cedents: ['Farmers Group'],
+              },
+            ],
+            byState: [
+              {
+                state: 'FL',
+                region: 'US-FL',
+                peakWindMph: 142.5,
+                exposedTivM: 48000,
+                groundUpLossM: 640,
+                attributedCededLossM: 100.0,
+                shareOfLossPct: 100.0,
+                countyCount: 5,
+                programmeCount: 6,
+              },
+            ],
+            byOffice: [
+              {
+                key: 'BDA',
+                programmeCount: 20,
+                impactedCount: 6,
+                exposedTivM: 48000,
+                groundUpLossM: 640,
+                grossCededLossM: 125.5,
+                retroRecoveryM: 25.5,
+                netBookLossM: 100.0,
+              },
+            ],
+            byCedent: [],
+            byStatus: [],
+            byStructure: [],
+            programmes: [
+              {
+                programmeId: 'prog-fl',
+                cedentName: 'Florida Mutual',
+                programmeName: 'FL Wind XL',
+                treatyYear: 2027,
+                office: 'BDA',
+                status: 'BOUND',
+                direction: 'ASSUMED',
+                structure: 'OCC_XL',
+                currency: 'USD',
+                totalTivM: 10000,
+                exposedTivM: 8000,
+                peakWindMph: 142.5,
+                groundUpLossM: 220,
+                cededLossM: 50,
+                impactStatus: 'EXHAUSTED',
+                layersTotal: 1,
+                layersAttached: 1,
+                layersExhausted: 1,
+                layersFilteredOut: 0,
+                topCounty: 'Miami-Dade, FL',
+              },
+            ],
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/portfolio')) {
+        return new Response(
+          JSON.stringify({
+            currency: 'USD',
+            programmeCount: 34,
+            cedentCount: 20,
+            totalTivM: 250000,
+            totalLocations: 500000,
+            byRegionPerilM: {},
+            byPerilM: {},
+            bySegmentM: {},
+            mapFeatures: [],
+            clients: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/exposure/presets')) {
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const progs = [
+      { programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' },
+    ] as unknown as ProgrammeDeal[];
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench
+          embedded
+          initialSubView="portfolio"
+          programmes={progs}
+          selectedProgId="prog-fl"
+          onSelectProgramme={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Embedded mode omits standalone app header so it feels native inside Kraken
+    expect(screen.getByTestId('exposure-eclipse-workspace').className).toContain('ee-embedded');
+    expect(screen.queryByRole('banner')).toBeNull();
+
+    // Open Book Stress Test & Backtest tab and run
+    fireEvent.click(screen.getByRole('button', { name: /Book Stress Test & Backtest/ }));
+    fireEvent.click(screen.getByTestId('ee-run-book-stress-btn'));
+
+    await waitFor(() => {
+      expect(stressPayloads.length).toBe(1);
+      expect(screen.getByTestId('ee-portfolio-stress-kpis').textContent).toContain('$100.00m');
+      expect(screen.getByTestId('ee-stress-programmes-table').textContent).toContain('Florida Mutual');
+    });
+
+    // Slice by Top Counties & States
+    fireEvent.click(screen.getByRole('button', { name: /Top Counties/ }));
+    expect(screen.getByTestId('ee-stress-counties-table').textContent).toContain('Miami-Dade, FL');
+
+    fireEvent.click(screen.getByRole('button', { name: /States/ }));
+    expect(screen.getByTestId('ee-stress-states-table').textContent).toContain('100.0%');
+
+    fireEvent.click(screen.getByRole('button', { name: /Offices/ }));
+    expect(screen.getByTestId('ee-stress-offices-table').textContent).toContain('BDA');
+  });
 });
