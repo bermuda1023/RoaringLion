@@ -10,11 +10,13 @@ import {
   type HurricaneOverlayStorm,
   type ReconOverlayData,
 } from '../components/ExposureMap';
+import { HurricaneControls } from '../components/HurricaneControls';
 import {
   HurricaneImpactPanel,
   type HurricaneImpactResponse,
   type PricedCounty,
 } from '../components/HurricaneImpactPanel';
+import { LiveStormPanel, type LiveStormsListResponse } from '../components/LiveStormPanel';
 import { ProgrammeBreadcrumb, type WorkflowTab } from '../components/ProgrammeBreadcrumb';
 import {
   customCountyLoss,
@@ -511,7 +513,8 @@ export function ExposureEclipseWorkbench({
   const [industrySegment, setIndustrySegment] = useState<'BUNDLED' | 'RESIDENTIAL' | 'COMMERCIAL' | 'AUTO'>('BUNDLED');
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  // Map-dominant layout matching PerilVista: bottom drawer starts collapsed and opens when pushing or inspecting
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'layers' | 'stress' | 'pivot' | 'ledger'>('layers');
   const [pivotGroupBy, setPivotGroupBy] = useState<'geo' | 'regionPeril' | 'coastal' | 'construction' | 'segment'>('geo');
   const [stressSlice, setStressSlice] = useState<'programmes' | 'counties' | 'states' | 'cedents' | 'offices' | 'statuses' | 'structures'>('programmes');
@@ -519,7 +522,7 @@ export function ExposureEclipseWorkbench({
   const [stressStormId, setStressStormId] = useState<string>('AL092022');
   const [stressResult, setStressResult] = useState<PortfolioStressTestResponse | null>(null);
 
-  // Map toolbar controls (true Exposure Eclipse feature set)
+  // Map toolbar controls (PerilVista feature set)
   const [activePerils, setActivePerils] = useState<string[]>([]);
   const [metric, setMetric] = useState<ExposureMapMetric>('TIV');
   const [mapDisplay, setMapDisplay] = useState<'fill' | 'bars'>('fill');
@@ -527,19 +530,18 @@ export function ExposureEclipseWorkbench({
   const [yoyMode, setYoyMode] = useState(false);
   const [selectedGeo, setSelectedGeo] = useState<ExposureMapPoint | null>(null);
 
-  // Overlays: HURDAT2 Hurricanes, Parametric Wind Field Generator, Live Hurricane Hunters (Recon), Hazard (Tornado/Hail), Live Wildfire, Live Flood
+  // Overlays: PerilVista multi-track HURDAT2 Hurricanes, floating Live Storm + Recon, Hazard, Wildfire, Flood
   const [hurrEnabled, setHurrEnabled] = useState(false);
+  const [hurrYearMin, setHurrYearMin] = useState(2010);
+  const [hurrYearMax, setHurrYearMax] = useState(() => new Date().getUTCFullYear());
   const [hurrMinCat, setHurrMinCat] = useState(1);
-  const [hurrSearch, setHurrSearch] = useState('');
-  const [hurrStateFilter, setHurrStateFilter] = useState('');
-  const [selectedStormId, setSelectedStormId] = useState<string>('AL092022'); // Ian default
+  const [hurrLandfallOnly, setHurrLandfallOnly] = useState(true);
+  const [hurrLandfallStates, setHurrLandfallStates] = useState<string[]>([]);
+  const [selectedStormId, setSelectedStormId] = useState<string | null>(null);
   const [generatedStorm, setGeneratedStorm] = useState<HurricaneOverlayStorm | null>(null);
-  const [windGenOpen, setWindGenOpen] = useState(false);
-  const [windGenName, setWindGenName] = useState('MIAMI CAT 4');
-  const [windGenHubIdx, setWindGenHubIdx] = useState(0);
-  const [windGenPeakKt, setWindGenPeakKt] = useState(130);
-  const [windGenRmaxNm, setWindGenRmaxNm] = useState(20);
-  const [windGenHollandB, setWindGenHollandB] = useState(1.4);
+  const [impactDocked, setImpactDocked] = useState(false);
+  const [liveStormOpen, setLiveStormOpen] = useState(false);
+  const [liveStormCollapsed, setLiveStormCollapsed] = useState(false);
   const [reconEnabled, setReconEnabled] = useState(false);
   const [damageModel, setDamageModel] = useState<DamageModel>('custom');
   const [sshws, setSshwsState] = useState<SshwsAssumptions>(() => loadSshws());
@@ -606,16 +608,27 @@ export function ExposureEclipseWorkbench({
   });
 
   const hurricanesQ = useQuery({
-    queryKey: ['exposureHurricanes', hurrMinCat, hurrSearch, hurrStateFilter],
+    queryKey: ['exposureHurricanes', hurrYearMin, hurrYearMax, hurrMinCat, hurrLandfallOnly, hurrLandfallStates],
     queryFn: () => {
       const qs = new URLSearchParams();
+      qs.set('yearMin', String(hurrYearMin));
+      qs.set('yearMax', String(hurrYearMax));
       qs.set('minCategory', String(hurrMinCat));
-      qs.set('limit', '80');
-      if (hurrSearch.trim()) qs.set('search', hurrSearch.trim());
-      if (hurrStateFilter) qs.set('landfallStates', hurrStateFilter);
+      qs.set('landfallOnly', String(hurrLandfallOnly));
+      qs.set('limit', '300');
+      qs.set('includeSwaths', 'false');
+      if (hurrLandfallStates.length) qs.set('landfallStates', hurrLandfallStates.join(','));
       return fetchJson<HurricaneListResponse>(`/api/exposure/overlays/hurricanes?${qs.toString()}`);
     },
     enabled: hurrEnabled,
+    staleTime: 5 * 60_000,
+  });
+
+  const liveStormsQ = useQuery({
+    queryKey: ['exposureLiveStorms'],
+    queryFn: () => fetchJson<LiveStormsListResponse>('/api/exposure/overlays/live-storms'),
+    enabled: liveStormOpen,
+    staleTime: 5 * 60_000,
   });
 
   const reconQ = useQuery({
@@ -626,23 +639,29 @@ export function ExposureEclipseWorkbench({
   });
 
   const generateWindFieldMut = useMutation({
-    mutationFn: async () => {
-      const hub = WIND_GEN_HUBS[windGenHubIdx] ?? WIND_GEN_HUBS[0];
-      return postJson<HurricaneOverlayStorm>('/api/exposure/overlays/wind-field/generate', {
-        name: windGenName.trim() || 'CUSTOM STORM',
-        landfallLat: hub.lat,
-        landfallLon: hub.lon,
-        headingDeg: hub.heading,
+    mutationFn: async (params: {
+      name: string;
+      landfallLat: number;
+      landfallLon: number;
+      headingDeg: number;
+      peakWindKt: number;
+      rmaxNm: number;
+      hollandB: number;
+    }) =>
+      postJson<HurricaneOverlayStorm>('/api/exposure/overlays/wind-field/generate', {
+        name: params.name,
+        landfallLat: params.landfallLat,
+        landfallLon: params.landfallLon,
+        headingDeg: params.headingDeg,
         forwardSpeedKt: 12,
-        peakWindKt: windGenPeakKt,
-        rmaxNm: windGenRmaxNm,
-        hollandB: windGenHollandB,
-      });
-    },
+        peakWindKt: params.peakWindKt,
+        rmaxNm: params.rmaxNm,
+        hollandB: params.hollandB,
+      }),
     onSuccess: (storm) => {
       setGeneratedStorm(storm);
-      setHurrEnabled(true);
-      setWindGenOpen(false);
+      setSelectedStormId(storm.stormId);
+      setLiveStormCollapsed(true);
     },
   });
 
@@ -827,32 +846,54 @@ export function ExposureEclipseWorkbench({
   const pushRes = pushResult?.programmeId === selectedProgId ? pushResult : null;
   const primaryScenario = pushRes?.scenarios?.[0];
 
-  const baseSelectedStorm: HurricaneOverlayStorm | null = useMemo(() => {
-    if (!hurrEnabled) return null;
-    if (generatedStorm) return generatedStorm;
-    if (!hurricanesQ.data?.storms?.length) return null;
-    return hurricanesQ.data.storms.find((s) => s.stormId === selectedStormId) ?? hurricanesQ.data.storms[0] ?? null;
-  }, [hurrEnabled, generatedStorm, hurricanesQ.data, selectedStormId]);
-
-  const needsOnDemandSwath = Boolean(
-    baseSelectedStorm &&
-      !baseSelectedStorm.synthetic &&
-      (baseSelectedStorm.windSwaths?.features?.length ?? 0) === 0,
+  const hurricaneTracks: HurricaneOverlayStorm[] = useMemo(
+    () => (hurrEnabled ? hurricanesQ.data?.storms ?? [] : []),
+    [hurrEnabled, hurricanesQ.data],
   );
-  const onDemandSwathQ = useQuery({
+
+  // Selected storm comes either from a custom wind field, clicking a HURDAT2 track on the map,
+  // or picking a storm in the Live Storm / Replay panel.
+  const baseSelectedStorm: HurricaneOverlayStorm | null = useMemo(() => {
+    if (generatedStorm) return generatedStorm;
+    if (!selectedStormId) return null;
+    const fromTracks = hurricaneTracks.find((s) => s.stormId === selectedStormId);
+    if (fromTracks) return fromTracks;
+    const fromLive = [...(liveStormsQ.data?.active ?? []), ...(liveStormsQ.data?.replay ?? [])].find(
+      (s) => s.stormId === selectedStormId,
+    );
+    if (fromLive) {
+      return {
+        stormId: fromLive.stormId,
+        name: fromLive.name,
+        year: fromLive.year ?? new Date().getUTCFullYear(),
+        landfallState: fromLive.landfallState ?? 'FL',
+        landfallCategory: fromLive.landfallCategory ?? 3,
+        peakWindKt: fromLive.intensityKt,
+        peakWindMph: Math.round(fromLive.intensityKt * 1.15078 * 10) / 10,
+        presetId: 'preset-ian-2022',
+        regionPerils: [`US-${fromLive.landfallState ?? 'FL'}-WS`],
+        track: [],
+        windSwaths: { type: 'FeatureCollection', features: [] },
+      };
+    }
+    return null;
+  }, [generatedStorm, selectedStormId, hurricaneTracks, liveStormsQ.data]);
+
+  const needsReplayTrack = Boolean(baseSelectedStorm && !baseSelectedStorm.synthetic && baseSelectedStorm.track.length === 0);
+  const replayStormQ = useQuery({
     queryKey: ['exposureHurricaneSwath', baseSelectedStorm?.stormId],
     queryFn: () =>
       fetchJson<HurricaneOverlayStorm>(`/api/exposure/overlays/hurricanes/${baseSelectedStorm!.stormId}/wind-field`),
-    enabled: needsOnDemandSwath,
+    enabled: needsReplayTrack,
   });
 
   const selectedStorm: HurricaneOverlayStorm | null = useMemo(() => {
     if (!baseSelectedStorm) return null;
-    if (needsOnDemandSwath && onDemandSwathQ.data?.stormId === baseSelectedStorm.stormId) {
-      return onDemandSwathQ.data;
+    if (needsReplayTrack && replayStormQ.data?.stormId === baseSelectedStorm.stormId) {
+      return replayStormQ.data;
     }
     return baseSelectedStorm;
-  }, [baseSelectedStorm, needsOnDemandSwath, onDemandSwathQ.data]);
+  }, [baseSelectedStorm, needsReplayTrack, replayStormQ.data]);
 
   // County-level wind-field impact (Exposure Eclipse HurricaneImpactPanel) for the deal or the sliced book
   const impactScope: 'deal' | 'portfolio' = subView === 'portfolio' ? 'portfolio' : 'deal';
@@ -892,10 +933,6 @@ export function ExposureEclipseWorkbench({
   useEffect(() => {
     setCountyExposure({});
   }, [selectedStorm?.stormId]);
-
-  useEffect(() => {
-    if (impactData) setRightOpen(true);
-  }, [impactData?.stormId, impactData?.scope]);
 
   const pricedCounties: PricedCounty[] = useMemo(() => {
     if (!impactData) return [];
@@ -1791,119 +1828,63 @@ export function ExposureEclipseWorkbench({
                 })}
               </div>
 
-              {/* Hurricanes (NOAA HURDAT2) + Parametric Wind Field Generator + Live Hurricane Hunters */}
-              <button
-                type="button"
-                className={`ee-btn ${hurrEnabled ? 'ee-btn-amber' : ''}`}
-                aria-pressed={hurrEnabled}
-                onClick={() => {
-                  setHurrEnabled((v) => !v);
-                  if (hurrEnabled) setGeneratedStorm(null);
+              {/* PerilVista Historical HURDAT2 Tracks & Filters */}
+              <HurricaneControls
+                enabled={hurrEnabled}
+                onToggle={() => {
+                  const next = !hurrEnabled;
+                  setHurrEnabled(next);
+                  if (!next) {
+                    setSelectedStormId(null);
+                    setGeneratedStorm(null);
+                    setImpactDocked(false);
+                  }
                 }}
-                style={{ padding: '3px 9px', fontSize: 11.5 }}
-              >
-                Hurricanes
-              </button>
-              {hurrEnabled && (
-                <>
-                  <select
-                    className="ee-select"
-                    value={generatedStorm ? '__custom__' : selectedStorm?.stormId ?? selectedStormId}
-                    onChange={(e) => {
-                      if (e.target.value === '__custom__') return;
-                      setGeneratedStorm(null);
-                      setSelectedStormId(e.target.value);
-                    }}
-                    aria-label="Select hurricane wind field"
-                    style={{ fontSize: 11.5, padding: '3px 6px', maxWidth: 215 }}
-                  >
-                    {generatedStorm && (
-                      <option value="__custom__">
-                        [Custom] {generatedStorm.name} · Cat {generatedStorm.landfallCategory} {generatedStorm.landfallState}
-                      </option>
-                    )}
-                    {(hurricanesQ.data?.storms ?? []).map((s) => (
-                      <option key={s.stormId} value={s.stormId}>
-                        {s.name} ({s.year}) · Cat {s.landfallCategory} {s.landfallState}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    className="ee-select"
-                    value={hurrMinCat}
-                    onChange={(e) => setHurrMinCat(Number(e.target.value))}
-                    aria-label="Minimum hurricane category"
-                    style={{ fontSize: 11.5, padding: '3px 5px' }}
-                  >
-                    <option value={1}>≥ Cat 1</option>
-                    <option value={3}>≥ Cat 3</option>
-                    <option value={4}>≥ Cat 4</option>
-                    <option value={5}>Cat 5</option>
-                  </select>
-                  <select
-                    className="ee-select"
-                    value={hurrStateFilter}
-                    onChange={(e) => setHurrStateFilter(e.target.value)}
-                    aria-label="Filter HURDAT2 by landfall state"
-                    style={{ fontSize: 11, padding: '3px 5px' }}
-                  >
-                    <option value="">All States</option>
-                    {['FL', 'TX', 'LA', 'NC', 'SC', 'GA', 'AL', 'MS', 'NJ', 'NY'].map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    className="ee-input"
-                    type="search"
-                    placeholder="HURDAT2 search…"
-                    aria-label="Search HURDAT2 storms"
-                    value={hurrSearch}
-                    onChange={(e) => setHurrSearch(e.target.value)}
-                    style={{ width: 108, fontSize: 11, padding: '2px 6px' }}
-                  />
-                  <span
-                    title={hurricanesQ.data?.source ?? 'NOAA HURDAT2'}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 10, color: 'var(--ee-ink-500)' }}
-                  >
-                    {[1, 2, 3, 4, 5].map((c) => (
-                      <span
-                        key={c}
-                        style={{ width: 9, height: 7, borderRadius: 2, background: SAFFIR_SIMPSON_COLORS[c], display: 'inline-block' }}
-                      />
-                    ))}
-                  </span>
-                </>
-              )}
+                yearMin={hurrYearMin}
+                yearMax={hurrYearMax}
+                onYearRange={(min, max) => {
+                  setHurrYearMin(min);
+                  setHurrYearMax(max);
+                }}
+                minCategory={hurrMinCat}
+                onMinCategory={setHurrMinCat}
+                landfallOnly={hurrLandfallOnly}
+                onLandfallOnly={setHurrLandfallOnly}
+                landfallStates={hurrLandfallStates}
+                onToggleState={(code) => setHurrLandfallStates((prev) => toggleInList(prev, code))}
+                onClearStates={() => setHurrLandfallStates([])}
+                storms={hurricaneTracks}
+                activeStormId={selectedStorm?.stormId ?? null}
+                onSelectStorm={(sid) => {
+                  setGeneratedStorm(null);
+                  setSelectedStormId(sid);
+                  if (!sid) setImpactDocked(false);
+                }}
+                loading={hurricanesQ.isFetching}
+              />
 
-              <button
-                type="button"
-                className={`ee-chip ${windGenOpen || generatedStorm ? 'active' : ''}`}
-                style={
-                  windGenOpen || generatedStorm
-                    ? { background: '#b45309', borderColor: '#b45309', color: '#fff' }
-                    : undefined
-                }
-                onClick={() => setWindGenOpen((v) => !v)}
-                title="Generate a parametric Holland / Willoughby hurricane wind field"
-              >
-                Wind Field Gen
-              </button>
-
+              {/* PerilVista Live Storm & Recon cyan pill */}
               <button
                 type="button"
                 className="ee-chip"
+                data-testid="ee-live-storm-toggle"
+                aria-pressed={liveStormOpen}
+                onClick={() => {
+                  if (liveStormOpen) {
+                    setLiveStormOpen(false);
+                  } else {
+                    setLiveStormCollapsed(false);
+                    setLiveStormOpen(true);
+                  }
+                }}
                 style={
-                  reconEnabled
-                    ? { background: '#a21caf', borderColor: '#a21caf', color: '#fff' }
+                  liveStormOpen || reconEnabled || Boolean(generatedStorm)
+                    ? { background: '#0891b2', borderColor: '#0891b2', color: '#fff' }
                     : undefined
                 }
-                aria-pressed={reconEnabled}
-                onClick={() => setReconEnabled((v) => !v)}
-                title="Live USAF WC-130J & NOAA WP-3D Hurricane Hunter aircraft (NHC HDOB + VDM)"
+                title="Active NHC Atlantic storms, Hurricane Hunter aircraft (HDOB/VDM), Replay storms, and Custom Wind Field generator"
               >
-                Hunters (live)
+                {selectedStorm && liveStormOpen ? `Live: ${selectedStorm.name}` : 'Live storm'}
               </button>
 
               {/* Hazard Risk Overlays (Tornado / Hail) */}
@@ -2068,139 +2049,16 @@ export function ExposureEclipseWorkbench({
             </div>
           </div>
 
-          {/* Inline Parametric Wind Field Generator Bar */}
-          {windGenOpen && (
-            <div
-              data-testid="ee-wind-field-generator"
-              style={{
-                display: 'flex',
-                gap: 8,
-                flexWrap: 'wrap',
-                alignItems: 'flex-end',
-                padding: '7px 12px',
-                background: '#fffbeb',
-                borderBottom: '1px solid #fcd34d',
-                fontSize: 11.5,
-              }}
-            >
-              <div>
-                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Storm Name</div>
-                <input
-                  className="ee-input"
-                  value={windGenName}
-                  onChange={(e) => setWindGenName(e.target.value)}
-                  aria-label="Synthetic storm name"
-                  style={{ width: 120, fontSize: 11.5 }}
-                />
-              </div>
-              <div>
-                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Landfall Hub</div>
-                <select
-                  className="ee-select"
-                  value={windGenHubIdx}
-                  onChange={(e) => setWindGenHubIdx(Number(e.target.value))}
-                  aria-label="Wind field landfall hub"
-                  style={{ fontSize: 11.5 }}
-                >
-                  {WIND_GEN_HUBS.map((h, i) => (
-                    <option key={h.label} value={i}>
-                      {h.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Peak Wind (kt)</div>
-                <input
-                  className="ee-input"
-                  type="number"
-                  min={40}
-                  max={180}
-                  value={windGenPeakKt}
-                  onChange={(e) => setWindGenPeakKt(Number(e.target.value) || 120)}
-                  aria-label="Peak wind knots"
-                  style={{ width: 68, fontSize: 11.5 }}
-                />
-              </div>
-              <div>
-                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Rmax (nm)</div>
-                <input
-                  className="ee-input"
-                  type="number"
-                  min={8}
-                  max={65}
-                  value={windGenRmaxNm}
-                  onChange={(e) => setWindGenRmaxNm(Number(e.target.value) || 20)}
-                  aria-label="Radius of max winds"
-                  style={{ width: 62, fontSize: 11.5 }}
-                />
-              </div>
-              <div>
-                <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e' }}>Holland B</div>
-                <input
-                  className="ee-input"
-                  type="number"
-                  min={0.8}
-                  max={2.4}
-                  step={0.05}
-                  value={windGenHollandB}
-                  onChange={(e) => setWindGenHollandB(Number(e.target.value) || 1.35)}
-                  aria-label="Holland B parameter"
-                  style={{ width: 62, fontSize: 11.5 }}
-                />
-              </div>
-              <button
-                type="button"
-                className="ee-btn ee-btn-amber"
-                onClick={() => generateWindFieldMut.mutate()}
-                disabled={generateWindFieldMut.isPending}
-              >
-                {generateWindFieldMut.isPending ? 'Generating…' : 'Generate Wind Field'}
-              </button>
-              <button type="button" className="ee-btn" onClick={() => setWindGenOpen(false)}>
-                Close
-              </button>
-            </div>
-          )}
-
-          {/* Live Hurricane Hunter Recon Status Strip */}
-          {reconEnabled && reconQ.data && (
-            <div
-              data-testid="ee-recon-status-bar"
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 8,
-                padding: '5px 12px',
-                background: '#fdf4ff',
-                borderBottom: '1px solid #e879f9',
-                fontSize: 11,
-                color: '#701a75',
-              }}
-            >
-              <div>
-                <strong>{reconQ.data.live ? 'LIVE RECON' : 'REPLAY RECON'}</strong> ·{' '}
-                {reconQ.data.aircraft.map((a) => `${a.aircraft} (${Math.round(a.peakSurfaceKt)} kt)`).join(' · ') ||
-                  'No active aircraft'}{' '}
-                · {reconQ.data.counts.fixes} HDOB fixes
-                {reconQ.data.counts.vortexFixes > 0 ? ` · ${reconQ.data.counts.vortexFixes} VDM eye fix` : ''}
-              </div>
-              <span style={{ opacity: 0.8 }}>{reconQ.data.source}</span>
-            </div>
-          )}
-
-          {/* MAP STAGE */}
+          {/* MAP STAGE (dominant PerilVista map canvas with floating Live Storm & Hurricane Impact panels) */}
           <div className="ee-map-stage">
-            {subView === 'portfolio' && !industryActive && (selectedStorm || (wildfireEnabled && wildfireQ.data) || (floodEnabled && floodQ.data)) && (
+            {/* Compact top bar only for Wildfire / Flood overlays (Hurricanes use the floating PerilVista HurricaneImpactPanel) */}
+            {subView === 'portfolio' && !industryActive && !selectedStorm && ((wildfireEnabled && wildfireQ.data) || (floodEnabled && floodQ.data)) && (
               <div className="ee-impact-bar" data-testid="ee-portfolio-overlay-bar">
                 <div style={{ fontSize: 12 }}>
                   <strong>
-                    {selectedStorm
-                      ? `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · Cat ${selectedStorm.landfallCategory} (${selectedStorm.peakWindMph} mph)`
-                      : wildfireEnabled && wildfireQ.data
-                        ? `Wildfire Footprint (${wildfireQ.data.counts.perimeters} active perimeters)`
-                        : `Flood Alert Footprint (${floodQ.data?.counts.alerts ?? 0} ${floodMinSeverity}+ alerts)`}
+                    {wildfireEnabled && wildfireQ.data
+                      ? `Wildfire Footprint (${wildfireQ.data.counts.perimeters} active perimeters)`
+                      : `Flood Alert Footprint (${floodQ.data?.counts.alerts ?? 0} ${floodMinSeverity}+ alerts)`}
                   </strong>{' '}
                   · Portfolio Scope: <strong>{portfolioQ.data?.programmeCount ?? '—'} programmes</strong>
                   {stressResult && (
@@ -2223,7 +2081,7 @@ export function ExposureEclipseWorkbench({
               </div>
             )}
 
-            {activeOverlayImpact && (
+            {activeOverlayImpact && activeOverlayImpact.kind !== 'HURRICANE' && (
               <div className="ee-impact-bar" data-testid="ee-overlay-impact-bar">
                 <div style={{ fontSize: 12 }}>
                   <strong>{activeOverlayImpact.title}</strong> ·{' '}
@@ -2232,12 +2090,6 @@ export function ExposureEclipseWorkbench({
                       Estimated Exposed TIV:{' '}
                       <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
                       {Math.round(activeOverlayImpact.exposedFraction * 100)}% of {detail?.cedentName})
-                      {'lossMeanM' in activeOverlayImpact && activeOverlayImpact.lossMeanM ? (
-                        <>
-                          {' '}· County loss{' '}
-                          <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.lossMeanM, 1)}</strong>
-                        </>
-                      ) : null}
                     </>
                   ) : (
                     <>
@@ -2266,6 +2118,91 @@ export function ExposureEclipseWorkbench({
               </div>
             )}
 
+            {/* Floating top-left Live Storm & Recon panel (PerilVista LiveStormPanel) */}
+            <LiveStormPanel
+              open={liveStormOpen}
+              collapsed={liveStormCollapsed}
+              onCollapsed={setLiveStormCollapsed}
+              onClose={() => {
+                setLiveStormOpen(false);
+                setLiveStormCollapsed(false);
+                setReconEnabled(false);
+                if (!hurrEnabled) {
+                  setSelectedStormId(null);
+                  setGeneratedStorm(null);
+                }
+              }}
+              listData={liveStormsQ.data}
+              listLoading={liveStormsQ.isFetching}
+              activeStormId={selectedStorm?.stormId ?? null}
+              activeStorm={selectedStorm}
+              onPickStorm={(sid) => {
+                setGeneratedStorm(null);
+                setSelectedStormId(sid);
+                setImpactDocked(false);
+              }}
+              reconEnabled={reconEnabled}
+              onToggleRecon={() => setReconEnabled((v) => !v)}
+              reconData={reconQ.data}
+              onRunCountyImpact={() => {
+                setImpactDocked(true);
+                setRightOpen(true);
+              }}
+              onGenerateCustomStorm={(params) => generateWindFieldMut.mutate(params)}
+              generatingCustom={generateWindFieldMut.isPending}
+            />
+
+            {/* Floating bottom-left Hurricane Impact panel (PerilVista HurricaneImpactPanel) */}
+            {selectedStorm && !industryActive && !impactDocked && (
+              <HurricaneImpactPanel
+                floating
+                data={impactData}
+                rows={pricedCounties}
+                totals={impactTotals}
+                damageModel={damageModel}
+                onDamageModel={setDamageModel}
+                assumptions={sshws}
+                onAssumptions={setSshws}
+                onCountyExposure={(geoid, fraction) =>
+                  setCountyExposure((prev) => {
+                    const next = { ...prev };
+                    if (fraction == null) delete next[geoid];
+                    else next[geoid] = fraction;
+                    return next;
+                  })
+                }
+                onAction={
+                  impactScope === 'deal'
+                    ? handlePushOverlayThroughLayers
+                    : () => {
+                        setDrawerOpen(true);
+                        setDrawerTab('stress');
+                        handleStressTestFromOverlay();
+                      }
+                }
+                actionLabel={
+                  impactScope === 'deal'
+                    ? impactTotals.mean > 0
+                      ? 'Push county loss through layers →'
+                      : 'No Geographic Overlap'
+                    : 'Stress test full book →'
+                }
+                actionPending={impactScope === 'deal' ? pushMut.isPending : stressMut.isPending}
+                onExport={handleExportImpactCsv}
+                onDockToDetail={() => {
+                  setImpactDocked(true);
+                  setRightOpen(true);
+                }}
+                onClose={() => {
+                  setSelectedStormId(null);
+                  setGeneratedStorm(null);
+                  setImpactDocked(false);
+                }}
+                isLoading={hurricaneImpactQ.isFetching}
+                error={hurricaneImpactQ.isError ? String((hurricaneImpactQ.error as Error)?.message ?? 'error') : null}
+              />
+            )}
+
             <ExposureMap
               points={mapPoints}
               currency={industryActive ? 'USD' : subView === 'portfolio' ? portfolioQ.data?.currency ?? 'USD' : detail?.currency ?? 'USD'}
@@ -2283,6 +2220,13 @@ export function ExposureEclipseWorkbench({
               grainOverride={grainOverride}
               isIndustryMode={industryActive}
               hurricaneStorm={selectedStorm}
+              hurricaneTracks={hurricaneTracks}
+              activeHurricaneStormId={selectedStorm?.stormId ?? null}
+              onSelectHurricaneStorm={(sid) => {
+                setGeneratedStorm(null);
+                setSelectedStormId(sid);
+                setImpactDocked(false);
+              }}
               hazardOverlay={activeHazard ? hazardQ.data ?? null : null}
               wildfireGeoJson={wildfireEnabled ? wildfireQ.data?.perimeters ?? null : null}
               floodGeoJson={floodEnabled ? floodQ.data?.alerts ?? null : null}
@@ -3283,7 +3227,7 @@ export function ExposureEclipseWorkbench({
               </button>
             </div>
 
-            {selectedStorm && !industryActive && (
+            {selectedStorm && !industryActive && impactDocked && (
               <HurricaneImpactPanel
                 data={impactData}
                 rows={pricedCounties}
@@ -3309,9 +3253,21 @@ export function ExposureEclipseWorkbench({
                         handleStressTestFromOverlay();
                       }
                 }
-                actionLabel={impactScope === 'deal' ? 'Push county loss through layers →' : 'Stress test full book →'}
+                actionLabel={
+                  impactScope === 'deal'
+                    ? impactTotals.mean > 0
+                      ? 'Push county loss through layers →'
+                      : 'No Geographic Overlap'
+                    : 'Stress test full book →'
+                }
                 actionPending={impactScope === 'deal' ? pushMut.isPending : stressMut.isPending}
                 onExport={handleExportImpactCsv}
+                onPopToMap={() => setImpactDocked(false)}
+                onClose={() => {
+                  setSelectedStormId(null);
+                  setGeneratedStorm(null);
+                  setImpactDocked(false);
+                }}
                 isLoading={hurricaneImpactQ.isFetching}
                 error={hurricaneImpactQ.isError ? String((hurricaneImpactQ.error as Error)?.message ?? 'error') : null}
               />

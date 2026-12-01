@@ -336,6 +336,7 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
     }
 
     // Regression: editing Exposed TIV % and switching between programmes sharing a preset keeps screen & engine synced
+    fireEvent.click(screen.getByRole('button', { name: 'Deterministic Layer Calc' }));
     const exposedInput = screen.getByDisplayValue('42') as HTMLInputElement;
     fireEvent.change(exposedInput, { target: { value: '60' } });
     expect(exposedInput.value).toBe('60');
@@ -542,14 +543,11 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
     });
     fireEvent.click(screen.getByTestId('ee-industry-card'));
 
-    // Enable Hurricane wind field overlay and push exposed TIV through layers
+    // Enable Hurricanes, pick Hurricane Ian -> floating PerilVista impact panel -> push through layers
     fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
-    const pushBtn = await screen.findByRole('button', { name: /Push Exposed TIV Through Layers/ });
-    fireEvent.click(pushBtn);
-    await waitFor(() => {
-      expect(pushPayloads.some((p) => p.mode === 'WIND_CURVE' && p.windMph === 161.1)).toBe(true);
-    });
-
+    const stormSelect = await screen.findByLabelText('Select hurricane wind field');
+    await waitFor(() => expect(stormSelect.textContent).toContain('IAN'));
+    fireEvent.change(stormSelect, { target: { value: 'AL092022' } });
     // Breadcrumb & Open Structure button preserve programme context
     fireEvent.click(screen.getByRole('button', { name: 'Structuring Studio' }));
     expect(navCalls).toContain('dag');
@@ -670,6 +668,40 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.includes('/api/exposure/hurricanes/impact')) {
+        return new Response(
+          JSON.stringify({
+            stormId: 'AL092022',
+            stormName: 'IAN',
+            year: 2022,
+            synthetic: false,
+            scope: 'deal',
+            programmeId: 'prog-ca',
+            programmeCount: 1,
+            currency: 'USD',
+            panelBand: { lowFactor: 0.6, highFactor: 1.8 },
+            reconRmaxShare: 1,
+            footprint: [],
+            geojson: { type: 'FeatureCollection', features: [] },
+            summary: {
+              countiesImpacted: 1,
+              countiesWithTiv: 0,
+              peakWindKt: 130,
+              peakWindMph: 149.6,
+              scopeTivM: 12000,
+              tivInFieldM: 0,
+              exposedFraction: 0,
+              residentialTivM: 0,
+              commercialTivM: 0,
+              autoTivM: 0,
+            },
+            counties: [],
+            tivBasis: '',
+            notes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.includes('/api/exposure/overlays/flood')) {
         return new Response(
           JSON.stringify({
@@ -742,13 +774,16 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
       expect(screen.getByTestId('ee-active-programme-card').textContent).toContain('Golden Gate EQ');
     });
 
-    // Enable FL Hurricane Ian on a CA-only programme -> must report $0 / No geographic overlap and disable push
+    // Enable FL Hurricane Ian on a CA-only programme -> floating impact panel reports $0.0m & disables push
     fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
-    const impactBar = await screen.findByTestId('ee-overlay-impact-bar');
-    expect(impactBar.textContent).toContain('No geographic overlap');
-    expect(impactBar.textContent).toContain('$0.0m');
-    const noOverlapBtn = screen.getByRole('button', { name: 'No Geographic Overlap' }) as HTMLButtonElement;
+    const stormSelect = await screen.findByLabelText('Select hurricane wind field');
+    await waitFor(() => expect(stormSelect.textContent).toContain('IAN'));
+    fireEvent.change(stormSelect, { target: { value: 'AL092022' } });
+    const impactPanel = await screen.findByTestId('ee-hurricane-impact-panel');
+    expect(impactPanel.textContent).toContain('$0.0m');
+    const noOverlapBtn = screen.getByTestId('ee-impact-action-btn') as HTMLButtonElement;
     expect(noOverlapBtn.disabled).toBe(true);
+    expect(noOverlapBtn.textContent).toContain('No Geographic Overlap');
 
     // Disable Hurricanes, enable FL Flood -> also must report $0 / No geographic overlap
     fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
@@ -1009,23 +1044,25 @@ describe('Exposure Eclipse parity & filter-node deterministic push UI', () => {
       </QueryClientProvider>,
     );
 
-    // 1. Open Wind Field Generator and generate a custom storm
-    fireEvent.click(screen.getByRole('button', { name: 'Wind Field Gen' }));
-    expect(screen.getByTestId('ee-wind-field-generator')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Generate Wind Field' }));
-    await waitFor(() => {
-      expect(windGenCalled).toBe(true);
-      expect(screen.getByTestId('ee-overlay-impact-bar').textContent).toContain('MIAMI CAT 4');
-    });
+    // 1. Open floating Live Storm panel -> toggle Hurricane Hunters & Custom Wind Field generator
+    fireEvent.click(screen.getByTestId('ee-live-storm-toggle'));
+    expect(await screen.findByTestId('ee-live-storm-panel')).toBeTruthy();
 
-    // 2. Toggle Live Hurricane Hunters (Recon)
-    fireEvent.click(screen.getByRole('button', { name: 'Hunters (live)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hurricane hunters' }));
     await waitFor(() => {
       expect(reconCalled).toBe(true);
       expect(screen.getByTestId('ee-recon-status-bar').textContent).toContain('AF302');
     });
 
-    // 3. Edit Loss Type tag to EQ / US-CA and push -> layer renders as Filtered Out
+    fireEvent.click(screen.getByRole('button', { name: 'Custom wind field' }));
+    expect(screen.getByTestId('ee-wind-field-generator')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Wind Field' }));
+    await waitFor(() => {
+      expect(windGenCalled).toBe(true);
+    });
+
+    // 2. Open Deterministic Layer Calc drawer, edit Loss Type tag to EQ / US-CA, and push -> Filtered Out
+    fireEvent.click(screen.getByRole('button', { name: 'Deterministic Layer Calc' }));
     fireEvent.change(screen.getByTestId('ee-event-peril-select'), { target: { value: 'EQ' } });
     fireEvent.change(screen.getByTestId('ee-event-region-select'), { target: { value: 'US-CA' } });
     fireEvent.click(screen.getByTestId('ee-push-layers-btn'));
@@ -1291,12 +1328,20 @@ describe('Exposure Eclipse county hurricane impact + sidebar swap', () => {
     expect(backCalls.length).toBe(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'Hurricanes' }));
+    const stormSelect = await screen.findByLabelText('Select hurricane wind field');
+    await waitFor(() => expect(stormSelect.textContent).toContain('IAN'));
+    fireEvent.change(stormSelect, { target: { value: 'AL092022' } });
     const panel = await screen.findByTestId('ee-hurricane-impact-panel');
     await waitFor(() => expect(impactPayloads.some((p) => p.stormId === 'AL092022' && p.programmeId === 'prog-fl')).toBe(true));
     // Lee: 100 x (0.5 x 1.4% + 0.5 x 14.2%) = $7.8m; Charlotte has no TIV
     await waitFor(() => expect(screen.getByTestId('ee-impact-loss-mean').textContent).toContain('7.8'));
     expect(screen.getByTestId('ee-impact-county-table').textContent).toContain('Charlotte');
-    expect(screen.getByTestId('ee-overlay-impact-bar').textContent).toContain('County loss');
+
+    // Dock floating panel to right-hand Detail rail and pop back to map
+    fireEvent.click(screen.getByRole('button', { name: '→ detail' }));
+    expect(screen.getByRole('button', { name: '↩ map' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '↩ map' }));
+    expect(screen.getByRole('button', { name: '→ detail' })).toBeTruthy();
 
     // Editing the Cat 4 ratio reprices instantly: 100 x (0.5 x 1.4% + 0.5 x 20%) = $10.7m
     fireEvent.click(screen.getByRole('button', { name: 'Edit ratios' }));

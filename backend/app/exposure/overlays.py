@@ -572,7 +572,7 @@ def list_hurricane_tracks(
             continue
 
         matched_total += 1
-        if len(storms_out) >= max(1, min(limit, 250)):
+        if len(storms_out) >= max(1, min(limit, 500)):
             continue
 
         affected_states = sorted(

@@ -69,20 +69,34 @@ const RECON_AIRCRAFT_SRC = 'ee-recon-aircraft';
 const RECON_VORTEX_SRC = 'ee-recon-vortex';
 const IMPACT_CONE_SRC = 'ee-hurricane-impact-cone';
 const IMPACT_COUNTY_SRC = 'ee-hurricane-impact-counties';
+const HURR_MULTI_SRC = 'ee-hurricanes-multi';
+const HURR_MULTI_PTS_SRC = 'ee-hurricanes-multi-pts';
 
 export interface HurricaneImpactOverlay {
   geojson: GeoJSON.FeatureCollection;
   counties: { geoid: string; name: string; state: string; lat: number; lon: number; category: number; tivM: number; lossMeanM: number }[];
 }
 
+// PerilVista (ExposureEclipse) NHC Saffir-Simpson colour scale
 export const SAFFIR_SIMPSON_COLORS: Record<number, string> = {
   [-1]: '#94a3b8',
-  0: '#38bdf8',
+  0: '#06b6d4',
   1: '#facc15',
   2: '#fb923c',
-  3: '#f97316',
-  4: '#ef4444',
-  5: '#991b1b',
+  3: '#ef4444',
+  4: '#b91c1c',
+  5: '#c026d3',
+};
+
+export const SAFFIR_SIMPSON_LABEL: Record<number, string> = {
+  [-2]: 'No landfall',
+  [-1]: 'Tropical Depression',
+  0: 'Tropical Storm',
+  1: 'Cat 1',
+  2: 'Cat 2',
+  3: 'Cat 3',
+  4: 'Cat 4',
+  5: 'Cat 5',
 };
 
 export interface ExposureMapPoint {
@@ -210,6 +224,9 @@ interface ExposureMapProps {
   grainOverride?: 'auto' | 'state' | 'county';
   isIndustryMode?: boolean;
   hurricaneStorm?: HurricaneOverlayStorm | null;
+  hurricaneTracks?: HurricaneOverlayStorm[];
+  activeHurricaneStormId?: string | null;
+  onSelectHurricaneStorm?: (stormId: string) => void;
   hazardOverlay?: HazardOverlayData | null;
   wildfireGeoJson?: GeoJSON.FeatureCollection | null;
   floodGeoJson?: GeoJSON.FeatureCollection | null;
@@ -343,6 +360,9 @@ export function ExposureMap({
   grainOverride = 'auto',
   isIndustryMode = false,
   hurricaneStorm = null,
+  hurricaneTracks = [],
+  activeHurricaneStormId = null,
+  onSelectHurricaneStorm,
   hazardOverlay = null,
   wildfireGeoJson = null,
   floodGeoJson = null,
@@ -354,8 +374,22 @@ export function ExposureMap({
   const [mapReady, setMapReady] = useState(false);
   const [zoomGrain, setZoomGrain] = useState<Grain>('state');
   const [hover, setHover] = useState<HoverInfo | null>(null);
+  const [hoveredTrack, setHoveredTrack] = useState<{
+    stormId: string;
+    name: string;
+    year: number;
+    landfallCategory: number;
+    landfallState: string;
+    peakWindKt: number;
+    windKt: number;
+    cat: number;
+    x: number;
+    y: number;
+  } | null>(null);
   const onSelectRef = useRef(onSelectGeo);
   onSelectRef.current = onSelectGeo;
+  const onSelectStormRef = useRef(onSelectHurricaneStorm);
+  onSelectStormRef.current = onSelectHurricaneStorm;
   const hasToken = TOKEN.length > 0;
 
   const grain: Grain = grainOverride === 'auto' ? zoomGrain : grainOverride;
@@ -829,18 +863,18 @@ export function ExposureMap({
         },
       });
 
-      // Exposure Eclipse wind-field cone: asymmetric R64 annulus + Rmax eyewall, colored by wind
-      const sshwsColor: mapboxgl.Expression = [
-        'interpolate',
-        ['linear'],
+      // Exposure Eclipse / PerilVista wind-field cone: asymmetric R64 annulus + Rmax eyewall,
+      // rendered underneath county-line so county outlines remain crisp on top of the wind field.
+      const coneStepColor: mapboxgl.Expression = [
+        'step',
         ['coalesce', ['get', 'windKt'], 0],
-        34, SAFFIR_SIMPSON_COLORS[0],
-        64, SAFFIR_SIMPSON_COLORS[1],
-        83, SAFFIR_SIMPSON_COLORS[2],
-        96, SAFFIR_SIMPSON_COLORS[3],
-        113, SAFFIR_SIMPSON_COLORS[4],
-        137, SAFFIR_SIMPSON_COLORS[5],
+        '#fde047',
+        83, '#fb923c',
+        96, '#ea580c',
+        113, '#b91c1c',
+        137, '#581c87',
       ];
+      const belowCountyLine = map.getLayer(COUNTY_LINE) ? COUNTY_LINE : `${HURR_TRACK_SRC}-line`;
       map.addSource(IMPACT_CONE_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
       map.addLayer(
         {
@@ -848,9 +882,9 @@ export function ExposureMap({
           type: 'fill',
           source: IMPACT_CONE_SRC,
           filter: ['==', ['get', 'layer'], 'r64'],
-          paint: { 'fill-color': sshwsColor, 'fill-opacity': 0.2 },
+          paint: { 'fill-color': coneStepColor, 'fill-opacity': 0.22, 'fill-outline-color': 'rgba(0,0,0,0)' },
         },
-        `${HURR_TRACK_SRC}-line`,
+        belowCountyLine,
       );
       map.addLayer(
         {
@@ -858,10 +892,75 @@ export function ExposureMap({
           type: 'fill',
           source: IMPACT_CONE_SRC,
           filter: ['==', ['get', 'layer'], 'rmax'],
-          paint: { 'fill-color': sshwsColor, 'fill-opacity': 0.5 },
+          paint: { 'fill-color': coneStepColor, 'fill-opacity': 0.55, 'fill-outline-color': 'rgba(0,0,0,0)' },
         },
-        `${HURR_TRACK_SRC}-line`,
+        belowCountyLine,
       );
+
+      // PerilVista multi-track historical HURDAT2 layer (all matching storms rendered per-segment by SSHWS)
+      const trackCatStops: (string | number)[] = [
+        SAFFIR_SIMPSON_COLORS[-1],
+        0, SAFFIR_SIMPSON_COLORS[0],
+        1, SAFFIR_SIMPSON_COLORS[1],
+        2, SAFFIR_SIMPSON_COLORS[2],
+        3, SAFFIR_SIMPSON_COLORS[3],
+        4, SAFFIR_SIMPSON_COLORS[4],
+        5, SAFFIR_SIMPSON_COLORS[5],
+      ];
+      map.addSource(HURR_MULTI_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addSource(HURR_MULTI_PTS_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({
+        id: `${HURR_MULTI_SRC}-line`,
+        type: 'line',
+        source: HURR_MULTI_SRC,
+        paint: {
+          'line-color': ['step', ['coalesce', ['get', 'cat'], -1], ...trackCatStops] as unknown as mapboxgl.Expression,
+          'line-width': ['interpolate', ['linear'], ['coalesce', ['get', 'cat'], -1], -1, 1.2, 0, 1.5, 1, 2.0, 2, 2.5, 3, 3.0, 4, 3.5, 5, 4.0],
+          'line-opacity': 0.92,
+        },
+      });
+      map.addLayer({
+        id: `${HURR_MULTI_PTS_SRC}-pts`,
+        type: 'circle',
+        source: HURR_MULTI_PTS_SRC,
+        paint: {
+          'circle-radius': 4.5,
+          'circle-color': '#ffffff',
+          'circle-stroke-color': ['step', ['coalesce', ['get', 'cat'], -1], ...trackCatStops] as unknown as mapboxgl.Expression,
+          'circle-stroke-width': 2,
+        },
+      });
+
+      map.on('mousemove', `${HURR_MULTI_SRC}-line`, (e) => {
+        const props = e.features?.[0]?.properties as Record<string, unknown> | undefined;
+        if (!props) {
+          setHoveredTrack(null);
+          return;
+        }
+        map.getCanvas().style.cursor = 'pointer';
+        setHoveredTrack({
+          stormId: String(props.stormId ?? ''),
+          name: String(props.name ?? ''),
+          year: Number(props.year ?? 0),
+          landfallCategory: Number(props.landfallCategory ?? -1),
+          landfallState: String(props.landfallState ?? ''),
+          peakWindKt: Number(props.peakWindKt ?? 0),
+          windKt: Number(props.windKt ?? 0),
+          cat: Number(props.cat ?? -1),
+          x: e.point.x,
+          y: e.point.y,
+        });
+      });
+      map.on('mouseleave', `${HURR_MULTI_SRC}-line`, () => {
+        setHoveredTrack(null);
+        map.getCanvas().style.cursor = '';
+      });
+      map.on('click', `${HURR_MULTI_SRC}-line`, (e) => {
+        const sid = e.features?.[0]?.properties?.stormId;
+        if (sid && onSelectStormRef.current) {
+          onSelectStormRef.current(String(sid));
+        }
+      });
       map.addSource(IMPACT_COUNTY_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
       map.addLayer({
         id: `${IMPACT_COUNTY_SRC}-pts`,
@@ -1138,26 +1237,86 @@ export function ExposureMap({
       countySrc?.setData({ type: 'FeatureCollection', features: [] });
     }
 
+    const multiSrc = map.getSource(HURR_MULTI_SRC) as mapboxgl.GeoJSONSource | undefined;
+    const multiPtsSrc = map.getSource(HURR_MULTI_PTS_SRC) as mapboxgl.GeoJSONSource | undefined;
+    if (hurricaneTracks.length > 0) {
+      const segs: GeoJSON.Feature[] = [];
+      const landfalls: GeoJSON.Feature[] = [];
+      for (const s of hurricaneTracks) {
+        for (let i = 0; i < s.track.length - 1; i++) {
+          const a = s.track[i]!;
+          const b = s.track[i + 1]!;
+          segs.push({
+            type: 'Feature',
+            properties: {
+              stormId: s.stormId,
+              name: s.name,
+              year: s.year,
+              landfallCategory: s.landfallCategory,
+              landfallState: s.landfallState,
+              peakWindKt: s.peakWindKt,
+              windKt: Math.max(a.windKt, b.windKt),
+              cat: Math.max(a.category, b.category),
+            },
+            geometry: { type: 'LineString', coordinates: [[a.lon, a.lat], [b.lon, b.lat]] },
+          });
+        }
+        for (const pt of s.track) {
+          if (pt.isLandfall) {
+            landfalls.push({
+              type: 'Feature',
+              properties: { stormId: s.stormId, cat: pt.category },
+              geometry: { type: 'Point', coordinates: [pt.lon, pt.lat] },
+            });
+          }
+        }
+      }
+      multiSrc?.setData({ type: 'FeatureCollection', features: segs });
+      multiPtsSrc?.setData({ type: 'FeatureCollection', features: landfalls });
+
+      // PerilVista spotlight: dim non-selected storms to 0.04 opacity when one is clicked
+      if (map.getLayer(`${HURR_MULTI_SRC}-line`)) {
+        if (activeHurricaneStormId) {
+          const opExpr = ['case', ['==', ['get', 'stormId'], activeHurricaneStormId], 0.65, 0.04] as unknown as mapboxgl.Expression;
+          map.setPaintProperty(`${HURR_MULTI_SRC}-line`, 'line-opacity', opExpr);
+          map.setPaintProperty(`${HURR_MULTI_PTS_SRC}-pts`, 'circle-opacity', opExpr);
+          map.setPaintProperty(`${HURR_MULTI_PTS_SRC}-pts`, 'circle-stroke-opacity', opExpr);
+        } else {
+          map.setPaintProperty(`${HURR_MULTI_SRC}-line`, 'line-opacity', 0.92);
+          map.setPaintProperty(`${HURR_MULTI_PTS_SRC}-pts`, 'circle-opacity', 1);
+          map.setPaintProperty(`${HURR_MULTI_PTS_SRC}-pts`, 'circle-stroke-opacity', 1);
+        }
+      }
+    } else {
+      multiSrc?.setData({ type: 'FeatureCollection', features: [] });
+      multiPtsSrc?.setData({ type: 'FeatureCollection', features: [] });
+    }
+
     if (hurricaneStorm) {
       swathSrc?.setData(hurricaneImpact ? { type: 'FeatureCollection', features: [] } : hurricaneStorm.windSwaths);
-      const lineFeature: GeoJSON.Feature = {
-        type: 'Feature',
-        properties: { stormId: hurricaneStorm.stormId, name: hurricaneStorm.name },
-        geometry: {
-          type: 'LineString',
-          coordinates: hurricaneStorm.track.map((pt) => [pt.lon, pt.lat]),
-        },
-      };
-      const ptFeatures: GeoJSON.Feature[] = hurricaneStorm.track.map((pt) => ({
-        type: 'Feature',
-        properties: {
-          windKt: pt.windKt,
-          category: pt.category,
-          color: SAFFIR_SIMPSON_COLORS[pt.category] ?? '#94a3b8',
-        },
-        geometry: { type: 'Point', coordinates: [pt.lon, pt.lat] },
-      }));
-      trackSrc?.setData({ type: 'FeatureCollection', features: [lineFeature, ...ptFeatures] });
+      const showSingleTrack = hurricaneStorm.synthetic || hurricaneTracks.length === 0;
+      if (showSingleTrack) {
+        const lineFeature: GeoJSON.Feature = {
+          type: 'Feature',
+          properties: { stormId: hurricaneStorm.stormId, name: hurricaneStorm.name },
+          geometry: {
+            type: 'LineString',
+            coordinates: hurricaneStorm.track.map((pt) => [pt.lon, pt.lat]),
+          },
+        };
+        const ptFeatures: GeoJSON.Feature[] = hurricaneStorm.track.map((pt) => ({
+          type: 'Feature',
+          properties: {
+            windKt: pt.windKt,
+            category: pt.category,
+            color: SAFFIR_SIMPSON_COLORS[pt.category] ?? '#94a3b8',
+          },
+          geometry: { type: 'Point', coordinates: [pt.lon, pt.lat] },
+        }));
+        trackSrc?.setData({ type: 'FeatureCollection', features: [lineFeature, ...ptFeatures] });
+      } else {
+        trackSrc?.setData({ type: 'FeatureCollection', features: [] });
+      }
     } else {
       swathSrc?.setData({ type: 'FeatureCollection', features: [] });
       trackSrc?.setData({ type: 'FeatureCollection', features: [] });
@@ -1230,7 +1389,7 @@ export function ExposureMap({
       reconAcSrc?.setData(empty);
       reconVortexSrc?.setData(empty);
     }
-  }, [mapReady, hurricaneStorm, hurricaneImpact, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
+  }, [mapReady, hurricaneStorm, hurricaneTracks, activeHurricaneStormId, hurricaneImpact, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
 
   const pointsSignature = useMemo(
     () =>
@@ -1474,6 +1633,47 @@ export function ExposureMap({
                   <strong>{hover.feature.perils.join(', ')}</strong>
                 </>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* PerilVista Hurricane Track Hover Tooltip */}
+        {hoveredTrack && (
+          <div
+            style={{
+              position: 'absolute',
+              left: Math.min(hoveredTrack.x + 14, 900),
+              top: Math.min(hoveredTrack.y + 14, 620),
+              pointerEvents: 'none',
+              zIndex: 8,
+              background: 'rgba(255, 255, 255, 0.97)',
+              border: '1px solid #cbd5e1',
+              borderRadius: 6,
+              padding: '7px 10px',
+              boxShadow: '0 4px 12px rgba(15, 23, 42, 0.14)',
+              color: '#0f172a',
+              fontSize: 11.5,
+              minWidth: 195,
+            }}
+          >
+            <div style={{ fontWeight: 700 }}>
+              {hoveredTrack.name} ({hoveredTrack.year})
+            </div>
+            <div style={{ color: '#64748b', fontSize: 10.5, marginTop: 1 }}>
+              Landfall: {SAFFIR_SIMPSON_LABEL[hoveredTrack.landfallCategory] ?? '—'}
+              {hoveredTrack.landfallState ? ` · ${hoveredTrack.landfallState}` : ''}
+            </div>
+            <div style={{ borderTop: '1px solid #e2e8f0', margin: '5px 0 4px' }} />
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4, fontSize: 11 }}>
+              <span style={{ color: '#475569' }}>Peak wind</span>
+              <strong>{hoveredTrack.peakWindKt} kt</strong>
+              <span style={{ color: '#475569' }}>Segment wind</span>
+              <strong>
+                {hoveredTrack.windKt} kt — {SAFFIR_SIMPSON_LABEL[hoveredTrack.cat] ?? '—'}
+              </strong>
+            </div>
+            <div style={{ fontSize: 10, color: '#2563eb', marginTop: 4, fontWeight: 600 }}>
+              Click track for county wind-field impact
             </div>
           </div>
         )}

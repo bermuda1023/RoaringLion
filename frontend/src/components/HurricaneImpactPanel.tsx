@@ -108,6 +108,10 @@ export function HurricaneImpactPanel({
   onExport,
   isLoading,
   error,
+  floating = false,
+  onDockToDetail,
+  onPopToMap,
+  onClose,
 }: {
   data: HurricaneImpactResponse | undefined;
   rows: PricedCounty[];
@@ -123,15 +127,43 @@ export function HurricaneImpactPanel({
   onExport: () => void;
   isLoading: boolean;
   error: string | null;
+  floating?: boolean;
+  onDockToDetail?: () => void;
+  onPopToMap?: () => void;
+  onClose?: () => void;
 }) {
   const [showAssumptions, setShowAssumptions] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
+  const floatingBox: React.CSSProperties | undefined = floating
+    ? {
+        position: 'absolute',
+        bottom: 12,
+        left: 12,
+        width: 356,
+        maxHeight: '62%',
+        zIndex: 7,
+        background: 'rgba(255,255,255,0.98)',
+        border: '1px solid var(--ee-ink-300)',
+        borderRadius: 8,
+        boxShadow: '0 10px 24px rgba(15,23,42,0.14)',
+        overflowY: 'auto',
+      }
+    : undefined;
+
   if (isLoading && !data) {
-    return <div className="ee-card" style={{ fontSize: 12, color: 'var(--ee-ink-500)' }}>Computing county wind field…</div>;
+    return (
+      <div className="ee-card" style={{ ...floatingBox, fontSize: 12, color: 'var(--ee-ink-500)' }}>
+        Computing county wind field…
+      </div>
+    );
   }
   if (error) {
-    return <div className="ee-card" style={{ fontSize: 12, color: 'var(--ee-error-700)' }}>Impact lookup failed: {error}</div>;
+    return (
+      <div className="ee-card" style={{ ...floatingBox, fontSize: 12, color: 'var(--ee-error-700)' }}>
+        Impact lookup failed: {error}
+      </div>
+    );
   }
   if (!data) return null;
 
@@ -140,7 +172,11 @@ export function HurricaneImpactPanel({
   const rangeLabel = damageModel === 'pcs' ? 'PCS holdout range' : 'Loss band ±1 SD';
 
   return (
-    <div className="ee-card" data-testid="ee-hurricane-impact-panel" style={{ display: 'grid', gap: 8 }}>
+    <div
+      className="ee-card"
+      data-testid="ee-hurricane-impact-panel"
+      style={{ ...floatingBox, display: 'grid', gap: 8 }}
+    >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
         <div>
           <div className="ee-section-label" style={{ margin: 0 }}>
@@ -150,9 +186,43 @@ export function HurricaneImpactPanel({
             {data.stormName} ({data.year}){data.synthetic ? ' · custom' : ''}
           </div>
         </div>
-        <button type="button" className="ee-btn" style={{ fontSize: 10.5, padding: '2px 7px' }} onClick={onExport}>
-          ↓ CSV
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {floating && onDockToDetail && (
+            <button
+              type="button"
+              className="ee-btn"
+              style={{ fontSize: 10.5, padding: '2px 6px' }}
+              onClick={onDockToDetail}
+              title="Move to right-hand Detail rail"
+            >
+              → detail
+            </button>
+          )}
+          {!floating && onPopToMap && (
+            <button
+              type="button"
+              className="ee-btn"
+              style={{ fontSize: 10.5, padding: '2px 6px' }}
+              onClick={onPopToMap}
+              title="Float back over map"
+            >
+              ↩ map
+            </button>
+          )}
+          <button type="button" className="ee-btn" style={{ fontSize: 10.5, padding: '2px 7px' }} onClick={onExport}>
+            ↓ CSV
+          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close impact panel"
+              style={{ all: 'unset', cursor: 'pointer', color: 'var(--ee-ink-500)', fontWeight: 700, padding: '0 4px', fontSize: 13 }}
+            >
+              ✕
+            </button>
+          )}
+        </div>
       </div>
 
       <div

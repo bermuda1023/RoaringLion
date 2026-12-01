@@ -196,7 +196,8 @@ def create_exposure_router(
         landfall_only: bool = Query(default=True, alias="landfallOnly"),
         landfall_states: str | None = Query(default=None, alias="landfallStates"),
         search: str | None = Query(default=None),
-        limit: int = Query(default=60, ge=1, le=250),
+        limit: int = Query(default=150, ge=1, le=500),
+        include_swaths: bool = Query(default=True, alias="includeSwaths"),
         refresh: bool = Query(default=False),
     ) -> dict:
         if year_max < year_min:
@@ -214,8 +215,35 @@ def create_exposure_router(
             landfall_states=states,
             search=search,
             limit=limit,
+            include_swaths=include_swaths,
             force_refresh=refresh,
         )
+
+    @router.get("/api/exposure/overlays/live-storms")
+    def get_live_storms_list() -> dict:
+        """PerilVista-compatible live + replay storm picker list."""
+        from app.exposure.recon import fetch_active_nhc_storms
+
+        active = fetch_active_nhc_storms()
+        replay = [
+            {"stormId": "AL142024", "name": "MILTON", "year": 2024, "classification": "HU", "intensityKt": 155, "landfallState": "FL", "landfallCategory": 3, "isLive": False, "label": "Milton (2024 · Cat 3 FL)"},
+            {"stormId": "AL092024", "name": "HELENE", "year": 2024, "classification": "HU", "intensityKt": 120, "landfallState": "FL", "landfallCategory": 4, "isLive": False, "label": "Helene (2024 · Cat 4 FL)"},
+            {"stormId": "AL092022", "name": "IAN", "year": 2022, "classification": "HU", "intensityKt": 140, "landfallState": "FL", "landfallCategory": 4, "isLive": False, "label": "Ian (2022 · Cat 4 FL)"},
+            {"stormId": "AL092021", "name": "IDA", "year": 2021, "classification": "HU", "intensityKt": 130, "landfallState": "LA", "landfallCategory": 4, "isLive": False, "label": "Ida (2021 · Cat 4 LA)"},
+            {"stormId": "AL132020", "name": "LAURA", "year": 2020, "classification": "HU", "intensityKt": 130, "landfallState": "LA", "landfallCategory": 4, "isLive": False, "label": "Laura (2020 · Cat 4 LA)"},
+            {"stormId": "AL142018", "name": "MICHAEL", "year": 2018, "classification": "HU", "intensityKt": 140, "landfallState": "FL", "landfallCategory": 5, "isLive": False, "label": "Michael (2018 · Cat 5 FL)"},
+            {"stormId": "AL112017", "name": "IRMA", "year": 2017, "classification": "HU", "intensityKt": 155, "landfallState": "FL", "landfallCategory": 4, "isLive": False, "label": "Irma (2017 · Cat 4 FL)"},
+            {"stormId": "AL092017", "name": "HARVEY", "year": 2017, "classification": "HU", "intensityKt": 115, "landfallState": "TX", "landfallCategory": 4, "isLive": False, "label": "Harvey (2017 · Cat 4 TX)"},
+            {"stormId": "AL182012", "name": "SANDY", "year": 2012, "classification": "EX", "intensityKt": 100, "landfallState": "NJ", "landfallCategory": 1, "isLive": False, "label": "Sandy (2012 · Cat 1 NJ)"},
+            {"stormId": "AL122005", "name": "KATRINA", "year": 2005, "classification": "HU", "intensityKt": 150, "landfallState": "LA", "landfallCategory": 3, "isLive": False, "label": "Katrina (2005 · Cat 3 LA)"},
+            {"stormId": "AL041992", "name": "ANDREW", "year": 1992, "classification": "HU", "intensityKt": 150, "landfallState": "FL", "landfallCategory": 5, "isLive": False, "label": "Andrew (1992 · Cat 5 FL)"},
+        ]
+        return {
+            "active": active,
+            "replay": replay,
+            "hasActive": len(active) > 0,
+            "note": None if active else "No active Atlantic storms right now.",
+        }
 
     @router.get("/api/exposure/overlays/hurricanes/{storm_id}/wind-field")
     def get_hurricane_wind_field(
