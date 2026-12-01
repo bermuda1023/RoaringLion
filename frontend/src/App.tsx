@@ -66,7 +66,7 @@ const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: st
 const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   cms: { title: 'Contract Management', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, and renewal history' },
   submissions: { title: 'Submission Intake', subtitle: 'Drop-in, Email, and Watched Folder intake — draft review before writing to CMS' },
-  exposure: { title: 'Exposure & Impact', subtitle: 'Embedded Exposure Eclipse maps, TIV analytics, cat-model EDM linkage, and deterministic layer payouts' },
+  exposure: { title: 'Exposure & Impact', subtitle: 'Maps, TIV analytics, HURDAT2 & parametric wind fields, live recon hunters, and deal/book stress testing' },
   dag: { title: 'Structuring Studio', subtitle: 'Build layer structures and review loss statistics' },
   deterministic: { title: 'Deterministic Scenarios', subtitle: 'Recovery and erosion statements for named events' },
   portfolio: { title: 'Portfolio Returns', subtitle: 'Live EP curves, return-period analytics, timeline comparisons, and capital allocation' },
@@ -175,25 +175,6 @@ export function App() {
   const page = PAGE_INFO[tab];
   const apiUp = healthQ.isSuccess;
 
-  // Full left-sidebar swap on the Exposure tab: Exposure Eclipse owns the full
-  // viewport with its own left rail, navy header, breadcrumb trail, and clean
-  // return path back to RoaringLion.
-  if (tab === 'exposure') {
-    return (
-      <ExposureEclipseWorkbench
-        programmes={programmesQ.data ?? []}
-        selectedProgId={selectedProgId}
-        onSelectProgramme={setSelectedProgId}
-        onNavigateTab={(next) => setTab(next)}
-        onOpenStructure={(id) => {
-          setSelectedProgId(id);
-          setTab('dag');
-        }}
-        onExitToRoaringLion={() => setTab('dag')}
-      />
-    );
-  }
-
   const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'dag', 'exposure'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
 
@@ -201,9 +182,9 @@ export function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">RL</div>
+          <div className="brand-mark">K</div>
           <div>
-            <div className="brand-name">RoaringLion</div>
+            <div className="brand-name">Kraken</div>
             <div className="brand-sub">Catastrophe reinsurance desk</div>
           </div>
         </div>
@@ -274,6 +255,19 @@ export function App() {
             FastAPI + Rust backend via the root <code>Dockerfile</code> (e.g. Render/Railway/Fly.io) and set{' '}
             <code>VITE_API_BASE_URL</code> in Vercel Project Settings, then redeploy.
           </div>
+        )}
+        {tab === 'exposure' && (
+          <ExposureEclipseWorkbench
+            embedded
+            programmes={programmesQ.data ?? []}
+            selectedProgId={selectedProgId}
+            onSelectProgramme={setSelectedProgId}
+            onNavigateTab={(next) => setTab(next)}
+            onOpenStructure={(id) => {
+              setSelectedProgId(id);
+              setTab('dag');
+            }}
+          />
         )}
         {tab === 'cms' && (
           <ContractManager

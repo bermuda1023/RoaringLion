@@ -1,0 +1,643 @@
+"""Portfolio-wide deterministic stress testing & historical hurricane backtesting engine.
+
+Runs any active/historical hurricane (HURDAT2 or custom Holland/Willoughby wind field),
+wildfire, flood, or scenario preset across every programme in the sliced RoaringLion
+book simultaneously:
+- Evaluates true per-county peak sustained wind (mph) via the Holland/Willoughby radial
+  profile along the storm track (cached per unique geography_id for speed).
+- Strictly enforces geographic overlap (zero overlap -> $0).
+- Evaluates each programme's Structuring Studio REGION_PERIL_FILTER DAG nodes so
+  layers behind non-matching filters receive $0 and are tagged `filteredOut: true`.
+- Separates ASSUMED treaties from EXTERNAL_RETRO / INTERNAL_CEDED hedges to report
+  Gross Assumed Loss, Retro Recoveries, and Net Book Loss.
+- Keeps ILW industry-index TIV strictly separate from client/portfolio TIV.
+- Produces full slice-and-dice loss-driver rollups by County, State/Region, Programme,
+  Cedent, Office, Status, and Structure.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import Field
+
+from app.exposure.catalog import (
+    SCENARIO_PRESETS,
+    ExposureGeoRow,
+    _effective_region_perils,
+    build_client_exposure_detail,
+    industry_index_tiv_m_for_ilw,
+)
+from app.exposure.damage_curves import lognormal_band, resolve_curve_set
+from app.exposure.hurdat2 import (
+    TrackPoint,
+    fetch_hurdat2_catalog,
+    max_wind_mph_at_point,
+    region_perils_for_states,
+    state_for_point,
+)
+from app.exposure.layer_calc import (
+    evaluate_layer_filter_routing,
+    layers_from_contract,
+    normalize_event_region_perils,
+    run_scenario,
+)
+from app.models.common import CamelModel
+from app.models.enums import is_hedge_direction
+from app.models.phase1 import ContractFull
+
+
+class CustomStormTrackPointIn(CamelModel):
+    lat: float
+    lon: float
+    wind_kt: int = Field(ge=0, le=200)
+    pressure_mb: int | None = None
+    record_id: str = ""
+    status: str = "HU"
+    datetime: str = ""
+
+
+class CustomStormInput(CamelModel):
+    storm_id: str = "CUSTOM-STORM"
+    name: str = "CUSTOM STORM"
+    year: int = 2027
+    landfall_state: str | None = None
+    peak_wind_kt: int | None = None
+    peak_wind_mph: float | None = None
+    rmax_nm: float | None = None
+    holland_b: float = 1.35
+    forward_speed_kt: float = 12.0
+    region_perils: list[str] = Field(default_factory=list)
+    affected_states: list[str] = Field(default_factory=list)
+    track: list[CustomStormTrackPointIn] = Field(default_factory=list)
+
+
+class PortfolioStressTestRequest(CamelModel):
+    # Portfolio slice-and-dice filters (matches /api/exposure/portfolio)
+    statuses: list[str] | None = None
+    perils: list[str] | None = None
+    regions: list[str] | None = None
+    offices: list[str] | None = None
+    cedents: list[str] | None = None
+    search: str | None = None
+
+    # Event definition
+    event_kind: Literal["HURRICANE", "WILDFIRE", "FLOOD", "PRESET", "CUSTOM"] = "HURRICANE"
+    event_name: str | None = None
+    storm_id: str | None = None
+    custom_storm: CustomStormInput | None = None
+    preset_id: str | None = None
+    wind_mph: float | None = Field(default=None, ge=0.0, le=250.0)
+    damage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    exposed_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    # Event loss-type tags (auto-inferred if omitted; user-editable for filter-node testing)
+    event_peril: str | None = None
+    event_regions: list[str] | None = None
+    event_region_perils: list[str] | None = None
+    curve_set_id: str | None = None
+
+
+def _filter_contracts(
+    contracts: list[ContractFull],
+    req: PortfolioStressTestRequest,
+) -> list[ContractFull]:
+    status_set = (
+        {s.strip().upper() for s in req.statuses if s.strip() and s.strip().upper() != "ALL"}
+        if req.statuses
+        else None
+    )
+    peril_set = {p.strip().upper() for p in req.perils if p.strip()} if req.perils else None
+    region_set = {r.strip().upper() for r in req.regions if r.strip()} if req.regions else None
+    office_set = {o.strip().upper() for o in req.offices if o.strip()} if req.offices else None
+    cedent_set = {c.strip().lower() for c in req.cedents if c.strip()} if req.cedents else None
+    search_l = (req.search or "").strip().lower()
+
+    out: list[ContractFull] = []
+    for c in contracts:
+        if status_set and c.status.value not in status_set:
+            continue
+        if office_set and c.office.upper() not in office_set:
+            continue
+        if cedent_set and c.cedent_name.lower() not in cedent_set:
+            continue
+        if (
+            search_l
+            and search_l not in c.cedent_name.lower()
+            and search_l not in c.programme_name.lower()
+            and search_l not in c.programme_id.lower()
+        ):
+            continue
+        if peril_set and not {p.value for p in c.perils}.intersection(peril_set):
+            continue
+        if region_set:
+            c_rps = _effective_region_perils(c)
+            c_regs = {
+                f"{rp.split('-')[0]}-{rp.split('-')[1]}" if len(rp.split("-")) >= 2 else rp
+                for rp in c_rps
+            }
+            if not any(any(cr == r or cr.startswith(r + "-") for r in region_set) for cr in c_regs):
+                continue
+        out.append(c)
+    return out
+
+
+def _state_code_for_geo(g: ExposureGeoRow) -> str:
+    if g.region.startswith("US-") and len(g.region) == 5:
+        return g.region[3:]
+    return g.region
+
+
+def _dedup_geos(geos: list[ExposureGeoRow]) -> list[ExposureGeoRow]:
+    by_gid: dict[str, ExposureGeoRow] = {}
+    for g in geos:
+        prev = by_gid.get(g.geography_id)
+        if prev is None or g.tiv_m > prev.tiv_m:
+            by_gid[g.geography_id] = g
+    return list(by_gid.values())
+
+
+def run_portfolio_stress_test(
+    req: PortfolioStressTestRequest,
+    contracts: list[ContractFull],
+    *,
+    linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic event stress test / backtest across every scoped programme in the book."""
+    curve, notes = resolve_curve_set(req.curve_set_id)
+    scoped_contracts = _filter_contracts(contracts, req)
+    by_id = {c.programme_id: c for c in contracts}
+    linked_map = linked_edm_by_prog or {}
+
+    # ── 1. Resolve event footprint (HURDAT2 / Custom Storm track / Preset / Wildfire / Flood) ──
+    track_pts: tuple[TrackPoint, ...] | None = None
+    rmax_override: float | None = None
+    holland_b = 1.35
+    fwd_speed_kt = 12.0
+    event_title = req.event_name or ""
+    inferred_peril: str | None = None
+    inferred_regions: list[str] = []
+    inferred_rps: list[str] = []
+    preset = None
+
+    if req.event_kind == "HURRICANE":
+        inferred_peril = "WS"
+        if req.custom_storm and req.custom_storm.track:
+            cs = req.custom_storm
+            track_pts = tuple(
+                TrackPoint(
+                    datetime_utc=p.datetime or "2027-09-15T12:00:00Z",
+                    record_id=p.record_id,
+                    status=p.status,
+                    lat=p.lat,
+                    lon=p.lon,
+                    wind_kt=p.wind_kt,
+                    pressure_mb=p.pressure_mb,
+                )
+                for p in cs.track
+            )
+            rmax_override = cs.rmax_nm
+            holland_b = cs.holland_b
+            fwd_speed_kt = cs.forward_speed_kt
+            event_title = event_title or f"Hurricane {cs.name} ({cs.year})"
+            states = list(cs.affected_states) or sorted(
+                {st for p in track_pts if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))}
+            )
+            inferred_rps = list(cs.region_perils) or region_perils_for_states(states)
+            inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
+        elif req.storm_id:
+            catalog, _, _ = fetch_hurdat2_catalog()
+            storm = next((s for s in catalog if s.storm_id.upper() == req.storm_id.upper()), None)
+            if storm is None:
+                raise KeyError(f"Unknown HURDAT2 storm '{req.storm_id}'")
+            track_pts = storm.track
+            event_title = event_title or f"Hurricane {storm.name} ({storm.year}) · Cat {max(0, storm.landfall_category)}"
+            states = sorted({st for p in storm.track if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))})
+            if storm.landfall_state and storm.landfall_state not in states:
+                states.insert(0, storm.landfall_state)
+            inferred_rps = region_perils_for_states(states)
+            inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
+        else:
+            # Default to Ian 2022 if no storm_id specified
+            catalog, _, _ = fetch_hurdat2_catalog()
+            storm = next((s for s in catalog if s.storm_id == "AL092022"), catalog[0])
+            track_pts = storm.track
+            event_title = event_title or f"Hurricane {storm.name} ({storm.year})"
+            states = sorted({st for p in storm.track if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))})
+            inferred_rps = region_perils_for_states(states)
+            inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
+    elif req.event_kind == "PRESET":
+        preset = next((p for p in SCENARIO_PRESETS if p.preset_id == req.preset_id), None) if req.preset_id else SCENARIO_PRESETS[0]
+        if preset is None:
+            raise KeyError(f"Unknown preset '{req.preset_id}'")
+        event_title = event_title or preset.name
+        inferred_peril = preset.peril
+        inferred_rps = list(preset.region_perils)
+        inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in preset.region_perils if "-" in rp})
+    elif req.event_kind == "WILDFIRE":
+        event_title = event_title or "Active Wildfire Footprint"
+        inferred_peril = "WF"
+        inferred_regions = list(req.event_regions or ["US-CA"])
+        inferred_rps = [f"{r}-WF" for r in inferred_regions]
+    elif req.event_kind == "FLOOD":
+        event_title = event_title or "Active Flood Alert Footprint"
+        inferred_peril = "FL"
+        inferred_regions = list(req.event_regions or ["US-FL", "US-TX"])
+        inferred_rps = [f"{r}-FL" for r in inferred_regions]
+    else:
+        event_title = event_title or "Custom Portfolio Stress Event"
+        inferred_peril = req.event_peril or "WS"
+        inferred_regions = list(req.event_regions or ["US-FL"])
+        inferred_rps = [f"{r}-{inferred_peril}" for r in inferred_regions]
+
+    ev_peril, ev_regions, ev_rps = normalize_event_region_perils(
+        event_peril=req.event_peril or inferred_peril,
+        event_regions=req.event_regions if req.event_regions is not None else inferred_regions,
+        event_region_perils=req.event_region_perils if req.event_region_perils is not None else (inferred_rps if req.event_regions is None and req.event_peril is None else None),
+    )
+
+    # Cache per-geography peak wind speed (mph) across the whole book
+    geo_wind_cache: dict[str, float] = {}
+
+    def _wind_mph_for_geo(g: ExposureGeoRow) -> float:
+        if g.geography_id in geo_wind_cache:
+            return geo_wind_cache[g.geography_id]
+        if track_pts is not None:
+            w = max_wind_mph_at_point(
+                g.lat,
+                g.lon,
+                track_pts,
+                rmax_override_nm=rmax_override,
+                holland_b=holland_b,
+                forward_speed_kt=fwd_speed_kt,
+            )
+        else:
+            w = 0.0
+        geo_wind_cache[g.geography_id] = w
+        return w
+
+    # Accumulators for book-level slice-and-dice
+    county_accum: dict[str, dict[str, Any]] = {}
+    state_accum: dict[str, dict[str, Any]] = {}
+    office_accum: dict[str, dict[str, Any]] = {}
+    cedent_accum: dict[str, dict[str, Any]] = {}
+    status_accum: dict[str, dict[str, Any]] = {}
+    structure_accum: dict[str, dict[str, Any]] = {}
+
+    programme_rows: list[dict[str, Any]] = []
+    total_book_tiv_m = 0.0
+    total_exposed_tiv_m = 0.0
+    total_gu_loss_m = 0.0
+    gross_ceded_loss_m = 0.0
+    retro_recovery_m = 0.0
+    programmes_impacted = 0
+    programmes_filtered_out = 0
+    programmes_no_overlap = 0
+    layers_attached_total = 0
+    layers_exhausted_total = 0
+    layers_filtered_out_total = 0
+
+    ev_region_set = set(ev_regions)
+    ev_rp_set = set(ev_rps)
+
+    for c in scoped_contracts:
+        prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
+        edm_ov, job_id = linked_map.get(c.programme_id, (None, None))
+        detail = build_client_exposure_detail(
+            c,
+            prior_contract=prior,
+            linked_edm_override=edm_ov,
+            linked_job_id=job_id,
+        )
+        layer_terms = layers_from_contract(c)
+        unique_geos = _dedup_geos(detail.geographies)
+        seg_total = sum(detail.segment_tiv_m.values()) or 1.0
+        seg_weights = {seg: val / seg_total for seg, val in detail.segment_tiv_m.items()}
+
+        has_ilw_layer = any(l.is_ilw for l in layer_terms)
+        is_pure_ilw = (
+            (bool(layer_terms) and all(l.is_ilw for l in layer_terms))
+            or (not layer_terms and (c.structure.value == "ILW" or c.instrument.value == "INDUSTRY_INDEX"))
+        )
+        total_book_tiv_m += detail.total_tiv_m
+
+        # Per-geography exposure & ground-up loss strictly respecting geographic overlap
+        geo_losses: list[tuple[ExposureGeoRow, float, float, float]] = []  # (geo, peak_wind_mph, exp_tiv_m, gu_loss_m)
+        prog_peak_wind = 0.0
+        for g in unique_geos:
+            if track_pts is not None:
+                w_mph = _wind_mph_for_geo(g)
+                if w_mph < 39.1:  # < 34 kt TS -> outside wind field
+                    continue
+                if w_mph > prog_peak_wind:
+                    prog_peak_wind = w_mph
+                # Blended damage ratio across client segments at this county's exact wind speed
+                dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
+                exp_tiv = g.tiv_m
+                gu_g = round(exp_tiv * dr_geo, 4)
+                geo_losses.append((g, w_mph, exp_tiv, gu_g))
+            else:
+                # Region / state match for preset, wildfire, flood, or custom events
+                g_reg = g.region.upper()
+                matches_region = (
+                    g_reg in ev_region_set
+                    or any(g_reg.startswith(r + "-") or r.startswith(g_reg + "-") for r in ev_region_set)
+                    or g.region_peril.upper() in ev_rp_set
+                )
+                if not matches_region:
+                    continue
+                frac = (
+                    req.exposed_fraction
+                    if req.exposed_fraction is not None
+                    else (preset.exposed_fraction if preset else (0.28 if req.event_kind == "WILDFIRE" else 0.25 if req.event_kind == "FLOOD" else 0.45))
+                )
+                exp_tiv = round(g.tiv_m * frac, 4)
+                if req.wind_mph is not None or (preset and preset.wind_mph is not None):
+                    w_mph = req.wind_mph if req.wind_mph is not None else float(preset.wind_mph or 0.0)
+                    prog_peak_wind = max(prog_peak_wind, w_mph)
+                    dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
+                else:
+                    w_mph = 0.0
+                    dr_geo = (
+                        req.damage_ratio
+                        if req.damage_ratio is not None
+                        else (preset.default_damage_ratio if preset else (0.045 if req.event_kind == "WILDFIRE" else 0.03 if req.event_kind == "FLOOD" else 0.04))
+                    )
+                gu_g = round(exp_tiv * dr_geo, 4)
+                geo_losses.append((g, w_mph, exp_tiv, gu_g))
+
+        prog_exp_tiv = round(sum(x[2] for x in geo_losses), 4)
+        prog_gu = round(sum(x[3] for x in geo_losses), 4)
+        has_overlap = prog_exp_tiv > 0
+
+        # Evaluate Structuring Studio filter nodes for this programme
+        filter_routing = evaluate_layer_filter_routing(
+            c,
+            event_peril=ev_peril,
+            event_regions=ev_regions,
+            event_region_perils=ev_rps,
+        )
+
+        # Evaluate layers (ILW layers strictly use regional industry loss, never client TIV)
+        ind_gu: float | None = None
+        if has_overlap and (is_pure_ilw or has_ilw_layer):
+            ind_tiv = industry_index_tiv_m_for_ilw(c)
+            eff_dr = (prog_gu / prog_exp_tiv) if prog_exp_tiv > 0 else 0.0
+            ind_gu = round(ind_tiv * min(1.0, prog_exp_tiv / max(detail.total_tiv_m, 1.0)) * eff_dr, 4)
+
+        sc_res = run_scenario(
+            layer_terms,
+            gross_loss=prog_gu if has_overlap else 0.0,
+            tiv=prog_exp_tiv,
+            label=event_title,
+            industry_gross_loss=ind_gu,
+            filter_routing=filter_routing,
+        )
+
+        ceded_m = sc_res.total_ceded
+        l_filtered = sum(1 for l in sc_res.layers if l.filtered_out)
+        l_attached = sum(1 for l in sc_res.layers if not l.filtered_out and l.loss_to_layer > 0)
+        l_exhausted = sum(1 for l in sc_res.layers if not l.filtered_out and l.exhausted)
+
+        if not has_overlap:
+            impact_status = "NO_OVERLAP"
+            programmes_no_overlap += 1
+        elif layer_terms and l_filtered == len(layer_terms):
+            impact_status = "FILTERED_OUT"
+            programmes_filtered_out += 1
+        elif l_exhausted > 0:
+            impact_status = "EXHAUSTED"
+            programmes_impacted += 1
+        elif ceded_m > 0:
+            impact_status = "ATTACHED"
+            programmes_impacted += 1
+        else:
+            impact_status = "CLEAN"
+
+        layers_attached_total += l_attached
+        layers_exhausted_total += l_exhausted
+        layers_filtered_out_total += l_filtered
+
+        is_hedge = is_hedge_direction(c.direction)
+        total_exposed_tiv_m += prog_exp_tiv
+        total_gu_loss_m += prog_gu
+        if is_hedge:
+            retro_recovery_m += ceded_m
+        else:
+            gross_ceded_loss_m += ceded_m
+
+        # Attribute programme's ceded loss back to contributing counties/states proportionally to county GU loss
+        top_county_name: str | None = None
+        if geo_losses:
+            geo_losses.sort(key=lambda x: -x[3])
+            top_county_name = geo_losses[0][0].name
+            signed_ceded = -ceded_m if is_hedge else ceded_m
+            for g, w_mph, exp_tiv, gu_g in geo_losses:
+                attr_ceded = (signed_ceded * (gu_g / prog_gu)) if prog_gu > 0 else 0.0
+                c_slot = county_accum.setdefault(
+                    g.geography_id,
+                    {
+                        "geographyId": g.geography_id,
+                        "name": g.name,
+                        "state": _state_code_for_geo(g),
+                        "region": g.region,
+                        "lat": g.lat,
+                        "lon": g.lon,
+                        "peakWindMph": 0.0,
+                        "exposedTivM": 0.0,
+                        "groundUpLossM": 0.0,
+                        "attributedCededLossM": 0.0,
+                        "programmeCount": 0,
+                        "cedents": set(),
+                    },
+                )
+                c_slot["peakWindMph"] = max(c_slot["peakWindMph"], w_mph)
+                c_slot["exposedTivM"] += exp_tiv
+                c_slot["groundUpLossM"] += gu_g
+                c_slot["attributedCededLossM"] += attr_ceded
+                c_slot["programmeCount"] += 1
+                c_slot["cedents"].add(c.cedent_name)
+
+                st_code = _state_code_for_geo(g)
+                s_slot = state_accum.setdefault(
+                    st_code,
+                    {
+                        "state": st_code,
+                        "region": g.region,
+                        "peakWindMph": 0.0,
+                        "exposedTivM": 0.0,
+                        "groundUpLossM": 0.0,
+                        "attributedCededLossM": 0.0,
+                        "counties": set(),
+                        "programmes": set(),
+                    },
+                )
+                s_slot["peakWindMph"] = max(s_slot["peakWindMph"], w_mph)
+                s_slot["exposedTivM"] += exp_tiv
+                s_slot["groundUpLossM"] += gu_g
+                s_slot["attributedCededLossM"] += attr_ceded
+                s_slot["counties"].add(g.geography_id)
+                s_slot["programmes"].add(c.programme_id)
+
+        # Slice-and-dice dimension accumulators
+        def _accum_dim(store: dict[str, dict[str, Any]], key: str) -> None:
+            slot = store.setdefault(
+                key,
+                {
+                    "key": key,
+                    "programmeCount": 0,
+                    "impactedCount": 0,
+                    "exposedTivM": 0.0,
+                    "groundUpLossM": 0.0,
+                    "grossCededLossM": 0.0,
+                    "retroRecoveryM": 0.0,
+                    "netBookLossM": 0.0,
+                },
+            )
+            slot["programmeCount"] += 1
+            if ceded_m > 0:
+                slot["impactedCount"] += 1
+            slot["exposedTivM"] += prog_exp_tiv
+            slot["groundUpLossM"] += prog_gu
+            if is_hedge:
+                slot["retroRecoveryM"] += ceded_m
+            else:
+                slot["grossCededLossM"] += ceded_m
+            slot["netBookLossM"] = max(0.0, slot["grossCededLossM"] - slot["retroRecoveryM"])
+
+        _accum_dim(office_accum, c.office.upper())
+        _accum_dim(cedent_accum, c.cedent_name)
+        _accum_dim(status_accum, c.status.value)
+        _accum_dim(structure_accum, c.structure.value)
+
+        programme_rows.append(
+            {
+                "programmeId": c.programme_id,
+                "cedentName": c.cedent_name,
+                "programmeName": c.programme_name,
+                "treatyYear": c.treaty_year,
+                "office": c.office,
+                "status": c.status.value,
+                "direction": c.direction.value,
+                "structure": c.structure.value,
+                "currency": c.currency,
+                "totalTivM": detail.total_tiv_m,
+                "exposedTivM": round(prog_exp_tiv, 2),
+                "peakWindMph": round(prog_peak_wind, 1),
+                "groundUpLossM": round(prog_gu, 2),
+                "cededLossM": round(ceded_m, 2),
+                "impactStatus": impact_status,
+                "layersTotal": len(sc_res.layers),
+                "layersAttached": l_attached,
+                "layersExhausted": l_exhausted,
+                "layersFilteredOut": l_filtered,
+                "topCounty": top_county_name,
+                "layers": [
+                    {
+                        "layerId": l.layer_id,
+                        "layerCode": l.layer_code,
+                        "layerType": l.layer_type,
+                        "name": l.name,
+                        "deductibleM": l.deductible,
+                        "limitM": l.limit,
+                        "share": l.share,
+                        "lossToLayerM": l.loss_to_layer,
+                        "cededLossM": l.ceded_loss,
+                        "exhausted": l.exhausted,
+                        "filteredOut": l.filtered_out,
+                        "filterReason": l.filter_reason,
+                    }
+                    for l in sc_res.layers
+                ],
+            }
+        )
+
+    net_book_loss_m = round(max(0.0, gross_ceded_loss_m - retro_recovery_m), 2)
+    programme_rows.sort(key=lambda r: (-r["cededLossM"], -r["groundUpLossM"], r["cedentName"]))
+
+    # Finalize County & State rankings
+    by_county: list[dict[str, Any]] = []
+    for slot in sorted(county_accum.values(), key=lambda x: (-x["groundUpLossM"], -x["exposedTivM"])):
+        share_pct = round((slot["groundUpLossM"] / total_gu_loss_m) * 100.0, 2) if total_gu_loss_m > 0 else 0.0
+        by_county.append(
+            {
+                "geographyId": slot["geographyId"],
+                "name": slot["name"],
+                "state": slot["state"],
+                "region": slot["region"],
+                "lat": slot["lat"],
+                "lon": slot["lon"],
+                "peakWindMph": round(slot["peakWindMph"], 1),
+                "exposedTivM": round(slot["exposedTivM"], 2),
+                "groundUpLossM": round(slot["groundUpLossM"], 2),
+                "attributedCededLossM": round(slot["attributedCededLossM"], 2),
+                "shareOfLossPct": share_pct,
+                "programmeCount": slot["programmeCount"],
+                "cedents": sorted(slot["cedents"])[:6],
+            }
+        )
+
+    by_state: list[dict[str, Any]] = []
+    for slot in sorted(state_accum.values(), key=lambda x: (-x["groundUpLossM"], -x["exposedTivM"])):
+        share_pct = round((slot["groundUpLossM"] / total_gu_loss_m) * 100.0, 2) if total_gu_loss_m > 0 else 0.0
+        by_state.append(
+            {
+                "state": slot["state"],
+                "region": slot["region"],
+                "peakWindMph": round(slot["peakWindMph"], 1),
+                "exposedTivM": round(slot["exposedTivM"], 2),
+                "groundUpLossM": round(slot["groundUpLossM"], 2),
+                "attributedCededLossM": round(slot["attributedCededLossM"], 2),
+                "shareOfLossPct": share_pct,
+                "countyCount": len(slot["counties"]),
+                "programmeCount": len(slot["programmes"]),
+            }
+        )
+
+    def _finalize_dim(store: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        rows = sorted(store.values(), key=lambda x: (-x["grossCededLossM"], -x["groundUpLossM"], x["key"]))
+        return [
+            {
+                **r,
+                "exposedTivM": round(r["exposedTivM"], 2),
+                "groundUpLossM": round(r["groundUpLossM"], 2),
+                "grossCededLossM": round(r["grossCededLossM"], 2),
+                "retroRecoveryM": round(r["retroRecoveryM"], 2),
+                "netBookLossM": round(r["netBookLossM"], 2),
+            }
+            for r in rows
+        ]
+
+    return {
+        "currency": "USD",
+        "eventKind": req.event_kind,
+        "eventName": event_title,
+        "eventPeril": ev_peril,
+        "eventRegions": ev_regions,
+        "eventRegionPerils": ev_rps,
+        "curveSetId": curve.id,
+        "summary": {
+            "programmesEvaluated": len(scoped_contracts),
+            "programmesImpacted": programmes_impacted,
+            "programmesFilteredOut": programmes_filtered_out,
+            "programmesNoOverlap": programmes_no_overlap,
+            "layersAttached": layers_attached_total,
+            "layersExhausted": layers_exhausted_total,
+            "layersFilteredOut": layers_filtered_out_total,
+            "totalBookTivM": round(total_book_tiv_m, 2),
+            "exposedTivM": round(total_exposed_tiv_m, 2),
+            "totalGroundUpLossM": round(total_gu_loss_m, 2),
+            "grossCededLossM": round(gross_ceded_loss_m, 2),
+            "retroRecoveryM": round(retro_recovery_m, 2),
+            "netBookLossM": net_book_loss_m,
+            "lossBandM": lognormal_band(round(total_gu_loss_m, 2), curve.sigma_log_event),
+        },
+        "byCounty": by_county,
+        "byState": by_state,
+        "byOffice": _finalize_dim(office_accum),
+        "byCedent": _finalize_dim(cedent_accum),
+        "byStatus": _finalize_dim(status_accum),
+        "byStructure": _finalize_dim(structure_accum),
+        "programmes": programme_rows,
+        "notes": notes,
+    }
