@@ -83,7 +83,7 @@ class YearlyExposureFactorInput(CamelModel):
     policy_count: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     premium_m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     tiv_m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    custom_factor: float | None = Field(default=None, gt=0, le=100, allow_inf_nan=False)
+    custom_factor: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
 
 
 ExposureTrendBasis = Literal["NONE", "TIV", "PREMIUM", "POLICY_COUNT", "COMBINED", "CUSTOM"]
@@ -138,7 +138,7 @@ def compute_yearly_exposure_multipliers(
         return {
             yr: round(by_year[yr].custom_factor, 6)
             for yr in sorted_years
-            if by_year[yr].custom_factor is not None
+            if by_year[yr].custom_factor is not None and by_year[yr].custom_factor > 0
         }
 
     def _metric_val(row: YearlyExposureFactorInput, metric: str) -> float | None:
@@ -179,7 +179,7 @@ def compute_yearly_exposure_multipliers(
     out = {}
     for yr in sorted_years:
         row = by_year[yr]
-        if row.custom_factor is not None:
+        if row.custom_factor is not None and row.custom_factor > 0:
             out[yr] = round(row.custom_factor, 6)
             continue
         ratios: list[float] = []

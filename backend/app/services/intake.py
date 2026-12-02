@@ -76,7 +76,7 @@ from app.services.intake_parsers import (
     parse_submission_bytes,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
-from app.services.pcs_catalog import PcsMatchInputRow, match_pcs_events
+from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
 from app.services.sim_sets import SimSetStore
 
 SUPPORTED_INTAKE_EXTS = {".pdf", ".xlsx", ".xlsm", ".csv", ".parquet", ".txt"}
@@ -2075,23 +2075,44 @@ class SubmissionIntakeService:
     def _attach_pcs_matches(claims: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
         if not claims:
             return []
-        match_inputs = [
-            PcsMatchInputRow(
-                occurrence_date=c.occurrence_date,
-                year=c.year,
-                description=c.description,
-                peril_cause=c.peril_cause,
-                region_peril_key=c.region_peril_key,
-                amount_m=c.amount_m,
-            )
-            for c in claims
+        match_inputs: list[PcsMatchInputRow] = []
+        valid_indices: list[int] = []
+        for idx, c in enumerate(claims):
+            try:
+                safe_year = c.year if (c.year is not None and 1900 <= c.year <= 2100) else None
+                safe_amt = (
+                    c.amount_m
+                    if (c.amount_m is not None and 0.0 <= c.amount_m <= 1_000_000.0)
+                    else None
+                )
+                match_inputs.append(
+                    PcsMatchInputRow(
+                        occurrence_date=(c.occurrence_date or "").strip()[:32] or None,
+                        year=safe_year,
+                        description=(c.description or "").strip()[:250],
+                        peril_cause=(c.peril_cause or "").strip()[:120] or None,
+                        region_peril_key=(c.region_peril_key or "").strip()[:64] or None,
+                        amount_m=safe_amt,
+                    )
+                )
+                valid_indices.append(idx)
+            except Exception as exc:
+                logger.warning("Skipping PCS match input for claim row %d: %s", idx, exc)
+
+        matched_by_idx: dict[int, PcsEventMatch | None] = {}
+        if match_inputs:
+            try:
+                res = match_pcs_events(match_inputs, use_ai=True)
+                for local_i, orig_idx in enumerate(valid_indices):
+                    if local_i < len(res.matches):
+                        matched_by_idx[orig_idx] = res.matches[local_i]
+            except Exception as exc:
+                logger.warning("PCS batch matching failed during claims extraction; continuing unmapped: %s", exc)
+
+        return [
+            claim.model_copy(update={"pcs_match": matched_by_idx.get(idx)})
+            for idx, claim in enumerate(claims)
         ]
-        res = match_pcs_events(match_inputs, use_ai=True)
-        out: list[ExtractedClaimRow] = []
-        for idx, claim in enumerate(claims):
-            m = res.matches[idx] if idx < len(res.matches) else None
-            out.append(claim.model_copy(update={"pcs_match": m}))
-        return out
 
     def extract_claims_from_upload(
         self,

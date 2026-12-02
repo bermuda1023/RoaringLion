@@ -237,13 +237,24 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           ? {
               exposureTrendBasis: activeBasis,
               ...(activeRefYr != null ? { trendReferenceYear: activeRefYr } : {}),
-              yearlyExposureFactors: activeExpRows.map((r) => ({
-                year: r.year,
-                policyCount: r.policyCount ?? null,
-                premiumM: r.premiumM ?? null,
-                tivM: r.tivM ?? null,
-                customFactor: r.customFactor ?? null,
-              })),
+              yearlyExposureFactors: activeExpRows.map((r) => {
+                const allowCustom = activeBasis === 'CUSTOM' || activeBasis === 'COMBINED';
+                const safeCustom =
+                  allowCustom &&
+                  typeof r.customFactor === 'number' &&
+                  Number.isFinite(r.customFactor) &&
+                  r.customFactor > 0 &&
+                  r.customFactor <= 100
+                    ? r.customFactor
+                    : null;
+                return {
+                  year: r.year,
+                  policyCount: typeof r.policyCount === 'number' && r.policyCount >= 0 ? r.policyCount : null,
+                  premiumM: typeof r.premiumM === 'number' && r.premiumM >= 0 ? r.premiumM : null,
+                  tivM: typeof r.tivM === 'number' && r.tivM >= 0 ? r.tivM : null,
+                  ...(safeCustom !== null ? { customFactor: safeCustom } : {}),
+                };
+              }),
             }
           : {}),
       });
@@ -537,6 +548,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       return { ...row, [field]: num };
     });
     setExposureRows(nextRows);
+    if (exposureBasis !== 'NONE') {
+      if (field === 'year' && (num === null || num < 1900 || num > 2100)) return;
+      if (field !== 'year' && num !== null && num < 0) return;
+      burnMut.mutate({ exposureRows: nextRows });
+    }
   };
 
   const handleAddExposureYear = () => {

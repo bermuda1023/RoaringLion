@@ -1371,30 +1371,49 @@ def _extract_claims_from_text_lines(
     )
     claim_no_pat = re.compile(r"\b((?:CLM|CLAIM|CAT|PCS)[-#:\s]*[A-Z0-9-]{2,20})\b", re.I)
 
+    exposure_summary_re = re.compile(
+        r"\b(?:tiv|total\s+insured\s+value|policy\s+count|policies\s+in\s+force|written\s+premium|earned\s+premium|gwp)\b",
+        re.I,
+    )
+    claim_signal_re = re.compile(
+        r"\b(?:loss|incurred|paid|claim|hurricane|typhoon|cyclone|storm|windstorm|earthquake|quake|wildfire|fire|flood|tornado|hail|derecho|freeze|cat|pcs|event)\b",
+        re.I,
+    )
+    labeled_loss_amount_re = re.compile(
+        r"(?:loss|incurred|paid|ground[\s-]*up|claim(?:\s+amount)?|damage)\s*[:=\-]?\s*"
+        r"((?:USD|EUR|GBP|\$|€|£)\s*\d[\d,]*(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?|\d+(?:\.\d+)?\s*(?:m|mm|mn|million|k|thousand)\b)",
+        re.I,
+    )
+
     narrative_claims: list[ExtractedClaimRow] = []
     for ln in lines:
         if _TOTAL_ROW_RE.match(ln):
             continue
         if re.search(
-            r"\b(?:xs|x/s|excess\s+of|inception|expiry|expiration|attachment|deposit\s+premium|rol|signed\s+line|tiv|total\s+insured\s+value|policy\s+count|policies\s+in\s+force|written\s+premium|earned\s+premium|gwp)\b",
+            r"\b(?:xs|x/s|excess\s+of|inception|expiry|expiration|attachment|deposit\s+premium|rol|signed\s+line)\b",
             ln,
             re.I,
         ):
             continue
+        # Only skip exposure-summary lines when they do NOT also carry a claim/loss/event signal
+        if exposure_summary_re.search(ln) and not claim_signal_re.search(ln):
+            continue
 
         dm = date_pat.search(ln)
-        am = amount_pat.search(ln)
+        lm = labeled_loss_amount_re.search(ln)
+        am = lm if lm else amount_pat.search(ln)
         if not dm or not am:
             continue
 
+        raw_amt_token = lm.group(1) if lm else am.group(0)
         occ_date, yr = _parse_claim_date_value(dm.group(0))
-        amt_m = _parse_claim_amount_m(am.group(0))
+        amt_m = _parse_claim_amount_m(raw_amt_token)
         if not occ_date or not amt_m or amt_m <= 0:
             continue
 
         # Remove matched date & amount tokens to isolate description
         remainder = ln[: dm.start()] + " " + ln[dm.end() :]
-        remainder = remainder.replace(am.group(0), " ")
+        remainder = remainder.replace(raw_amt_token, " ")
         cm = claim_no_pat.search(remainder)
         claim_no = cm.group(1).strip() if cm else None
         if cm:
@@ -1491,10 +1510,25 @@ def _match_exposure_header_role(raw_header: str) -> str | None:
     return None
 
 
+def _has_claim_table_headers(vals: list[Any]) -> bool:
+    """True if a header row contains claim/loss-run columns (loss/incurred/claim_id/event/status)."""
+    for cell in vals:
+        if cell is None:
+            continue
+        cs = str(cell).strip()
+        if not cs or len(cs) > 60:
+            continue
+        role = _match_header_role(cs)
+        if role in ("amount", "claim_no", "description", "status"):
+            return True
+    return False
+
+
 def _is_exposure_header_row(vals: list[Any]) -> bool:
     """True if a row looks like a yearly exposure/trending table header (not a claims table)."""
+    if _has_claim_table_headers(vals):
+        return False
     exp_roles: set[str] = set()
-    has_claim_loss = False
     year_cols = 0
     for cell in vals:
         if cell is None:
@@ -1502,15 +1536,11 @@ def _is_exposure_header_row(vals: list[Any]) -> bool:
         cs = str(cell).strip()
         if not cs or len(cs) > 60:
             continue
-        if _match_header_role(cs) == "amount":
-            has_claim_loss = True
         er = _match_exposure_header_role(cs)
         if er:
             exp_roles.add(er)
         if re.fullmatch(r"(19\d{2}|20\d{2})", cs):
             year_cols += 1
-    if has_claim_loss:
-        return False
     if "year" in exp_roles and bool(exp_roles & {"policy_count", "premium", "tiv"}):
         return True
     if year_cols >= 3:
@@ -1545,6 +1575,10 @@ def _parse_policy_count(raw: Any) -> float | None:
 def _parse_year_cell(raw: Any) -> int | None:
     if raw is None or isinstance(raw, bool):
         return None
+    if isinstance(raw, datetime):
+        return raw.year if 1950 <= raw.year <= 2099 else None
+    if isinstance(raw, date):
+        return raw.year if 1950 <= raw.year <= 2099 else None
     if isinstance(raw, (int, float)):
         iv = int(raw)
         if 1950 <= iv <= 2099 and abs(float(raw) - iv) < 1e-6:
@@ -1554,6 +1588,11 @@ def _parse_year_cell(raw: Any) -> int | None:
     m = re.fullmatch(r"(?:FY|UY|PY|AY)?\s*(19\d{2}|20\d{2})", s, re.I)
     if m:
         return int(m.group(1))
+    iso_m = re.match(r"^(19\d{2}|20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$", s)
+    if iso_m:
+        y, mo, d = int(iso_m.group(1)), int(iso_m.group(2)), int(iso_m.group(3))
+        if 1950 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= 31:
+            return y
     return None
 
 
@@ -1637,6 +1676,14 @@ def _extract_exposure_from_tabular_rows(
             transposed_years = yr_cols
             transposed_acc = {y: {} for y in yr_cols.values()}
             col_roles = None
+            continue
+
+        # Never treat a claims/loss-run header as a portfolio-level yearly exposure table
+        if _has_claim_table_headers(vals):
+            if transposed_years is not None:
+                _flush_transposed()
+            col_roles = None
+            col_scales = {}
             continue
 
         # Check vertical exposure table header

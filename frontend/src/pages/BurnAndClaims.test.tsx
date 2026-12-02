@@ -346,5 +346,27 @@ describe('BurnAndClaims per-deal behaviour', () => {
       const latest = burnCalls[burnCalls.length - 1];
       expect(latest.body.exposureTrendBasis).toBe('PREMIUM');
     });
+
+    // 7. Editing an exposure field immediately triggers burn recalculation (Bugbot #6)
+    const beforeEditCount = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate')).length;
+    fireEvent.change(screen.getByLabelText('Premium for 2020'), { target: { value: '80' } });
+    await waitFor(() => {
+      const burnCalls = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate'));
+      expect(burnCalls.length).toBeGreaterThan(beforeEditCount);
+      const latest = burnCalls[burnCalls.length - 1];
+      const row2020 = latest.body.yearlyExposureFactors.find((r: any) => r.year === 2020);
+      expect(row2020.premiumM).toBe(80);
+    });
+
+    // 8. Entering customFactor=0 while basis is PREMIUM omits customFactor instead of sending invalid 0 (Bugbot #5)
+    const beforeCustomZero = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate')).length;
+    fireEvent.change(screen.getByLabelText('Custom factor for 2020'), { target: { value: '0' } });
+    await waitFor(() => {
+      const burnCalls = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate'));
+      expect(burnCalls.length).toBeGreaterThan(beforeCustomZero);
+      const latest = burnCalls[burnCalls.length - 1];
+      const row2020 = latest.body.yearlyExposureFactors.find((r: any) => r.year === 2020);
+      expect(row2020.customFactor).toBeUndefined();
+    });
   });
 });

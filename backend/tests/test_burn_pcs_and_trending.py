@@ -575,3 +575,143 @@ def test_yearly_exposure_multipliers_and_burn_cost_application():
     assert yr_2020["exposureFactor"] == pytest.approx(2.0)
     assert yr_2020["rawGroundUp"] == pytest.approx(60.0)
     assert yr_2020["trendedGroundUp"] == pytest.approx(120.0)
+
+
+# ── Bugbot Regression Tests (1-5 Backend) ──
+
+
+def test_bugbot_oversized_excel_claim_fields_do_not_crash_pcs_enrichment():
+    long_desc = "Hurricane Ian - SW Florida coastal surge & wind damage " + ("narrative detail " * 25)
+    long_peril = "Hurricane / Tropical Storm / Coastal Windstorm " + ("extra peril notes " * 10)
+    assert len(long_desc) > 250
+    assert len(long_peril) > 120
+
+    xlsx_bytes = _make_xlsx(
+        {
+            "Loss Run": [
+                ["Date of Loss", "Description", "Cause of Loss", "Incurred ($M)"],
+                ["2022-09-28", long_desc, long_peril, 85.0],
+            ]
+        }
+    )
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={
+            "file": (
+                "long_fields.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"programme_id": "prog-farmers-us-27"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["errors"] == []
+    assert len(body["claims"]) == 1
+    assert body["claims"][0]["pcsMatch"] is not None
+    assert body["claims"][0]["pcsMatch"]["pcsSerial"] == "PCS 2258"
+
+
+def test_bugbot_claims_table_with_tiv_not_misread_as_yearly_exposure():
+    xlsx_bytes = _make_xlsx(
+        {
+            "Claims": [
+                ["Year", "Claim No", "Event Name", "Incurred ($M)", "TIV ($M)", "Premium ($M)"],
+                [2022, "CLM-1", "Hurricane Ian", 85.0, 250.0, 1.2],
+                [2024, "CLM-2", "Hurricane Milton", 64.0, 190.0, 0.9],
+            ]
+        }
+    )
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={
+            "file": (
+                "claims_with_tiv.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["claims"]) == 2
+    assert body["exposureHistory"] == []
+
+
+def test_bugbot_narrative_claim_line_with_tiv_preserved_while_exposure_summary_skipped():
+    txt = (
+        "2022: Policies 45,200, Written Premium $112.5M, TIV $18.4B\n"
+        "2022-09-28 Hurricane Ian FL (TIV $18.4B) Incurred Loss $85.5M\n"
+    ).encode("utf-8")
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={"file": ("memo.txt", txt, "text/plain")},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["claims"]) == 1
+    assert body["claims"][0]["amountM"] == pytest.approx(85.5)
+    assert "Ian" in body["claims"][0]["description"]
+    assert len(body["exposureHistory"]) == 1
+    assert body["exposureHistory"][0]["year"] == 2022
+    assert body["exposureHistory"][0]["tivM"] == pytest.approx(18400.0)
+
+
+def test_bugbot_excel_date_and_iso_year_cells_parsed_in_exposure_table():
+    from datetime import date, datetime
+
+    xlsx_bytes = _make_xlsx(
+        {
+            "Exposure": [
+                ["Year", "Policy Count", "Premium ($M)", "TIV ($M)"],
+                [datetime(2021, 1, 1, 0, 0), 22000, 60.0, 11000.0],
+                [date(2022, 6, 1), 26000, 72.0, 13500.0],
+                ["2023-01-01", 31000, 85.0, 16000.0],
+            ]
+        }
+    )
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={
+            "file": (
+                "date_years.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert r.status_code == 200, r.text
+    years = [row["year"] for row in r.json()["exposureHistory"]]
+    assert years == [2021, 2022, 2023]
+
+
+def test_bugbot_zero_custom_factor_does_not_reject_burn_request():
+    r_bc = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "startYear": 2020,
+            "endYear": 2022,
+            "annualSeverityTrend": 0.0,
+            "exposureTrendBasis": "TIV",
+            "trendReferenceYear": 2022,
+            "yearlyExposureFactors": [
+                {"year": 2020, "tivM": 10000.0, "customFactor": 0},
+                {"year": 2022, "tivM": 20000.0, "customFactor": 0},
+            ],
+            "customOwnHistory": [
+                {
+                    "year": 2020,
+                    "eventName": "Hurricane Sally",
+                    "occurrenceDatetime": "2020-09-16T12:00:00Z",
+                    "regionPerilKey": "US-FL-WS",
+                    "groundUpLoss": 50.0,
+                }
+            ],
+        },
+    )
+    assert r_bc.status_code == 200, r_bc.text
+    yr_2020 = next(r for r in r_bc.json()["yearlyRows"] if r["year"] == 2020)
+    assert yr_2020["exposureFactor"] == pytest.approx(2.0)
+
