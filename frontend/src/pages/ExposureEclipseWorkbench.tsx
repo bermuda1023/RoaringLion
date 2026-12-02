@@ -10,6 +10,21 @@ import {
   type HurricaneOverlayStorm,
   type ReconOverlayData,
 } from '../components/ExposureMap';
+import type {
+  BuoyObs,
+  EnsembleRiskResponse,
+  GTWOResponse,
+  ImageryStatus,
+  LandStationObs,
+  LiveStormBundle,
+  ModelTracksResponse,
+  ObservedWindFieldResponse,
+  SSTPoint,
+  ShapeTivResponse,
+  WindGridCell,
+  WindMapMode,
+  WindModelGrid,
+} from '../components/exposureMap/weatherTypes';
 import { HurricaneControls } from '../components/HurricaneControls';
 import {
   HurricaneImpactPanel,
@@ -276,8 +291,10 @@ interface WildfireOverlayResponse {
   live: boolean;
   source: string;
   perimeters: GeoJSON.FeatureCollection;
+  activeFires?: { lat: number; lon: number; frpMw: number | null; satellite: string; acquiredAt: string }[];
+  heatShapes?: GeoJSON.FeatureCollection;
   affectedStates: { state: string; fireCount: number; acres: number }[];
-  counts: { perimeters: number };
+  counts: { perimeters: number; activeFires?: number; heatShapes?: number };
   notes: string[];
 }
 
@@ -286,7 +303,9 @@ interface FloodOverlayResponse {
   minSeverity: string;
   source: string;
   alerts: GeoJSON.FeatureCollection;
-  counts: { alerts: number };
+  inundation?: GeoJSON.FeatureCollection;
+  inundationMeta?: { available: boolean; truncated: boolean; referenceTime: string | null };
+  counts: { alerts: number; inundation?: number };
   notes: string[];
 }
 
@@ -700,10 +719,25 @@ export function ExposureEclipseWorkbench({
     saveSshws(next);
   };
   const [countyExposure, setCountyExposure] = useState<Record<string, number>>({});
-  const [activeHazard, setActiveHazard] = useState<'tornado' | 'hail' | null>(null);
+  const [activeHazard, setActiveHazard] = useState<'tornado' | 'hail' | 'wildfire' | null>(null);
   const [wildfireEnabled, setWildfireEnabled] = useState(false);
   const [floodEnabled, setFloodEnabled] = useState(false);
   const [floodMinSeverity, setFloodMinSeverity] = useState<'Minor' | 'Moderate' | 'Severe'>('Minor');
+  const [nwmInundationEnabled, setNwmInundationEnabled] = useState(false);
+
+  // Exposure Eclipse live weather layers
+  const [showGtwo, setShowGtwo] = useState(false);
+  const [showNhcGis, setShowNhcGis] = useState(false);
+  const [showModelTracks, setShowModelTracks] = useState(false);
+  const [showStrikeProb, setShowStrikeProb] = useState(false);
+  const [showObsStations, setShowObsStations] = useState(false);
+  const [showSst, setShowSst] = useState(false);
+  const [showSatellite, setShowSatellite] = useState(false);
+  const [showRadar, setShowRadar] = useState(false);
+  const [showLightning, setShowLightning] = useState(false);
+  const [imageryStatus, setImageryStatus] = useState<ImageryStatus | null>(null);
+  const [windMode, setWindMode] = useState<WindMapMode | null>(null);
+  const [showWindParticles, setShowWindParticles] = useState(true);
 
   // Simplified deterministic push-through-layers state (Event -> Loss Type Tag -> Push)
   const [mode, setMode] = useState<'PRESET' | 'WIND_CURVE' | 'DAMAGE_RATIO' | 'DIRECT_LOSS'>('PRESET');
@@ -891,10 +925,152 @@ export function ExposureEclipseWorkbench({
   });
 
   const floodQ = useQuery({
-    queryKey: ['exposureFlood', floodMinSeverity],
-    queryFn: () => fetchJson<FloodOverlayResponse>(`/api/exposure/overlays/flood?minSeverity=${floodMinSeverity}`),
+    queryKey: ['exposureFlood', floodMinSeverity, nwmInundationEnabled],
+    queryFn: () => {
+      const qs = new URLSearchParams({ minSeverity: floodMinSeverity });
+      if (nwmInundationEnabled) {
+        qs.set('includeInundation', 'true');
+        qs.set('bbox', '-96.2,28.5,-93.2,30.8');
+      }
+      return fetchJson<FloodOverlayResponse>(`/api/exposure/overlays/flood?${qs.toString()}`);
+    },
     enabled: floodEnabled,
   });
+
+  // Live weather overlay queries (only enabled when toggled on)
+  const weatherBboxStr = '-98,18,-72,36';
+  const weatherBboxTuple: [number, number, number, number] = [-98, 18, -72, 36];
+
+  const gtwoQ = useQuery({
+    queryKey: ['liveGtwo'],
+    queryFn: () => fetchJson<GTWOResponse>('/api/live/gtwo?basin=atl'),
+    enabled: showGtwo,
+  });
+
+  const activeLiveStormId = selectedStormId ?? liveStormsQ.data?.active?.[0]?.stormId ?? null;
+
+  const liveBundleQ = useQuery({
+    queryKey: ['liveStormBundle', activeLiveStormId],
+    queryFn: () => fetchJson<LiveStormBundle>(`/api/live/storms/${activeLiveStormId}`),
+    enabled: Boolean(activeLiveStormId) && showNhcGis,
+  });
+
+  const modelTracksQ = useQuery({
+    queryKey: ['liveModelTracks', activeLiveStormId],
+    queryFn: () => fetchJson<ModelTracksResponse>(`/api/live/storms/${activeLiveStormId}/models`),
+    enabled: Boolean(activeLiveStormId) && showModelTracks,
+  });
+
+  const ensembleRiskQ = useQuery({
+    queryKey: ['liveEnsembleRisk', activeLiveStormId],
+    queryFn: () => fetchJson<EnsembleRiskResponse>(`/api/live/storms/${activeLiveStormId}/ensemble-risk`),
+    enabled: Boolean(activeLiveStormId) && showStrikeProb,
+  });
+
+  const windFieldQ = useQuery({
+    queryKey: ['liveWindField', weatherBboxStr],
+    queryFn: () => fetchJson<ObservedWindFieldResponse>(`/api/live/wind-field?bbox=${weatherBboxStr}`),
+    enabled: windMode === 'observed' || windMode === 'diff-gfs' || windMode === 'diff-ecmwf',
+  });
+
+  const nwpModelKey = windMode === 'ecmwf' || windMode === 'diff-ecmwf' || windMode === 'shear-ecmwf' ? 'ecmwf' : 'gfs';
+  const windModelQ = useQuery({
+    queryKey: ['liveWindModel', nwpModelKey, weatherBboxStr],
+    queryFn: () => fetchJson<WindModelGrid>(`/api/live/wind-model-grid?bbox=${weatherBboxStr}&model=${nwpModelKey}`),
+    enabled: windMode === 'gfs' || windMode === 'ecmwf' || windMode === 'diff-gfs' || windMode === 'diff-ecmwf',
+  });
+
+  const windShearQ = useQuery({
+    queryKey: ['liveWindShear', nwpModelKey, weatherBboxStr],
+    queryFn: () => fetchJson<WindModelGrid>(`/api/live/wind-shear-grid?bbox=${weatherBboxStr}&model=${nwpModelKey}`),
+    enabled: windMode === 'shear-gfs' || windMode === 'shear-ecmwf',
+  });
+
+  const buoysQ = useQuery({
+    queryKey: ['liveBuoys', weatherBboxStr],
+    queryFn: () => fetchJson<{ buoys: BuoyObs[] }>(`/api/live/buoys?bbox=${weatherBboxStr}`),
+    enabled: showObsStations,
+  });
+
+  const landStationsQ = useQuery({
+    queryKey: ['liveLandStations', weatherBboxStr],
+    queryFn: () => fetchJson<{ stations: LandStationObs[] }>(`/api/live/land-stations?bbox=${weatherBboxStr}&maxStations=60`),
+    enabled: showObsStations,
+  });
+
+  const sstQ = useQuery({
+    queryKey: ['liveSst', weatherBboxStr],
+    queryFn: () => fetchJson<{ points: SSTPoint[]; source: string }>(`/api/live/sst?bbox=${weatherBboxStr}`),
+    enabled: showSst,
+  });
+
+  const wwPolyGeoms = useMemo(
+    () =>
+      (liveBundleQ.data?.watchesWarnings ?? [])
+        .filter((w) => w.geometry && (w.geometry.type === 'Polygon' || w.geometry.type === 'MultiPolygon'))
+        .map((w) => ({ label: w.event, geometry: w.geometry! })),
+    [liveBundleQ.data?.watchesWarnings],
+  );
+
+  const wwExposureQ = useQuery({
+    queryKey: ['liveWwExposure', activeLiveStormId, wwPolyGeoms.length],
+    queryFn: () => postJson<ShapeTivResponse>('/api/live/watches-warnings/exposure', { items: wwPolyGeoms }),
+    enabled: showNhcGis && wwPolyGeoms.length > 0,
+  });
+
+  const resolvedWindGrid = useMemo(() => {
+    if (!windMode) return { cells: [] as WindGridCell[], stepDeg: 0.25, bbox: weatherBboxTuple };
+    if (windMode === 'observed') {
+      return {
+        cells: windFieldQ.data?.cells ?? [],
+        stepDeg: windFieldQ.data?.stepDeg ?? 0.25,
+        bbox: windFieldQ.data?.bbox ?? weatherBboxTuple,
+      };
+    }
+    if (windMode === 'shear-gfs' || windMode === 'shear-ecmwf') {
+      const g = windShearQ.data;
+      const f0 = g?.frames?.[0];
+      const cells: WindGridCell[] =
+        g && f0
+          ? g.cells
+              .map((c, i) => ({
+                lat: c.lat,
+                lon: c.lon,
+                windKt: f0.windKt[i] ?? 0,
+                windDirDeg: f0.windDirDeg[i] ?? null,
+              }))
+              .filter((c) => c.windKt > 0)
+          : [];
+      return { cells, stepDeg: g?.stepDeg ?? 0.5, bbox: weatherBboxTuple };
+    }
+    const g = windModelQ.data;
+    const f0 = g?.frames?.[0];
+    const modelCells: WindGridCell[] =
+      g && f0
+        ? g.cells.map((c, i) => ({
+            lat: c.lat,
+            lon: c.lon,
+            windKt: f0.windKt[i] ?? 0,
+            windDirDeg: f0.windDirDeg[i] ?? null,
+          }))
+        : [];
+    if (windMode === 'gfs' || windMode === 'ecmwf') {
+      return { cells: modelCells, stepDeg: g?.stepDeg ?? 0.5, bbox: weatherBboxTuple };
+    }
+    // Obs - Model diff
+    const modelByKey = new Map<string, number>();
+    for (const c of modelCells) {
+      modelByKey.set(`${Math.round(c.lat * 4)},${Math.round(c.lon * 4)}`, c.windKt);
+    }
+    const diffCells: WindGridCell[] = (windFieldQ.data?.cells ?? [])
+      .map((c) => {
+        const mKt = modelByKey.get(`${Math.round(c.lat * 4)},${Math.round(c.lon * 4)}`);
+        if (mKt === undefined) return null;
+        return { ...c, windKt: Math.round((c.windKt - mKt) * 10) / 10 };
+      })
+      .filter((x): x is WindGridCell => x !== null);
+    return { cells: diffCells, stepDeg: windFieldQ.data?.stepDeg ?? 0.25, bbox: weatherBboxTuple };
+  }, [windMode, windFieldQ.data, windModelQ.data, windShearQ.data]);
 
   const matchingPresets = useMemo(() => {
     const all = Array.isArray(presetsQ.data) ? presetsQ.data : [];
@@ -2239,7 +2415,7 @@ export function ExposureEclipseWorkbench({
                 {selectedStorm && liveStormOpen ? `Live: ${selectedStorm.name}` : 'Live storm'}
               </button>
 
-              {/* Hazard Risk Overlays (Tornado / Hail) */}
+              {/* Hazard Risk Overlays (Tornado / Hail / Wildfire Climatology) */}
               <div
                 style={{
                   display: 'inline-flex',
@@ -2253,19 +2429,23 @@ export function ExposureEclipseWorkbench({
                 }}
               >
                 <span style={{ fontWeight: 700, color: 'var(--ee-ink-500)', fontSize: 10.5 }}>Risk:</span>
-                {(['tornado', 'hail'] as const).map((h) => (
+                {(['tornado', 'hail', 'wildfire'] as const).map((h) => (
                   <button
                     key={h}
                     type="button"
                     className={`ee-chip ${activeHazard === h ? 'active' : ''}`}
                     style={
                       activeHazard === h
-                        ? { background: h === 'tornado' ? '#dc2626' : '#3730a3', borderColor: 'transparent', color: '#fff' }
+                        ? {
+                            background: h === 'tornado' ? '#dc2626' : h === 'hail' ? '#3730a3' : '#b45309',
+                            borderColor: 'transparent',
+                            color: '#fff',
+                          }
                         : undefined
                     }
                     onClick={() => setActiveHazard((prev) => (prev === h ? null : h))}
                   >
-                    {h === 'tornado' ? 'Tornado' : 'Hail'}
+                    {h === 'tornado' ? 'Tornado' : h === 'hail' ? 'Hail' : 'Wildfire'}
                   </button>
                 ))}
               </div>
@@ -2298,17 +2478,33 @@ export function ExposureEclipseWorkbench({
                 Flood (live)
               </button>
               {floodEnabled && (
-                <select
-                  className="ee-select"
-                  value={floodMinSeverity}
-                  onChange={(e) => setFloodMinSeverity(e.target.value as 'Minor' | 'Moderate' | 'Severe')}
-                  aria-label="Flood severity filter"
-                  style={{ fontSize: 11, padding: '2px 5px' }}
-                >
-                  <option value="Minor">Minor+</option>
-                  <option value="Moderate">Moderate+</option>
-                  <option value="Severe">Severe+</option>
-                </select>
+                <>
+                  <select
+                    className="ee-select"
+                    value={floodMinSeverity}
+                    onChange={(e) => setFloodMinSeverity(e.target.value as 'Minor' | 'Moderate' | 'Severe')}
+                    aria-label="Flood severity filter"
+                    style={{ fontSize: 11, padding: '2px 5px' }}
+                  >
+                    <option value="Minor">Minor+</option>
+                    <option value="Moderate">Moderate+</option>
+                    <option value="Severe">Severe+</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="ee-chip"
+                    aria-pressed={nwmInundationEnabled}
+                    onClick={() => setNwmInundationEnabled((v) => !v)}
+                    style={
+                      nwmInundationEnabled
+                        ? { background: '#0369a1', borderColor: '#0369a1', color: '#fff' }
+                        : undefined
+                    }
+                    title="NOAA National Water Model modelled riverine inundation extent"
+                  >
+                    NWM Inundation
+                  </button>
+                </>
               )}
             </div>
 
@@ -2504,6 +2700,36 @@ export function ExposureEclipseWorkbench({
               }}
               onGenerateCustomStorm={(params) => generateWindFieldMut.mutate(params)}
               generatingCustom={generateWindFieldMut.isPending}
+              weatherControls={{
+                showGtwo,
+                onToggleGtwo: () => setShowGtwo((v) => !v),
+                gtwoCount: gtwoQ.data?.count,
+                showNhcGis,
+                onToggleNhcGis: () => setShowNhcGis((v) => !v),
+                showModelTracks,
+                onToggleModelTracks: () => setShowModelTracks((v) => !v),
+                modelTrackCount: modelTracksQ.data?.trackCount,
+                showStrikeProb,
+                onToggleStrikeProb: () => setShowStrikeProb((v) => !v),
+                showObsStations,
+                onToggleObsStations: () => setShowObsStations((v) => !v),
+                obsCount: (buoysQ.data?.buoys?.length ?? 0) + (landStationsQ.data?.stations?.length ?? 0),
+                showSst,
+                onToggleSst: () => setShowSst((v) => !v),
+                showSatellite,
+                onToggleSatellite: () => setShowSatellite((v) => !v),
+                showRadar,
+                onToggleRadar: () => setShowRadar((v) => !v),
+                showLightning,
+                onToggleLightning: () => setShowLightning((v) => !v),
+                imageryStatus,
+                windMode,
+                onWindMode: setWindMode,
+                showWindParticles,
+                onToggleWindParticles: () => setShowWindParticles((v) => !v),
+                watchesWarnCount: liveBundleQ.data?.watchesWarnings?.length ?? 0,
+                watchesWarnTivM: wwExposureQ.data ? wwExposureQ.data.totalTivM : null,
+              }}
             />
 
             {/* Floating bottom-left Hurricane Impact panel (PerilVista HurricaneImpactPanel) */}
@@ -2597,6 +2823,35 @@ export function ExposureEclipseWorkbench({
               floodGeoJson={floodEnabled ? floodQ.data?.alerts ?? null : null}
               reconOverlay={reconEnabled ? reconQ.data ?? null : null}
               focusedCounty={focusedCounty}
+              weatherLayers={{
+                showGtwo,
+                gtwoData: gtwoQ.data ?? null,
+                showModelTracks,
+                modelTracksData: modelTracksQ.data ?? null,
+                showStrikeProb,
+                ensembleRiskData: ensembleRiskQ.data ?? null,
+                showSatellite,
+                showRadar,
+                showLightning,
+                onImageryStatus: setImageryStatus,
+                showWindHeatmap: Boolean(windMode),
+                showWindParticles: showWindParticles && Boolean(windMode) && !windMode?.startsWith('diff-'),
+                windMode,
+                windCells: resolvedWindGrid.cells,
+                particleCells: resolvedWindGrid.cells,
+                windStepDeg: resolvedWindGrid.stepDeg,
+                windBbox: resolvedWindGrid.bbox,
+                showSst,
+                sstPoints: sstQ.data?.points ?? liveBundleQ.data?.sst ?? [],
+                showObsStations,
+                buoys: buoysQ.data?.buoys ?? liveBundleQ.data?.buoys ?? [],
+                landStations: landStationsQ.data?.stations ?? liveBundleQ.data?.landStations ?? [],
+                showNhcGis,
+                liveBundle: liveBundleQ.data ?? null,
+                firmsPoints: wildfireEnabled ? wildfireQ.data?.activeFires ?? [] : [],
+                firmsShapes: wildfireEnabled ? wildfireQ.data?.heatShapes ?? null : null,
+                nwmInundation: floodEnabled && nwmInundationEnabled ? floodQ.data?.inundation ?? null : null,
+              }}
               hurricaneImpact={
                 impactData
                   ? {

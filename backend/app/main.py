@@ -76,6 +76,7 @@ from app.adapters.cat_models import CatModelOrchestrator
 from app.routes_exposure import create_exposure_router
 from app.routes_extended import create_extended_router
 from app.routes_intake import create_intake_router
+from app.routes_live_weather import create_live_weather_router
 
 logger = logging.getLogger(__name__)
 
@@ -986,6 +987,13 @@ app.include_router(
     create_exposure_router(
         contract_store=CONTRACT_STORE,
         lineage=LINEAGE,
+        get_linked_edm_map=lambda: CAT_ORCH.linked_edms,
+    )
+)
+
+app.include_router(
+    create_live_weather_router(
+        contract_store=CONTRACT_STORE,
         get_linked_edm_map=lambda: CAT_ORCH.linked_edms,
     )
 )

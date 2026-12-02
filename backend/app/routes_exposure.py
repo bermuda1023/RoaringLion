@@ -283,10 +283,29 @@ def create_exposure_router(
 
     @router.get("/api/exposure/overlays/live-storms")
     def get_live_storms_list() -> dict:
-        """PerilVista-compatible live + replay storm picker list."""
+        """PerilVista-compatible live (NHC + JMA) + replay storm picker list."""
+        from app.exposure.jma_typhoon import fetch_active_typhoons
         from app.exposure.recon import fetch_active_nhc_storms
 
-        active = fetch_active_nhc_storms()
+        nhc_active = fetch_active_nhc_storms()
+        jma_active = [
+            {
+                "stormId": s.storm_id,
+                "name": s.name,
+                "nameJp": s.name_jp,
+                "year": s.year,
+                "classification": s.classification,
+                "intensityKt": s.intensity_kt,
+                "pressureMb": s.pressure_mb,
+                "lat": s.lat,
+                "lon": s.lon,
+                "isLive": True,
+                "agency": "JMA",
+                "label": s.label,
+            }
+            for s in fetch_active_typhoons()
+        ]
+        active = [*nhc_active, *jma_active]
         replay = [
             {"stormId": "AL142024", "name": "MILTON", "year": 2024, "classification": "HU", "intensityKt": 155, "landfallState": "FL", "landfallCategory": 3, "isLive": False, "label": "Milton (2024 · Cat 3 FL)"},
             {"stormId": "AL092024", "name": "HELENE", "year": 2024, "classification": "HU", "intensityKt": 120, "landfallState": "FL", "landfallCategory": 4, "isLive": False, "label": "Helene (2024 · Cat 4 FL)"},
@@ -343,19 +362,36 @@ def create_exposure_router(
     @router.get("/api/exposure/overlays/hazards/{hazard}")
     def get_hazard_overlay(hazard: str) -> dict:
         h = hazard.strip().lower()
-        if h not in {"tornado", "hail"}:
-            raise HTTPException(status_code=422, detail="hazard must be 'tornado' or 'hail'")
+        if h not in {"tornado", "hail", "wildfire"}:
+            raise HTTPException(status_code=422, detail="hazard must be 'tornado', 'hail', or 'wildfire'")
         return load_hazard_grid(h)  # type: ignore[arg-type]
 
     @router.get("/api/exposure/overlays/wildfire")
-    def get_wildfire_overlay() -> dict:
-        return fetch_live_wildfire()
+    def get_wildfire_overlay(
+        include_heat: bool = Query(default=True, alias="includeHeat"),
+        day_range: int = Query(default=1, ge=1, le=10, alias="dayRange"),
+    ) -> dict:
+        return fetch_live_wildfire(include_heat=include_heat, day_range=day_range)
 
     @router.get("/api/exposure/overlays/flood")
     def get_flood_overlay(
         min_severity: str = Query(default="Minor", alias="minSeverity"),
+        bbox: str | None = Query(default=None, description="Optional west,south,east,north (<= 25 sq deg) for NWM inundation"),
+        include_inundation: bool = Query(default=False, alias="includeInundation"),
     ) -> dict:
-        return fetch_live_flood(min_severity=min_severity)
+        parsed_bbox: tuple[float, float, float, float] | None = None
+        if bbox:
+            parts = [p.strip() for p in bbox.split(",")]
+            if len(parts) == 4:
+                try:
+                    parsed_bbox = (float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3]))
+                except ValueError:
+                    parsed_bbox = None
+        return fetch_live_flood(
+            min_severity=min_severity,
+            bbox=parsed_bbox,
+            include_inundation=include_inundation,
+        )
 
     @router.get("/api/exposure/clients", response_model=list[ExposureClientSummary])
     def list_exposure_clients(

@@ -18,6 +18,24 @@ import {
   stateNameFromUsps,
   type PlaceLevel,
 } from './exposureMap/fipsToUsps';
+import { LiveImageryLayer } from './exposureMap/LiveImageryLayer';
+import { LiveWeatherOverlayLayer } from './exposureMap/LiveWeatherOverlayLayer';
+import { ModelTrackLayer } from './exposureMap/ModelTrackLayer';
+import { StrikeProbabilityLayer } from './exposureMap/StrikeProbabilityLayer';
+import { TWOLayer } from './exposureMap/TWOLayer';
+import { WindParticleLayer, type ParticleCell } from './exposureMap/WindParticleLayer';
+import type {
+  BuoyObs,
+  EnsembleRiskResponse,
+  GTWOResponse,
+  ImageryStatus,
+  LandStationObs,
+  LiveStormBundle,
+  ModelTracksResponse,
+  SSTPoint,
+  WindGridCell,
+  WindMapMode,
+} from './exposureMap/weatherTypes';
 
 // Exposure Eclipse MapView (frontend/src/components/Map/MapView.tsx):
 // Mapbox light-v11, mercator, state/county vector tilesets colored with
@@ -193,7 +211,7 @@ export interface ReconOverlayData {
 }
 
 export interface HazardOverlayData {
-  hazard: 'tornado' | 'hail';
+  hazard: 'tornado' | 'hail' | 'wildfire';
   stepDeg: number;
   grid: { lat: number; lon: number; raw: number; normalised: number }[];
   legend: {
@@ -206,6 +224,36 @@ export interface HazardOverlayData {
     stops: number[];
     note?: string;
   };
+}
+
+export interface WeatherLayersProps {
+  showGtwo: boolean;
+  gtwoData?: GTWOResponse | null;
+  showModelTracks: boolean;
+  modelTracksData?: ModelTracksResponse | null;
+  showStrikeProb: boolean;
+  ensembleRiskData?: EnsembleRiskResponse | null;
+  showSatellite: boolean;
+  showRadar: boolean;
+  showLightning: boolean;
+  onImageryStatus?: (status: ImageryStatus | null) => void;
+  showWindHeatmap: boolean;
+  showWindParticles: boolean;
+  windMode: WindMapMode | null;
+  windCells: WindGridCell[];
+  particleCells: ParticleCell[];
+  windStepDeg: number;
+  windBbox: [number, number, number, number] | null;
+  showSst: boolean;
+  sstPoints: SSTPoint[];
+  showObsStations: boolean;
+  buoys: BuoyObs[];
+  landStations: LandStationObs[];
+  showNhcGis: boolean;
+  liveBundle?: LiveStormBundle | null;
+  firmsPoints?: { lat: number; lon: number; frpMw: number | null; satellite: string; acquiredAt: string }[];
+  firmsShapes?: GeoJSON.FeatureCollection | null;
+  nwmInundation?: GeoJSON.FeatureCollection | null;
 }
 
 export type ExposureMapMetric = 'TIV' | 'LOCATION_COUNT' | 'CONCENTRATION' | 'MARKET_SHARE';
@@ -234,6 +282,7 @@ interface ExposureMapProps {
   reconOverlay?: ReconOverlayData | null;
   hurricaneImpact?: HurricaneImpactOverlay | null;
   focusedCounty?: { geoid: string; name: string; state: string; lat: number; lon: number } | null;
+  weatherLayers?: WeatherLayersProps | null;
 }
 
 type Grain = 'state' | 'county';
@@ -371,6 +420,7 @@ export function ExposureMap({
   reconOverlay = null,
   hurricaneImpact = null,
   focusedCounty = null,
+  weatherLayers = null,
 }: ExposureMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
@@ -1611,7 +1661,59 @@ export function ExposureMap({
         onMouseLeave={() => setHover(null)}
       >
         {hasToken ? (
-          <div ref={containerRef} style={{ position: 'absolute', inset: 0 }} />
+          <>
+            <div ref={containerRef} style={{ position: 'absolute', inset: 0 }} />
+            {mapReady && weatherLayers && (
+              <>
+                <LiveImageryLayer
+                  map={mapRef.current}
+                  showSatellite={weatherLayers.showSatellite}
+                  showRadar={weatherLayers.showRadar}
+                  showLightning={weatherLayers.showLightning}
+                  onStatusChange={weatherLayers.onImageryStatus}
+                />
+                <LiveWeatherOverlayLayer
+                  map={mapRef.current}
+                  windCells={weatherLayers.windCells}
+                  windStepDeg={weatherLayers.windStepDeg}
+                  windMode={weatherLayers.windMode}
+                  showWindHeatmap={weatherLayers.showWindHeatmap}
+                  sstPoints={weatherLayers.sstPoints}
+                  showSst={weatherLayers.showSst}
+                  buoys={weatherLayers.buoys}
+                  landStations={weatherLayers.landStations}
+                  showObsStations={weatherLayers.showObsStations}
+                  bundle={weatherLayers.liveBundle}
+                  showNhcGis={weatherLayers.showNhcGis}
+                  firmsPoints={weatherLayers.firmsPoints}
+                  firmsShapes={weatherLayers.firmsShapes}
+                  nwmInundation={weatherLayers.nwmInundation}
+                />
+                <TWOLayer
+                  map={mapRef.current}
+                  show={weatherLayers.showGtwo}
+                  data={weatherLayers.gtwoData}
+                />
+                <ModelTrackLayer
+                  map={mapRef.current}
+                  show={weatherLayers.showModelTracks}
+                  data={weatherLayers.modelTracksData}
+                />
+                <StrikeProbabilityLayer
+                  map={mapRef.current}
+                  show={weatherLayers.showStrikeProb}
+                  data={weatherLayers.ensembleRiskData}
+                />
+                <WindParticleLayer
+                  map={mapRef.current}
+                  enabled={weatherLayers.showWindParticles && weatherLayers.showWindHeatmap}
+                  cells={weatherLayers.particleCells}
+                  bbox={weatherLayers.windBbox}
+                  stepDeg={weatherLayers.windStepDeg}
+                />
+              </>
+            )}
+          </>
         ) : (
           <div style={{ padding: 12, overflow: 'auto', height: '100%', background: '#ffffff', color: '#0f172a' }}>
             <div
