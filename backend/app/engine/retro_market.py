@@ -53,6 +53,22 @@ def aggregate_recovery(annual: np.ndarray, attachment: float, limit: float) -> n
     return np.clip(annual - float(attachment), 0.0, float(limit))
 
 
+def _event_subject(
+    annual: np.ndarray,
+    trial_ids: np.ndarray,
+    event_losses: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Split each year's subject across catalogue events, once, in proportion to event size."""
+    if event_losses.size == 0 or trial_ids.size == 0:
+        return None
+    trials = trial_ids.astype(np.int64) - 1
+    weights = np.maximum(event_losses.astype(np.float64, copy=False), 0.0)
+    trial_total = np.bincount(trials, weights=weights, minlength=int(annual.shape[0]))
+    denom = trial_total[trials]
+    share = np.divide(weights, denom, out=np.zeros(weights.shape, dtype=np.float64), where=denom > 1e-12)
+    return trials, share * annual[trials]
+
+
 def occurrence_recovery(
     annual: np.ndarray,
     trial_ids: np.ndarray,
@@ -61,17 +77,12 @@ def occurrence_recovery(
     limit: float,
 ) -> np.ndarray:
     """Occurrence XL on a year whose events share the annual subject in proportion to event size."""
-    n = int(annual.shape[0])
-    if event_losses.size == 0 or trial_ids.size == 0:
+    split = _event_subject(annual, trial_ids, event_losses)
+    if split is None:
         return aggregate_recovery(annual, attachment, limit)
-    trials = trial_ids.astype(np.int64) - 1
-    weights = np.maximum(event_losses.astype(np.float64), 0.0)
-    trial_total = np.bincount(trials, weights=weights, minlength=n).astype(np.float64)
-    denom = trial_total[trials]
-    share = np.divide(weights, denom, out=np.zeros(weights.shape, dtype=np.float64), where=denom > 1e-12)
-    event_subject = share * annual[trials]
+    trials, event_subject = split
     recovery = np.clip(event_subject - float(attachment), 0.0, float(limit))
-    return np.bincount(trials, weights=recovery, minlength=n).astype(np.float64)
+    return np.bincount(trials, weights=recovery, minlength=int(annual.shape[0])).astype(np.float64)
 
 
 def _curve_points(req: Any) -> dict[str, list[tuple[float, float]]]:
@@ -91,18 +102,6 @@ def _attachments(subject: np.ndarray) -> list[float]:
         if not found or att > found[-1] + 1.0:
             found.append(att)
     return found or [1.0]
-
-
-def _recovery_for(
-    subject: np.ndarray,
-    yelt: YeltTable,
-    structure: str,
-    attachment: float,
-    limit: float,
-) -> np.ndarray:
-    if structure == "OCCURRENCE":
-        return occurrence_recovery(subject, yelt.trial_ids, yelt.losses, attachment, limit)
-    return aggregate_recovery(subject, attachment, limit)
 
 
 def _within_rol(req: Any, rol_pct: float) -> bool:
@@ -172,31 +171,63 @@ def _candidate_item(
     }
 
 
+def _priced_candidates(
+    subject: np.ndarray,
+    yelt: YeltTable,
+    req: Any,
+    *,
+    only: list[tuple[str, float, float]] | None = None,
+) -> list[dict[str, Any]]:
+    """Price covers from one event split. `only` restricts the menu to existing (structure, attachment, limit) rows."""
+    if subject.size == 0:
+        return []
+    curves = _curve_points(req)
+    n = int(subject.shape[0])
+    split = _event_subject(subject, yelt.trial_ids, yelt.losses)
+    wanted = {(s, round(a, 4), round(lim, 4)) for s, a, lim in only} if only is not None else None
+    items: list[dict[str, Any]] = []
+    menu = only if only is not None else [
+        (structure, attachment, float(limit))
+        for structure in ("AGGREGATE", "OCCURRENCE")
+        for attachment in _attachments(subject)
+        for limit in RETRO_LIMITS_M
+    ]
+    for structure, attachment, limit in menu:
+        if wanted is not None and (structure, round(attachment, 4), round(limit, 4)) not in wanted:
+            continue
+        if structure == "OCCURRENCE" and split is not None:
+            trials, event_subject = split
+            recovery = np.bincount(
+                trials,
+                weights=np.clip(event_subject - attachment, 0.0, limit),
+                minlength=n,
+            ).astype(np.float64)
+        elif structure == "OCCURRENCE":
+            recovery = aggregate_recovery(subject, attachment, limit)
+        else:
+            recovery = aggregate_recovery(subject, attachment, limit)
+        el = float(np.mean(recovery))
+        lol_pct = (el / limit) * 100.0 if limit > 1e-9 else 0.0
+        rol_pct = interpolate_rol_pct(curves.get(structure) or DEFAULT_CURVES["AGGREGATE"], lol_pct)
+        if not _within_rol(req, rol_pct):
+            items.append({"blocked": True, "structure": structure, "attachment": attachment, "limit": limit, "recovery": recovery})
+            continue
+        item = _candidate_item(
+            structure=structure,
+            attachment=attachment,
+            limit=limit,
+            rol_pct=rol_pct,
+            recovery=recovery,
+        )
+        items.append(item)
+    return items
+
+
 def build_market_retro_items(subject: np.ndarray, yelt: YeltTable, req: Any) -> list[dict[str, Any]]:
     """Up to 12 covers: two structures, two attachments, three limits, priced off the curves."""
     if subject.size == 0 or float(np.max(subject)) <= 1e-6:
         return []
-    curves = _curve_points(req)
-    items: list[dict[str, Any]] = []
-    for structure in ("AGGREGATE", "OCCURRENCE"):
-        for attachment in _attachments(subject):
-            for limit in RETRO_LIMITS_M:
-                recovery = _recovery_for(subject, yelt, structure, attachment, limit)
-                el = float(np.mean(recovery))
-                lol_pct = (el / float(limit)) * 100.0 if limit > 1e-9 else 0.0
-                rol_pct = interpolate_rol_pct(curves[structure], lol_pct)
-                if not _within_rol(req, rol_pct):
-                    continue
-                items.append(
-                    _candidate_item(
-                        structure=structure,
-                        attachment=attachment,
-                        limit=float(limit),
-                        rol_pct=rol_pct,
-                        recovery=recovery,
-                    )
-                )
-    return items
+    return [it for it in _priced_candidates(subject, yelt, req) if not it.get("blocked")]
 
 
 def reprice_market_retro(
@@ -211,17 +242,35 @@ def reprice_market_retro(
     if not idxs:
         return False
     subject = subject_annual(items, mat, weights)
-    curves = _curve_points(req)
+    only = [
+        (
+            str(items[i].get("retro_structure") or "AGGREGATE"),
+            float(items[i].get("attachment_m") or 0.0),
+            float(items[i].get("cover_limit_m") or items[i].get("limit_1x") or 0.0),
+        )
+        for i in idxs
+    ]
+    priced = _priced_candidates(subject, yelt, req, only=only)
+    by_key = {
+        (
+            str(it.get("retro_structure") or it.get("structure")),
+            round(float(it.get("attachment_m") or it.get("attachment") or 0.0), 4),
+            round(float(it.get("cover_limit_m") or it.get("limit") or 0.0), 4),
+        ): it
+        for it in priced
+    }
+    changed = False
     for i in idxs:
         it = items[i]
-        structure = str(it.get("retro_structure") or "AGGREGATE")
-        attachment = float(it.get("attachment_m") or 0.0)
-        limit = float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0)
-        recovery = _recovery_for(subject, yelt, structure, attachment, limit)
-        el = float(np.mean(recovery))
-        lol_pct = (el / limit) * 100.0 if limit > 1e-9 else 0.0
-        rol_pct = interpolate_rol_pct(curves.get(structure) or DEFAULT_CURVES["AGGREGATE"], lol_pct)
-        if not _within_rol(req, rol_pct) or limit <= 0:
+        key = (
+            str(it.get("retro_structure") or "AGGREGATE"),
+            round(float(it.get("attachment_m") or 0.0), 4),
+            round(float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0), 4),
+        )
+        nxt = by_key.get(key)
+        if nxt is None or nxt.get("blocked") or key[2] <= 0:
+            if not it.get("retro_blocked"):
+                changed = True
             it["retro_blocked"] = True
             it["prem_1x"] = 0.0
             it["el_1x"] = 0.0
@@ -230,15 +279,16 @@ def reprice_market_retro(
             it["net_income_1x"] = 0.0
             mat[i] = 0
             continue
-        premium = limit * rol_pct / 100.0
-        profit = el - premium
+        premium = float(nxt["prem_1x"])
+        if abs(premium - float(it.get("prem_1x") or 0.0)) > max(0.05, 0.02 * premium):
+            changed = True
         it["retro_blocked"] = False
         it["prem_1x"] = premium
-        it["el_1x"] = el
-        it["profit_1x"] = profit
-        it["rol_pct"] = rol_pct
-        it["capital_1x"] = deployed_capital_m(0.0, premium, is_hedge=True)
-        it["net_income_1x"] = -premium
-        it["standalone_roc_pct"] = (profit / it["capital_1x"]) * 100.0 if it["capital_1x"] > 1e-9 else 0.0
-        mat[i] = -recovery.astype(np.float32)
-    return True
+        it["el_1x"] = float(nxt["el_1x"])
+        it["profit_1x"] = float(nxt["profit_1x"])
+        it["rol_pct"] = float(nxt["rol_pct"])
+        it["capital_1x"] = float(nxt["capital_1x"])
+        it["net_income_1x"] = float(nxt["net_income_1x"])
+        it["standalone_roc_pct"] = float(nxt["standalone_roc_pct"])
+        mat[i] = -np.asarray(nxt["recovery"], dtype=np.float32)
+    return changed

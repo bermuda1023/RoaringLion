@@ -3357,7 +3357,11 @@ def explore_efficient_frontier(
 
     # Always trace the Pareto frontier with MAX_EXPECTED_PROFIT at each TVaR budget so every point
     # is genuinely Pareto-efficient, regardless of which primary objective selects the recommended point.
-    sweep_req = layer_req.model_copy(update={"objective": "MAX_EXPECTED_PROFIT"})
+    # Layer-count caps are on/off integers. Keep them off the frontier sweep so those solves stay linear,
+    # and enforce the count once on the recommended point below.
+    sweep_req = layer_req.model_copy(
+        update={"objective": "MAX_EXPECTED_PROFIT", "min_retro_layers": None, "max_retro_layers": None}
+    )
     handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
 
     # Probe the maximum achievable TVaR-250 under all non-TVaR constraints (collateral, RP caps, layer bounds)
@@ -3515,7 +3519,7 @@ def explore_efficient_frontier(
             del handle
             tail_idx = _select_tail_scenarios(mat)
             tail_mat = mat[:, tail_idx]
-            handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
+            handle = _build_highs_model(req=layer_req, items=items, mat=mat, tail_mat=tail_mat)
             cap = float(frontier_pts[budget_idx].target_tvar_250_m)
             solver_name, status_str, opt_w, diags = _solve_handle(
                 handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
@@ -3670,7 +3674,8 @@ def compute_optimizer_baseline(
 ) -> OptimizerBaselineResponse:
     """Compute exact current-portfolio baseline metrics & pass/breach readouts for every configured constraint."""
     t0 = time.perf_counter()
-    layer_req = req.model_copy(update={"granularity": "LAYER"})
+    # Current shares of suggested retro covers are zero, so the live readout does not need those columns.
+    layer_req = req.model_copy(update={"granularity": "LAYER", "suggest_retro_from_market": False})
     items, mat = _build_vectors(
         programmes,
         yelt,
