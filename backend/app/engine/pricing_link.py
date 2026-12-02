@@ -227,6 +227,27 @@ def compute_pricing_economics(
     if link.premium <= 0:
         warnings.append("Linked layer has no premium, so ratios are unavailable.")
 
+    our_limit_val = link.limit * link.signed_line if link.limit else None
+    technical_price: float | None = None
+    rate_adequacy_pct: float | None = None
+    if our_limit_val and our_limit_val > 0 and not link.is_hedge:
+        from app.engine.pricing_periods_fx import TechnicalPricingRequest, compute_technical_pricing
+
+        tech = compute_technical_pricing(
+            TechnicalPricingRequest(
+                expected_loss_m=max(0.0, exp_loss),
+                allocated_capital_m=max(0.0, our_tvar),
+                limit_m=our_limit_val,
+                expected_rip_m=max(0.0, exp_rip),
+                brokerage_pct=max(0.0, min(0.9, link.brokerage_pct)),
+                quoted_rol_pct=(rol * 100.0) if rol is not None else None,
+            )
+        )
+        technical_price = tech.technical_premium_m
+        rate_adequacy_pct = tech.rate_adequacy_pct
+
+    margin_pct = round((profit / our_premium) * 100.0, 2) if our_premium > 0 else None
+
     return PricingEconomics(
         source=link.source,
         contract_id=link.contract_id,
@@ -234,6 +255,7 @@ def compute_pricing_economics(
         contract_name=link.contract_name,
         direction=link.direction,
         is_hedge=link.is_hedge,
+        layer_id=link.layer_node_id,
         layer_node_id=link.layer_node_id,
         layer_code=link.layer_code,
         layer_label=link.layer_label,
@@ -246,7 +268,7 @@ def compute_pricing_economics(
         premium=round(link.premium, 6),
         written_line=link.written_line,
         signed_line=link.signed_line,
-        our_limit=round(link.limit * link.signed_line, 6) if link.limit else None,
+        our_limit=round(our_limit_val, 6) if our_limit_val else None,
         our_premium=round(our_premium, 6),
         brokerage_pct=0.0 if link.is_hedge else link.brokerage_pct,
         brokerage=round(brokerage, 6),
@@ -261,6 +283,9 @@ def compute_pricing_economics(
         multiple=round(rol / loss_on_line, 4) if rol and loss_on_line else None,
         tvar_250=round(our_tvar, 6),
         return_on_tvar=round(profit / our_tvar, 6) if our_tvar > 0 else None,
+        technical_price=technical_price,
+        rate_adequacy_pct=rate_adequacy_pct,
+        margin_pct=margin_pct,
         warnings=warnings,
     )
 
@@ -327,7 +352,7 @@ def extract_rollup_layers(
             target_layers = [n for n in target_prog.graph.nodes if n.node_type in LAYER_NODE_TYPES]
             if not target_layers:
                 continue
-            wanted_lid = str(px.params.get("layerNodeId") or "").strip()
+            wanted_lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
             target_layer = next((n for n in target_layers if n.node_id == wanted_lid), target_layers[0])
             target_key = (target_prog.programme_id, target_layer.node_id)
             if target_key in claimed_targets:

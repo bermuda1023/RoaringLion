@@ -162,6 +162,7 @@ class PricingEconomics(CamelModel):
     contract_name: str
     direction: str = "ASSUMED"
     is_hedge: bool = False
+    layer_id: str = ""
     layer_node_id: str
     layer_code: str = ""
     layer_label: str
@@ -189,6 +190,9 @@ class PricingEconomics(CamelModel):
     multiple: float | None = None
     tvar_250: float
     return_on_tvar: float | None = None
+    technical_price: float | None = None
+    rate_adequacy_pct: float | None = None
+    margin_pct: float | None = None
     warnings: list[str] = []
 
 

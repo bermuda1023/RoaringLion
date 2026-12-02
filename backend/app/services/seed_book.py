@@ -78,6 +78,8 @@ class ProgrammeSeed:
     cedent_credit_rating: str = "AM Best A"
     new_or_renewal: str = "RENEWAL"
     written_date: str = "2026-11-20"
+    inception_date: str | None = None
+    expiry_date: str | None = None
     hours_clause: int = 72
     brokerage_pct: float = 0.10
     fronting_fee_pct: float = 0.02
@@ -1495,6 +1497,7 @@ def _build_seed_graph(
         px_params = {
             "contractId": pid,
             "layerNodeId": lyr_id,
+            "layerId": lyr_id,
             "labelName": "Pricing",
             "linkedLabel": linked_label,
         }
@@ -1609,8 +1612,8 @@ def build_synthetic_book_records(
             structure=spec.structure.value,
             instrument=spec.instrument.value,
             placement=spec.placement.value,
-            inception_date=f"{spec.treaty_year}-01-01",
-            expiry_date=f"{spec.treaty_year}-12-31",
+            inception_date=spec.inception_date or f"{spec.treaty_year}-01-01",
+            expiry_date=spec.expiry_date or f"{spec.treaty_year}-12-31",
             portfolio_snapshot_date=spec.portfolio_snapshot_date,
             hours_clause=spec.hours_clause,
             written_line=1.0,

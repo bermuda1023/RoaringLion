@@ -18,8 +18,96 @@ export type ConnectResult = { graph: GraphSpec } | { error: string };
 
 function claim(params: Record<string, unknown>): string | null {
   const cid = typeof params.contractId === 'string' ? params.contractId.trim() : '';
-  const lid = typeof params.layerNodeId === 'string' ? params.layerNodeId.trim() : '';
+  const lid =
+    typeof params.layerNodeId === 'string' && params.layerNodeId.trim()
+      ? params.layerNodeId.trim()
+      : typeof params.layerId === 'string'
+        ? params.layerId.trim()
+        : '';
   return cid && lid ? `${cid}::${lid}` : null;
+}
+
+const LAYER_NODE_TYPE_SET = new Set([
+  'OCC_XL',
+  'AGG_XL',
+  'QUOTA_SHARE',
+  'AGG_QUOTA_SHARE',
+  'SURPLUS_SHARE',
+  'CASCADING_TOWER',
+  'ILW_OPTION',
+]);
+
+export interface UnlinkedLayerInfo {
+  nodeId: string;
+  layerCode: string;
+  label: string;
+}
+
+/**
+ * Mirrors backend `validate_layers_have_pricing_outputs_for_bind`.
+ * Returns layers on `programmeId` that lack a linked PRICING_OUTPUT node with an incoming edge.
+ */
+export function unlinkedLayersForBind(
+  programmeId: string,
+  graph: GraphSpec | null | undefined,
+  allContracts?: { programmeId: string; graph?: GraphSpec | null }[],
+): UnlinkedLayerInfo[] {
+  if (!graph) return [];
+  const layerNodes = graph.nodes.filter((n) => LAYER_NODE_TYPE_SET.has(n.nodeType));
+  if (layerNodes.length === 0) {
+    return [{ nodeId: '', layerCode: '', label: 'No layers configured' }];
+  }
+  const linked = new Set<string>();
+  const byId = new Map(graph.nodes.map((n) => [n.nodeId, n]));
+  for (const px of graph.nodes) {
+    if (px.nodeType !== 'PRICING_OUTPUT') continue;
+    const inEdges = graph.edges.filter((e) => e.target === px.nodeId && byId.has(e.source));
+    if (inEdges.length === 0) continue;
+    const cid = typeof px.params.contractId === 'string' ? px.params.contractId.trim() : '';
+    const lid =
+      typeof px.params.layerNodeId === 'string' && px.params.layerNodeId.trim()
+        ? px.params.layerNodeId.trim()
+        : typeof px.params.layerId === 'string'
+          ? px.params.layerId.trim()
+          : '';
+    if (cid === programmeId && lid) {
+      linked.add(lid);
+    } else if (!cid && px.params.unlinked !== true) {
+      for (const e of inEdges) {
+        const src = byId.get(e.source);
+        if (src && LAYER_NODE_TYPE_SET.has(src.nodeType)) {
+          linked.add(e.source);
+        }
+      }
+    }
+  }
+
+  for (const other of allContracts ?? []) {
+    if (other.programmeId === programmeId || !other.graph) continue;
+    const otherIds = new Set(other.graph.nodes.map((n) => n.nodeId));
+    for (const px of other.graph.nodes) {
+      if (px.nodeType !== 'PRICING_OUTPUT') continue;
+      const cid = typeof px.params.contractId === 'string' ? px.params.contractId.trim() : '';
+      const lid =
+        typeof px.params.layerNodeId === 'string' && px.params.layerNodeId.trim()
+          ? px.params.layerNodeId.trim()
+          : typeof px.params.layerId === 'string'
+            ? px.params.layerId.trim()
+            : '';
+      if (cid !== programmeId || !lid) continue;
+      if (other.graph.edges.some((e) => e.target === px.nodeId && otherIds.has(e.source))) {
+        linked.add(lid);
+      }
+    }
+  }
+
+  return layerNodes
+    .filter((n) => !linked.has(n.nodeId))
+    .map((n) => ({
+      nodeId: n.nodeId,
+      layerCode: typeof n.params.layerCode === 'string' ? n.params.layerCode.trim() : '',
+      label: n.label,
+    }));
 }
 
 export function removeEdge(graph: GraphSpec, edgeId: string): GraphSpec {

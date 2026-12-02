@@ -175,7 +175,7 @@ def _layer_node(spec: ContractLayerSpec, node_id: str, written: float, signed: f
 
 
 def _pricing_node(programme_id: str, layer_id: str, layer_name: str, position: dict) -> GraphNodeSpec:
-    params: dict = {"contractId": programme_id, "layerNodeId": layer_id} if programme_id else {}
+    params: dict = {"contractId": programme_id, "layerNodeId": layer_id, "layerId": layer_id} if programme_id else {}
     return GraphNodeSpec(
         node_id=f"px-{layer_id}",
         node_type=NodeType.PRICING_OUTPUT,
@@ -472,7 +472,7 @@ def add_layer_to_graph(
         if anchor is None:
             raise ValueError("Add a loss source to the programme's structure before adding layers")
         inputs = [(anchor.node_id, 1, 1.0)]
-    lyr_id = f"lyr-{uuid.uuid4().hex[:8]}"
+    lyr_id = f"lyr-{programme_id}-{uuid.uuid4().hex[:6]}" if programme_id else f"lyr-{uuid.uuid4().hex[:8]}"
     x = layers[0].position.get("x", 600) if layers else 600
     y = max((n.position.get("y", 0) for n in layers), default=-120) + 140
     name = spec.name if (spec.name or "").strip() else _ordinal_name(len(layers) + 1, spec.layer_type)
@@ -644,19 +644,26 @@ def enrich_layers_with_loss_ratio(
     adjusted_nodes: list,
     programme_id: str,
 ) -> list[ContractLayer]:
-    """Attach read-only modelled Adjusted EL, Expected RIP, and Loss Ratio to each ContractLayer."""
-    pricing_by_layer = {
-        m.pricing.layer_node_id: m.pricing
-        for m in adjusted_nodes
-        if getattr(m, "pricing", None) is not None and m.pricing.contract_id == programme_id
-    }
+    """Attach read-only modelled metrics from linked Pricing Output nodes to each ContractLayer."""
+    pricing_by_layer: dict[str, object] = {}
+    for m in adjusted_nodes:
+        p = getattr(m, "pricing", None)
+        if p is None or p.contract_id != programme_id:
+            continue
+        lid = getattr(p, "layer_id", None) or p.layer_node_id
+        if lid and (lid not in pricing_by_layer or getattr(p, "source", "") == "LINKED"):
+            pricing_by_layer[lid] = p
     node_by_id = {m.node_id: m for m in adjusted_nodes}
     for l in layers:
         p = pricing_by_layer.get(l.node_id)
         if p is not None:
             l.expected_loss = round(float(p.expected_loss), 6)
             l.expected_rip = round(float(p.expected_rip), 6)
+            l.expected_profit = round(float(p.expected_profit), 6)
             l.loss_ratio = p.loss_ratio
+            l.technical_price = getattr(p, "technical_price", None)
+            l.rate_adequacy_pct = getattr(p, "rate_adequacy_pct", None)
+            l.margin_pct = getattr(p, "margin_pct", None)
             continue
         m = node_by_id.get(l.node_id)
         if m is not None:
@@ -731,12 +738,15 @@ def graph_layers(
             if px.node_type != NodeType.PRICING_OUTPUT:
                 continue
             cid = str(px.params.get("contractId") or "").strip()
-            lid = str(px.params.get("layerNodeId") or "").strip()
+            lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+            in_srcs = [nodes_by_id[e.source] for e in graph.edges if e.target == px.node_id and e.source in nodes_by_id]
+            feeder_id = in_srcs[0].node_id if in_srcs else None
+            feeder_label = " + ".join(s.label for s in in_srcs) if in_srcs else None
             if cid == programme_id and lid and lid not in link_by_layer:
-                in_srcs = [nodes_by_id[e.source] for e in graph.edges if e.target == px.node_id and e.source in nodes_by_id]
-                feeder_id = in_srcs[0].node_id if in_srcs else None
-                feeder_label = " + ".join(s.label for s in in_srcs) if in_srcs else None
                 link_by_layer[lid] = (px.node_id, px.label, feeder_id, feeder_label)
+            elif not cid and not px.params.get("unlinked") and feeder_id and feeder_id not in link_by_layer:
+                if nodes_by_id[feeder_id].node_type in _LAYER_TYPES:
+                    link_by_layer[feeder_id] = (px.node_id, px.label, feeder_id, feeder_label)
 
     for node in graph.nodes:
         if node.node_type not in _LAYER_TYPES:
@@ -778,6 +788,8 @@ def graph_layers(
         out.append(
             ContractLayer(
                 node_id=node.node_id,
+                layer_id=node.node_id,
+                programme_id=programme_id or "",
                 layer_code=assigned_codes[node.node_id],
                 label=node.label,
                 node_type=node.node_type.value,
@@ -798,6 +810,7 @@ def graph_layers(
                 name=label_name(p, node.label),
                 terms=node_terms(node.node_type, p),
                 auto_label=p.get("autoLabel") is not False,
+                has_linked_pricing_output=bool(link_info and link_info[2]),
                 linked_pricing_node_id=link_info[0] if link_info else None,
                 linked_pricing_label=link_info[1] if link_info else None,
                 linked_feeder_node_id=link_info[2] if link_info else None,
@@ -816,7 +829,7 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
                 if px.node_type != NodeType.PRICING_OUTPUT:
                     continue
                 cid = str(px.params.get("contractId") or "").strip()
-                lid = str(px.params.get("layerNodeId") or "").strip()
+                lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
                 if cid == c.programme_id and lid and lid not in link_map:
                     in_srcs = [nodes_by_id[e.source] for e in other.graph.edges if e.target == px.node_id and e.source in nodes_by_id]
                     feeder_id = in_srcs[0].node_id if in_srcs else None
@@ -830,6 +843,168 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
         programme_id=c.programme_id,
         pricing_link_map=link_map,
     )
+
+
+def validate_global_layer_ids_unique(
+    programme_id: str,
+    graph: GraphSpec,
+    all_contracts: list[ContractFull] | None = None,
+    *,
+    existing_graph_rows: list[tuple[str, str]] | None = None,
+) -> None:
+    """Enforce globally unique layer IDs across all programmes in the system."""
+    seen_here: set[str] = set()
+    layer_nodes = [n for n in graph.nodes if n.node_type in _LAYER_TYPES]
+    for node in layer_nodes:
+        nid = (node.node_id or "").strip()
+        if not nid:
+            raise ValueError("Every layer must have a non-empty unique layer ID")
+        if nid in seen_here:
+            raise ValueError(f"Duplicate layer ID '{nid}' within programme '{programme_id}'")
+        seen_here.add(nid)
+
+    other_layer_owners: dict[str, str] = {}
+    if existing_graph_rows is not None:
+        layer_type_vals = {t.value for t in _LAYER_TYPES}
+        for other_pid, raw_g in existing_graph_rows:
+            if other_pid == programme_id or not raw_g:
+                continue
+            try:
+                gdict = json.loads(raw_g)
+            except Exception:
+                continue
+            for n in gdict.get("nodes") or []:
+                ntype = str(n.get("node_type") or n.get("nodeType") or "")
+                nid = str(n.get("node_id") or n.get("nodeId") or "").strip()
+                if ntype in layer_type_vals and nid:
+                    other_layer_owners[nid] = other_pid
+    elif all_contracts is not None:
+        for other in all_contracts:
+            if other.programme_id == programme_id:
+                continue
+            for node in other.graph.nodes:
+                if node.node_type in _LAYER_TYPES and node.node_id:
+                    other_layer_owners[node.node_id] = other.programme_id
+
+    for nid in seen_here:
+        owner = other_layer_owners.get(nid)
+        if owner is not None:
+            raise ValueError(
+                f"Layer ID '{nid}' is already used by programme '{owner}'. "
+                "Layer IDs must be globally unique across all programmes."
+            )
+
+
+def validate_layers_have_pricing_outputs_for_bind(
+    programme_id: str,
+    graph: GraphSpec,
+    all_contracts: list[ContractFull],
+) -> None:
+    """Hard bind guard: every layer on a programme must have a linked Pricing Output node before binding."""
+    layer_nodes = [n for n in graph.nodes if n.node_type in _LAYER_TYPES]
+    if not layer_nodes:
+        raise ValueError(
+            f"Cannot bind programme '{programme_id}': no layers found. "
+            "Add at least one layer with a linked Pricing Output node before binding."
+        )
+
+    linked_layers: set[str] = set()
+
+    # Check Pricing Output nodes on this programme's graph
+    nodes_by_id = {n.node_id: n for n in graph.nodes}
+    for px in graph.nodes:
+        if px.node_type != NodeType.PRICING_OUTPUT:
+            continue
+        in_edges = [e for e in graph.edges if e.target == px.node_id and e.source in nodes_by_id]
+        if not in_edges:
+            continue
+        cid = str(px.params.get("contractId") or "").strip()
+        lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+        if cid == programme_id and lid:
+            linked_layers.add(lid)
+        elif not cid and not px.params.get("unlinked"):
+            for e in in_edges:
+                if nodes_by_id[e.source].node_type in _LAYER_TYPES:
+                    linked_layers.add(e.source)
+
+    # Also check cross-programme explicit Pricing Output links pointing to this programme
+    for other in all_contracts:
+        if other.programme_id == programme_id:
+            continue
+        other_nodes = {n.node_id: n for n in other.graph.nodes}
+        for px in other.graph.nodes:
+            if px.node_type != NodeType.PRICING_OUTPUT:
+                continue
+            cid = str(px.params.get("contractId") or "").strip()
+            lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+            if cid != programme_id or not lid:
+                continue
+            if any(e.target == px.node_id and e.source in other_nodes for e in other.graph.edges):
+                linked_layers.add(lid)
+
+    missing = [n for n in layer_nodes if n.node_id not in linked_layers]
+    if missing:
+        names = ", ".join(
+            f"{str(n.params.get('layerCode') or '').strip() or n.node_id} ({n.label})"
+            for n in missing
+        )
+        raise ValueError(
+            f"Cannot bind programme: layer(s) {names} do not have a linked Pricing Output node. "
+            "Link a Pricing Output node to every layer in Structuring Studio before binding."
+        )
+
+
+def _remap_cloned_graph_layer_ids(
+    graph: GraphSpec,
+    new_programme_id: str,
+    *,
+    src_programme_id: str | None = None,
+    old_unique_code: str = "",
+    new_unique_code: str = "",
+) -> GraphSpec:
+    """Remap layer and pricing-output node IDs on a cloned graph so they are globally unique to new_programme_id."""
+    cloned = graph.model_copy(deep=True)
+    id_map: dict[str, str] = {}
+    layer_idx = 0
+    for node in cloned.nodes:
+        if node.node_type in _LAYER_TYPES:
+            layer_idx += 1
+            new_lyr_id = f"lyr-{new_programme_id}" if layer_idx == 1 else f"lyr-{new_programme_id}-{layer_idx}"
+            id_map[node.node_id] = new_lyr_id
+            node.node_id = new_lyr_id
+
+    for node in cloned.nodes:
+        if node.node_type == NodeType.PRICING_OUTPUT:
+            p = dict(node.params)
+            old_lid = str(p.get("layerNodeId") or p.get("layerId") or "").strip()
+            new_lid = id_map.get(old_lid, old_lid)
+            if src_programme_id and p.get("contractId") == src_programme_id:
+                p["contractId"] = new_programme_id
+            if new_lid:
+                p["layerNodeId"] = new_lid
+                p["layerId"] = new_lid
+            if old_unique_code and new_unique_code and isinstance(p.get("linkedLabel"), str):
+                p["linkedLabel"] = p["linkedLabel"].replace(old_unique_code, new_unique_code)
+            node.params = p
+            if new_lid and new_lid != old_lid:
+                new_px_id = f"px-{new_lid}"
+                id_map[node.node_id] = new_px_id
+                node.node_id = new_px_id
+            elif not old_lid:
+                # Legacy upstream pricing output: remap node_id based on incoming edge
+                in_edge = next((e for e in cloned.edges if e.target == node.node_id and e.source in id_map), None)
+                if in_edge is not None:
+                    new_px_id = f"px-{id_map[in_edge.source]}"
+                    id_map[node.node_id] = new_px_id
+                    node.node_id = new_px_id
+
+    for edge in cloned.edges:
+        if edge.source in id_map:
+            edge.source = id_map[edge.source]
+        if edge.target in id_map:
+            edge.target = id_map[edge.target]
+
+    return cloned
 
 
 def validate_pricing_links_one_to_one(
@@ -860,7 +1035,7 @@ def validate_pricing_links_one_to_one(
             t_layers = contract_layers(target)
             if not t_layers:
                 continue
-            wanted = str(px.params.get("layerNodeId") or "").strip()
+            wanted = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
             t_layer = next((l for l in t_layers if l.node_id == wanted), t_layers[0])
             other_claims[(cid, t_layer.node_id)] = (owner_code, px.label)
 
@@ -877,16 +1052,17 @@ def validate_pricing_links_one_to_one(
         t_layers = contract_layers(target)
         if not t_layers:
             raise ValueError(f"Contract '{target.profile.unique_code or cid}' has no CMS layers to link")
-        wanted = str(px.params.get("layerNodeId") or "").strip()
+        wanted = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
         if wanted:
             t_layer = next((l for l in t_layers if l.node_id == wanted), None)
             if t_layer is None:
                 raise ValueError(
                     f"Pricing Output '{px.label}' links to unknown layer '{wanted}' on contract '{target.profile.unique_code or cid}'"
                 )
+            px.params = {**px.params, "layerNodeId": t_layer.node_id, "layerId": t_layer.node_id}
         else:
             t_layer = t_layers[0]
-            px.params = {**px.params, "layerNodeId": t_layer.node_id}
+            px.params = {**px.params, "layerNodeId": t_layer.node_id, "layerId": t_layer.node_id}
 
         key = (cid, t_layer.node_id)
         layer_desc = f"{t_layer.layer_code} ({t_layer.name or t_layer.label})" if t_layer.layer_code else (t_layer.name or t_layer.label)
@@ -990,11 +1166,11 @@ def _active_rollup_layers(rec: ContractRecord, graph: GraphSpec) -> list[Contrac
         if l.limit
     ]
     linked_ids = {
-        str(n.params.get("layerNodeId") or "").strip()
+        str(n.params.get("layerNodeId") or n.params.get("layerId") or "").strip()
         for n in graph.nodes
         if n.node_type == NodeType.PRICING_OUTPUT
         and str(n.params.get("contractId") or "").strip() == rec.programme_id
-        and str(n.params.get("layerNodeId") or "").strip()
+        and str(n.params.get("layerNodeId") or n.params.get("layerId") or "").strip()
     }
     return [l for l in all_layers if l.node_id in linked_ids] if linked_ids else all_layers
 
@@ -1225,13 +1401,21 @@ class ContractStore:
                     prior_uplift = prog.uplift_set.model_copy(
                         update={"uplift_set_id": "upl-farmers-us-26", "name": "Farmers US 2026 House Uplift"}
                     )
-                    prior_graph = prog.graph.model_copy(
-                        deep=True,
-                        update={"graph_id": "grp-farmers-us-26", "name": "Farmers US Wind Tower 2026"},
+                    prior_graph = _remap_cloned_graph_layer_ids(
+                        prog.graph.model_copy(
+                            deep=True,
+                            update={"graph_id": "grp-farmers-us-26", "name": "Farmers US Wind Tower 2026"},
+                        ),
+                        "prog-farmers-us-26",
+                        src_programme_id=prog.programme_id,
                     )
                     for n in prior_graph.nodes:
                         if n.node_type in _LAYER_TYPES:
                             n.params = {**n.params, "rarcPct": 4.5}
+                    prior_graph.content_hash = canonical_hash({
+                        "nodes": [n.model_dump() for n in prior_graph.nodes],
+                        "edges": [e.model_dump() for e in prior_graph.edges],
+                    })
                     db.add(
                         ContractRecord(
                             programme_id="prog-farmers-us-26",
@@ -1750,6 +1934,10 @@ class ContractStore:
             if _existing_contracts is not None
             else (self.list_contracts() if need_existing else [])
         )
+        with get_session() as db:
+            existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
+        if any(pid == prog_id for pid, _ in existing_rows):
+            raise ValueError(f"Programme ID '{prog_id}' already exists")
         graph = normalized_payload.graph or _default_graph_for_contract(
             normalized_payload,
             prog_id,
@@ -1758,6 +1946,9 @@ class ContractStore:
         if normalized_payload.graph is not None:
             ensure_layer_codes(graph, strict=True)
             validate_pricing_links_one_to_one(prog_id, graph, all_existing)
+        validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
+        if normalized_payload.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS):
+            validate_layers_have_pricing_outputs_for_bind(prog_id, graph, all_existing)
         collateral = (
             (
                 0.0
@@ -1878,6 +2069,14 @@ class ContractStore:
                     setattr(rec, k, v)
                 if k in ("direction", "structure", "instrument", "portfolio_snapshot_date", "sim_set_id"):
                     rewire_needed = True
+
+            if rec.inception_date and rec.expiry_date and rec.expiry_date < rec.inception_date:
+                raise ValueError("expiryDate must be on or after inceptionDate")
+
+            if "status" in data and rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value):
+                all_contracts_for_bind = [_record_to_full(r) for r in db.query(ContractRecord).all()]
+                current_graph = GraphSpec(**json.loads(rec.graph_json))
+                validate_layers_have_pricing_outputs_for_bind(rec.programme_id, current_graph, all_contracts_for_bind)
 
             cur_dir = ContractDirection(rec.direction)
             cur_struct = StructureType(rec.structure)
@@ -2028,6 +2227,8 @@ class ContractStore:
                 return None
             graph = edit(GraphSpec(**json.loads(rec.graph_json)), rec)
             validate_dag_acyclic(graph)
+            existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
+            validate_global_layer_ids_unique(programme_id, graph, existing_graph_rows=existing_rows)
             graph.version += 1
             graph.content_hash = canonical_hash({
                 "nodes": [n.model_dump() for n in graph.nodes],
@@ -2077,6 +2278,7 @@ class ContractStore:
                         p["lossFiles"] = ind_files
                     node.params = p
             ensure_layer_codes(graph, strict=True)
+            validate_global_layer_ids_unique(programme_id, graph, all_contracts)
             validate_pricing_output_single_connection(graph)
             validate_filters_match_loss_files(graph, _sim_loss_files(db), rec.sim_set_id)
             validate_pricing_links_one_to_one(programme_id, graph, all_contracts)
@@ -2102,6 +2304,9 @@ class ContractStore:
             rec = db.get(ContractRecord, programme_id)
             if not rec:
                 return None
+            all_contracts = [_record_to_full(r) for r in db.query(ContractRecord).all()]
+            graph = GraphSpec(**json.loads(rec.graph_json))
+            validate_layers_have_pricing_outputs_for_bind(programme_id, graph, all_contracts)
             rec.status = ProgrammeStatus.BOUND.value
             rec.version += 1
             rec.content_hash = canonical_hash({"programme_id": rec.programme_id, "version": rec.version, "status": "BOUND"})
@@ -2353,24 +2558,37 @@ class ContractStore:
             src_uplift.uplift_set_id = f"upl-{new_id}"
             src_uplift.version = 1
 
-            src_graph = GraphSpec(**json.loads(src.graph_json))
+            src_graph = _remap_cloned_graph_layer_ids(
+                GraphSpec(**json.loads(src.graph_json)),
+                new_id,
+                src_programme_id=src.programme_id,
+                old_unique_code=src_prof.unique_code,
+                new_unique_code=new_prof.unique_code,
+            )
             ensure_layer_codes(src_graph, strict=False)
             for node in src_graph.nodes:
                 if node.node_type in _LAYER_TYPES and req.rarc_total_pct is not None:
                     node.params = {**node.params, "rarcPct": req.rarc_total_pct}
-                if node.node_type == NodeType.PRICING_OUTPUT and node.params.get("contractId") == src.programme_id:
-                    updated_params = {**node.params, "contractId": new_id}
-                    if isinstance(updated_params.get("linkedLabel"), str) and src_prof.unique_code:
-                        updated_params["linkedLabel"] = updated_params["linkedLabel"].replace(
-                            src_prof.unique_code, new_prof.unique_code
-                        )
-                    node.params = updated_params
             src_graph.graph_id = f"grp-{new_id}"
             src_graph.version = 1
             src_graph.content_hash = canonical_hash({
                 "nodes": [n.model_dump() for n in src_graph.nodes],
                 "edges": [e.model_dump() for e in src_graph.edges],
             })
+
+            def _shift_iso_year(raw_date: str | None, delta_years: int, fallback: str) -> str:
+                if raw_date and len(raw_date) == 10 and raw_date[:4].isdigit():
+                    yr = int(raw_date[:4]) + delta_years
+                    # Handle Feb 29 -> Feb 28 cleanly
+                    mm_dd = "02-28" if raw_date[5:] == "02-29" and (yr % 4 != 0 or (yr % 100 == 0 and yr % 400 != 0)) else raw_date[5:]
+                    return f"{yr:04d}-{mm_dd}"
+                return fallback
+
+            year_delta = next_year - src.treaty_year
+            next_inception = req.inception_date or _shift_iso_year(src.inception_date, year_delta, f"{next_year}-01-01")
+            next_expiry = req.expiry_date or _shift_iso_year(src.expiry_date, year_delta, f"{next_year}-12-31")
+            if next_expiry < next_inception:
+                raise ValueError("expiryDate must be on or after inceptionDate")
 
             base_name = src.programme_name.replace(f" ({src.treaty_year} Expiring)", "").strip()
             rec = ContractRecord(
@@ -2392,9 +2610,9 @@ class ContractStore:
                 structure=src.structure,
                 instrument=src.instrument,
                 placement=src.placement,
-            inception_date=f"{next_year}-01-01",
-            expiry_date=f"{next_year}-12-31",
-            portfolio_snapshot_date=(f"{next_year}-01-01" if src.portfolio_snapshot_date else None),
+                inception_date=next_inception,
+                expiry_date=next_expiry,
+                portfolio_snapshot_date=(next_inception if src.portfolio_snapshot_date else None),
                 hours_clause=src.hours_clause,
                 written_line=new_signed,
                 signed_line=new_signed,
@@ -2476,6 +2694,8 @@ class ContractStore:
                     programme_name=rec.programme_name,
                     treaty_year=rec.treaty_year,
                     renewal_period=rec.renewal_period,
+                    inception_date=rec.inception_date,
+                    expiry_date=rec.expiry_date,
                     status=rec.status,
                     direction=rec.direction,
                     is_hedge=is_hedge_direction(rec.direction),
@@ -2496,10 +2716,11 @@ class ContractStore:
                     if node.node_type != NodeType.PRICING_OUTPUT or node.node_id not in incoming:
                         continue
                     contract_id = str(node.params.get("contractId") or "").strip()
-                    layer_id = str(node.params.get("layerNodeId") or "").strip()
+                    layer_id = str(node.params.get("layerNodeId") or node.params.get("layerId") or "").strip()
                     if contract_id and layer_id:
                         found.append(PricingBinding(
                             contract_id=contract_id,
+                            layer_id=layer_id,
                             layer_node_id=layer_id,
                             programme_id=programme_id,
                         ))
@@ -2527,6 +2748,8 @@ class ContractStore:
                         programme_name=r.programme_name,
                         treaty_year=r.treaty_year,
                         renewal_period=r.renewal_period,
+                        inception_date=r.inception_date,
+                        expiry_date=r.expiry_date,
                         status=r.status,
                         prior_contract_id=r.prior_contract_id,
                         limit=r.limit,

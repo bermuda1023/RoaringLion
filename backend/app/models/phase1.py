@@ -2,10 +2,28 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+import re
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_iso_date_str(v: str | None, field_name: str) -> str | None:
+    if v is None:
+        return None
+    s = v.strip()
+    if not s:
+        return None
+    if not _ISO_DATE_RE.match(s):
+        raise ValueError(f"{field_name} must be an ISO YYYY-MM-DD date")
+    try:
+        date.fromisoformat(s)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is not a valid calendar date: {s}") from exc
+    return s
 
 from .common import CamelModel
 from .domain import GraphSpec, RunManifest, SimSetSummary, UpliftSet
@@ -107,15 +125,35 @@ class LinkPriorRequest(CamelModel):
 class RenewProgrammeRequest(CamelModel):
     treaty_year: int | None = None
     renewal_period: str | None = None
+    inception_date: str | None = None
+    expiry_date: str | None = None
     limit: float | None = None
     attachment: float | None = None
     rol: float | None = None
     signed_line: float | None = None
     rarc_total_pct: float | None = None
 
+    @field_validator("inception_date")
+    @classmethod
+    def _v_inception(cls, v: str | None) -> str | None:
+        return _validate_iso_date_str(v, "inceptionDate")
+
+    @field_validator("expiry_date")
+    @classmethod
+    def _v_expiry(cls, v: str | None) -> str | None:
+        return _validate_iso_date_str(v, "expiryDate")
+
+    @model_validator(mode="after")
+    def _v_date_order(self) -> RenewProgrammeRequest:
+        if self.inception_date and self.expiry_date and self.expiry_date < self.inception_date:
+            raise ValueError("expiryDate must be on or after inceptionDate")
+        return self
+
 
 class ContractLayer(CamelModel):
     node_id: str
+    layer_id: str = ""
+    programme_id: str = ""
     layer_code: str = ""
     label: str
     node_type: str
@@ -134,11 +172,16 @@ class ContractLayer(CamelModel):
     rarc_pct: float | None = None
     expected_loss: float | None = None
     expected_rip: float | None = None
+    expected_profit: float | None = None
     loss_ratio: float | None = None
+    technical_price: float | None = None
+    rate_adequacy_pct: float | None = None
+    margin_pct: float | None = None
     editable: list[str] = []
     name: str = ""
     terms: str | None = None
     auto_label: bool = True
+    has_linked_pricing_output: bool = False
     linked_pricing_node_id: str | None = None
     linked_pricing_label: str | None = None
     linked_feeder_node_id: str | None = None
@@ -192,6 +235,8 @@ class RenewalChainRow(CamelModel):
     programme_name: str
     treaty_year: int
     renewal_period: str
+    inception_date: str | None = None
+    expiry_date: str | None = None
     status: str
     prior_contract_id: str | None = None
     limit: float
@@ -214,6 +259,8 @@ class RelatedProgramme(CamelModel):
     programme_name: str
     treaty_year: int
     renewal_period: str
+    inception_date: str | None = None
+    expiry_date: str | None = None
     status: str
     direction: str = "ASSUMED"
     is_hedge: bool = False
@@ -222,6 +269,7 @@ class RelatedProgramme(CamelModel):
 
 class PricingBinding(CamelModel):
     contract_id: str
+    layer_id: str = ""
     layer_node_id: str
     programme_id: str
 
@@ -272,6 +320,22 @@ class ContractCreate(CamelModel):
     profile: ProgrammeProfile | None = None
     layers: list[ContractLayerSpec] = []
 
+    @field_validator("inception_date")
+    @classmethod
+    def _v_inception(cls, v: str | None) -> str | None:
+        return _validate_iso_date_str(v, "inceptionDate")
+
+    @field_validator("expiry_date")
+    @classmethod
+    def _v_expiry(cls, v: str | None) -> str | None:
+        return _validate_iso_date_str(v, "expiryDate")
+
+    @model_validator(mode="after")
+    def _v_date_order(self) -> ContractCreate:
+        if self.inception_date and self.expiry_date and self.expiry_date < self.inception_date:
+            raise ValueError("expiryDate must be on or after inceptionDate")
+        return self
+
 
 class ContractUpdate(CamelModel):
     status: ProgrammeStatus | None = None
@@ -279,6 +343,8 @@ class ContractUpdate(CamelModel):
     is_hedge: bool | None = None
     structure: StructureType | None = None
     instrument: InstrumentType | None = None
+    inception_date: str | None = None
+    expiry_date: str | None = None
     portfolio_snapshot_date: str | None = None
     sim_set_id: str | None = None
     written_line: float | None = None
@@ -299,6 +365,22 @@ class ContractUpdate(CamelModel):
     prior_contract_id: str | None = None
     chain_id: str | None = None
     profile: ProgrammeProfile | None = None
+
+    @field_validator("inception_date")
+    @classmethod
+    def _v_inception(cls, v: str | None) -> str | None:
+        return _validate_iso_date_str(v, "inceptionDate")
+
+    @field_validator("expiry_date")
+    @classmethod
+    def _v_expiry(cls, v: str | None) -> str | None:
+        return _validate_iso_date_str(v, "expiryDate")
+
+    @model_validator(mode="after")
+    def _v_date_order(self) -> ContractUpdate:
+        if self.inception_date and self.expiry_date and self.expiry_date < self.inception_date:
+            raise ValueError("expiryDate must be on or after inceptionDate")
+        return self
 
 
 class ContractFull(CamelModel):

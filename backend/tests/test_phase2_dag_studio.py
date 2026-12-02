@@ -136,7 +136,37 @@ def test_phase2_cycle_rejection_and_extended_nodes_and_bind():
     assert unadj["eo2"]["el"] < unadj["flt"]["el"]
     assert unadj["casc"]["el"] > 0.0
 
-    # 3. Bind Deal Snapshot
+    # 3. Bind Deal Snapshot: refused until every layer has a linked Pricing Output node
+    r_bind_unlinked = client.post(f"/api/programmes/{pid}/bind")
+    assert r_bind_unlinked.status_code == 422
+    assert "Pricing Output" in r_bind_unlinked.json()["detail"]
+
+    linked_graph = {
+        **valid_graph,
+        "nodes": [
+            *valid_graph["nodes"],
+            {
+                "nodeId": "px-qs",
+                "nodeType": "PRICING_OUTPUT",
+                "label": "Pricing · QS",
+                "params": {"contractId": pid, "layerNodeId": "qs", "layerId": "qs"},
+                "position": {"x": 620, "y": 20},
+            },
+            {
+                "nodeId": "px-casc",
+                "nodeType": "PRICING_OUTPUT",
+                "label": "Pricing · Casc",
+                "params": {"contractId": pid, "layerNodeId": "casc", "layerId": "casc"},
+                "position": {"x": 1080, "y": 100},
+            },
+        ],
+        "edges": [
+            *valid_graph["edges"],
+            {"edgeId": "e-px-qs", "source": "qs", "target": "px-qs", "sign": 1, "weight": 1.0},
+            {"edgeId": "e-px-casc", "source": "casc", "target": "px-casc", "sign": 1, "weight": 1.0},
+        ],
+    }
+    assert client.put(f"/api/programmes/{pid}/graph", json=linked_graph).status_code == 200
     r_bind = client.post(f"/api/programmes/{pid}/bind")
     assert r_bind.status_code == 200
     assert r_bind.json()["contract"]["status"] == "BOUND"

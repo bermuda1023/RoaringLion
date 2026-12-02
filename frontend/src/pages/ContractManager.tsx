@@ -7,6 +7,7 @@ import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import { nextLayerCode } from '../utils/nodeLabels';
+import { unlinkedLayersForBind } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 
 type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
@@ -37,6 +38,13 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   { key: 'dir', label: 'Dir', title: 'Long (sell / assumed) vs Hedge (buy / ceded)', kind: 'select', get: (c) => (isHedgeContract(c) ? 'Hedge' : 'Long') },
   { key: 'type', label: 'Type', title: 'Programme basis (UNL, ILW, Retro UNL)', kind: 'select', get: (c) => contractTypeLabel(c) },
   { key: 'period', label: 'Per', title: 'Renewal period', kind: 'text', get: (c) => c.renewalPeriod },
+  {
+    key: 'term',
+    label: 'Incep / Exp',
+    title: 'Programme inception and expiry dates (ISO YYYY-MM-DD)',
+    kind: 'text',
+    get: (c) => `${c.inceptionDate ?? ''} ${c.expiryDate ?? ''}`.trim(),
+  },
   { key: 'uw', label: 'UW', title: 'Underwriter and office', kind: 'text', get: (c) => `${c.underwriter} (${c.office})` },
   { key: 'status', label: 'Status', kind: 'select', get: (c) => String(c.status) },
   { key: 'written', label: 'Writ', title: 'Written line, percent', kind: 'num', get: (c) => c.writtenLine * 100 },
@@ -123,6 +131,11 @@ interface ContractDossier {
     graphVersion: number;
     computeMs: number;
     programmeLossRatio?: number | null;
+    programmeExpectedLoss?: number | null;
+    programmeExpectedProfit?: number | null;
+    programmeTechnicalPrice?: number | null;
+    programmeAdequacyPct?: number | null;
+    programmeMarginPct?: number | null;
     unadjustedNodes: any[];
     adjustedNodes: any[];
   };
@@ -173,6 +186,8 @@ export function ContractManager({
   const [newDirection, setNewDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO'>('ASSUMED');
   const [newDealBasis, setNewDealBasis] = useState<'UNL' | 'ILW'>('UNL');
   const [newIlwTriggerType, setNewIlwTriggerType] = useState<'BINARY' | 'PRO_RATA' | 'AGGREGATE' | 'SECOND_EVENT'>('BINARY');
+  const [newInceptionDate, setNewInceptionDate] = useState('2027-01-01');
+  const [newExpiryDate, setNewExpiryDate] = useState('2027-12-31');
   const [newSnapshotDate, setNewSnapshotDate] = useState('2027-01-01');
   const [newLayers, setNewLayers] = useState<NewDealLayer[]>([
     { layerCode: 'L1', name: '', layerType: 'OCC_XL', limit: 25, attachment: 90, rolPct: 21, brokeragePct: 10, writtenPct: 15, signedPct: 10, rarcPct: '' },
@@ -185,6 +200,8 @@ export function ContractManager({
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');
+  const [draftInceptionDate, setDraftInceptionDate] = useState<string>('2027-01-01');
+  const [draftExpiryDate, setDraftExpiryDate] = useState<string>('2027-12-31');
   const [draftSnapshotDate, setDraftSnapshotDate] = useState<string>('2027-01-01');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
@@ -280,6 +297,8 @@ export function ContractManager({
         rawDir === 'INTERNAL_CEDED' || rawDir === 'EXTERNAL_RETRO' ? rawDir : 'ASSUMED',
       );
       setDraftStructure(String(dossierQ.data.contract.structure || 'OCC_XL'));
+      setDraftInceptionDate(String(dossierQ.data.contract.inceptionDate || `${dossierQ.data.contract.treatyYear || 2027}-01-01`));
+      setDraftExpiryDate(String(dossierQ.data.contract.expiryDate || `${dossierQ.data.contract.treatyYear || 2027}-12-31`));
       setDraftSnapshotDate(String(dossierQ.data.contract.portfolioSnapshotDate || dossierQ.data.contract.inceptionDate || '2027-01-01'));
       setSavedMsg(null);
     }
@@ -299,7 +318,12 @@ export function ContractManager({
   const newLayerCodesNormalized = newLayers.map((l) => l.layerCode.trim().toLowerCase());
   const newLayerCodesUnique =
     newLayerCodesNormalized.every(Boolean) && new Set(newLayerCodesNormalized).size === newLayerCodesNormalized.length;
+  const newDatesValid =
+    Boolean(newInceptionDate) && Boolean(newExpiryDate) && newExpiryDate >= newInceptionDate;
+  const draftDatesValid =
+    Boolean(draftInceptionDate) && Boolean(draftExpiryDate) && draftExpiryDate >= draftInceptionDate;
   const newDealValid =
+    newDatesValid &&
     newLayerCodesUnique &&
     newLayers.every(
       (l) =>
@@ -334,7 +358,9 @@ export function ContractManager({
         isHedge,
         structure: isIlw ? 'ILW' : newLayers[0].layerType,
         instrument: isIlw ? 'INDUSTRY_INDEX' : 'UNL',
-        portfolioSnapshotDate: !isIlw && isHedge ? newSnapshotDate || '2027-01-01' : null,
+        inceptionDate: newInceptionDate,
+        expiryDate: newExpiryDate,
+        portfolioSnapshotDate: !isIlw && isHedge ? newSnapshotDate || newInceptionDate || '2027-01-01' : null,
         limit: newDealTotals.limit,
         attachment: newDealTotals.attachment,
         depositPremium: newDealTotals.premium,
@@ -409,7 +435,9 @@ export function ContractManager({
         isHedge,
         structure: draftStructure,
         instrument: isIlw ? 'INDUSTRY_INDEX' : 'UNL',
-        portfolioSnapshotDate: !isIlw && isHedge ? draftSnapshotDate || '2027-01-01' : null,
+        inceptionDate: draftInceptionDate || null,
+        expiryDate: draftExpiryDate || null,
+        portfolioSnapshotDate: !isIlw && isHedge ? draftSnapshotDate || draftInceptionDate || '2027-01-01' : null,
         profile: draftProfile,
       });
     },
@@ -487,7 +515,10 @@ export function ContractManager({
     ['OCC_XL', 'AGG_XL', 'QUOTA_SHARE', 'AGG_QUOTA_SHARE', 'SURPLUS_SHARE', 'CASCADING_TOWER', 'ILW_OPTION'].includes(n.nodeType),
   );
   const unadjById = Object.fromEntries((d?.pricingLink.unadjustedNodes ?? []).map((n) => [n.nodeId, n]));
-  const totalAdjEl = termAdjNodes.reduce((s, n) => s + Number(n.el ?? 0), 0);
+  const totalAdjEl =
+    d?.pricingLink.programmeExpectedLoss != null
+      ? Number(d.pricingLink.programmeExpectedLoss)
+      : termAdjNodes.reduce((s, n) => s + Number(n.el ?? 0), 0);
   const programmeLossRatio: number | null = d?.pricingLink.programmeLossRatio ?? null;
   const programmeRarc = Number(d?.contract.profile?.rarcTotalPct ?? 0);
 
@@ -531,10 +562,10 @@ export function ContractManager({
           </div>
         )}
 
-        {(createMut.error || saveProfileMut.error || addNoteMut.error || linkPriorMut.error || renewMut.error) && (
+        {(createMut.error || bindMut.error || saveProfileMut.error || addNoteMut.error || linkPriorMut.error || renewMut.error) && (
           <div className="error-banner">
             {String(
-              ((createMut.error ?? saveProfileMut.error ?? addNoteMut.error ?? linkPriorMut.error ?? renewMut.error) as Error)
+              ((createMut.error ?? bindMut.error ?? saveProfileMut.error ?? addNoteMut.error ?? linkPriorMut.error ?? renewMut.error) as Error)
                 .message,
             )}
           </div>
@@ -614,6 +645,31 @@ export function ContractManager({
                   style={{ width: 136 }}
                 />
               </label>
+            )}
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-muted)' }}>
+              Inception
+              <input
+                type="date"
+                aria-label="New deal inception date"
+                value={newInceptionDate}
+                onChange={(e) => setNewInceptionDate(e.target.value)}
+                style={{ width: 132 }}
+              />
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-muted)' }}>
+              Expiry
+              <input
+                type="date"
+                aria-label="New deal expiry date"
+                value={newExpiryDate}
+                onChange={(e) => setNewExpiryDate(e.target.value)}
+                style={{ width: 132 }}
+              />
+            </label>
+            {!newDatesValid && (
+              <span style={{ fontSize: 11, color: 'var(--negative)', alignSelf: 'center' }}>
+                Expiry date must be on or after inception date.
+              </span>
             )}
             <select aria-label="Initial region peril filter" value={regionPeril} onChange={(e) => setRegionPeril(e.target.value)}>
               <option value="ALL">All Zones &amp; Perils (Unfiltered)</option>
@@ -805,6 +861,13 @@ export function ContractManager({
                 const rarc = c.profile?.rarcTotalPct ?? 0;
                 const hedge = isHedgeContract(c);
                 const typeLbl = contractTypeLabel(c);
+                const missingPricing = unlinkedLayersForBind(c.programmeId, c.graph, contractsQ.data ?? []);
+                const bindBlockedReason =
+                  missingPricing.length > 0
+                    ? `Cannot bind: link a Pricing Output node to ${missingPricing
+                        .map((m) => m.layerCode || m.label)
+                        .join(', ')} in Structuring Studio first.`
+                    : null;
                 return (
                   <Fragment key={c.programmeId}>
                   <tr
@@ -830,6 +893,14 @@ export function ContractManager({
                       </span>
                     </td>
                     <td>{c.renewalPeriod}</td>
+                    <td
+                      className="mono"
+                      style={{ fontSize: 10, lineHeight: 1.25, color: 'var(--text-muted)' }}
+                      title={`Inception: ${c.inceptionDate || '—'} · Expiry: ${c.expiryDate || '—'}`}
+                    >
+                      <div>{c.inceptionDate || '—'}</div>
+                      <div>{c.expiryDate || '—'}</div>
+                    </td>
                     <td style={{ color: 'var(--text-muted)' }}>
                       {c.underwriter} ({c.office})
                     </td>
@@ -851,7 +922,14 @@ export function ContractManager({
                           <button
                             className="btn"
                             style={{ height: 26, padding: '0 10px', fontSize: 11 }}
-                            onClick={() => bindMut.mutate({ id: c.programmeId, status: 'BOUND' })}
+                            disabled={Boolean(bindBlockedReason) || bindMut.isPending}
+                            title={bindBlockedReason ?? `Bind ${c.cedentName} — ${c.programmeName} to live book`}
+                            onClick={() => {
+                              if (bindBlockedReason) return;
+                              if (window.confirm(`Bind ${c.cedentName} — ${c.programmeName} to the live book?`)) {
+                                bindMut.mutate({ id: c.programmeId, status: 'BOUND' });
+                              }
+                            }}
                           >
                             Bind
                           </button>
@@ -888,6 +966,9 @@ export function ContractManager({
                 {contractTypeLabel(d.contract)}
               </span>
               <span className={`badge status-${String(d.contract.status).toLowerCase()}`}>{d.contract.status}</span>
+              <span className="badge mono" data-testid="dossier-term-dates" title="Inception to Expiry (ISO YYYY-MM-DD)">
+                {d.contract.inceptionDate || '—'} → {d.contract.expiryDate || '—'}
+              </span>
               <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                 {draftProfile.tradingUnit} · {draftProfile.planningClass} · {draftProfile.cedentCreditRating}
               </span>
@@ -1032,6 +1113,26 @@ export function ContractManager({
                         <option value="QUOTA_SHARE">Quota Share (UNL)</option>
                       </select>
                     </label>
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Inception Date
+                      <input
+                        type="date"
+                        aria-label="Inception Date"
+                        value={draftInceptionDate}
+                        onChange={(e) => setDraftInceptionDate(e.target.value)}
+                        style={{ width: '100%', marginTop: 3 }}
+                      />
+                    </label>
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Expiry Date
+                      <input
+                        type="date"
+                        aria-label="Expiry Date"
+                        value={draftExpiryDate}
+                        onChange={(e) => setDraftExpiryDate(e.target.value)}
+                        style={{ width: '100%', marginTop: 3 }}
+                      />
+                    </label>
                     {(draftDirection === 'EXTERNAL_RETRO' || draftDirection === 'INTERNAL_CEDED') && draftStructure !== 'ILW' && (
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         UNL Snapshot As-Of
@@ -1150,7 +1251,8 @@ export function ContractManager({
                     <button
                       className="btn"
                       onClick={() => saveProfileMut.mutate()}
-                      disabled={saveProfileMut.isPending}
+                      disabled={!draftDatesValid || saveProfileMut.isPending}
+                      title={!draftDatesValid ? 'Expiry date must be on or after inception date' : undefined}
                     >
                       {saveProfileMut.isPending ? 'Saving…' : 'Save Programme Profile'}
                     </button>

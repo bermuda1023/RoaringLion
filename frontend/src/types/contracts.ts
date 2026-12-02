@@ -87,6 +87,8 @@ export interface ProgrammeDeal {
   isHedge?: boolean;
   structure?: string;
   instrument?: string;
+  inceptionDate?: string | null;
+  expiryDate?: string | null;
   portfolioSnapshotDate?: string | null;
   currency: string;
   simSetId: string;
@@ -132,6 +134,7 @@ export interface PricingEconomics {
   contractName: string;
   direction?: string;
   isHedge?: boolean;
+  layerId?: string;
   layerNodeId: string;
   layerCode?: string;
   layerLabel: string;
@@ -159,6 +162,9 @@ export interface PricingEconomics {
   multiple?: number | null;
   tvar250: number;
   returnOnTvar?: number | null;
+  technicalPrice?: number | null;
+  rateAdequacyPct?: number | null;
+  marginPct?: number | null;
   warnings: string[];
 }
 

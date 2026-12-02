@@ -418,4 +418,69 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     fireEvent.click(secondRow);
     await waitFor(() => expect(screen.queryByTestId('dossier-row-prog-pacific-27')).toBeNull());
   });
+
+  it('displays inception/expiry dates in ledger and inline dossier and disables Bind when a layer has no linked Pricing Output', async () => {
+    const datedUnlinkedContract = {
+      ...contractFixture,
+      programmeId: 'prog-unlinked-quoted',
+      cedentName: 'Unlinked Cedent',
+      programmeName: 'Unlinked Tower',
+      status: 'QUOTED',
+      inceptionDate: '2027-04-01',
+      expiryDate: '2028-03-31',
+      graph: {
+        ...contractFixture.graph,
+        nodes: [
+          {
+            nodeId: 'lyr-prog-unlinked-quoted',
+            nodeType: 'OCC_XL',
+            label: '1st Cat XL',
+            params: { layerCode: 'L1', occLimit: 50, depositPremium: 10, placedShare: 1.0 },
+            position: { x: 0, y: 0 },
+          },
+        ],
+        edges: [],
+      },
+    };
+    const unlinkedDossier = {
+      ...dossierFixture,
+      contract: datedUnlinkedContract,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/contracts')) {
+          return new Response(JSON.stringify([datedUnlinkedContract]), { status: 200 });
+        }
+        if (url.includes('/dossier')) {
+          return new Response(JSON.stringify(unlinkedDossier), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    // Inception & expiry dates appear in the programme ledger row
+    expect(await screen.findByText('2027-04-01')).toBeTruthy();
+    expect(screen.getByText('2028-03-31')).toBeTruthy();
+
+    // Bind button is disabled because L1 has no linked Pricing Output node
+    const bindBtn = screen.getByRole('button', { name: 'Bind' }) as HTMLButtonElement;
+    expect(bindBtn.disabled).toBe(true);
+    expect(bindBtn.title).toContain('Pricing Output');
+
+    // Inline dossier shows inception -> expiry badge and editable date inputs
+    const termBadge = await screen.findByTestId('dossier-term-dates');
+    expect(termBadge.textContent).toContain('2027-04-01');
+    expect(termBadge.textContent).toContain('2028-03-31');
+    expect((screen.getByLabelText('Inception Date') as HTMLInputElement).value).toBe('2027-04-01');
+    expect((screen.getByLabelText('Expiry Date') as HTMLInputElement).value).toBe('2028-03-31');
+  });
 });

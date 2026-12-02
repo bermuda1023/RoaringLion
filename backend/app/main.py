@@ -283,7 +283,10 @@ def update_contract(programme_id: str, patch: ContractUpdate) -> ContractFull:
             SIM_STORE.get_yelt(patch.sim_set_id)
         except KeyError as exc:
             raise HTTPException(status_code=422, detail=f"Unknown simSetId: {patch.sim_set_id}") from exc
-    full = CONTRACT_STORE.update_contract(programme_id, patch)
+    try:
+        full = CONTRACT_STORE.update_contract(programme_id, patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not full:
         raise HTTPException(status_code=404, detail="Contract not found")
     _sync_memory_aliases()
@@ -551,7 +554,10 @@ def update_programme_graph(programme_id: str, graph: GraphSpec) -> ProgrammeDeal
 
 @app.post("/api/programmes/{programme_id}/bind")
 def bind_programme_snapshot(programme_id: str) -> dict:
-    res = CONTRACT_STORE.bind_deal(programme_id, LINEAGE)
+    try:
+        res = CONTRACT_STORE.bind_deal(programme_id, LINEAGE)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not res:
         raise HTTPException(status_code=404, detail="Programme not found")
     full, manifest_id = res
