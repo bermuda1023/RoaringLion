@@ -183,15 +183,23 @@ def _priced_candidates(
         return []
     curves = _curve_points(req)
     n = int(subject.shape[0])
-    split = _event_subject(subject, yelt.trial_ids, yelt.losses)
     wanted = {(s, round(a, 4), round(lim, 4)) for s, a, lim in only} if only is not None else None
     items: list[dict[str, Any]] = []
-    menu = only if only is not None else [
-        (structure, attachment, float(limit))
-        for structure in ("AGGREGATE", "OCCURRENCE")
-        for attachment in _attachments(subject)
-        for limit in RETRO_LIMITS_M
-    ]
+    if only is not None:
+        menu = only
+    else:
+        structures: list[str] = []
+        if getattr(req, "include_retro_agg_xl", True):
+            structures.append("AGGREGATE")
+        if getattr(req, "include_retro_cat_xl", True):
+            structures.append("OCCURRENCE")
+        menu = [
+            (structure, attachment, float(limit))
+            for structure in structures
+            for attachment in _attachments(subject)
+            for limit in RETRO_LIMITS_M
+        ]
+    split = _event_subject(subject, yelt.trial_ids, yelt.losses) if any(s == "OCCURRENCE" for s, _, _ in menu) else None
     for structure, attachment, limit in menu:
         if wanted is not None and (structure, round(attachment, 4), round(limit, 4)) not in wanted:
             continue

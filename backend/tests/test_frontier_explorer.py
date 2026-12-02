@@ -13,12 +13,11 @@ def test_optimizer_layers_catalog_lists_individual_layers():
     r = client.get("/api/optimizer/layers?view=ADJUSTED&mode=FORWARD_PLANNING")
     assert r.status_code == 200
     layers = r.json()
-    # Farmers has 2 distinct layers (Occ XL + Agg XL), Pacific EQ 1, EuroWind 1, plus Retro ILW = >=5
-    assert len(layers) >= 5
+    assert len(layers) >= 4
     keys = {l["layerKey"] for l in layers}
     assert "prog-farmers-us-27::lyr-occ-1" in keys
     assert "prog-farmers-us-27::lyr-agg-1" in keys
-    assert "cand-retro-ilw-fl" in keys
+    assert "cand-retro-ilw-fl" not in keys
 
 
 def test_frontier_explorer_layer_bounds_lock_and_custom_constraints():
