@@ -13,7 +13,7 @@ from app.exposure.ibtracs import lookup_ibtracs_fields
 from app.exposure.nhc_gis import NHCForecastFix
 from app.exposure.sea_surface_temp import clear_cache, latest_mur_time, sst_field
 from app.exposure.wind_forecast import outer_cap_sample_points
-from app.routes_live_weather import motion_centers
+from app.routes_live_weather import advect_live_recon, motion_centers
 from app.exposure.ensemble_envelope import build_envelope
 from app.exposure.ensemble_risk import ATLANTIC_COASTAL_STATES, compute_ensemble_risk
 from app.exposure.hurdat2 import TrackPoint
@@ -343,7 +343,9 @@ def test_motion_centers_slide_sfmr_and_empty_history_drops_stale_fixes():
         NHCForecastFix(27.0, -82.0, 100, 6, ""),
     ]
     centers = motion_centers(official, forecast)
-    assert any(lat >= 26.5 for _iso, lat, _lon in centers)
+    # A forecast with no advisory clock is not stamped onto the a-deck cycle.
+    assert any(abs(lat - 26.0) < 0.05 for _iso, lat, _lon in centers)
+    assert all(lat < 26.5 for _iso, lat, _lon in centers)
     now = datetime(2024, 10, 9, 18, 0, tzinfo=timezone.utc)
     samples = [(25.2, -83.8, 110.0, 40.0, "2024-10-09T15:30:00Z", "AF304")]
     assert advect_recon_obs(samples, [], now) == []
@@ -351,6 +353,73 @@ def test_motion_centers_slide_sfmr_and_empty_history_drops_stale_fixes():
     assert len(moved) == 1
     assert moved[0].lat > 25.2
     assert moved[0].source == "recon"
+
+
+def test_kmz_clock_anchors_forecast_not_a_newer_carq_cycle():
+    # 3:00 PM EDT is 19:00 UTC. A CARQ cycle three hours later must not move the KMZ track.
+    official = [
+        OfficialFix(0, 25.4, -83.2, 95, 965, "HU", None, None, None, None, "2024100921"),
+    ]
+    forecast = [
+        NHCForecastFix(25.0, -84.0, 80, 0, "3:00 PM EDT Wed Oct 09 2024"),
+        NHCForecastFix(27.0, -82.0, 105, 6, "9:00 PM EDT Wed Oct 09 2024"),
+    ]
+    centers = {iso: (lat, lon) for iso, lat, lon in motion_centers(official, forecast)}
+    assert centers["2024-10-09T19:00:00Z"] == (25.0, -84.0)
+    assert centers["2024-10-10T01:00:00Z"] == (27.0, -82.0)
+    assert "2024-10-10T03:00:00Z" not in centers
+    assert centers["2024-10-09T21:00:00Z"] == (25.4, -83.2)
+
+    # A-deck down: the local KMZ clock is still a center history, and later hours follow it.
+    quiet = motion_centers([], [
+        NHCForecastFix(25.0, -84.0, 80, 0, "8:00 PM EDT Tue Oct 08 2024"),
+        NHCForecastFix(26.5, -82.5, 95, 12, ""),
+    ])
+    by_time = {iso: (lat, lon) for iso, lat, lon in quiet}
+    assert by_time["2024-10-09T00:00:00Z"] == (25.0, -84.0)
+    assert by_time["2024-10-09T12:00:00Z"] == (26.5, -82.5)
+    assert motion_centers([], [NHCForecastFix(25.0, -84.0, 80, 0, "5 PM AST Thu Oct 10 2024")])[0][0] == "2024-10-10T21:00:00Z"
+
+
+def test_wind_field_advects_each_flown_storm():
+    recon = {
+        "fixes": [
+            {
+                "lat": 25.2, "lon": -83.8, "surfaceKt": 110.0, "flDirDeg": 40.0,
+                "observedAt": "2024-10-09T16:00:00Z", "aircraft": "AF304", "stormName": "MILTON",
+            },
+            {
+                "lat": 31.4, "lon": -75.2, "surfaceKt": 90.0, "flDirDeg": 20.0,
+                "observedAt": "2024-10-09T16:00:00Z", "aircraft": "NOAA42", "stormName": "HELENE",
+            },
+        ],
+        "activeStorms": [
+            {"stormId": "AL142024", "name": "MILTON", "lat": 25.0, "lon": -84.0},
+            {"stormId": "AL092024", "name": "HELENE", "lat": 31.5, "lon": -75.0},
+        ],
+    }
+
+    def fake_centers(storm_id: str):
+        if storm_id == "AL142024":
+            return [("2024-10-09T18:00:00Z", 25.5, -83.5)]
+        if storm_id == "AL092024":
+            return [("2024-10-09T18:00:00Z", 32.0, -74.5)]
+        return []
+
+    captured: list[tuple[str, list]] = []
+
+    def fake_advect(samples, centers, now):
+        captured.append((samples[0][5], list(centers)))
+        return []
+
+    with (
+        patch("app.routes_live_weather.centers_for_storm", side_effect=fake_centers),
+        patch("app.routes_live_weather.advect_recon_obs", side_effect=fake_advect),
+    ):
+        advect_live_recon(recon, datetime(2024, 10, 9, 18, tzinfo=timezone.utc))
+    by_aircraft = {aircraft: centers for aircraft, centers in captured}
+    assert by_aircraft["AF304"][0][2] == -83.5
+    assert by_aircraft["NOAA42"][0][2] == -74.5
 
 
 def test_live_routes_pass_forecast_and_official_centers_into_recon_advection():
