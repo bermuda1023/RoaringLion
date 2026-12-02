@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
 import { fmtMoneyM, fmtPct } from '../utils/format';
+import { loadRetroCurves, saveRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
 
 export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: number }) {
   const qc = useQueryClient();
@@ -10,6 +12,12 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
   const [branchName, setBranchName] = useState('Cut FL Wind 50%');
   const [farmersShare, setFarmersShare] = useState(0.5);
   const [targetRoc, setTargetRoc] = useState(0.0);
+  const [curves, setCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
+
+  const updateCurves = (next: RetroMarketCurves) => {
+    setCurves(next);
+    saveRetroCurves(next);
+  };
 
   const allocMut = useMutation({
     mutationFn: () =>
@@ -77,6 +85,28 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
 
   return (
     <>
+      <div className="card">
+        <div className="card-title">
+          <span>Retro market: rate on line vs loss on line</span>
+        </div>
+        <p className="deal-sub" style={{ marginTop: 0 }}>
+          Two curves, because an aggregate XL and a catastrophe XL are not the same market. Loss on line is expected
+          recovery divided by limit. The optimizer can price a suggested buy off these curves.
+        </p>
+        <div className="grid-2">
+          <RetroMarketCurveChart
+            title="Aggregate XL"
+            points={curves.aggregate}
+            onChange={(aggregate) => updateCurves({ ...curves, aggregate })}
+          />
+          <RetroMarketCurveChart
+            title="Catastrophe XL"
+            points={curves.occurrence}
+            onChange={(occurrence) => updateCurves({ ...curves, occurrence })}
+          />
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-title">
           <span>Retro Allocation & Fund Waterfall</span>
