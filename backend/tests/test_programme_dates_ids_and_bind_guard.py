@@ -608,3 +608,137 @@ def test_concurrent_creates_cannot_commit_duplicate_unique_code_or_programme_id(
     all_after = client.get("/api/contracts").json()
     matching_pids = [c for c in all_after if c["programmeId"].lower() == shared_pid.lower()]
     assert len(matching_pids) == 1
+
+
+def test_legacy_shared_unique_code_allows_profile_save_retire_and_delete():
+    """Legacy pre-migration rows sharing a uniqueCode (NULL unique_code_key, registry owned by first row)
+    must still save other profile fields, retire, and delete while keeping identifiers blocked for new creates."""
+    suffix = uuid.uuid4().hex[:8]
+    first_pid = f"prog-leg-first-{suffix}"
+    dup_pid = f"prog-leg-dup-{suffix}"
+    shared_code = f"RL-2027-L{suffix[:5].upper()}"
+
+    r_first = client.post(
+        "/api/contracts",
+        json={
+            "programmeId": first_pid,
+            "cedentName": "Legacy First Mutual",
+            "programmeName": "Legacy First XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 20.0,
+            "attachment": 40.0,
+            "depositPremium": 4.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": shared_code, "cedentGroup": "Legacy First Mutual"},
+        },
+    )
+    assert r_first.status_code == 200, r_first.text
+
+    # Insert a simulated legacy duplicate row directly (unique_code_key=None, matching startup backfill behavior)
+    with get_session() as db:
+        src = db.get(ContractRecord, first_pid)
+        assert src is not None
+        dup_rec = ContractRecord(
+            programme_id=dup_pid,
+            unique_code_key=None,
+            chain_id=f"chain-{dup_pid}",
+            cedent_name="Legacy Dup Mutual",
+            programme_name="Legacy Dup XL",
+            treaty_year=2027,
+            renewal_period="AP27",
+            office="BDA",
+            underwriter="Lead Underwriter",
+            broker="Broker A",
+            status="QUOTED",
+            direction="ASSUMED",
+            structure="OCC_XL",
+            instrument="UNL",
+            placement="OPEN_MARKET",
+            inception_date="2027-04-01",
+            expiry_date="2028-03-31",
+            limit=20.0,
+            attachment=40.0,
+            deposit_premium=4.0,
+            rol=0.2,
+            sim_set_id=src.sim_set_id,
+            region_perils_json=src.region_perils_json,
+            perils_json=src.perils_json,
+            custom_tags_json="[]",
+            uplift_set_json=src.uplift_set_json,
+            graph_json=src.graph_json,
+            profile_json=src.profile_json,  # carries shared_code
+        )
+        db.add(dup_rec)
+        db.commit()
+
+    # 1. Saving another profile field on the legacy duplicate (with preserved uniqueCode) must succeed (200)
+    r_prof = client.put(
+        f"/api/contracts/{dup_pid}",
+        json={"profile": {"uniqueCode": shared_code, "cedentCreditRating": "AM Best A+"}},
+    )
+    assert r_prof.status_code == 200, r_prof.text
+    assert r_prof.json()["profile"]["uniqueCode"] == shared_code
+    assert r_prof.json()["profile"]["cedentCreditRating"] == "AM Best A+"
+
+    # Partial profile update omitting uniqueCode also succeeds and preserves shared_code
+    r_prof_partial = client.put(
+        f"/api/contracts/{dup_pid}",
+        json={"profile": {"brokerContact": "Legacy Desk"}},
+    )
+    assert r_prof_partial.status_code == 200, r_prof_partial.text
+    assert r_prof_partial.json()["profile"]["uniqueCode"] == shared_code
+    assert r_prof_partial.json()["profile"]["brokerContact"] == "Legacy Desk"
+
+    # Attempting to mutate uniqueCode on the legacy duplicate is still rejected with 422
+    r_prof_bad = client.put(
+        f"/api/contracts/{dup_pid}",
+        json={"profile": {"uniqueCode": f"{shared_code}-MOD"}},
+    )
+    assert r_prof_bad.status_code == 422
+
+    # 2. Retiring the legacy duplicate to DECLINED must succeed (200)
+    r_retire = client.put(f"/api/contracts/{dup_pid}", json={"status": "DECLINED"})
+    assert r_retire.status_code == 200, r_retire.text
+    assert r_retire.json()["status"] == "DECLINED"
+
+    # 3. Deleting the non-bound legacy duplicate must succeed (200)
+    r_del = client.delete(f"/api/contracts/{dup_pid}")
+    assert r_del.status_code == 200, r_del.text
+    assert r_del.json()["deleted"] is True
+    assert client.get(f"/api/programmes/{dup_pid}").status_code == 404
+
+    # 4. Both the deleted duplicate's programmeId and the shared uniqueCode remain blocked for new creates
+    r_reuse_pid = _create_deal("ReuseLegDupPid", programme_id=dup_pid)
+    assert r_reuse_pid.status_code == 422
+    r_reuse_code = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "Reuse Leg Code Mutual",
+            "programmeName": "Reuse Leg Code XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 20.0,
+            "attachment": 40.0,
+            "depositPremium": 4.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": shared_code},
+        },
+    )
+    assert r_reuse_code.status_code == 422

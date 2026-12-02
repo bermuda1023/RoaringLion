@@ -138,6 +138,38 @@ def _register_issued_identifier(
     )
 
 
+def _retire_unique_code_if_unowned_or_owned(
+    db,
+    *,
+    unique_code: str,
+    programme_id: str,
+    retired_at: datetime,
+) -> None:
+    """Ensure a retired/deleted programme's unique_code stays permanently reserved.
+
+    If a legacy duplicate programme shares a unique_code whose registry row is already
+    owned by another programme, leave that existing reservation intact so retiring or
+    deleting the duplicate succeeds while the code remains permanently blocked from reuse.
+    """
+    cleaned = unique_code.strip()
+    if not cleaned:
+        return
+    id_key = _unique_code_key(cleaned)
+    existing = db.get(IssuedProgrammeIdRecord, id_key)
+    if existing is None:
+        db.add(
+            IssuedProgrammeIdRecord(
+                id_key=id_key,
+                id_kind="UNIQUE_CODE",
+                identifier=cleaned,
+                programme_id=programme_id,
+                retired_at=retired_at,
+            )
+        )
+    elif existing.programme_id == programme_id and existing.retired_at is None:
+        existing.retired_at = retired_at
+
+
 def _sync_issued_registry(db) -> None:
     """Backfill the append-only issued-identifier registry from all existing contracts."""
     rows = db.query(ContractRecord.programme_id, ContractRecord.status, ContractRecord.profile_json).all()
@@ -2260,13 +2292,11 @@ class ContractStore:
             )
             ucode = _extract_unique_code(rec.profile_json)
             if ucode:
-                _register_issued_identifier(
+                _retire_unique_code_if_unowned_or_owned(
                     db,
-                    id_kind="UNIQUE_CODE",
-                    identifier=ucode,
+                    unique_code=ucode,
                     programme_id=rec.programme_id,
                     retired_at=now,
-                    allow_existing_owner=True,
                 )
                 retired.append(ucode)
             db.delete(rec)
@@ -2325,10 +2355,10 @@ class ContractStore:
                                 programme_id=rec.programme_id,
                                 allow_existing_owner=False,
                             )
+                            rec.unique_code_key = incoming_code.lower()
                     next_prof = ProgrammeProfile(**v)
                     next_prof.unique_code = prev_code or (next_prof.unique_code or "").strip()
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
-                    rec.unique_code_key = next_prof.unique_code.strip().lower() or None
                     rec.profile_json = next_prof.model_dump_json()
                     _sync_profile_rarc_from_layers(
                         rec,
@@ -2434,13 +2464,11 @@ class ContractStore:
                 )
                 ucode = _extract_unique_code(rec.profile_json)
                 if ucode:
-                    _register_issued_identifier(
+                    _retire_unique_code_if_unowned_or_owned(
                         db,
-                        id_kind="UNIQUE_CODE",
-                        identifier=ucode,
+                        unique_code=ucode,
                         programme_id=rec.programme_id,
                         retired_at=now,
-                        allow_existing_owner=True,
                     )
 
             rec.version += 1
