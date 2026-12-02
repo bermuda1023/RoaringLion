@@ -261,3 +261,31 @@ def test_layer_quality_filter_min_rol_zeros_low_rol_layers():
     for d in body["deals"]:
         if d["direction"] == "ASSUMED" and rol_by_key.get(d["layerKey"], 999.0) < threshold_rol - 0.05:
             assert d["optimalShare"] == pytest.approx(0.0, abs=1e-4)
+
+
+def test_return_on_collateral_is_profit_over_trust_and_objective_beats_max_profit():
+    """Trust collateral is limit − premium. Return on it is underwriting profit / that cash, not fund ROC."""
+    payload = {
+        "mode": "CURRENT",
+        "granularity": "LAYER",
+        "totalCapital": 400.0,
+        "maxTvar100M": 280.0,
+        "maxTvar250M": 340.0,
+        "includeRetroIlwCandidate": False,
+    }
+    base = client.post("/api/optimizer/baseline", json=payload)
+    assert base.status_code == 200, base.text
+    book = base.json()
+    if book["deployedCapitalM"] > 0.05:
+        assert book["returnOnCollateralPct"] == pytest.approx(
+            book["expectedProfitM"] / book["deployedCapitalM"] * 100.0, abs=0.05
+        )
+
+    profit = client.post("/api/optimizer/solve", json={**payload, "objective": "MAX_EXPECTED_PROFIT"})
+    collateral = client.post("/api/optimizer/solve", json={**payload, "objective": "MAX_RETURN_ON_COLLATERAL"})
+    assert profit.status_code == 200, profit.text
+    assert collateral.status_code == 200, collateral.text
+    profit_body = profit.json()
+    collateral_body = collateral.json()
+    assert collateral_body["status"] in ("Optimal", "Feasible"), collateral_body["status"]
+    assert collateral_body["afterReturnOnCollateralPct"] + 0.15 >= profit_body["afterReturnOnCollateralPct"]

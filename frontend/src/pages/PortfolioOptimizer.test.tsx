@@ -662,10 +662,10 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
     // Choose Max Return / TVaR 1-in-250 objective in Config and run
     fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
-    fireEvent.change(screen.getByLabelText(/Primary Objective/), {
+    fireEvent.change(screen.getByLabelText(/Primary objective/), {
       target: { value: 'MAX_RETURN_ON_TVAR_250' },
     });
-    expect(screen.getByText(/fractional LP\/MILP/)).toBeTruthy();
+    expect(screen.getByTestId('objective-definition').textContent).toMatch(/1-in-250/);
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_TVAR_250'));
   });

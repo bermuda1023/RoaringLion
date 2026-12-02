@@ -22,6 +22,7 @@ export type { XAxisKey, YAxisKey };
 export interface PortfolioMetricsSnapshot {
   expectedProfitM: number;
   meanRocPct: number;
+  returnOnCollateralPct?: number;
   deployedCollateralM: number;
   fundCapitalM?: number;
   capitalUtilizationPct?: number;

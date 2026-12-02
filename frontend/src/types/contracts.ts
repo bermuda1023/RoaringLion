@@ -565,6 +565,7 @@ export type ProgrammeStatus = (typeof PROGRAMME_STATUSES)[number];
 export type OptimizerMode = 'CURRENT' | 'FORWARD_PLANNING';
 export type OptimizerObjective =
   | 'MAX_EXPECTED_PROFIT'
+  | 'MAX_RETURN_ON_COLLATERAL'
   | 'MAX_RETURN_ON_TVAR_250'
   | 'MAX_RETURN_ON_TVAR_100'
   | 'MAX_RETURN_ON_TVAR_1000'
@@ -626,6 +627,8 @@ export interface OptimizerBaselineResponse {
   fundCapitalM: number;
   deployedCapitalM: number;
   meanRocPct: number;
+  returnOnCollateralPct?: number;
+  expectedProfitM?: number;
   constraintEvaluations: ConstraintBaselineReadout[];
   computeMs: number;
 }
