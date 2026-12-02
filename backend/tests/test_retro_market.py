@@ -226,3 +226,88 @@ def test_optimizer_keeps_in_force_hedges_at_their_line_by_default():
     free = client.post("/api/optimizer/solve", json={**payload, "lockInForceHedges": False}).json()
     shares = {d["programmeId"]: d["optimalShare"] for d in free["deals"] if d["programmeId"] in bound}
     assert any(abs(shares[pid] - bound[pid]["currentShare"]) > 1e-3 for pid in bound)
+
+
+def test_ideas_ignore_package_spend_and_layer_limits():
+    from app.engine.retro_market import rank_unl_hedge_ideas
+
+    events, trial_ids = _heavy_tail_book()
+    free = rank_unl_hedge_ideas(events, trial_ids, trial_ids.size, _package_req(2.0, max_retro_layers=None))
+    limited = rank_unl_hedge_ideas(
+        events,
+        trial_ids,
+        trial_ids.size,
+        _package_req(2.0, max_retro_layers=1, min_retro_premium_m=50.0, max_retro_premium_m=0.01),
+    )
+    assert len(free["ideas"]) >= 2
+    assert limited["ideas"] == free["ideas"]
+
+
+def test_cat_xl_exhaust_needs_one_event_to_use_the_whole_limit():
+    from app.engine.retro_market import build_hedge_package
+
+    # Every year has two equal events, so the annual Cat XL recovery can reach the limit
+    # without any single event exhausting it.
+    rng = np.random.default_rng(11)
+    n = 2000
+    per_event = rng.pareto(1.6, n) * 6.0
+    events = np.repeat(per_event, 2)
+    trial_ids = np.repeat(np.arange(1, n + 1), 2)
+    req = _package_req(2.0, include_retro_agg_xl=False, include_retro_cat_xl=True)
+    req.retro_market_curves[0].structure = "OCCURRENCE"
+    pkg = build_hedge_package(events, trial_ids, n, req)
+    assert pkg["layers"]
+    saw_gap = False
+    for layer in pkg["layers"]:
+        att, lim = layer["attachment_m"], layer["limit_m"]
+        per_event_pct = float(np.mean(per_event >= att + lim - 1e-6)) * 100.0
+        annual = 2.0 * np.clip(per_event - att, 0.0, lim)
+        annual_pct = float(np.mean(annual >= lim - 1e-6)) * 100.0
+        assert layer["exhaust_probability_pct"] == pytest.approx(per_event_pct, abs=0.01)
+        saw_gap = saw_gap or annual_pct > per_event_pct + 0.5
+    assert saw_gap
+
+
+def test_reprice_reports_a_recovery_only_change():
+    from types import SimpleNamespace
+
+    from app.engine.retro_market import _priced_candidates, reprice_market_retro
+
+    n = 200
+    subject = np.zeros(n)
+    subject[:20] = 60.0
+    yelt = SimpleNamespace(trial_ids=np.arange(1, n + 1), losses=subject.copy())
+    req = _package_req(5.0, max_retro_layers=None)
+    item = next(
+        it for it in _priced_candidates(subject, yelt, req) if not it.get("blocked") and it["cover_limit_m"] == 50.0
+    )
+    items = [
+        item,
+        {"direction": "ASSUMED", "layer_key": "a", "retro_market": False},
+    ]
+    mat = np.vstack([-item["recovery"], subject * 0.5]).astype(np.float32)
+    # The flat curve keeps the premium the same while the halved book halves the recovery.
+    assert reprice_market_retro(items, mat, np.array([0.0, 1.0]), req, yelt)
+
+
+def test_explore_enforces_the_retro_layer_cap_on_the_recommended_point():
+    response = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            "mode": "CURRENT",
+            "granularity": "LAYER",
+            "objective": "MAX_EXPECTED_PROFIT",
+            "totalCapital": 400.0,
+            "maxTvar100M": 300.0,
+            "maxTvar250M": 360.0,
+            "includeRetroIlwCandidate": False,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _curve(1.0),
+            "maxRetroLayers": 1,
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    point = body["frontier"][body["recommendedIndex"]]
+    bought = [l for l in point["layers"] if str(l["layerKey"]).startswith("retro-mkt-") and l["optimalShare"] > 1e-3]
+    assert len(bought) <= 1

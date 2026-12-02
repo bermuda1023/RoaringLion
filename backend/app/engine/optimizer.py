@@ -3630,8 +3630,12 @@ def explore_efficient_frontier(
             ],
             dtype=np.float64,
         )
-        if reprice_market_retro(items, mat, book_w, req, yelt):
+        repriced = reprice_market_retro(items, mat, book_w, req, yelt)
+        has_layer_counts = layer_req.min_retro_layers is not None or layer_req.max_retro_layers is not None
+        if repriced or has_layer_counts:
             # Integer column indexing copies, so the sweep's tail_mat still holds the pre-reprice recoveries.
+            # The sweep left the layer counts out, so the recommended point is re-solved with them even
+            # when no cover was repriced.
             del handle
             tail_idx = _select_tail_scenarios(mat)
             tail_mat = mat[:, tail_idx]

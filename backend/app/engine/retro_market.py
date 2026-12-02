@@ -284,12 +284,6 @@ def rank_unl_hedge_ideas(
                 if not _within_rol(req, rol_pct):
                     continue
                 premium = float(limit) * rol_pct / 100.0
-                lo = getattr(req, "min_retro_premium_m", None)
-                hi = getattr(req, "max_retro_premium_m", None)
-                if lo is not None and premium < float(lo) - 1e-6:
-                    continue
-                if hi is not None and premium > float(hi) + 1e-6:
-                    continue
                 profit = el - premium
                 relief = subject_tv - _tvar(annual - recovery, 250.0)
                 if profit >= -1e-4:
@@ -313,11 +307,8 @@ def rank_unl_hedge_ideas(
                     }
                 )
     ideas.sort(key=lambda idea: (idea["verdict"] != "WORTH_TRYING", -idea["expected_profit_m"], -idea["tvar250_relief_m"]))
-    cap = getattr(req, "max_retro_layers", None)
-    if cap is not None:
-        ideas = ideas[: max(0, int(cap))]
-    elif len(ideas) > 6:
-        ideas = ideas[:6]
+    # Spend and layer-count limits belong to the package; ideas are shown one cover at a time.
+    ideas = ideas[:MAX_IDEAS]
     return {
         "subject_expected_loss_m": round(float(np.mean(annual)), 4),
         "subject_tvar250_m": round(subject_tv, 4),
@@ -330,6 +321,7 @@ PACKAGE_LINES = (0.25, 0.5, 1.0)
 PACKAGE_ATTACH_RETURN_PERIODS = (5.0, 10.0, 25.0)
 DEFAULT_PACKAGE_LAYERS = 3
 DEFAULT_COST_OF_CAPITAL_PCT = 10.0
+MAX_IDEAS = 6
 
 
 def net_of_in_force(
@@ -505,6 +497,8 @@ def build_hedge_package(
         p = priced_by_key[(structure, att, lim)]
         stack_pos[structure] = stack_pos.get(structure, 0) + 1
         rec = p["rec"]
+        # A Cat XL limit applies per event, so it is exhausted only when one event uses all of it.
+        exhausted = max_event >= att + lim - 1e-6 if structure == "OCCURRENCE" else rec >= lim - 1e-6
         layers_out.append(
             {
                 "structure": structure,
@@ -522,7 +516,7 @@ def build_hedge_package(
                 "net_cost_m": round(p["premium"] - line * p["el"], 4),
                 "tvar250_relief_m": round(steps[i]["tvar250_relief_m"], 4),
                 "attach_probability_pct": round(float(np.mean(rec > 1e-9)) * 100.0, 2),
-                "exhaust_probability_pct": round(float(np.mean(rec >= lim - 1e-6)) * 100.0, 2),
+                "exhaust_probability_pct": round(float(np.mean(exhausted)) * 100.0, 2),
             }
         )
 
@@ -613,7 +607,10 @@ def reprice_market_retro(
             mat[i] = 0
             continue
         premium = float(nxt["prem_1x"])
+        el = float(nxt["el_1x"])
         if abs(premium - float(it.get("prem_1x") or 0.0)) > max(0.05, 0.02 * premium):
+            changed = True
+        if abs(el - float(it.get("el_1x") or 0.0)) > max(0.05, 0.02 * el):
             changed = True
         it["retro_blocked"] = False
         it["prem_1x"] = premium
