@@ -65,6 +65,7 @@ import {
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
 import { loadRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
+import { RetroPackageSummary, type RetroHedgeIdeasResponse } from '../components/RetroPackageSummary';
 
 interface FrontierExplorerResponse {
   mode: string;
@@ -249,15 +250,17 @@ export function PortfolioOptimizer({
   const [maxTvar250, setMaxTvar250] = useState(115);
   const [minLine, setMinLine] = useState(0.0);
   const [bandPct, setBandPct] = useState(25);
-  const [includeRetro, setIncludeRetro] = useState(true);
-  const [retroLimit, setRetroLimit] = useState(25);
-  const [retroTrigger, setRetroTrigger] = useState(40);
   const [suggestRetro, setSuggestRetro] = useState(false);
+  const [keepInForceHedges, setKeepInForceHedges] = useState(true);
+  const [retroCostOfCapital, setRetroCostOfCapital] = useState(10);
+  const [buyAggXl, setBuyAggXl] = useState(true);
+  const [buyCatXl, setBuyCatXl] = useState(true);
+  const [retroAsOf, setRetroAsOf] = useState('');
   const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
-  const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(15);
+  const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
   const [minRetroLayers, setMinRetroLayers] = useState<number | null>(null);
-  const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(2);
+  const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(null);
   const [minRetroRol, setMinRetroRol] = useState<number | null>(null);
   const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
   const [numPoints, setNumPoints] = useState(12);
@@ -412,26 +415,29 @@ export function PortfolioOptimizer({
       tvarCaps,
       layerBounds: boundsList,
       minLineSizeShare: minLine,
-      includeRetroIlwCandidate: includeRetro,
-      retroIlwLimitM: retroLimit,
-      retroIlwTriggerBn: retroTrigger,
-      suggestRetroFromMarket: suggestRetro,
-      ...(suggestRetro
-        ? {
-            retroMarketCurves: [
-              { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
-              { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
-            ],
-            minRetroPremiumM: minRetroPremium,
-            maxRetroPremiumM: maxRetroPremium,
-            minRetroLayers: minRetroLayers,
-            maxRetroLayers: maxRetroLayers,
-            minRetroRolPct: minRetroRol,
-            maxRetroRolPct: maxRetroRol,
-          }
-        : {}),
+      lockInForceHedges: keepInForceHedges,
+      includeRetroIlwCandidate: false,
     };
   };
+
+  const retroIdeaPayload = () => ({
+    view,
+    asOfDate: retroAsOf.trim() || null,
+    includeRetroAggXl: buyAggXl,
+    includeRetroCatXl: buyCatXl,
+    retroMarketCurves: [
+      { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
+      { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
+    ],
+    minRetroPremiumM: minRetroPremium,
+    maxRetroPremiumM: maxRetroPremium,
+    minRetroLayers: minRetroLayers,
+    maxRetroLayers: maxRetroLayers,
+    minRetroRolPct: minRetroRol,
+    maxRetroRolPct: maxRetroRol,
+    includeInForceHedges: keepInForceHedges,
+    retroCostOfCapitalPct: retroCostOfCapital,
+  });
 
   const optimizerPayload = useMemo(
     () => buildPayload(),
@@ -446,20 +452,10 @@ export function PortfolioOptimizer({
       maxTvar100,
       maxTvar250,
       minLine,
-      includeRetro,
-      retroLimit,
-      retroTrigger,
-      suggestRetro,
-      retroCurves,
-      minRetroPremium,
-      maxRetroPremium,
-      minRetroLayers,
-      maxRetroLayers,
-      minRetroRol,
-      maxRetroRol,
       constraints,
       layerBounds,
       portfolioPolicy,
+      keepInForceHedges,
     ],
   );
 
@@ -525,6 +521,20 @@ export function PortfolioOptimizer({
         setYKey('returnToTvar1000');
         setXKey('tvar1000M');
       }
+    },
+  });
+
+  const retroIdeasMut = useMutation({
+    mutationFn: () => {
+      const curves = loadRetroCurves();
+      setRetroCurves(curves);
+      return postJson<RetroHedgeIdeasResponse>('/api/optimizer/retro-ideas', {
+        ...retroIdeaPayload(),
+        retroMarketCurves: [
+          { structure: 'AGGREGATE' as const, points: curves.aggregate },
+          { structure: 'OCCURRENCE' as const, points: curves.occurrence },
+        ],
+      });
     },
   });
 
@@ -995,36 +1005,17 @@ export function PortfolioOptimizer({
                     borderTop: '1px solid var(--surface-3)',
                   }}
                 >
-                  <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <label
+                    style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                    title="Bound hedges stay at their current line in the frontier, and hedge ideas are sized on what they leave. Untick to let the optimizer drop or resize them."
+                  >
                     <input
                       type="checkbox"
-                      checked={includeRetro}
-                      onChange={(e) => setIncludeRetro(e.target.checked)}
+                      checked={keepInForceHedges}
+                      onChange={(e) => setKeepInForceHedges(e.target.checked)}
                     />
-                    Include Candidate Retro FL ILW Hedge
+                    Keep in-force hedges in the portfolio
                   </label>
-                  {includeRetro && (
-                    <>
-                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Limit ($M)
-                        <input
-                          type="number"
-                          value={retroLimit}
-                          onChange={(e) => setRetroLimit(Number(e.target.value))}
-                          style={{ width: 65, marginLeft: 4 }}
-                        />
-                      </label>
-                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Trigger ($B)
-                        <input
-                          type="number"
-                          value={retroTrigger}
-                          onChange={(e) => setRetroTrigger(Number(e.target.value))}
-                          style={{ width: 65, marginLeft: 4 }}
-                        />
-                      </label>
-                    </>
-                  )}
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                     <input
                       type="checkbox"
@@ -1034,10 +1025,33 @@ export function PortfolioOptimizer({
                         setSuggestRetro(e.target.checked);
                       }}
                     />
-                    Suggest retro from market curves
+                    Try hedge ideas on the UNL book
                   </label>
                   {suggestRetro && (
                     <>
+                      <span className="deal-sub">
+                        The subject is the UNL portfolio at the snapshot (the bound book, if the date is blank)
+                        {keepInForceHedges ? ', after the hedges already in force recover' : ', gross of the hedges already in force'}.
+                        You get one suggested purchase, built a layer at a time, with its effect on the book. The assumed lines are not changed, and nothing is suggested when no cover pays its way.
+                      </span>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Snapshot date
+                        <input
+                          type="date"
+                          aria-label="UNL snapshot date"
+                          value={retroAsOf}
+                          onChange={(e) => setRetroAsOf(e.target.value)}
+                          style={{ marginLeft: 4 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input type="checkbox" checked={buyAggXl} onChange={(e) => setBuyAggXl(e.target.checked)} />
+                        Aggregate XL
+                      </label>
+                      <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input type="checkbox" checked={buyCatXl} onChange={(e) => setBuyCatXl(e.target.checked)} />
+                        Catastrophe XL
+                      </label>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         Min spend $M
                         <input
@@ -1102,9 +1116,38 @@ export function PortfolioOptimizer({
                           style={{ width: 58, marginLeft: 4 }}
                         />
                       </label>
+                      <label
+                        style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                        title="A layer goes in when its net cost (premium less expected recovery) is below this rate times the 1-in-250 capital it frees."
+                      >
+                        Cost of capital %
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={retroCostOfCapital}
+                          onChange={(e) => {
+                            const next = Number(e.target.value);
+                            setRetroCostOfCapital(Number.isFinite(next) ? Math.min(100, Math.max(0, next)) : 10);
+                          }}
+                          style={{ width: 52, marginLeft: 4 }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={(!buyAggXl && !buyCatXl) || retroIdeasMut.isPending}
+                        onClick={() => retroIdeasMut.mutate()}
+                      >
+                        {retroIdeasMut.isPending ? 'Trying hedge ideas…' : 'Try hedge ideas'}
+                      </button>
                     </>
                   )}
                 </div>
+                {suggestRetro && retroIdeasMut.error && (
+                  <div className="error-banner" style={{ marginTop: 8 }}>{String((retroIdeasMut.error as Error).message)}</div>
+                )}
+                {suggestRetro && retroIdeasMut.data && <RetroPackageSummary data={retroIdeasMut.data} />}
               </div>
 
               {/* Dynamic Constraints Builder */}

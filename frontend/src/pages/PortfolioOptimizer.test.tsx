@@ -155,6 +155,94 @@ function routeOptimizerPost(url: string, body?: unknown) {
   if (url.startsWith('/api/optimizer/baseline')) {
     return baselineResponse();
   }
+  if (url.startsWith('/api/optimizer/retro-ideas')) {
+    return {
+      asOfDate: null,
+      programmeCount: 4,
+      subjectExpectedLossM: 40,
+      subjectTvar250M: 90,
+      considered: 6,
+      inForceHedges: [
+        {
+          programmeId: 'prog-hedge-1',
+          name: 'US Peak Wind UNL Retro XL',
+          structure: 'OCC_XL',
+          status: 'BOUND',
+          linePct: 100,
+          premiumM: 3.3,
+          expectedRecoveryM: 0.3,
+        },
+      ],
+      inForcePremiumM: 3.3,
+      inForceExpectedRecoveryM: 0.3,
+      package: {
+        layers: [
+          {
+            structure: 'OCCURRENCE',
+            stackPosition: 1,
+            addedStep: 1,
+            attachmentM: 30,
+            limitM: 25,
+            exhaustM: 55,
+            linePct: 50,
+            lineLimitM: 12.5,
+            lolPct: 10,
+            rolPct: 14,
+            premiumM: 1.75,
+            expectedRecoveryM: 1.25,
+            netCostM: 0.5,
+            tvar250ReliefM: 11,
+            attachProbabilityPct: 12,
+            exhaustProbabilityPct: 2,
+          },
+          {
+            structure: 'OCCURRENCE',
+            stackPosition: 2,
+            addedStep: 2,
+            attachmentM: 55,
+            limitM: 25,
+            exhaustM: 80,
+            linePct: 100,
+            lineLimitM: 25,
+            lolPct: 3,
+            rolPct: 10,
+            premiumM: 2.5,
+            expectedRecoveryM: 0.75,
+            netCostM: 1.75,
+            tvar250ReliefM: 20,
+            attachProbabilityPct: 2,
+            exhaustProbabilityPct: 0.5,
+          },
+        ],
+        premiumM: 4.25,
+        expectedRecoveryM: 2,
+        netCostM: 2.25,
+        lineLimitM: 37.5,
+        gross: { expectedLossM: 42, var100M: 80, tvar250M: 100 },
+        current: { expectedLossM: 40, var100M: 72, tvar250M: 90 },
+        after: { expectedLossM: 38, var100M: 50, tvar250M: 59 },
+        tvar250ReliefM: 31,
+        var100ReliefM: 22,
+        considered: 40,
+        costOfCapitalPct: 10,
+        notes: [],
+      },
+      ideas: [
+        {
+          structure: 'AGGREGATE',
+          limitM: 25,
+          attachmentM: 40,
+          lolPct: 12,
+          rolPct: 9,
+          premiumM: 2.25,
+          expectedRecoveryM: 3,
+          expectedProfitM: 0.75,
+          tvar250ReliefM: 4,
+          verdict: 'WORTH_TRYING',
+        },
+      ],
+    };
+  }
   return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null });
 }
 
@@ -458,18 +546,59 @@ describe('PortfolioOptimizer deal status selection', () => {
     );
     await openConfig();
     const off = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean; retroMarketCurves?: unknown };
-    expect(off.suggestRetroFromMarket).toBe(false);
+    expect(off.suggestRetroFromMarket).toBeFalsy();
     expect(off.retroMarketCurves).toBeUndefined();
 
-    fireEvent.click(screen.getByRole('checkbox', { name: /Suggest retro from market curves/ }));
-    const on = (await runAndGetPayload()) as ExplorePayload & {
-      suggestRetroFromMarket?: boolean;
-      retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
+    const stillOff = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean };
+    expect(stillOff.suggestRetroFromMarket).toBeFalsy();
+    expect(screen.queryByRole('checkbox', { name: 'Include Candidate Retro FL ILW Hedge' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Try hedge ideas on the UNL book/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
+    expect(await screen.findByText('Worth trying')).toBeTruthy();
+    const pkg = await screen.findByTestId('retro-package');
+    expect(within(pkg).getByText('Suggested retro purchase')).toBeTruthy();
+    expect(within(pkg).getByTestId('retro-package-totals').textContent).toContain('$4.25');
+    expect(within(pkg).getByText(/Layer 2 of the Cat XL tower/)).toBeTruthy();
+    expect(within(pkg).getByRole('table', { name: 'Retro purchase impact' }).textContent).toContain('After in-force hedges');
+    expect(within(screen.getByTestId('retro-in-force')).getByText('US Peak Wind UNL Retro XL')).toBeTruthy();
+    const ideasCall = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
+    const ideasBody = ideasCall?.[1] as {
+      includeRetroAggXl: boolean;
+      includeRetroCatXl: boolean;
+      includeInForceHedges: boolean;
+      retroCostOfCapitalPct: number;
+      retroMarketCurves: { structure: string; points: { rolPct: number }[] }[];
     };
-    expect(on.suggestRetroFromMarket).toBe(true);
-    expect(on.retroMarketCurves?.[0].structure).toBe('AGGREGATE');
-    expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
-    expect(on.retroMarketCurves?.[1].structure).toBe('OCCURRENCE');
+    expect(ideasBody.includeRetroAggXl).toBe(true);
+    expect(ideasBody.includeRetroCatXl).toBe(true);
+    expect(ideasBody.includeInForceHedges).toBe(true);
+    expect(ideasBody.retroCostOfCapitalPct).toBe(10);
+    expect(ideasBody.retroMarketCurves[0].points[0].rolPct).toBe(9);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Catastrophe XL' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
+    await waitFor(() => {
+      const again = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
+      expect((again?.[1] as { includeRetroCatXl: boolean }).includeRetroCatXl).toBe(false);
+    });
+  });
+
+  it('keeps in-force hedges in the optimized portfolio unless told otherwise', async () => {
+    await openConfig();
+    const locked = (await runAndGetPayload()) as ExplorePayload & { lockInForceHedges?: boolean };
+    expect(locked.lockInForceHedges).toBe(true);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Keep in-force hedges in the portfolio' }));
+    const freed = (await runAndGetPayload()) as ExplorePayload & { lockInForceHedges?: boolean };
+    expect(freed.lockInForceHedges).toBe(false);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Try hedge ideas on the UNL book/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
+    await waitFor(() => {
+      const call = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
+      expect((call?.[1] as { includeInForceHedges: boolean }).includeInForceHedges).toBe(false);
+    });
   });
 
   it('shows the server\'s reason when a run is rejected', async () => {

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import numpy as np
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
@@ -28,6 +32,7 @@ from app.services.pcs_catalog import (
     match_pcs_events,
     search_pcs_catalog,
 )
+from app.engine.retro_market import build_hedge_package, rank_unl_hedge_ideas
 from app.engine.optimizer import (
     FrontierExplorerResponse,
     FrontierPoint,
@@ -37,7 +42,10 @@ from app.engine.optimizer import (
     OptimizerMode,
     OptimizerRequest,
     OptimizerResponse,
+    RetroHedgeIdeasRequest,
+    RetroHedgeIdeasResponse,
     OptimizerStatusCount,
+    _build_vectors,
     compute_efficient_frontier,
     compute_optimizer_baseline,
     default_optimizer_statuses,
@@ -92,7 +100,12 @@ from app.services.exports import build_portfolio_csv, build_portfolio_tearsheet_
 from app.services.fund_ops import CashEntry, EventReserve, FundOpsStore, InvestorSeries, MarketMark, SlipIntakeDraft, check_permission
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import resolve_pricing_links
-from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
+from app.services.portfolio_snapshot import (
+    compute_unl_portfolio_events,
+    is_ilw_programme,
+    select_in_force_hedges,
+    select_unl_snapshot_contracts,
+)
 from app.services.sim_sets import SimSetStore
 
 
@@ -174,11 +187,13 @@ def create_extended_router(
         search: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        with_ilw_hedges: bool = False,
     ) -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal], int]:
         """Non-ILW deals in the selected statuses, filtered (and optionally searched and paged) in SQL.
 
         Returns the deals, a lookup that also holds the contracts their Pricing Outputs link to, and the
-        number of deals matching before paging.
+        number of deals matching before paging. `with_ilw_hedges` adds bound ILW hedges, which are
+        part of the book being optimized even though ILWs are not offered as assumed candidates.
         """
         contracts, total = contract_store.query_contracts(
             statuses=resolve_optimizer_statuses(mode, included_statuses),
@@ -203,7 +218,81 @@ def create_extended_router(
                 exclude_structures=[StructureType.ILW],
             )
             lookup.update({c.programme_id: contract_to_programme_deal(c) for c in targets})
+        if with_ilw_hedges:
+            statuses = [
+                s
+                for s in resolve_optimizer_statuses(mode, included_statuses)
+                if s in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)
+            ]
+            if statuses:
+                bound, _ = contract_store.query_contracts(statuses=statuses)
+                for c in select_in_force_hedges(bound):
+                    if c.programme_id in lookup or not is_ilw_programme(c.structure, c.instrument):
+                        continue
+                    deal = contract_to_programme_deal(c)
+                    deals.append(deal)
+                    lookup[deal.programme_id] = deal
         return deals, lookup, total
+
+    def _in_force_hedge_recovery(
+        as_of_date: str | None,
+        view: ViewOfRisk,
+        resolver,
+    ) -> tuple[np.ndarray | None, list[dict[str, Any]]]:
+        """Annual recovery of the hedges in force at the snapshot, at their current lines."""
+        clean = (as_of_date or "").strip()
+        statuses = [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS]
+        if clean:
+            statuses.append(ProgrammeStatus.EXPIRED)
+        contracts, _ = contract_store.query_contracts(statuses=statuses)
+        hedges = select_in_force_hedges(contracts, as_of_date=clean or None)
+        if not hedges:
+            return None, []
+        deals = [contract_to_programme_deal(c) for c in hedges]
+        lookup = {d.programme_id: d for d in deals}
+        linked_ids = {
+            str(n.params.get("contractId") or "").strip()
+            for d in deals
+            for n in d.graph.nodes
+            if n.node_type == NodeType.PRICING_OUTPUT
+        } - set(lookup) - {""}
+        if linked_ids:
+            targets, _ = contract_store.query_contracts(programme_ids=linked_ids)
+            lookup.update({c.programme_id: contract_to_programme_deal(c) for c in targets})
+        vec_req = OptimizerRequest(granularity="LAYER", view=view, included_statuses=statuses)
+        items, mat = _build_vectors(
+            deals,
+            sim_store.get_yelt(base_sim_id),
+            sim_store.get_yelt(ind_sim_id),
+            vec_req,
+            all_programmes=lookup,
+            portfolio_unl_resolver=resolver,
+        )
+        recovery = np.zeros(mat.shape[1], dtype=np.float64)
+        by_programme: dict[str, dict[str, Any]] = {}
+        structure_of = {c.programme_id: getattr(c.structure, "value", str(c.structure)) for c in hedges}
+        for i, it in enumerate(items):
+            if not is_hedge_direction(it["direction"]):
+                continue
+            share = max(0.0, float(it["current_share"]))
+            row = -np.asarray(mat[i], dtype=np.float64) * share
+            recovery += row
+            pid = str(it["programme_id"])
+            entry = by_programme.setdefault(
+                pid,
+                {
+                    "programme_id": pid,
+                    "name": str(it.get("programme_name") or pid),
+                    "structure": structure_of.get(pid, str(it.get("layer_structure") or "")),
+                    "status": str(it.get("status") or ""),
+                    "line_pct": round(share * 100.0, 2),
+                    "premium_m": 0.0,
+                    "expected_recovery_m": 0.0,
+                },
+            )
+            entry["premium_m"] = round(entry["premium_m"] + share * float(it.get("prem_1x") or 0.0), 4)
+            entry["expected_recovery_m"] = round(entry["expected_recovery_m"] + float(np.mean(row)), 4)
+        return recovery, list(by_programme.values())
 
     def _make_optimizer_unl_resolver():
         """SQL-scoped UNL snapshot resolver for optimizer routes (never calls `list_contracts()`)."""
@@ -245,7 +334,7 @@ def create_extended_router(
         return _resolve
 
     def _run_optimizer(fn, req: OptimizerRequest, **kwargs):
-        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses)
+        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
         try:
             return fn(
                 req=req,
@@ -515,7 +604,7 @@ def create_extended_router(
     @router.post("/api/optimizer/baseline", response_model=OptimizerBaselineResponse)
     def get_optimizer_baseline(req: OptimizerRequest) -> OptimizerBaselineResponse:
         """Compute exact current-portfolio baseline metrics & pass/breach readouts for configured constraints."""
-        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses)
+        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
         try:
             return compute_optimizer_baseline(
                 req=req,
@@ -527,6 +616,46 @@ def create_extended_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/optimizer/retro-ideas", response_model=RetroHedgeIdeasResponse)
+    def retro_hedge_ideas(req: RetroHedgeIdeasRequest) -> RetroHedgeIdeasResponse:
+        """One suggested retro package plus single-cover ideas, on the UNL snapshot net of in-force hedges.
+
+        Nothing is bought, and the assumed lines are not re-optimized.
+        """
+        yelt = sim_store.get_yelt(base_sim_id)
+        clean = (req.as_of_date or "").strip()
+        statuses = (
+            [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED]
+            if clean
+            else [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS]
+        )
+        candidates, _ = contract_store.query_contracts(statuses=statuses, exclude_structures=[StructureType.ILW])
+        snap = select_unl_snapshot_contracts(candidates, as_of_date=clean or None)
+        resolver = _make_optimizer_unl_resolver()
+        try:
+            events, _snap_hash = resolver(clean or None, req.view)
+            in_force_rec, in_force = (
+                _in_force_hedge_recovery(clean or None, req.view, resolver)
+                if req.include_in_force_hedges
+                else (None, [])
+            )
+            package = build_hedge_package(events, yelt.trial_ids, yelt.num_trials, req, in_force_rec)
+            ranked = rank_unl_hedge_ideas(events, yelt.trial_ids, yelt.num_trials, req, in_force_rec)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return RetroHedgeIdeasResponse(
+            as_of_date=clean or None,
+            programme_count=len(snap),
+            subject_expected_loss_m=ranked["subject_expected_loss_m"],
+            subject_tvar250_m=ranked["subject_tvar250_m"],
+            considered=ranked["considered"],
+            in_force_hedges=in_force,
+            in_force_premium_m=round(sum(h["premium_m"] for h in in_force), 4),
+            in_force_expected_recovery_m=round(sum(h["expected_recovery_m"] for h in in_force), 4),
+            package=package,
+            ideas=ranked["ideas"],
+        )
 
     # ── Phase 5: Cat Model API Orchestrator & Synthetic Freq-Sev Generator ──
 
