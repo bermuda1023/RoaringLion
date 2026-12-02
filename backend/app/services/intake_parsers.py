@@ -1372,15 +1372,15 @@ def _extract_claims_from_text_lines(
     claim_no_pat = re.compile(r"\b((?:CLM|CLAIM|CAT|PCS)[-#:\s]*[A-Z0-9-]{2,20})\b", re.I)
 
     exposure_summary_re = re.compile(
-        r"\b(?:tiv|total\s+insured\s+value|policy\s+count|policies\s+in\s+force|written\s+premium|earned\s+premium|gwp)\b",
+        r"\b(?:tiv|total\s+insured\s+value|policy\s+count|policies\s+in\s+force|written\s+premium|earned\s+premium|gwp|premium\s+paid)\b",
         re.I,
     )
     claim_signal_re = re.compile(
-        r"\b(?:loss|incurred|paid|claim|hurricane|typhoon|cyclone|storm|windstorm|earthquake|quake|wildfire|fire|flood|tornado|hail|derecho|freeze|cat|pcs|event)\b",
+        r"\b(?:loss|losses|incurred|claims?|ground[\s-]*up|gu\s+loss|loss\s+paid|paid\s+loss|indemnity|damage)\b",
         re.I,
     )
     labeled_loss_amount_re = re.compile(
-        r"(?:loss|incurred|paid|ground[\s-]*up|claim(?:\s+amount)?|damage)\s*[:=\-]?\s*"
+        r"\b(?:loss(?:\s+paid)?|incurred(?:\s+loss)?|paid\s+loss|ground[\s-]*up(?:\s+loss)?|claim(?:\s+amount)?|indemnity|damage)\s*[:=\-]?\s*"
         r"((?:USD|EUR|GBP|\$|€|£)\s*\d[\d,]*(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?|\d+(?:\.\d+)?\s*(?:m|mm|mn|million|k|thousand)\b)",
         re.I,
     )
@@ -1510,16 +1510,28 @@ def _match_exposure_header_role(raw_header: str) -> str | None:
     return None
 
 
+_EXPLICIT_CLAIM_TABLE_HEADERS = {
+    "claim_no", "claim_number", "claim_id", "claim_ref", "claim_status", "claim_date",
+    "claim_description", "claim_desc", "loss_date", "date_of_loss", "dol",
+    "occurrence_date", "occ_date", "event_date", "event_name", "cat_event",
+    "catastrophe", "loss_description", "loss_desc", "cause_of_loss", "peril_cause", "peril",
+}
+
+
 def _has_claim_table_headers(vals: list[Any]) -> bool:
-    """True if a header row contains claim/loss-run columns (loss/incurred/claim_id/event/status)."""
+    """True if a header row contains a loss-amount header or explicit claim/loss-run headers (not generic state/notes/name/id)."""
     for cell in vals:
         if cell is None:
             continue
         cs = str(cell).strip()
         if not cs or len(cs) > 60:
             continue
-        role = _match_header_role(cs)
-        if role in ("amount", "claim_no", "description", "status"):
+        if _match_header_role(cs) == "amount":
+            return True
+        norm = _norm_col(cs)
+        if norm in _EXPLICIT_CLAIM_TABLE_HEADERS or any(
+            tok in norm for tok in ("claim_no", "claim_id", "claim_num", "loss_date", "date_of_loss", "event_name", "cause_of_loss")
+        ):
             return True
     return False
 

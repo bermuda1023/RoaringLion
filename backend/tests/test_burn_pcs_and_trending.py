@@ -715,3 +715,52 @@ def test_bugbot_zero_custom_factor_does_not_reject_burn_request():
     yr_2020 = next(r for r in r_bc.json()["yearlyRows"] if r["year"] == 2020)
     assert yr_2020["exposureFactor"] == pytest.approx(2.0)
 
+
+def test_bugbot_cat_tiv_and_premium_paid_lines_not_parsed_as_claims():
+    txt = (
+        "2023 CAT TIV $5B, Premium paid $40M\n"
+        "2024 Windstorm TIV $6.2B, Written Premium $48M\n"
+    ).encode("utf-8")
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={"file": ("exposure_summary.txt", txt, "text/plain")},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["claims"] == []
+    assert len(body["exposureHistory"]) == 2
+    by_yr = {row["year"]: row for row in body["exposureHistory"]}
+    assert by_yr[2023]["tivM"] == pytest.approx(5000.0)
+    assert by_yr[2024]["tivM"] == pytest.approx(6200.0)
+
+
+def test_bugbot_exposure_table_with_generic_state_notes_name_id_columns_preserved():
+    xlsx_bytes = _make_xlsx(
+        {
+            "Yearly Exposure": [
+                ["ID", "Year", "State", "Name", "TIV ($M)", "Premium ($M)", "Notes"],
+                [1, 2021, "FL", "Homeowners", 10000, 55.0, "Baseline"],
+                [2, 2022, "FL", "Homeowners", 12500, 68.5, "Rate increase"],
+                [3, 2023, "FL", "Homeowners", 15000, 82.0, "Current"],
+            ]
+        }
+    )
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={
+            "file": (
+                "exposure_with_notes.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["claims"] == []
+    assert [row["year"] for row in body["exposureHistory"]] == [2021, 2022, 2023]
+    by_yr = {row["year"]: row for row in body["exposureHistory"]}
+    assert by_yr[2022]["tivM"] == pytest.approx(12500.0)
+    assert by_yr[2022]["premiumM"] == pytest.approx(68.5)
+
+
