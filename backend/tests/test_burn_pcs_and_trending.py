@@ -1,0 +1,486 @@
+"""Tests for PCS event catalog & matching, burn-cost year range, override-loss precedence,
+and yearly exposure trending factor extraction + burn calculation."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.engine.burn_cost import (
+    YearlyExposureFactorInput,
+    compute_yearly_exposure_multipliers,
+)
+from app.main import app
+from app.services.pcs_catalog import (
+    PcsEventRecord,
+    PcsMatchInputRow,
+    load_pcs_catalog,
+    load_pcs_catalog_from_file,
+    match_pcs_event_deterministic,
+    match_pcs_events,
+    register_pcs_catalog_loader,
+)
+
+client = TestClient(app)
+
+
+def _make_xlsx(sheets: dict[str, list[list[object]]]) -> bytes:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    first = True
+    for name, rows in sheets.items():
+        ws = wb.active if first else wb.create_sheet(title=name)
+        ws.title = name
+        first = False
+        for r in rows:
+            ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+# ── 1. PCS Catalog & Drop-in Loader (JSON / CSV / Custom Hook) ──
+
+
+def test_pcs_catalog_seeded_and_dropin_json_csv_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seeded = load_pcs_catalog()
+    assert len(seeded) >= 35
+    serials = {e.pcs_serial for e in seeded}
+    assert "PCS 2258" in serials  # Hurricane Ian
+    assert "PCS 1744" in serials  # Hurricane Irma
+    assert "PCS 2451" in serials  # Hurricane Milton
+
+    # Drop-in JSON catalog
+    json_file = tmp_path / "custom_pcs.json"
+    json_file.write_text(
+        json.dumps(
+            {
+                "events": [
+                    {
+                        "pcsSerial": "PCS 9991",
+                        "eventName": "Hurricane CustomTest",
+                        "startDate": "2023-09-15",
+                        "year": 2023,
+                        "peril": "Hurricane / Tropical Storm",
+                        "states": ["FL", "GA"],
+                        "industryLossM": 8200.0,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_json = load_pcs_catalog_from_file(json_file)
+    assert len(loaded_json) == 1
+    assert loaded_json[0].pcs_serial == "PCS 9991"
+    assert loaded_json[0].industry_loss_m == 8200.0
+
+    # Drop-in CSV catalog via env var
+    csv_file = tmp_path / "custom_pcs.csv"
+    csv_file.write_text(
+        "pcs_serial,event_name,start_date,year,peril,states,industry_loss_m\n"
+        "PCS 9992,Midwest Super Hail,2024-05-12,2024,Severe Convective Storm,TX;OK,4100\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ROARING_LION_PCS_CATALOG_PATH", str(csv_file))
+    env_loaded = load_pcs_catalog()
+    assert len(env_loaded) == 1
+    assert env_loaded[0].pcs_serial == "PCS 9992"
+    assert env_loaded[0].states == ["TX", "OK"]
+
+    # Custom DB loader hook
+    try:
+        register_pcs_catalog_loader(
+            lambda: [
+                PcsEventRecord(
+                    pcs_serial="PCS 8888",
+                    event_name="DB Seeded Storm",
+                    start_date="2025-08-01",
+                    year=2025,
+                    peril="Hurricane / Tropical Storm",
+                    states=["LA"],
+                    industry_loss_m=5000.0,
+                )
+            ]
+        )
+        db_loaded = load_pcs_catalog()
+        assert len(db_loaded) == 1
+        assert db_loaded[0].pcs_serial == "PCS 8888"
+    finally:
+        register_pcs_catalog_loader(None)
+
+
+def test_pcs_deterministic_matching_and_endpoints():
+    # Exact storm + date + state match
+    m_ian = match_pcs_event_deterministic(
+        PcsMatchInputRow(
+            occurrence_date="2022-09-28",
+            year=2022,
+            description="Hurricane Ian - SW Florida",
+            peril_cause="Windstorm",
+            region_peril_key="US-FL-WS",
+        )
+    )
+    assert m_ian is not None
+    assert m_ian.pcs_serial == "PCS 2258"
+    assert m_ian.event_name == "Hurricane Ian"
+    assert m_ian.confidence >= 0.85
+    assert m_ian.match_method == "DETERMINISTIC"
+    assert m_ian.industry_loss_m == 54500.0
+    assert m_ian.rationale
+
+    # Exact PCS serial mentioned in description
+    m_serial = match_pcs_event_deterministic(
+        PcsMatchInputRow(
+            year=2021,
+            description="Loss advice under PCS 2117 freeze",
+            peril_cause="Winter Storm",
+        )
+    )
+    assert m_serial is not None
+    assert m_serial.pcs_serial == "PCS 2117"
+    assert m_serial.confidence >= 0.95
+
+    # Unrelated attritional fire loss in a year with no matching event should not force a false match
+    m_none = match_pcs_event_deterministic(
+        PcsMatchInputRow(
+            occurrence_date="2015-03-04",
+            year=2015,
+            description="Single Warehouse Pipe Burst",
+            peril_cause="Water Damage",
+        )
+    )
+    assert m_none is None
+
+    # API endpoints: GET /api/pcs/events and POST /api/pcs/match
+    r_list = client.get("/api/pcs/events", params={"year": 2024})
+    assert r_list.status_code == 200
+    body = r_list.json()
+    assert body["catalogSize"] >= 35
+    assert any(ev["pcsSerial"] == "PCS 2451" for ev in body["events"])
+
+    r_match = client.post(
+        "/api/pcs/match",
+        json={
+            "useAi": False,
+            "rows": [
+                {
+                    "occurrenceDate": "2024-10-10",
+                    "year": 2024,
+                    "description": "Hurricane Milton Tampa Bay",
+                    "perilCause": "Windstorm",
+                    "regionPerilKey": "US-FL-WS",
+                },
+                {
+                    "occurrenceDate": "2017-08-26",
+                    "year": 2017,
+                    "description": "Harvey Houston Flood & Wind",
+                    "perilCause": "Hurricane",
+                    "regionPerilKey": "US-TX-WS",
+                },
+            ],
+        },
+    )
+    assert r_match.status_code == 200
+    m_body = r_match.json()
+    assert m_body["provider"] == "DETERMINISTIC"
+    assert m_body["matches"][0]["pcsSerial"] == "PCS 2451"
+    assert m_body["matches"][1]["pcsSerial"] == "PCS 1742"
+
+
+def test_pcs_ai_matching_when_key_configured_and_fallback_on_error(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-123")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    mock_resp.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "matches": [
+                                {
+                                    "index": 0,
+                                    "pcsSerial": "PCS 2258",
+                                    "confidence": 0.97,
+                                    "rationale": "AI matched SW Florida Sept 2022 hurricane to Hurricane Ian",
+                                }
+                            ]
+                        }
+                    )
+                }
+            }
+        ]
+    }
+    rows = [
+        PcsMatchInputRow(
+            occurrence_date="2022-09-29",
+            year=2022,
+            description="SW FL Cat 4 Landfall",
+            peril_cause="Windstorm",
+        )
+    ]
+
+    with patch("app.services.pcs_catalog.httpx.post", return_value=mock_resp):
+        res = match_pcs_events(rows, use_ai=True)
+    assert res.provider == "OPENAI"
+    assert res.matches[0] is not None
+    assert res.matches[0].pcs_serial == "PCS 2258"
+    assert res.matches[0].match_method == "AI"
+    assert res.matches[0].confidence == pytest.approx(0.97)
+
+    # On API error, falls back cleanly to deterministic matcher
+    with patch("app.services.pcs_catalog.httpx.post", side_effect=RuntimeError("timeout")):
+        res_fb = match_pcs_events(
+            [
+                PcsMatchInputRow(
+                    occurrence_date="2022-09-28",
+                    year=2022,
+                    description="Hurricane Ian FL",
+                    peril_cause="Windstorm",
+                )
+            ],
+            use_ai=True,
+        )
+    assert res_fb.provider == "DETERMINISTIC"
+    assert res_fb.matches[0] is not None
+    assert res_fb.matches[0].pcs_serial == "PCS 2258"
+    assert res_fb.matches[0].match_method == "DETERMINISTIC"
+
+
+# ── 2. Adjustable Burn-Cost Year Range & 3. Override-Loss Precedence ──
+
+
+def test_burn_cost_year_range_and_override_loss_precedence():
+    history = [
+        {
+            "year": 2017,
+            "eventName": "Hurricane Irma",
+            "occurrenceDatetime": "2017-09-10T12:00:00Z",
+            "regionPerilKey": "US-FL-WS",
+            "groundUpLoss": 120.0,
+        },
+        {
+            "year": 2022,
+            "eventName": "Hurricane Ian",
+            "occurrenceDatetime": "2022-09-28T12:00:00Z",
+            "regionPerilKey": "US-FL-WS",
+            "groundUpLoss": 140.0,
+        },
+    ]
+
+    # Exact 6-year window (2017-2022)
+    r_narrow = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "startYear": 2017,
+            "endYear": 2022,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": history,
+        },
+    )
+    assert r_narrow.status_code == 200
+    narrow = r_narrow.json()
+    assert narrow["numYears"] == 6
+    assert narrow["averageAnnualBurnM"] > 0
+
+    # Wider 10-year window (2015-2024) dilutes annual average by 6/10
+    r_wide = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "startYear": 2015,
+            "endYear": 2024,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": history,
+        },
+    )
+    assert r_wide.status_code == 200
+    wide = r_wide.json()
+    assert wide["numYears"] == 10
+    assert wide["averageAnnualBurnM"] == pytest.approx(narrow["averageAnnualBurnM"] * 0.6, rel=1e-3)
+
+    # Override-loss precedence: override 2022 Ian from 140M -> 0M, and 2017 Irma from 120M -> 0M => zero burn
+    history_zero_override = [
+        {**history[0], "overrideLoss": 0.0},
+        {**history[1], "overrideLoss": 0.0},
+    ]
+    r_zero = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "startYear": 2017,
+            "endYear": 2022,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": history_zero_override,
+        },
+    )
+    assert r_zero.status_code == 200
+    zero_body = r_zero.json()
+    assert zero_body["averageAnnualBurnM"] == 0.0
+    yr_2022 = next(r for r in zero_body["yearlyRows"] if r["year"] == 2022)
+    assert yr_2022["rawGroundUp"] == 0.0
+
+    # Override-loss precedence: override 2022 Ian from 140M -> 200M increases raw & trended GU
+    history_higher_override = [
+        history[0],
+        {**history[1], "overrideLoss": 200.0},
+    ]
+    r_hi = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "startYear": 2017,
+            "endYear": 2022,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": history_higher_override,
+        },
+    )
+    assert r_hi.status_code == 200
+    hi_body = r_hi.json()
+    yr_2022_hi = next(r for r in hi_body["yearlyRows"] if r["year"] == 2022)
+    assert yr_2022_hi["rawGroundUp"] == pytest.approx(200.0)
+    assert hi_body["averageAnnualBurnM"] >= narrow["averageAnnualBurnM"]
+
+
+# ── 4. Yearly Exposure Trending Factors Extraction + Burn Calculation ──
+
+
+def test_exposure_history_extraction_excel_vertical_and_transposed_plus_pcs_mapping():
+    # Vertical sheet + claims sheet (bare dollars vs $M/$B scaling preserved!)
+    xlsx_bytes = _make_xlsx(
+        {
+            "Loss Run": [
+                ["Date of Loss", "Event Name", "Peril", "Incurred ($M)"],
+                ["2022-09-28", "Hurricane Ian FL", "Windstorm", 85.0],
+                ["2017-09-10", "Hurricane Irma FL", "Windstorm", 60.0],
+            ],
+            "Exposure History": [
+                ["Calendar Year", "Policy Count", "Gross Written Premium ($M)", "TIV ($B)"],
+                [2017, 30000, 75.0, 12.0],
+                [2022, 45000, 120.0, 18.0],
+                [2024, 60000, 150.0, 24.0],
+            ],
+        }
+    )
+
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={
+            "file": (
+                "submission_with_exposure.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"programme_id": "prog-farmers-us-27"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["errors"] == []
+    # Claims should NOT include exposure table rows
+    assert len(body["claims"]) == 2
+    # Extracted claims should arrive pre-mapped with PCS matches
+    ian_claim = next(c for c in body["claims"] if "Ian" in c["description"])
+    assert ian_claim["pcsMatch"] is not None
+    assert ian_claim["pcsMatch"]["pcsSerial"] == "PCS 2258"
+
+    # Exposure history extracted accurately ($B -> $M = *1000, Policy Count kept raw)
+    exp = body["exposureHistory"]
+    assert len(exp) == 3
+    by_yr = {row["year"]: row for row in exp}
+    assert by_yr[2017]["policyCount"] == pytest.approx(30000.0)
+    assert by_yr[2017]["premiumM"] == pytest.approx(75.0)
+    assert by_yr[2017]["tivM"] == pytest.approx(12000.0)
+    assert by_yr[2024]["tivM"] == pytest.approx(24000.0)
+
+    # Transposed exposure table (years across columns) with raw dollar premium
+    transposed_xlsx = _make_xlsx(
+        {
+            "Trending": [
+                ["Metric", 2021, 2022, 2023],
+                ["Policies in Force", 20000, 25000, 30000],
+                ["Written Premium ($)", 50_000_000, 62_500_000, 75_000_000],
+                ["TIV ($M)", 10000, 12500, 15000],
+            ]
+        }
+    )
+    r_tr = client.post(
+        "/api/intake/claims/extract",
+        files={
+            "file": (
+                "transposed_exposure.xlsx",
+                transposed_xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert r_tr.status_code == 200, r_tr.text
+    tr_exp = {row["year"]: row for row in r_tr.json()["exposureHistory"]}
+    assert set(tr_exp.keys()) == {2021, 2022, 2023}
+    assert tr_exp[2021]["policyCount"] == pytest.approx(20000.0)
+    assert tr_exp[2021]["premiumM"] == pytest.approx(50.0)  # bare dollars -> $50M
+    assert tr_exp[2023]["tivM"] == pytest.approx(15000.0)
+
+
+def test_yearly_exposure_multipliers_and_burn_cost_application():
+    factors = [
+        YearlyExposureFactorInput(year=2020, policy_count=20000, premium_m=50.0, tiv_m=10000.0, custom_factor=1.8),
+        YearlyExposureFactorInput(year=2022, policy_count=30000, premium_m=80.0, tiv_m=15000.0, custom_factor=1.2),
+        YearlyExposureFactorInput(year=2024, policy_count=40000, premium_m=100.0, tiv_m=20000.0, custom_factor=1.0),
+    ]
+
+    tiv_m = compute_yearly_exposure_multipliers(factors, "TIV", reference_year=2024)
+    assert tiv_m[2020] == pytest.approx(2.0)
+    assert tiv_m[2022] == pytest.approx(20000.0 / 15000.0, rel=1e-4)
+    assert tiv_m[2024] == pytest.approx(1.0)
+
+    prem_m = compute_yearly_exposure_multipliers(factors, "PREMIUM", reference_year=2024)
+    assert prem_m[2020] == pytest.approx(2.0)
+    assert prem_m[2022] == pytest.approx(1.25)
+
+    pol_m = compute_yearly_exposure_multipliers(factors, "POLICY_COUNT", reference_year=2024)
+    assert pol_m[2020] == pytest.approx(2.0)
+
+    custom_m = compute_yearly_exposure_multipliers(factors, "CUSTOM")
+    assert custom_m[2020] == pytest.approx(1.8)
+    assert custom_m[2022] == pytest.approx(1.2)
+
+    # Apply TIV exposure trending inside /api/burn-cost/evaluate with 0% severity trend
+    r_bc = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "startYear": 2020,
+            "endYear": 2024,
+            "annualSeverityTrend": 0.0,
+            "exposureTrendBasis": "TIV",
+            "trendReferenceYear": 2024,
+            "yearlyExposureFactors": [f.model_dump(by_alias=True) for f in factors],
+            "customOwnHistory": [
+                {
+                    "year": 2020,
+                    "eventName": "Hurricane Sally",
+                    "occurrenceDatetime": "2020-09-16T12:00:00Z",
+                    "regionPerilKey": "US-FL-WS",
+                    "groundUpLoss": 60.0,
+                }
+            ],
+        },
+    )
+    assert r_bc.status_code == 200, r_bc.text
+    bc = r_bc.json()
+    yr_2020 = next(r for r in bc["yearlyRows"] if r["year"] == 2020)
+    assert yr_2020["exposureFactor"] == pytest.approx(2.0)
+    assert yr_2020["rawGroundUp"] == pytest.approx(60.0)
+    assert yr_2020["trendedGroundUp"] == pytest.approx(120.0)
