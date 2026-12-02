@@ -199,6 +199,10 @@ a { color: var(--accent-soft); }
   flex-direction: column;
   gap: 6px;
 }
+.sidebar-credit {
+  font-size: 11px;
+  color: var(--text-faint);
+}
 .status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
 .status-dot.ok { background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22); }
 .status-dot.down { background: #ef4444; box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22); }
