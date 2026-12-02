@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout';
 import { DealStatusBadge, LayerStatusBadge } from '../components/DealStatusBadge';
 import {
   OptimizerCandidatesTable,
@@ -13,11 +14,13 @@ import {
   PROGRAMME_STATUSES,
   type ConstraintConflict,
   type DealStabilitySummary,
+  type OptimizerBaselineResponse,
   type OptimizerCandidatesPage,
   type OptimizerLayerCatalogItem,
   type OptimizerMode,
   type OptimizerObjective,
   type ProgrammeStatus,
+  type RocMetricType,
 } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import {
@@ -60,6 +63,7 @@ import {
   getRatioValue,
   type FrontierPreset,
 } from '../utils/frontierMetrics';
+import { indexByKey } from '../utils/optimizerBaseline';
 
 interface FrontierExplorerResponse {
   mode: string;
@@ -85,7 +89,42 @@ type DynamicConstraint =
   | { id: string; kind: 'TVAR'; returnPeriod: number; maxTvarM: number; regionPerilKey: string }
   | { id: string; kind: 'RP_CAP'; regionPerilKey: string; maxLimitM: number }
   | { id: string; kind: 'EL_CAP'; maxRatio: number }
-  | { id: string; kind: 'CEDENT_CAP'; maxLimitM: number };
+  | { id: string; kind: 'CEDENT_CAP'; maxLimitM: number }
+  | { id: string; kind: 'ROC'; metric: RocMetricType; returnPeriod: number | null; minRocPct: number };
+
+type PortfolioPolicyState = {
+  maxSingleLayerLimitM: number | null;
+  maxSingleLayerCapitalPct: number | null;
+  maxAggregateSharePct: number | null;
+  maxOccurrenceSharePct: number | null;
+  minLayerRolPct: number | null;
+  minLayerAdequacyMultiple: number | null;
+  minLayerStandaloneRocPct: number | null;
+  minAttachmentM: number | null;
+  maxAttachmentM: number | null;
+};
+
+const EMPTY_PORTFOLIO_POLICY: PortfolioPolicyState = {
+  maxSingleLayerLimitM: null,
+  maxSingleLayerCapitalPct: null,
+  maxAggregateSharePct: null,
+  maxOccurrenceSharePct: null,
+  minLayerRolPct: null,
+  minLayerAdequacyMultiple: null,
+  minLayerStandaloneRocPct: null,
+  minAttachmentM: null,
+  maxAttachmentM: null,
+};
+
+const ROC_RETURN_PERIODS = [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000];
+
+function optionalPositive(v: number | null | undefined): number | null {
+  return v != null && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+function constraintKindIndex(constraints: DynamicConstraint[], idx: number, kind: DynamicConstraint['kind']): number {
+  return constraints.slice(0, idx + 1).filter((c) => c.kind === kind).length - 1;
+}
 
 type SubTab = 'results' | 'config' | 'portfolio';
 
@@ -219,6 +258,8 @@ export function PortfolioOptimizer({
     { id: 'c-fl', kind: 'RP_CAP', regionPerilKey: 'US-FL-WS', maxLimitM: 75 },
     { id: 'c-el', kind: 'EL_CAP', maxRatio: 0.35 },
   ]);
+  const [portfolioPolicy, setPortfolioPolicy] = useState<PortfolioPolicyState>(EMPTY_PORTFOLIO_POLICY);
+  const [portfolioPolicyOpen, setPortfolioPolicyOpen] = useState(false);
 
   // Per-layer participation bounds the user has set; any other layer keeps the solver's defaults
   const [layerBounds, setLayerBounds] = useState<Record<string, LayerBoundState>>({});
@@ -297,6 +338,14 @@ export function PortfolioOptimizer({
         regionPerilKey: c.regionPerilKey || null,
       }));
 
+    const rocConstraints = constraints
+      .filter((c): c is Extract<DynamicConstraint, { kind: 'ROC' }> => c.kind === 'ROC')
+      .map((c) => ({
+        metric: c.metric,
+        returnPeriod: c.metric === 'EXPECTED' ? null : c.returnPeriod,
+        minRocPct: c.minRocPct,
+      }));
+
     const elCap = constraints.find((c): c is Extract<DynamicConstraint, { kind: 'EL_CAP' }> => c.kind === 'EL_CAP');
     const cedCaps = constraints.filter(
       (c): c is Extract<DynamicConstraint, { kind: 'CEDENT_CAP' }> => c.kind === 'CEDENT_CAP',
@@ -305,15 +354,23 @@ export function PortfolioOptimizer({
       cedCaps.length > 0 ? Math.min(...cedCaps.map((c) => c.maxLimitM).filter((v) => Number.isFinite(v) && v > 0)) : null;
 
     const boundsList = Object.entries(layerBounds).map(([layerKey, raw]) => {
-      const b = raw.locked ? raw : normalizeLayerBound(raw);
+      const b = raw.excluded ? raw : raw.locked ? raw : normalizeLayerBound(raw);
+      const minShare = b.excluded ? 0 : Number((clampSharePct(b.minPct) / 100).toFixed(4));
+      const maxShare = b.excluded ? 0 : Number((clampSharePct(b.maxPct) / 100).toFixed(4));
       return {
         layerKey,
-        minShare: Number((clampSharePct(b.minPct) / 100).toFixed(4)),
-        maxShare: Number((clampSharePct(b.maxPct) / 100).toFixed(4)),
-        locked: b.locked,
+        minShare,
+        maxShare,
+        locked: b.locked && !b.excluded,
+        excluded: Boolean(b.excluded),
+        minLimitM: optionalPositive(b.minLimitM ?? null),
+        maxLimitM: optionalPositive(b.maxLimitM ?? null),
+        minPremiumM: optionalPositive(b.minPremiumM ?? null),
+        maxPremiumM: optionalPositive(b.maxPremiumM ?? null),
       };
     });
 
+    const pol = portfolioPolicy;
     return {
       mode,
       includedStatuses: customStatuses,
@@ -327,6 +384,21 @@ export function PortfolioOptimizer({
       maxTvar250M: maxTvar250,
       maxElCapitalRatio: elCap ? elCap.maxRatio : null,
       maxSingleCedentLimitM: activeCedCapM && Number.isFinite(activeCedCapM) ? activeCedCapM : null,
+      maxSingleLayerLimitM: optionalPositive(pol.maxSingleLayerLimitM),
+      maxSingleLayerCapitalPct: optionalPositive(pol.maxSingleLayerCapitalPct),
+      maxAggregateSharePct:
+        pol.maxAggregateSharePct != null && Number.isFinite(pol.maxAggregateSharePct) ? pol.maxAggregateSharePct : null,
+      maxOccurrenceSharePct:
+        pol.maxOccurrenceSharePct != null && Number.isFinite(pol.maxOccurrenceSharePct) ? pol.maxOccurrenceSharePct : null,
+      minLayerRolPct: optionalPositive(pol.minLayerRolPct),
+      minLayerAdequacyMultiple: optionalPositive(pol.minLayerAdequacyMultiple),
+      minLayerStandaloneRocPct:
+        pol.minLayerStandaloneRocPct != null && Number.isFinite(pol.minLayerStandaloneRocPct)
+          ? pol.minLayerStandaloneRocPct
+          : null,
+      minAttachmentM: optionalPositive(pol.minAttachmentM),
+      maxAttachmentM: optionalPositive(pol.maxAttachmentM),
+      rocConstraints,
       regionPerilCaps,
       tvarCaps,
       layerBounds: boundsList,
@@ -336,6 +408,48 @@ export function PortfolioOptimizer({
       retroIlwTriggerBn: retroTrigger,
     };
   };
+
+  const optimizerPayload = useMemo(
+    () => buildPayload(),
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- buildPayload closes over listed deps only
+    [
+      mode,
+      customStatuses,
+      objective,
+      riskLambda,
+      view,
+      totalCapital,
+      maxTvar100,
+      maxTvar250,
+      minLine,
+      includeRetro,
+      retroLimit,
+      retroTrigger,
+      constraints,
+      layerBounds,
+      portfolioPolicy,
+    ],
+  );
+
+  const [baselineKey, setBaselineKey] = useState('');
+  useEffect(() => {
+    const serialized = JSON.stringify(optimizerPayload);
+    const timer = setTimeout(() => setBaselineKey(serialized), 350);
+    return () => clearTimeout(timer);
+  }, [optimizerPayload]);
+
+  const baselineQ = useQuery({
+    queryKey: ['optimizerBaseline', baselineKey],
+    queryFn: () => postJson<OptimizerBaselineResponse>('/api/optimizer/baseline', JSON.parse(baselineKey)),
+    enabled: baselineKey.length > 2,
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+
+  const baselineEvals = useMemo(
+    () => indexByKey(baselineQ.data?.constraintEvaluations),
+    [baselineQ.data?.constraintEvaluations],
+  );
 
   const activeSingleCedentCapM = useMemo(() => {
     const vals = constraints
@@ -467,6 +581,8 @@ export function PortfolioOptimizer({
       setConstraints((cs) => [...cs, { id, kind: 'RP_CAP', regionPerilKey: 'US-CA-EQ', maxLimitM: 60 }]);
     } else if (kind === 'EL_CAP') {
       setConstraints((cs) => [...cs, { id, kind: 'EL_CAP', maxRatio: 0.35 }]);
+    } else if (kind === 'ROC') {
+      setConstraints((cs) => [...cs, { id, kind: 'ROC', metric: 'VAR', returnPeriod: 10, minRocPct: 0 }]);
     } else {
       setConstraints((cs) => [...cs, { id, kind: 'CEDENT_CAP', maxLimitM: 85 }]);
     }
@@ -754,6 +870,14 @@ export function PortfolioOptimizer({
                       </span>
                     </div>
                     <div className="capital-readonly-formula">Σ (Limit − Prem) × Line + Hedge Prem ≤ Fund Cap</div>
+                    <div className="constraint-row-baseline" style={{ marginTop: 6 }}>
+                      <ConstraintBaselineChip ev={baselineEvals.fund_capital} />
+                      {baselineQ.data && (
+                        <span className="deal-sub" style={{ alignSelf: 'center' }}>
+                          Mean ROC {fmtPct(baselineQ.data.meanRocPct, 1)} on current book
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Target 1-in-250 TVaR ($M)
@@ -763,6 +887,9 @@ export function PortfolioOptimizer({
                       onChange={(e) => setMaxTvar250(Number(e.target.value))}
                       style={{ width: '100%', marginTop: 4 }}
                     />
+                    <div className="constraint-row-baseline">
+                      <ConstraintBaselineChip ev={baselineEvals.max_tvar_250} compact />
+                    </div>
                   </label>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Max 1-in-100 TVaR ($M)
@@ -772,6 +899,9 @@ export function PortfolioOptimizer({
                       onChange={(e) => setMaxTvar100(Number(e.target.value))}
                       style={{ width: '100%', marginTop: 4 }}
                     />
+                    <div className="constraint-row-baseline">
+                      <ConstraintBaselineChip ev={baselineEvals.max_tvar_100} compact />
+                    </div>
                   </label>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Min Line Share % (MILP &gt; 0)
@@ -898,8 +1028,106 @@ export function PortfolioOptimizer({
                     <button className="btn btn-ghost" onClick={() => addConstraint('CEDENT_CAP')}>
                       + Single Cedent
                     </button>
+                    <button className="btn btn-ghost" onClick={() => addConstraint('ROC')}>
+                      + Return on Capital
+                    </button>
                   </div>
                 </div>
+
+              <details
+                className="panel portfolio-policy-panel"
+                style={{ marginBottom: 12 }}
+                open={portfolioPolicyOpen}
+                onToggle={(e) => setPortfolioPolicyOpen((e.target as HTMLDetailsElement).open)}
+              >
+                <summary>Cat Portfolio Policy &amp; Layer Quality Floors</summary>
+                <div className="portfolio-policy-grid">
+                  {(
+                    [
+                      {
+                        key: 'maxSingleLayerLimitM' as const,
+                        label: 'Max single layer limit ($M)',
+                        evalKey: 'single_layer_limit',
+                        step: 1,
+                      },
+                      {
+                        key: 'maxSingleLayerCapitalPct' as const,
+                        label: 'Max single layer % of capital',
+                        evalKey: 'single_layer_capital_pct',
+                        step: 1,
+                      },
+                      {
+                        key: 'maxAggregateSharePct' as const,
+                        label: 'Max aggregate mix (% limit)',
+                        evalKey: 'max_agg_share',
+                        step: 1,
+                      },
+                      {
+                        key: 'maxOccurrenceSharePct' as const,
+                        label: 'Max occurrence mix (% limit)',
+                        evalKey: 'max_occ_share',
+                        step: 1,
+                      },
+                      {
+                        key: 'minLayerRolPct' as const,
+                        label: 'Min layer ROL (%)',
+                        evalKey: 'min_layer_rol',
+                        step: 0.5,
+                      },
+                      {
+                        key: 'minLayerAdequacyMultiple' as const,
+                        label: 'Min adequacy (×)',
+                        evalKey: 'min_layer_adequacy',
+                        step: 0.05,
+                      },
+                      {
+                        key: 'minLayerStandaloneRocPct' as const,
+                        label: 'Min standalone RoC (%)',
+                        evalKey: 'min_layer_standalone_roc',
+                        step: 0.5,
+                      },
+                      {
+                        key: 'minAttachmentM' as const,
+                        label: 'Min attachment ($M)',
+                        evalKey: 'min_attachment',
+                        step: 1,
+                      },
+                      {
+                        key: 'maxAttachmentM' as const,
+                        label: 'Max attachment ($M)',
+                        evalKey: 'max_attachment',
+                        step: 1,
+                      },
+                    ] as const
+                  ).map((field) => (
+                    <label key={field.key} style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {field.label}
+                      <input
+                        type="number"
+                        step={field.step}
+                        min={0}
+                        value={portfolioPolicy[field.key] ?? ''}
+                        placeholder="off"
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const val = raw === '' ? null : Number(raw);
+                          setPortfolioPolicy((p) => ({
+                            ...p,
+                            [field.key]: Number.isFinite(val) ? val : null,
+                          }));
+                        }}
+                        style={{ width: '100%', marginTop: 4 }}
+                      />
+                      <div className="constraint-row-baseline">
+                        <ConstraintBaselineChip
+                          ev={portfolioPolicy[field.key] != null ? baselineEvals[field.evalKey] : undefined}
+                          compact
+                        />
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              </details>
 
                 {conflictAnalysis.conflicts.length > 0 && (
                   <div
@@ -952,7 +1180,9 @@ export function PortfolioOptimizer({
                               ? 'Region-Peril'
                               : c.kind === 'EL_CAP'
                                 ? 'EL / Capital'
-                                : 'Single Cedent'}
+                                : c.kind === 'ROC'
+                                  ? 'Return on Cap'
+                                  : 'Single Cedent'}
                         </span>
 
                         {c.kind === 'TVAR' && (
@@ -1066,6 +1296,79 @@ export function PortfolioOptimizer({
                             />
                           </label>
                         )}
+
+                        {c.kind === 'ROC' && (
+                          <>
+                            <select
+                              value={c.metric}
+                              onChange={(e) =>
+                                setConstraints((cs) =>
+                                  cs.map((x, i) =>
+                                    i === idx && x.kind === 'ROC'
+                                      ? {
+                                          ...x,
+                                          metric: e.target.value as RocMetricType,
+                                          returnPeriod: e.target.value === 'EXPECTED' ? null : x.returnPeriod ?? 10,
+                                        }
+                                      : x,
+                                  ),
+                                )
+                              }
+                            >
+                              <option value="VAR">VaR RoC</option>
+                              <option value="TVAR">TVaR RoC</option>
+                              <option value="EXPECTED">Mean RoC</option>
+                            </select>
+                            {c.metric !== 'EXPECTED' && (
+                              <select
+                                value={c.returnPeriod ?? 10}
+                                onChange={(e) =>
+                                  setConstraints((cs) =>
+                                    cs.map((x, i) =>
+                                      i === idx && x.kind === 'ROC' ? { ...x, returnPeriod: Number(e.target.value) } : x,
+                                    ),
+                                  )
+                                }
+                              >
+                                {ROC_RETURN_PERIODS.map((rp) => (
+                                  <option key={rp} value={rp}>
+                                    1-in-{rp}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              Min RoC %
+                              <input
+                                type="number"
+                                step="0.5"
+                                value={c.minRocPct}
+                                onChange={(e) =>
+                                  setConstraints((cs) =>
+                                    cs.map((x, i) => (i === idx && x.kind === 'ROC' ? { ...x, minRocPct: Number(e.target.value) } : x)),
+                                  )
+                                }
+                                style={{ width: 70, marginLeft: 4 }}
+                              />
+                            </label>
+                          </>
+                        )}
+
+                        <div className="constraint-row-baseline">
+                          {c.kind === 'TVAR' && (
+                            <ConstraintBaselineChip ev={baselineEvals[`tvar:${constraintKindIndex(constraints, idx, 'TVAR')}`]} />
+                          )}
+                          {c.kind === 'RP_CAP' && (
+                            <ConstraintBaselineChip
+                              ev={baselineEvals[`rp_cap:${constraintKindIndex(constraints, idx, 'RP_CAP')}`]}
+                            />
+                          )}
+                          {c.kind === 'EL_CAP' && <ConstraintBaselineChip ev={baselineEvals.el_cap} />}
+                          {c.kind === 'CEDENT_CAP' && <ConstraintBaselineChip ev={baselineEvals.single_cedent} />}
+                          {c.kind === 'ROC' && (
+                            <ConstraintBaselineChip ev={baselineEvals[`roc:${constraintKindIndex(constraints, idx, 'ROC')}`]} />
+                          )}
+                        </div>
 
                         <button
                           className="btn btn-ghost"

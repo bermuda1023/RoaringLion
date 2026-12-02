@@ -31,6 +31,7 @@ from app.services.pcs_catalog import (
 from app.engine.optimizer import (
     FrontierExplorerResponse,
     FrontierPoint,
+    OptimizerBaselineResponse,
     OptimizerCandidatesPage,
     OptimizerLayerCatalogItem,
     OptimizerMode,
@@ -38,6 +39,7 @@ from app.engine.optimizer import (
     OptimizerResponse,
     OptimizerStatusCount,
     compute_efficient_frontier,
+    compute_optimizer_baseline,
     default_optimizer_statuses,
     explore_efficient_frontier,
     list_optimizable_layers,
@@ -509,6 +511,22 @@ def create_extended_router(
         num_points: int = Query(default=12, ge=4, le=20),
     ) -> FrontierExplorerResponse:
         return _run_optimizer(explore_efficient_frontier, req, num_points=num_points)
+
+    @router.post("/api/optimizer/baseline", response_model=OptimizerBaselineResponse)
+    def get_optimizer_baseline(req: OptimizerRequest) -> OptimizerBaselineResponse:
+        """Compute exact current-portfolio baseline metrics & pass/breach readouts for configured constraints."""
+        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses)
+        try:
+            return compute_optimizer_baseline(
+                req=req,
+                programmes=deals,
+                yelt=sim_store.get_yelt(base_sim_id),
+                ind_yelt=sim_store.get_yelt(ind_sim_id),
+                all_programmes=lookup,
+                portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # ── Phase 5: Cat Model API Orchestrator & Synthetic Freq-Sev Generator ──
 

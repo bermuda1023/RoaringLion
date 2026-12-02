@@ -589,8 +589,45 @@ export interface OptimizerLayerCatalogItem {
   el1xM: number;
   expectedProfit1xM: number;
   rolPct: number;
+  layerStructure?: string;
+  attachment1xM?: number | null;
+  adequacyMultiple?: number | null;
+  standaloneRocPct?: number;
   defaultMinShare: number;
   defaultMaxShare: number;
+}
+
+export type RocMetricType = 'VAR' | 'TVAR' | 'EXPECTED';
+
+export interface RocConstraint {
+  metric: RocMetricType;
+  returnPeriod?: number | null;
+  minRocPct: number;
+}
+
+export type ConstraintBaselineUnit = '$M' | '%' | 'x' | 'ratio';
+
+export interface ConstraintBaselineReadout {
+  key: string;
+  label: string;
+  currentValue: number;
+  targetValue: number;
+  delta: number;
+  unit: ConstraintBaselineUnit;
+  comparator: '<=' | '>=';
+  status: 'PASS' | 'BREACH';
+  detail?: string;
+}
+
+export interface OptimizerBaselineResponse {
+  mode: string;
+  view: string;
+  includedStatuses: ProgrammeStatus[];
+  fundCapitalM: number;
+  deployedCapitalM: number;
+  meanRocPct: number;
+  constraintEvaluations: ConstraintBaselineReadout[];
+  computeMs: number;
 }
 
 export interface OptimizerStatusCount {
@@ -644,7 +681,8 @@ export type ConstraintConflictKind =
   | 'SINGLE_CEDENT_MILP_BLOCKS_LAYER'
   | 'SINGLE_CEDENT_CLIPS_LAYER_MAX'
   | 'SINGLE_CEDENT_CAP_EXCEEDS_LARGEST_MAX'
-  | 'FUND_CAPITAL_MIN_EXCEEDS_CAP';
+  | 'FUND_CAPITAL_MIN_EXCEEDS_CAP'
+  | 'LAYER_BOUND_CONFLICT';
 
 export interface ConstraintConflict {
   kind: ConstraintConflictKind;
