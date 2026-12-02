@@ -764,3 +764,76 @@ def test_bugbot_exposure_table_with_generic_state_notes_name_id_columns_preserve
     assert by_yr[2022]["premiumM"] == pytest.approx(68.5)
 
 
+def test_bugbot_exposure_table_with_peril_column_preserved():
+    xlsx_bytes = _make_xlsx(
+        {
+            "Peril Exposure": [
+                ["Year", "Peril", "TIV ($M)", "Premium ($M)"],
+                [2022, "Windstorm", 14000, 72.0],
+                [2023, "Windstorm", 16500, 86.0],
+                [2024, "Windstorm", 19000, 98.0],
+            ]
+        }
+    )
+    r = client.post(
+        "/api/intake/claims/extract",
+        files={
+            "file": (
+                "peril_exposure.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["claims"] == []
+    assert [row["year"] for row in body["exposureHistory"]] == [2022, 2023, 2024]
+    assert body["exposureHistory"][0]["tivM"] == pytest.approx(14000.0)
+
+
+def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.MonkeyPatch):
+    from app.services.intake_parsers import (
+        EXPOSURE_AI_MAX_SNIPPET_CHARS,
+        EXPOSURE_AI_TIMEOUT_SEC,
+        _extract_exposure_with_ai,
+        reset_exposure_ai_rate_limit,
+    )
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-exp-key")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr("app.services.intake_parsers.EXPOSURE_AI_RATE_LIMIT_MAX_CALLS", 1)
+    reset_exposure_ai_rate_limit()
+
+    captured: list[tuple[str, float]] = []
+
+    def _fake_post(url: str, *, headers: dict, json: dict, timeout: float):  # noqa: A002
+        captured.append((json["messages"][1]["content"], timeout))
+        m = MagicMock()
+        m.raise_for_status.return_value = None
+        m.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"exposureHistory": [{"year": 2023, "tivM": 15000.0, "premiumM": 80.0}]}'
+                    }
+                }
+            ]
+        }
+        return m
+
+    huge_text = "Portfolio TIV exposure summary: " + ("x" * 20_000)
+    with patch("httpx.post", side_effect=_fake_post) as mock_post:
+        first = _extract_exposure_with_ai(huge_text, filename="memo.txt")
+        second = _extract_exposure_with_ai(huge_text, filename="memo.txt")
+
+    assert mock_post.call_count == 1
+    assert len(captured[0][0]) <= EXPOSURE_AI_MAX_SNIPPET_CHARS
+    assert captured[0][1] == pytest.approx(EXPOSURE_AI_TIMEOUT_SEC)
+    assert len(first) == 1
+    assert first[0].year == 2023
+    assert second == []
+    reset_exposure_ai_rate_limit()
+
+
+

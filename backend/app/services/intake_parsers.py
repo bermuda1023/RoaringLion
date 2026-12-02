@@ -12,6 +12,9 @@ import json
 import logging
 import os
 import re
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -1514,7 +1517,7 @@ _EXPLICIT_CLAIM_TABLE_HEADERS = {
     "claim_no", "claim_number", "claim_id", "claim_ref", "claim_status", "claim_date",
     "claim_description", "claim_desc", "loss_date", "date_of_loss", "dol",
     "occurrence_date", "occ_date", "event_date", "event_name", "cat_event",
-    "catastrophe", "loss_description", "loss_desc", "cause_of_loss", "peril_cause", "peril",
+    "catastrophe", "loss_description", "loss_desc", "cause_of_loss", "peril_cause",
 }
 
 
@@ -1846,6 +1849,42 @@ def _extract_exposure_from_text_lines(
     return _merge_yearly_exposures(inline_rows)
 
 
+EXPOSURE_AI_RATE_LIMIT_MAX_CALLS = int(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_LIMIT", "10"))
+EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC = float(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_WINDOW_SEC", "60"))
+EXPOSURE_AI_MAX_SNIPPET_CHARS = 8_000
+EXPOSURE_AI_TIMEOUT_SEC = 8.0
+
+_exposure_ai_rate_lock = threading.Lock()
+_exposure_ai_call_timestamps: deque[float] = deque()
+
+
+def reset_exposure_ai_rate_limit() -> None:
+    """Clear the in-memory exposure AI rate-limit window (intended for tests)."""
+    with _exposure_ai_rate_lock:
+        _exposure_ai_call_timestamps.clear()
+
+
+def _consume_exposure_ai_rate_limit_slot(
+    *,
+    max_calls: int | None = None,
+    window_sec: float | None = None,
+) -> bool:
+    """Return True and record a slot if an exposure AI call is permitted within the sliding window."""
+    limit = EXPOSURE_AI_RATE_LIMIT_MAX_CALLS if max_calls is None else max_calls
+    window = EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC if window_sec is None else window_sec
+    if limit <= 0:
+        return False
+    now = time.monotonic()
+    cutoff = now - max(0.0, window)
+    with _exposure_ai_rate_lock:
+        while _exposure_ai_call_timestamps and _exposure_ai_call_timestamps[0] <= cutoff:
+            _exposure_ai_call_timestamps.popleft()
+        if len(_exposure_ai_call_timestamps) >= limit:
+            return False
+        _exposure_ai_call_timestamps.append(now)
+        return True
+
+
 def _extract_exposure_with_ai(
     text: str,
     *,
@@ -1859,10 +1898,13 @@ def _extract_exposure_with_ai(
         return []
     if not re.search(r"\b(?:tiv|total\s+insured|policy\s+count|policies|premium|gwp|exposure)\b", text, re.I):
         return []
+    if not _consume_exposure_ai_rate_limit_slot():
+        logger.warning("Exposure AI extraction rate limit reached for '%s'; falling back to heuristic-only.", filename)
+        return []
 
     import httpx
 
-    snippet = text[:16_000]
+    snippet = text[:EXPOSURE_AI_MAX_SNIPPET_CHARS]
     system_prompt = (
         "Extract historical yearly exposure metrics (calendar year, policyCount, premiumM in $ millions, tivM in $ millions) "
         "from the reinsurance submission text. Convert raw dollars to $ millions (divide by 1,000,000) and billions to $ millions "
@@ -1887,7 +1929,7 @@ def _extract_exposure_with_ai(
                         {"role": "user", "content": snippet},
                     ],
                 },
-                timeout=12.0,
+                timeout=EXPOSURE_AI_TIMEOUT_SEC,
             )
             resp.raise_for_status()
             payload = json.loads(resp.json()["choices"][0]["message"]["content"])
@@ -1908,7 +1950,7 @@ def _extract_exposure_with_ai(
                     "system": system_prompt,
                     "messages": [{"role": "user", "content": snippet}],
                 },
-                timeout=12.0,
+                timeout=EXPOSURE_AI_TIMEOUT_SEC,
             )
             resp.raise_for_status()
             blocks = resp.json().get("content", [])
