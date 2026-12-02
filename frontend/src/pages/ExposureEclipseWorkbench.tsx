@@ -10,6 +10,15 @@ import {
   type HurricaneOverlayStorm,
   type ReconOverlayData,
 } from '../components/ExposureMap';
+import {
+  CENTER_MIN,
+  LEFT_PANE,
+  RIGHT_PANE,
+  nextPaneWidth,
+  readPaneWidths,
+  writePaneWidths,
+  type PaneWidths,
+} from '../components/exposureMap/paneLayout';
 import type {
   BuoyObs,
   EnsembleRiskResponse,
@@ -654,6 +663,54 @@ function dedupGeoMaxTiv(geos: ExposureGeoRow[]): ExposureGeoRow[] {
   return [...byGeo.values()];
 }
 
+function PaneDivider({
+  testId,
+  label,
+  onDelta,
+}: {
+  testId: string;
+  label: string;
+  onDelta: (dx: number) => void;
+}) {
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuemin={0}
+      tabIndex={0}
+      data-testid={testId}
+      className="ee-pane-divider"
+      onKeyDown={(event) => {
+        const step = event.shiftKey ? 48 : 16;
+        if (event.key === 'ArrowLeft') onDelta(-step);
+        else if (event.key === 'ArrowRight') onDelta(step);
+        else return;
+        event.preventDefault();
+      }}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        const target = event.currentTarget;
+        target.setPointerCapture(event.pointerId);
+        let last = event.clientX;
+        const move = (ev: PointerEvent) => {
+          const dx = ev.clientX - last;
+          last = ev.clientX;
+          if (dx !== 0) onDelta(dx);
+        };
+        const up = (ev: PointerEvent) => {
+          if (target.hasPointerCapture(ev.pointerId)) target.releasePointerCapture(ev.pointerId);
+          target.removeEventListener('pointermove', move);
+          target.removeEventListener('pointerup', up);
+        };
+        target.addEventListener('pointermove', move);
+        target.addEventListener('pointerup', up);
+      }}
+    />
+  );
+}
+
 export function ExposureEclipseWorkbench({
   programmes,
   selectedProgId,
@@ -681,6 +738,22 @@ export function ExposureEclipseWorkbench({
   const [industrySegment, setIndustrySegment] = useState<'BUNDLED' | 'RESIDENTIAL' | 'COMMERCIAL' | 'AUTO'>('BUNDLED');
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [paneWidths, setPaneWidths] = useState<PaneWidths>(readPaneWidths);
+  const resizePane = (side: 'left' | 'right', dx: number) => {
+    setPaneWidths((prev) => {
+      const measured = bodyRef.current?.clientWidth ?? 0;
+      const body = measured > 0 ? measured : window.innerWidth;
+      const other = side === 'left' ? (rightOpen ? prev.right : 28) : leftOpen ? prev.left : 28;
+      const room = body - other - CENTER_MIN - 24;
+      const bounds = side === 'left' ? LEFT_PANE : RIGHT_PANE;
+      const nextWidth = nextPaneWidth(prev[side], side === 'left' ? dx : -dx, bounds, room);
+      if (nextWidth === prev[side]) return prev;
+      const next = { ...prev, [side]: nextWidth };
+      writePaneWidths(next);
+      return next;
+    });
+  };
   // Map-dominant layout matching PerilVista: bottom drawer starts collapsed and opens when pushing or inspecting
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'layers' | 'stress' | 'pivot' | 'ledger'>('layers');
@@ -1732,7 +1805,7 @@ export function ExposureEclipseWorkbench({
 
   return (
     <div className={`ee-workspace ${embedded ? 'ee-embedded' : ''}`} data-testid="exposure-eclipse-workspace">
-      <div className="ee-body">
+      <div className="ee-body" ref={bodyRef}>
         {/* LEFT RAIL: replaces the Kraken navigation while on Exposure, with a way back */}
         {!leftOpen ? (
           <div className="ee-collapsed-rail ee-rail-navy" data-testid="ee-left-collapsed">
@@ -1758,7 +1831,12 @@ export function ExposureEclipseWorkbench({
             </button>
           </div>
         ) : (
-          <aside className="ee-left-rail" aria-label="Exposure sidebar" data-testid="ee-left-sidebar">
+          <aside
+            className="ee-left-rail"
+            aria-label="Exposure sidebar"
+            data-testid="ee-left-sidebar"
+            style={{ width: paneWidths.left, maxWidth: 'none' }}
+          >
             <div className="ee-rail-brand">
               <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
                 <div className="ee-rail-brand-mark">K</div>
@@ -2262,6 +2340,14 @@ export function ExposureEclipseWorkbench({
               </div>
             )}
           </aside>
+        )}
+
+        {leftOpen && (
+          <PaneDivider
+            testId="ee-pane-divider-left"
+            label="Resize exposure sidebar"
+            onDelta={(dx) => resizePane('left', dx)}
+          />
         )}
 
         {/* ────────────────── CENTER MAP + BOTTOM WORKBENCH ────────────────── */}
@@ -2838,6 +2924,7 @@ export function ExposureEclipseWorkbench({
                 showWindParticles: showWindParticles && Boolean(windMode) && !windMode?.startsWith('diff-'),
                 windMode,
                 windCells: resolvedWindGrid.cells,
+                windObs: windFieldQ.data?.obsPool ?? [],
                 particleCells: resolvedWindGrid.cells,
                 windStepDeg: resolvedWindGrid.stepDeg,
                 windBbox: resolvedWindGrid.bbox,
@@ -3831,6 +3918,14 @@ export function ExposureEclipseWorkbench({
           </div>
         </section>
 
+        {rightOpen && (
+          <PaneDivider
+            testId="ee-pane-divider-right"
+            label="Resize detail panel"
+            onDelta={(dx) => resizePane('right', dx)}
+          />
+        )}
+
         {/* ────────────────── RIGHT COLLAPSIBLE DETAIL RAIL ────────────────── */}
         {!rightOpen ? (
           <div className="ee-collapsed-rail" style={{ borderLeft: '1px solid var(--ee-ink-200)' }}>
@@ -3868,7 +3963,8 @@ export function ExposureEclipseWorkbench({
           <aside
             className="ee-right-rail"
             aria-label="Geography detail panel"
-            style={selectedStorm && !industryActive ? { width: 380, maxWidth: 400 } : undefined}
+            data-testid="ee-right-sidebar"
+            style={{ width: paneWidths.right, maxWidth: 'none' }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span className="ee-section-label" style={{ margin: 0 }}>

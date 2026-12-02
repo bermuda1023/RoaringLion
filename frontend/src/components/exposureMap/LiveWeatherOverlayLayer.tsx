@@ -10,7 +10,23 @@
  */
 
 import mapboxgl, { type GeoJSONSource, type Map as MbMap } from 'mapbox-gl';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { fetchJson } from '../../api/client';
+import {
+  DraggablePopup,
+  OBS_LABEL_MIN_ZOOM,
+  SHEAR_COLOR,
+  WIND_DIFF_COLOR,
+  WIND_MAP_COLOR,
+  buoyHoverHtml,
+  cellFromFeature,
+  obsIdwAt,
+  renderShearPopup,
+  renderWindPopupHtml,
+  watchHoverHtml,
+  type PointForecastModel,
+  type WindObsSample,
+} from './eclipseWindInspect';
 import type {
   BuoyObs,
   LandStationObs,
@@ -44,6 +60,7 @@ interface Props {
   windStepDeg: number;
   windMode: WindMapMode | null;
   showWindHeatmap: boolean;
+  windObs?: WindObsSample[];
   sstPoints: SSTPoint[];
   showSst: boolean;
   buoys: BuoyObs[];
@@ -72,20 +89,26 @@ function squarePoly(lat: number, lon: number, step: number): GeoJSON.Polygon {
   };
 }
 
-function windColor(kt: number, isDiff: boolean): string {
-  if (isDiff) {
-    if (kt <= -15) return '#1d4ed8';
-    if (kt <= -5) return '#60a5fa';
-    if (kt < 5) return '#e2e8f0';
-    if (kt < 15) return '#fb923c';
-    return '#dc2626';
-  }
-  if (kt >= 96) return '#9333ea';
-  if (kt >= 64) return '#dc2626';
-  if (kt >= 50) return '#f97316';
-  if (kt >= 34) return '#facc15';
-  if (kt >= 20) return '#38bdf8';
-  return '#bae6fd';
+function stationLabelLayer(id: string, source: string): mapboxgl.SymbolLayer {
+  return {
+    id,
+    type: 'symbol',
+    source,
+    minzoom: OBS_LABEL_MIN_ZOOM,
+    layout: {
+      'text-field': ['concat', ['to-string', ['round', ['coalesce', ['get', 'windKt'], 0]]], ' kt'],
+      'text-size': 10,
+      'text-offset': [0, -1.1],
+      'text-anchor': 'bottom',
+      'text-allow-overlap': false,
+      'text-ignore-placement': false,
+    },
+    paint: {
+      'text-color': '#0f172a',
+      'text-halo-color': '#ffffff',
+      'text-halo-width': 1.5,
+    },
+  };
 }
 
 function sstColor(tempC: number): string {
@@ -109,6 +132,7 @@ export function LiveWeatherOverlayLayer({
   windStepDeg,
   windMode,
   showWindHeatmap,
+  windObs = [],
   sstPoints,
   showSst,
   buoys,
@@ -120,12 +144,18 @@ export function LiveWeatherOverlayLayer({
   firmsShapes = null,
   nwmInundation = null,
 }: Props) {
+  const windModeRef = useRef(windMode);
+  windModeRef.current = windMode;
+  const windObsRef = useRef(windObs);
+  windObsRef.current = windObs;
+
   useEffect(() => {
     if (!map) return;
     const apply = () => {
       const isDiff = !!windMode && windMode.startsWith('diff-');
+      const isShear = !!windMode && windMode.startsWith('shear-');
 
-      // 1. Wind / Diff / Shear grid
+      // 1. Wind / Diff / Shear grid. Palette matches Exposure Eclipse.
       const windFc: GeoJSON.FeatureCollection =
         showWindHeatmap && windCells.length > 0
           ? {
@@ -135,22 +165,40 @@ export function LiveWeatherOverlayLayer({
                 geometry: squarePoly(c.lat, c.lon, windStepDeg),
                 properties: {
                   windKt: c.windKt,
-                  color: windColor(c.windKt, isDiff),
+                  diff: isDiff ? c.windKt : 0,
+                  windDirDeg: c.windDirDeg,
+                  sources: c.sources ?? 0,
+                  confidence: c.confidence ?? null,
+                  nearestObsKm: c.nearestObsKm ?? null,
+                  distScore: c.distScore ?? null,
+                  countScore: c.countScore ?? null,
+                  agreementScore: c.agreementScore ?? null,
+                  contributorSpreadKt: c.contributorSpreadKt ?? null,
+                  lat: c.lat,
+                  lon: c.lon,
+                  field: isShear ? 'shear' : '',
                 },
               })),
             }
           : EMPTY_FC;
       setGeo(map, WIND_SRC, windFc);
+      const paintExpr = (isShear ? SHEAR_COLOR : isDiff ? WIND_DIFF_COLOR : WIND_MAP_COLOR) as unknown as mapboxgl.ExpressionSpecification;
+      const fillOpacity = isShear ? 0.18 : 0.5;
       if (!map.getLayer('ee-live-wind-fill')) {
         map.addLayer({
           id: 'ee-live-wind-fill',
           type: 'fill',
           source: WIND_SRC,
           paint: {
-            'fill-color': ['get', 'color'] as unknown as never,
-            'fill-opacity': 0.36,
+            'fill-color': paintExpr,
+            'fill-opacity': fillOpacity,
+            'fill-outline-color': 'rgba(0,0,0,0)',
+            'fill-antialias': false,
           },
         });
+      } else {
+        map.setPaintProperty('ee-live-wind-fill', 'fill-color', paintExpr);
+        map.setPaintProperty('ee-live-wind-fill', 'fill-opacity', fillOpacity);
       }
 
       // 2. SST grid
@@ -268,7 +316,12 @@ export function LiveWeatherOverlayLayer({
                 .map((w) => ({
                   type: 'Feature' as const,
                   geometry: w.geometry!,
-                  properties: { event: w.event, color: w.color, headline: w.headline },
+                  properties: {
+                    event: w.event,
+                    color: w.color,
+                    headline: w.headline,
+                    areasAffected: w.areasAffected,
+                  },
                 })),
             }
           : EMPTY_FC;
@@ -398,10 +451,11 @@ export function LiveWeatherOverlayLayer({
                 geometry: { type: 'Point', coordinates: [b.lon, b.lat] },
                 properties: {
                   stationId: b.stationId,
-                  windKt: b.windKt ?? 0,
-                  gustKt: b.gustKt ?? 0,
-                  pressureMb: b.pressureMb ?? 0,
-                  waveHeightFt: b.waveHeightFt ?? 0,
+                  kind: 'buoy',
+                  windKt: b.windKt,
+                  gustKt: b.gustKt,
+                  pressureMb: b.pressureMb,
+                  observedAt: b.observedAt,
                 },
               })),
             }
@@ -420,6 +474,9 @@ export function LiveWeatherOverlayLayer({
           },
         });
       }
+      if (!map.getLayer('ee-live-buoys-label')) {
+        map.addLayer(stationLabelLayer('ee-live-buoys-label', BUOY_SRC));
+      }
 
       const landFc: GeoJSON.FeatureCollection =
         showObsStations && landStations.length > 0
@@ -430,10 +487,12 @@ export function LiveWeatherOverlayLayer({
                 geometry: { type: 'Point', coordinates: [s.lon, s.lat] },
                 properties: {
                   stationId: s.stationId,
+                  kind: 'land',
                   name: s.name,
-                  windKt: s.windKt ?? 0,
-                  gustKt: s.gustKt ?? 0,
-                  pressureMb: s.pressureMb ?? 0,
+                  windKt: s.windKt,
+                  gustKt: s.gustKt,
+                  pressureMb: s.pressureMb,
+                  observedAt: s.observedAt,
                 },
               })),
             }
@@ -451,6 +510,9 @@ export function LiveWeatherOverlayLayer({
             'circle-stroke-width': 1,
           },
         });
+      }
+      if (!map.getLayer('ee-live-land-label')) {
+        map.addLayer(stationLabelLayer('ee-live-land-label', LAND_SRC));
       }
 
       // 6. NASA FIRMS thermal anomalies + heat shapes
@@ -535,58 +597,90 @@ export function LiveWeatherOverlayLayer({
     nwmInundation,
   ]);
 
-  // Station hover popups for NDBC buoys & NWS METAR stations
+  // Station, watch, and wind-field interactions. Bound on the map so a layer
+  // that appears after the first paint still receives hover and click, and so
+  // the cursor never rebuilds the NEXRAD source.
   useEffect(() => {
     if (!map) return;
-    let popup: mapboxgl.Popup | null = null;
-    const onEnter = (e: mapboxgl.MapMouseEvent) => {
-      const f = (e as unknown as { features?: mapboxgl.GeoJSONFeature[] }).features?.[0];
-      if (!f?.properties) return;
-      const p = f.properties as {
-        stationId?: string;
-        name?: string;
-        windKt?: number;
-        gustKt?: number;
-        pressureMb?: number;
-        waveHeightFt?: number;
-      };
-      popup?.remove();
-      popup = new mapboxgl.Popup({ closeButton: false, closeOnClick: false })
-        .setLngLat(e.lngLat)
-        .setHTML(
-          `<div style="font-size:11px;line-height:1.4">
-            <strong>${p.stationId ?? ''}${p.name ? ` · ${p.name}` : ''}</strong>
-            <div>Wind: ${p.windKt ?? 0} kt${p.gustKt ? ` (gust ${p.gustKt} kt)` : ''}</div>
-            ${p.pressureMb ? `<div>Pressure: ${p.pressureMb} mb</div>` : ''}
-            ${p.waveHeightFt ? `<div>Wave: ${p.waveHeightFt} ft</div>` : ''}
-          </div>`,
-        )
-        .addTo(map);
+    let hover: mapboxgl.Popup | null = null;
+    let inspect: DraggablePopup | null = null;
+    const stationLayers = ['ee-live-buoys-dot', 'ee-live-land-dot'];
+
+    const showHover = (lngLat: mapboxgl.LngLat, html: string) => {
+      if (!hover) hover = new mapboxgl.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
+      hover.setLngLat(lngLat).setHTML(html);
+      if (!hover.isOpen()) hover.addTo(map);
+      map.getCanvas().style.cursor = 'pointer';
     };
+
+    const onMove = (e: mapboxgl.MapMouseEvent) => {
+      const stations = stationLayers.filter((id) => map.getLayer(id));
+      const station = stations.length ? map.queryRenderedFeatures(e.point, { layers: stations })[0] : undefined;
+      if (station?.properties) {
+        const kind = station.layer?.id === 'ee-live-land-dot' ? 'land' : 'buoy';
+        showHover(e.lngLat, buoyHoverHtml(station.properties as Record<string, unknown>, kind));
+        return;
+      }
+      if (map.getLayer('ee-nhc-ww-fill')) {
+        const watch = map.queryRenderedFeatures(e.point, { layers: ['ee-nhc-ww-fill'] })[0];
+        if (watch?.properties) {
+          showHover(e.lngLat, watchHoverHtml(watch.properties as Record<string, unknown>));
+          return;
+        }
+      }
+      if (hover) {
+        hover.remove();
+        hover = null;
+      }
+      if (windModeRef.current && map.getLayer('ee-live-wind-fill')) {
+        const wind = map.queryRenderedFeatures(e.point, { layers: ['ee-live-wind-fill'] })[0];
+        if (wind) map.getCanvas().style.cursor = 'pointer';
+      }
+    };
+
     const onLeave = () => {
-      popup?.remove();
-      popup = null;
+      hover?.remove();
+      hover = null;
     };
-    const reg = () => {
-      for (const layerId of ['ee-live-buoys-dot', 'ee-live-land-dot']) {
-        if (map.getLayer(layerId)) {
-          map.on('mouseenter', layerId, onEnter as never);
-          map.on('mouseleave', layerId, onLeave);
-        }
+
+    const onClick = (e: mapboxgl.MapMouseEvent) => {
+      if (!windModeRef.current || !map.getLayer('ee-live-wind-fill')) return;
+      const hit = map.queryRenderedFeatures(e.point, { layers: ['ee-live-wind-fill'] })[0];
+      if (!hit?.properties) return;
+      const mode = windModeRef.current;
+      const cell = cellFromFeature(hit.properties as Record<string, unknown>);
+      const obsAtClick = obsIdwAt(e.lngLat.lat, e.lngLat.lng, windObsRef.current);
+      inspect?.remove();
+      const container = document.createElement('div');
+      container.style.cssText = 'font-size:11px;line-height:1.5;min-width:260px;max-width:300px';
+      if (cell.field === 'shear') {
+        container.innerHTML = renderShearPopup(cell, mode);
+        inspect = new DraggablePopup(map, e.lngLat).setContent(container);
+        return;
       }
+      container.innerHTML = renderWindPopupHtml(cell, null, false, mode, obsAtClick);
+      inspect = new DraggablePopup(map, e.lngLat).setContent(container);
+      const popup = inspect;
+      void fetchJson<{ forecasts: PointForecastModel[] }>(
+        `/api/live/wind-forecast?lat=${e.lngLat.lat}&lon=${e.lngLat.lng}`,
+      )
+        .then((forecast) => {
+          if (popup.isOpen()) popup.setContent(renderWindPopupHtml(cell, forecast, true, mode, obsAtClick));
+        })
+        .catch(() => {
+          if (popup.isOpen()) popup.setContent(renderWindPopupHtml(cell, null, true, mode, obsAtClick));
+        });
     };
-    if (map.isStyleLoaded()) reg();
-    else map.once('idle', reg);
+
+    map.on('mousemove', onMove);
+    map.on('mouseleave', onLeave);
+    map.on('click', onClick);
     return () => {
-      try {
-        for (const layerId of ['ee-live-buoys-dot', 'ee-live-land-dot']) {
-          map.off('mouseenter', layerId, onEnter as never);
-          map.off('mouseleave', layerId, onLeave);
-        }
-      } catch {
-        /* ignore */
-      }
-      popup?.remove();
+      map.off('mousemove', onMove);
+      map.off('mouseleave', onLeave);
+      map.off('click', onClick);
+      hover?.remove();
+      inspect?.remove();
     };
   }, [map]);
 

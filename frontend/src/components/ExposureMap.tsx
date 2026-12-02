@@ -19,6 +19,8 @@ import {
   type PlaceLevel,
 } from './exposureMap/fipsToUsps';
 import { LiveImageryLayer } from './exposureMap/LiveImageryLayer';
+import { WindMapLegend } from './exposureMap/WindMapLegend';
+import { reconHoverHtml, vortexHoverHtml } from './exposureMap/eclipseWindInspect';
 import { LiveWeatherOverlayLayer } from './exposureMap/LiveWeatherOverlayLayer';
 import { ModelTrackLayer } from './exposureMap/ModelTrackLayer';
 import { StrikeProbabilityLayer } from './exposureMap/StrikeProbabilityLayer';
@@ -241,6 +243,7 @@ export interface WeatherLayersProps {
   showWindParticles: boolean;
   windMode: WindMapMode | null;
   windCells: WindGridCell[];
+  windObs?: { lat: number; lon: number; windKt: number }[];
   particleCells: ParticleCell[];
   windStepDeg: number;
   windBbox: [number, number, number, number] | null;
@@ -1446,7 +1449,13 @@ export function ExposureMap({
         type: 'FeatureCollection',
         features: reconOverlay.fixes.map((f) => ({
           type: 'Feature',
-          properties: { aircraft: f.aircraft, surfaceKt: f.surfaceKt, surfaceSource: f.surfaceSource },
+          properties: {
+            aircraft: f.aircraft,
+            surfaceKt: f.surfaceKt,
+            surfaceSource: f.surfaceSource,
+            missionId: f.missionId,
+            observedAt: f.observedAt,
+          },
           geometry: { type: 'Point', coordinates: [f.lon, f.lat] },
         })),
       });
@@ -1467,6 +1476,10 @@ export function ExposureMap({
           type: 'Feature',
           properties: {
             aircraft: v.aircraft,
+            pressureMb: v.pressureMb,
+            maxFlWindKt: v.maxFlWindKt,
+            observedAt: v.observedAt,
+            missionId: v.missionId,
             label: v.pressureMb ? `EYE ${Math.round(v.pressureMb)} mb` : `EYE (${v.aircraft})`,
           },
           geometry: { type: 'Point', coordinates: [v.lon, v.lat] },
@@ -1619,6 +1632,33 @@ export function ExposureMap({
     };
   }, [mapReady, totalTivM, painted, grain, mapDisplay, metric, yoyMode]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    let popup: mapboxgl.Popup | null = null;
+    const layers = [`${RECON_FIXES_SRC}-pts`, `${RECON_VORTEX_SRC}-ring`];
+    const onMove = (e: mapboxgl.MapMouseEvent) => {
+      const present = layers.filter((id) => map.getLayer(id));
+      if (!present.length) return;
+      const hit = map.queryRenderedFeatures(e.point, { layers: present })[0];
+      if (!hit?.properties) {
+        popup?.remove();
+        popup = null;
+        return;
+      }
+      const props = hit.properties as Record<string, unknown>;
+      const html = hit.layer?.id === `${RECON_VORTEX_SRC}-ring` ? vortexHoverHtml(props) : reconHoverHtml(props);
+      if (!popup) popup = new mapboxgl.Popup({ closeButton: false, closeOnClick: false, offset: 10 });
+      popup.setLngLat(e.lngLat).setHTML(html);
+      if (!popup.isOpen()) popup.addTo(map);
+    };
+    map.on('mousemove', onMove);
+    return () => {
+      map.off('mousemove', onMove);
+      popup?.remove();
+    };
+  }, [mapReady]);
+
   const zoneLabel = mergedPoints.length === 1 ? 'zone' : 'zones';
   const metricTitle = yoyMode
     ? 'YoY Change'
@@ -1663,6 +1703,9 @@ export function ExposureMap({
         {hasToken ? (
           <>
             <div ref={containerRef} style={{ position: 'absolute', inset: 0 }} />
+            {weatherLayers?.showWindHeatmap && weatherLayers.windMode && (
+              <WindMapLegend mode={weatherLayers.windMode} hazardActive={Boolean(hazardOverlay)} />
+            )}
             {mapReady && weatherLayers && (
               <>
                 <LiveImageryLayer
@@ -1678,6 +1721,7 @@ export function ExposureMap({
                   windStepDeg={weatherLayers.windStepDeg}
                   windMode={weatherLayers.windMode}
                   showWindHeatmap={weatherLayers.showWindHeatmap}
+                  windObs={weatherLayers.windObs}
                   sstPoints={weatherLayers.sstPoints}
                   showSst={weatherLayers.showSst}
                   buoys={weatherLayers.buoys}
