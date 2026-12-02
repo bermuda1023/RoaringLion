@@ -66,6 +66,8 @@ interface ExposureClientDetail {
   linkedViaCatModelJob: string | null;
   geographies: ExposureGeoRow[];
   constructionMix: Record<string, number>;
+  yearBuiltMix?: Record<string, number>;
+  storiesMix?: Record<string, number>;
   distanceToCoastMix: Record<string, number>;
   layers: {
     layerId: string;
@@ -182,6 +184,11 @@ interface PortfolioExposureResponse {
   byRegionPerilM: Record<string, number>;
   byPerilM: Record<string, number>;
   bySegmentM: Record<string, number>;
+  byOccupancyM?: Record<string, number>;
+  byConstructionM?: Record<string, number>;
+  byYearBuiltM?: Record<string, number>;
+  byStoriesM?: Record<string, number>;
+  byCoastalBandM?: Record<string, number>;
   byStatusM?: Record<string, number>;
   availableStatuses?: string[];
   statusCounts?: Record<string, number>;
@@ -388,6 +395,44 @@ const BACKTEST_HURRICANES: { stormId: string; label: string; region: string }[] 
   { stormId: 'AL182012', label: 'Hurricane Sandy (2012 · NE)', region: 'US-NE' },
 ];
 
+interface PortfolioGeographyDetailResponse {
+  geographyId: string;
+  name: string;
+  level: 'state' | 'county' | 'zone';
+  currency: string;
+  totalTivM: number;
+  locationCount: number;
+  programmeCount: number;
+  shareOfBookPct: number;
+  programmes: {
+    programmeId: string;
+    cedentName: string;
+    programmeName: string;
+    treatyYear: number;
+    office: string;
+    status: string;
+    structure: string;
+    currency: string;
+    tivM: number;
+    shareOfAreaPct: number;
+    locationCount: number;
+    perils: string[];
+    limitM: number;
+    attachmentM: number;
+    signedLine: number;
+  }[];
+  byOccupancyM: Record<string, number>;
+  byConstructionM: Record<string, number>;
+  byYearBuiltM: Record<string, number>;
+  byStoriesM: Record<string, number>;
+  byCoastalBandM: Record<string, number>;
+}
+
+const ATTR_OCCUPANCIES = ['RESIDENTIAL', 'COMMERCIAL', 'INDUSTRIAL', 'AUTO'];
+const ATTR_CONSTRUCTIONS = ['Wood', 'Masonry', 'Reinforced Concrete', 'Steel'];
+const ATTR_YEAR_BUILT = ['Pre-1970', '1970–1994', '1995–2009', '2010+'];
+const ATTR_STORIES = ['1–3 Stories', '4–7 Stories', '8+ Stories'];
+
 const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF', 'CY'];
 
 const STATE_TO_EVENT_REGION: Record<string, string> = {
@@ -516,7 +561,8 @@ export function ExposureEclipseWorkbench({
   // Map-dominant layout matching PerilVista: bottom drawer starts collapsed and opens when pushing or inspecting
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'layers' | 'stress' | 'pivot' | 'ledger'>('layers');
-  const [pivotGroupBy, setPivotGroupBy] = useState<'geo' | 'regionPeril' | 'coastal' | 'construction' | 'segment'>('geo');
+  const [pivotGroupBy, setPivotGroupBy] = useState<'geo' | 'regionPeril' | 'coastal' | 'construction' | 'segment' | 'yearBuilt' | 'stories'>('geo');
+  const [focusedCounty, setFocusedCounty] = useState<{ geoid: string; name: string; state: string; lat: number; lon: number } | null>(null);
   const [stressSlice, setStressSlice] = useState<'programmes' | 'counties' | 'states' | 'cedents' | 'offices' | 'statuses' | 'structures'>('programmes');
   const [stressStatusFilter, setStressStatusFilter] = useState<'ALL' | 'IMPACTED' | 'EXHAUSTED' | 'FILTERED_OUT' | 'NO_OVERLAP'>('ALL');
   const [stressStormId, setStressStormId] = useState<string>('AL092022');
@@ -573,6 +619,12 @@ export function ExposureEclipseWorkbench({
   const [portOffices, setPortOffices] = useState<string[]>([]);
   const [portCedent, setPortCedent] = useState<string>('');
   const [portSearch, setPortSearch] = useState<string>('');
+  // Exposure Eclipse property attribute filters (Occupancy, Build Material, Year Built, Stories, Distance to Coast)
+  const [attrOccupancies, setAttrOccupancies] = useState<string[]>([]);
+  const [attrConstructions, setAttrConstructions] = useState<string[]>([]);
+  const [attrYearBuilt, setAttrYearBuilt] = useState<string[]>([]);
+  const [attrStories, setAttrStories] = useState<string[]>([]);
+  const [attrCoastalBands, setAttrCoastalBands] = useState<string[]>([]);
 
   // Queries
   const detailQ = useQuery({
@@ -586,19 +638,44 @@ export function ExposureEclipseWorkbench({
     queryFn: () => fetchJson<ScenarioPreset[]>('/api/exposure/presets'),
   });
 
+  const buildPortfolioFilterParams = () => {
+    const qs = new URLSearchParams();
+    qs.set('statuses', portStatuses.length ? portStatuses.join(',') : 'ALL');
+    if (portPerils.length) qs.set('perils', portPerils.join(','));
+    if (portRegions.length) qs.set('regions', portRegions.join(','));
+    if (portOffices.length) qs.set('offices', portOffices.join(','));
+    if (portCedent) qs.set('cedents', portCedent);
+    if (portSearch.trim()) qs.set('search', portSearch.trim());
+    if (attrOccupancies.length) qs.set('occupancies', attrOccupancies.join(','));
+    if (attrConstructions.length) qs.set('constructions', attrConstructions.join(','));
+    if (attrYearBuilt.length) qs.set('yearBuilt', attrYearBuilt.join(','));
+    if (attrStories.length) qs.set('stories', attrStories.join(','));
+    if (attrCoastalBands.length) qs.set('coastalBands', attrCoastalBands.join(','));
+    return qs;
+  };
+
   const portfolioQ = useQuery({
-    queryKey: ['exposurePortfolio', portStatuses, portPerils, portRegions, portOffices, portCedent, portSearch],
-    queryFn: () => {
-      const qs = new URLSearchParams();
-      qs.set('statuses', portStatuses.length ? portStatuses.join(',') : 'ALL');
-      if (portPerils.length) qs.set('perils', portPerils.join(','));
-      if (portRegions.length) qs.set('regions', portRegions.join(','));
-      if (portOffices.length) qs.set('offices', portOffices.join(','));
-      if (portCedent) qs.set('cedents', portCedent);
-      if (portSearch.trim()) qs.set('search', portSearch.trim());
-      return fetchJson<PortfolioExposureResponse>(`/api/exposure/portfolio?${qs.toString()}`);
-    },
+    queryKey: [
+      'exposurePortfolio',
+      portStatuses, portPerils, portRegions, portOffices, portCedent, portSearch,
+      attrOccupancies, attrConstructions, attrYearBuilt, attrStories, attrCoastalBands,
+    ],
+    queryFn: () => fetchJson<PortfolioExposureResponse>(`/api/exposure/portfolio?${buildPortfolioFilterParams().toString()}`),
     enabled: subView === 'portfolio',
+  });
+
+  const portfolioGeoQ = useQuery({
+    queryKey: [
+      'exposurePortfolioGeo',
+      selectedGeo?.geographyId,
+      portStatuses, portPerils, portRegions, portOffices, portCedent, portSearch,
+      attrOccupancies, attrConstructions, attrYearBuilt, attrStories, attrCoastalBands,
+    ],
+    queryFn: () =>
+      fetchJson<PortfolioGeographyDetailResponse>(
+        `/api/exposure/portfolio/geography/${encodeURIComponent(selectedGeo!.geographyId)}?${buildPortfolioFilterParams().toString()}`,
+      ),
+    enabled: subView === 'portfolio' && !industryActive && Boolean(selectedGeo?.geographyId),
   });
 
   const industryQ = useQuery({
@@ -661,6 +738,7 @@ export function ExposureEclipseWorkbench({
     onSuccess: (storm) => {
       setGeneratedStorm(storm);
       setSelectedStormId(storm.stormId);
+      setFocusedCounty(null);
       setLiveStormCollapsed(true);
     },
   });
@@ -932,6 +1010,7 @@ export function ExposureEclipseWorkbench({
 
   useEffect(() => {
     setCountyExposure({});
+    setFocusedCounty(null);
   }, [selectedStorm?.stormId]);
 
   const pricedCounties: PricedCounty[] = useMemo(() => {
@@ -1701,7 +1780,94 @@ export function ExposureEclipseWorkbench({
                   </select>
                 </div>
 
-                {(activeFilterCount > 0 || portStatuses.length > 0) && (
+                {/* Property Attributes (Exposure Eclipse visual pivot filters) */}
+                <div className="ee-card" data-testid="ee-attribute-filters">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                    <span className="ee-section-label" style={{ margin: 0 }}>
+                      Property Attributes
+                    </span>
+                    {(attrOccupancies.length + attrConstructions.length + attrYearBuilt.length + attrStories.length + attrCoastalBands.length) > 0 && (
+                      <button
+                        type="button"
+                        className="ee-btn-ghost"
+                        style={{ fontSize: 10.5, padding: '1px 5px', border: 'none', cursor: 'pointer' }}
+                        onClick={() => {
+                          setAttrOccupancies([]);
+                          setAttrConstructions([]);
+                          setAttrYearBuilt([]);
+                          setAttrStories([]);
+                          setAttrCoastalBands([]);
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: 'grid', gap: 7 }}>
+                    <div>
+                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Occupancy</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                        {ATTR_OCCUPANCIES.map((occ) => (
+                          <button
+                            key={occ}
+                            type="button"
+                            className={`ee-chip ${attrOccupancies.includes(occ) ? 'active' : ''}`}
+                            onClick={() => setAttrOccupancies((prev) => toggleInList(prev, occ))}
+                          >
+                            {occ.charAt(0) + occ.slice(1).toLowerCase()}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Build Material</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                        {ATTR_CONSTRUCTIONS.map((mat) => (
+                          <button
+                            key={mat}
+                            type="button"
+                            className={`ee-chip ${attrConstructions.includes(mat) ? 'active' : ''}`}
+                            onClick={() => setAttrConstructions((prev) => toggleInList(prev, mat))}
+                          >
+                            {mat}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Property Age (Year Built)</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                        {ATTR_YEAR_BUILT.map((yb) => (
+                          <button
+                            key={yb}
+                            type="button"
+                            className={`ee-chip ${attrYearBuilt.includes(yb) ? 'active' : ''}`}
+                            onClick={() => setAttrYearBuilt((prev) => toggleInList(prev, yb))}
+                          >
+                            {yb}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Stories</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                        {ATTR_STORIES.map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            className={`ee-chip ${attrStories.includes(st) ? 'active' : ''}`}
+                            onClick={() => setAttrStories((prev) => toggleInList(prev, st))}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {(activeFilterCount > 0 || portStatuses.length > 0 || attrOccupancies.length > 0 || attrConstructions.length > 0 || attrYearBuilt.length > 0 || attrStories.length > 0 || attrCoastalBands.length > 0) && (
                   <button
                     type="button"
                     className="ee-btn"
@@ -1713,6 +1879,11 @@ export function ExposureEclipseWorkbench({
                       setPortOffices([]);
                       setPortCedent('');
                       setPortSearch('');
+                      setAttrOccupancies([]);
+                      setAttrConstructions([]);
+                      setAttrYearBuilt([]);
+                      setAttrStories([]);
+                      setAttrCoastalBands([]);
                     }}
                   >
                     Reset all portfolio filters
@@ -1837,6 +2008,7 @@ export function ExposureEclipseWorkbench({
                   if (!next) {
                     setSelectedStormId(null);
                     setGeneratedStorm(null);
+                    setFocusedCounty(null);
                     setImpactDocked(false);
                   }
                 }}
@@ -1858,6 +2030,7 @@ export function ExposureEclipseWorkbench({
                 onSelectStorm={(sid) => {
                   setGeneratedStorm(null);
                   setSelectedStormId(sid);
+                  setFocusedCounty(null);
                   if (!sid) setImpactDocked(false);
                 }}
                 loading={hurricanesQ.isFetching}
@@ -2130,6 +2303,7 @@ export function ExposureEclipseWorkbench({
                 if (!hurrEnabled) {
                   setSelectedStormId(null);
                   setGeneratedStorm(null);
+                  setFocusedCounty(null);
                 }
               }}
               listData={liveStormsQ.data}
@@ -2139,6 +2313,7 @@ export function ExposureEclipseWorkbench({
               onPickStorm={(sid) => {
                 setGeneratedStorm(null);
                 setSelectedStormId(sid);
+                setFocusedCounty(null);
                 setImpactDocked(false);
               }}
               reconEnabled={reconEnabled}
@@ -2197,6 +2372,16 @@ export function ExposureEclipseWorkbench({
                   setSelectedStormId(null);
                   setGeneratedStorm(null);
                   setImpactDocked(false);
+                  setFocusedCounty(null);
+                }}
+                selectedCountyGeoid={focusedCounty?.geoid ?? null}
+                onSelectCounty={(c) =>
+                  setFocusedCounty(c ? { geoid: c.geoid, name: c.name, state: c.state, lat: c.lat, lon: c.lon } : null)
+                }
+                onOpenProgramme={(pid) => {
+                  onSelectProgramme(pid);
+                  setSubView('deal');
+                  setDrawerTab('layers');
                 }}
                 isLoading={hurricaneImpactQ.isFetching}
                 error={hurricaneImpactQ.isError ? String((hurricaneImpactQ.error as Error)?.message ?? 'error') : null}
@@ -2225,12 +2410,14 @@ export function ExposureEclipseWorkbench({
               onSelectHurricaneStorm={(sid) => {
                 setGeneratedStorm(null);
                 setSelectedStormId(sid);
+                setFocusedCounty(null);
                 setImpactDocked(false);
               }}
               hazardOverlay={activeHazard ? hazardQ.data ?? null : null}
               wildfireGeoJson={wildfireEnabled ? wildfireQ.data?.perimeters ?? null : null}
               floodGeoJson={floodEnabled ? floodQ.data?.alerts ?? null : null}
               reconOverlay={reconEnabled ? reconQ.data ?? null : null}
+              focusedCounty={focusedCounty}
               hurricaneImpact={
                 impactData
                   ? {
@@ -3030,9 +3217,11 @@ export function ExposureEclipseWorkbench({
                         [
                           ['geo', 'Geography'],
                           ['regionPeril', 'Region-Peril'],
+                          ['segment', 'Occupancy'],
+                          ['construction', 'Build Material'],
+                          ['yearBuilt', 'Property Age'],
+                          ['stories', 'Stories'],
                           ['coastal', 'Distance to Coast'],
-                          ['construction', 'Construction'],
-                          ['segment', 'Segment'],
                         ] as const
                       ).map(([k, label]) => (
                         <button
@@ -3081,28 +3270,63 @@ export function ExposureEclipseWorkbench({
                         </tbody>
                       </table>
                     ) : (
-                      <table className="ee-table">
+                      <table className="ee-table" data-testid="ee-visual-pivot-table">
                         <thead>
                           <tr>
                             <th>Bucket</th>
+                            <th style={{ width: '40%' }}>Visual Share</th>
                             <th className="num">TIV ($M)</th>
+                            <th className="num">%</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {Object.entries(
-                            pivotGroupBy === 'regionPeril'
-                              ? (subView === 'portfolio' ? portfolioQ.data?.byRegionPerilM : detail?.granularTivM) ?? {}
-                              : pivotGroupBy === 'coastal'
-                                ? detail?.distanceToCoastMix ?? {}
-                                : pivotGroupBy === 'construction'
-                                  ? detail?.constructionMix ?? {}
-                                  : (subView === 'portfolio' ? portfolioQ.data?.bySegmentM : detail?.segmentTivM) ?? {},
-                          ).map(([k, v]) => (
-                            <tr key={k}>
-                              <td style={{ fontWeight: 600 }}>{k}</td>
-                              <td className="num">{fmtMoneyM(v, 1)}</td>
-                            </tr>
-                          ))}
+                          {(() => {
+                            const entries = Object.entries(
+                              pivotGroupBy === 'regionPeril'
+                                ? (subView === 'portfolio' ? portfolioQ.data?.byRegionPerilM : detail?.granularTivM) ?? {}
+                                : pivotGroupBy === 'coastal'
+                                  ? (subView === 'portfolio' ? portfolioQ.data?.byCoastalBandM : detail?.distanceToCoastMix) ?? {}
+                                  : pivotGroupBy === 'construction'
+                                    ? (subView === 'portfolio' ? portfolioQ.data?.byConstructionM : detail?.constructionMix) ?? {}
+                                    : pivotGroupBy === 'yearBuilt'
+                                      ? (subView === 'portfolio' ? portfolioQ.data?.byYearBuiltM : detail?.yearBuiltMix) ?? {}
+                                      : pivotGroupBy === 'stories'
+                                        ? (subView === 'portfolio' ? portfolioQ.data?.byStoriesM : detail?.storiesMix) ?? {}
+                                        : (subView === 'portfolio' ? portfolioQ.data?.byOccupancyM ?? portfolioQ.data?.bySegmentM : detail?.segmentTivM) ?? {},
+                            );
+                            const sumVal = entries.reduce((acc, [, v]) => acc + v, 0) || 1;
+                            const maxVal = Math.max(1e-6, ...entries.map(([, v]) => v));
+                            return entries.map(([k, v]) => {
+                              const pct = (v / sumVal) * 100;
+                              const isFilterable =
+                                subView === 'portfolio' &&
+                                (pivotGroupBy === 'segment' || pivotGroupBy === 'construction' || pivotGroupBy === 'yearBuilt' || pivotGroupBy === 'stories' || pivotGroupBy === 'coastal');
+                              return (
+                                <tr
+                                  key={k}
+                                  style={isFilterable ? { cursor: 'pointer' } : undefined}
+                                  onClick={() => {
+                                    if (!isFilterable) return;
+                                    if (pivotGroupBy === 'segment') setAttrOccupancies((p) => toggleInList(p, k));
+                                    else if (pivotGroupBy === 'construction') setAttrConstructions((p) => toggleInList(p, k));
+                                    else if (pivotGroupBy === 'yearBuilt') setAttrYearBuilt((p) => toggleInList(p, k));
+                                    else if (pivotGroupBy === 'stories') setAttrStories((p) => toggleInList(p, k));
+                                    else if (pivotGroupBy === 'coastal') setAttrCoastalBands((p) => toggleInList(p, k));
+                                  }}
+                                  title={isFilterable ? `Click to filter map by ${k}` : undefined}
+                                >
+                                  <td style={{ fontWeight: 600 }}>{k}</td>
+                                  <td>
+                                    <div style={{ height: 8, background: 'var(--ee-ink-100)', borderRadius: 4, overflow: 'hidden' }}>
+                                      <div style={{ width: `${Math.max(2, (v / maxVal) * 100)}%`, height: '100%', background: 'var(--ee-brand-600)', borderRadius: 4 }} />
+                                    </div>
+                                  </td>
+                                  <td className="num">{fmtMoneyM(v, 1)}</td>
+                                  <td className="num" style={{ color: 'var(--ee-ink-500)' }}>{pct.toFixed(1)}%</td>
+                                </tr>
+                              );
+                            });
+                          })()}
                         </tbody>
                       </table>
                     )}
@@ -3267,6 +3491,16 @@ export function ExposureEclipseWorkbench({
                   setSelectedStormId(null);
                   setGeneratedStorm(null);
                   setImpactDocked(false);
+                  setFocusedCounty(null);
+                }}
+                selectedCountyGeoid={focusedCounty?.geoid ?? null}
+                onSelectCounty={(c) =>
+                  setFocusedCounty(c ? { geoid: c.geoid, name: c.name, state: c.state, lat: c.lat, lon: c.lon } : null)
+                }
+                onOpenProgramme={(pid) => {
+                  onSelectProgramme(pid);
+                  setSubView('deal');
+                  setDrawerTab('layers');
                 }}
                 isLoading={hurricaneImpactQ.isFetching}
                 error={hurricaneImpactQ.isError ? String((hurricaneImpactQ.error as Error)?.message ?? 'error') : null}
@@ -3355,6 +3589,107 @@ export function ExposureEclipseWorkbench({
                     ))}
                   </div>
                 </div>
+              </>
+            )}
+
+            {subView === 'portfolio' && selectedGeo && portfolioGeoQ.data && (
+              <>
+                <div className="ee-card" data-testid="ee-geo-programmes-card">
+                  <div className="ee-section-label">
+                    Programmes in {portfolioGeoQ.data.name} ({portfolioGeoQ.data.programmeCount})
+                  </div>
+                  <div style={{ display: 'grid', gap: 6 }}>
+                    {portfolioGeoQ.data.programmes.map((p) => (
+                      <div
+                        key={p.programmeId}
+                        style={{
+                          paddingBottom: 6,
+                          borderBottom: '1px solid var(--ee-ink-100)',
+                          fontSize: 11,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
+                          <strong style={{ color: 'var(--ee-ink-900)' }}>{p.cedentName}</strong>
+                          <strong style={{ color: 'var(--ee-brand-700)' }}>{fmtMoneyM(p.tivM, 0)}</strong>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--ee-ink-500)', marginTop: 1 }}>
+                          <span>{p.programmeName} · {p.perils.join(', ')}</span>
+                          <span>{p.shareOfAreaPct.toFixed(1)}%</span>
+                        </div>
+                        <div style={{ height: 5, background: 'var(--ee-ink-100)', borderRadius: 3, overflow: 'hidden', margin: '4px 0' }}>
+                          <div style={{ width: `${Math.max(2, p.shareOfAreaPct)}%`, height: '100%', background: 'var(--ee-brand-600)' }} />
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 3 }}>
+                          <span className={statusBadgeClass(p.status)}>{p.status}</span>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="ee-btn"
+                              style={{ fontSize: 10, padding: '1px 6px' }}
+                              onClick={() => {
+                                onSelectProgramme(p.programmeId);
+                                setSubView('deal');
+                                setDrawerTab('layers');
+                              }}
+                            >
+                              Deal →
+                            </button>
+                            {onOpenStructure && (
+                              <button
+                                type="button"
+                                className="ee-btn ee-btn-primary"
+                                style={{ fontSize: 10, padding: '1px 6px' }}
+                                onClick={() => onOpenStructure(p.programmeId)}
+                              >
+                                Studio
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Clickable visual attribute pivot bars for this clicked state/county */}
+                {(
+                  [
+                    ['Occupancy', portfolioGeoQ.data.byOccupancyM, attrOccupancies, setAttrOccupancies],
+                    ['Build Material', portfolioGeoQ.data.byConstructionM, attrConstructions, setAttrConstructions],
+                    ['Property Age', portfolioGeoQ.data.byYearBuiltM, attrYearBuilt, setAttrYearBuilt],
+                    ['Stories', portfolioGeoQ.data.byStoriesM, attrStories, setAttrStories],
+                  ] as const
+                ).map(([title, mapObj, activeList, setter]) => {
+                  const rows = Object.entries(mapObj);
+                  if (!rows.length) return null;
+                  const total = rows.reduce((a, [, v]) => a + v, 0) || 1;
+                  return (
+                    <div key={title} className="ee-card">
+                      <div className="ee-section-label">{title} (click bar to filter)</div>
+                      <div style={{ display: 'grid', gap: 5, fontSize: 11 }}>
+                        {rows.map(([k, v]) => {
+                          const pct = (v / total) * 100;
+                          const on = activeList.includes(k);
+                          return (
+                            <div
+                              key={k}
+                              onClick={() => setter((prev) => toggleInList(prev, k))}
+                              style={{ cursor: 'pointer', padding: '2px 4px', borderRadius: 4, background: on ? 'var(--ee-brand-50)' : undefined }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                                <span style={{ fontWeight: on ? 700 : 500, color: on ? 'var(--ee-brand-700)' : 'var(--ee-ink-700)' }}>{k}</span>
+                                <span><strong>{fmtMoneyM(v, 0)}</strong> <span style={{ color: 'var(--ee-ink-500)', fontSize: 10 }}>({pct.toFixed(0)}%)</span></span>
+                              </div>
+                              <div style={{ height: 5, background: 'var(--ee-ink-100)', borderRadius: 3, overflow: 'hidden', marginTop: 2 }}>
+                                <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: on ? '#d97706' : 'var(--ee-brand-500)' }} />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
               </>
             )}
 

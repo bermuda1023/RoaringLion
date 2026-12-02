@@ -71,6 +71,7 @@ const IMPACT_CONE_SRC = 'ee-hurricane-impact-cone';
 const IMPACT_COUNTY_SRC = 'ee-hurricane-impact-counties';
 const HURR_MULTI_SRC = 'ee-hurricanes-multi';
 const HURR_MULTI_PTS_SRC = 'ee-hurricanes-multi-pts';
+const IMPACT_FOCUS_SRC = 'ee-hurricane-focus-county';
 
 export interface HurricaneImpactOverlay {
   geojson: GeoJSON.FeatureCollection;
@@ -232,6 +233,7 @@ interface ExposureMapProps {
   floodGeoJson?: GeoJSON.FeatureCollection | null;
   reconOverlay?: ReconOverlayData | null;
   hurricaneImpact?: HurricaneImpactOverlay | null;
+  focusedCounty?: { geoid: string; name: string; state: string; lat: number; lon: number } | null;
 }
 
 type Grain = 'state' | 'county';
@@ -368,6 +370,7 @@ export function ExposureMap({
   floodGeoJson = null,
   reconOverlay = null,
   hurricaneImpact = null,
+  focusedCounty = null,
 }: ExposureMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
@@ -985,6 +988,36 @@ export function ExposureMap({
         },
       });
 
+      map.addSource(IMPACT_FOCUS_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({
+        id: `${IMPACT_FOCUS_SRC}-ring`,
+        type: 'circle',
+        source: IMPACT_FOCUS_SRC,
+        paint: {
+          'circle-radius': 16,
+          'circle-color': 'rgba(245, 179, 1, 0.28)',
+          'circle-stroke-color': '#0a1f3a',
+          'circle-stroke-width': 3,
+        },
+      });
+      map.addLayer({
+        id: `${IMPACT_FOCUS_SRC}-label`,
+        type: 'symbol',
+        source: IMPACT_FOCUS_SRC,
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 11.5,
+          'text-offset': [0, -1.7],
+          'text-anchor': 'bottom',
+          'text-allow-overlap': true,
+        },
+        paint: {
+          'text-color': '#0a1f3a',
+          'text-halo-color': '#ffffff',
+          'text-halo-width': 2,
+        },
+      });
+
       // Hurricane Hunter Reconnaissance (USAF WC-130J & NOAA WP-3D flight tracks, HDOB wind obs, aircraft, VDM eye fix)
       map.addSource(RECON_TRACK_SRC, {
         type: 'geojson',
@@ -1389,7 +1422,44 @@ export function ExposureMap({
       reconAcSrc?.setData(empty);
       reconVortexSrc?.setData(empty);
     }
-  }, [mapReady, hurricaneStorm, hurricaneTracks, activeHurricaneStormId, hurricaneImpact, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
+    const focusSrc = map.getSource(IMPACT_FOCUS_SRC) as mapboxgl.GeoJSONSource | undefined;
+    if (focusedCounty) {
+      focusSrc?.setData({
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            properties: { geoid: focusedCounty.geoid, label: `${focusedCounty.name}, ${focusedCounty.state}` },
+            geometry: { type: 'Point', coordinates: [focusedCounty.lon, focusedCounty.lat] },
+          },
+        ],
+      });
+    } else {
+      focusSrc?.setData({ type: 'FeatureCollection', features: [] });
+    }
+  }, [mapReady, hurricaneStorm, hurricaneTracks, activeHurricaneStormId, hurricaneImpact, focusedCounty, hazardOverlay, wildfireGeoJson, floodGeoJson, reconOverlay]);
+
+  // Pan/zoom only when the focused county identity changes. Overlay refreshes and recon
+  // polls re-enter the sync effect above and must not call easeTo or force zoom.
+  const lastFocusedGeoidRef = useRef<string | null>(null);
+  const focusedGeoid = focusedCounty?.geoid ?? null;
+  const focusedLat = focusedCounty?.lat;
+  const focusedLon = focusedCounty?.lon;
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!focusedGeoid) {
+      lastFocusedGeoidRef.current = null;
+      return;
+    }
+    if (!map || !mapReady || focusedLat == null || focusedLon == null) return;
+    if (focusedGeoid === lastFocusedGeoidRef.current) return;
+    lastFocusedGeoidRef.current = focusedGeoid;
+    map.easeTo({
+      center: [focusedLon, focusedLat],
+      zoom: Math.max(map.getZoom(), 6.8),
+      duration: 450,
+    });
+  }, [mapReady, focusedGeoid, focusedLat, focusedLon]);
 
   const pointsSignature = useMemo(
     () =>
