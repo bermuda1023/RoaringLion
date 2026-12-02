@@ -2339,6 +2339,7 @@ export function ExposureEclipseWorkbench({
                 )}
               </div>
             )}
+            <div className="ee-rail-footer">Built by Anfossi Capital</div>
           </aside>
         )}
 

@@ -229,6 +229,7 @@ export function App() {
             </span>
           </div>
           <div className="nav-label">Simulation &amp; portfolio engine</div>
+          <div className="nav-label sidebar-credit">Built by Anfossi Capital</div>
         </div>
       </aside>
 
