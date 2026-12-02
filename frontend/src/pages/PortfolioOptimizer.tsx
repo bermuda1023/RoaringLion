@@ -65,28 +65,7 @@ import {
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
 import { loadRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
-
-interface RetroHedgeIdea {
-  structure: 'AGGREGATE' | 'OCCURRENCE';
-  limitM: number;
-  attachmentM: number;
-  lolPct: number;
-  rolPct: number;
-  premiumM: number;
-  expectedRecoveryM: number;
-  expectedProfitM: number;
-  tvar250ReliefM: number;
-  verdict: 'WORTH_TRYING' | 'TAIL_HEDGE';
-}
-
-interface RetroHedgeIdeasResponse {
-  asOfDate: string | null;
-  programmeCount: number;
-  subjectExpectedLossM: number;
-  subjectTvar250M: number;
-  considered: number;
-  ideas: RetroHedgeIdea[];
-}
+import { RetroPackageSummary, type RetroHedgeIdeasResponse } from '../components/RetroPackageSummary';
 
 interface FrontierExplorerResponse {
   mode: string;
@@ -272,6 +251,8 @@ export function PortfolioOptimizer({
   const [minLine, setMinLine] = useState(0.0);
   const [bandPct, setBandPct] = useState(25);
   const [suggestRetro, setSuggestRetro] = useState(false);
+  const [keepInForceHedges, setKeepInForceHedges] = useState(true);
+  const [retroCostOfCapital, setRetroCostOfCapital] = useState(10);
   const [buyAggXl, setBuyAggXl] = useState(true);
   const [buyCatXl, setBuyCatXl] = useState(true);
   const [retroAsOf, setRetroAsOf] = useState('');
@@ -434,6 +415,7 @@ export function PortfolioOptimizer({
       tvarCaps,
       layerBounds: boundsList,
       minLineSizeShare: minLine,
+      lockInForceHedges: keepInForceHedges,
       includeRetroIlwCandidate: false,
     };
   };
@@ -449,9 +431,12 @@ export function PortfolioOptimizer({
     ],
     minRetroPremiumM: minRetroPremium,
     maxRetroPremiumM: maxRetroPremium,
+    minRetroLayers: minRetroLayers,
     maxRetroLayers: maxRetroLayers,
     minRetroRolPct: minRetroRol,
     maxRetroRolPct: maxRetroRol,
+    includeInForceHedges: keepInForceHedges,
+    retroCostOfCapitalPct: retroCostOfCapital,
   });
 
   const optimizerPayload = useMemo(
@@ -470,6 +455,7 @@ export function PortfolioOptimizer({
       constraints,
       layerBounds,
       portfolioPolicy,
+      keepInForceHedges,
     ],
   );
 
@@ -1019,6 +1005,17 @@ export function PortfolioOptimizer({
                     borderTop: '1px solid var(--surface-3)',
                   }}
                 >
+                  <label
+                    style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                    title="Bound hedges stay at their current line in the frontier, and hedge ideas are sized on what they leave. Untick to let the optimizer drop or resize them."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={keepInForceHedges}
+                      onChange={(e) => setKeepInForceHedges(e.target.checked)}
+                    />
+                    Keep in-force hedges in the portfolio
+                  </label>
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                     <input
                       type="checkbox"
@@ -1033,7 +1030,9 @@ export function PortfolioOptimizer({
                   {suggestRetro && (
                     <>
                       <span className="deal-sub">
-                        The subject is the UNL portfolio at the snapshot (the bound book, if the date is blank). Ideas are covers worth trying in the market. The assumed lines are not changed, and nothing is bought when none look good.
+                        The subject is the UNL portfolio at the snapshot (the bound book, if the date is blank)
+                        {keepInForceHedges ? ', after the hedges already in force recover' : ', gross of the hedges already in force'}.
+                        You get one suggested purchase, built a layer at a time, with its effect on the book. The assumed lines are not changed, and nothing is suggested when no cover pays its way.
                       </span>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         Snapshot date
@@ -1117,6 +1116,23 @@ export function PortfolioOptimizer({
                           style={{ width: 58, marginLeft: 4 }}
                         />
                       </label>
+                      <label
+                        style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                        title="A layer goes in when its net cost (premium less expected recovery) is below this rate times the 1-in-250 capital it frees."
+                      >
+                        Cost of capital %
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={retroCostOfCapital}
+                          onChange={(e) => {
+                            const next = Number(e.target.value);
+                            setRetroCostOfCapital(Number.isFinite(next) ? Math.min(100, Math.max(0, next)) : 10);
+                          }}
+                          style={{ width: 52, marginLeft: 4 }}
+                        />
+                      </label>
                       <button
                         type="button"
                         className="btn"
@@ -1131,51 +1147,7 @@ export function PortfolioOptimizer({
                 {suggestRetro && retroIdeasMut.error && (
                   <div className="error-banner" style={{ marginTop: 8 }}>{String((retroIdeasMut.error as Error).message)}</div>
                 )}
-                {suggestRetro && retroIdeasMut.data && (
-                  <div style={{ marginTop: 10 }} data-testid="retro-hedge-ideas">
-                    <div className="deal-sub" style={{ marginBottom: 6 }}>
-                      UNL book{retroIdeasMut.data.asOfDate ? ` at ${retroIdeasMut.data.asOfDate}` : ''}:{' '}
-                      {retroIdeasMut.data.programmeCount} programmes, expected loss {fmtMoneyM(retroIdeasMut.data.subjectExpectedLossM, 1)}, 1-in-250{' '}
-                      {fmtMoneyM(retroIdeasMut.data.subjectTvar250M, 1)}. Considered {retroIdeasMut.data.considered} ideas.
-                    </div>
-                    {retroIdeasMut.data.ideas.length === 0 ? (
-                      <div className="deal-sub">Nothing on these curves is worth trying against this UNL book.</div>
-                    ) : (
-                      <div className="table-wrap">
-                        <table className="compact-table">
-                          <thead>
-                            <tr>
-                              <th>Idea</th>
-                              <th className="num">Premium</th>
-                              <th className="num">Recovery</th>
-                              <th className="num">Profit</th>
-                              <th className="num">1-in-250 relief</th>
-                              <th>Read</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {retroIdeasMut.data.ideas.map((idea) => (
-                              <tr key={`${idea.structure}-${idea.limitM}-${idea.attachmentM}`}>
-                                <td>
-                                  {idea.structure === 'AGGREGATE' ? 'Agg XL' : 'Cat XL'} {fmtMoneyM(idea.limitM, 0)} xs{' '}
-                                  {fmtMoneyM(idea.attachmentM, 0)}
-                                  <div className="deal-sub">
-                                    ROL {fmtPct(idea.rolPct, 1)} at LOL {fmtPct(idea.lolPct, 1)}
-                                  </div>
-                                </td>
-                                <td className="num">{fmtMoneyM(idea.premiumM, 2)}</td>
-                                <td className="num">{fmtMoneyM(idea.expectedRecoveryM, 2)}</td>
-                                <td className="num">{fmtMoneyM(idea.expectedProfitM, 2)}</td>
-                                <td className="num">{fmtMoneyM(idea.tvar250ReliefM, 2)}</td>
-                                <td>{idea.verdict === 'WORTH_TRYING' ? 'Worth trying' : 'Tail hedge'}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                )}
+                {suggestRetro && retroIdeasMut.data && <RetroPackageSummary data={retroIdeasMut.data} />}
               </div>
 
               {/* Dynamic Constraints Builder */}

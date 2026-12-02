@@ -121,3 +121,108 @@ def test_expensive_curve_buys_nothing_when_the_minimums_are_zero():
     assert body["status"] in ("Optimal", "Feasible"), body["status"]
     bought = [d for d in body["deals"] if str(d["layerKey"]).startswith("retro-mkt-") and d["optimalShare"] > 1e-3]
     assert bought == []
+
+
+def _package_req(rol: float, **extra):
+    from types import SimpleNamespace
+
+    points = [SimpleNamespace(lol_pct=lol, rol_pct=rol) for lol in (5, 15, 30, 50)]
+    base = dict(
+        include_retro_agg_xl=True,
+        include_retro_cat_xl=False,
+        retro_market_curves=[SimpleNamespace(structure="AGGREGATE", points=points)],
+        min_retro_premium_m=None,
+        max_retro_premium_m=None,
+        min_retro_layers=None,
+        max_retro_layers=3,
+        min_retro_rol_pct=None,
+        max_retro_rol_pct=None,
+        retro_cost_of_capital_pct=10.0,
+    )
+    base.update(extra)
+    return SimpleNamespace(**base)
+
+
+def _heavy_tail_book(n: int = 2000):
+    rng = np.random.default_rng(7)
+    annual = rng.pareto(1.6, n) * 8.0
+    return annual, np.arange(1, n + 1)
+
+
+def test_package_stacks_non_overlapping_layers_and_reports_before_and_after():
+    from app.engine.retro_market import build_hedge_package
+
+    events, trial_ids = _heavy_tail_book()
+    pkg = build_hedge_package(events, trial_ids, trial_ids.size, _package_req(2.0))
+    layers = sorted(pkg["layers"], key=lambda l: l["attachment_m"])
+    assert len(layers) >= 2
+    for lower, upper in zip(layers, layers[1:]):
+        assert upper["attachment_m"] >= lower["exhaust_m"] - 1e-6
+    assert any(abs(u["attachment_m"] - l["exhaust_m"]) < 0.11 for l, u in zip(layers, layers[1:]))
+    assert [l["stack_position"] for l in layers] == list(range(1, len(layers) + 1))
+    assert pkg["premium_m"] == pytest.approx(sum(l["premium_m"] for l in layers), abs=1e-3)
+    assert pkg["line_limit_m"] == pytest.approx(sum(l["line_limit_m"] for l in layers), abs=1e-3)
+    assert pkg["after"]["tvar250_m"] < pkg["current"]["tvar250_m"]
+    assert pkg["current"] == pkg["gross"]
+
+
+def test_package_respects_spend_cap_and_skips_expensive_curves():
+    from app.engine.retro_market import build_hedge_package
+
+    events, trial_ids = _heavy_tail_book()
+    capped = build_hedge_package(events, trial_ids, trial_ids.size, _package_req(2.0, max_retro_premium_m=0.6))
+    assert capped["layers"]
+    assert capped["premium_m"] <= 0.6 + 1e-6
+    assert any(l["line_pct"] < 100.0 for l in capped["layers"]) or len(capped["layers"]) == 1
+
+    pricey = build_hedge_package(events, trial_ids, trial_ids.size, _package_req(400.0))
+    assert pricey["layers"] == []
+    assert pricey["notes"]
+
+
+def test_package_sizes_on_the_book_net_of_in_force_hedges():
+    from app.engine.retro_market import build_hedge_package
+
+    events, trial_ids = _heavy_tail_book()
+    in_force = np.clip(events - 20.0, 0.0, 30.0)
+    pkg = build_hedge_package(events, trial_ids, trial_ids.size, _package_req(2.0), in_force)
+    assert pkg["current"]["expected_loss_m"] == pytest.approx(pkg["gross"]["expected_loss_m"] - float(in_force.mean()), abs=1e-3)
+    assert pkg["current"]["tvar250_m"] < pkg["gross"]["tvar250_m"]
+
+
+def test_retro_ideas_route_nets_in_force_hedges_unless_told_not_to():
+    with_hedges = client.post("/api/optimizer/retro-ideas", json={"maxRetroLayers": 2})
+    assert with_hedges.status_code == 200, with_hedges.text
+    body = with_hedges.json()
+    names = {h["programmeId"] for h in body["inForceHedges"]}
+    assert "prog-syn-037" in names
+    assert any(h["structure"] == "ILW" for h in body["inForceHedges"])
+    assert body["inForcePremiumM"] > 0
+    pkg = body["package"]
+    assert pkg["current"]["tvar250M"] < pkg["gross"]["tvar250M"]
+    assert len(pkg["layers"]) <= 2
+
+    without = client.post("/api/optimizer/retro-ideas", json={"maxRetroLayers": 2, "includeInForceHedges": False}).json()
+    assert without["inForceHedges"] == []
+    assert without["package"]["current"] == without["package"]["gross"]
+
+
+def test_optimizer_keeps_in_force_hedges_at_their_line_by_default():
+    payload = {
+        "mode": "CURRENT",
+        "granularity": "LAYER",
+        "objective": "MAX_EXPECTED_PROFIT",
+        "totalCapital": 400.0,
+        "maxTvar100M": 300.0,
+        "maxTvar250M": 360.0,
+        "includeRetroIlwCandidate": False,
+    }
+    locked = client.post("/api/optimizer/solve", json=payload).json()
+    bound = {d["programmeId"]: d for d in locked["deals"] if d["direction"] != "ASSUMED" and d["programmeId"] in ("prog-syn-037", "prog-syn-036")}
+    assert set(bound) == {"prog-syn-037", "prog-syn-036"}
+    for d in bound.values():
+        assert d["optimalShare"] == pytest.approx(d["currentShare"], abs=1e-6)
+
+    free = client.post("/api/optimizer/solve", json={**payload, "lockInForceHedges": False}).json()
+    shares = {d["programmeId"]: d["optimalShare"] for d in free["deals"] if d["programmeId"] in bound}
+    assert any(abs(shares[pid] - bound[pid]["currentShare"]) > 1e-3 for pid in bound)

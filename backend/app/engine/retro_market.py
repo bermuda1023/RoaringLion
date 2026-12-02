@@ -246,16 +246,17 @@ def rank_unl_hedge_ideas(
     trial_ids: np.ndarray,
     num_trials: int,
     req: Any,
+    in_force_recovery: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Score hedge ideas against a fixed UNL snapshot. The assumed book does not move.
+    """Score single-cover hedge ideas against a fixed UNL snapshot, net of in-force hedges.
 
     A cover is worth trying when the market premium is at or below its expected recovery.
     A cover is a tail hedge when it costs more than it recovers on average, but removes
-    more 1-in-250 loss than that premium. Anything else is left off the list.
+    more 1-in-250 loss than that premium. Anything else is left off the list. Each idea is
+    scored on its own; the ideas overlap and are not meant to be bought together.
     """
     trials = trial_ids.astype(np.int64) - 1
-    event_loss = np.maximum(np.asarray(events, dtype=np.float64), 0.0)
-    annual = np.bincount(trials, weights=event_loss, minlength=int(num_trials)).astype(np.float64)
+    _gross, annual, event_loss = net_of_in_force(events, trial_ids, int(num_trials), in_force_recovery)
     subject_tv = _tvar(annual, 250.0)
     curves = _curve_points(req)
     structures: list[str] = []
@@ -322,6 +323,236 @@ def rank_unl_hedge_ideas(
         "subject_tvar250_m": round(subject_tv, 4),
         "considered": considered,
         "ideas": ideas,
+    }
+
+
+PACKAGE_LINES = (0.25, 0.5, 1.0)
+PACKAGE_ATTACH_RETURN_PERIODS = (5.0, 10.0, 25.0)
+DEFAULT_PACKAGE_LAYERS = 3
+DEFAULT_COST_OF_CAPITAL_PCT = 10.0
+
+
+def net_of_in_force(
+    events: np.ndarray,
+    trial_ids: np.ndarray,
+    num_trials: int,
+    in_force_recovery: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gross annual, net annual and net event losses after the in-force hedges recover.
+
+    In-force recoveries are annual, so each year's events are scaled by that year's net-to-gross ratio.
+    """
+    trials = trial_ids.astype(np.int64) - 1
+    event_loss = np.maximum(np.asarray(events, dtype=np.float64), 0.0)
+    gross = np.bincount(trials, weights=event_loss, minlength=int(num_trials)).astype(np.float64)
+    if in_force_recovery is None or not np.any(in_force_recovery):
+        return gross, gross, event_loss
+    net = np.maximum(gross - np.asarray(in_force_recovery, dtype=np.float64), 0.0)
+    ratio = np.divide(net, gross, out=np.zeros_like(gross), where=gross > 1e-12)
+    return gross, net, event_loss * ratio[trials]
+
+
+def risk_summary(annual: np.ndarray) -> dict[str, float]:
+    return {
+        "expected_loss_m": round(float(np.mean(annual)) if annual.size else 0.0, 4),
+        "var100_m": round(loss_at_return_period(annual, 100.0), 4),
+        "tvar250_m": round(_tvar(annual, 250.0), 4),
+    }
+
+
+def _package_attachments(values: np.ndarray) -> list[float]:
+    found: list[float] = []
+    for rp in PACKAGE_ATTACH_RETURN_PERIODS:
+        att = max(0.5, loss_at_return_period(values, rp))
+        if not found or att > found[-1] + 1.0:
+            found.append(round(att, 1))
+    return found
+
+
+def _overlaps(a0: float, a1: float, b0: float, b1: float) -> bool:
+    return a0 < b1 - 1e-6 and b0 < a1 - 1e-6
+
+
+def build_hedge_package(
+    events: np.ndarray,
+    trial_ids: np.ndarray,
+    num_trials: int,
+    req: Any,
+    in_force_recovery: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """One retro purchase to consider, built a layer at a time on the book net of in-force hedges.
+
+    Each step adds the cover, line size and attachment with the largest value of
+    `cost of capital x 1-in-250 relief - net cost` (net cost is premium less expected recovery), and
+    stops once no cover frees capital for less than it costs to hold.
+    Covers of one structure never overlap, so they stack into a tower; a cover can attach where the
+    previous one exhausts. Cat XL covers inure to the benefit of Agg XL covers, which are priced on the
+    annual loss left after the Cat XL recoveries.
+    """
+    trials = trial_ids.astype(np.int64) - 1
+    n = int(num_trials)
+    gross, net, ev_net = net_of_in_force(events, trial_ids, n, in_force_recovery)
+    curves = _curve_points(req)
+    structures: list[str] = []
+    if getattr(req, "include_retro_cat_xl", True):
+        structures.append("OCCURRENCE")
+    if getattr(req, "include_retro_agg_xl", True):
+        structures.append("AGGREGATE")
+
+    max_layers = getattr(req, "max_retro_layers", None)
+    max_layers = DEFAULT_PACKAGE_LAYERS if max_layers is None else int(max_layers)
+    min_layers = int(getattr(req, "min_retro_layers", None) or 0)
+    max_spend = getattr(req, "max_retro_premium_m", None)
+    min_spend = float(getattr(req, "min_retro_premium_m", None) or 0.0)
+    coc = float(getattr(req, "retro_cost_of_capital_pct", DEFAULT_COST_OF_CAPITAL_PCT)) / 100.0
+
+    max_event = np.zeros(n, dtype=np.float64)
+    if ev_net.size:
+        np.maximum.at(max_event, trials, ev_net)
+    base_atts = {"OCCURRENCE": _package_attachments(max_event), "AGGREGATE": _package_attachments(net)}
+
+    cat_cache: dict[tuple[float, float], np.ndarray] = {}
+
+    def cat_recovery(att: float, lim: float) -> np.ndarray:
+        key = (round(att, 4), round(lim, 4))
+        if key not in cat_cache:
+            cat_cache[key] = np.bincount(
+                trials, weights=np.clip(ev_net - att, 0.0, lim), minlength=n
+            ).astype(np.float64)
+        return cat_cache[key]
+
+    def evaluate(layers: list[tuple[str, float, float, float]]) -> dict[str, Any] | None:
+        cat_total = np.zeros(n, dtype=np.float64)
+        priced: list[dict[str, Any]] = []
+        for structure, att, lim, line in layers:
+            if structure != "OCCURRENCE":
+                continue
+            rec = cat_recovery(att, lim)
+            cat_total += line * rec
+            priced.append({"structure": structure, "attachment": att, "limit": lim, "line": line, "rec": rec})
+        agg_subject = np.maximum(net - cat_total, 0.0)
+        agg_total = np.zeros(n, dtype=np.float64)
+        for structure, att, lim, line in layers:
+            if structure != "AGGREGATE":
+                continue
+            rec = aggregate_recovery(agg_subject, att, lim)
+            agg_total += line * rec
+            priced.append({"structure": structure, "attachment": att, "limit": lim, "line": line, "rec": rec})
+        premium = 0.0
+        for p in priced:
+            el = float(np.mean(p["rec"]))
+            lol = (el / p["limit"]) * 100.0 if p["limit"] > 1e-9 else 0.0
+            rol = interpolate_rol_pct(curves.get(p["structure"]) or DEFAULT_CURVES["AGGREGATE"], lol)
+            if not _within_rol(req, rol):
+                return None
+            p.update(el=el, lol=lol, rol=rol, premium=p["line"] * p["limit"] * rol / 100.0)
+            premium += p["premium"]
+        if max_spend is not None and premium > float(max_spend) + 1e-6:
+            return None
+        recovery = cat_total + agg_total
+        retained = net - recovery
+        return {
+            "priced": priced,
+            "premium": premium,
+            "recovery": recovery,
+            "retained": retained,
+            "cost": premium - float(np.mean(recovery)),
+            "tvar": _tvar(retained, 250.0),
+        }
+
+    def menu(chosen: list[tuple[str, float, float, float]]) -> list[tuple[str, float, float, float]]:
+        out: list[tuple[str, float, float, float]] = []
+        for structure in structures:
+            mine = [(a, a + lim) for s, a, lim, _ in chosen if s == structure]
+            atts = set(base_atts[structure]) | {round(a1, 1) for _, a1 in mine}
+            for att in sorted(atts):
+                for lim in RETRO_LIMITS_M:
+                    if any(_overlaps(att, att + lim, a0, a1) for a0, a1 in mine):
+                        continue
+                    for line in PACKAGE_LINES:
+                        out.append((structure, float(att), float(lim), float(line)))
+        return out
+
+    chosen: list[tuple[str, float, float, float]] = []
+    steps: list[dict[str, float]] = []
+    state = {"premium": 0.0, "recovery": np.zeros(n), "retained": net, "cost": 0.0, "tvar": _tvar(net, 250.0), "priced": []}
+    considered: set[tuple[str, float, float, float]] = set()
+    while len(chosen) < max_layers and structures:
+        best: tuple[float, tuple[str, float, float, float], dict[str, Any]] | None = None
+        for cand in menu(chosen):
+            considered.add(cand)
+            trial = evaluate(chosen + [cand])
+            if trial is None:
+                continue
+            score = coc * (state["tvar"] - trial["tvar"]) - (trial["cost"] - state["cost"])
+            if best is None or score > best[0] + 1e-9:
+                best = (score, cand, trial)
+        if best is None:
+            break
+        needs_more = len(chosen) < min_layers or state["premium"] < min_spend - 1e-6
+        if best[0] <= 1e-4 and not needs_more:
+            break
+        steps.append({"tvar250_relief_m": state["tvar"] - best[2]["tvar"], "score": best[0]})
+        chosen.append(best[1])
+        state = best[2]
+
+    stack_pos: dict[str, int] = {}
+    layers_out: list[dict[str, Any]] = []
+    order = sorted(range(len(chosen)), key=lambda i: (chosen[i][0] != "OCCURRENCE", chosen[i][1]))
+    priced_by_key = {(p["structure"], p["attachment"], p["limit"]): p for p in state["priced"]}
+    for i in order:
+        structure, att, lim, line = chosen[i]
+        p = priced_by_key[(structure, att, lim)]
+        stack_pos[structure] = stack_pos.get(structure, 0) + 1
+        rec = p["rec"]
+        layers_out.append(
+            {
+                "structure": structure,
+                "stack_position": stack_pos[structure],
+                "added_step": i + 1,
+                "attachment_m": round(att, 4),
+                "limit_m": round(lim, 4),
+                "exhaust_m": round(att + lim, 4),
+                "line_pct": round(line * 100.0, 2),
+                "line_limit_m": round(line * lim, 4),
+                "lol_pct": round(p["lol"], 2),
+                "rol_pct": round(p["rol"], 2),
+                "premium_m": round(p["premium"], 4),
+                "expected_recovery_m": round(line * p["el"], 4),
+                "net_cost_m": round(p["premium"] - line * p["el"], 4),
+                "tvar250_relief_m": round(steps[i]["tvar250_relief_m"], 4),
+                "attach_probability_pct": round(float(np.mean(rec > 1e-9)) * 100.0, 2),
+                "exhaust_probability_pct": round(float(np.mean(rec >= lim - 1e-6)) * 100.0, 2),
+            }
+        )
+
+    current = risk_summary(net)
+    after = risk_summary(state["retained"])
+    notes: list[str] = []
+    if not structures:
+        notes.append("Neither Agg XL nor Cat XL is switched on.")
+    elif not chosen:
+        notes.append("Nothing on these curves frees 1-in-250 capital for less than the cost of holding it.")
+    if chosen and min_spend > 0 and state["premium"] < min_spend - 1e-6:
+        notes.append("The minimum spend could not be reached within the layer, ROL and spend limits.")
+    if chosen and len(chosen) < min_layers:
+        notes.append("The minimum layer count could not be reached within the ROL and spend limits.")
+    if chosen and steps and any(s["score"] <= 1e-4 for s in steps):
+        notes.append("Some layers were added only to meet the minimum spend or layer count; they cost more than the capital they free.")
+    return {
+        "layers": layers_out,
+        "premium_m": round(state["premium"], 4),
+        "expected_recovery_m": round(float(np.mean(state["recovery"])), 4),
+        "net_cost_m": round(state["cost"], 4),
+        "line_limit_m": round(sum(line * lim for _, _, lim, line in chosen), 4),
+        "gross": risk_summary(gross),
+        "current": current,
+        "after": after,
+        "tvar250_relief_m": round(current["tvar250_m"] - after["tvar250_m"], 4),
+        "var100_relief_m": round(current["var100_m"] - after["var100_m"], 4),
+        "considered": len(considered),
+        "cost_of_capital_pct": round(coc * 100.0, 4),
+        "notes": notes,
     }
 
 

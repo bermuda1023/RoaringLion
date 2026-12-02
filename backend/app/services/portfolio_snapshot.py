@@ -92,6 +92,25 @@ def select_unl_snapshot_contracts(
     return [c for c in candidates if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)]
 
 
+def select_in_force_hedges(all_contracts: list[Any], *, as_of_date: str | None = None) -> list[Any]:
+    """Hedges already bought (UNL retro and ILW), in force on `as_of_date` or currently bound when blank."""
+    clean_date = (as_of_date or "").strip()
+    hedges = [c for c in all_contracts if is_hedge_direction(c.direction)]
+    if clean_date:
+        active = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED}
+        return [
+            c
+            for c in hedges
+            if c.status in active
+            and (
+                c.status != ProgrammeStatus.EXPIRED
+                or bool(getattr(c, "inception_date", None) or getattr(c, "expiry_date", None))
+            )
+            and _in_force_on(getattr(c, "inception_date", None), getattr(c, "expiry_date", None), clean_date)
+        ]
+    return [c for c in hedges if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)]
+
+
 def snapshot_loss_files(
     contracts: list[Any],
     *,
