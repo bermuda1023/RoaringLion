@@ -11,6 +11,7 @@ import {
   type ProgrammeStatus,
 } from '../types/contracts';
 import { defaultStatusesForMode } from '../utils/optimizerStatuses';
+import { RETRO_CURVE_STORAGE_KEY } from '../utils/retroMarketCurve';
 import { PortfolioOptimizer } from './PortfolioOptimizer';
 
 vi.mock('../api/client', () => ({ fetchJson: vi.fn(), postJson: vi.fn() }));
@@ -433,8 +434,42 @@ describe('PortfolioOptimizer deal status selection', () => {
       maxPremiumM: null,
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '0–100% Open' }));
-    expect((await runAndGetPayload()).layerBounds).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    const banded = await runAndGetPayload();
+    const farmers = banded.layerBounds.find((b) => b.layerKey === 'prog-farmers::lyr');
+    expect(farmers?.minShare).toBe(0.45);
+    expect(farmers?.maxShare).toBe(0.55);
+    expect(screen.queryByRole('button', { name: '0–100% Open' })).toBeNull();
+  });
+
+  it('sends the saved retro curves only when the suggestion is on', async () => {
+    localStorage.setItem(
+      RETRO_CURVE_STORAGE_KEY,
+      JSON.stringify({
+        aggregate: [
+          { lolPct: 5, rolPct: 9 },
+          { lolPct: 50, rolPct: 40 },
+        ],
+        occurrence: [
+          { lolPct: 5, rolPct: 12 },
+          { lolPct: 50, rolPct: 55 },
+        ],
+      }),
+    );
+    await openConfig();
+    const off = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean; retroMarketCurves?: unknown };
+    expect(off.suggestRetroFromMarket).toBe(false);
+    expect(off.retroMarketCurves).toBeUndefined();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Suggest retro from market curves/ }));
+    const on = (await runAndGetPayload()) as ExplorePayload & {
+      suggestRetroFromMarket?: boolean;
+      retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
+    };
+    expect(on.suggestRetroFromMarket).toBe(true);
+    expect(on.retroMarketCurves?.[0].structure).toBe('AGGREGATE');
+    expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
+    expect(on.retroMarketCurves?.[1].structure).toBe('OCCURRENCE');
   });
 
   it('shows the server\'s reason when a run is rejected', async () => {

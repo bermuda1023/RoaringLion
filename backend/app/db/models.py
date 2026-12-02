@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.database import Base
@@ -16,8 +16,12 @@ def _utcnow() -> datetime:
 
 class ContractRecord(Base):
     __tablename__ = "contracts"
+    __table_args__ = (
+        Index("uq_contracts_programme_id_lower", text("lower(programme_id)"), unique=True),
+    )
 
     programme_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    unique_code_key: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True)
     chain_id: Mapped[str] = mapped_column(String(80), index=True, default="")
     prior_contract_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     cedent_name: Mapped[str] = mapped_column(String(160), index=True)
@@ -68,6 +72,24 @@ class ContractRecord(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     content_hash: Mapped[str] = mapped_column(String(32), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class IssuedProgrammeIdRecord(Base):
+    """Append-only registry of issued programme IDs and unique codes.
+
+    Rows are never deleted when a programme is retired or deleted so an
+    identifier can never be re-issued across pricing, layers, claims,
+    dossiers, portfolio rollups, or intake.
+    """
+
+    __tablename__ = "issued_programme_ids"
+
+    id_key: Mapped[str] = mapped_column(String(120), primary_key=True)
+    id_kind: Mapped[str] = mapped_column(String(30), index=True)  # PROGRAMME_ID | UNIQUE_CODE
+    identifier: Mapped[str] = mapped_column(String(100), index=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SimSetRecord(Base):
