@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import io
 import math
 import os
 import time
@@ -18,6 +17,8 @@ import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+
+from app.exposure.ttl_cache import iter_bounded_lines
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 FETCH_TIMEOUT_S = 8
@@ -28,11 +29,13 @@ CONUS_BBOX: tuple[float, float, float, float] = (-125.0, 24.0, -66.5, 50.0)
 FIRMS_MAX_WINDOW_DAYS = 5
 FIRMS_MAX_DAYS = 30
 HEAT_POINT_DISPLAY_CAP = 8000
+MAX_STORED_FIRES = 12000
+MAX_FIRMS_WINDOW_BYTES = 4 * 1024 * 1024
 HEAT_SHAPE_CAP = 2000
 HEAT_CLUSTER_GRID_DEG = 0.02
 FOOTPRINT_GRID_DEG = 0.01
 
-_CACHE_MAX_ENTRIES = 32
+_CACHE_MAX_ENTRIES = 6
 _FIRMS_CACHE: OrderedDict[str, tuple[float, list["ActiveFire"]]] = OrderedDict()
 _FIRMS_TTL_S = 30 * 60
 _CONF_RANK = {"low": 0, "nominal": 1, "high": 2}
@@ -163,36 +166,44 @@ def fetch_firms_active_fires(
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             try:
                 with urllib.request.urlopen(req, timeout=budget) as r:
-                    text = r.read().decode("utf-8", errors="replace")
+                    lines = iter_bounded_lines(r, MAX_FIRMS_WINDOW_BYTES)
+                    header_line = next(lines, "")
+                    if not header_line or "latitude" not in header_line.lower():
+                        continue
+                    ok += 1
+                    fieldnames = next(csv.reader([header_line]))
+                    for row in csv.DictReader(lines, fieldnames=fieldnames):
+                        lat = _as_float(row.get("latitude"))
+                        lon = _as_float(row.get("longitude"))
+                        if lat is None or lon is None:
+                            continue
+                        if _confidence_rank(row.get("confidence")) < min_rank:
+                            continue
+                        frp = _as_float(row.get("frp"))
+                        if min_frp > 0 and (frp is None or frp < min_frp):
+                            continue
+                        acq_date = row.get("acq_date") or ""
+                        acq_time = (row.get("acq_time") or "0000").zfill(4)
+                        out.append(
+                            ActiveFire(
+                                lat=lat,
+                                lon=lon,
+                                brightness_k=_as_float(row.get("bright_ti4") or row.get("brightness")),
+                                frp_mw=frp,
+                                confidence=row.get("confidence") or None,
+                                satellite=row.get("satellite") or source,
+                                source=source,
+                                acquired_at=f"{acq_date}T{acq_time[:2]}:{acq_time[2:]}:00Z" if acq_date else "",
+                            )
+                        )
+                        if len(out) >= MAX_STORED_FIRES:
+                            break
             except Exception:
                 continue
-            if not text or "latitude" not in text.split("\n", 1)[0].lower():
-                continue
-            ok += 1
-            for row in csv.DictReader(io.StringIO(text)):
-                lat = _as_float(row.get("latitude"))
-                lon = _as_float(row.get("longitude"))
-                if lat is None or lon is None:
-                    continue
-                if _confidence_rank(row.get("confidence")) < min_rank:
-                    continue
-                frp = _as_float(row.get("frp"))
-                if min_frp > 0 and (frp is None or frp < min_frp):
-                    continue
-                acq_date = row.get("acq_date") or ""
-                acq_time = (row.get("acq_time") or "0000").zfill(4)
-                out.append(
-                    ActiveFire(
-                        lat=lat,
-                        lon=lon,
-                        brightness_k=_as_float(row.get("bright_ti4") or row.get("brightness")),
-                        frp_mw=frp,
-                        confidence=row.get("confidence") or None,
-                        satellite=row.get("satellite") or source,
-                        source=source,
-                        acquired_at=f"{acq_date}T{acq_time[:2]}:{acq_time[2:]}:00Z" if acq_date else "",
-                    )
-                )
+            if len(out) >= MAX_STORED_FIRES:
+                break
+        if len(out) >= MAX_STORED_FIRES:
+            break
 
     if ok == 0:
         return [], "NASA FIRMS heat layer unavailable (provider did not respond)."

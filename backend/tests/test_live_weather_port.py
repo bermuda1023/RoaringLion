@@ -486,3 +486,62 @@ def test_ibtracs_track_fields_present_beside_hurdat2():
     ian = next(s for s in storms if s["stormId"] == "AL092022")
     # Curated IBTrACS RMW attaches cleanly alongside HURDAT2 track points
     assert any(pt.get("rmaxNm") is not None for pt in ian["track"])
+
+
+def test_live_weather_memory_caps_and_streaming():
+    import gzip
+    import io
+    import pytest
+    from app.exposure.atcf_adecks import _ADECK_CACHE, fetch_model_tracks
+    from app.exposure.marine_obs import _NWS_STATE_CACHE, _nws_stations_for_state
+    from app.exposure.ttl_cache import PayloadTooLarge, iter_bounded_lines, read_bounded
+    from app.exposure.wind_field_map import MAX_IDW_CELLS, _choose_idw_step
+
+    # 1. Bounded readers reject oversized responses without buffering unbounded payloads
+    with pytest.raises(PayloadTooLarge):
+        read_bounded(io.BytesIO(b"x" * 1024), max_bytes=512)
+    with pytest.raises(PayloadTooLarge):
+        list(iter_bounded_lines(io.BytesIO(b"line\n" * 200), max_bytes=128))
+
+    # 2. ATCF a-deck streams compressed gzip directly without caching giant decompressed blobs
+    _ADECK_CACHE.clear()
+    sample_lines = (
+        "AL, 14, 2024100812, 03, AVNO, 000, 240N, 840W, 80, 975, HU\n"
+        "AL, 14, 2024100812, 03, AVNO, 024, 265N, 825W, 100, 960, HU\n"
+    ).encode("ascii")
+    gz_payload = gzip.compress(sample_lines)
+    with patch("app.exposure.atcf_adecks._download_adeck", return_value=gz_payload):
+        tracks = fetch_model_tracks("AL142024")
+    assert len(tracks) == 1
+    assert tracks[0].tech_id == "AVNO"
+    assert len(tracks[0].fixes) == 2
+
+    # 3. IDW wind field coarsens step on wide bboxes so cell count stays bounded
+    step = _choose_idw_step(-130.0, 10.0, -60.0, 55.0)
+    nlat = int((55.0 - 10.0) / step) + 1
+    nlon = int((-60.0 - (-130.0)) / step) + 1
+    assert nlat * nlon <= MAX_IDW_CELLS
+
+    # 4. NWS station cache strips bulky GeoJSON metadata to compact (coords, id, name)
+    _NWS_STATE_CACHE.clear()
+    fake_page = {
+        "features": [
+            {
+                "id": "https://api.weather.gov/stations/KMIA",
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [-80.29, 25.79]},
+                "properties": {
+                    "@id": "https://api.weather.gov/stations/KMIA",
+                    "stationIdentifier": "KMIA",
+                    "name": "Miami International Airport",
+                    "forecast": "https://api.weather.gov/zones/forecast/FLZ173",
+                    "county": "https://api.weather.gov/zones/county/FLC086",
+                },
+            }
+        ]
+    }
+    with patch("app.exposure.marine_obs._nws_get", return_value=fake_page):
+        stations = _nws_stations_for_state("FL")
+    assert len(stations) == 1
+    assert set(stations[0]["properties"].keys()) == {"stationIdentifier", "name"}
+    assert "forecast" not in stations[0]["properties"]

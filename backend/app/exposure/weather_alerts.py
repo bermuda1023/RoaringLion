@@ -10,9 +10,12 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
+from app.exposure.ttl_cache import read_bounded
+
 NWS_USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 NWS_ALERTS_URL = "https://api.weather.gov/alerts/active"
 FETCH_TIMEOUT_S = 15
+MAX_ALERTS_BYTES = 4 * 1024 * 1024
 
 
 class AlertFeedUnavailable(RuntimeError):
@@ -86,7 +89,7 @@ def fetch_active_alerts(
     )
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:
-            data = json.loads(r.read().decode("utf-8"))
+            data = json.loads(read_bounded(r, MAX_ALERTS_BYTES).decode("utf-8"))
     except Exception as exc:
         raise AlertFeedUnavailable(str(exc)) from exc
 

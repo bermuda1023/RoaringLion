@@ -6,6 +6,7 @@ Ported from ExposureEclipse (`backend/app/services/atcf_adecks.py`).
 from __future__ import annotations
 
 import gzip
+import io
 import re
 import urllib.request
 from collections import defaultdict
@@ -13,13 +14,18 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Iterable
 
-from app.exposure.ttl_cache import TtlCache
+from app.exposure.ttl_cache import TtlCache, read_bounded
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 ADECK_URL_TEMPLATE = "https://ftp.nhc.noaa.gov/atcf/aid_public/a{basin}{cy:02d}{year}.dat.gz"
 FETCH_TIMEOUT_S = 20
 MAX_CYCLE_LAG_HOURS = 24
-_ADECK_CACHE: TtlCache[tuple[str, int, int], bytes] = TtlCache(ttl_s=300, maxsize=24)
+MAX_ADECK_DOWNLOAD_BYTES = 8 * 1024 * 1024
+MAX_ADECK_CACHE_BYTES = 4 * 1024 * 1024
+MAX_ADECK_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+# Store compressed .dat.gz payloads (up to 4 entries x 4 MB = <=16 MB) instead
+# of decompressed ASCII (which can exceed 40 MB per major hurricane).
+_ADECK_CACHE: TtlCache[tuple[str, int, int], bytes] = TtlCache(ttl_s=300, maxsize=4)
 
 MODEL_FAMILY: dict[str, str] = {
     "OFCL": "official", "OFCI": "official", "CARQ": "analysis",
@@ -124,16 +130,30 @@ def _download_adeck(basin: str, cy: int, year: int, *, refresh: bool = False) ->
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-            payload = resp.read()
+            payload = read_bounded(resp, MAX_ADECK_DOWNLOAD_BYTES)
     except Exception:
         return None
-    try:
-        data = gzip.decompress(payload)
-    except OSError:
-        data = payload
-    if data:
-        _ADECK_CACHE.set(key, data)
-    return data
+    if payload and len(payload) <= MAX_ADECK_CACHE_BYTES:
+        _ADECK_CACHE.set(key, payload)
+    return payload or None
+
+
+def _iter_raw_lines(payload: bytes) -> Iterable[str]:
+    """Stream ASCII lines from gzipped or plain ATCF payload without full-file expansion."""
+    if payload[:2] == b"\x1f\x8b":
+        total = 0
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(payload)) as gz:
+                for raw_line in gz:
+                    total += len(raw_line)
+                    if total > MAX_ADECK_DECOMPRESSED_BYTES:
+                        break
+                    yield raw_line.decode("ascii", errors="replace").strip()
+            return
+        except OSError:
+            pass
+    for raw_line in io.BytesIO(payload[:MAX_ADECK_DECOMPRESSED_BYTES]):
+        yield raw_line.decode("ascii", errors="replace").strip()
 
 
 def _parse_lat(raw: str) -> float | None:
@@ -171,7 +191,7 @@ def _parse_int(raw: str) -> int | None:
 
 
 def _parse_lines(payload: bytes) -> Iterable[dict]:
-    for raw in payload.decode("ascii", errors="replace").splitlines():
+    for raw in _iter_raw_lines(payload):
         if not raw or raw.startswith("#"):
             continue
         parts = [p.strip() for p in raw.split(",")]
@@ -256,6 +276,42 @@ def _select_rows(rows: list[dict], init_cycle: str | None) -> list[dict]:
     return [r for r in rows if best.get(r["tech"]) == r["init"]]
 
 
+def _select_best_cycles(payload: bytes, init_cycle: str | None) -> tuple[str | None, dict[str, str]]:
+    """Two-pass cycle discovery without materializing hundreds of thousands of row dicts."""
+    if init_cycle is not None:
+        return init_cycle, {}
+    newest_s = ""
+    tech_cycles: dict[str, set[str]] = defaultdict(set)
+    for raw in _iter_raw_lines(payload):
+        if not raw or raw.startswith("#"):
+            continue
+        parts = raw.split(",", 6)
+        if len(parts) < 6:
+            continue
+        ic = parts[2].strip()
+        if len(ic) != 10 or not ic.isdigit():
+            continue
+        tech = parts[4].strip().upper()
+        if not tech or len(tech) > 5:
+            continue
+        if ic > newest_s:
+            newest_s = ic
+        tech_cycles[tech].add(ic)
+    if not newest_s:
+        return None, {}
+    newest = _parse_init(newest_s)
+    if newest is None:
+        return newest_s, {}
+    best: dict[str, str] = {}
+    for tech, cycles in tech_cycles.items():
+        for ic in sorted(cycles, reverse=True):
+            dt = _parse_init(ic)
+            if dt is not None and (newest - dt).total_seconds() <= MAX_CYCLE_LAG_HOURS * 3600:
+                best[tech] = ic
+                break
+    return None, best
+
+
 def fetch_model_tracks(
     atcf_id: str,
     *,
@@ -271,13 +327,19 @@ def fetch_model_tracks(
     payload = _download_adeck(basin, cy, year, refresh=refresh)
     if payload is None:
         return []
-    rows = list(_parse_lines(payload))
-    if not rows:
+
+    exact_cycle, best_by_tech = _select_best_cycles(payload, init_cycle)
+    if exact_cycle is None and not best_by_tech:
         return []
-    rows = _select_rows(rows, init_cycle)
 
     seen: dict[tuple[str, int], ModelFix] = {}
-    for r in rows:
+    init_by_tech: dict[str, str] = {}
+    for r in _parse_lines(payload):
+        if exact_cycle is not None:
+            if r["init"] != exact_cycle:
+                continue
+        elif best_by_tech.get(r["tech"]) != r["init"]:
+            continue
         family = MODEL_FAMILY.get(r["tech"], "other")
         if family == "baseline" and not include_baselines:
             continue
@@ -293,16 +355,14 @@ def fetch_model_tracks(
             wind_kt=r["wind_kt"],
             pressure_mb=r["pressure_mb"],
         )
-
-    by_tech: dict[str, list[ModelFix]] = defaultdict(list)
-    init_by_tech: dict[str, str] = {}
-    for r in rows:
-        key = (r["tech"], r["tau"])
-        if key not in seen:
-            continue
         prev = init_by_tech.get(r["tech"])
         if prev is None or r["init"] > prev:
             init_by_tech[r["tech"]] = r["init"]
+
+    if not seen:
+        return []
+
+    by_tech: dict[str, list[ModelFix]] = defaultdict(list)
     for (tech, _tau), fix in seen.items():
         by_tech[tech].append(fix)
 

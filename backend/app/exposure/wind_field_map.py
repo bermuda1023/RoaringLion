@@ -51,8 +51,8 @@ class WindObs:
 
 MAX_AGE_HOURS = 4.0
 LOCAL_KILL_MEDIAN_KT = 5.0
-LAND_STATION_CAP = 300
-LAND_STATION_WORKERS = 24
+LAND_STATION_CAP = 120
+LAND_STATION_WORKERS = 8
 IDW_POWER = 2.0
 IDW_RADIUS_DEG = 3.0
 IDW_RADIUS_RECON_DEG = 0.8
@@ -60,6 +60,7 @@ NEIGHBOR_RADIUS_DEG = 1.5
 OUTLIER_MAX_DEV_KT = 25.0
 ABS_MAX_WIND_KT = 200.0
 FIXED_STEP_DEG = 0.25
+MAX_IDW_CELLS = 3000
 _FULL_TRUST_DIST_DEG = 0.5
 
 CORE_RADIUS_NM = 200.0
@@ -69,8 +70,21 @@ AGE_TAU_H = 3.0
 EXTRAP_MAX_H = 3.0
 
 _SURFACE_CACHE: TtlCache[tuple[float, float, float, float], list[WindObs]] = TtlCache(
-    ttl_s=45 * 60, maxsize=8,
+    ttl_s=15 * 60, maxsize=4,
 )
+
+
+def _choose_idw_step(west: float, south: float, east: float, north: float) -> float:
+    span_lat = max(north - south, FIXED_STEP_DEG)
+    span_lon = max(east - west, FIXED_STEP_DEG)
+    step = FIXED_STEP_DEG
+    while step < 2.0:
+        nlat = int(span_lat / step) + 1
+        nlon = int(span_lon / step) + 1
+        if nlat * nlon <= MAX_IDW_CELLS:
+            return round(step, 2)
+        step = round(step + FIXED_STEP_DEG, 2)
+    return 2.0
 
 
 def _parse_iso(s: str) -> datetime | None:
@@ -452,8 +466,9 @@ def regrid_with_recon(
         return None
     _SURFACE_CACHE.set(key, base)
     merged = list(base) + list(recon_obs)
-    cells = interpolate_obs(west, south, east, north, merged)
-    return cells, FIXED_STEP_DEG, merged
+    step = _choose_idw_step(west, south, east, north)
+    cells = interpolate_obs(west, south, east, north, merged, step)
+    return cells, step, merged
 
 
 def wind_field_grid(
@@ -490,7 +505,7 @@ def wind_field_grid(
             )
 
     obs = [(la, lo, kt, d, iso, src) for (la, lo, kt, d, iso, src, _sid) in obs_with_meta]
-    step = FIXED_STEP_DEG
+    step = _choose_idw_step(west, south, east, north)
     cleaned = _clean_obs(obs, now)
     if not cleaned:
         remember_surface_obs(west, south, east, north, [])
