@@ -155,6 +155,29 @@ function routeOptimizerPost(url: string, body?: unknown) {
   if (url.startsWith('/api/optimizer/baseline')) {
     return baselineResponse();
   }
+  if (url.startsWith('/api/optimizer/retro-ideas')) {
+    return {
+      asOfDate: null,
+      programmeCount: 4,
+      subjectExpectedLossM: 40,
+      subjectTvar250M: 90,
+      considered: 6,
+      ideas: [
+        {
+          structure: 'AGGREGATE',
+          limitM: 25,
+          attachmentM: 40,
+          lolPct: 12,
+          rolPct: 9,
+          premiumM: 2.25,
+          expectedRecoveryM: 3,
+          expectedProfitM: 0.75,
+          tvar250ReliefM: 4,
+          verdict: 'WORTH_TRYING',
+        },
+      ],
+    };
+  }
   return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null });
 }
 
@@ -458,30 +481,32 @@ describe('PortfolioOptimizer deal status selection', () => {
     );
     await openConfig();
     const off = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean; retroMarketCurves?: unknown };
-    expect(off.suggestRetroFromMarket).toBe(false);
+    expect(off.suggestRetroFromMarket).toBeFalsy();
     expect(off.retroMarketCurves).toBeUndefined();
 
-    fireEvent.click(screen.getByRole('checkbox', { name: /Suggest retro from market curves/ }));
-    const on = (await runAndGetPayload()) as ExplorePayload & {
-      suggestRetroFromMarket?: boolean;
-      includeRetroIlwCandidate?: boolean;
-      includeRetroAggXl?: boolean;
-      includeRetroCatXl?: boolean;
-      retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
-    };
-    expect(on.suggestRetroFromMarket).toBe(true);
-    expect(on.includeRetroIlwCandidate).toBe(false);
-    expect(on.includeRetroAggXl).toBe(true);
-    expect(on.includeRetroCatXl).toBe(true);
+    const stillOff = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean };
+    expect(stillOff.suggestRetroFromMarket).toBeFalsy();
     expect(screen.queryByRole('checkbox', { name: 'Include Candidate Retro FL ILW Hedge' })).toBeNull();
-    expect(on.retroMarketCurves?.[0].structure).toBe('AGGREGATE');
-    expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
-    expect(on.retroMarketCurves?.[1].structure).toBe('OCCURRENCE');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Try hedge ideas on the UNL book/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
+    expect(await screen.findByText('Worth trying')).toBeTruthy();
+    const ideasCall = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
+    const ideasBody = ideasCall?.[1] as {
+      includeRetroAggXl: boolean;
+      includeRetroCatXl: boolean;
+      retroMarketCurves: { structure: string; points: { rolPct: number }[] }[];
+    };
+    expect(ideasBody.includeRetroAggXl).toBe(true);
+    expect(ideasBody.includeRetroCatXl).toBe(true);
+    expect(ideasBody.retroMarketCurves[0].points[0].rolPct).toBe(9);
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'Catastrophe XL' }));
-    const catOff = (await runAndGetPayload()) as ExplorePayload & { includeRetroCatXl?: boolean; includeRetroAggXl?: boolean };
-    expect(catOff.includeRetroAggXl).toBe(true);
-    expect(catOff.includeRetroCatXl).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
+    await waitFor(() => {
+      const again = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
+      expect((again?.[1] as { includeRetroCatXl: boolean }).includeRetroCatXl).toBe(false);
+    });
   });
 
   it('shows the server\'s reason when a run is rejected', async () => {
