@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -74,7 +74,19 @@ class HistoricalLossInput(CamelModel):
     occurrence_datetime: str
     region_peril_key: str
     ground_up_loss: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    override_loss: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     ldf: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)  # Loss development factor (IBNR/development)
+
+
+class YearlyExposureFactorInput(CamelModel):
+    year: int = Field(ge=1900, le=2100)
+    policy_count: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    premium_m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    tiv_m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    custom_factor: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+
+
+ExposureTrendBasis = Literal["NONE", "TIV", "PREMIUM", "POLICY_COUNT", "COMBINED", "CUSTOM"]
 
 
 class BurnCostRequest(CamelModel):
@@ -88,6 +100,9 @@ class BurnCostRequest(CamelModel):
     credibility_weight_burn: float = Field(default=0.30, ge=0, le=1, allow_inf_nan=False)  # Weight on burn vs modelled EL
     modelled_el: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     custom_own_history: list[HistoricalLossInput] | None = None
+    yearly_exposure_factors: list[YearlyExposureFactorInput] | None = None
+    exposure_trend_basis: ExposureTrendBasis = "NONE"
+    trend_reference_year: int | None = Field(default=None, ge=1900, le=2100)
 
     @model_validator(mode="after")
     def _check_years(self):
@@ -104,6 +119,82 @@ class YearlyBurnRow(CamelModel):
     ceded_loss: float
     rip_due: float
     burning_cost_rate_pct: float
+    exposure_factor: float = 1.0
+
+
+def compute_yearly_exposure_multipliers(
+    factors: list[YearlyExposureFactorInput] | None,
+    basis: ExposureTrendBasis,
+    reference_year: int | None = None,
+) -> dict[int, float]:
+    """Compute per-year exposure/on-level multipliers relative to the target/reference year."""
+    if not factors or basis == "NONE":
+        return {}
+
+    by_year: dict[int, YearlyExposureFactorInput] = {f.year: f for f in factors}
+    sorted_years = sorted(by_year.keys())
+
+    if basis == "CUSTOM":
+        return {
+            yr: round(by_year[yr].custom_factor, 6)
+            for yr in sorted_years
+            if by_year[yr].custom_factor is not None and by_year[yr].custom_factor > 0
+        }
+
+    def _metric_val(row: YearlyExposureFactorInput, metric: str) -> float | None:
+        v = getattr(row, metric, None)
+        return float(v) if (v is not None and v > 0) else None
+
+    def _ref_for_metric(metric: str) -> float | None:
+        if reference_year is not None and reference_year in by_year:
+            rv = _metric_val(by_year[reference_year], metric)
+            if rv is not None:
+                return rv
+        for yr in reversed(sorted_years):
+            rv = _metric_val(by_year[yr], metric)
+            if rv is not None:
+                return rv
+        return None
+
+    metric_map = {
+        "TIV": "tiv_m",
+        "PREMIUM": "premium_m",
+        "POLICY_COUNT": "policy_count",
+    }
+
+    if basis in metric_map:
+        attr = metric_map[basis]
+        ref_v = _ref_for_metric(attr)
+        if ref_v is None:
+            return {}
+        out: dict[int, float] = {}
+        for yr in sorted_years:
+            v = _metric_val(by_year[yr], attr)
+            if v is not None:
+                out[yr] = round(ref_v / v, 6)
+        return out
+
+    # COMBINED: custom_factor if provided for the year, else geometric mean of available metric ratios
+    refs = {m: _ref_for_metric(m) for m in ("tiv_m", "premium_m", "policy_count")}
+    out = {}
+    for yr in sorted_years:
+        row = by_year[yr]
+        if row.custom_factor is not None and row.custom_factor > 0:
+            out[yr] = round(row.custom_factor, 6)
+            continue
+        ratios: list[float] = []
+        for m, ref_v in refs.items():
+            if ref_v is None:
+                continue
+            v = _metric_val(row, m)
+            if v is not None:
+                ratios.append(ref_v / v)
+        if ratios:
+            prod = 1.0
+            for r in ratios:
+                prod *= r
+            out[yr] = round(prod ** (1.0 / len(ratios)), 6)
+    return out
 
 
 class BurnCostResponse(CamelModel):
@@ -131,6 +222,11 @@ def evaluate_burning_cost(
 ) -> BurnCostResponse:
     """Run historical events (or programme's own history) year-by-year through current terms with trend/on-level/LDF."""
     target_year = programme.treaty_year
+    exposure_multipliers = compute_yearly_exposure_multipliers(
+        req.yearly_exposure_factors,
+        req.exposure_trend_basis,
+        reference_year=req.trend_reference_year,
+    )
     if req.custom_own_history is not None:
         source_events = [
             {
@@ -139,7 +235,7 @@ def evaluate_burning_cost(
                 "eventName": h.event_name,
                 "date": h.occurrence_datetime,
                 "regionPerilKey": h.region_peril_key,
-                "groundUpLoss": h.ground_up_loss,
+                "groundUpLoss": h.override_loss if h.override_loss is not None else h.ground_up_loss,
                 "ldf": h.ldf,
             }
             for i, h in enumerate(req.custom_own_history)
@@ -161,6 +257,7 @@ def evaluate_burning_cost(
 
     for yr in range(req.start_year, req.end_year + 1):
         evs = by_year[yr]
+        exp_mult = exposure_multipliers.get(yr, 1.0)
         if not evs:
             yearly_rows.append(
                 YearlyBurnRow(
@@ -171,12 +268,18 @@ def evaluate_burning_cost(
                     ceded_loss=0.0,
                     rip_due=0.0,
                     burning_cost_rate_pct=0.0,
+                    exposure_factor=round(exp_mult, 4),
                 )
             )
             ceded_list.append(0.0)
             continue
 
-        trend_mult = ((1.0 + req.annual_severity_trend) ** max(0, target_year - yr)) * req.exposure_growth_factor * req.on_level_factor
+        trend_mult = (
+            ((1.0 + req.annual_severity_trend) ** max(0, target_year - yr))
+            * exp_mult
+            * req.exposure_growth_factor
+            * req.on_level_factor
+        )
         raw_gu = sum(e["groundUpLoss"] for e in evs)
         det_rows = [
             DeterministicLossRow(
@@ -212,6 +315,7 @@ def evaluate_burning_cost(
                 ceded_loss=round(res.total_ceded, 4),
                 rip_due=round(res.total_rip_due, 4),
                 burning_cost_rate_pct=round(bc_rate, 3),
+                exposure_factor=round(exp_mult, 4),
             )
         )
         ceded_list.append(res.total_ceded)

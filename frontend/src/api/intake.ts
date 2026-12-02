@@ -128,6 +128,47 @@ export interface IntakeStatusResponse {
   maxUploadMb: number;
 }
 
+export interface PcsEventRecord {
+  pcsSerial: string;
+  eventName: string;
+  startDate: string;
+  endDate?: string | null;
+  year: number;
+  peril: string;
+  states: string[];
+  regionPerilKey?: string | null;
+  industryLossM?: number | null;
+  aliases: string[];
+}
+
+export interface PcsEventMatch {
+  pcsSerial: string;
+  eventName: string;
+  eventDate: string;
+  year: number;
+  peril: string;
+  states: string[];
+  regionPerilKey?: string | null;
+  industryLossM?: number | null;
+  confidence: number;
+  matchMethod: 'AI' | 'DETERMINISTIC' | 'MANUAL';
+  rationale: string;
+  confirmed: boolean;
+}
+
+export type ExposureTrendBasis = 'NONE' | 'TIV' | 'PREMIUM' | 'POLICY_COUNT' | 'COMBINED' | 'CUSTOM';
+
+export interface YearlyExposureFactor {
+  year: number;
+  policyCount?: number | null;
+  premiumM?: number | null;
+  tivM?: number | null;
+  customFactor?: number | null;
+  currency?: string;
+  sourceFilename?: string;
+  confidence?: number;
+}
+
 export interface ExtractedClaimRow {
   occurrenceDate?: string | null;
   year?: number | null;
@@ -141,6 +182,7 @@ export interface ExtractedClaimRow {
   sourceDraftId?: string | null;
   sourceFilename: string;
   confidence: number;
+  pcsMatch?: PcsEventMatch | null;
 }
 
 export interface DocumentClaimExtractStatus {
@@ -149,6 +191,7 @@ export interface DocumentClaimExtractStatus {
   fileType: string;
   status: 'EXTRACTED' | 'NO_CLAIMS_FOUND' | 'FAILED';
   claimsCount: number;
+  exposureRowsCount?: number;
   error?: string | null;
   warnings: string[];
 }
@@ -158,8 +201,15 @@ export interface IntakeClaimsPullResponse {
   cedentName?: string | null;
   documentsScanned: number;
   claims: ExtractedClaimRow[];
+  exposureHistory?: YearlyExposureFactor[];
   documents: DocumentClaimExtractStatus[];
   errors: string[];
+}
+
+export interface PcsMatchResponse {
+  matches: (PcsEventMatch | null)[];
+  provider: 'OPENAI' | 'ANTHROPIC' | 'DETERMINISTIC';
+  catalogSize: number;
 }
 
 async function putJson<T>(path: string, body: unknown): Promise<T> {
@@ -255,4 +305,27 @@ export const intakeApi = {
     }
     return res.json() as Promise<IntakeClaimsPullResponse>;
   },
+
+  listPcsEvents: async (params?: { year?: number; peril?: string; q?: string }): Promise<PcsEventRecord[]> => {
+    const qs = new URLSearchParams();
+    if (params?.year != null) qs.set('year', String(params.year));
+    if (params?.peril) qs.set('peril', params.peril);
+    if (params?.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const data = await fetchJson<{ events?: PcsEventRecord[] } | PcsEventRecord[]>(`/api/pcs/events${suffix}`);
+    if (Array.isArray(data)) return data;
+    return Array.isArray(data?.events) ? data.events : [];
+  },
+
+  matchPcsEvents: (
+    rows: Array<{
+      occurrenceDate?: string | null;
+      year?: number | null;
+      description: string;
+      perilCause?: string | null;
+      regionPerilKey?: string | null;
+      amountM?: number | null;
+    }>,
+    useAi = true,
+  ) => postJson<PcsMatchResponse>('/api/pcs/match', { rows, useAi }),
 };

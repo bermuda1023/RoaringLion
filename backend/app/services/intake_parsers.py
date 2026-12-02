@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+import logging
 import os
 import re
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -22,8 +27,11 @@ from app.models.intake import (
     IntakeFileKind,
     IntakeLayerDraft,
     IntakeLossHistoryRow,
+    YearlyExposureFactor,
 )
 from app.models.phase1 import EltRowInput
+
+logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_MB = int(os.getenv("ROARING_LION_INTAKE_MAX_MB", "25"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
@@ -527,6 +535,7 @@ def _extract_from_text_blob(
     preset_kv: dict[str, str] | None = None,
     preset_layers: list[IntakeLayerDraft] | None = None,
     preset_losses: list[IntakeLossHistoryRow] | None = None,
+    preset_exposures: list[YearlyExposureFactor] | None = None,
 ) -> tuple[IntakeExtractedData, float]:
     kv = {k.lower(): v for k, v in (preset_kv or {}).items()}
     combined = f"{hint_subject}\n{text}" if hint_subject else text
@@ -630,6 +639,11 @@ def _extract_from_text_blob(
         loss_history = _extract_loss_history_from_text(combined, default_currency=currency)
     field_conf["lossHistory"] = 0.85 if loss_history else 0.50
 
+    # Yearly exposure history (Policy Count, Premium, TIV)
+    exposure_history = list(preset_exposures or [])
+    if not exposure_history:
+        exposure_history = _extract_exposure_from_text_lines(text, filename=filename, default_currency=currency)
+
     weights = {
         "cedentName": 0.25,
         "programmeName": 0.15,
@@ -653,6 +667,7 @@ def _extract_from_text_blob(
         perils=perils,
         layers=layers,
         loss_history=loss_history,
+        exposure_history=exposure_history,
         field_confidence=field_conf,
         warnings=warnings,
         raw_excerpt=text[:400].strip(),
@@ -689,6 +704,7 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
     kv: dict[str, str] = {}
     layers: list[IntakeLayerDraft] = []
     losses: list[IntakeLossHistoryRow] = []
+    exposures: list[YearlyExposureFactor] = []
     text_lines: list[str] = []
     total_chars = 0
 
@@ -697,11 +713,13 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
             ws = wb[sheet_name]
             layer_headers: dict[str, int] | None = None
             loss_headers: dict[str, int] | None = None
+            sheet_rows: list[list[Any]] = []
 
             for row_idx, row in enumerate(ws.iter_rows(max_row=MAX_EXCEL_ROWS_PER_SHEET, max_col=MAX_EXCEL_COLS, values_only=True)):
                 if row is None:
                     continue
                 vals = [v for v in row]
+                sheet_rows.append(vals)
                 non_empty = [v for v in vals if v is not None and str(v).strip() != ""]
                 if not non_empty:
                     layer_headers = None
@@ -817,6 +835,13 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                                 region_peril_key=rp_val,
                             )
                         )
+            exposures.extend(
+                _extract_exposure_from_tabular_rows(
+                    sheet_rows,
+                    filename=filename,
+                    default_currency=(kv.get("currency") or "USD").upper(),
+                )
+            )
     finally:
         wb.close()
 
@@ -828,6 +853,7 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
         preset_kv=kv,
         preset_layers=layers,
         preset_losses=losses,
+        preset_exposures=_merge_yearly_exposures(exposures),
     )
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.EXCEL,
@@ -1011,8 +1037,10 @@ def _parse_claim_date_value(raw: Any) -> tuple[str | None, int | None]:
 
 
 def _header_amount_scale(header_text: str) -> str:
-    """Detect whether a column header expresses amounts in millions, thousands, or raw currency."""
+    """Detect whether a column header expresses amounts in billions, millions, thousands, or raw currency."""
     h = header_text.lower()
+    if re.search(r"(?:^|[\s_($])(?:b|bn|bil|bill|billion|billions)(?:$|[\s_)])|\(\$?b\)", h):
+        return "B"
     if re.search(r"(?:^|[\s_($])(?:m|mm|mn|mil|mill|million|millions)(?:$|[\s_)])|\(\$?m\)", h):
         return "M"
     if re.search(r"(?:^|[\s_($])(?:k|000s|thousands?)(?:$|[\s_)])|\(\$?k\)", h):
@@ -1023,11 +1051,11 @@ def _header_amount_scale(header_text: str) -> str:
 
 
 def _parse_claim_amount_m(raw: Any, *, header_scale: str = "AUTO") -> float | None:
-    """Parse a claim amount into $M.
+    """Parse a claim or monetary amount into $M.
 
     Bare dollar figures are treated as dollars (divided by 1,000,000), never inflated
-    into millions. A value is only treated as already in millions when the header
-    or cell explicitly specifies millions (or thousands for K).
+    into millions. A value is only treated as already in millions/billions when the header
+    or cell explicitly specifies millions/billions (or thousands for K).
     """
     if raw is None:
         return None
@@ -1037,6 +1065,8 @@ def _parse_claim_amount_m(raw: Any, *, header_scale: str = "AUTO") -> float | No
         v = float(raw)
         if not (v == v) or v <= 0:
             return None
+        if header_scale == "B":
+            return round(v * 1_000.0, 6)
         if header_scale == "M":
             return round(v, 6)
         if header_scale == "K":
@@ -1067,6 +1097,8 @@ def _parse_claim_amount_m(raw: Any, *, header_scale: str = "AUTO") -> float | No
         return round(num, 6)
     if unit in ("k", "thousand"):
         return round(num / 1_000.0, 6)
+    if header_scale == "B":
+        return round(num * 1_000.0, 6)
     if header_scale == "M":
         return round(num, 6)
     if header_scale == "K":
@@ -1153,6 +1185,12 @@ def _extract_claims_from_tabular_rows(
         has_limit = any(c in {"limit", "limit_m", "layer_limit"} for c in norm_cells)
         has_att = any(c in {"attachment", "attachment_m", "retention", "excess_of"} for c in norm_cells)
         if has_limit and has_att:
+            in_layer_table = True
+            col_roles = None
+            continue
+
+        # Skip yearly exposure / trending tables (year + tiv/policy_count/premium without a claim loss column)
+        if _is_exposure_header_row(vals):
             in_layer_table = True
             col_roles = None
             continue
@@ -1336,26 +1374,49 @@ def _extract_claims_from_text_lines(
     )
     claim_no_pat = re.compile(r"\b((?:CLM|CLAIM|CAT|PCS)[-#:\s]*[A-Z0-9-]{2,20})\b", re.I)
 
+    exposure_summary_re = re.compile(
+        r"\b(?:tiv|total\s+insured\s+value|policy\s+count|policies\s+in\s+force|written\s+premium|earned\s+premium|gwp|premium\s+paid)\b",
+        re.I,
+    )
+    claim_signal_re = re.compile(
+        r"\b(?:loss|losses|incurred|claims?|ground[\s-]*up|gu\s+loss|loss\s+paid|paid\s+loss|indemnity|damage)\b",
+        re.I,
+    )
+    labeled_loss_amount_re = re.compile(
+        r"\b(?:loss(?:\s+paid)?|incurred(?:\s+loss)?|paid\s+loss|ground[\s-]*up(?:\s+loss)?|claim(?:\s+amount)?|indemnity|damage)\s*[:=\-]?\s*"
+        r"((?:USD|EUR|GBP|\$|€|£)\s*\d[\d,]*(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?|\d+(?:\.\d+)?\s*(?:m|mm|mn|million|k|thousand)\b)",
+        re.I,
+    )
+
     narrative_claims: list[ExtractedClaimRow] = []
     for ln in lines:
         if _TOTAL_ROW_RE.match(ln):
             continue
-        if re.search(r"\b(?:xs|x/s|excess\s+of|inception|expiry|expiration|attachment|deposit\s+premium|rol|signed\s+line)\b", ln, re.I):
+        if re.search(
+            r"\b(?:xs|x/s|excess\s+of|inception|expiry|expiration|attachment|deposit\s+premium|rol|signed\s+line)\b",
+            ln,
+            re.I,
+        ):
+            continue
+        # Only skip exposure-summary lines when they do NOT also carry a claim/loss/event signal
+        if exposure_summary_re.search(ln) and not claim_signal_re.search(ln):
             continue
 
         dm = date_pat.search(ln)
-        am = amount_pat.search(ln)
+        lm = labeled_loss_amount_re.search(ln)
+        am = lm if lm else amount_pat.search(ln)
         if not dm or not am:
             continue
 
+        raw_amt_token = lm.group(1) if lm else am.group(0)
         occ_date, yr = _parse_claim_date_value(dm.group(0))
-        amt_m = _parse_claim_amount_m(am.group(0))
+        amt_m = _parse_claim_amount_m(raw_amt_token)
         if not occ_date or not amt_m or amt_m <= 0:
             continue
 
         # Remove matched date & amount tokens to isolate description
         remainder = ln[: dm.start()] + " " + ln[dm.end() :]
-        remainder = remainder.replace(am.group(0), " ")
+        remainder = remainder.replace(raw_amt_token, " ")
         cm = claim_no_pat.search(remainder)
         claim_no = cm.group(1).strip() if cm else None
         if cm:
@@ -1405,20 +1466,544 @@ def _extract_claims_from_text_lines(
     return combined
 
 
-def extract_claims_from_bytes(
+# ─────────────────────────────────────────────────────────────────────────────
+# Historical Yearly Exposure Extraction (Policy Count, Premium, TIV)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_EXP_YEAR_HEADERS = {
+    "year", "yr", "calendar_year", "uw_year", "underwriting_year", "policy_year",
+    "accident_year", "ay", "py", "uy", "exposure_year", "treaty_year",
+}
+_EXP_POLICY_HEADERS = {
+    "policy_count", "policies", "num_policies", "no_of_policies", "number_of_policies",
+    "policies_in_force", "pif", "risk_count", "risks", "policy_cnt", "pol_count",
+    "in_force_policies", "policy_counts", "count_of_policies",
+}
+_EXP_PREMIUM_HEADERS = {
+    "premium", "gross_premium", "written_premium", "gross_written_premium", "gwp",
+    "earned_premium", "ep", "subject_premium", "in_force_premium", "direct_written_premium",
+    "dwp", "premium_m", "premium_k", "premium_b", "premium_usd", "written_premium_m",
+    "earned_premium_m", "subject_premium_m", "gwp_m", "ep_m", "on_level_premium",
+}
+_EXP_TIV_HEADERS = {
+    "tiv", "total_insured_value", "insured_value", "total_exposure", "exposure",
+    "sum_insured", "tsi", "total_sum_insured", "tiv_m", "tiv_b", "tiv_k", "tiv_usd",
+    "insured_values", "exposure_m", "exposure_b", "total_tiv",
+}
+
+
+def _match_exposure_header_role(raw_header: str) -> str | None:
+    norm = _norm_col(raw_header)
+    if not norm:
+        return None
+    if norm in _EXP_YEAR_HEADERS:
+        return "year"
+    if norm in _EXP_POLICY_HEADERS or any(
+        tok in norm for tok in ("policy_count", "policies_in_force", "risk_count", "no_of_policies", "num_policies")
+    ):
+        return "policy_count"
+    if norm in _EXP_PREMIUM_HEADERS or (
+        "premium" in norm and "deposit" not in norm and "rol" not in norm and "rate" not in norm
+    ):
+        return "premium"
+    if norm in _EXP_TIV_HEADERS or any(
+        tok in norm for tok in ("total_insured", "insured_value", "sum_insured", "tiv")
+    ):
+        return "tiv"
+    return None
+
+
+_EXPLICIT_CLAIM_TABLE_HEADERS = {
+    "claim_no", "claim_number", "claim_id", "claim_ref", "claim_status", "claim_date",
+    "claim_description", "claim_desc", "loss_date", "date_of_loss", "dol",
+    "occurrence_date", "occ_date", "event_date", "event_name", "cat_event",
+    "catastrophe", "loss_description", "loss_desc", "cause_of_loss", "peril_cause",
+}
+
+
+def _has_claim_table_headers(vals: list[Any]) -> bool:
+    """True if a header row contains a loss-amount header or explicit claim/loss-run headers (not generic state/notes/name/id)."""
+    for cell in vals:
+        if cell is None:
+            continue
+        cs = str(cell).strip()
+        if not cs or len(cs) > 60:
+            continue
+        if _match_header_role(cs) == "amount":
+            return True
+        norm = _norm_col(cs)
+        if norm in _EXPLICIT_CLAIM_TABLE_HEADERS or any(
+            tok in norm for tok in ("claim_no", "claim_id", "claim_num", "loss_date", "date_of_loss", "event_name", "cause_of_loss")
+        ):
+            return True
+    return False
+
+
+def _is_exposure_header_row(vals: list[Any]) -> bool:
+    """True if a row looks like a yearly exposure/trending table header (not a claims table)."""
+    if _has_claim_table_headers(vals):
+        return False
+    exp_roles: set[str] = set()
+    year_cols = 0
+    for cell in vals:
+        if cell is None:
+            continue
+        cs = str(cell).strip()
+        if not cs or len(cs) > 60:
+            continue
+        er = _match_exposure_header_role(cs)
+        if er:
+            exp_roles.add(er)
+        if re.fullmatch(r"(19\d{2}|20\d{2})", cs):
+            year_cols += 1
+    if "year" in exp_roles and bool(exp_roles & {"policy_count", "premium", "tiv"}):
+        return True
+    if year_cols >= 3:
+        return True
+    return False
+
+
+def _parse_policy_count(raw: Any) -> float | None:
+    """Parse a policy count as a plain number (supports optional K/M suffix, never divides bare counts by 1e6)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        return round(v, 2) if (v == v and v > 0) else None
+    s = str(raw).strip().replace(",", "")
+    if not s or s.endswith("%"):
+        return None
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([km])?$", s, re.I)
+    if not m:
+        return None
+    num = float(m.group(1))
+    if num <= 0:
+        return None
+    unit = (m.group(2) or "").lower()
+    if unit == "m":
+        return round(num * 1_000_000.0, 2)
+    if unit == "k":
+        return round(num * 1_000.0, 2)
+    return round(num, 2)
+
+
+def _parse_year_cell(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.year if 1950 <= raw.year <= 2099 else None
+    if isinstance(raw, date):
+        return raw.year if 1950 <= raw.year <= 2099 else None
+    if isinstance(raw, (int, float)):
+        iv = int(raw)
+        if 1950 <= iv <= 2099 and abs(float(raw) - iv) < 1e-6:
+            return iv
+        return None
+    s = str(raw).strip()
+    m = re.fullmatch(r"(?:FY|UY|PY|AY)?\s*(19\d{2}|20\d{2})", s, re.I)
+    if m:
+        return int(m.group(1))
+    iso_m = re.match(r"^(19\d{2}|20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$", s)
+    if iso_m:
+        y, mo, d = int(iso_m.group(1)), int(iso_m.group(2)), int(iso_m.group(3))
+        if 1950 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= 31:
+            return y
+    return None
+
+
+def _merge_yearly_exposures(rows: list[YearlyExposureFactor]) -> list[YearlyExposureFactor]:
+    """Merge exposure rows by calendar year, preserving non-null metrics across tables/sheets."""
+    by_year: dict[int, YearlyExposureFactor] = {}
+    for r in rows:
+        existing = by_year.get(r.year)
+        if existing is None:
+            by_year[r.year] = r
+        else:
+            by_year[r.year] = existing.model_copy(
+                update={
+                    "policy_count": existing.policy_count if existing.policy_count is not None else r.policy_count,
+                    "premium_m": existing.premium_m if existing.premium_m is not None else r.premium_m,
+                    "tiv_m": existing.tiv_m if existing.tiv_m is not None else r.tiv_m,
+                    "custom_factor": existing.custom_factor if existing.custom_factor is not None else r.custom_factor,
+                    "confidence": max(existing.confidence, r.confidence),
+                }
+            )
+    return [by_year[y] for y in sorted(by_year.keys())]
+
+
+def _extract_exposure_from_tabular_rows(
+    rows: list[list[Any]],
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> list[YearlyExposureFactor]:
+    """Extract yearly Policy Count, Premium ($M), and TIV ($M) from vertical or transposed tables."""
+    extracted: list[YearlyExposureFactor] = []
+
+    # Mode A: Vertical table (one row per year)
+    col_roles: dict[str, int] | None = None
+    col_scales: dict[str, str] = {}
+
+    # Mode B: Transposed table (years across header columns, metrics in rows)
+    transposed_years: dict[int, int] | None = None  # col_idx -> year
+    transposed_acc: dict[int, dict[str, Any]] = {}
+
+    def _flush_transposed() -> None:
+        nonlocal transposed_years, transposed_acc
+        for yr, vals_map in transposed_acc.items():
+            if any(vals_map.get(k) is not None for k in ("policy_count", "premium_m", "tiv_m")):
+                extracted.append(
+                    YearlyExposureFactor(
+                        year=yr,
+                        policy_count=vals_map.get("policy_count"),
+                        premium_m=vals_map.get("premium_m"),
+                        tiv_m=vals_map.get("tiv_m"),
+                        currency=default_currency,
+                        source_filename=filename,
+                        confidence=0.88,
+                    )
+                )
+        transposed_years = None
+        transposed_acc = {}
+
+    for vals in rows:
+        non_empty = [v for v in vals if v is not None and str(v).strip() != ""]
+        if not non_empty:
+            col_roles = None
+            col_scales = {}
+            if transposed_years is not None:
+                _flush_transposed()
+            continue
+
+        first_text = str(non_empty[0]).strip()
+        if _TOTAL_ROW_RE.match(first_text):
+            continue
+
+        # Check transposed header (3+ year columns in one row)
+        yr_cols: dict[int, int] = {}
+        for idx, cell in enumerate(vals):
+            y = _parse_year_cell(cell)
+            if y is not None:
+                yr_cols[idx] = y
+        if len(yr_cols) >= 3:
+            if transposed_years is not None:
+                _flush_transposed()
+            transposed_years = yr_cols
+            transposed_acc = {y: {} for y in yr_cols.values()}
+            col_roles = None
+            continue
+
+        # Never treat a claims/loss-run header as a portfolio-level yearly exposure table
+        if _has_claim_table_headers(vals):
+            if transposed_years is not None:
+                _flush_transposed()
+            col_roles = None
+            col_scales = {}
+            continue
+
+        # Check vertical exposure table header
+        cand_roles: dict[str, int] = {}
+        cand_scales: dict[str, str] = {}
+        for idx, cell in enumerate(vals):
+            if cell is None:
+                continue
+            cs = str(cell).strip()
+            if not cs or len(cs) > 60:
+                continue
+            role = _match_exposure_header_role(cs)
+            if role and role not in cand_roles:
+                cand_roles[role] = idx
+                if role in ("premium", "tiv"):
+                    cand_scales[role] = _header_amount_scale(cs)
+        if "year" in cand_roles and bool(set(cand_roles.keys()) & {"policy_count", "premium", "tiv"}):
+            if transposed_years is not None:
+                _flush_transposed()
+            col_roles = cand_roles
+            col_scales = cand_scales
+            continue
+
+        # Consume transposed metric row
+        if transposed_years is not None:
+            metric_cell = str(vals[0] or "").strip() if vals else ""
+            metric_role = _match_exposure_header_role(metric_cell)
+            if metric_role in ("policy_count", "premium", "tiv"):
+                scale = _header_amount_scale(metric_cell)
+                for col_i, yr in transposed_years.items():
+                    if col_i >= len(vals):
+                        continue
+                    cell_val = vals[col_i]
+                    if metric_role == "policy_count":
+                        pc = _parse_policy_count(cell_val)
+                        if pc is not None:
+                            transposed_acc[yr]["policy_count"] = pc
+                    elif metric_role == "premium":
+                        pm = _parse_claim_amount_m(cell_val, header_scale=scale)
+                        if pm is not None:
+                            transposed_acc[yr]["premium_m"] = pm
+                    elif metric_role == "tiv":
+                        tm = _parse_claim_amount_m(cell_val, header_scale=scale)
+                        if tm is not None:
+                            transposed_acc[yr]["tiv_m"] = tm
+            continue
+
+        # Consume vertical exposure row
+        if col_roles is not None:
+            yr_idx = col_roles["year"]
+            yr = _parse_year_cell(vals[yr_idx]) if yr_idx < len(vals) else None
+            if yr is None:
+                continue
+            pc = (
+                _parse_policy_count(vals[col_roles["policy_count"]])
+                if "policy_count" in col_roles and col_roles["policy_count"] < len(vals)
+                else None
+            )
+            pm = (
+                _parse_claim_amount_m(vals[col_roles["premium"]], header_scale=col_scales.get("premium", "AUTO"))
+                if "premium" in col_roles and col_roles["premium"] < len(vals)
+                else None
+            )
+            tm = (
+                _parse_claim_amount_m(vals[col_roles["tiv"]], header_scale=col_scales.get("tiv", "AUTO"))
+                if "tiv" in col_roles and col_roles["tiv"] < len(vals)
+                else None
+            )
+            if pc is not None or pm is not None or tm is not None:
+                extracted.append(
+                    YearlyExposureFactor(
+                        year=yr,
+                        policy_count=pc,
+                        premium_m=pm,
+                        tiv_m=tm,
+                        currency=default_currency,
+                        source_filename=filename,
+                        confidence=0.90,
+                    )
+                )
+
+    if transposed_years is not None:
+        _flush_transposed()
+
+    return _merge_yearly_exposures(extracted)
+
+
+def _extract_exposure_from_text_lines(
+    text: str,
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> list[YearlyExposureFactor]:
+    """Extract yearly exposure tables (Policy Count, Premium, TIV) from PDF or plain-text documents."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    delimited_rows: list[list[Any]] = []
+    for ln in lines:
+        if "|" in ln:
+            parts = [p.strip() for p in ln.strip("|").split("|")]
+            if len(parts) >= 2:
+                delimited_rows.append(parts)
+                continue
+        if "\t" in ln:
+            parts = [p.strip() for p in ln.split("\t")]
+            if len(parts) >= 2:
+                delimited_rows.append(parts)
+                continue
+        parts = [p.strip() for p in re.split(r"\s{2,}", ln) if p.strip()]
+        if len(parts) >= 2:
+            delimited_rows.append(parts)
+
+    table_rows = (
+        _extract_exposure_from_tabular_rows(delimited_rows, filename=filename, default_currency=default_currency)
+        if delimited_rows
+        else []
+    )
+    if table_rows:
+        return table_rows
+
+    # Inline narrative fallback: e.g. "2022: Policies 45,200, Premium $112.5M, TIV $18.4B"
+    inline_rows: list[YearlyExposureFactor] = []
+    for ln in lines:
+        ym = re.search(r"\b(19\d{2}|20\d{2})\b", ln)
+        if not ym:
+            continue
+        yr = int(ym.group(1))
+        pc_m = re.search(r"(?:polic(?:y|ies)(?:\s+count|\s+in\s+force)?|pif|risks?)\s*[:=]?\s*([\d,]+(?:\.\d+)?\s*[km]?)\b", ln, re.I)
+        pr_m = re.search(r"(?:(?:gross\s+|written\s+|earned\s+|subject\s+)?premium|gwp)\s*[:=]?\s*((?:USD|EUR|GBP|\$|€|£)?\s*[\d,]+(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?)\b", ln, re.I)
+        tv_m = re.search(r"(?:tiv|total\s+insured\s+value|insured\s+value|sum\s+insured)\s*[:=]?\s*((?:USD|EUR|GBP|\$|€|£)?\s*[\d,]+(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?)\b", ln, re.I)
+        pc = _parse_policy_count(pc_m.group(1)) if pc_m else None
+        pm = _parse_claim_amount_m(pr_m.group(1)) if pr_m else None
+        tm = _parse_claim_amount_m(tv_m.group(1)) if tv_m else None
+        if pc is not None or pm is not None or tm is not None:
+            inline_rows.append(
+                YearlyExposureFactor(
+                    year=yr,
+                    policy_count=pc,
+                    premium_m=pm,
+                    tiv_m=tm,
+                    currency=default_currency,
+                    source_filename=filename,
+                    confidence=0.80,
+                )
+            )
+    return _merge_yearly_exposures(inline_rows)
+
+
+EXPOSURE_AI_RATE_LIMIT_MAX_CALLS = int(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_LIMIT", "10"))
+EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC = float(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_WINDOW_SEC", "60"))
+EXPOSURE_AI_MAX_SNIPPET_CHARS = 8_000
+EXPOSURE_AI_TIMEOUT_SEC = 8.0
+
+_exposure_ai_rate_lock = threading.Lock()
+_exposure_ai_call_timestamps: deque[float] = deque()
+
+
+def reset_exposure_ai_rate_limit() -> None:
+    """Clear the in-memory exposure AI rate-limit window (intended for tests)."""
+    with _exposure_ai_rate_lock:
+        _exposure_ai_call_timestamps.clear()
+
+
+def _consume_exposure_ai_rate_limit_slot(
+    *,
+    max_calls: int | None = None,
+    window_sec: float | None = None,
+) -> bool:
+    """Return True and record a slot if an exposure AI call is permitted within the sliding window."""
+    limit = EXPOSURE_AI_RATE_LIMIT_MAX_CALLS if max_calls is None else max_calls
+    window = EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC if window_sec is None else window_sec
+    if limit <= 0:
+        return False
+    now = time.monotonic()
+    cutoff = now - max(0.0, window)
+    with _exposure_ai_rate_lock:
+        while _exposure_ai_call_timestamps and _exposure_ai_call_timestamps[0] <= cutoff:
+            _exposure_ai_call_timestamps.popleft()
+        if len(_exposure_ai_call_timestamps) >= limit:
+            return False
+        _exposure_ai_call_timestamps.append(now)
+        return True
+
+
+def _extract_exposure_with_ai(
+    text: str,
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> list[YearlyExposureFactor]:
+    """Optional AI-assisted yearly exposure extractor when OPENAI_API_KEY or ANTHROPIC_API_KEY is configured."""
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    if not openai_key and not anthropic_key:
+        return []
+    if not re.search(r"\b(?:tiv|total\s+insured|policy\s+count|policies|premium|gwp|exposure)\b", text, re.I):
+        return []
+    if not _consume_exposure_ai_rate_limit_slot():
+        logger.warning("Exposure AI extraction rate limit reached for '%s'; falling back to heuristic-only.", filename)
+        return []
+
+    import httpx
+
+    snippet = text[:EXPOSURE_AI_MAX_SNIPPET_CHARS]
+    system_prompt = (
+        "Extract historical yearly exposure metrics (calendar year, policyCount, premiumM in $ millions, tivM in $ millions) "
+        "from the reinsurance submission text. Convert raw dollars to $ millions (divide by 1,000,000) and billions to $ millions "
+        "(multiply by 1,000). Return strict JSON: "
+        "{\"exposureHistory\": [{\"year\": 2022, \"policyCount\": 45000, \"premiumM\": 110.5, \"tivM\": 18400.0}]}. "
+        "Return an empty list if no yearly exposure history is present."
+    )
+    try:
+        parsed_rows: list[Any] = []
+        if openai_key:
+            model = os.getenv("ROARING_LION_AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+            base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+            resp = httpx.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": snippet},
+                    ],
+                },
+                timeout=EXPOSURE_AI_TIMEOUT_SEC,
+            )
+            resp.raise_for_status()
+            payload = json.loads(resp.json()["choices"][0]["message"]["content"])
+            parsed_rows = payload.get("exposureHistory", []) if isinstance(payload, dict) else []
+        elif anthropic_key:
+            model = os.getenv("ROARING_LION_ANTHROPIC_MODEL", "claude-3-5-haiku-latest").strip() or "claude-3-5-haiku-latest"
+            resp = httpx.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": anthropic_key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "max_tokens": 1200,
+                    "temperature": 0.0,
+                    "system": system_prompt,
+                    "messages": [{"role": "user", "content": snippet}],
+                },
+                timeout=EXPOSURE_AI_TIMEOUT_SEC,
+            )
+            resp.raise_for_status()
+            blocks = resp.json().get("content", [])
+            raw_txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+            m = re.search(r"\{[\s\S]*\}", raw_txt)
+            if m:
+                payload = json.loads(m.group(0))
+                parsed_rows = payload.get("exposureHistory", []) if isinstance(payload, dict) else []
+
+        out: list[YearlyExposureFactor] = []
+        for item in parsed_rows:
+            if not isinstance(item, dict):
+                continue
+            yr = _parse_year_cell(item.get("year"))
+            if yr is None:
+                continue
+            pc = _parse_policy_count(item.get("policyCount") if "policyCount" in item else item.get("policy_count"))
+            pm_raw = item.get("premiumM") if "premiumM" in item else item.get("premium_m")
+            tm_raw = item.get("tivM") if "tivM" in item else item.get("tiv_m")
+            pm = float(pm_raw) if isinstance(pm_raw, (int, float)) and pm_raw > 0 else None
+            tm = float(tm_raw) if isinstance(tm_raw, (int, float)) and tm_raw > 0 else None
+            if pc is not None or pm is not None or tm is not None:
+                out.append(
+                    YearlyExposureFactor(
+                        year=yr,
+                        policy_count=round(pc, 2) if pc is not None else None,
+                        premium_m=round(pm, 4) if pm is not None else None,
+                        tiv_m=round(tm, 4) if tm is not None else None,
+                        currency=default_currency,
+                        source_filename=filename,
+                        confidence=0.86,
+                    )
+                )
+        return _merge_yearly_exposures(out)
+    except Exception as exc:
+        logger.warning("AI exposure extraction failed for '%s'; continuing with heuristic results: %s", filename, exc)
+        return []
+
+
+def extract_claims_and_exposure_from_bytes(
     raw_bytes: bytes,
     *,
     filename: str,
     default_currency: str = "USD",
-) -> tuple[list[ExtractedClaimRow], str | None, list[str]]:
-    """Extract claim rows from an Excel, PDF, CSV, or plain-text submission document.
+) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str | None, list[str]]:
+    """Extract both claim rows and historical yearly exposure factors (Policy Count, Premium, TIV) in one pass.
 
-    Returns `(claims, error_message, warnings)`. Never invents claim rows on failure.
+    Returns `(claims, exposure_history, error_message, warnings)`. Never invents rows on failure.
     """
     if not raw_bytes:
-        return [], f"Document '{filename}' is empty.", []
+        return [], [], f"Document '{filename}' is empty.", []
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        return [], f"Document '{filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit.", []
+        return [], [], f"Document '{filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit.", []
 
     ext = Path(filename).suffix.lower()
     warnings: list[str] = []
@@ -1429,9 +2014,11 @@ def extract_claims_from_bytes(
 
             wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
         except Exception as exc:
-            return [], f"Could not parse Excel file '{filename}': {exc}", []
+            return [], [], f"Could not parse Excel file '{filename}': {exc}", []
 
         all_claims: list[ExtractedClaimRow] = []
+        all_exposures: list[YearlyExposureFactor] = []
+        text_preview: list[str] = []
         try:
             for sheet_name in wb.sheetnames[:MAX_EXCEL_SHEETS]:
                 ws = wb[sheet_name]
@@ -1442,7 +2029,12 @@ def extract_claims_from_bytes(
                     values_only=True,
                 ):
                     if row is not None:
-                        sheet_rows.append(list(row))
+                        vals = list(row)
+                        sheet_rows.append(vals)
+                        if len(text_preview) < 120:
+                            non_empty = [str(v).strip() for v in vals if v is not None and str(v).strip() != ""]
+                            if non_empty:
+                                text_preview.append(" | ".join(non_empty[:10]))
                 all_claims.extend(
                     _extract_claims_from_tabular_rows(
                         sheet_rows,
@@ -1450,14 +2042,28 @@ def extract_claims_from_bytes(
                         default_currency=default_currency,
                     )
                 )
+                all_exposures.extend(
+                    _extract_exposure_from_tabular_rows(
+                        sheet_rows,
+                        filename=filename,
+                        default_currency=default_currency,
+                    )
+                )
         except Exception as exc:
-            return [], f"Error reading Excel sheets in '{filename}': {exc}", []
+            return [], [], f"Error reading Excel sheets in '{filename}': {exc}", []
         finally:
             wb.close()
 
-        if not all_claims:
+        merged_exposures = _merge_yearly_exposures(all_exposures)
+        if not merged_exposures and text_preview:
+            merged_exposures = _extract_exposure_with_ai(
+                "\n".join(text_preview),
+                filename=filename,
+                default_currency=default_currency,
+            )
+        if not all_claims and not merged_exposures:
             warnings.append(f"No recognizable claim rows were found in Excel file '{filename}'.")
-        return all_claims, None, warnings
+        return all_claims, merged_exposures, None, warnings
 
     if ext == ".pdf":
         try:
@@ -1475,39 +2081,67 @@ def extract_claims_from_bytes(
                 total_chars += len(txt)
             full_text = "\n".join(chunks)
         except Exception as exc:
-            return [], f"Could not parse PDF '{filename}': {exc}", []
+            return [], [], f"Could not parse PDF '{filename}': {exc}", []
 
         if not full_text.strip():
-            return [], f"PDF '{filename}' contains no extractable text (it may be scanned or image-only).", []
+            return [], [], f"PDF '{filename}' contains no extractable text (it may be scanned or image-only).", []
 
         claims = _extract_claims_from_text_lines(
             full_text,
             filename=filename,
             default_currency=default_currency,
         )
-        if not claims:
+        exposures = _extract_exposure_from_text_lines(
+            full_text,
+            filename=filename,
+            default_currency=default_currency,
+        )
+        if not exposures:
+            exposures = _extract_exposure_with_ai(full_text, filename=filename, default_currency=default_currency)
+        if not claims and not exposures:
             warnings.append(f"No recognizable claim rows were found in PDF '{filename}'.")
-        return claims, None, warnings
+        return claims, exposures, None, warnings
 
     if ext == ".csv":
         try:
             text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
             rows = [r for r in csv.reader(io.StringIO(text))]
         except Exception as exc:
-            return [], f"Could not parse CSV '{filename}': {exc}", []
+            return [], [], f"Could not parse CSV '{filename}': {exc}", []
         claims = _extract_claims_from_tabular_rows(rows, filename=filename, default_currency=default_currency)
         if not claims:
             claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
-        if not claims:
+        exposures = _extract_exposure_from_tabular_rows(rows, filename=filename, default_currency=default_currency)
+        if not exposures:
+            exposures = _extract_exposure_with_ai(text, filename=filename, default_currency=default_currency)
+        if not claims and not exposures:
             warnings.append(f"No recognizable claim rows were found in CSV '{filename}'.")
-        return claims, None, warnings
+        return claims, exposures, None, warnings
 
     if ext in (".txt", ".tsv", ".log", ".md"):
         text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
         claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
-        if not claims:
+        exposures = _extract_exposure_from_text_lines(text, filename=filename, default_currency=default_currency)
+        if not exposures:
+            exposures = _extract_exposure_with_ai(text, filename=filename, default_currency=default_currency)
+        if not claims and not exposures:
             warnings.append(f"No recognizable claim rows were found in text file '{filename}'.")
-        return claims, None, warnings
+        return claims, exposures, None, warnings
 
-    return [], f"Unsupported file format '{ext or 'unknown'}' for claims extraction (expected Excel, PDF, CSV, or TXT).", []
+    return [], [], f"Unsupported file format '{ext or 'unknown'}' for claims extraction (expected Excel, PDF, CSV, or TXT).", []
+
+
+def extract_claims_from_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> tuple[list[ExtractedClaimRow], str | None, list[str]]:
+    """Backwards-compatible wrapper returning `(claims, error_message, warnings)`."""
+    claims, _exposures, err, warnings = extract_claims_and_exposure_from_bytes(
+        raw_bytes,
+        filename=filename,
+        default_currency=default_currency,
+    )
+    return claims, err, warnings
 

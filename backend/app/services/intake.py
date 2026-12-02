@@ -55,6 +55,7 @@ from app.models.intake import (
     SubmissionDraftOut,
     SubmissionDraftUpdate,
     WatchedProgrammeFolder,
+    YearlyExposureFactor,
 )
 from app.models.phase1 import (
     ContractCreate,
@@ -70,10 +71,12 @@ from app.services.intake_parsers import (
     MAX_UPLOAD_MB,
     MAX_YELT_TRIALS,
     MIN_YELT_TRIALS,
-    extract_claims_from_bytes,
+    _merge_yearly_exposures,
+    extract_claims_and_exposure_from_bytes,
     parse_submission_bytes,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
 from app.services.sim_sets import SimSetStore
 
 SUPPORTED_INTAKE_EXTS = {".pdf", ".xlsx", ".xlsm", ".csv", ".parquet", ".txt"}
@@ -1944,6 +1947,7 @@ class SubmissionIntakeService:
                 matched_recs.append((rec, extracted))
 
         all_claims: list[ExtractedClaimRow] = []
+        all_exposures: list[YearlyExposureFactor] = []
         doc_statuses: list[DocumentClaimExtractStatus] = []
         errors: list[str] = []
 
@@ -1965,13 +1969,14 @@ class SubmissionIntakeService:
                             file_type=rec.source_file_type,
                             status="FAILED",
                             claims_count=0,
+                            exposure_rows_count=0,
                             error=err_msg,
                         )
                     )
                     errors.append(err_msg)
                     continue
 
-                rows, err_msg, warnings = extract_claims_from_bytes(
+                rows, exp_rows, err_msg, warnings = extract_claims_and_exposure_from_bytes(
                     raw_bytes,
                     filename=rec.source_filename,
                     default_currency=extracted.currency or default_currency,
@@ -1984,6 +1989,7 @@ class SubmissionIntakeService:
                             file_type=rec.source_file_type,
                             status="FAILED",
                             claims_count=0,
+                            exposure_rows_count=0,
                             error=err_msg,
                             warnings=warnings,
                         )
@@ -1996,17 +2002,19 @@ class SubmissionIntakeService:
                     for r in rows
                 ]
                 all_claims.extend(stamped)
+                all_exposures.extend(exp_rows)
                 doc_statuses.append(
                     DocumentClaimExtractStatus(
                         draft_id=rec.draft_id,
                         filename=rec.source_filename,
                         file_type=rec.source_file_type,
-                        status="EXTRACTED" if stamped else "NO_CLAIMS_FOUND",
+                        status="EXTRACTED" if (stamped or exp_rows) else "NO_CLAIMS_FOUND",
                         claims_count=len(stamped),
+                        exposure_rows_count=len(exp_rows),
                         warnings=warnings,
                     )
                 )
-            elif extracted.loss_history:
+            elif extracted.loss_history or extracted.exposure_history:
                 stamped = [
                     ExtractedClaimRow(
                         occurrence_date=lh.occurrence_date,
@@ -2024,13 +2032,15 @@ class SubmissionIntakeService:
                     if lh.ground_up_loss_m > 0
                 ]
                 all_claims.extend(stamped)
+                all_exposures.extend(extracted.exposure_history)
                 doc_statuses.append(
                     DocumentClaimExtractStatus(
                         draft_id=rec.draft_id,
                         filename=rec.source_filename,
                         file_type=rec.source_file_type,
-                        status="EXTRACTED" if stamped else "NO_CLAIMS_FOUND",
+                        status="EXTRACTED" if (stamped or extracted.exposure_history) else "NO_CLAIMS_FOUND",
                         claims_count=len(stamped),
+                        exposure_rows_count=len(extracted.exposure_history),
                     )
                 )
             else:
@@ -2041,21 +2051,68 @@ class SubmissionIntakeService:
                         file_type=rec.source_file_type,
                         status="NO_CLAIMS_FOUND",
                         claims_count=0,
+                        exposure_rows_count=0,
                         warnings=[
                             f"No raw document file or extracted loss history found for '{rec.source_filename}'."
                         ],
                     )
                 )
 
+        enriched_claims = self._attach_pcs_matches(all_claims)
+        merged_exposures = _merge_yearly_exposures(all_exposures)
         gc.collect()
         return IntakeClaimsPullResponse(
             programme_id=programme_id,
             cedent_name=resolved_cedent or None,
             documents_scanned=len(doc_statuses),
-            claims=all_claims,
+            claims=enriched_claims,
+            exposure_history=merged_exposures,
             documents=doc_statuses,
             errors=errors,
         )
+
+    @staticmethod
+    def _attach_pcs_matches(claims: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
+        if not claims:
+            return []
+        match_inputs: list[PcsMatchInputRow] = []
+        valid_indices: list[int] = []
+        for idx, c in enumerate(claims):
+            try:
+                safe_year = c.year if (c.year is not None and 1900 <= c.year <= 2100) else None
+                safe_amt = (
+                    c.amount_m
+                    if (c.amount_m is not None and 0.0 <= c.amount_m <= 1_000_000.0)
+                    else None
+                )
+                match_inputs.append(
+                    PcsMatchInputRow(
+                        occurrence_date=(c.occurrence_date or "").strip()[:32] or None,
+                        year=safe_year,
+                        description=(c.description or "").strip()[:250],
+                        peril_cause=(c.peril_cause or "").strip()[:120] or None,
+                        region_peril_key=(c.region_peril_key or "").strip()[:64] or None,
+                        amount_m=safe_amt,
+                    )
+                )
+                valid_indices.append(idx)
+            except Exception as exc:
+                logger.warning("Skipping PCS match input for claim row %d: %s", idx, exc)
+
+        matched_by_idx: dict[int, PcsEventMatch | None] = {}
+        if match_inputs:
+            try:
+                res = match_pcs_events(match_inputs, use_ai=True)
+                for local_i, orig_idx in enumerate(valid_indices):
+                    if local_i < len(res.matches):
+                        matched_by_idx[orig_idx] = res.matches[local_i]
+            except Exception as exc:
+                logger.warning("PCS batch matching failed during claims extraction; continuing unmapped: %s", exc)
+
+        return [
+            claim.model_copy(update={"pcs_match": matched_by_idx.get(idx)})
+            for idx, claim in enumerate(claims)
+        ]
 
     def extract_claims_from_upload(
         self,
@@ -2064,7 +2121,7 @@ class SubmissionIntakeService:
         filename: str,
         programme_id: str | None = None,
     ) -> IntakeClaimsPullResponse:
-        """Extract claims directly from an uploaded Excel/PDF/CSV/TXT document without mutating live claims."""
+        """Extract claims and yearly exposure history directly from an uploaded document without mutating live claims."""
         contract = self.contract_store.get_contract(programme_id) if programme_id else None
         default_currency = contract.currency if contract else "USD"
         ext = Path(filename).suffix.lower()
@@ -2076,11 +2133,12 @@ class SubmissionIntakeService:
             else IntakeFileKind.TEXT.value
         )
 
-        rows, err_msg, warnings = extract_claims_from_bytes(
+        rows, exp_rows, err_msg, warnings = extract_claims_and_exposure_from_bytes(
             raw_bytes,
             filename=filename,
             default_currency=default_currency,
         )
+        enriched_rows = self._attach_pcs_matches(rows)
         gc.collect()
 
         if err_msg:
@@ -2089,6 +2147,7 @@ class SubmissionIntakeService:
                 cedent_name=contract.cedent_name if contract else None,
                 documents_scanned=1,
                 claims=[],
+                exposure_history=[],
                 documents=[
                     DocumentClaimExtractStatus(
                         draft_id=None,
@@ -2096,6 +2155,7 @@ class SubmissionIntakeService:
                         file_type=file_type,
                         status="FAILED",
                         claims_count=0,
+                        exposure_rows_count=0,
                         error=err_msg,
                         warnings=warnings,
                     )
@@ -2107,14 +2167,16 @@ class SubmissionIntakeService:
             programme_id=programme_id,
             cedent_name=contract.cedent_name if contract else None,
             documents_scanned=1,
-            claims=rows,
+            claims=enriched_rows,
+            exposure_history=exp_rows,
             documents=[
                 DocumentClaimExtractStatus(
                     draft_id=None,
                     filename=filename,
                     file_type=file_type,
-                    status="EXTRACTED" if rows else "NO_CLAIMS_FOUND",
-                    claims_count=len(rows),
+                    status="EXTRACTED" if (enriched_rows or exp_rows) else "NO_CLAIMS_FOUND",
+                    claims_count=len(enriched_rows),
+                    exposure_rows_count=len(exp_rows),
                     warnings=warnings,
                 )
             ],

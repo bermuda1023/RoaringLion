@@ -20,6 +20,14 @@ from app.engine.backtest_scenario import (
     run_all_direction_backtest,
 )
 from app.engine.burn_cost import BurnCostRequest, BurnCostResponse, evaluate_burning_cost
+from app.services.pcs_catalog import (
+    PcsEventRecord,
+    PcsMatchRequest,
+    PcsMatchResponse,
+    load_pcs_catalog,
+    match_pcs_events,
+    search_pcs_catalog,
+)
 from app.engine.optimizer import (
     FrontierExplorerResponse,
     FrontierPoint,
@@ -265,6 +273,23 @@ def create_extended_router(
             if m.node_type.value in ("OCC_XL", "AGG_XL", "QUOTA_SHARE", "AGG_QUOTA_SHARE", "SURPLUS_SHARE", "CASCADING_TOWER")
         )
         return evaluate_burning_cost(req, prog, lineage, modelled_el_override=mod_el)
+
+    @router.get("/api/pcs/events")
+    def list_pcs_events(
+        year: int | None = Query(default=None, ge=1900, le=2100),
+        peril: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        catalog = load_pcs_catalog()
+        filtered = search_pcs_catalog(year=year, peril=peril, q=q, catalog=catalog)
+        return {
+            "events": [ev.model_dump(by_alias=True) for ev in filtered],
+            "catalogSize": len(catalog),
+        }
+
+    @router.post("/api/pcs/match", response_model=PcsMatchResponse)
+    def match_pcs(req: PcsMatchRequest) -> PcsMatchResponse:
+        return match_pcs_events(req.rows, use_ai=req.use_ai)
 
     @router.get("/api/claims", response_model=list[ClaimOut])
     def list_claims(programme_id: str | None = Query(default=None, alias="programmeId")) -> list[ClaimOut]:

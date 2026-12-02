@@ -12,6 +12,7 @@ from pydantic import Field
 from .common import CamelModel
 from .domain import GraphSpec, RunManifest
 from .phase1 import ContractFull, LossFileRecord
+from app.services.pcs_catalog import PcsEventMatch
 
 _SCHEMA_MAX_UPLOAD_BYTES = int(os.getenv("ROARING_LION_INTAKE_MAX_MB", "25")) * 1024 * 1024
 _SCHEMA_MAX_BASE64_CHARS = ((_SCHEMA_MAX_UPLOAD_BYTES + 2) // 3) * 4 + 4096
@@ -62,6 +63,17 @@ class IntakeLossHistoryRow(CamelModel):
     note: str = ""
 
 
+class YearlyExposureFactor(CamelModel):
+    year: int = Field(ge=1900, le=2100)
+    policy_count: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    premium_m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    tiv_m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    custom_factor: float | None = Field(default=None, gt=0, le=100, allow_inf_nan=False)
+    currency: str = "USD"
+    source_filename: str = ""
+    confidence: float = Field(default=0.80, ge=0, le=1)
+
+
 class IntakeExtractedData(CamelModel):
     cedent_name: str = ""
     programme_name: str = ""
@@ -75,6 +87,7 @@ class IntakeExtractedData(CamelModel):
     perils: list[str] = []
     layers: list[IntakeLayerDraft] = []
     loss_history: list[IntakeLossHistoryRow] = []
+    exposure_history: list[YearlyExposureFactor] = []
     field_confidence: dict[str, float] = {}
     warnings: list[str] = []
     raw_excerpt: str = ""
@@ -199,6 +212,7 @@ class ExtractedClaimRow(CamelModel):
     source_draft_id: str | None = None
     source_filename: str = ""
     confidence: float = Field(default=0.75, ge=0, le=1)
+    pcs_match: PcsEventMatch | None = None
 
 
 class DocumentClaimExtractStatus(CamelModel):
@@ -207,6 +221,7 @@ class DocumentClaimExtractStatus(CamelModel):
     file_type: str
     status: Literal["EXTRACTED", "NO_CLAIMS_FOUND", "FAILED"]
     claims_count: int = 0
+    exposure_rows_count: int = 0
     error: str | None = None
     warnings: list[str] = []
 
@@ -222,6 +237,7 @@ class IntakeClaimsPullResponse(CamelModel):
     cedent_name: str | None = None
     documents_scanned: int = 0
     claims: list[ExtractedClaimRow] = []
+    exposure_history: list[YearlyExposureFactor] = []
     documents: list[DocumentClaimExtractStatus] = []
     errors: list[str] = []
 
