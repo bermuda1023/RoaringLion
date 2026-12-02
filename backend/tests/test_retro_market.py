@@ -311,3 +311,52 @@ def test_explore_enforces_the_retro_layer_cap_on_the_recommended_point():
     point = body["frontier"][body["recommendedIndex"]]
     bought = [l for l in point["layers"] if str(l["layerKey"]).startswith("retro-mkt-") and l["optimalShare"] > 1e-3]
     assert len(bought) <= 1
+
+
+def test_failed_layer_cap_resolve_keeps_the_swept_recommended_point(monkeypatch):
+    import app.engine.optimizer as opt
+
+    capped_handles: set[int] = set()
+    repriced = {"done": False}
+    real_build = opt._build_highs_model
+    real_solve = opt._solve_handle
+    real_reprice = opt.reprice_market_retro
+
+    def reprice(*args, **kwargs):
+        repriced["done"] = True
+        return real_reprice(*args, **kwargs)
+
+    def build(*, req, **kwargs):
+        handle = real_build(req=req, **kwargs)
+        if repriced["done"] and req.max_retro_layers is not None:
+            capped_handles.add(id(handle))
+        return handle
+
+    def solve(handle, **kwargs):
+        solver_name, status, w, diags = real_solve(handle, **kwargs)
+        if id(handle) in capped_handles:
+            return solver_name, "Infeasible", w, diags
+        return solver_name, status, w, diags
+
+    monkeypatch.setattr(opt, "reprice_market_retro", reprice)
+    monkeypatch.setattr(opt, "_build_highs_model", build)
+    monkeypatch.setattr(opt, "_solve_handle", solve)
+    response = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            "mode": "CURRENT",
+            "granularity": "LAYER",
+            "objective": "MAX_EXPECTED_PROFIT",
+            "totalCapital": 400.0,
+            "maxTvar100M": 300.0,
+            "maxTvar250M": 360.0,
+            "includeRetroIlwCandidate": False,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _curve(1.0),
+            "maxRetroLayers": 1,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert capped_handles, "the recommended point was not re-solved with the layer cap"
+    body = response.json()
+    assert all(p["status"] in ("Optimal", "Feasible") for p in body["frontier"])

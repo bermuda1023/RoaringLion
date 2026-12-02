@@ -3644,19 +3644,21 @@ def explore_efficient_frontier(
             solver_name, status_str, opt_w, diags = _solve_handle(
                 handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
             )
-            snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
-            )
-            frontier_pts[budget_idx] = FrontierExplorerPoint(
-                point_index=budget_idx,
-                target_tvar_250_m=round(cap, 2),
-                status=status_str,
-                solver=solver_name,
-                metrics=snap,
-                layers=layer_rows,
-                constraints=diags,
-                return_period_contributions=rp_stack,
-            )
+            # An infeasible or timed-out re-solve falls back to current shares; keep the swept point instead.
+            if status_str in ("Optimal", "Feasible"):
+                snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
+                    items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
+                )
+                frontier_pts[budget_idx] = FrontierExplorerPoint(
+                    point_index=budget_idx,
+                    target_tvar_250_m=round(cap, 2),
+                    status=status_str,
+                    solver=solver_name,
+                    metrics=snap,
+                    layers=layer_rows,
+                    constraints=diags,
+                    return_period_contributions=rp_stack,
+                )
 
     del w_mat_buf, mat, tail_mat, handle
     _trim_memory()
