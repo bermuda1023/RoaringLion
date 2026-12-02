@@ -476,7 +476,7 @@ def test_candidates_report_defaults_counts_and_each_deals_status(deals):
 
     assert deals["declined"] not in page["programmeIds"]
     assert all(l["direction"] == "ASSUMED" for l in page["layers"])
-    assert page["retroCandidate"]["layerKey"] == "cand-retro-ilw-fl"
+    assert page["retroCandidate"] is None
 
     with_declined = _candidates(mode="FORWARD_PLANNING", includedStatuses=["DECLINED", "BOUND"], limit=100)
     assert with_declined["usesDefaultStatuses"] is False

@@ -185,11 +185,13 @@ class OptimizerRequest(CamelModel):
     min_line_size_share: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)  # > 0 activates MILP
     max_line_size_share: float = Field(default=1.0, gt=0, le=1.0, allow_inf_nan=False)
     lock_bound_deals: bool = False
-    include_retro_ilw_candidate: bool = True
+    include_retro_ilw_candidate: bool = False
     retro_ilw_limit_m: float = Field(default=25.0, ge=0, le=1_000_000, allow_inf_nan=False)
     retro_ilw_rol: float = Field(default=0.20, ge=0, le=5, allow_inf_nan=False)
     retro_ilw_trigger_bn: float = Field(default=40.0, ge=0, allow_inf_nan=False)
     suggest_retro_from_market: bool = False
+    include_retro_agg_xl: bool = True
+    include_retro_cat_xl: bool = True
     retro_market_curves: list[RetroMarketCurve] = []
     min_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     max_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
@@ -1080,7 +1082,7 @@ def list_optimizable_layers(
         mode=mode,
         granularity="LAYER",
         view=view,
-        include_retro_ilw_candidate=True,
+        include_retro_ilw_candidate=False,
         included_statuses=included_statuses,
     )
     items, _ = _build_vectors(

@@ -464,12 +464,24 @@ describe('PortfolioOptimizer deal status selection', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: /Suggest retro from market curves/ }));
     const on = (await runAndGetPayload()) as ExplorePayload & {
       suggestRetroFromMarket?: boolean;
+      includeRetroIlwCandidate?: boolean;
+      includeRetroAggXl?: boolean;
+      includeRetroCatXl?: boolean;
       retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
     };
     expect(on.suggestRetroFromMarket).toBe(true);
+    expect(on.includeRetroIlwCandidate).toBe(false);
+    expect(on.includeRetroAggXl).toBe(true);
+    expect(on.includeRetroCatXl).toBe(true);
+    expect(screen.queryByRole('checkbox', { name: 'Include Candidate Retro FL ILW Hedge' })).toBeNull();
     expect(on.retroMarketCurves?.[0].structure).toBe('AGGREGATE');
     expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
     expect(on.retroMarketCurves?.[1].structure).toBe('OCCURRENCE');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Catastrophe XL' }));
+    const catOff = (await runAndGetPayload()) as ExplorePayload & { includeRetroCatXl?: boolean; includeRetroAggXl?: boolean };
+    expect(catOff.includeRetroAggXl).toBe(true);
+    expect(catOff.includeRetroCatXl).toBe(false);
   });
 
   it('shows the server\'s reason when a run is rejected', async () => {

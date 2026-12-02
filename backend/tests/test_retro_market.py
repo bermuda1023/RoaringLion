@@ -49,6 +49,7 @@ def test_cheap_curve_buys_one_cover_inside_the_spend_and_layer_cap():
             "maxTvar250M": 360.0,
             "includeRetroIlwCandidate": False,
             "suggestRetroFromMarket": True,
+            "includeRetroCatXl": False,
             "retroMarketCurves": _curve(1.0),
             "maxRetroPremiumM": 3.0,
             "maxRetroLayers": 1,
@@ -57,7 +58,9 @@ def test_cheap_curve_buys_one_cover_inside_the_spend_and_layer_cap():
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] in ("Optimal", "Feasible"), body["status"]
-    bought = [d for d in body["deals"] if str(d["layerKey"]).startswith("retro-mkt-") and d["optimalShare"] > 0.5]
+    market = [d for d in body["deals"] if str(d["layerKey"]).startswith("retro-mkt-")]
+    assert market and all("aggregate" in d["layerKey"] for d in market)
+    bought = [d for d in market if d["optimalShare"] > 0.5]
     assert len(bought) == 1
     assert bought[0]["optimalPremiumM"] <= 3.05
 

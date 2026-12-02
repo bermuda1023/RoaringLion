@@ -249,10 +249,9 @@ export function PortfolioOptimizer({
   const [maxTvar250, setMaxTvar250] = useState(115);
   const [minLine, setMinLine] = useState(0.0);
   const [bandPct, setBandPct] = useState(25);
-  const [includeRetro, setIncludeRetro] = useState(true);
-  const [retroLimit, setRetroLimit] = useState(25);
-  const [retroTrigger, setRetroTrigger] = useState(40);
   const [suggestRetro, setSuggestRetro] = useState(false);
+  const [buyAggXl, setBuyAggXl] = useState(true);
+  const [buyCatXl, setBuyCatXl] = useState(true);
   const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
   const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
@@ -412,12 +411,12 @@ export function PortfolioOptimizer({
       tvarCaps,
       layerBounds: boundsList,
       minLineSizeShare: minLine,
-      includeRetroIlwCandidate: includeRetro,
-      retroIlwLimitM: retroLimit,
-      retroIlwTriggerBn: retroTrigger,
-      suggestRetroFromMarket: suggestRetro,
-      ...(suggestRetro
+      includeRetroIlwCandidate: false,
+      suggestRetroFromMarket: suggestRetro && (buyAggXl || buyCatXl),
+      ...(suggestRetro && (buyAggXl || buyCatXl)
         ? {
+            includeRetroAggXl: buyAggXl,
+            includeRetroCatXl: buyCatXl,
             retroMarketCurves: [
               { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
               { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
@@ -446,10 +445,9 @@ export function PortfolioOptimizer({
       maxTvar100,
       maxTvar250,
       minLine,
-      includeRetro,
-      retroLimit,
-      retroTrigger,
       suggestRetro,
+      buyAggXl,
+      buyCatXl,
       retroCurves,
       minRetroPremium,
       maxRetroPremium,
@@ -998,36 +996,6 @@ export function PortfolioOptimizer({
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                     <input
                       type="checkbox"
-                      checked={includeRetro}
-                      onChange={(e) => setIncludeRetro(e.target.checked)}
-                    />
-                    Include Candidate Retro FL ILW Hedge
-                  </label>
-                  {includeRetro && (
-                    <>
-                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Limit ($M)
-                        <input
-                          type="number"
-                          value={retroLimit}
-                          onChange={(e) => setRetroLimit(Number(e.target.value))}
-                          style={{ width: 65, marginLeft: 4 }}
-                        />
-                      </label>
-                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Trigger ($B)
-                        <input
-                          type="number"
-                          value={retroTrigger}
-                          onChange={(e) => setRetroTrigger(Number(e.target.value))}
-                          style={{ width: 65, marginLeft: 4 }}
-                        />
-                      </label>
-                    </>
-                  )}
-                  <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <input
-                      type="checkbox"
                       checked={suggestRetro}
                       onChange={(e) => {
                         setRetroCurves(loadRetroCurves());
@@ -1037,12 +1005,18 @@ export function PortfolioOptimizer({
                     Suggest retro from market curves
                   </label>
                   {suggestRetro && (
-                    <span className="deal-sub">
-                      Leave the layer count blank for a faster run. A count buys whole covers, and that limit is applied to the recommended portfolio.
-                    </span>
-                  )}
-                  {suggestRetro && (
                     <>
+                      <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input type="checkbox" checked={buyAggXl} onChange={(e) => setBuyAggXl(e.target.checked)} />
+                        Aggregate XL
+                      </label>
+                      <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input type="checkbox" checked={buyCatXl} onChange={(e) => setBuyCatXl(e.target.checked)} />
+                        Catastrophe XL
+                      </label>
+                      <span className="deal-sub">
+                        Leave the layer count blank for a faster run. A count buys whole covers, and that limit is applied to the recommended portfolio.
+                      </span>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         Min spend $M
                         <input
