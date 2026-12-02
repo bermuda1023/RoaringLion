@@ -15,6 +15,8 @@ from app.models.intake import (
     EmailPollResult,
     FolderDoorStatus,
     FolderScanResult,
+    IntakeClaimsPullRequest,
+    IntakeClaimsPullResponse,
     IntakeDoor,
     IntakeDraftStatus,
     IntakeStatusResponse,
@@ -240,5 +242,29 @@ def create_intake_router(
         if not d:
             raise HTTPException(status_code=404, detail="Submission draft not found")
         return d
+
+    # ── Per-Client Claims Extraction (from ingested submissions or direct upload) ──
+
+    @router.post("/claims/pull", response_model=IntakeClaimsPullResponse)
+    def pull_client_claims(req: IntakeClaimsPullRequest) -> IntakeClaimsPullResponse:
+        return svc.pull_claims_for_client(
+            programme_id=req.programme_id,
+            cedent_name=req.cedent_name,
+            draft_ids=req.draft_ids,
+        )
+
+    @router.post("/claims/extract", response_model=IntakeClaimsPullResponse)
+    async def extract_claims_upload(
+        file: UploadFile = File(...),
+        programme_id: str | None = Form(default=None),
+    ) -> IntakeClaimsPullResponse:
+        raw = await _read_upload_bounded(file)
+        if not raw:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        return svc.extract_claims_from_upload(
+            raw_bytes=raw,
+            filename=file.filename or "claims.bin",
+            programme_id=programme_id or None,
+        )
 
     return router

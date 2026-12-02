@@ -128,6 +128,40 @@ export interface IntakeStatusResponse {
   maxUploadMb: number;
 }
 
+export interface ExtractedClaimRow {
+  occurrenceDate?: string | null;
+  year?: number | null;
+  amountM: number;
+  currency: string;
+  perilCause?: string | null;
+  regionPerilKey?: string | null;
+  description: string;
+  claimNo?: string | null;
+  status?: string | null;
+  sourceDraftId?: string | null;
+  sourceFilename: string;
+  confidence: number;
+}
+
+export interface DocumentClaimExtractStatus {
+  draftId?: string | null;
+  filename: string;
+  fileType: string;
+  status: 'EXTRACTED' | 'NO_CLAIMS_FOUND' | 'FAILED';
+  claimsCount: number;
+  error?: string | null;
+  warnings: string[];
+}
+
+export interface IntakeClaimsPullResponse {
+  programmeId?: string | null;
+  cedentName?: string | null;
+  documentsScanned: number;
+  claims: ExtractedClaimRow[];
+  documents: DocumentClaimExtractStatus[];
+  errors: string[];
+}
+
 async function putJson<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'PUT',
@@ -196,4 +230,29 @@ export const intakeApi = {
       programmeId ? `/api/intake/folder/scan?programmeId=${encodeURIComponent(programmeId)}` : '/api/intake/folder/scan',
       {},
     ),
+
+  pullClaims: (params: { programmeId?: string; cedentName?: string; draftIds?: string[] }) =>
+    postJson<IntakeClaimsPullResponse>('/api/intake/claims/pull', params),
+
+  extractClaimsFile: async (file: File, programmeId?: string | null): Promise<IntakeClaimsPullResponse> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (programmeId) fd.append('programme_id', programmeId);
+    const res = await fetch(`${API_BASE}/api/intake/claims/extract`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `Claims extraction failed (${res.status}): ${text}`;
+      try {
+        const parsed = JSON.parse(text);
+        if (typeof parsed?.detail === 'string') msg = parsed.detail;
+      } catch {
+        // keep raw text
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<IntakeClaimsPullResponse>;
+  },
 };

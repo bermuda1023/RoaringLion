@@ -1,14 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
 import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
+import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import { nextLayerCode } from '../utils/nodeLabels';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 
-type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'exposure' | 'intake';
+type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 
 interface LedgerColumn {
   key: string;
@@ -178,8 +179,8 @@ export function ContractManager({
   ]);
   const [regionPeril, setRegionPeril] = useState('US-FL-WS');
 
-  // Selected programme for 360° Programme Profile & Linkage Dossier
-  const [activeId, setActiveId] = useState<string>('prog-farmers-us-27');
+  // Selected programme for 360° Programme Profile & Linkage Dossier (renders inline under clicked row)
+  const [activeId, setActiveId] = useState<string | null>('prog-farmers-us-27');
   const [dossierTab, setDossierTab] = useState<DossierTab>('profile');
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
@@ -221,7 +222,7 @@ export function ContractManager({
   useEffect(() => {
     const rows = contractsQ.data;
     if (!rows || rows.length === 0) return;
-    if (!rows.some((c) => c.programmeId === activeId)) {
+    if (activeId !== null && !rows.some((c) => c.programmeId === activeId)) {
       setActiveId(rows[0].programmeId);
     }
     const cachedProgs = qc.getQueryData<unknown[]>(['programmes']);
@@ -400,6 +401,7 @@ export function ContractManager({
 
   const saveProfileMut = useMutation({
     mutationFn: () => {
+      if (!activeId) return Promise.resolve(null);
       const isIlw = draftStructure === 'ILW';
       const isHedge = draftDirection === 'EXTERNAL_RETRO' || draftDirection === 'INTERNAL_CEDED';
       return api.updateContract(activeId, {
@@ -435,13 +437,15 @@ export function ContractManager({
   });
 
   const triggerModelMut = useMutation({
-    mutationFn: () =>
-      postJson('/api/model-runs', {
+    mutationFn: () => {
+      if (!activeId) return Promise.resolve(null);
+      return postJson('/api/model-runs', {
         vendor: modelVendor,
         programmeId: activeId,
         edmDatabaseName: dossierQ.data?.exposureLink?.edmDatabaseName ?? `EDM_${activeId.toUpperCase()}`,
         numTrials: 20000,
-      }),
+      });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
       qc.invalidateQueries({ queryKey: ['modelRuns'] });
@@ -802,13 +806,15 @@ export function ContractManager({
                 const hedge = isHedgeContract(c);
                 const typeLbl = contractTypeLabel(c);
                 return (
+                  <Fragment key={c.programmeId}>
                   <tr
-                    key={c.programmeId}
-                    onClick={() => setActiveId(c.programmeId)}
+                    onClick={() => setActiveId((prev) => (prev === c.programmeId ? null : c.programmeId))}
                     className={isSelected ? 'row-selected' : undefined}
                     style={{ cursor: 'pointer' }}
+                    aria-expanded={isSelected}
                   >
                     <td className="mono" style={{ color: 'var(--accent-soft)' }}>
+                      <span className="row-chevron" aria-hidden="true">{isSelected ? '▾' : '▸'}</span>
                       {c.profile?.uniqueCode || c.programmeId}
                     </td>
                     <td style={{ fontWeight: 600 }}>{c.cedentName}</td>
@@ -860,16 +866,13 @@ export function ContractManager({
                       </div>
                     </td>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* ══════════════════ 360° PROGRAMME PROFILE & LINKAGE DOSSIER ══════════════════ */}
-      {d && draftProfile && (
-        <div className="card">
+                  {isSelected && (
+                    <tr className="dossier-expand-row" data-testid={`dossier-row-${c.programmeId}`}>
+                      <td colSpan={LEDGER_COLUMNS.length + 1} className="dossier-expand-cell">
+                        {dossierQ.isPending && (!d || d.contract.programmeId !== c.programmeId) ? (
+                          <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>Loading programme dossier…</div>
+                        ) : d && draftProfile && d.contract.programmeId === c.programmeId ? (
+                          <div className="dossier-inline-card">
           <div className="card-title">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span style={{ fontFamily: 'var(--mono)', color: 'var(--accent)' }}>
@@ -913,6 +916,12 @@ export function ContractManager({
                 onClick={() => setDossierTab('pricing')}
               >
                 Pricing &amp; Modeling
+              </button>
+              <button
+                className={`tab ${dossierTab === 'burnclaims' ? 'active' : ''}`}
+                onClick={() => setDossierTab('burnclaims')}
+              >
+                Burn &amp; Claims{d.claimsCount > 0 ? ` (${d.claimsCount})` : ''}
               </button>
               <button
                 className={`tab ${dossierTab === 'exposure' ? 'active' : ''}`}
@@ -969,7 +978,7 @@ export function ContractManager({
 
           {dossierTab === 'layers' && (
             <ContractLayersEditor
-              programmeId={activeId}
+              programmeId={d.contract.programmeId}
               currency={d.contract.currency}
               onSaved={() => {
                 qc.invalidateQueries({ queryKey: ['contracts'] });
@@ -1447,13 +1456,13 @@ export function ContractManager({
                     Linked Pricing DAG ({d.pricingLink.graphId} v{d.pricingLink.graphVersion})
                   </span>
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <button className="btn" onClick={() => onSelectProgramme(activeId)}>
+                    <button className="btn" onClick={() => onSelectProgramme(d.contract.programmeId)}>
                       Open in DAG Studio
                     </button>
                     <a
                       className="btn btn-ghost"
                       style={{ textDecoration: 'none' }}
-                      href={apiUrl(`/api/exports/programme-tearsheet/${activeId}`)}
+                      href={apiUrl(`/api/exports/programme-tearsheet/${d.contract.programmeId}`)}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -1610,7 +1619,7 @@ export function ContractManager({
                       <button
                         type="button"
                         className="btn"
-                        onClick={() => onOpenExposure(activeId)}
+                        onClick={() => onOpenExposure(d.contract.programmeId)}
                       >
                         Push Exposure Through Layers →
                       </button>
@@ -1710,6 +1719,18 @@ export function ContractManager({
             </div>
           )}
 
+          {dossierTab === 'burnclaims' && (
+            <BurnAndClaims
+              programme={{
+                programmeId: d.contract.programmeId,
+                cedentName: d.contract.cedentName,
+                programmeName: d.contract.programmeName,
+                regionPerils: d.contract.regionPerils ?? [],
+                currency: d.contract.currency,
+              }}
+            />
+          )}
+
           {dossierTab === 'intake' && (
             <ProgrammeIntakePanel
               programmeId={d.contract.programmeId}
@@ -1721,8 +1742,18 @@ export function ContractManager({
               }}
             />
           )}
+                          </div>
+                        ) : null}
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
-      )}
+      </div>
     </>
   );
 }

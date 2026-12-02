@@ -11,12 +11,13 @@ import io
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from app.engine.sim_generator import REGION_PERILS
 from app.models.intake import (
+    ExtractedClaimRow,
     IntakeExtractedData,
     IntakeFileKind,
     IntakeLayerDraft,
@@ -887,3 +888,610 @@ def parse_submission_bytes(
         extracted=extracted,
         overall_confidence=confidence,
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Flexible, template-agnostic claims extraction (Excel, PDF, CSV, plain text)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_CLAIM_DATE_HEADERS = {
+    "date", "loss_date", "date_of_loss", "dol", "occurrence_date", "occ_date",
+    "event_date", "accident_date", "claim_date", "reported_date", "date_occurred",
+    "year", "loss_year", "uw_year", "cat_year", "accident_year", "ay", "yr",
+}
+_CLAIM_AMOUNT_HEADERS = {
+    "amount", "loss", "loss_amount", "ground_up", "ground_up_loss", "ground_up_loss_m",
+    "gu_loss", "incurred", "total_incurred", "incurred_loss", "paid", "paid_loss",
+    "gross_loss", "gross_incurred", "ultimate", "ultimate_loss", "claim_amount",
+    "net_loss", "total_loss", "loss_m", "indemnity", "reserve", "case_reserve",
+    "loss_usd", "incurred_usd", "gross_amount", "loss_value", "damage", "losses",
+}
+_CLAIM_PERIL_HEADERS = {
+    "peril", "cause", "cause_of_loss", "col", "hazard", "cat_peril", "event_type",
+    "region_peril", "region_peril_key", "peril_region", "peril_cause", "lob",
+    "line_of_business", "peril_type", "loss_type", "category",
+}
+_CLAIM_DESC_HEADERS = {
+    "description", "event", "event_name", "catastrophe", "cat_event", "claim_description",
+    "loss_description", "storm", "storm_name", "name", "narrative", "remarks", "notes",
+    "loss_desc", "claim_desc", "title", "event_description", "details", "summary",
+}
+_CLAIM_NO_HEADERS = {
+    "claim_no", "claim_number", "claim_id", "claim_ref", "ref", "reference",
+    "cat_code", "pcs", "pcs_code", "claim", "id",
+}
+_CLAIM_STATUS_HEADERS = {"status", "claim_status", "state", "open_closed"}
+
+_TOTAL_ROW_RE = re.compile(r"^\s*(?:grand\s+)?(?:sub)?total(?:s)?\b|^\s*(?:sum|average|avg|mean)\b", re.I)
+
+_PERIL_CAUSE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(?:hurricane|typhoon|cyclone|named\s+storm|tropical\s+storm|windstorm|wind|gale|derecho)\b", re.I), "Windstorm"),
+    (re.compile(r"\b(?:earthquake|quake|seismic|tremor)\b", re.I), "Earthquake"),
+    (re.compile(r"\b(?:flood|flooding|storm\s+surge|inundation|flash\s+flood)\b", re.I), "Flood"),
+    (re.compile(r"\b(?:wildfire|bushfire|brush\s+fire|forest\s+fire|fire)\b", re.I), "Wildfire"),
+    (re.compile(r"\b(?:hail|tornado|convective|scs|thunderstorm|severe\s+storm)\b", re.I), "Convective Storm"),
+    (re.compile(r"\b(?:freeze|winter\s+storm|ice\s+storm|blizzard|snow)\b", re.I), "Winter Storm"),
+]
+
+_CLAIM_STATUS_TOKENS = {
+    "open": "OPEN",
+    "closed": "FINAL",
+    "final": "FINAL",
+    "settled": "FINAL",
+    "paid": "PAID",
+    "reserve": "CASE_RESERVE",
+    "case reserve": "CASE_RESERVE",
+    "case_reserve": "CASE_RESERVE",
+    "estimate": "ESTIMATE",
+    "estimated": "ESTIMATE",
+    "ibnr": "ESTIMATE",
+}
+
+
+def _parse_claim_date_value(raw: Any) -> tuple[str | None, int | None]:
+    """Parse flexible date or year representations (1900-2099) from Excel cells or text."""
+    if raw is None:
+        return None, None
+    if isinstance(raw, datetime):
+        if 1900 <= raw.year <= 2099:
+            return raw.date().isoformat(), raw.year
+        return None, None
+    if isinstance(raw, date):
+        if 1900 <= raw.year <= 2099:
+            return raw.isoformat(), raw.year
+        return None, None
+    if isinstance(raw, (int, float)):
+        iv = int(raw)
+        if 1950 <= iv <= 2099 and abs(float(raw) - iv) < 1e-6:
+            return f"{iv:04d}-01-01", iv
+        return None, None
+
+    s = str(raw).strip()
+    if not s:
+        return None, None
+
+    # ISO YYYY-MM-DD or YYYY/MM/DD
+    m = re.search(r"\b(19\d{2}|20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", s)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}", y
+
+    # DD Mon YYYY or DD-Mon-YYYY
+    m = re.search(r"\b(\d{1,2})[\s\-]+([A-Za-z]{3,9})[\s\-]+(19\d{2}|20\d{2})\b", s)
+    if m:
+        d, mon_s, y = int(m.group(1)), m.group(2).lower(), int(m.group(3))
+        mo = _MONTH_MAP.get(mon_s)
+        if mo and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}", y
+
+    # Mon DD, YYYY
+    m = re.search(r"\b([A-Za-z]{3,9})[\s\-]+(\d{1,2}),?[\s\-]+(19\d{2}|20\d{2})\b", s)
+    if m:
+        mon_s, d, y = m.group(1).lower(), int(m.group(2)), int(m.group(3))
+        mo = _MONTH_MAP.get(mon_s)
+        if mo and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}", y
+
+    # MM/DD/YYYY or DD/MM/YYYY or MM-DD-YYYY
+    m = re.search(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](19\d{2}|20\d{2})\b", s)
+    if m:
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        mo, d = (a, b) if a <= 12 else (b, a)
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}", y
+
+    # Standalone 4-digit year
+    m = re.fullmatch(r"(19\d{2}|20\d{2})", s)
+    if m:
+        y = int(m.group(1))
+        return f"{y:04d}-01-01", y
+
+    return None, None
+
+
+def _header_amount_scale(header_text: str) -> str:
+    """Detect whether a column header expresses amounts in millions, thousands, or raw currency."""
+    h = header_text.lower()
+    if re.search(r"\b(?:m|mm|mn|mil|mill|million|millions)\b|\(\$?m\)", h):
+        return "M"
+    if re.search(r"\b(?:k|000s|thousands?)\b|\(\$?k\)", h):
+        return "K"
+    if re.search(r"\b(?:usd|eur|gbp|dollars?)\b|\(\$\)", h):
+        return "RAW"
+    return "AUTO"
+
+
+def _parse_claim_amount_m(raw: Any, *, header_scale: str = "AUTO") -> float | None:
+    """Parse a claim amount into $M, respecting explicit units or header scale."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if not (v == v) or v <= 0:
+            return None
+        if header_scale == "M":
+            return round(v, 4)
+        if header_scale == "K":
+            return round(v / 1_000.0, 4)
+        if header_scale == "RAW":
+            return round(v / 1_000_000.0, 4) if v >= 1_000 else round(v, 4)
+        return round(v / 1_000_000.0, 4) if v >= 100_000 else round(v, 4)
+
+    s = str(raw).strip()
+    if not s:
+        return None
+    # Skip percentages or ratios
+    if s.endswith("%"):
+        return None
+    cleaned = s.replace(",", "")
+    m = re.search(
+        r"(?:USD|EUR|GBP|CAD|AUD|JPY|\$|€|£)?\s*(\d+(?:\.\d+)?)\s*(b|bn|billion|m|mm|mn|million|k|thousand)?\b",
+        cleaned,
+        re.I,
+    )
+    if not m:
+        return None
+    num = float(m.group(1))
+    if num <= 0:
+        return None
+    unit = (m.group(2) or "").lower()
+    if unit in ("b", "bn", "billion"):
+        return round(num * 1_000.0, 4)
+    if unit in ("m", "mm", "mn", "million"):
+        return round(num, 4)
+    if unit in ("k", "thousand"):
+        return round(num / 1_000.0, 4)
+    if header_scale == "M":
+        return round(num, 4)
+    if header_scale == "K":
+        return round(num / 1_000.0, 4)
+    if header_scale == "RAW":
+        return round(num / 1_000_000.0, 4) if num >= 1_000 else round(num, 4)
+    return round(num / 1_000_000.0, 4) if num >= 100_000 else round(num, 4)
+
+
+def _detect_peril_cause(text: str) -> str | None:
+    for pat, label in _PERIL_CAUSE_PATTERNS:
+        if pat.search(text):
+            return label
+    return None
+
+
+def _normalize_claim_status(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    return _CLAIM_STATUS_TOKENS.get(s)
+
+
+def _match_header_role(raw_header: str) -> str | None:
+    norm = _norm_col(raw_header)
+    if not norm:
+        return None
+    if norm in _CLAIM_DATE_HEADERS or any(tok in norm for tok in ("loss_date", "date_of_loss", "occ_date", "occurrence_date", "event_date", "accident_date", "loss_year")):
+        return "date"
+    if norm in _CLAIM_AMOUNT_HEADERS or any(tok in norm for tok in ("incurred", "ground_up", "gross_loss", "paid_loss", "claim_amount", "loss_amount", "ultimate_loss", "total_loss")):
+        return "amount"
+    if norm in _CLAIM_PERIL_HEADERS or any(tok in norm for tok in ("cause_of_loss", "peril", "hazard")):
+        return "peril"
+    if norm in _CLAIM_DESC_HEADERS or any(tok in norm for tok in ("description", "event_name", "catastrophe", "narrative")):
+        return "description"
+    if norm in _CLAIM_NO_HEADERS or "claim_no" in norm or "claim_id" in norm or "claim_num" in norm:
+        return "claim_no"
+    if norm in _CLAIM_STATUS_HEADERS or "status" in norm:
+        return "status"
+    return None
+
+
+def _extract_claims_from_tabular_rows(
+    rows: list[list[Any]],
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> list[ExtractedClaimRow]:
+    """Extract claims from arbitrary 2D rows (Excel sheet or CSV) without requiring a fixed template."""
+    extracted: list[ExtractedClaimRow] = []
+    col_roles: dict[str, int] | None = None
+    amount_scale = "AUTO"
+    in_layer_table = False
+
+    for vals in rows:
+        non_empty = [v for v in vals if v is not None and str(v).strip() != ""]
+        if not non_empty:
+            col_roles = None
+            in_layer_table = False
+            continue
+
+        first_text = str(non_empty[0]).strip()
+        if _TOTAL_ROW_RE.match(first_text):
+            continue
+
+        norm_cells = [_norm_col(str(v or "")) for v in vals]
+
+        # Skip layer schedule tables (limit + attachment)
+        has_limit = any(c in {"limit", "limit_m", "layer_limit"} for c in norm_cells)
+        has_att = any(c in {"attachment", "attachment_m", "retention", "excess_of"} for c in norm_cells)
+        if has_limit and has_att:
+            in_layer_table = True
+            col_roles = None
+            continue
+
+        # Detect a claims/loss-run header row
+        candidate_roles: dict[str, int] = {}
+        candidate_amount_header = ""
+        for idx, cell in enumerate(vals):
+            if cell is None:
+                continue
+            cell_s = str(cell).strip()
+            if not cell_s or len(cell_s) > 60:
+                continue
+            role = _match_header_role(cell_s)
+            if role and role not in candidate_roles:
+                candidate_roles[role] = idx
+                if role == "amount":
+                    candidate_amount_header = cell_s
+
+        if "amount" in candidate_roles and (
+            "date" in candidate_roles or "description" in candidate_roles or "peril" in candidate_roles
+        ):
+            col_roles = candidate_roles
+            amount_scale = _header_amount_scale(candidate_amount_header)
+            in_layer_table = False
+            continue
+
+        if in_layer_table:
+            continue
+
+        if col_roles is not None:
+            amt_idx = col_roles["amount"]
+            amt_raw = vals[amt_idx] if amt_idx < len(vals) else None
+            amt_m = _parse_claim_amount_m(amt_raw, header_scale=amount_scale)
+            if amt_m is None or amt_m <= 0:
+                continue
+
+            occ_date, yr = (None, None)
+            if "date" in col_roles and col_roles["date"] < len(vals):
+                occ_date, yr = _parse_claim_date_value(vals[col_roles["date"]])
+
+            desc = ""
+            if "description" in col_roles and col_roles["description"] < len(vals) and vals[col_roles["description"]] is not None:
+                desc = str(vals[col_roles["description"]]).strip()
+
+            peril_raw = ""
+            if "peril" in col_roles and col_roles["peril"] < len(vals) and vals[col_roles["peril"]] is not None:
+                peril_raw = str(vals[col_roles["peril"]]).strip()
+
+            claim_no = None
+            if "claim_no" in col_roles and col_roles["claim_no"] < len(vals) and vals[col_roles["claim_no"]] is not None:
+                claim_no = str(vals[col_roles["claim_no"]]).strip() or None
+
+            status = None
+            if "status" in col_roles and col_roles["status"] < len(vals):
+                status = _normalize_claim_status(vals[col_roles["status"]])
+
+            row_text = " ".join(str(v).strip() for v in non_empty)
+            rps, _ = _extract_region_perils(f"{peril_raw} {desc} {row_text}")
+            peril_cause = peril_raw or _detect_peril_cause(f"{desc} {row_text}")
+            if not desc:
+                desc = peril_cause or (f"Claim {claim_no}" if claim_no else "Historical Loss")
+            if _TOTAL_ROW_RE.match(desc):
+                continue
+
+            extracted.append(
+                ExtractedClaimRow(
+                    occurrence_date=occ_date,
+                    year=yr,
+                    amount_m=amt_m,
+                    currency=default_currency,
+                    peril_cause=peril_cause,
+                    region_peril_key=rps[0] if rps else None,
+                    description=desc,
+                    claim_no=claim_no,
+                    status=status,
+                    source_filename=filename,
+                    confidence=0.90 if (occ_date and desc) else 0.78,
+                )
+            )
+            continue
+
+        # Headerless fallback heuristic: row has date/year + positive amount + descriptive text
+        if len(non_empty) >= 3:
+            occ_date, yr = None, None
+            amt_m: float | None = None
+            text_cells: list[str] = []
+            for cell in vals:
+                if cell is None or str(cell).strip() == "":
+                    continue
+                if occ_date is None:
+                    d_iso, d_yr = _parse_claim_date_value(cell)
+                    if d_iso is not None:
+                        occ_date, yr = d_iso, d_yr
+                        continue
+                if amt_m is None:
+                    # Only treat explicit currency strings or large numbers as amounts in headerless mode
+                    cs = str(cell).strip()
+                    if isinstance(cell, (int, float)) and not isinstance(cell, bool) and (float(cell) >= 1_000 or 0.1 <= float(cell) <= 500):
+                        amt_m = _parse_claim_amount_m(cell)
+                        continue
+                    if re.search(r"[\$€£]|(?:\d+(?:\.\d+)?\s*(?:m|mm|mn|million|k)\b)", cs, re.I):
+                        amt_m = _parse_claim_amount_m(cs)
+                        continue
+                text_cells.append(str(cell).strip())
+
+            if occ_date and amt_m and amt_m > 0 and text_cells:
+                joined = " ".join(text_cells)
+                if re.search(r"\b(?:xs|x/s|excess|inception|expiry|attachment|brokerage)\b", joined, re.I):
+                    continue
+                rps, _ = _extract_region_perils(joined)
+                peril_cause = _detect_peril_cause(joined)
+                extracted.append(
+                    ExtractedClaimRow(
+                        occurrence_date=occ_date,
+                        year=yr,
+                        amount_m=amt_m,
+                        currency=default_currency,
+                        peril_cause=peril_cause,
+                        region_peril_key=rps[0] if rps else None,
+                        description=text_cells[0][:160],
+                        source_filename=filename,
+                        confidence=0.72,
+                    )
+                )
+
+    return extracted
+
+
+def _extract_claims_from_text_lines(
+    text: str,
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> list[ExtractedClaimRow]:
+    """Extract claim rows from free-form or tabular PDF/text loss runs."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    # Pass 1: Try pipe/tab/multi-space delimited table parsing
+    delimited_rows: list[list[Any]] = []
+    for ln in lines:
+        if "|" in ln:
+            parts = [p.strip() for p in ln.strip("|").split("|")]
+            if len(parts) >= 2:
+                delimited_rows.append(parts)
+                continue
+        if "\t" in ln:
+            parts = [p.strip() for p in ln.split("\t")]
+            if len(parts) >= 2:
+                delimited_rows.append(parts)
+                continue
+        parts = [p.strip() for p in re.split(r"\s{2,}", ln) if p.strip()]
+        if len(parts) >= 3:
+            delimited_rows.append(parts)
+
+    table_claims = (
+        _extract_claims_from_tabular_rows(delimited_rows, filename=filename, default_currency=default_currency)
+        if delimited_rows
+        else []
+    )
+
+    # Pass 2: Flexible line-by-line narrative / semi-structured claim extraction
+    date_pat = re.compile(
+        r"\b(?:"
+        r"(?:19\d{2}|20\d{2})[-/]\d{1,2}[-/]\d{1,2}"
+        r"|\d{1,2}[/\-]\d{1,2}[/\-](?:19\d{2}|20\d{2})"
+        r"|\d{1,2}[\s\-]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\s\-]+(?:19\d{2}|20\d{2})"
+        r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\s\-]+\d{1,2},?[\s\-]+(?:19\d{2}|20\d{2})"
+        r"|(?:19\d{2}|20\d{2})"
+        r")\b",
+        re.I,
+    )
+    amount_pat = re.compile(
+        r"(?:"
+        r"(?:USD|EUR|GBP|\$|€|£)\s*\d[\d,]*(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?"
+        r"|\b\d+(?:\.\d+)?\s*(?:m|mm|mn|million|k|thousand)\b"
+        r")",
+        re.I,
+    )
+    claim_no_pat = re.compile(r"\b((?:CLM|CLAIM|CAT|PCS)[-#:\s]*[A-Z0-9-]{2,20})\b", re.I)
+
+    narrative_claims: list[ExtractedClaimRow] = []
+    for ln in lines:
+        if _TOTAL_ROW_RE.match(ln):
+            continue
+        if re.search(r"\b(?:xs|x/s|excess\s+of|inception|expiry|expiration|attachment|deposit\s+premium|rol|signed\s+line)\b", ln, re.I):
+            continue
+
+        dm = date_pat.search(ln)
+        am = amount_pat.search(ln)
+        if not dm or not am:
+            continue
+
+        occ_date, yr = _parse_claim_date_value(dm.group(0))
+        amt_m = _parse_claim_amount_m(am.group(0))
+        if not occ_date or not amt_m or amt_m <= 0:
+            continue
+
+        # Remove matched date & amount tokens to isolate description
+        remainder = ln[: dm.start()] + " " + ln[dm.end() :]
+        remainder = remainder.replace(am.group(0), " ")
+        cm = claim_no_pat.search(remainder)
+        claim_no = cm.group(1).strip() if cm else None
+        if cm:
+            remainder = remainder[: cm.start()] + " " + remainder[cm.end() :]
+
+        status = None
+        for tok, norm_st in _CLAIM_STATUS_TOKENS.items():
+            if re.search(rf"\b{re.escape(tok)}\b", remainder, re.I):
+                status = norm_st
+                break
+
+        desc = re.sub(r"[\s|;:–—-]+", " ", remainder).strip(" -:|,;")
+        if len(desc) < 2:
+            desc = _detect_peril_cause(ln) or "Historical Loss"
+        if _TOTAL_ROW_RE.match(desc):
+            continue
+
+        rps, _ = _extract_region_perils(ln)
+        peril_cause = _detect_peril_cause(ln)
+        narrative_claims.append(
+            ExtractedClaimRow(
+                occurrence_date=occ_date,
+                year=yr,
+                amount_m=amt_m,
+                currency=default_currency,
+                peril_cause=peril_cause,
+                region_peril_key=rps[0] if rps else None,
+                description=desc[:160],
+                claim_no=claim_no,
+                status=status,
+                source_filename=filename,
+                confidence=0.82,
+            )
+        )
+
+    # Prefer table_claims if it yielded structured rows, then merge any additional unique narrative rows
+    combined = list(table_claims)
+    seen = {
+        (c.occurrence_date or str(c.year or ""), round(c.amount_m, 3))
+        for c in combined
+    }
+    for nc in narrative_claims:
+        key = (nc.occurrence_date or str(nc.year or ""), round(nc.amount_m, 3))
+        if key not in seen:
+            seen.add(key)
+            combined.append(nc)
+    return combined
+
+
+def extract_claims_from_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> tuple[list[ExtractedClaimRow], str | None, list[str]]:
+    """Extract claim rows from an Excel, PDF, CSV, or plain-text submission document.
+
+    Returns `(claims, error_message, warnings)`. Never invents claim rows on failure.
+    """
+    if not raw_bytes:
+        return [], f"Document '{filename}' is empty.", []
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        return [], f"Document '{filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit.", []
+
+    ext = Path(filename).suffix.lower()
+    warnings: list[str] = []
+
+    if ext in (".xlsx", ".xlsm"):
+        try:
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        except Exception as exc:
+            return [], f"Could not parse Excel file '{filename}': {exc}", []
+
+        all_claims: list[ExtractedClaimRow] = []
+        try:
+            for sheet_name in wb.sheetnames[:MAX_EXCEL_SHEETS]:
+                ws = wb[sheet_name]
+                sheet_rows: list[list[Any]] = []
+                for row in ws.iter_rows(
+                    max_row=MAX_EXCEL_ROWS_PER_SHEET,
+                    max_col=MAX_EXCEL_COLS,
+                    values_only=True,
+                ):
+                    if row is not None:
+                        sheet_rows.append(list(row))
+                all_claims.extend(
+                    _extract_claims_from_tabular_rows(
+                        sheet_rows,
+                        filename=filename,
+                        default_currency=default_currency,
+                    )
+                )
+        except Exception as exc:
+            return [], f"Error reading Excel sheets in '{filename}': {exc}", []
+        finally:
+            wb.close()
+
+        if not all_claims:
+            warnings.append(f"No recognizable claim rows were found in Excel file '{filename}'.")
+        return all_claims, None, warnings
+
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            chunks: list[str] = []
+            total_chars = 0
+            for page in reader.pages[:MAX_PDF_PAGES]:
+                txt = page.extract_text() or ""
+                if total_chars + len(txt) > MAX_TEXT_CHARS:
+                    chunks.append(txt[: MAX_TEXT_CHARS - total_chars])
+                    break
+                chunks.append(txt)
+                total_chars += len(txt)
+            full_text = "\n".join(chunks)
+        except Exception as exc:
+            return [], f"Could not parse PDF '{filename}': {exc}", []
+
+        if not full_text.strip():
+            return [], f"PDF '{filename}' contains no extractable text (it may be scanned or image-only).", []
+
+        claims = _extract_claims_from_text_lines(
+            full_text,
+            filename=filename,
+            default_currency=default_currency,
+        )
+        if not claims:
+            warnings.append(f"No recognizable claim rows were found in PDF '{filename}'.")
+        return claims, None, warnings
+
+    if ext == ".csv":
+        try:
+            text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
+            rows = [r for r in csv.reader(io.StringIO(text))]
+        except Exception as exc:
+            return [], f"Could not parse CSV '{filename}': {exc}", []
+        claims = _extract_claims_from_tabular_rows(rows, filename=filename, default_currency=default_currency)
+        if not claims:
+            claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
+        if not claims:
+            warnings.append(f"No recognizable claim rows were found in CSV '{filename}'.")
+        return claims, None, warnings
+
+    if ext in (".txt", ".tsv", ".log", ".md"):
+        text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
+        claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
+        if not claims:
+            warnings.append(f"No recognizable claim rows were found in text file '{filename}'.")
+        return claims, None, warnings
+
+    return [], f"Unsupported file format '{ext or 'unknown'}' for claims extraction (expected Excel, PDF, CSV, or TXT).", []
+

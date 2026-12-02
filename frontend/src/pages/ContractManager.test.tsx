@@ -340,4 +340,82 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(await screen.findByText(/Could not load contracts ledger/i)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
   });
+
+  it('renders opened programme dossier inline directly beneath the clicked row and embeds Burn & Claims', async () => {
+    const secondContract = {
+      ...contractFixture,
+      programmeId: 'prog-pacific-27',
+      cedentName: 'Pacific Coastal Ins',
+      programmeName: 'CA Quake XL 2027',
+      profile: { ...contractFixture.profile, uniqueCode: 'RL-2027-002' },
+    };
+    const secondDossier = {
+      ...dossierFixture,
+      contract: secondContract,
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/contracts')) {
+          return new Response(JSON.stringify([contractFixture, secondContract]), { status: 200 });
+        }
+        if (url.includes('prog-pacific-27/dossier')) {
+          return new Response(JSON.stringify(secondDossier), { status: 200 });
+        }
+        if (url.includes('/dossier')) {
+          return new Response(JSON.stringify(dossierFixture), { status: 200 });
+        }
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-pacific-27',
+              programmeName: 'CA Quake XL 2027',
+              currency: 'USD',
+              startYear: 1990,
+              endYear: 2025,
+              numYears: 36,
+              averageAnnualBurnM: 2.1,
+              exLargestBurnM: 1.5,
+              burningCostRatePct: 2.5,
+              modelledElM: 2.0,
+              credibilityBlendedElM: 2.03,
+              recommendedTechnicalRolPct: 4.5,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    // First row opens inline directly under its own <tr>
+    const firstRow = (await screen.findByText('Farmers Group')).closest('tr')!;
+    const firstExpanded = await screen.findByTestId('dossier-row-prog-farmers-us-27');
+    expect(firstRow.nextElementSibling).toBe(firstExpanded);
+
+    // Click second row: its detail renders directly underneath the second row (not at bottom of page)
+    const secondRow = screen.getByText('Pacific Coastal Ins').closest('tr')!;
+    fireEvent.click(secondRow);
+    const secondExpanded = await screen.findByTestId('dossier-row-prog-pacific-27');
+    expect(secondRow.nextElementSibling).toBe(secondExpanded);
+    expect(screen.queryByTestId('dossier-row-prog-farmers-us-27')).toBeNull();
+
+    // Burn & Claims tab is embedded right inside the deal dossier
+    fireEvent.click(await screen.findByRole('button', { name: /Burn & Claims/ }));
+    expect(await screen.findByTestId('burn-claims-prog-pacific-27')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Pull Claims from Submissions' })).toBeTruthy();
+
+    // Clicking the open row again collapses it cleanly
+    fireEvent.click(secondRow);
+    await waitFor(() => expect(screen.queryByTestId('dossier-row-prog-pacific-27')).toBeNull());
+  });
 });

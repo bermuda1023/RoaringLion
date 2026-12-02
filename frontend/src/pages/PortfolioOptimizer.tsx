@@ -191,7 +191,7 @@ export function PortfolioOptimizer({
   onChangeCapital?: (cap: number) => void;
 } = {}) {
   const qc = useQueryClient();
-  const [subTab, setSubTab] = useState<SubTab>('results');
+  const [subTab, setSubTab] = useState<SubTab>('config');
 
   // Core Optimization Config state
   const [mode, setMode] = useState<OptimizerMode>('FORWARD_PLANNING');
