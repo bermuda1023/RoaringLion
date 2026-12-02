@@ -293,7 +293,13 @@ def _densify(stamps: list[_Stamp], step_nm: float = 12.0) -> list[_Stamp]:
     return out
 
 
-def _paint(painted: dict[str, _Paint], counties: dict[str, CountyMeta], s: _Stamp) -> None:
+def _paint(
+    painted: dict[str, _Paint],
+    counties: dict[str, CountyMeta],
+    s: _Stamp,
+    *,
+    model_wind=None,
+) -> None:
     r64_max = max(s.r64_nm, max(s.r64_quads) if s.r64_quads else 0.0)
     reach = min(180.0, r64_max + 70.0)
     if reach <= 0:
@@ -319,6 +325,13 @@ def _paint(painted: dict[str, _Paint], counties: dict[str, CountyMeta], s: _Stam
             if r64_here <= 0 or d > r64_here + 0.5:
                 continue
             w = experienced_wind_kt(d, s.vmax_kt, s.rmax, r64_here)
+            # Outer NWP cap (Eclipse behavior): outside the hurricane core
+            # (d > rmax and outside the inner 50% of R64, or when R64 is broad),
+            # GFS/ECMWF can only cap the outer parametric field downward.
+            if model_wind is not None and d > max(s.rmax, r64_here * 0.65):
+                cap = model_wind(lat, lon)
+                if cap is not None and cap < w:
+                    w = int(round(cap))
             if w >= TS_KT and w > acc.winds[i]:
                 acc.winds[i] = w
 
@@ -392,11 +405,15 @@ def _footprint_geojson(footprint: list[dict[str, Any]], track: list[TrackPoint])
 def compute_storm_impact(
     track: list[TrackPoint] | tuple[TrackPoint, ...],
     *,
+    storm_id: str | None = None,
     rmax_override_nm: float | None = None,
     multiplier: float = DAMAGING_WIND_MULTIPLIER,
     counties: dict[str, CountyMeta] | None = None,
+    model_wind=None,
 ) -> StormImpact:
     """Walk the track and return counties in the wind field with per-band area fractions."""
+    from app.exposure.ibtracs import lookup_ibtracs_fields
+
     geo = counties if counties is not None else county_geo()
     footprint: list[dict[str, Any]] = []
     stamps: list[_Stamp] = []
@@ -406,16 +423,22 @@ def compute_storm_impact(
             continue
         if pt.wind_kt < MIN_FOOTPRINT_WIND_KT or pt.status not in ("HU", ""):
             continue
+        ib = lookup_ibtracs_fields(storm_id, pt.datetime_utc) if storm_id else None
         if rmax_override_nm:
             rmax, rmax_src = max(8.0, rmax_override_nm), "override"
+        elif pt.rmax_nm and pt.rmax_nm > 0:
+            rmax, rmax_src = max(8.0, float(pt.rmax_nm)), "ibtracs"
+        elif ib and ib.rmw_nm and ib.rmw_nm > 0:
+            rmax, rmax_src = max(8.0, float(ib.rmw_nm)), "ibtracs"
         else:
             rmax, rmax_src = willoughby_rmax_nm(pt.wind_kt, pt.lat), "willoughby"
+        raw_r64 = pt.r64_quads or (ib.r64_quads if ib else None)
         quads: tuple[float, float, float, float] | None = None
-        if pt.r64_quads and any(v > 0 for v in pt.r64_quads):
-            quads = tuple(float(v) for v in pt.r64_quads)  # type: ignore[assignment]
+        if raw_r64 and any(v > 0 for v in raw_r64):
+            quads = tuple(float(v) for v in raw_r64)  # type: ignore[assignment]
             nonzero = [v for v in quads if v > 0]
             r64 = sum(nonzero) / len(nonzero)
-            r64_src = "hurdat2"
+            r64_src = "hurdat2" if pt.r64_quads else "ibtracs"
             recon_quads += 1
         else:
             r64 = rmax * multiplier
@@ -428,7 +451,7 @@ def compute_storm_impact(
 
     painted: dict[str, _Paint] = {}
     for s in _densify(stamps):
-        _paint(painted, geo, s)
+        _paint(painted, geo, s, model_wind=model_wind)
 
     impacts: list[CountyImpact] = []
     for acc in painted.values():
@@ -481,13 +504,21 @@ def cached_storm_impact(
     track: list[TrackPoint] | tuple[TrackPoint, ...],
     *,
     rmax_override_nm: float | None = None,
+    model_wind=None,
 ) -> StormImpact:
+    if model_wind is not None:
+        return compute_storm_impact(
+            track,
+            storm_id=storm_id,
+            rmax_override_nm=rmax_override_nm,
+            model_wind=model_wind,
+        )
     key = track_cache_key(storm_id, track, rmax_override_nm)
     hit = _IMPACT_CACHE.get(key)
     if hit is not None:
         _IMPACT_CACHE.move_to_end(key)
         return hit
-    res = compute_storm_impact(track, rmax_override_nm=rmax_override_nm)
+    res = compute_storm_impact(track, storm_id=storm_id, rmax_override_nm=rmax_override_nm)
     _IMPACT_CACHE[key] = res
     while len(_IMPACT_CACHE) > _IMPACT_CACHE_MAX:
         _IMPACT_CACHE.popitem(last=False)

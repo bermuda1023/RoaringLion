@@ -53,6 +53,7 @@ class HurricaneImpactRequest(CamelModel):
     by_category: dict[str, dict[str, float]] | None = None
     county_exposed_fraction: dict[str, float] = Field(default_factory=dict)
     curve_set_id: str | None = None
+    use_nwp_cap: bool = False
 
 
 def resolve_storm_track(
@@ -94,7 +95,15 @@ def build_hurricane_impact(
     linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     sid, name, year, track, rmax_override, synthetic = resolve_storm_track(req.storm_id, req.custom_storm)
-    impact: StormImpact = cached_storm_impact(sid, track, rmax_override_nm=rmax_override)
+    model_wind = None
+    if req.use_nwp_cap:
+        from app.exposure.wind_forecast import outer_wind_cap
+
+        pts = [(p.lat, p.lon) for p in track if p.wind_kt >= 34]
+        model_wind = outer_wind_cap(pts)
+    impact: StormImpact = cached_storm_impact(
+        sid, track, rmax_override_nm=rmax_override, model_wind=model_wind,
+    )
     curve, notes = resolve_curve_set(req.curve_set_id)
     assumptions = normalize_assumptions(req.by_category)
     linked = linked_edm_by_prog or {}

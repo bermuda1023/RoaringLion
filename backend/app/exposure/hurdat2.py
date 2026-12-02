@@ -41,10 +41,11 @@ class TrackPoint:
     lon: float
     wind_kt: int
     pressure_mb: int | None = None
-    # Quadrant radii in nautical miles (NE, SE, SW, NW) when available from HURDAT2 (2004+)
+    # Quadrant radii in nautical miles (NE, SE, SW, NW) when available from HURDAT2 (2004+) / IBTrACS
     r34_quads: tuple[int, int, int, int] | None = None
     r50_quads: tuple[int, int, int, int] | None = None
     r64_quads: tuple[int, int, int, int] | None = None
+    rmax_nm: float | None = None
 
 
 @dataclass(slots=True, frozen=True)

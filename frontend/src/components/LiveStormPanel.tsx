@@ -8,6 +8,38 @@
 
 import { useState, type CSSProperties } from 'react';
 import type { HurricaneOverlayStorm, ReconOverlayData } from './ExposureMap';
+import type { ImageryStatus, WindMapMode } from './exposureMap/weatherTypes';
+
+export interface LiveWeatherControlsState {
+  showGtwo: boolean;
+  onToggleGtwo: () => void;
+  gtwoCount?: number;
+  showNhcGis: boolean;
+  onToggleNhcGis: () => void;
+  showModelTracks: boolean;
+  onToggleModelTracks: () => void;
+  modelTrackCount?: number;
+  showStrikeProb: boolean;
+  onToggleStrikeProb: () => void;
+  showObsStations: boolean;
+  onToggleObsStations: () => void;
+  obsCount?: number;
+  showSst: boolean;
+  onToggleSst: () => void;
+  showSatellite: boolean;
+  onToggleSatellite: () => void;
+  showRadar: boolean;
+  onToggleRadar: () => void;
+  showLightning: boolean;
+  onToggleLightning: () => void;
+  imageryStatus?: ImageryStatus | null;
+  windMode: WindMapMode | null;
+  onWindMode: (mode: WindMapMode | null) => void;
+  showWindParticles: boolean;
+  onToggleWindParticles: () => void;
+  watchesWarnCount?: number;
+  watchesWarnTivM?: number | null;
+}
 
 export interface LiveStormRow {
   stormId: string;
@@ -65,6 +97,7 @@ export function LiveStormPanel({
   onRunCountyImpact,
   onGenerateCustomStorm,
   generatingCustom,
+  weatherControls,
 }: {
   open: boolean;
   collapsed: boolean;
@@ -89,6 +122,7 @@ export function LiveStormPanel({
     hollandB: number;
   }) => void;
   generatingCustom: boolean;
+  weatherControls?: LiveWeatherControlsState;
 }) {
   const [customOpen, setCustomOpen] = useState(false);
   const [customName, setCustomName] = useState('MIAMI CAT 4');
@@ -291,6 +325,179 @@ export function LiveStormPanel({
             >
               Run county impact ({activeStorm.name}) →
             </button>
+          )}
+
+          {weatherControls && (
+            <div
+              data-testid="ee-live-weather-controls"
+              style={{
+                display: 'grid',
+                gap: 6,
+                paddingTop: 6,
+                borderTop: '1px solid var(--ee-ink-200)',
+              }}
+            >
+              <div style={{ fontSize: 10, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ee-ink-500)' }}>
+                Wind Field &amp; NWP
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {(
+                  [
+                    [null, 'Off'],
+                    ['observed', 'Obs IDW'],
+                    ['gfs', 'GFS'],
+                    ['ecmwf', 'ECMWF'],
+                    ['diff-gfs', 'Obs−GFS'],
+                    ['diff-ecmwf', 'Obs−EC'],
+                    ['shear-gfs', 'Shear'],
+                  ] as [WindMapMode | null, string][]
+                ).map(([m, label]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className="ee-chip"
+                    aria-pressed={weatherControls.windMode === m}
+                    onClick={() => weatherControls.onWindMode(m)}
+                    style={
+                      weatherControls.windMode === m && m !== null
+                        ? { background: '#0369a1', borderColor: '#0369a1', color: '#fff' }
+                        : undefined
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+                {weatherControls.windMode && !weatherControls.windMode.startsWith('diff-') && (
+                  <button
+                    type="button"
+                    className="ee-chip"
+                    aria-pressed={weatherControls.showWindParticles}
+                    onClick={weatherControls.onToggleWindParticles}
+                    style={
+                      weatherControls.showWindParticles
+                        ? { background: '#0f766e', borderColor: '#0f766e', color: '#fff' }
+                        : undefined
+                    }
+                  >
+                    Particles
+                  </button>
+                )}
+              </div>
+
+              <div style={{ fontSize: 10, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ee-ink-500)' }}>
+                NHC / ATCF / Ocean / Obs
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showNhcGis}
+                  onClick={weatherControls.onToggleNhcGis}
+                  style={weatherControls.showNhcGis ? { background: '#be123c', borderColor: '#be123c', color: '#fff' } : undefined}
+                >
+                  NHC GIS / Surge
+                </button>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showGtwo}
+                  onClick={weatherControls.onToggleGtwo}
+                  style={weatherControls.showGtwo ? { background: '#d97706', borderColor: '#d97706', color: '#fff' } : undefined}
+                >
+                  7-day GTWO{weatherControls.gtwoCount ? ` (${weatherControls.gtwoCount})` : ''}
+                </button>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showModelTracks}
+                  onClick={weatherControls.onToggleModelTracks}
+                  style={weatherControls.showModelTracks ? { background: '#7c3aed', borderColor: '#7c3aed', color: '#fff' } : undefined}
+                >
+                  ATCF Models{weatherControls.modelTrackCount ? ` (${weatherControls.modelTrackCount})` : ''}
+                </button>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showStrikeProb}
+                  onClick={weatherControls.onToggleStrikeProb}
+                  style={weatherControls.showStrikeProb ? { background: '#dc2626', borderColor: '#dc2626', color: '#fff' } : undefined}
+                >
+                  Strike Prob
+                </button>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showObsStations}
+                  onClick={weatherControls.onToggleObsStations}
+                  style={weatherControls.showObsStations ? { background: '#059669', borderColor: '#059669', color: '#fff' } : undefined}
+                >
+                  Buoys &amp; METAR{weatherControls.obsCount ? ` (${weatherControls.obsCount})` : ''}
+                </button>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showSst}
+                  onClick={weatherControls.onToggleSst}
+                  style={weatherControls.showSst ? { background: '#c2410c', borderColor: '#c2410c', color: '#fff' } : undefined}
+                >
+                  SST (MUR)
+                </button>
+              </div>
+
+              <div style={{ fontSize: 10, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ee-ink-500)' }}>
+                Live Imagery
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showSatellite}
+                  onClick={weatherControls.onToggleSatellite}
+                  style={weatherControls.showSatellite ? { background: '#1e293b', borderColor: '#1e293b', color: '#fff' } : undefined}
+                >
+                  GOES / Himawari
+                </button>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showRadar}
+                  onClick={weatherControls.onToggleRadar}
+                  style={weatherControls.showRadar ? { background: '#0284c7', borderColor: '#0284c7', color: '#fff' } : undefined}
+                >
+                  NEXRAD Radar
+                </button>
+                <button
+                  type="button"
+                  className="ee-chip"
+                  aria-pressed={weatherControls.showLightning}
+                  onClick={weatherControls.onToggleLightning}
+                  style={weatherControls.showLightning ? { background: '#eab308', borderColor: '#eab308', color: '#0f172a' } : undefined}
+                >
+                  GLM Lightning
+                </button>
+              </div>
+
+              {weatherControls.imageryStatus && (
+                <div style={{ fontSize: 10, color: 'var(--ee-ink-600)', lineHeight: 1.35 }}>
+                  {[
+                    weatherControls.imageryStatus.satellite,
+                    weatherControls.imageryStatus.radar,
+                    weatherControls.imageryStatus.lightning,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              )}
+
+              {(weatherControls.watchesWarnCount ?? 0) > 0 && (
+                <div style={{ fontSize: 10.5, padding: '4px 6px', borderRadius: 4, background: '#fdf2f8', border: '1px solid #f472b6', color: '#831843' }}>
+                  <strong>{weatherControls.watchesWarnCount}</strong> coastal watch/warning alert(s)
+                  {weatherControls.watchesWarnTivM != null && (
+                    <> · Exposed TIV: <strong>${weatherControls.watchesWarnTivM.toFixed(1)}M</strong></>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
 

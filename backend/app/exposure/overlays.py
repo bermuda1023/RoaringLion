@@ -204,12 +204,24 @@ HAZARD_LEGENDS: dict[str, dict[str, Any]] = {
         "palette": ["#e0e7ff", "#a5b4fc", "#6366f1", "#4338ca", "#312e81"],
         "note": "Smoothed 0.4° CONUS severe hail climatology grid.",
     },
+    "wildfire": {
+        "title": "Wildfire Burn Density (WFIGS 2016–2026)",
+        "unit": "thousand-acre KDE / cell",
+        "source": "NIFC WFIGS Interagency Perimeters 2016–2026, acres-weighted KDE",
+        "sourceUrl": "https://data-nifc.opendata.arcgis.com/",
+        "palette": ["#f8fafc", "#fef3c7", "#fdba74", "#fb923c", "#dc2626", "#7c2d12", "#1c0a05"],
+        "note": "Real WFIGS fire perimeters Gaussian-smoothed burn-density climatology grid.",
+    },
 }
 
 
-def load_hazard_grid(hazard: Literal["tornado", "hail"]) -> dict[str, Any]:
+def load_hazard_grid(hazard: Literal["tornado", "hail", "wildfire"]) -> dict[str, Any]:
     """Read hazard grid JSON on demand (no permanent memory pin)."""
-    filename = "hazard_tornado_grid.json" if hazard == "tornado" else "hazard_hail_grid.json"
+    filename = {
+        "tornado": "hazard_tornado_grid.json",
+        "hail": "hazard_hail_grid.json",
+        "wildfire": "hazard_wildfire_grid.json",
+    }[hazard]
     path = DATA_DIR / filename
     if not path.exists():
         return {"hazard": hazard, "stepDeg": 0.4, "grid": [], "legend": HAZARD_LEGENDS[hazard]}
@@ -218,17 +230,26 @@ def load_hazard_grid(hazard: Literal["tornado", "hail"]) -> dict[str, Any]:
     cells = raw_data.get("cells") or []
     step_deg = float(raw_data.get("stepDeg", 0.2))
 
-    # Downsample 0.2° -> 0.4° grid (keep every 2nd lat/lon cell) to keep payload
-    # crisp (~2,500 cells instead of ~15,000) and browser WebGL fast.
+    # Downsample fine grids to keep payload crisp and browser WebGL fast.
     sampled: list[dict[str, float]] = []
-    for c in cells:
-        lat = float(c["lat"])
-        lon = float(c["lon"])
-        val = float(c["raw"])
-        if val <= 0:
-            continue
-        if abs((round(lat * 10) % 4)) <= 1 and abs((round(lon * 10) % 4)) <= 1:
-            sampled.append({"lat": lat, "lon": lon, "raw": val})
+    if hazard == "wildfire":
+        stride = 2 if len(cells) > 6000 else 1
+        for c in cells[::stride]:
+            val = float(c["raw"])
+            if val <= 0:
+                continue
+            sampled.append({"lat": float(c["lat"]), "lon": float(c["lon"]), "raw": val})
+        out_step = round(step_deg * (1.5 if stride > 1 else 1.0), 3)
+    else:
+        for c in cells:
+            lat = float(c["lat"])
+            lon = float(c["lon"])
+            val = float(c["raw"])
+            if val <= 0:
+                continue
+            if abs((round(lat * 10) % 4)) <= 1 and abs((round(lon * 10) % 4)) <= 1:
+                sampled.append({"lat": lat, "lon": lon, "raw": val})
+        out_step = max(step_deg * 2.0, 0.4)
 
     if not sampled and cells:
         sampled = [
@@ -251,11 +272,15 @@ def load_hazard_grid(hazard: Literal["tornado", "hail"]) -> dict[str, Any]:
         }
         for c in sampled
     ]
-    stops = [round(raw_min + span * f, 2) for f in (0.0, 0.25, 0.5, 0.75, 1.0)]
+    stops = (
+        [0, 3, 15, 50, 120, 280, 500]
+        if hazard == "wildfire"
+        else [round(raw_min + span * f, 2) for f in (0.0, 0.25, 0.5, 0.75, 1.0)]
+    )
     legend = {**HAZARD_LEGENDS[hazard], "rawMin": round(raw_min, 2), "rawMax": round(raw_max, 2), "stops": stops}
     return {
         "hazard": hazard,
-        "stepDeg": max(step_deg * 2.0, 0.4),
+        "stepDeg": out_step,
         "grid": grid,
         "legend": legend,
     }
@@ -591,8 +616,16 @@ def list_hurricane_tracks(
             affected_states.insert(0, s.landfall_state)
         rps = region_perils_for_states(affected_states)
 
-        track_pts = [
-            {
+        from app.exposure.ibtracs import lookup_ibtracs_fields
+
+        track_pts = []
+        for pt in s.track:
+            ib = lookup_ibtracs_fields(s.storm_id, pt.datetime_utc)
+            rmw_val = pt.rmax_nm or (ib.rmw_nm if ib else None)
+            r34 = pt.r34_quads or (ib.r34_quads if ib else None)
+            r50 = pt.r50_quads or (ib.r50_quads if ib else None)
+            r64 = pt.r64_quads or (ib.r64_quads if ib else None)
+            row_pt: dict[str, Any] = {
                 "lat": pt.lat,
                 "lon": pt.lon,
                 "windKt": pt.wind_kt,
@@ -603,8 +636,15 @@ def list_hurricane_tracks(
                 "datetime": pt.datetime_utc,
                 "isLandfall": "L" in pt.record_id,
             }
-            for pt in s.track
-        ]
+            if rmw_val is not None:
+                row_pt["rmaxNm"] = rmw_val
+            if r34 is not None:
+                row_pt["r34Quads"] = list(r34)
+            if r50 is not None:
+                row_pt["r50Quads"] = list(r50)
+            if r64 is not None:
+                row_pt["r64Quads"] = list(r64)
+            track_pts.append(row_pt)
         # Compute full parametric wind swaths for the first 20 returned storms (others load on-demand)
         swaths = (
             build_track_wind_swaths(s.storm_id, s.name, s.track)
@@ -754,9 +794,19 @@ def _cache_put(key: str, val: dict[str, Any]) -> None:
     _LIVE_CACHE[key] = (time.monotonic(), val)
 
 
-def fetch_live_wildfire() -> dict[str, Any]:
-    """Fetch current NIFC/WFIGS wildfire perimeters with graceful offline fallback."""
-    cached = _cache_get("wildfire")
+def fetch_live_wildfire(
+    *,
+    include_heat: bool = True,
+    day_range: int = 1,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Fetch current NIFC/WFIGS wildfire perimeters + NASA FIRMS heat.
+
+    Degrades cleanly to empty layers when upstream providers are unreachable
+    (no invented perimeters or detections).
+    """
+    cache_key = f"wildfire:{include_heat}:{day_range}:{bbox}"
+    cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
@@ -764,7 +814,7 @@ def fetch_live_wildfire() -> dict[str, Any]:
     features: list[dict[str, Any]] = []
     live = False
     try:
-        params = {
+        params: dict[str, str] = {
             "where": "1=1",
             "outFields": "poly_IncidentName,poly_GISAcres,attr_PercentContained,attr_POOState,attr_FireCause",
             "returnGeometry": "true",
@@ -773,6 +823,12 @@ def fetch_live_wildfire() -> dict[str, Any]:
             "resultRecordCount": "80",
             "orderByFields": "poly_GISAcres DESC",
         }
+        if bbox is not None:
+            w, s, e, n = bbox
+            params["geometry"] = f"{w},{s},{e},{n}"
+            params["geometryType"] = "esriGeometryEnvelope"
+            params["inSR"] = "4326"
+            params["spatialRel"] = "esriSpatialRelIntersects"
         with httpx.Client(timeout=5.0, follow_redirects=True) as client:
             resp = client.get(WFIGS_URL, params=params, headers={"User-Agent": "RoaringLion-ExposureEclipse/1.0"})
             if resp.status_code == 200:
@@ -797,15 +853,46 @@ def fetch_live_wildfire() -> dict[str, Any]:
                             "geometry": geom,
                         }
                     )
-                if features:
-                    live = True
+                live = True
     except Exception:
-        notes.append("Live NIFC/WFIGS feed unavailable — displaying deterministic WUI scenario footprints.")
+        notes.append("Live NIFC/WFIGS perimeter feed unavailable.")
 
-    if not features:
-        features = list(FALLBACK_WILDFIRE_PERIMETERS["features"])
-        if not notes:
-            notes.append("No active CONUS perimeters returned by WFIGS — showing WUI scenario footprints.")
+    active_fires_out: list[dict[str, Any]] = []
+    heat_shape_features: list[dict[str, Any]] = []
+    if include_heat:
+        from app.exposure.live_wildfire import cluster_heat_shapes, fetch_firms_active_fires
+
+        raw_fires, firms_note = fetch_firms_active_fires(bbox=bbox, day_range=day_range)
+        if firms_note:
+            notes.append(firms_note)
+        shapes, kept = cluster_heat_shapes(raw_fires)
+        active_fires_out = [
+            {
+                "lat": a.lat,
+                "lon": a.lon,
+                "brightnessK": a.brightness_k,
+                "frpMw": a.frp_mw,
+                "confidence": a.confidence,
+                "satellite": a.satellite,
+                "source": a.source,
+                "acquiredAt": a.acquired_at,
+            }
+            for a in kept
+        ]
+        heat_shape_features = [
+            {
+                "type": "Feature",
+                "properties": {
+                    "detectionCount": sh.detection_count,
+                    "maxFrpMw": sh.max_frp_mw,
+                    "sumFrpMw": sh.sum_frp_mw,
+                    "firstDetectedAt": sh.first_detected_at,
+                    "lastDetectedAt": sh.last_detected_at,
+                },
+                "geometry": sh.geometry,
+            }
+            for sh in shapes
+        ]
 
     by_state: dict[str, dict[str, Any]] = {}
     for f in features:
@@ -816,13 +903,19 @@ def fetch_live_wildfire() -> dict[str, Any]:
 
     result = {
         "live": live,
-        "source": "NIFC / WFIGS Interagency Perimeters" if live else "RoaringLion WUI Scenario Footprints",
+        "source": "NIFC / WFIGS Interagency Perimeters + NASA FIRMS" if live else "NIFC / WFIGS unavailable",
         "perimeters": {"type": "FeatureCollection", "features": features},
+        "activeFires": active_fires_out,
+        "heatShapes": {"type": "FeatureCollection", "features": heat_shape_features},
         "affectedStates": sorted(by_state.values(), key=lambda x: -x["acres"]),
-        "counts": {"perimeters": len(features)},
+        "counts": {
+            "perimeters": len(features),
+            "activeFires": len(active_fires_out),
+            "heatShapes": len(heat_shape_features),
+        },
         "notes": notes,
     }
-    _cache_put("wildfire", result)
+    _cache_put(cache_key, result)
     return result
 
 
@@ -834,10 +927,18 @@ FLOOD_EVENTS = frozenset({
 SEVERITY_RANK = {"Unknown": 0, "Minor": 1, "Moderate": 2, "Severe": 3, "Extreme": 4}
 
 
-def fetch_live_flood(min_severity: str = "Minor") -> dict[str, Any]:
-    """Fetch active NWS polygon flood alerts with graceful offline fallback."""
+def fetch_live_flood(
+    min_severity: str = "Minor",
+    *,
+    bbox: tuple[float, float, float, float] | None = None,
+    include_inundation: bool = False,
+) -> dict[str, Any]:
+    """Fetch active NWS polygon flood alerts + optional NOAA NWM inundation.
+
+    Degrades cleanly to empty layers when upstream providers are unreachable.
+    """
     min_rank = SEVERITY_RANK.get(min_severity, 1)
-    cache_key = f"flood:{min_rank}"
+    cache_key = f"flood:{min_rank}:{bbox}:{include_inundation}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -879,26 +980,35 @@ def fetch_live_flood(min_severity: str = "Minor") -> dict[str, Any]:
                     )
                     if len(features) >= 120:
                         break
-                if features:
-                    live = True
+                live = True
     except Exception:
-        notes.append("Live NWS flood feed unavailable — displaying deterministic coastal/flash flood footprints.")
+        notes.append("Live NWS flood alert feed unavailable.")
 
-    if not features:
-        features = [
-            f
-            for f in FALLBACK_FLOOD_ALERTS["features"]
-            if SEVERITY_RANK.get(str(f["properties"].get("severity") or "Minor"), 1) >= min_rank
-        ]
-        if not notes:
-            notes.append("No polygon-bearing NWS flood alerts matched — showing deterministic flood footprints.")
+    inundation_features: list[dict[str, Any]] = []
+    inundation_meta: dict[str, Any] = {"available": False, "truncated": False, "referenceTime": None}
+    if include_inundation and bbox is not None:
+        from app.exposure.nwm_inundation import InundationUnavailable, fetch_inundation
+
+        try:
+            inund = fetch_inundation(bbox=bbox)
+            inundation_features = inund.features
+            inundation_meta = {
+                "available": True,
+                "truncated": inund.truncated,
+                "referenceTime": inund.reference_time,
+            }
+            notes.extend(inund.notes)
+        except (ValueError, InundationUnavailable) as exc:
+            notes.append(f"NOAA NWM inundation unavailable: {exc}")
 
     result = {
         "live": live,
         "minSeverity": min_severity,
-        "source": "NOAA / National Weather Service Active Alerts" if live else "RoaringLion Flood Scenario Footprints",
+        "source": "NOAA / NWS Active Alerts" + (" + NWM Inundation" if inundation_meta["available"] else ""),
         "alerts": {"type": "FeatureCollection", "features": features},
-        "counts": {"alerts": len(features)},
+        "inundation": {"type": "FeatureCollection", "features": inundation_features},
+        "inundationMeta": inundation_meta,
+        "counts": {"alerts": len(features), "inundation": len(inundation_features)},
         "notes": notes,
     }
     _cache_put(cache_key, result)
