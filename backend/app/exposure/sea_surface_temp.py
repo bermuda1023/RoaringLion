@@ -18,12 +18,12 @@ INTENSIFICATION_THRESHOLD_C = 26.5
 
 MUR_BASE = "https://coastwatch.pfeg.noaa.gov/erddap/griddap/jplMURSST41mday.csv"
 MUR_TIMEOUT_S = 15
-DEFAULT_MUR_MONTH = "2024-09-16T00:00:00Z"
 LAND_MASK_RADIUS_NM = 25.0
 
 _MUR_CACHE: TtlCache[tuple[float, float, float, float, str], str] = TtlCache(
     ttl_s=3600.0, maxsize=16,
 )
+_MUR_TIME_CACHE: TtlCache[str, str] = TtlCache(ttl_s=6 * 3600.0, maxsize=1)
 
 
 @dataclass(slots=True, frozen=True)
@@ -42,6 +42,33 @@ def _mur_stride_for_bbox(span_deg: float) -> int:
     if span_deg <= 25:
         return 25
     return 50
+
+
+def latest_mur_time() -> str | None:
+    """Newest monthly MUR timestamp published by ERDDAP, or None if the feed is down.
+
+    Live SST must not pin a historical month. A failed lookup is not cached,
+    so the next request can try again.
+    """
+    hit = _MUR_TIME_CACHE.get("latest")
+    if hit:
+        return hit
+    url = f"{MUR_BASE}?time[(last)]"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=MUR_TIMEOUT_S) as r:
+            body = r.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    found: str | None = None
+    for line in body.splitlines():
+        token = line.strip().strip('"')
+        if len(token) >= 20 and token[0:4].isdigit() and "T" in token:
+            found = token if token.endswith("Z") else token + "Z"
+    if not found:
+        return None
+    _MUR_TIME_CACHE.set("latest", found)
+    return found
 
 
 def _mur_csv(west: float, south: float, east: float, north: float, time_iso: str) -> str | None:
@@ -93,15 +120,19 @@ def _drop_us_land(cells: list[SSTPoint]) -> list[SSTPoint]:
 def sst_field(
     bbox: tuple[float, float, float, float],
     *,
-    time_iso: str = DEFAULT_MUR_MONTH,
+    time_iso: str | None = None,
 ) -> tuple[list[SSTPoint], str]:
-    """Fetch JPL MUR SST via NOAA ERDDAP.
+    """Fetch the latest JPL MUR SST field via NOAA ERDDAP.
 
-    Returns ``(points, "mur")`` on success, or ``([], "unavailable")`` when
-    ERDDAP is unreachable or returns no valid water cells.
+    ``time_iso`` overrides the lookup for tests. Returns ``(points, "mur")``
+    on success, or ``([], "unavailable")`` when the time index or the grid
+    cannot be read. A down feed does not invent a historical or synthetic field.
     """
+    when = time_iso or latest_mur_time()
+    if not when:
+        return [], "unavailable"
     west, south, east, north = bbox
-    body = _mur_csv(west, south, east, north, time_iso)
+    body = _mur_csv(west, south, east, north, when)
     if not body:
         return [], "unavailable"
 
@@ -134,11 +165,13 @@ def sst_field(
 
 def clear_cache() -> None:
     _MUR_CACHE.clear()
+    _MUR_TIME_CACHE.clear()
 
 
 __all__ = [
     "INTENSIFICATION_THRESHOLD_C",
     "SSTPoint",
     "clear_cache",
+    "latest_mur_time",
     "sst_field",
 ]

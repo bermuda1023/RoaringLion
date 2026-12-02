@@ -749,34 +749,81 @@ def fetch_model_shear_grid(
 
 _ONE_MIN_FROM_10M = 1.11
 _OUTER_CAP_CACHE: TtlCache[tuple, list] = TtlCache(ttl_s=20 * 60, maxsize=4)
+_OUTER_CAP_MAX_CELLS = 80
+_OUTER_CAP_STEP = 1.2
+_OUTER_CAP_PAD = 1.2
+_OUTER_CAP_CORRIDOR = 1.6
+
+
+def outer_cap_sample_points(
+    track_points: list[tuple[float, float]],
+    *,
+    step: float = _OUTER_CAP_STEP,
+    pad: float = _OUTER_CAP_PAD,
+    corridor: float = _OUTER_CAP_CORRIDOR,
+    limit: int = _OUTER_CAP_MAX_CELLS,
+) -> list[tuple[float, float]]:
+    """1.2° cells along the track, including the northern and inland end.
+
+    Cells farther than ``corridor`` degrees from the track are dropped. If the
+    corridor is still longer than ``limit``, points are taken at even spacing
+    along the track so a south-to-north slice cannot discard landfall.
+    """
+    if not track_points:
+        return []
+    lats = [p[0] for p in track_points]
+    lons = [p[1] for p in track_points]
+    lat0 = math.floor(min(lats) - pad)
+    lat1 = math.ceil(max(lats) + pad)
+    lon0 = math.floor(min(lons) - pad)
+    lon1 = math.ceil(max(lons) + pad)
+    corridor2 = corridor * corridor
+    along: list[tuple[int, float, float]] = []
+    lat = lat0
+    while lat <= lat1 + 0.01:
+        lon = lon0
+        while lon <= lon1 + 0.01:
+            best_i = 0
+            best_d = 1e18
+            for i, (tlat, tlon) in enumerate(track_points):
+                d = (lat - tlat) ** 2 + (lon - tlon) ** 2
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            if best_d <= corridor2:
+                along.append((best_i, round(lat, 2), round(lon, 2)))
+            lon += step
+        lat += step
+    along.sort(key=lambda item: (item[0], item[1], item[2]))
+    cells = [(la, lo) for _i, la, lo in along]
+    if len(cells) <= limit:
+        return cells
+    if limit <= 1:
+        return [cells[len(cells) // 2]]
+    picked: list[tuple[float, float]] = []
+    seen: set[int] = set()
+    for i in range(limit):
+        idx = round(i * (len(cells) - 1) / (limit - 1))
+        if idx in seen:
+            continue
+        seen.add(idx)
+        picked.append(cells[idx])
+    return picked
 
 
 def outer_wind_cap(track_points: list[tuple[float, float]]):
     """Max of GFS and ECMWF 1-minute wind over the next 3 days.
 
-    Sampled on a 1.2 deg grid around the forecast track. Used only to cap the
-    outer parametric wind field (outside the hurricane core). Returns a
-    ``(lat, lon) -> kt`` lookup, or None if neither model answers.
+    Sampled on a 1.2 deg corridor around the forecast track, including
+    landfall and inland points. Used only to cap the outer parametric wind
+    field (outside the hurricane core). Returns a ``(lat, lon) -> kt``
+    lookup, or None if neither model answers.
     """
     if len(track_points) < 1:
         return None
-    lats = [p[0] for p in track_points]
-    lons = [p[1] for p in track_points]
-    lat0 = math.floor(min(lats) - 1.2)
-    lat1 = math.ceil(max(lats) + 1.2)
-    lon0 = math.floor(min(lons) - 1.2)
-    lon1 = math.ceil(max(lons) + 1.2)
-    step = 1.2
-    grid: list[tuple[float, float]] = []
-    lat = lat0
-    while lat <= lat1 + 0.01:
-        lon = lon0
-        while lon <= lon1 + 0.01:
-            grid.append((round(lat, 2), round(lon, 2)))
-            lon += step
-        lat += step
-    if len(grid) > 80:
-        grid = grid[:80]
+    grid = outer_cap_sample_points(track_points)
+    if not grid:
+        return None
     key = tuple(grid)
     cached = _OUTER_CAP_CACHE.get(key)
     if cached is None:
@@ -864,6 +911,7 @@ __all__ = [
     "deep_layer_shear",
     "fetch_model_shear_grid",
     "fetch_model_wind_grid",
+    "outer_cap_sample_points",
     "outer_wind_cap",
     "point_forecast",
 ]

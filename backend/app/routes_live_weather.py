@@ -9,7 +9,7 @@ unreachable — never inventing tracks, advisories, or TIV.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException, Query
@@ -34,6 +34,7 @@ from app.exposure.jma_typhoon import (
 )
 from app.exposure.marine_obs import buoys_in_bbox, land_stations_in_bbox
 from app.exposure.nhc_gis import (
+    NHCForecastFix,
     fetch_forecast_track,
     fetch_peak_surge,
     fetch_prior_forecast_tracks,
@@ -253,6 +254,81 @@ class ShapeTivRequest(CamelModel):
     max_area_deg2: float = Field(default=MAX_SHAPE_AREA_DEG2, gt=0.0, le=MAX_SHAPE_AREA_DEG2)
 
 
+def _init_utc(yyyymmddhh: str) -> datetime | None:
+    try:
+        return datetime.strptime(yyyymmddhh, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def motion_centers(
+    official: list[Any],
+    forecast: list[NHCForecastFix] | None = None,
+) -> list[tuple[str, float, float]]:
+    """Absolute center positions from official a-deck fixes and the NHC forecast track.
+
+    Recon advection slides SFMR samples with this history. An empty list leaves
+    stale aircraft coordinates in place and drops fixes older than the fresh window.
+    """
+    pts: dict[str, tuple[str, float, float]] = {}
+    anchor: datetime | None = None
+    for fix in official or []:
+        base = _init_utc(str(getattr(fix, "init_cycle", "") or ""))
+        if base is None:
+            continue
+        if anchor is None or int(fix.hours_out) == 0:
+            anchor = base
+        when = base + timedelta(hours=int(fix.hours_out))
+        iso = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+        pts[iso] = (iso, float(fix.lat), float(fix.lon))
+    if forecast and anchor is not None:
+        for fix in forecast:
+            when = anchor + timedelta(hours=int(fix.hours_out))
+            iso = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+            pts.setdefault(iso, (iso, float(fix.lat), float(fix.lon)))
+    elif forecast:
+        for fix in forecast:
+            raw = str(fix.valid_time or "")
+            if len(raw) >= 20 and raw[:4].isdigit() and "T" in raw:
+                iso = raw if raw.endswith("Z") else f"{raw}Z"
+                pts[iso] = (iso, float(fix.lat), float(fix.lon))
+    return [pts[key] for key in sorted(pts)]
+
+
+def centers_for_storm(storm_id: str) -> list[tuple[str, float, float]]:
+    """Official fixes plus the NHC forecast track for one storm. Empty when the feed is down."""
+    sid = (storm_id or "").strip().upper()
+    if not sid or is_jma_id(sid):
+        return []
+    try:
+        official = fetch_official_fixes(sid)
+    except Exception:
+        official = []
+    try:
+        forecast = fetch_forecast_track(
+            f"https://www.nhc.noaa.gov/storm_graphics/api/{sid}_TRACK_latest.kmz"
+        )
+    except Exception:
+        forecast = []
+    return motion_centers(official, forecast)
+
+
+def _storm_id_for_recon(recon: dict[str, Any]) -> str:
+    for row in recon.get("activeStorms") or []:
+        sid = str((row or {}).get("stormId") or "").strip().upper()
+        if sid:
+            return sid
+    try:
+        live = fetch_active_nhc_storms()
+    except Exception:
+        return ""
+    for row in live:
+        sid = str(row.get("stormId") or "").strip().upper()
+        if sid:
+            return sid
+    return ""
+
+
 def create_live_weather_router(
     *,
     contract_store: ContractStore,
@@ -376,7 +452,7 @@ def create_live_weather_router(
                 if fx.get("lat") is not None and fx.get("lon") is not None and fx.get("surfaceKt") is not None
             ]
             if samples:
-                extra_obs = advect_recon_obs(samples, [], now)
+                extra_obs = advect_recon_obs(samples, centers_for_storm(_storm_id_for_recon(recon)), now)
         cells, step, obs_pool = wind_field_grid(west, south, east, north, extra_obs=extra_obs or None)
         return {
             "bbox": [west, south, east, north],
@@ -650,7 +726,11 @@ def create_live_weather_router(
             for fx in (recon_data.get("fixes") or [])
             if fx.get("lat") is not None and fx.get("lon") is not None and fx.get("surfaceKt") is not None
         ]
-        advected_recon = advect_recon_obs(recon_samples, [], now) if recon_samples else []
+        advected_recon = (
+            advect_recon_obs(recon_samples, motion_centers(official_fixes, fc_track), now)
+            if recon_samples
+            else []
+        )
         wind_cells, step_deg, obs_pool = wind_field_grid(
             *bbox, now=now, extra_obs=advected_recon or None,
         )
@@ -799,7 +879,9 @@ def create_live_weather_router(
                 for fx in (recon.get("fixes") or [])
                 if fx.get("lat") is not None and fx.get("lon") is not None and fx.get("surfaceKt") is not None
             ]
-            advected = advect_recon_obs(samples, [], now) if samples else []
+            advected = (
+                advect_recon_obs(samples, centers_for_storm(storm_id), now) if samples else []
+            )
             regridded = regrid_with_recon(west, south, east, north, advected)
             if regridded is not None:
                 regrid_cells = _wind_cells_wire(regridded[0])
