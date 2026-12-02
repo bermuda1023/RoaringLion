@@ -255,9 +255,9 @@ export function PortfolioOptimizer({
   const [suggestRetro, setSuggestRetro] = useState(false);
   const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
-  const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(15);
+  const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
   const [minRetroLayers, setMinRetroLayers] = useState<number | null>(null);
-  const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(2);
+  const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(null);
   const [minRetroRol, setMinRetroRol] = useState<number | null>(null);
   const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
   const [numPoints, setNumPoints] = useState(12);
@@ -1036,6 +1036,11 @@ export function PortfolioOptimizer({
                     />
                     Suggest retro from market curves
                   </label>
+                  {suggestRetro && (
+                    <span className="deal-sub">
+                      Leave the layer count blank for a faster run. A count buys whole covers, and that limit is applied to the recommended portfolio.
+                    </span>
+                  )}
                   {suggestRetro && (
                     <>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
