@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.database import Base
@@ -16,8 +16,12 @@ def _utcnow() -> datetime:
 
 class ContractRecord(Base):
     __tablename__ = "contracts"
+    __table_args__ = (
+        Index("uq_contracts_programme_id_lower", text("lower(programme_id)"), unique=True),
+    )
 
     programme_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    unique_code_key: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True)
     chain_id: Mapped[str] = mapped_column(String(80), index=True, default="")
     prior_contract_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     cedent_name: Mapped[str] = mapped_column(String(160), index=True)

@@ -1596,6 +1596,7 @@ def build_synthetic_book_records(
         )
         rec = ContractRecord(
             programme_id=spec.programme_id,
+            unique_code_key=spec.unique_code.strip().lower() or None,
             chain_id=spec.chain_id or f"chain-{spec.programme_id}",
             prior_contract_id=spec.prior_contract_id,
             cedent_name=spec.cedent_name,

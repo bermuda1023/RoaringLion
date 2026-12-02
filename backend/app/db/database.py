@@ -72,6 +72,42 @@ def init_engine(db_url: str | None = None):
         if "watched_folder" not in cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE contracts ADD COLUMN watched_folder VARCHAR(260)"))
+        if "unique_code_key" not in cols:
+            import json as _json
+
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE contracts ADD COLUMN unique_code_key VARCHAR(120)"))
+                rows = conn.execute(text("SELECT programme_id, profile_json FROM contracts")).fetchall()
+                seen_codes: set[str] = set()
+                for pid, raw_prof in rows:
+                    if not raw_prof:
+                        continue
+                    try:
+                        prof = _json.loads(raw_prof)
+                    except Exception:
+                        continue
+                    if not isinstance(prof, dict):
+                        continue
+                    code = str(prof.get("unique_code") or prof.get("uniqueCode") or "").strip().lower()
+                    if code and code not in seen_codes:
+                        seen_codes.add(code)
+                        conn.execute(
+                            text("UPDATE contracts SET unique_code_key = :code WHERE programme_id = :pid"),
+                            {"code": code, "pid": pid},
+                        )
+        with _engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_contracts_unique_code_key "
+                    "ON contracts (unique_code_key) WHERE unique_code_key IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_contracts_programme_id_lower "
+                    "ON contracts (lower(programme_id))"
+                )
+            )
     if "sim_sets" in insp.get_table_names():
         sim_cols = {c["name"] for c in insp.get_columns("sim_sets")}
         if "loss_files_json" not in sim_cols:

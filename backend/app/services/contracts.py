@@ -113,24 +113,29 @@ def _register_issued_identifier(
     identifier: str,
     programme_id: str,
     retired_at: datetime | None = None,
+    allow_existing_owner: bool = False,
 ) -> None:
     cleaned = identifier.strip()
     if not cleaned:
         return
     id_key = _programme_id_key(cleaned) if id_kind == "PROGRAMME_ID" else _unique_code_key(cleaned)
     existing = db.get(IssuedProgrammeIdRecord, id_key)
-    if existing is None:
-        db.add(
-            IssuedProgrammeIdRecord(
-                id_key=id_key,
-                id_kind=id_kind,
-                identifier=cleaned,
-                programme_id=programme_id,
-                retired_at=retired_at,
-            )
+    if existing is not None:
+        label = "Programme ID" if id_kind == "PROGRAMME_ID" else "Programme unique code"
+        if existing.programme_id != programme_id or not allow_existing_owner:
+            raise ValueError(f"{label} '{cleaned}' was previously issued and cannot be reused")
+        if retired_at is not None and existing.retired_at is None:
+            existing.retired_at = retired_at
+        return
+    db.add(
+        IssuedProgrammeIdRecord(
+            id_key=id_key,
+            id_kind=id_kind,
+            identifier=cleaned,
+            programme_id=programme_id,
+            retired_at=retired_at,
         )
-    elif existing.programme_id == programme_id and retired_at is not None and existing.retired_at is None:
-        existing.retired_at = retired_at
+    )
 
 
 def _sync_issued_registry(db) -> None:
@@ -1477,6 +1482,7 @@ class ContractStore:
                 prior_id = "prog-farmers-us-26" if is_farmers else None
                 rec = ContractRecord(
                     programme_id=prog.programme_id,
+                    unique_code_key=profile.unique_code.strip().lower() or None,
                     chain_id=chain_key,
                     prior_contract_id=prior_id,
                     cedent_name=prog.cedent_name,
@@ -1565,6 +1571,7 @@ class ContractStore:
                     db.add(
                         ContractRecord(
                             programme_id="prog-farmers-us-26",
+                            unique_code_key="rl-2026-001",
                             chain_id="chain-prog-farmers-us",
                             prior_contract_id=None,
                             cedent_name=prog.cedent_name,
@@ -2038,6 +2045,25 @@ class ContractStore:
         *,
         _existing_contracts: list[ContractFull] | None = None,
     ) -> ContractFull:
+        direction = payload.direction
+        if payload.is_hedge is True and not is_hedge_direction(direction):
+            direction = ContractDirection.EXTERNAL_RETRO
+        elif payload.is_hedge is False and is_hedge_direction(direction):
+            direction = ContractDirection.ASSUMED
+
+        structure = payload.structure
+        instrument = payload.instrument
+        sim_set_id = payload.sim_set_id
+        if is_ilw_programme(structure, instrument):
+            structure = StructureType.ILW
+            instrument = InstrumentType.INDUSTRY_INDEX
+            if sim_set_id == "sim-synth-cat-v1-100k":
+                sim_set_id = DEFAULT_INDUSTRY_SIM_SET_ID
+
+        snapshot_date = payload.portfolio_snapshot_date
+        if is_unl_retro_hedge(direction, structure, instrument) and not snapshot_date:
+            snapshot_date = payload.inception_date or f"{payload.treaty_year}-01-01"
+
         with get_session() as db:
             if payload.programme_id is not None:
                 prog_id = payload.programme_id.strip()
@@ -2069,151 +2095,144 @@ class ContractStore:
 
             existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
 
-        direction = payload.direction
-        if payload.is_hedge is True and not is_hedge_direction(direction):
-            direction = ContractDirection.EXTERNAL_RETRO
-        elif payload.is_hedge is False and is_hedge_direction(direction):
-            direction = ContractDirection.ASSUMED
-
-        structure = payload.structure
-        instrument = payload.instrument
-        sim_set_id = payload.sim_set_id
-        if is_ilw_programme(structure, instrument):
-            structure = StructureType.ILW
-            instrument = InstrumentType.INDUSTRY_INDEX
-            if sim_set_id == "sim-synth-cat-v1-100k":
-                sim_set_id = DEFAULT_INDUSTRY_SIM_SET_ID
-
-        snapshot_date = payload.portfolio_snapshot_date
-        if is_unl_retro_hedge(direction, structure, instrument) and not snapshot_date:
-            snapshot_date = payload.inception_date or f"{payload.treaty_year}-01-01"
-
-        normalized_payload = payload.model_copy(
-            update={
-                "direction": direction,
-                "is_hedge": is_hedge_direction(direction),
-                "structure": structure,
-                "instrument": instrument,
-                "sim_set_id": sim_set_id,
-                "portfolio_snapshot_date": snapshot_date,
-                "profile": profile,
-            }
-        )
-
-        uplift = normalized_payload.uplift_set or UpliftSet(
-            uplift_set_id=f"upl-{prog_id}",
-            name=f"{normalized_payload.programme_name} Uplift",
-            version=1,
-            rules=[],
-            content_hash=canonical_hash([]),
-        )
-        need_existing = normalized_payload.graph is not None or is_unl_retro_hedge(direction, structure, instrument)
-        all_existing = (
-            _existing_contracts
-            if _existing_contracts is not None
-            else (self.list_contracts() if need_existing else [])
-        )
-        graph = normalized_payload.graph or _default_graph_for_contract(
-            normalized_payload,
-            prog_id,
-            all_contracts=all_existing,
-        )
-        if normalized_payload.graph is not None:
-            ensure_layer_codes(graph, strict=True)
-            validate_pricing_links_one_to_one(prog_id, graph, all_existing)
-        validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
-        if normalized_payload.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS):
-            validate_layers_have_pricing_outputs_for_bind(prog_id, graph, all_existing)
-        collateral = (
-            (
-                0.0
-                if is_hedge_direction(direction)
-                else round(
-                    deployed_capital_m(
-                        normalized_payload.limit * normalized_payload.signed_line,
-                        normalized_payload.deposit_premium * normalized_payload.signed_line,
-                        is_hedge=False,
-                    ),
-                    6,
-                )
+            normalized_payload = payload.model_copy(
+                update={
+                    "direction": direction,
+                    "is_hedge": is_hedge_direction(direction),
+                    "structure": structure,
+                    "instrument": instrument,
+                    "sim_set_id": sim_set_id,
+                    "portfolio_snapshot_date": snapshot_date,
+                    "profile": profile,
+                }
             )
-            if "collateral_required" not in payload.model_fields_set
-            else normalized_payload.collateral_required
-        )
-        chash = canonical_hash({
-            "programme_id": prog_id,
-            "direction": direction.value,
-            "structure": structure.value,
-            "limit": normalized_payload.limit,
-            "signed_line": normalized_payload.signed_line,
-            "rol": normalized_payload.rol,
-            "graph": graph.content_hash,
-            "uplift": uplift.content_hash,
-        })
-        rec = ContractRecord(
-            programme_id=prog_id,
-            chain_id=normalized_payload.chain_id or f"chain-{prog_id}",
-            prior_contract_id=normalized_payload.prior_contract_id,
-            cedent_name=normalized_payload.cedent_name,
-            programme_name=normalized_payload.programme_name,
-            treaty_year=normalized_payload.treaty_year,
-            renewal_period=normalized_payload.renewal_period,
-            office=normalized_payload.office,
-            underwriter=normalized_payload.underwriter,
-            secondary_underwriter=normalized_payload.secondary_underwriter,
-            broker=normalized_payload.broker,
-            fronting_carrier=normalized_payload.fronting_carrier,
-            collateral_cell=normalized_payload.collateral_cell,
-            status=normalized_payload.status.value,
-            direction=direction.value,
-            structure=structure.value,
-            instrument=instrument.value,
-            placement=normalized_payload.placement.value,
-            inception_date=normalized_payload.inception_date,
-            expiry_date=normalized_payload.expiry_date,
-            portfolio_snapshot_date=snapshot_date,
-            hours_clause=normalized_payload.hours_clause,
-            written_line=normalized_payload.written_line,
-            signed_line=normalized_payload.signed_line,
-            limit=normalized_payload.limit,
-            attachment=normalized_payload.attachment,
-            deposit_premium=normalized_payload.deposit_premium,
-            rol=normalized_payload.rol,
-            brokerage_pct=normalized_payload.brokerage_pct,
-            fronting_fee_pct=normalized_payload.fronting_fee_pct,
-            collateral_required=collateral,
-            currency=normalized_payload.currency,
-            sim_set_id=sim_set_id,
-            exposure_eclipse_programme_id=normalized_payload.exposure_eclipse_programme_id,
-            watched_folder=normalized_payload.watched_folder,
-            region_perils_json=json.dumps(normalized_payload.region_perils),
-            perils_json=json.dumps([p.value for p in normalized_payload.perils]),
-            custom_tags_json=json.dumps(normalized_payload.custom_tags),
-            uplift_set_json=uplift.model_dump_json(),
-            graph_json=graph.model_dump_json(),
-            ilw_spec_json=json.dumps(normalized_payload.ilw_spec) if normalized_payload.ilw_spec else None,
-            profile_json=profile.model_dump_json(),
-            version=1,
-            content_hash=chash,
-        )
-        if normalized_payload.layers and normalized_payload.graph is None:
-            _roll_up_layers(rec, graph)
-        else:
-            _sync_profile_rarc_from_layers(rec, _active_rollup_layers(rec, graph))
-        retired_at = datetime.now(timezone.utc) if normalized_payload.status.value in _RETIRED_PROGRAMME_STATUSES else None
-        with get_session() as db:
+
+            uplift = normalized_payload.uplift_set or UpliftSet(
+                uplift_set_id=f"upl-{prog_id}",
+                name=f"{normalized_payload.programme_name} Uplift",
+                version=1,
+                rules=[],
+                content_hash=canonical_hash([]),
+            )
+            need_existing = normalized_payload.graph is not None or is_unl_retro_hedge(direction, structure, instrument)
+            all_existing = (
+                _existing_contracts
+                if _existing_contracts is not None
+                else ([_record_to_full(r) for r in db.query(ContractRecord).all()] if need_existing else [])
+            )
+            graph = normalized_payload.graph or _default_graph_for_contract(
+                normalized_payload,
+                prog_id,
+                all_contracts=all_existing,
+            )
+            if normalized_payload.graph is not None:
+                ensure_layer_codes(graph, strict=True)
+                validate_pricing_links_one_to_one(prog_id, graph, all_existing)
+            validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
+            if normalized_payload.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS):
+                validate_layers_have_pricing_outputs_for_bind(prog_id, graph, all_existing)
+            collateral = (
+                (
+                    0.0
+                    if is_hedge_direction(direction)
+                    else round(
+                        deployed_capital_m(
+                            normalized_payload.limit * normalized_payload.signed_line,
+                            normalized_payload.deposit_premium * normalized_payload.signed_line,
+                            is_hedge=False,
+                        ),
+                        6,
+                    )
+                )
+                if "collateral_required" not in payload.model_fields_set
+                else normalized_payload.collateral_required
+            )
+            chash = canonical_hash({
+                "programme_id": prog_id,
+                "direction": direction.value,
+                "structure": structure.value,
+                "limit": normalized_payload.limit,
+                "signed_line": normalized_payload.signed_line,
+                "rol": normalized_payload.rol,
+                "graph": graph.content_hash,
+                "uplift": uplift.content_hash,
+            })
+            rec = ContractRecord(
+                programme_id=prog_id,
+                unique_code_key=profile.unique_code.strip().lower() or None,
+                chain_id=normalized_payload.chain_id or f"chain-{prog_id}",
+                prior_contract_id=normalized_payload.prior_contract_id,
+                cedent_name=normalized_payload.cedent_name,
+                programme_name=normalized_payload.programme_name,
+                treaty_year=normalized_payload.treaty_year,
+                renewal_period=normalized_payload.renewal_period,
+                office=normalized_payload.office,
+                underwriter=normalized_payload.underwriter,
+                secondary_underwriter=normalized_payload.secondary_underwriter,
+                broker=normalized_payload.broker,
+                fronting_carrier=normalized_payload.fronting_carrier,
+                collateral_cell=normalized_payload.collateral_cell,
+                status=normalized_payload.status.value,
+                direction=direction.value,
+                structure=structure.value,
+                instrument=instrument.value,
+                placement=normalized_payload.placement.value,
+                inception_date=normalized_payload.inception_date,
+                expiry_date=normalized_payload.expiry_date,
+                portfolio_snapshot_date=snapshot_date,
+                hours_clause=normalized_payload.hours_clause,
+                written_line=normalized_payload.written_line,
+                signed_line=normalized_payload.signed_line,
+                limit=normalized_payload.limit,
+                attachment=normalized_payload.attachment,
+                deposit_premium=normalized_payload.deposit_premium,
+                rol=normalized_payload.rol,
+                brokerage_pct=normalized_payload.brokerage_pct,
+                fronting_fee_pct=normalized_payload.fronting_fee_pct,
+                collateral_required=collateral,
+                currency=normalized_payload.currency,
+                sim_set_id=sim_set_id,
+                exposure_eclipse_programme_id=normalized_payload.exposure_eclipse_programme_id,
+                watched_folder=normalized_payload.watched_folder,
+                region_perils_json=json.dumps(normalized_payload.region_perils),
+                perils_json=json.dumps([p.value for p in normalized_payload.perils]),
+                custom_tags_json=json.dumps(normalized_payload.custom_tags),
+                uplift_set_json=uplift.model_dump_json(),
+                graph_json=graph.model_dump_json(),
+                ilw_spec_json=json.dumps(normalized_payload.ilw_spec) if normalized_payload.ilw_spec else None,
+                profile_json=profile.model_dump_json(),
+                version=1,
+                content_hash=chash,
+            )
+            if normalized_payload.layers and normalized_payload.graph is None:
+                _roll_up_layers(rec, graph)
+            else:
+                _sync_profile_rarc_from_layers(rec, _active_rollup_layers(rec, graph))
+            retired_at = datetime.now(timezone.utc) if normalized_payload.status.value in _RETIRED_PROGRAMME_STATUSES else None
             db.add(rec)
             _register_issued_identifier(
-                db, id_kind="PROGRAMME_ID", identifier=prog_id, programme_id=prog_id, retired_at=retired_at
+                db,
+                id_kind="PROGRAMME_ID",
+                identifier=prog_id,
+                programme_id=prog_id,
+                retired_at=retired_at,
+                allow_existing_owner=False,
             )
             _register_issued_identifier(
-                db, id_kind="UNIQUE_CODE", identifier=profile.unique_code, programme_id=prog_id, retired_at=retired_at
+                db,
+                id_kind="UNIQUE_CODE",
+                identifier=profile.unique_code,
+                programme_id=prog_id,
+                retired_at=retired_at,
+                allow_existing_owner=False,
             )
             try:
                 db.commit()
             except IntegrityError as exc:
                 db.rollback()
-                raise ValueError(f"Programme identifier '{prog_id}' or unique code '{profile.unique_code}' is already in use") from exc
+                raise ValueError(
+                    f"Programme identifier '{prog_id}' or unique code '{profile.unique_code}' is already in use"
+                ) from exc
             db.refresh(rec)
             full = _record_to_full(rec)
 
@@ -2232,12 +2251,22 @@ class ContractStore:
             now = datetime.now(timezone.utc)
             retired: list[str] = [rec.programme_id]
             _register_issued_identifier(
-                db, id_kind="PROGRAMME_ID", identifier=rec.programme_id, programme_id=rec.programme_id, retired_at=now
+                db,
+                id_kind="PROGRAMME_ID",
+                identifier=rec.programme_id,
+                programme_id=rec.programme_id,
+                retired_at=now,
+                allow_existing_owner=True,
             )
             ucode = _extract_unique_code(rec.profile_json)
             if ucode:
                 _register_issued_identifier(
-                    db, id_kind="UNIQUE_CODE", identifier=ucode, programme_id=rec.programme_id, retired_at=now
+                    db,
+                    id_kind="UNIQUE_CODE",
+                    identifier=ucode,
+                    programme_id=rec.programme_id,
+                    retired_at=now,
+                    allow_existing_owner=True,
                 )
                 retired.append(ucode)
             db.delete(rec)
@@ -2294,10 +2323,12 @@ class ContractStore:
                                 id_kind="UNIQUE_CODE",
                                 identifier=incoming_code,
                                 programme_id=rec.programme_id,
+                                allow_existing_owner=False,
                             )
                     next_prof = ProgrammeProfile(**v)
                     next_prof.unique_code = prev_code or (next_prof.unique_code or "").strip()
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
+                    rec.unique_code_key = next_prof.unique_code.strip().lower() or None
                     rec.profile_json = next_prof.model_dump_json()
                     _sync_profile_rarc_from_layers(
                         rec,
@@ -2394,12 +2425,22 @@ class ContractStore:
             if "status" in data and rec.status in _RETIRED_PROGRAMME_STATUSES:
                 now = datetime.now(timezone.utc)
                 _register_issued_identifier(
-                    db, id_kind="PROGRAMME_ID", identifier=rec.programme_id, programme_id=rec.programme_id, retired_at=now
+                    db,
+                    id_kind="PROGRAMME_ID",
+                    identifier=rec.programme_id,
+                    programme_id=rec.programme_id,
+                    retired_at=now,
+                    allow_existing_owner=True,
                 )
                 ucode = _extract_unique_code(rec.profile_json)
                 if ucode:
                     _register_issued_identifier(
-                        db, id_kind="UNIQUE_CODE", identifier=ucode, programme_id=rec.programme_id, retired_at=now
+                        db,
+                        id_kind="UNIQUE_CODE",
+                        identifier=ucode,
+                        programme_id=rec.programme_id,
+                        retired_at=now,
+                        allow_existing_owner=True,
                     )
 
             rec.version += 1
@@ -2414,7 +2455,11 @@ class ContractStore:
                 "rol": rec.rol,
             })
             rec.updated_at = datetime.now(timezone.utc)
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError as exc:
+                db.rollback()
+                raise ValueError(f"Programme unique code for '{rec.programme_id}' is already in use") from exc
             db.refresh(rec)
             return _record_to_full(rec)
 
@@ -2845,6 +2890,7 @@ class ContractStore:
             base_name = src.programme_name.replace(f" ({src.treaty_year} Expiring)", "").strip()
             rec = ContractRecord(
                 programme_id=new_id,
+                unique_code_key=new_unique_code.strip().lower() or None,
                 chain_id=chain_id,
                 prior_contract_id=src.programme_id,
                 cedent_name=src.cedent_name,
@@ -2900,9 +2946,23 @@ class ContractStore:
                 content_hash=canonical_hash({"id": new_id, "prior": src.programme_id, "year": next_year}),
             )
             db.add(rec)
-            _register_issued_identifier(db, id_kind="PROGRAMME_ID", identifier=new_id, programme_id=new_id)
-            _register_issued_identifier(db, id_kind="UNIQUE_CODE", identifier=new_unique_code, programme_id=new_id)
-            db.commit()
+            _register_issued_identifier(
+                db, id_kind="PROGRAMME_ID", identifier=new_id, programme_id=new_id, allow_existing_owner=False
+            )
+            _register_issued_identifier(
+                db,
+                id_kind="UNIQUE_CODE",
+                identifier=new_unique_code,
+                programme_id=new_id,
+                allow_existing_owner=False,
+            )
+            try:
+                db.commit()
+            except IntegrityError as exc:
+                db.rollback()
+                raise ValueError(
+                    f"Programme identifier '{new_id}' or unique code '{new_unique_code}' is already in use"
+                ) from exc
             db.refresh(rec)
             out = _record_to_full(rec)
 

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import uuid
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 
+from app.db.database import get_session
+from app.db.models import ContractRecord, IssuedProgrammeIdRecord
 from app.main import app
+from app.services.contracts import _register_issued_identifier
 
 client = TestClient(app)
 
@@ -424,3 +431,180 @@ def test_retired_and_deleted_programme_ids_and_unique_codes_are_never_reused():
     assert r_del_bound.status_code == 422
     assert "bound" in r_del_bound.json()["detail"].lower()
     assert client.get("/api/programmes/prog-farmers-us-27").status_code == 200
+
+
+def test_registry_helper_rejects_other_owner_and_db_enforces_uniqueness():
+    suffix = uuid.uuid4().hex[:8]
+    owner_pid = f"prog-owner-{suffix}"
+    other_pid = f"prog-other-{suffix}"
+    owner_code = f"RL-2027-O{suffix[:5].upper()}"
+
+    r_owner = client.post(
+        "/api/contracts",
+        json={
+            "programmeId": owner_pid,
+            "cedentName": "Owner Mutual",
+            "programmeName": "Owner Cat XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 20.0,
+            "attachment": 40.0,
+            "depositPremium": 4.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": owner_code},
+        },
+    )
+    assert r_owner.status_code == 200, r_owner.text
+
+    # Regression test: _register_issued_identifier must NEVER silently ignore a row owned by another programme
+    with get_session() as db:
+        for allow_owner in (False, True):
+            with pytest.raises(ValueError, match="cannot be reused"):
+                _register_issued_identifier(
+                    db,
+                    id_kind="UNIQUE_CODE",
+                    identifier=owner_code.lower(),
+                    programme_id=other_pid,
+                    allow_existing_owner=allow_owner,
+                )
+            with pytest.raises(ValueError, match="cannot be reused"):
+                _register_issued_identifier(
+                    db,
+                    id_kind="PROGRAMME_ID",
+                    identifier=owner_pid.upper(),
+                    programme_id=other_pid,
+                    allow_existing_owner=allow_owner,
+                )
+
+        # Database unique constraints reject duplicate unique_code_key and case-insensitive programme_id directly
+        owner_rec = db.get(ContractRecord, owner_pid)
+        assert owner_rec is not None
+        assert owner_rec.unique_code_key == owner_code.lower()
+
+        dup_code_rec = ContractRecord(
+            programme_id=other_pid,
+            unique_code_key=owner_code.lower(),
+            chain_id=f"chain-{other_pid}",
+            cedent_name="Dup Mutual",
+            programme_name="Dup XL",
+            treaty_year=2027,
+            renewal_period="AP27",
+            office="BDA",
+            underwriter="Lead Underwriter",
+            broker="Broker A",
+            status="QUOTED",
+            direction="ASSUMED",
+            structure="OCC_XL",
+            instrument="UNL",
+            placement="OPEN_MARKET",
+            sim_set_id=owner_rec.sim_set_id,
+        )
+        db.add(dup_code_rec)
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+        dup_case_pid_rec = ContractRecord(
+            programme_id=owner_pid.upper(),
+            unique_code_key=f"rl-2027-u{suffix[:5]}",
+            chain_id=f"chain-{owner_pid.upper()}",
+            cedent_name="Dup Case Mutual",
+            programme_name="Dup Case XL",
+            treaty_year=2027,
+            renewal_period="AP27",
+            office="BDA",
+            underwriter="Lead Underwriter",
+            broker="Broker A",
+            status="QUOTED",
+            direction="ASSUMED",
+            structure="OCC_XL",
+            instrument="UNL",
+            placement="OPEN_MARKET",
+            sim_set_id=owner_rec.sim_set_id,
+        )
+        db.add(dup_case_pid_rec)
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+        # issued_programme_ids primary key rejects duplicate id_key directly
+        db.add(
+            IssuedProgrammeIdRecord(
+                id_key=f"unique_code:{owner_code.lower()}",
+                id_kind="UNIQUE_CODE",
+                identifier=owner_code,
+                programme_id=other_pid,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+
+def test_concurrent_creates_cannot_commit_duplicate_unique_code_or_programme_id():
+    suffix = uuid.uuid4().hex[:8]
+    shared_code = f"RL-2027-C{suffix[:5].upper()}"
+    barrier_code = threading.Barrier(2)
+
+    def _create_with_code(idx: int):
+        barrier_code.wait(timeout=5)
+        code = shared_code if idx == 0 else shared_code.lower()
+        return client.post(
+            "/api/contracts",
+            json={
+                "cedentName": f"Concurrent Code {idx}",
+                "programmeName": f"Concurrent Code XL {idx}",
+                "treatyYear": 2027,
+                "renewalPeriod": "AP27",
+                "office": "BDA",
+                "underwriter": "Lead Underwriter",
+                "broker": "Broker A",
+                "status": "QUOTED",
+                "direction": "ASSUMED",
+                "structure": "OCC_XL",
+                "limit": 20.0,
+                "attachment": 40.0,
+                "depositPremium": 4.0,
+                "rol": 0.2,
+                "regionPerils": ["US-FL-WS"],
+                "perils": ["WS"],
+                "profile": {"uniqueCode": code},
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_create_with_code, i) for i in range(2)]
+        responses = [f.result() for f in futs]
+
+    statuses = sorted(r.status_code for r in responses)
+    assert statuses == [200, 422], [(r.status_code, r.text) for r in responses]
+    all_contracts = client.get("/api/contracts").json()
+    matching = [c for c in all_contracts if (c["profile"]["uniqueCode"] or "").lower() == shared_code.lower()]
+    assert len(matching) == 1
+
+    # Same concurrency check for case-insensitive programmeId
+    shared_pid = f"prog-conc-{suffix}"
+    barrier_pid = threading.Barrier(2)
+
+    def _create_with_pid(idx: int):
+        barrier_pid.wait(timeout=5)
+        pid = shared_pid if idx == 0 else shared_pid.upper()
+        return _create_deal(f"ConcurrentPid{idx}", programme_id=pid)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_create_with_pid, i) for i in range(2)]
+        pid_responses = [f.result() for f in futs]
+
+    pid_statuses = sorted(r.status_code for r in pid_responses)
+    assert pid_statuses == [200, 422], [(r.status_code, r.text) for r in pid_responses]
+    all_after = client.get("/api/contracts").json()
+    matching_pids = [c for c in all_after if c["programmeId"].lower() == shared_pid.lower()]
+    assert len(matching_pids) == 1
