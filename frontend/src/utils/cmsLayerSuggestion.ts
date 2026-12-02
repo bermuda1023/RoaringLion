@@ -180,7 +180,7 @@ export function applyCmsLayerSuggestion(
     }
     const useLink = Boolean(contractId && linkTo);
     const params: Record<string, unknown> = useLink
-      ? { ...linkParams, contractId, layerNodeId: linkTo, labelName: linkParams.labelName ?? 'Pricing' }
+      ? { ...linkParams, contractId, layerNodeId: linkTo, layerId: linkTo, labelName: linkParams.labelName ?? 'Pricing' }
       : { labelName: 'Pricing' };
     if (useLink) delete params.unlinked;
     const nodeId = freshId(used, `px-${layerId}`, factory, 'px');

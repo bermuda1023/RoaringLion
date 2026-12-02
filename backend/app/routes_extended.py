@@ -73,6 +73,7 @@ from app.services.claims import (
 from app.services.contracts import (
     ContractStore,
     compute_programme_loss_ratio,
+    enrich_layers_with_loss_ratio,
     contract_layers,
     contract_to_programme_deal,
 )
@@ -707,10 +708,31 @@ def create_extended_router(
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
         )
         adj_nodes = dag_eval.views.get("ADJUSTED", [])
-        programme_loss_ratio = compute_programme_loss_ratio(
-            contract_layers(c),
+        enriched_layers = enrich_layers_with_loss_ratio(
+            contract_layers(c, all_contracts=contract_store.list_contracts()),
             adj_nodes,
             c.programme_id,
+        )
+        programme_loss_ratio = compute_programme_loss_ratio(
+            enriched_layers,
+            adj_nodes,
+            c.programme_id,
+        )
+        linked_layers = [l for l in enriched_layers if l.linked_pricing_node_id]
+        active_layers = linked_layers if linked_layers else enriched_layers
+        prog_expected_loss = round(sum(l.expected_loss or 0.0 for l in active_layers), 6)
+        prog_expected_profit = round(sum(l.expected_profit or 0.0 for l in active_layers), 6)
+        prog_technical_price = round(sum(l.technical_price or 0.0 for l in active_layers), 4)
+        prog_our_premium = sum(l.our_premium for l in active_layers)
+        prog_adequacy_pct = (
+            round((prog_our_premium / prog_technical_price) * 100.0, 2)
+            if prog_technical_price > 1e-6 and prog_our_premium > 0
+            else None
+        )
+        prog_margin_pct = (
+            round((prog_expected_profit / prog_our_premium) * 100.0, 2)
+            if prog_our_premium > 1e-6
+            else None
         )
 
         # Related programmes for same cedent
@@ -721,6 +743,8 @@ def create_extended_router(
                 "programmeName": other.programme_name,
                 "treatyYear": other.treaty_year,
                 "renewalPeriod": other.renewal_period,
+                "inceptionDate": other.inception_date,
+                "expiryDate": other.expiry_date,
                 "status": other.status.value,
                 "limit": other.limit,
                 "rol": other.rol,
@@ -771,6 +795,11 @@ def create_extended_router(
                 "graphVersion": dag_eval.graph_version,
                 "computeMs": dag_eval.compute_ms,
                 "programmeLossRatio": programme_loss_ratio,
+                "programmeExpectedLoss": prog_expected_loss,
+                "programmeExpectedProfit": prog_expected_profit,
+                "programmeTechnicalPrice": prog_technical_price,
+                "programmeAdequacyPct": prog_adequacy_pct,
+                "programmeMarginPct": prog_margin_pct,
                 "unadjustedNodes": [m.model_dump(by_alias=True) for m in dag_eval.views.get("UNADJUSTED", [])],
                 "adjustedNodes": [m.model_dump(by_alias=True) for m in adj_nodes],
             },

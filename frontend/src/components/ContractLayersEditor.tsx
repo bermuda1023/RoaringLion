@@ -1,7 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { fetchJson } from '../api/client';
 import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import {
+  LAYER_COLUMN_BY_ID,
+  clampColumnWidth,
+  isDefaultLayerColumnPrefs,
+  loadLayerColumnPrefs,
+  moveColumn,
+  reorderColumns,
+  resetLayerColumnPrefs,
+  saveLayerColumnPrefs,
+  type LayerColumnId,
+  type LayerColumnPrefs,
+} from '../utils/layerColumns';
 import {
   computeLayerLossRatio,
   computeTotalLossRatio,
@@ -12,6 +24,8 @@ import { composeLabel, nextLayerCode, nodeTerms } from '../utils/nodeLabels';
 
 export interface ContractLayer {
   nodeId: string;
+  layerId?: string;
+  programmeId?: string;
   layerCode: string;
   label: string;
   nodeType: string;
@@ -30,11 +44,16 @@ export interface ContractLayer {
   rarcPct: number | null;
   expectedLoss?: number | null;
   expectedRip?: number | null;
+  expectedProfit?: number | null;
   lossRatio?: number | null;
+  technicalPrice?: number | null;
+  rateAdequacyPct?: number | null;
+  marginPct?: number | null;
   editable: string[];
   name: string;
   terms: string | null;
   autoLabel: boolean;
+  hasLinkedPricingOutput?: boolean;
   linkedPricingNodeId?: string | null;
   linkedPricingLabel?: string | null;
   linkedFeederNodeId?: string | null;
@@ -143,6 +162,42 @@ export function ContractLayersEditor({
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [newLayer, setNewLayer] = useState<NewLayerDraft | null>(null);
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
+  const [colPrefs, setColPrefs] = useState<LayerColumnPrefs>(() => loadLayerColumnPrefs());
+  const [dragColId, setDragColId] = useState<LayerColumnId | null>(null);
+  const [dragOverColId, setDragOverColId] = useState<LayerColumnId | null>(null);
+  const resizeStateRef = useRef<{ id: LayerColumnId; startX: number; startW: number } | null>(null);
+
+  const updateColPrefs = (updater: (prev: LayerColumnPrefs) => LayerColumnPrefs) => {
+    setColPrefs((prev) => {
+      const next = updater(prev);
+      saveLayerColumnPrefs(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      const st = resizeStateRef.current;
+      if (!st) return;
+      const nextWidth = clampColumnWidth(st.id, st.startW + (e.clientX - st.startX));
+      updateColPrefs((prev) => ({ ...prev, widths: { ...prev.widths, [st.id]: nextWidth } }));
+    };
+    const onMouseUp = () => {
+      resizeStateRef.current = null;
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, []);
+
+  const hasCustomColumns = !isDefaultLayerColumnPrefs(colPrefs);
+  const hasCustomWidths = Object.keys(colPrefs.widths).length > 0;
+  const colWidth = (id: LayerColumnId) => colPrefs.widths[id] ?? LAYER_COLUMN_BY_ID[id].defaultWidth;
+  const totalCustomWidth =
+    26 + 40 + colPrefs.order.reduce((sum, id) => sum + colWidth(id), 0);
 
   const layersQ = useQuery({
     queryKey: ['contractLayers', programmeId],
@@ -415,11 +470,15 @@ export function ContractLayersEditor({
   const cell = (
     layer: ContractLayer,
     field: Field,
-    opts: { width?: number; step?: string; suffix?: string; ariaLabel?: string; placeholder?: string } = {},
+    opts: { width?: number; step?: string; suffix?: string; ariaLabel?: string; placeholder?: string; title?: string } = {},
   ) => {
     if (!layer.editable.includes(field)) {
       const v = initialText(layer, field);
-      return <span style={{ color: 'var(--text-faint)' }}>{v === '' ? '—' : opts.suffix ? `${v}${opts.suffix}` : v}</span>;
+      return (
+        <span style={{ color: 'var(--text-faint)' }} title={opts.title}>
+          {v === '' ? '—' : opts.suffix ? `${v}${opts.suffix}` : v}
+        </span>
+      );
     }
     const changed = draft[layer.nodeId]?.[field] !== undefined || (field === 'depositPremium' && repricedByRol(layer));
     const isText = field === 'label' || field === 'layerCode';
@@ -429,13 +488,21 @@ export function ContractLayersEditor({
         step={opts.step ?? 'any'}
         aria-label={opts.ariaLabel}
         placeholder={opts.placeholder}
+        title={opts.title}
         value={text(layer, field)}
         onChange={(e) => setField(layer.nodeId, field, e.target.value)}
-        className={`cell-input ${changed ? 'changed' : ''}${field === 'layerCode' ? ' mono' : ''}`}
+        className={`cell-input ${changed ? 'changed' : ''}${field === 'layerCode' ? ' mono' : ''}${field === 'label' ? ' layer-name-input' : ''}`}
         style={{ textAlign: isText ? 'left' : 'right' }}
       />
     );
   };
+
+  const totalEl = rollupLayers.reduce((s, { live: l }) => s + (l.expectedLoss ?? 0), 0);
+  const hasAnyEl = rollupLayers.some(({ live: l }) => l.expectedLoss != null);
+  const totalTechPrice = rollupLayers.reduce((s, { layer }) => s + (layer.technicalPrice ?? 0), 0);
+  const totalAdequacy =
+    totalTechPrice > 1e-6 && totals.ourPremium > 0 ? (totals.ourPremium / totalTechPrice) * 100 : null;
+  const colSpanAll = colPrefs.order.length + 2;
 
   if (layersQ.isError) return <div className="error-banner">{String((layersQ.error as Error).message)}</div>;
   if (!layersQ.data) return <div style={{ color: 'var(--text-muted)', padding: 12 }}>Loading layers…</div>;
@@ -448,10 +515,20 @@ export function ContractLayersEditor({
             Layer Terms &amp; Lines
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Limits, attachments and premiums are $M at 100%. Open a row for modelled EL, reinstatements, RIP and the pricing link. Our share = 100% × signed line ({currency}).
+            Limits, attachments and premiums are $M at 100%. Drag column headers to reorder or drag edges to resize. Our share = 100% × signed line ({currency}).
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          {hasCustomColumns && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setColPrefs(resetLayerColumnPrefs())}
+              title="Reset column order and widths to default"
+            >
+              Reset columns
+            </button>
+          )}
           <button
             className="btn btn-ghost"
             onClick={() => setNewLayer((nl) => (nl ? null : blankLayer(layers)))}
@@ -488,33 +565,128 @@ export function ContractLayersEditor({
       {layers.length === 0 && !newLayer ? (
         <div className="empty-cell">This programme has no layers yet. Use “+ Add layer” or add financial-terms nodes in the Structuring Studio.</div>
       ) : (
-        <div className="table-wrap layer-terms">
-          <table>
+        <div className={`table-wrap layer-terms${hasCustomWidths ? ' has-custom-widths' : ''}`}>
+          <table style={hasCustomWidths ? { width: `${totalCustomWidth}px`, minWidth: '100%' } : undefined}>
             <colgroup>
               <col className="col-toggle" />
-              <col className="col-id" />
-              <col className="col-name" />
-              <col className="col-type" />
-              <col className="col-xs" />
-              <col className="col-price" />
-              <col className="col-lines" />
-              <col className="col-rarc" />
-              <col className="col-lr" />
-              <col className="col-ours" />
+              {colPrefs.order.map((colId) => {
+                const customW = colPrefs.widths[colId];
+                return (
+                  <col
+                    key={colId}
+                    className={`col-${colId}`}
+                    style={customW != null ? { width: `${customW}px` } : undefined}
+                  />
+                );
+              })}
               <col className="col-act" />
             </colgroup>
             <thead>
               <tr>
                 <th aria-label="Row detail" />
-                <th title="Unique identifier within this programme">ID</th>
-                <th title="Layer name">Name</th>
-                <th title="Layer type">Type</th>
-                <th title="Limit and attachment, $M at 100%">Limit xs att</th>
-                <th title="Deposit premium $M at 100%, and rate on line">Prem / ROL</th>
-                <th title="Written and signed line, and brokerage, percent">W / S / Br</th>
-                <th className="num" title="Risk-adjusted rate change for this layer, percent">RARC %</th>
-                <th className="num" title="Read-only modelled Loss Ratio: Adjusted EL / (Deposit Premium + Expected RIP)">Loss Ratio</th>
-                <th title="Our limit, premium and premium net of brokerage">Ours</th>
+                {colPrefs.order.map((colId, idx) => {
+                  const def = LAYER_COLUMN_BY_ID[colId];
+                  const isDragOver = dragOverColId === colId && dragColId !== colId;
+                  return (
+                    <th
+                      key={colId}
+                      data-col-id={colId}
+                      draggable
+                      className={`${def.numeric ? 'num ' : ''}layer-col-th${isDragOver ? ' th-drag-over' : ''}`}
+                      title={`${def.title} (drag to reorder, drag right edge to resize)`}
+                      onDragStart={(e) => {
+                        setDragColId(colId);
+                        e.dataTransfer.effectAllowed = 'move';
+                        try {
+                          e.dataTransfer.setData('text/plain', colId);
+                        } catch {
+                          // jsdom fallback
+                        }
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        if (dragColId && dragColId !== colId) setDragOverColId(colId);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverColId === colId) setDragOverColId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const from = dragColId ?? (e.dataTransfer?.getData('text/plain') as LayerColumnId | '');
+                        if (from && from in LAYER_COLUMN_BY_ID && from !== colId) {
+                          updateColPrefs((prev) => ({
+                            ...prev,
+                            order: reorderColumns(prev.order, from as LayerColumnId, colId),
+                          }));
+                        }
+                        setDragColId(null);
+                        setDragOverColId(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragColId(null);
+                        setDragOverColId(null);
+                      }}
+                    >
+                      <div className="layer-th-inner">
+                        <span className="layer-th-label">{def.label}</span>
+                        <span className="col-move-controls">
+                          <button
+                            type="button"
+                            className="col-move-btn"
+                            aria-label={`Move ${def.label} column left`}
+                            title={`Move ${def.label} left`}
+                            disabled={idx === 0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              updateColPrefs((prev) => ({ ...prev, order: moveColumn(prev.order, colId, -1) }));
+                            }}
+                          >
+                            ‹
+                          </button>
+                          <button
+                            type="button"
+                            className="col-move-btn"
+                            aria-label={`Move ${def.label} column right`}
+                            title={`Move ${def.label} right`}
+                            disabled={idx === colPrefs.order.length - 1}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              updateColPrefs((prev) => ({ ...prev, order: moveColumn(prev.order, colId, 1) }));
+                            }}
+                          >
+                            ›
+                          </button>
+                        </span>
+                      </div>
+                      <span
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label={`Resize ${def.label} column`}
+                        title="Drag to resize column (double-click to reset)"
+                        className="col-resize-handle"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const thEl = e.currentTarget.parentElement;
+                          const measured = thEl ? thEl.getBoundingClientRect().width : colWidth(colId);
+                          resizeStateRef.current = {
+                            id: colId,
+                            startX: e.clientX,
+                            startW: measured > 0 ? measured : colWidth(colId),
+                          };
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          updateColPrefs((prev) => {
+                            const nextW = { ...prev.widths };
+                            delete nextW[colId];
+                            return { ...prev, widths: nextW };
+                          });
+                        }}
+                      />
+                    </th>
+                  );
+                })}
                 <th aria-label="Actions" />
               </tr>
             </thead>
@@ -526,7 +698,128 @@ export function ContractLayersEditor({
                   ? layer.linkedFeederLabel
                     ? `1:1 linked Pricing Output: ${layer.linkedPricingLabel} · Feeder: ${layer.linkedFeederLabel}`
                     : `1:1 linked Pricing Output: ${layer.linkedPricingLabel}`
-                  : 'No pricing output linked';
+                  : 'No pricing output linked — cannot bind until linked in Structuring Studio';
+
+                const renderDataCell = (colId: LayerColumnId) => {
+                  switch (colId) {
+                    case 'layerCode':
+                      return (
+                        <td key={colId} title={`Layer ID: ${layer.layerId || layer.nodeId}`}>
+                          {cell(layer, 'layerCode', { title: `Layer ID: ${layer.layerId || layer.nodeId}` })}
+                        </td>
+                      );
+                    case 'label':
+                      return (
+                        <td key={colId} className="layer-name-cell" title={fullLabel || layer.label}>
+                          {cell(layer, 'label', { title: fullLabel || layer.label })}
+                          {fullLabel && (
+                            <div className="layer-terms-line" title={fullLabel}>
+                              {fullLabel}
+                            </div>
+                          )}
+                        </td>
+                      );
+                    case 'type':
+                      return (
+                        <td key={colId} title={TYPE_LABEL[layer.nodeType] ?? layer.nodeType}>
+                          {TYPE_SHORT[layer.nodeType] ?? layer.nodeType}
+                        </td>
+                      );
+                    case 'xs':
+                      return (
+                        <td key={colId}>
+                          <div className="layer-cluster">
+                            {cell(layer, 'limit', { step: '1' })}
+                            <span className="sep">xs</span>
+                            {cell(layer, 'attachment', { step: '1' })}
+                          </div>
+                        </td>
+                      );
+                    case 'price':
+                      return (
+                        <td key={colId}>
+                          <div className="layer-cluster">
+                            {cell(layer, 'depositPremium', { step: '0.1' })}
+                            {layer.editable.includes('rol') ? (
+                              <input
+                                type="number"
+                                step="0.25"
+                                aria-label={`ROL for ${layer.label}`}
+                                value={draft[layer.nodeId]?.rol ?? (l.rol == null ? '' : String(Number((l.rol * 100).toFixed(2))))}
+                                onChange={(e) => setField(layer.nodeId, 'rol', e.target.value)}
+                                className={`cell-input ${draft[layer.nodeId]?.rol !== undefined ? 'changed' : ''}`}
+                                style={{ textAlign: 'right' }}
+                                title="Edit ROL to reprice the layer; premium follows"
+                              />
+                            ) : (
+                              <span>{l.rol == null ? '—' : fmtRatioPct(l.rol, 1)}</span>
+                            )}
+                          </div>
+                        </td>
+                      );
+                    case 'lines':
+                      return (
+                        <td key={colId}>
+                          <div className="layer-cluster">
+                            {cell(layer, 'writtenLine', { step: '0.5', ariaLabel: `Written line for ${layer.label}` })}
+                            {cell(layer, 'signedLine', { step: '0.5', ariaLabel: `Signed line for ${layer.label}` })}
+                            {cell(layer, 'brokeragePct', { step: '0.5', ariaLabel: `Brokerage for ${layer.label}` })}
+                          </div>
+                        </td>
+                      );
+                    case 'rarc':
+                      return (
+                        <td key={colId} className="num">
+                          {cell(layer, 'rarcPct', { step: '0.1', ariaLabel: `RARC for ${layer.label}`, placeholder: '—' })}
+                        </td>
+                      );
+                    case 'lr':
+                      return (
+                        <td
+                          key={colId}
+                          className="num"
+                          title="Read-only modelled Loss Ratio: Adjusted EL / (Deposit Premium + Expected RIP)"
+                          style={{ color: l.lossRatio == null ? 'var(--text-faint)' : 'var(--text)', fontWeight: 600 }}
+                        >
+                          {l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}
+                        </td>
+                      );
+                    case 'el':
+                      return (
+                        <td key={colId} className="num ours" title={linkTitle}>
+                          <span style={{ color: l.expectedLoss == null ? 'var(--text-faint)' : 'var(--accent)', fontWeight: 600 }}>
+                            {l.expectedLoss == null ? '—' : fmtMoneyM(l.expectedLoss, 2)}
+                          </span>
+                          <span
+                            style={{
+                              color:
+                                layer.rateAdequacyPct == null
+                                  ? 'var(--text-faint)'
+                                  : layer.rateAdequacyPct >= 100
+                                    ? 'var(--positive)'
+                                    : 'var(--warning)',
+                            }}
+                            title={
+                              layer.rateAdequacyPct != null
+                                ? `Rate adequacy ${layer.rateAdequacyPct.toFixed(1)}% · Tech price ${layer.technicalPrice != null ? fmtMoneyM(layer.technicalPrice, 2) : '—'}`
+                                : 'Rate adequacy unavailable'
+                            }
+                          >
+                            {layer.rateAdequacyPct == null ? '—' : `${layer.rateAdequacyPct.toFixed(0)}% adq`}
+                          </span>
+                        </td>
+                      );
+                    case 'ours':
+                      return (
+                        <td key={colId} className="ours">
+                          <span title="Our limit">{l.ourLimit == null ? '—' : fmtMoneyM(l.ourLimit, 1)}</span>
+                          <span title="Our premium">{l.ourPremium == null ? '—' : fmtMoneyM(l.ourPremium, 1)}</span>
+                          <span title="Our premium net of brokerage">{l.ourNet == null ? '—' : fmtMoneyM(l.ourNet, 1)}</span>
+                        </td>
+                      );
+                  }
+                };
+
                 return (
                   <Fragment key={layer.nodeId}>
                     <tr>
@@ -542,64 +835,7 @@ export function ContractLayersEditor({
                           {open ? '▾' : '▸'}
                         </button>
                       </td>
-                      <td>{cell(layer, 'layerCode')}</td>
-                      <td>
-                        {cell(layer, 'label')}
-                        {fullLabel && (
-                          <div className="layer-terms-line" title={fullLabel}>
-                            {fullLabel}
-                          </div>
-                        )}
-                      </td>
-                      <td title={TYPE_LABEL[layer.nodeType] ?? layer.nodeType}>{TYPE_SHORT[layer.nodeType] ?? layer.nodeType}</td>
-                      <td>
-                        <div className="layer-cluster">
-                          {cell(layer, 'limit', { step: '1' })}
-                          <span className="sep">xs</span>
-                          {cell(layer, 'attachment', { step: '1' })}
-                        </div>
-                      </td>
-                      <td>
-                        <div className="layer-cluster">
-                          {cell(layer, 'depositPremium', { step: '0.1' })}
-                          {layer.editable.includes('rol') ? (
-                            <input
-                              type="number"
-                              step="0.25"
-                              aria-label={`ROL for ${layer.label}`}
-                              value={draft[layer.nodeId]?.rol ?? (l.rol == null ? '' : String(Number((l.rol * 100).toFixed(2))))}
-                              onChange={(e) => setField(layer.nodeId, 'rol', e.target.value)}
-                              className={`cell-input ${draft[layer.nodeId]?.rol !== undefined ? 'changed' : ''}`}
-                              style={{ textAlign: 'right' }}
-                              title="Edit ROL to reprice the layer; premium follows"
-                            />
-                          ) : (
-                            <span>{l.rol == null ? '—' : fmtRatioPct(l.rol, 1)}</span>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        <div className="layer-cluster">
-                          {cell(layer, 'writtenLine', { step: '0.5', ariaLabel: `Written line for ${layer.label}` })}
-                          {cell(layer, 'signedLine', { step: '0.5', ariaLabel: `Signed line for ${layer.label}` })}
-                          {cell(layer, 'brokeragePct', { step: '0.5', ariaLabel: `Brokerage for ${layer.label}` })}
-                        </div>
-                      </td>
-                      <td className="num">
-                        {cell(layer, 'rarcPct', { step: '0.1', ariaLabel: `RARC for ${layer.label}`, placeholder: '—' })}
-                      </td>
-                      <td
-                        className="num"
-                        title="Read-only modelled Loss Ratio: Adjusted EL / (Deposit Premium + Expected RIP)"
-                        style={{ color: l.lossRatio == null ? 'var(--text-faint)' : 'var(--text)', fontWeight: 600 }}
-                      >
-                        {l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}
-                      </td>
-                      <td className="ours">
-                        <span title="Our limit">{l.ourLimit == null ? '—' : fmtMoneyM(l.ourLimit, 1)}</span>
-                        <span title="Our premium">{l.ourPremium == null ? '—' : fmtMoneyM(l.ourPremium, 1)}</span>
-                        <span title="Our premium net of brokerage">{l.ourNet == null ? '—' : fmtMoneyM(l.ourNet, 1)}</span>
-                      </td>
+                      {colPrefs.order.map(renderDataCell)}
                       <td>
                         <button
                           className="icon-btn"
@@ -618,8 +854,12 @@ export function ContractLayersEditor({
                     </tr>
                     {open && (
                       <tr className="layer-detail">
-                        <td colSpan={11}>
+                        <td colSpan={colSpanAll}>
                           <div className="layer-detail-grid">
+                            <div>
+                              <span>Unique Layer ID</span>
+                              <b className="mono">{layer.layerId || layer.nodeId}</b>
+                            </div>
                             <div>
                               <span>Loss Ratio</span>
                               <b>{l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</b>
@@ -628,6 +868,20 @@ export function ContractLayersEditor({
                               <span>Modelled EL (Adj)</span>
                               <b style={{ color: 'var(--accent)' }}>
                                 {l.expectedLoss == null ? '—' : fmtMoneyM(l.expectedLoss, 3)}
+                              </b>
+                            </div>
+                            <div>
+                              <span>Tech Price / Adequacy</span>
+                              <b>
+                                {layer.technicalPrice == null ? '—' : fmtMoneyM(layer.technicalPrice, 2)}
+                                {layer.rateAdequacyPct != null ? ` (${layer.rateAdequacyPct.toFixed(1)}%)` : ''}
+                              </b>
+                            </div>
+                            <div>
+                              <span>Expected Profit / Margin</span>
+                              <b>
+                                {layer.expectedProfit == null ? '—' : fmtMoneyM(layer.expectedProfit, 2)}
+                                {layer.marginPct != null ? ` (${fmtPct(layer.marginPct, 1, { signed: true })})` : ''}
                               </b>
                             </div>
                             <label>
@@ -640,7 +894,7 @@ export function ContractLayersEditor({
                             </label>
                             <div title={linkTitle}>
                               <span>Pricing output</span>
-                              <b>{layer.linkedPricingLabel || 'Not linked'}</b>
+                              <b>{layer.linkedPricingLabel || 'Not linked (bind blocked)'}</b>
                               {layer.linkedFeederLabel ? <b>Feeder {layer.linkedFeederLabel}</b> : null}
                             </div>
                             <div>
@@ -669,60 +923,87 @@ export function ContractLayersEditor({
                       })
                     : null;
                 const net = sg != null ? ((prem * sg) / 100) * (1 - (parseNum(newLayer.brokeragePct) ?? 10) / 100) : null;
+
+                const renderNewCell = (colId: LayerColumnId) => {
+                  switch (colId) {
+                    case 'layerCode':
+                      return <td key={colId}>{nlField('layerCode', { placeholder: 'L1' })}</td>;
+                    case 'label':
+                      return (
+                        <td key={colId} className="layer-name-cell">
+                          {nlField('name', { placeholder: 'Name' })}
+                          {terms && (
+                            <div className="layer-terms-line" title={composeLabel(newLayer.name.trim() || 'New layer', terms)}>
+                              {composeLabel(newLayer.name.trim() || 'New layer', terms)}
+                            </div>
+                          )}
+                        </td>
+                      );
+                    case 'type':
+                      return (
+                        <td key={colId}>
+                          <select
+                            aria-label="New layer type"
+                            value={newLayer.layerType}
+                            onChange={(e) => setNewLayer({ ...newLayer, layerType: e.target.value as NewLayerDraft['layerType'] })}
+                            className="cell-input changed"
+                          >
+                            <option value="OCC_XL">Occ</option>
+                            <option value="AGG_XL">Agg</option>
+                            <option value="ILW_OPTION">ILW</option>
+                          </select>
+                        </td>
+                      );
+                    case 'xs':
+                      return (
+                        <td key={colId}>
+                          <div className="layer-cluster">
+                            {nlField('limit', { step: '1' })}
+                            <span className="sep">xs</span>
+                            {nlField('attachment', { step: '1' })}
+                          </div>
+                        </td>
+                      );
+                    case 'price':
+                      return (
+                        <td key={colId}>
+                          <div className="layer-cluster">
+                            {nlField('depositPremium', { step: '0.1', placeholder: '0' })}
+                            <span title="ROL from premium and limit">{lim ? fmtRatioPct(prem / lim, 1) : '—'}</span>
+                          </div>
+                        </td>
+                      );
+                    case 'lines':
+                      return (
+                        <td key={colId}>
+                          <div className="layer-cluster">
+                            {nlField('writtenLine', { step: '0.5' })}
+                            {nlField('signedLine', { step: '0.5' })}
+                            {nlField('brokeragePct', { step: '0.5' })}
+                          </div>
+                        </td>
+                      );
+                    case 'rarc':
+                      return <td key={colId} className="num">{nlField('rarcPct', { step: '0.1', placeholder: '0' })}</td>;
+                    case 'lr':
+                    case 'el':
+                      return <td key={colId} className="num" style={{ color: 'var(--text-faint)' }}>—</td>;
+                    case 'ours':
+                      return (
+                        <td key={colId} className="ours">
+                          <span title="Our limit">{lim != null && sg != null ? fmtMoneyM((lim * sg) / 100, 1) : '—'}</span>
+                          <span title="Our premium">{sg != null ? fmtMoneyM((prem * sg) / 100, 1) : '—'}</span>
+                          <span title="Our premium net of brokerage">{net == null ? '—' : fmtMoneyM(net, 1)}</span>
+                        </td>
+                      );
+                  }
+                };
+
                 return (
                   <Fragment key="new-layer">
                     <tr className="new-layer-row">
                       <td />
-                      <td>{nlField('layerCode', { placeholder: 'L1' })}</td>
-                      <td>
-                        {nlField('name', { placeholder: 'Name' })}
-                        {terms && (
-                          <div className="layer-terms-line" title={composeLabel(newLayer.name.trim() || 'New layer', terms)}>
-                            {composeLabel(newLayer.name.trim() || 'New layer', terms)}
-                          </div>
-                        )}
-                      </td>
-                      <td>
-                        <select
-                          aria-label="New layer type"
-                          value={newLayer.layerType}
-                          onChange={(e) => setNewLayer({ ...newLayer, layerType: e.target.value as NewLayerDraft['layerType'] })}
-                          className="cell-input changed"
-                        >
-                          <option value="OCC_XL">Occ</option>
-                          <option value="AGG_XL">Agg</option>
-                          <option value="ILW_OPTION">ILW</option>
-                        </select>
-                      </td>
-                      <td>
-                        <div className="layer-cluster">
-                          {nlField('limit', { step: '1' })}
-                          <span className="sep">xs</span>
-                          {nlField('attachment', { step: '1' })}
-                        </div>
-                      </td>
-                      <td>
-                        <div className="layer-cluster">
-                          {nlField('depositPremium', { step: '0.1', placeholder: '0' })}
-                          <span title="ROL from premium and limit">{lim ? fmtRatioPct(prem / lim, 1) : '—'}</span>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="layer-cluster">
-                          {nlField('writtenLine', { step: '0.5' })}
-                          {nlField('signedLine', { step: '0.5' })}
-                          {nlField('brokeragePct', { step: '0.5' })}
-                        </div>
-                      </td>
-                      <td className="num">{nlField('rarcPct', { step: '0.1', placeholder: '0' })}</td>
-                      <td className="num" style={{ color: 'var(--text-faint)' }}>
-                        —
-                      </td>
-                      <td className="ours">
-                        <span title="Our limit">{lim != null && sg != null ? fmtMoneyM((lim * sg) / 100, 1) : '—'}</span>
-                        <span title="Our premium">{sg != null ? fmtMoneyM((prem * sg) / 100, 1) : '—'}</span>
-                        <span title="Our premium net of brokerage">{net == null ? '—' : fmtMoneyM(net, 1)}</span>
-                      </td>
+                      {colPrefs.order.map(renderNewCell)}
                       <td>
                         <button
                           className="btn"
@@ -735,7 +1016,7 @@ export function ContractLayersEditor({
                       </td>
                     </tr>
                     <tr className="layer-detail">
-                      <td colSpan={11}>
+                      <td colSpan={colSpanAll}>
                         <div className="layer-detail-grid">
                           <label>
                             Reinstatements
@@ -757,45 +1038,81 @@ export function ContractLayersEditor({
               })()}
               <tr className="total-row">
                 <td />
-                <td />
-                <td>Total</td>
-                <td />
-                <td title="Total limit">{fmtMoneyM(totals.limit, 1)}</td>
-                <td title="Total premium and limit-weighted ROL">
-                  {fmtMoneyM(totals.premium, 1)}
-                  <div className="layer-terms-line">
-                    {totals.limit ? fmtRatioPct(totals.premium / totals.limit, 1) : '—'}
-                  </div>
-                </td>
-                <td title="Limit-weighted written and signed lines, and premium-weighted brokerage">
-                  <div className="layer-cluster">
-                    <span>{totals.limit ? fmtNum((totals.written / totals.limit) * 100, 0) : '—'}</span>
-                    <span>{totals.limit ? fmtNum((totals.ourLimit / totals.limit) * 100, 0) : '—'}</span>
-                    <span>{totals.premium ? fmtNum((totals.brokerage / totals.premium) * 100, 0) : '—'}</span>
-                  </div>
-                </td>
-                <td
-                  className="num"
-                  title="Line-size-weighted average RARC across layers (weighted by limit × signed line)"
-                  style={{
-                    color: weightedRarc == null ? 'var(--text-faint)' : weightedRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
-                    fontWeight: 600,
-                  }}
-                >
-                  {weightedRarc == null ? '—' : fmtPct(weightedRarc, 1, { signed: true })}
-                </td>
-                <td
-                  className="num"
-                  title="Programme Loss Ratio: sum(Adjusted EL) / sum(Our Deposit Premium + Expected RIP)"
-                  style={{ fontWeight: 600 }}
-                >
-                  {totalLossRatio == null ? '—' : fmtRatioPct(totalLossRatio, 1)}
-                </td>
-                <td className="ours">
-                  <span title="Our limit">{fmtMoneyM(totals.ourLimit, 1)}</span>
-                  <span title="Our premium">{fmtMoneyM(totals.ourPremium, 1)}</span>
-                  <span title="Our premium net of brokerage">{fmtMoneyM(totals.ourNet, 1)}</span>
-                </td>
+                {colPrefs.order.map((colId) => {
+                  switch (colId) {
+                    case 'layerCode':
+                      return <td key={colId} />;
+                    case 'label':
+                      return <td key={colId}>Total</td>;
+                    case 'type':
+                      return <td key={colId} />;
+                    case 'xs':
+                      return <td key={colId} title="Total limit">{fmtMoneyM(totals.limit, 1)}</td>;
+                    case 'price':
+                      return (
+                        <td key={colId} title="Total premium and limit-weighted ROL">
+                          {fmtMoneyM(totals.premium, 1)}
+                          <div className="layer-terms-line">
+                            {totals.limit ? fmtRatioPct(totals.premium / totals.limit, 1) : '—'}
+                          </div>
+                        </td>
+                      );
+                    case 'lines':
+                      return (
+                        <td key={colId} title="Limit-weighted written and signed lines, and premium-weighted brokerage">
+                          <div className="layer-cluster">
+                            <span>{totals.limit ? fmtNum((totals.written / totals.limit) * 100, 0) : '—'}</span>
+                            <span>{totals.limit ? fmtNum((totals.ourLimit / totals.limit) * 100, 0) : '—'}</span>
+                            <span>{totals.premium ? fmtNum((totals.brokerage / totals.premium) * 100, 0) : '—'}</span>
+                          </div>
+                        </td>
+                      );
+                    case 'rarc':
+                      return (
+                        <td
+                          key={colId}
+                          className="num"
+                          title="Line-size-weighted average RARC across layers (weighted by limit × signed line)"
+                          style={{
+                            color: weightedRarc == null ? 'var(--text-faint)' : weightedRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {weightedRarc == null ? '—' : fmtPct(weightedRarc, 1, { signed: true })}
+                        </td>
+                      );
+                    case 'lr':
+                      return (
+                        <td
+                          key={colId}
+                          className="num"
+                          title="Programme Loss Ratio: sum(Adjusted EL) / sum(Our Deposit Premium + Expected RIP)"
+                          style={{ fontWeight: 600 }}
+                        >
+                          {totalLossRatio == null ? '—' : fmtRatioPct(totalLossRatio, 1)}
+                        </td>
+                      );
+                    case 'el':
+                      return (
+                        <td key={colId} className="num ours" title="Total linked Pricing Output Adjusted EL and weighted rate adequacy">
+                          <span style={{ color: hasAnyEl ? 'var(--accent)' : 'var(--text-faint)', fontWeight: 600 }}>
+                            {hasAnyEl ? fmtMoneyM(totalEl, 2) : '—'}
+                          </span>
+                          <span style={{ color: totalAdequacy == null ? 'var(--text-faint)' : totalAdequacy >= 100 ? 'var(--positive)' : 'var(--warning)' }}>
+                            {totalAdequacy == null ? '—' : `${totalAdequacy.toFixed(0)}% adq`}
+                          </span>
+                        </td>
+                      );
+                    case 'ours':
+                      return (
+                        <td key={colId} className="ours">
+                          <span title="Our limit">{fmtMoneyM(totals.ourLimit, 1)}</span>
+                          <span title="Our premium">{fmtMoneyM(totals.ourPremium, 1)}</span>
+                          <span title="Our premium net of brokerage">{fmtMoneyM(totals.ourNet, 1)}</span>
+                        </td>
+                      );
+                  }
+                })}
                 <td />
               </tr>
             </tbody>
@@ -803,7 +1120,7 @@ export function ContractLayersEditor({
         </div>
       )}
       <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 8 }}>
-        Programme totals roll up from the layers: lines are limit-weighted, brokerage is premium-weighted, RARC is line-size-weighted (limit × signed line), and Loss Ratio is derived from modelled expected loss / (deposit premium + RIP). Saving creates a new version of the programme's structure.
+        Programme totals roll up from the layers via their linked Pricing Output nodes: lines are limit-weighted, brokerage is premium-weighted, RARC is line-size-weighted (limit × signed line), and EL / Loss Ratio / Adequacy flow from linked Pricing Outputs. Saving creates a new version of the programme's structure.
       </div>
     </div>
   );

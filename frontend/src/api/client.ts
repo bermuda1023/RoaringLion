@@ -93,6 +93,8 @@ export interface RelatedProgramme {
   programmeName: string;
   treatyYear: number;
   renewalPeriod: string;
+  inceptionDate?: string | null;
+  expiryDate?: string | null;
   status: string;
   direction?: string;
   isHedge?: boolean;
@@ -101,6 +103,7 @@ export interface RelatedProgramme {
 
 export interface PricingBinding {
   contractId: string;
+  layerId?: string;
   layerNodeId: string;
   programmeId: string;
 }

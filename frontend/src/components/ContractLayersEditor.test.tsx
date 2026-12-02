@@ -188,4 +188,43 @@ describe('ContractLayersEditor', () => {
     expect(await screen.findByText('+10.0%')).toBeTruthy();
     expect(screen.getAllByText('19.0%').length).toBe(2);
   });
+
+  it('supports reordering, resizing, persisting, and resetting Layer & Lines columns', async () => {
+    window.localStorage.clear();
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => [layer1] })));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractLayersEditor programmeId="prog" currency="USD" onSaved={() => undefined} />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Name')).toBeTruthy();
+    // Reset button hidden when using default columns
+    expect(screen.queryByRole('button', { name: /Reset columns/i })).toBeNull();
+
+    // Move "Name" column left (swaps with "ID")
+    fireEvent.click(screen.getByRole('button', { name: 'Move Name column left' }));
+    const headersAfterMove = Array.from(document.querySelectorAll('th[data-col-id]')).map((el) =>
+      el.getAttribute('data-col-id'),
+    );
+    expect(headersAfterMove[0]).toBe('label');
+    expect(headersAfterMove[1]).toBe('layerCode');
+
+    // Resize "Name" column
+    const resizeHandle = screen.getByRole('separator', { name: 'Resize Name column' });
+    fireEvent.mouseDown(resizeHandle, { clientX: 100 });
+    fireEvent.mouseMove(window, { clientX: 140 });
+    fireEvent.mouseUp(window);
+
+    // Reset button appears and restores default order & widths
+    const resetBtn = screen.getByRole('button', { name: /Reset columns/i });
+    fireEvent.click(resetBtn);
+    const headersAfterReset = Array.from(document.querySelectorAll('th[data-col-id]')).map((el) =>
+      el.getAttribute('data-col-id'),
+    );
+    expect(headersAfterReset[0]).toBe('layerCode');
+    expect(headersAfterReset[1]).toBe('label');
+    expect(screen.queryByRole('button', { name: /Reset columns/i })).toBeNull();
+  });
 });

@@ -17,7 +17,7 @@ import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePan
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
-import { connectNodes, removeEdge } from '../utils/pricingBind';
+import { connectNodes, removeEdge, unlinkedLayersForBind } from '../utils/pricingBind';
 import { filterChoices } from '../utils/filterOptions';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
 import { cleanGraphForSave } from '../utils/graphSerialize';
@@ -502,14 +502,34 @@ export function StructuringStudio({
             <button className="btn" onClick={() => persistGraph(draftRef.current)} disabled={graphSavePending > 0}>
               {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
             </button>
-            <button
-              className="btn"
-              style={{ background: 'var(--teal-strong)' }}
-              onClick={() => bindMut.mutate()}
-              disabled={bindMut.isPending}
-            >
-              {bindMut.isSuccess ? 'Bound Snapshot Locked' : 'Bind Deal Snapshot'}
-            </button>
+            {(() => {
+              const bindBlockers = unlinkedLayersForBind(selectedProg.programmeId, draftGraph);
+              const blockedMsg =
+                bindBlockers.length > 0
+                  ? `Cannot bind: link a Pricing Output node to ${bindBlockers
+                      .map((b) => b.layerCode || b.label)
+                      .join(', ')} first.`
+                  : null;
+              return (
+                <button
+                  className="btn"
+                  style={{ background: 'var(--teal-strong)' }}
+                  onClick={() => {
+                    if (blockedMsg) {
+                      setConnectNotice(blockedMsg);
+                      return;
+                    }
+                    if (window.confirm(`Bind ${selectedProg.cedentName} — ${selectedProg.programmeName} to the live book?`)) {
+                      bindMut.mutate();
+                    }
+                  }}
+                  disabled={Boolean(blockedMsg) || bindMut.isPending}
+                  title={blockedMsg ?? 'Bind deal snapshot to the live book'}
+                >
+                  {bindMut.isSuccess ? 'Bound Snapshot Locked' : 'Bind Deal Snapshot'}
+                </button>
+              );
+            })()}
             <a
               className="btn btn-ghost"
               style={{ textDecoration: 'none' }}

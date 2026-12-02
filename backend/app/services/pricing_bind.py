@@ -35,7 +35,7 @@ def validate_pricing_output_single_connection(graph: GraphSpec) -> None:
 
 def _claim(params: dict) -> tuple[str, str] | None:
     cid = str(params.get("contractId") or "").strip()
-    lid = str(params.get("layerNodeId") or "").strip()
+    lid = str(params.get("layerNodeId") or params.get("layerId") or "").strip()
     return (cid, lid) if cid and lid else None
 
 

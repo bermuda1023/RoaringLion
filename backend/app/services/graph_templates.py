@@ -104,7 +104,7 @@ def _uuid_factory(prefix: str) -> str:
 
 def _link_key(params: dict[str, Any]) -> tuple[str, str] | None:
     cid = str(params.get("contractId") or "").strip()
-    lid = str(params.get("layerNodeId") or "").strip()
+    lid = str(params.get("layerNodeId") or params.get("layerId") or "").strip()
     return (cid, lid) if cid and lid else None
 
 
@@ -182,6 +182,7 @@ def _pricing_output(contract: ContractFull, layer_code: str, layer_name: str, la
     }
     if layer_node_id:
         params["layerNodeId"] = layer_node_id
+        params["layerId"] = layer_node_id
     return GraphTemplatePricingOutput(params=params)
 
 
@@ -448,6 +449,7 @@ def apply_cms_layer_suggestion(
             params = dict(link_params)
             params["contractId"] = contract_id
             params["layerNodeId"] = link_to
+            params["layerId"] = link_to
             params.pop("unlinked", None)
             params.setdefault("labelName", "Pricing")
         else:

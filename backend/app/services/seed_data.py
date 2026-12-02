@@ -100,12 +100,20 @@ def _build_farmers_programme(sim_set_id: str) -> ProgrammeDeal:
             params={},
             position={"x": 920, "y": 40},
         ),
+        GraphNodeSpec(
+            node_id="px-lyr-agg-1",
+            node_type=NodeType.PRICING_OUTPUT,
+            label="Pricing Output (Agg XL)",
+            params={},
+            position={"x": 920, "y": 240},
+        ),
     ]
     edges = [
         GraphEdgeSpec(edge_id="e1", source="src-1", target="flt-us-wind", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="e2", source="flt-us-wind", target="lyr-occ-1", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="e3", source="flt-us-wind", target="lyr-agg-1", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="e4", source="lyr-occ-1", target="out-pricing-occ", sign=1, weight=1.0),
+        GraphEdgeSpec(edge_id="e5", source="lyr-agg-1", target="px-lyr-agg-1", sign=1, weight=1.0),
     ]
     graph = GraphSpec(
         graph_id="grp-farmers-us-27",
@@ -127,6 +135,8 @@ def _build_farmers_programme(sim_set_id: str) -> ProgrammeDeal:
         underwriter="Lead Underwriter",
         broker="Broker A",
         status=ProgrammeStatus.BOUND,
+        inception_date="2027-01-01",
+        expiry_date="2027-12-31",
         currency="USD",
         sim_set_id=sim_set_id,
         uplift_set=uplift_set,
@@ -186,12 +196,20 @@ def _build_pacific_eq_programme(sim_set_id: str) -> ProgrammeDeal:
             },
             position={"x": 600, "y": 100},
         ),
-        GraphNodeSpec(node_id="out-eq", node_type=NodeType.YELT_OUTPUT, label="YELT Output", params={}, position={"x": 920, "y": 100}),
+        GraphNodeSpec(
+            node_id="px-lyr-eq-1",
+            node_type=NodeType.PRICING_OUTPUT,
+            label="Pricing · Pacific EQ",
+            params={"contractId": "prog-pacific-eq-27", "layerNodeId": "lyr-eq-1", "layerId": "lyr-eq-1", "labelName": "Pricing"},
+            position={"x": 920, "y": 40},
+        ),
+        GraphNodeSpec(node_id="out-eq", node_type=NodeType.YELT_OUTPUT, label="YELT Output", params={}, position={"x": 920, "y": 160}),
     ]
     edges = [
         GraphEdgeSpec(edge_id="eq1", source="src-eq", target="flt-eq", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="eq2", source="flt-eq", target="lyr-eq-1", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="eq3", source="lyr-eq-1", target="out-eq", sign=1, weight=1.0),
+        GraphEdgeSpec(edge_id="eq4", source="lyr-eq-1", target="px-lyr-eq-1", sign=1, weight=1.0),
     ]
     graph = GraphSpec(
         graph_id="grp-pacific-eq-27",
@@ -212,6 +230,8 @@ def _build_pacific_eq_programme(sim_set_id: str) -> ProgrammeDeal:
         underwriter="Lead Underwriter",
         broker="Broker B",
         status=ProgrammeStatus.BOUND,
+        inception_date="2027-01-01",
+        expiry_date="2027-12-31",
         currency="USD",
         sim_set_id=sim_set_id,
         uplift_set=uplift_set,
@@ -255,12 +275,20 @@ def _build_eurowind_programme(sim_set_id: str) -> ProgrammeDeal:
             },
             position={"x": 600, "y": 100},
         ),
-        GraphNodeSpec(node_id="out-eu", node_type=NodeType.YELT_OUTPUT, label="YELT Output", params={}, position={"x": 920, "y": 100}),
+        GraphNodeSpec(
+            node_id="px-lyr-eu-1",
+            node_type=NodeType.PRICING_OUTPUT,
+            label="Pricing · EuroWind",
+            params={"contractId": "prog-eurowind-27", "layerNodeId": "lyr-eu-1", "layerId": "lyr-eu-1", "labelName": "Pricing"},
+            position={"x": 920, "y": 40},
+        ),
+        GraphNodeSpec(node_id="out-eu", node_type=NodeType.YELT_OUTPUT, label="YELT Output", params={}, position={"x": 920, "y": 160}),
     ]
     edges = [
         GraphEdgeSpec(edge_id="eu1", source="src-eu", target="flt-eu", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="eu2", source="flt-eu", target="lyr-eu-1", sign=1, weight=1.0),
         GraphEdgeSpec(edge_id="eu3", source="lyr-eu-1", target="out-eu", sign=1, weight=1.0),
+        GraphEdgeSpec(edge_id="eu4", source="lyr-eu-1", target="px-lyr-eu-1", sign=1, weight=1.0),
     ]
     graph = GraphSpec(
         graph_id="grp-eurowind-27",
@@ -281,6 +309,8 @@ def _build_eurowind_programme(sim_set_id: str) -> ProgrammeDeal:
         underwriter="UW Team B",
         broker="Broker C",
         status=ProgrammeStatus.BOUND,
+        inception_date="2027-01-01",
+        expiry_date="2027-12-31",
         currency="USD",
         sim_set_id=sim_set_id,
         uplift_set=uplift_set,
