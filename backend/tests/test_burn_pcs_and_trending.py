@@ -17,6 +17,9 @@ from app.engine.burn_cost import (
 )
 from app.main import app
 from app.services.pcs_catalog import (
+    MAX_AI_PROMPT_CHARS,
+    MAX_AI_ROWS_PER_REQUEST,
+    MAX_PCS_MATCH_ROWS,
     PcsEventRecord,
     PcsMatchInputRow,
     load_pcs_catalog,
@@ -24,6 +27,7 @@ from app.services.pcs_catalog import (
     match_pcs_event_deterministic,
     match_pcs_events,
     register_pcs_catalog_loader,
+    reset_pcs_ai_rate_limit,
 )
 
 client = TestClient(app)
@@ -196,6 +200,7 @@ def test_pcs_deterministic_matching_and_endpoints():
 
 
 def test_pcs_ai_matching_when_key_configured_and_fallback_on_error(monkeypatch: pytest.MonkeyPatch):
+    reset_pcs_ai_rate_limit()
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-123")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
@@ -255,6 +260,92 @@ def test_pcs_ai_matching_when_key_configured_and_fallback_on_error(monkeypatch: 
     assert res_fb.matches[0] is not None
     assert res_fb.matches[0].pcs_serial == "PCS 2258"
     assert res_fb.matches[0].match_method == "DETERMINISTIC"
+
+
+def test_pcs_match_request_bounds_and_ai_payload_capping(monkeypatch: pytest.MonkeyPatch):
+    reset_pcs_ai_rate_limit()
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-bounds")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    # 1. Oversized rows list (> MAX_PCS_MATCH_ROWS) rejected with 422
+    too_many_rows = [{"year": 2022, "description": f"Loss {i}"} for i in range(MAX_PCS_MATCH_ROWS + 1)]
+    r_rows = client.post("/api/pcs/match", json={"rows": too_many_rows, "useAi": True})
+    assert r_rows.status_code == 422
+
+    # 2. Oversized free-text fields rejected with 422
+    r_desc = client.post(
+        "/api/pcs/match",
+        json={"rows": [{"year": 2022, "description": "x" * 251}], "useAi": True},
+    )
+    assert r_desc.status_code == 422
+    r_peril = client.post(
+        "/api/pcs/match",
+        json={"rows": [{"year": 2022, "description": "Storm", "perilCause": "w" * 121}], "useAi": True},
+    )
+    assert r_peril.status_code == 422
+    r_state = client.post(
+        "/api/pcs/match",
+        json={"rows": [{"year": 2022, "description": "Storm", "state": "S" * 65}], "useAi": True},
+    )
+    assert r_state.status_code == 422
+
+    # 3. High-confidence deterministic rows skip the LLM; ambiguous rows are capped at MAX_AI_ROWS_PER_REQUEST & MAX_AI_PROMPT_CHARS
+    captured_prompts: list[str] = []
+
+    def _fake_post(url: str, *, headers: dict, json: dict, timeout: float):  # noqa: A002
+        captured_prompts.append(json["messages"][1]["content"])
+        m = MagicMock()
+        m.raise_for_status.return_value = None
+        m.json.return_value = {"choices": [{"message": {"content": '{"matches": []}'}}]}
+        return m
+
+    mixed_rows = [
+        # High-confidence deterministic match -> must NOT be sent to LLM
+        {
+            "occurrenceDate": "2022-09-28",
+            "year": 2022,
+            "description": "Hurricane Ian - SW Florida",
+            "perilCause": "Windstorm",
+            "regionPerilKey": "US-FL-WS",
+        },
+        # 80 ambiguous rows with long descriptions (240 chars each) -> capped at <= MAX_AI_ROWS_PER_REQUEST and <= MAX_AI_PROMPT_CHARS
+        *[
+            {
+                "year": 2022,
+                "description": f"Ambiguous storm loss #{i} " + ("detail " * 30),
+                "perilCause": "Windstorm",
+            }
+            for i in range(80)
+        ],
+    ]
+
+    with patch("app.services.pcs_catalog.httpx.post", side_effect=_fake_post):
+        r_ok = client.post("/api/pcs/match", json={"rows": mixed_rows, "useAi": True})
+    assert r_ok.status_code == 200
+    assert len(captured_prompts) == 1
+    sent = json.loads(captured_prompts[0])
+    assert len(captured_prompts[0]) <= MAX_AI_PROMPT_CHARS
+    assert len(sent["losses"]) <= MAX_AI_ROWS_PER_REQUEST
+    # Index 0 (high-confidence Hurricane Ian) must NOT be in the LLM payload
+    assert all(item["index"] != 0 for item in sent["losses"])
+    # Descriptions forwarded to LLM are truncated to <= 160 chars
+    assert all(len(item["description"]) <= 160 for item in sent["losses"])
+    # High-confidence row 0 still returned its deterministic match
+    assert r_ok.json()["matches"][0]["pcsSerial"] == "PCS 2258"
+    assert r_ok.json()["matches"][0]["matchMethod"] == "DETERMINISTIC"
+
+    # 4. In-memory rate limit falls back gracefully to deterministic matching when exhausted
+    monkeypatch.setattr("app.services.pcs_catalog.AI_RATE_LIMIT_MAX_CALLS", 1)
+    reset_pcs_ai_rate_limit()
+    ambiguous_single = [{"year": 2022, "description": "Unlabelled Gulf Storm", "perilCause": "Windstorm"}]
+    with patch("app.services.pcs_catalog.httpx.post", side_effect=_fake_post) as mock_post:
+        r1 = client.post("/api/pcs/match", json={"rows": ambiguous_single, "useAi": True})
+        r2 = client.post("/api/pcs/match", json={"rows": ambiguous_single, "useAi": True})
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert mock_post.call_count == 1
+    assert r2.json()["provider"] == "DETERMINISTIC"
+    reset_pcs_ai_rate_limit()
 
 
 # ── 2. Adjustable Burn-Cost Year Range & 3. Override-Loss Precedence ──

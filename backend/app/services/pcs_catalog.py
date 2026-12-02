@@ -17,6 +17,9 @@ import json
 import logging
 import os
 import re
+import threading
+import time
+from collections import deque
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -27,6 +30,44 @@ from pydantic import Field
 from app.models.common import CamelModel
 
 logger = logging.getLogger(__name__)
+
+# Strict request & LLM payload bounds for POST /api/pcs/match
+MAX_PCS_MATCH_ROWS = 250
+MAX_AI_ROWS_PER_REQUEST = 50
+MAX_AI_PROMPT_CHARS = 12_000
+AI_HIGH_CONFIDENCE_THRESHOLD = 0.85
+AI_RATE_LIMIT_MAX_CALLS = int(os.getenv("ROARING_LION_PCS_AI_RATE_LIMIT", "10"))
+AI_RATE_LIMIT_WINDOW_SEC = float(os.getenv("ROARING_LION_PCS_AI_RATE_WINDOW_SEC", "60"))
+
+_ai_rate_lock = threading.Lock()
+_ai_call_timestamps: deque[float] = deque()
+
+
+def reset_pcs_ai_rate_limit() -> None:
+    """Clear the in-memory PCS AI rate-limit window (intended for tests)."""
+    with _ai_rate_lock:
+        _ai_call_timestamps.clear()
+
+
+def _consume_ai_rate_limit_slot(
+    *,
+    max_calls: int | None = None,
+    window_sec: float | None = None,
+) -> bool:
+    """Return True and record a slot if an AI call is permitted within the sliding window."""
+    limit = AI_RATE_LIMIT_MAX_CALLS if max_calls is None else max_calls
+    window = AI_RATE_LIMIT_WINDOW_SEC if window_sec is None else window_sec
+    if limit <= 0:
+        return False
+    now = time.monotonic()
+    cutoff = now - max(0.0, window)
+    with _ai_rate_lock:
+        while _ai_call_timestamps and _ai_call_timestamps[0] <= cutoff:
+            _ai_call_timestamps.popleft()
+        if len(_ai_call_timestamps) >= limit:
+            return False
+        _ai_call_timestamps.append(now)
+        return True
 
 
 class PcsEventRecord(CamelModel):
@@ -58,18 +99,18 @@ class PcsEventMatch(CamelModel):
 
 
 class PcsMatchInputRow(CamelModel):
-    row_id: str | None = None
-    occurrence_date: str | None = None
-    year: int | None = None
-    description: str = ""
-    peril_cause: str | None = None
-    region_peril_key: str | None = None
-    state: str | None = None
-    amount_m: float | None = None
+    row_id: str | None = Field(default=None, max_length=64)
+    occurrence_date: str | None = Field(default=None, max_length=32)
+    year: int | None = Field(default=None, ge=1900, le=2100)
+    description: str = Field(default="", max_length=250)
+    peril_cause: str | None = Field(default=None, max_length=120)
+    region_peril_key: str | None = Field(default=None, max_length=64)
+    state: str | None = Field(default=None, max_length=64)
+    amount_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
 
 
 class PcsMatchRequest(CamelModel):
-    rows: list[PcsMatchInputRow] = Field(default_factory=list)
+    rows: list[PcsMatchInputRow] = Field(default_factory=list, max_length=MAX_PCS_MATCH_ROWS)
     use_ai: bool = True
 
 
@@ -658,39 +699,50 @@ def _active_ai_provider() -> Literal["OPENAI", "ANTHROPIC", "DETERMINISTIC"]:
 
 
 def _call_ai_pcs_matcher(
-    rows: list[PcsMatchInputRow],
+    indexed_rows: list[tuple[int, PcsMatchInputRow]],
     candidates: list[PcsEventRecord],
     provider: Literal["OPENAI", "ANTHROPIC"],
 ) -> list[dict[str, Any]] | None:
-    """Invoke configured LLM provider (OpenAI or Anthropic) to map client losses to PCS candidates."""
-    if not rows or not candidates:
+    """Invoke configured LLM provider (OpenAI or Anthropic) on a bounded slice of ambiguous loss rows."""
+    if not indexed_rows or not candidates:
         return None
 
     catalog_summary = [
         {
             "pcsSerial": ev.pcs_serial,
-            "eventName": ev.event_name,
-            "startDate": ev.start_date,
+            "eventName": ev.event_name[:120],
+            "startDate": ev.start_date[:20],
             "year": ev.year,
-            "peril": ev.peril,
-            "states": ev.states,
+            "peril": ev.peril[:64],
+            "states": ev.states[:8],
             "industryLossM": ev.industry_loss_m,
         }
         for ev in candidates
     ]
-    rows_payload = [
-        {
-            "index": i,
-            "occurrenceDate": r.occurrence_date,
+
+    # Enforce strict per-request row cap, per-field truncation, and total prompt char budget
+    base_chars = len(json.dumps({"candidates": catalog_summary, "losses": []}))
+    rows_payload: list[dict[str, Any]] = []
+    running_chars = base_chars
+    for orig_idx, r in indexed_rows[:MAX_AI_ROWS_PER_REQUEST]:
+        entry = {
+            "index": orig_idx,
+            "occurrenceDate": (r.occurrence_date or "")[:20] or None,
             "year": r.year,
-            "description": r.description,
-            "perilCause": r.peril_cause,
-            "regionPerilKey": r.region_peril_key,
-            "state": r.state,
+            "description": (r.description or "")[:160],
+            "perilCause": (r.peril_cause or "")[:64] or None,
+            "regionPerilKey": (r.region_peril_key or "")[:32] or None,
+            "state": (r.state or "")[:32] or None,
             "amountM": r.amount_m,
         }
-        for i, r in enumerate(rows)
-    ]
+        entry_len = len(json.dumps(entry)) + 2
+        if rows_payload and running_chars + entry_len > MAX_AI_PROMPT_CHARS:
+            break
+        rows_payload.append(entry)
+        running_chars += entry_len
+
+    if not rows_payload:
+        return None
 
     system_prompt = (
         "You are a catastrophe reinsurance claims analyst mapping client loss rows to official PCS catastrophe events. "
@@ -762,10 +814,23 @@ def match_pcs_events(
     use_ai: bool = True,
     catalog: list[PcsEventRecord] | None = None,
 ) -> PcsMatchResponse:
-    """Map a batch of client loss events to PCS catastrophe events (AI when configured + deterministic fallback)."""
+    """Map a batch of client loss events to PCS catastrophe events (AI when configured + deterministic fallback).
+
+    Deterministic matching always runs first; only ambiguous or unmatched rows (below
+    `AI_HIGH_CONFIDENCE_THRESHOLD`, capped at `MAX_AI_ROWS_PER_REQUEST` and subject to the
+    in-memory AI rate limit) are forwarded to the configured LLM provider.
+    """
     events = catalog if catalog is not None else load_pcs_catalog()
     if not rows:
         return PcsMatchResponse(matches=[], provider="DETERMINISTIC", catalog_size=len(events))
+
+    # Run deterministic matcher first for every row so high-confidence matches never incur LLM cost
+    det_matches: list[PcsEventMatch | None] = [match_pcs_event_deterministic(row, events) for row in rows]
+    ambiguous_indexed: list[tuple[int, PcsMatchInputRow]] = [
+        (idx, row)
+        for idx, row in enumerate(rows)
+        if det_matches[idx] is None or det_matches[idx].confidence < AI_HIGH_CONFIDENCE_THRESHOLD  # type: ignore[union-attr]
+    ]
 
     by_serial = {ev.pcs_serial.upper(): ev for ev in events}
     provider: Literal["OPENAI", "ANTHROPIC", "DETERMINISTIC"] = _active_ai_provider() if use_ai else "DETERMINISTIC"
@@ -773,50 +838,53 @@ def match_pcs_events(
     ai_by_idx: dict[int, PcsEventMatch | None] = {}
     used_provider: Literal["OPENAI", "ANTHROPIC", "DETERMINISTIC"] = "DETERMINISTIC"
 
-    if provider in ("OPENAI", "ANTHROPIC"):
-        candidates = _top_candidates_for_ai(rows, events)
-        ai_results = _call_ai_pcs_matcher(rows, candidates, provider)
-        if isinstance(ai_results, list):
-            used_provider = provider
-            for item in ai_results:
-                if not isinstance(item, dict):
-                    continue
-                idx = item.get("index")
-                if not isinstance(idx, int) or idx < 0 or idx >= len(rows):
-                    continue
-                raw_serial = item.get("pcsSerial") or item.get("pcs_serial")
-                if not raw_serial:
-                    ai_by_idx[idx] = None
-                    continue
-                ev = by_serial.get(str(raw_serial).strip().upper())
-                if ev is None:
-                    continue
-                try:
-                    conf = max(0.0, min(1.0, float(item.get("confidence", 0.85))))
-                except (TypeError, ValueError):
-                    conf = 0.85
-                rationale = str(item.get("rationale") or "AI-matched PCS event").strip()
-                ai_by_idx[idx] = PcsEventMatch(
-                    pcs_serial=ev.pcs_serial,
-                    event_name=ev.event_name,
-                    event_date=ev.start_date,
-                    year=ev.year,
-                    peril=ev.peril,
-                    states=list(ev.states),
-                    region_peril_key=ev.region_peril_key,
-                    industry_loss_m=ev.industry_loss_m,
-                    confidence=round(conf, 3),
-                    match_method="AI",
-                    rationale=rationale,
-                    confirmed=False,
-                )
-
-    matches: list[PcsEventMatch | None] = []
-    for idx, row in enumerate(rows):
-        if idx in ai_by_idx:
-            matches.append(ai_by_idx[idx])
+    if provider in ("OPENAI", "ANTHROPIC") and ambiguous_indexed:
+        bounded_ambiguous = ambiguous_indexed[:MAX_AI_ROWS_PER_REQUEST]
+        ambiguous_idx_set = {idx for idx, _ in bounded_ambiguous}
+        if not _consume_ai_rate_limit_slot():
+            logger.warning("PCS AI matching rate limit reached; falling back to deterministic matcher.")
         else:
-            matches.append(match_pcs_event_deterministic(row, events))
+            candidates = _top_candidates_for_ai([r for _, r in bounded_ambiguous], events)
+            ai_results = _call_ai_pcs_matcher(bounded_ambiguous, candidates, provider)
+            if isinstance(ai_results, list):
+                used_provider = provider
+                for item in ai_results:
+                    if not isinstance(item, dict):
+                        continue
+                    idx = item.get("index")
+                    if not isinstance(idx, int) or idx not in ambiguous_idx_set:
+                        continue
+                    raw_serial = item.get("pcsSerial") or item.get("pcs_serial")
+                    if not raw_serial:
+                        ai_by_idx[idx] = None
+                        continue
+                    ev = by_serial.get(str(raw_serial).strip().upper())
+                    if ev is None:
+                        continue
+                    try:
+                        conf = max(0.0, min(1.0, float(item.get("confidence", 0.85))))
+                    except (TypeError, ValueError):
+                        conf = 0.85
+                    rationale = str(item.get("rationale") or "AI-matched PCS event").strip()[:240]
+                    ai_by_idx[idx] = PcsEventMatch(
+                        pcs_serial=ev.pcs_serial,
+                        event_name=ev.event_name,
+                        event_date=ev.start_date,
+                        year=ev.year,
+                        peril=ev.peril,
+                        states=list(ev.states),
+                        region_peril_key=ev.region_peril_key,
+                        industry_loss_m=ev.industry_loss_m,
+                        confidence=round(conf, 3),
+                        match_method="AI",
+                        rationale=rationale,
+                        confirmed=False,
+                    )
+
+    matches: list[PcsEventMatch | None] = [
+        ai_by_idx[idx] if idx in ai_by_idx else det_matches[idx]
+        for idx in range(len(rows))
+    ]
 
     return PcsMatchResponse(
         matches=matches,
