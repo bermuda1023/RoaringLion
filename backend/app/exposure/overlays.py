@@ -92,6 +92,15 @@ def _industry_by_geo() -> dict[str, IndustryCountyRow]:
     return {r.geography_id: r for r in _load_industry_rows()}
 
 
+@lru_cache(maxsize=1)
+def industry_rows_by_state() -> dict[str, tuple[IndustryCountyRow, ...]]:
+    by_state: dict[str, list[IndustryCountyRow]] = {}
+    for r in _load_industry_rows():
+        if r.bundled_m > 0:
+            by_state.setdefault(r.state, []).append(r)
+    return {st: tuple(rows) for st, rows in by_state.items()}
+
+
 def county_industry_tiv_m(geography_id: str) -> float | None:
     """Return bundled US industry TIV ($M) for a county geographyId, or None if absent."""
     if not geography_id:

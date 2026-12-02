@@ -559,13 +559,10 @@ class CountyTiv:
 def client_county_tiv(geographies: list[Any], segment_tiv_m: dict[str, float]) -> dict[str, CountyTiv]:
     """Client windstorm TIV per US county ($M).
 
-    ASSUMPTION: the synthetic client book only carries a few anchor zones per region-peril,
-    so each US state's windstorm TIV (max across WS region-perils at the zone grain) is
-    allocated across that state's counties by their share of US windstorm industry TIV.
-    The state totals tie exactly to the client's exposure footprint.
+    Reads US windstorm county exposure directly from the programme's geographies
+    (max across perils at county grain), keeping Hurricane Impact, Portfolio Stress,
+    the Exposure Map, and Geography Drilldown on one single source of truth.
     """
-    from app.exposure.overlays import _load_industry_rows
-
     max_by_geo: dict[str, Any] = {}
     for g in geographies:
         if getattr(g, "peril", "") != "WS" or not str(g.region).startswith("US-"):
@@ -573,17 +570,8 @@ def client_county_tiv(geographies: list[Any], segment_tiv_m: dict[str, float]) -
         prev = max_by_geo.get(g.geography_id)
         if prev is None or g.tiv_m > prev.tiv_m:
             max_by_geo[g.geography_id] = g
-    state_tiv: dict[str, float] = {}
-    for g in max_by_geo.values():
-        st = str(g.region)[3:5]
-        state_tiv[st] = state_tiv.get(st, 0.0) + float(g.tiv_m)
-    if not state_tiv:
+    if not max_by_geo:
         return {}
-
-    ind_by_state: dict[str, list[Any]] = {}
-    for r in _load_industry_rows():
-        if r.state in state_tiv and r.bundled_m > 0:
-            ind_by_state.setdefault(r.state, []).append(r)
 
     seg_total = sum(segment_tiv_m.values()) or 1.0
     res_w = segment_tiv_m.get("RESIDENTIAL", 0.0) / seg_total
@@ -591,15 +579,11 @@ def client_county_tiv(geographies: list[Any], segment_tiv_m: dict[str, float]) -
     com_w = max(0.0, 1.0 - res_w - auto_w)
 
     out: dict[str, CountyTiv] = {}
-    for st, tiv in state_tiv.items():
-        rows = ind_by_state.get(st)
-        if rows:
-            total = sum(r.bundled_m for r in rows)
-            alloc = [(r.geography_id, tiv * r.bundled_m / total) for r in rows]
-        else:
-            alloc = [(g.geography_id, float(g.tiv_m)) for g in max_by_geo.values() if str(g.region)[3:5] == st]
-        for gid, t in alloc:
-            out[gid] = CountyTiv(round(t, 4), round(t * res_w, 4), round(t * com_w, 4), round(t * auto_w, 4))
+    for gid, g in max_by_geo.items():
+        t = float(g.tiv_m)
+        if t <= 0:
+            continue
+        out[gid] = CountyTiv(round(t, 4), round(t * res_w, 4), round(t * com_w, 4), round(t * auto_w, 4))
     return out
 
 

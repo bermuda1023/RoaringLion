@@ -861,6 +861,11 @@ export function ExposureEclipseWorkbench({
         offices: portOffices.length ? portOffices : undefined,
         cedents: portCedent ? [portCedent] : undefined,
         search: portSearch.trim() || undefined,
+        occupancies: attrOccupancies.length ? attrOccupancies : undefined,
+        constructions: attrConstructions.length ? attrConstructions : undefined,
+        yearBuilt: attrYearBuilt.length ? attrYearBuilt : undefined,
+        stories: attrStories.length ? attrStories : undefined,
+        coastalBands: attrCoastalBands.length ? attrCoastalBands : undefined,
         eventKind: kind,
         eventName: overrides?.eventName,
         eventPeril: overrides?.eventPeril,
@@ -982,7 +987,12 @@ export function ExposureEclipseWorkbench({
       selectedStorm?.stormId,
       selectedStorm?.synthetic ? selectedStorm.peakWindKt : null,
       impactScope,
-      impactScope === 'deal' ? selectedProgId : [portStatuses, portPerils, portRegions, portOffices, portCedent, portSearch],
+      impactScope === 'deal'
+        ? selectedProgId
+        : [
+            portStatuses, portPerils, portRegions, portOffices, portCedent, portSearch,
+            attrOccupancies, attrConstructions, attrYearBuilt, attrStories, attrCoastalBands,
+          ],
     ],
     queryFn: () =>
       postJson<HurricaneImpactResponse>('/api/exposure/hurricanes/impact', {
@@ -996,6 +1006,11 @@ export function ExposureEclipseWorkbench({
         offices: impactScope === 'portfolio' && portOffices.length ? portOffices : undefined,
         cedents: impactScope === 'portfolio' && portCedent ? [portCedent] : undefined,
         search: impactScope === 'portfolio' ? portSearch.trim() || undefined : undefined,
+        occupancies: impactScope === 'portfolio' && attrOccupancies.length ? attrOccupancies : undefined,
+        constructions: impactScope === 'portfolio' && attrConstructions.length ? attrConstructions : undefined,
+        yearBuilt: impactScope === 'portfolio' && attrYearBuilt.length ? attrYearBuilt : undefined,
+        stories: impactScope === 'portfolio' && attrStories.length ? attrStories : undefined,
+        coastalBands: impactScope === 'portfolio' && attrCoastalBands.length ? attrCoastalBands : undefined,
       }),
     enabled: impactEnabled,
     retry: false,
@@ -1062,11 +1077,13 @@ export function ExposureEclipseWorkbench({
           }));
     if (!activePerils.length) return base;
     const set = new Set(activePerils);
-    return base.filter((p) => {
-      if (p.peril && set.has(p.peril)) return true;
-      if (p.perils?.some((pe) => set.has(pe))) return true;
-      return false;
-    });
+    return base
+      .filter((p) => {
+        if (p.peril && set.has(p.peril)) return true;
+        if (p.perils?.some((pe) => set.has(pe))) return true;
+        return false;
+      })
+      .map(({ shareOfPortfolioPct: _staleShare, ...rest }) => rest);
   }, [industryActive, industryQ.data, subView, portfolioQ.data, detail, activePerils]);
 
   // Compute overlay-exposed TIV strictly from real geographic overlap with the active programme.
