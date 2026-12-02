@@ -12,6 +12,40 @@ from app.main import app
 client = TestClient(app)
 
 
+def test_unl_snapshot_suggests_a_cheap_hedge_and_skips_an_expensive_one():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from app.engine.retro_market import rank_unl_hedge_ideas
+
+    # One bad year out of twenty. A cheap curve pays for itself; a 400% rate does not, and the tail relief is small.
+    annual = np.zeros(20)
+    annual[0] = 50.0
+    trial_ids = np.arange(1, 21)
+    events = annual.copy()
+
+    def run(rol: float):
+        points = [SimpleNamespace(lol_pct=lol, rol_pct=rol) for lol in (5, 15, 30, 50)]
+        req = SimpleNamespace(
+            include_retro_agg_xl=True,
+            include_retro_cat_xl=False,
+            retro_market_curves=[SimpleNamespace(structure="AGGREGATE", points=points)],
+            min_retro_premium_m=None,
+            max_retro_premium_m=None,
+            max_retro_layers=None,
+            min_retro_rol_pct=None,
+            max_retro_rol_pct=None,
+        )
+        return rank_unl_hedge_ideas(events, trial_ids, 20, req)
+
+    cheap = run(1.0)
+    assert cheap["ideas"]
+    assert cheap["ideas"][0]["verdict"] == "WORTH_TRYING"
+    assert cheap["ideas"][0]["structure"] == "AGGREGATE"
+    assert run(400.0)["ideas"] == []
+
+
 def test_interpolate_rol_holds_the_ends_and_splits_the_middle():
     points = [(5.0, 10.0), (15.0, 30.0), (50.0, 40.0)]
     assert interpolate_rol_pct(points, 0.0) == pytest.approx(10.0)

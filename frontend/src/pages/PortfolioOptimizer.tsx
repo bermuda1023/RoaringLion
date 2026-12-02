@@ -66,6 +66,28 @@ import {
 import { indexByKey } from '../utils/optimizerBaseline';
 import { loadRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
 
+interface RetroHedgeIdea {
+  structure: 'AGGREGATE' | 'OCCURRENCE';
+  limitM: number;
+  attachmentM: number;
+  lolPct: number;
+  rolPct: number;
+  premiumM: number;
+  expectedRecoveryM: number;
+  expectedProfitM: number;
+  tvar250ReliefM: number;
+  verdict: 'WORTH_TRYING' | 'TAIL_HEDGE';
+}
+
+interface RetroHedgeIdeasResponse {
+  asOfDate: string | null;
+  programmeCount: number;
+  subjectExpectedLossM: number;
+  subjectTvar250M: number;
+  considered: number;
+  ideas: RetroHedgeIdea[];
+}
+
 interface FrontierExplorerResponse {
   mode: string;
   granularity: string;
@@ -252,6 +274,7 @@ export function PortfolioOptimizer({
   const [suggestRetro, setSuggestRetro] = useState(false);
   const [buyAggXl, setBuyAggXl] = useState(true);
   const [buyCatXl, setBuyCatXl] = useState(true);
+  const [retroAsOf, setRetroAsOf] = useState('');
   const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
   const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
@@ -412,25 +435,24 @@ export function PortfolioOptimizer({
       layerBounds: boundsList,
       minLineSizeShare: minLine,
       includeRetroIlwCandidate: false,
-      suggestRetroFromMarket: suggestRetro && (buyAggXl || buyCatXl),
-      ...(suggestRetro && (buyAggXl || buyCatXl)
-        ? {
-            includeRetroAggXl: buyAggXl,
-            includeRetroCatXl: buyCatXl,
-            retroMarketCurves: [
-              { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
-              { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
-            ],
-            minRetroPremiumM: minRetroPremium,
-            maxRetroPremiumM: maxRetroPremium,
-            minRetroLayers: minRetroLayers,
-            maxRetroLayers: maxRetroLayers,
-            minRetroRolPct: minRetroRol,
-            maxRetroRolPct: maxRetroRol,
-          }
-        : {}),
     };
   };
+
+  const retroIdeaPayload = () => ({
+    view,
+    asOfDate: retroAsOf.trim() || null,
+    includeRetroAggXl: buyAggXl,
+    includeRetroCatXl: buyCatXl,
+    retroMarketCurves: [
+      { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
+      { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
+    ],
+    minRetroPremiumM: minRetroPremium,
+    maxRetroPremiumM: maxRetroPremium,
+    maxRetroLayers: maxRetroLayers,
+    minRetroRolPct: minRetroRol,
+    maxRetroRolPct: maxRetroRol,
+  });
 
   const optimizerPayload = useMemo(
     () => buildPayload(),
@@ -445,16 +467,6 @@ export function PortfolioOptimizer({
       maxTvar100,
       maxTvar250,
       minLine,
-      suggestRetro,
-      buyAggXl,
-      buyCatXl,
-      retroCurves,
-      minRetroPremium,
-      maxRetroPremium,
-      minRetroLayers,
-      maxRetroLayers,
-      minRetroRol,
-      maxRetroRol,
       constraints,
       layerBounds,
       portfolioPolicy,
@@ -523,6 +535,20 @@ export function PortfolioOptimizer({
         setYKey('returnToTvar1000');
         setXKey('tvar1000M');
       }
+    },
+  });
+
+  const retroIdeasMut = useMutation({
+    mutationFn: () => {
+      const curves = loadRetroCurves();
+      setRetroCurves(curves);
+      return postJson<RetroHedgeIdeasResponse>('/api/optimizer/retro-ideas', {
+        ...retroIdeaPayload(),
+        retroMarketCurves: [
+          { structure: 'AGGREGATE' as const, points: curves.aggregate },
+          { structure: 'OCCURRENCE' as const, points: curves.occurrence },
+        ],
+      });
     },
   });
 
@@ -1002,10 +1028,23 @@ export function PortfolioOptimizer({
                         setSuggestRetro(e.target.checked);
                       }}
                     />
-                    Suggest retro from market curves
+                    Try hedge ideas on the UNL book
                   </label>
                   {suggestRetro && (
                     <>
+                      <span className="deal-sub">
+                        The subject is the UNL portfolio at the snapshot (the bound book, if the date is blank). Ideas are covers worth trying in the market. The assumed lines are not changed, and nothing is bought when none look good.
+                      </span>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Snapshot date
+                        <input
+                          type="date"
+                          aria-label="UNL snapshot date"
+                          value={retroAsOf}
+                          onChange={(e) => setRetroAsOf(e.target.value)}
+                          style={{ marginLeft: 4 }}
+                        />
+                      </label>
                       <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                         <input type="checkbox" checked={buyAggXl} onChange={(e) => setBuyAggXl(e.target.checked)} />
                         Aggregate XL
@@ -1014,9 +1053,6 @@ export function PortfolioOptimizer({
                         <input type="checkbox" checked={buyCatXl} onChange={(e) => setBuyCatXl(e.target.checked)} />
                         Catastrophe XL
                       </label>
-                      <span className="deal-sub">
-                        Leave the layer count blank for a faster run. A count buys whole covers, and that limit is applied to the recommended portfolio.
-                      </span>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         Min spend $M
                         <input
@@ -1081,9 +1117,65 @@ export function PortfolioOptimizer({
                           style={{ width: 58, marginLeft: 4 }}
                         />
                       </label>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={(!buyAggXl && !buyCatXl) || retroIdeasMut.isPending}
+                        onClick={() => retroIdeasMut.mutate()}
+                      >
+                        {retroIdeasMut.isPending ? 'Trying hedge ideas…' : 'Try hedge ideas'}
+                      </button>
                     </>
                   )}
                 </div>
+                {suggestRetro && retroIdeasMut.error && (
+                  <div className="error-banner" style={{ marginTop: 8 }}>{String((retroIdeasMut.error as Error).message)}</div>
+                )}
+                {suggestRetro && retroIdeasMut.data && (
+                  <div style={{ marginTop: 10 }} data-testid="retro-hedge-ideas">
+                    <div className="deal-sub" style={{ marginBottom: 6 }}>
+                      UNL book{retroIdeasMut.data.asOfDate ? ` at ${retroIdeasMut.data.asOfDate}` : ''}:{' '}
+                      {retroIdeasMut.data.programmeCount} programmes, expected loss {fmtMoneyM(retroIdeasMut.data.subjectExpectedLossM, 1)}, 1-in-250{' '}
+                      {fmtMoneyM(retroIdeasMut.data.subjectTvar250M, 1)}. Considered {retroIdeasMut.data.considered} ideas.
+                    </div>
+                    {retroIdeasMut.data.ideas.length === 0 ? (
+                      <div className="deal-sub">Nothing on these curves is worth trying against this UNL book.</div>
+                    ) : (
+                      <div className="table-wrap">
+                        <table className="compact-table">
+                          <thead>
+                            <tr>
+                              <th>Idea</th>
+                              <th className="num">Premium</th>
+                              <th className="num">Recovery</th>
+                              <th className="num">Profit</th>
+                              <th className="num">1-in-250 relief</th>
+                              <th>Read</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {retroIdeasMut.data.ideas.map((idea) => (
+                              <tr key={`${idea.structure}-${idea.limitM}-${idea.attachmentM}`}>
+                                <td>
+                                  {idea.structure === 'AGGREGATE' ? 'Agg XL' : 'Cat XL'} {fmtMoneyM(idea.limitM, 0)} xs{' '}
+                                  {fmtMoneyM(idea.attachmentM, 0)}
+                                  <div className="deal-sub">
+                                    ROL {fmtPct(idea.rolPct, 1)} at LOL {fmtPct(idea.lolPct, 1)}
+                                  </div>
+                                </td>
+                                <td className="num">{fmtMoneyM(idea.premiumM, 2)}</td>
+                                <td className="num">{fmtMoneyM(idea.expectedRecoveryM, 2)}</td>
+                                <td className="num">{fmtMoneyM(idea.expectedProfitM, 2)}</td>
+                                <td className="num">{fmtMoneyM(idea.tvar250ReliefM, 2)}</td>
+                                <td>{idea.verdict === 'WORTH_TRYING' ? 'Worth trying' : 'Tail hedge'}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Dynamic Constraints Builder */}

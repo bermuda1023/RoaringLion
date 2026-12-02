@@ -231,6 +231,100 @@ def _priced_candidates(
     return items
 
 
+def _tvar(annual: np.ndarray, return_period: float = 250.0) -> float:
+    n = int(annual.shape[0])
+    if n == 0:
+        return 0.0
+    k = max(1, int(round(n / float(return_period))))
+    k = min(k, n)
+    tail = np.partition(annual, n - k)[n - k :]
+    return float(np.mean(tail))
+
+
+def rank_unl_hedge_ideas(
+    events: np.ndarray,
+    trial_ids: np.ndarray,
+    num_trials: int,
+    req: Any,
+) -> dict[str, Any]:
+    """Score hedge ideas against a fixed UNL snapshot. The assumed book does not move.
+
+    A cover is worth trying when the market premium is at or below its expected recovery.
+    A cover is a tail hedge when it costs more than it recovers on average, but removes
+    more 1-in-250 loss than that premium. Anything else is left off the list.
+    """
+    trials = trial_ids.astype(np.int64) - 1
+    event_loss = np.maximum(np.asarray(events, dtype=np.float64), 0.0)
+    annual = np.bincount(trials, weights=event_loss, minlength=int(num_trials)).astype(np.float64)
+    subject_tv = _tvar(annual, 250.0)
+    curves = _curve_points(req)
+    structures: list[str] = []
+    if getattr(req, "include_retro_agg_xl", True):
+        structures.append("AGGREGATE")
+    if getattr(req, "include_retro_cat_xl", True):
+        structures.append("OCCURRENCE")
+    ideas: list[dict[str, Any]] = []
+    considered = 0
+    for structure in structures:
+        for attachment in _attachments(annual):
+            for limit in RETRO_LIMITS_M:
+                considered += 1
+                if structure == "OCCURRENCE":
+                    recovery = np.bincount(
+                        trials,
+                        weights=np.clip(event_loss - attachment, 0.0, float(limit)),
+                        minlength=int(num_trials),
+                    ).astype(np.float64)
+                else:
+                    recovery = aggregate_recovery(annual, attachment, float(limit))
+                el = float(np.mean(recovery))
+                lol_pct = (el / float(limit)) * 100.0 if limit > 1e-9 else 0.0
+                rol_pct = interpolate_rol_pct(curves.get(structure) or DEFAULT_CURVES["AGGREGATE"], lol_pct)
+                if not _within_rol(req, rol_pct):
+                    continue
+                premium = float(limit) * rol_pct / 100.0
+                lo = getattr(req, "min_retro_premium_m", None)
+                hi = getattr(req, "max_retro_premium_m", None)
+                if lo is not None and premium < float(lo) - 1e-6:
+                    continue
+                if hi is not None and premium > float(hi) + 1e-6:
+                    continue
+                profit = el - premium
+                relief = subject_tv - _tvar(annual - recovery, 250.0)
+                if profit >= -1e-4:
+                    verdict = "WORTH_TRYING"
+                elif relief > premium + 1e-4:
+                    verdict = "TAIL_HEDGE"
+                else:
+                    continue
+                ideas.append(
+                    {
+                        "structure": structure,
+                        "limit_m": float(limit),
+                        "attachment_m": float(attachment),
+                        "lol_pct": round(lol_pct, 2),
+                        "rol_pct": round(rol_pct, 2),
+                        "premium_m": round(premium, 4),
+                        "expected_recovery_m": round(el, 4),
+                        "expected_profit_m": round(profit, 4),
+                        "tvar250_relief_m": round(relief, 4),
+                        "verdict": verdict,
+                    }
+                )
+    ideas.sort(key=lambda idea: (idea["verdict"] != "WORTH_TRYING", -idea["expected_profit_m"], -idea["tvar250_relief_m"]))
+    cap = getattr(req, "max_retro_layers", None)
+    if cap is not None:
+        ideas = ideas[: max(0, int(cap))]
+    elif len(ideas) > 6:
+        ideas = ideas[:6]
+    return {
+        "subject_expected_loss_m": round(float(np.mean(annual)), 4),
+        "subject_tvar250_m": round(subject_tv, 4),
+        "considered": considered,
+        "ideas": ideas,
+    }
+
+
 def build_market_retro_items(subject: np.ndarray, yelt: YeltTable, req: Any) -> list[dict[str, Any]]:
     """Up to 12 covers: two structures, two attachments, three limits, priced off the curves."""
     if subject.size == 0 or float(np.max(subject)) <= 1e-6:

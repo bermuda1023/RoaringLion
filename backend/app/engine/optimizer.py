@@ -136,6 +136,43 @@ class RetroMarketCurve(CamelModel):
     points: list[RetroMarketPoint] = []
 
 
+class RetroHedgeIdeasRequest(CamelModel):
+    """Hedge ideas against the UNL portfolio at one snapshot. The assumed lines are not re-optimized."""
+
+    view: ViewOfRisk = ViewOfRisk.ADJUSTED
+    as_of_date: str | None = None
+    include_retro_agg_xl: bool = True
+    include_retro_cat_xl: bool = True
+    retro_market_curves: list[RetroMarketCurve] = []
+    min_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    max_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    max_retro_layers: int | None = Field(default=None, ge=0, le=12)
+    min_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
+    max_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
+
+
+class RetroHedgeIdea(CamelModel):
+    structure: Literal["AGGREGATE", "OCCURRENCE"]
+    limit_m: float
+    attachment_m: float
+    lol_pct: float
+    rol_pct: float
+    premium_m: float
+    expected_recovery_m: float
+    expected_profit_m: float
+    tvar250_relief_m: float
+    verdict: Literal["WORTH_TRYING", "TAIL_HEDGE"]
+
+
+class RetroHedgeIdeasResponse(CamelModel):
+    as_of_date: str | None = None
+    programme_count: int
+    subject_expected_loss_m: float
+    subject_tvar250_m: float
+    considered: int
+    ideas: list[RetroHedgeIdea] = []
+
+
 class RocConstraint(CamelModel):
     metric: RocMetricType = "VAR"
     return_period: float | None = Field(default=10.0, ge=2.0, le=1000.0, allow_inf_nan=False)

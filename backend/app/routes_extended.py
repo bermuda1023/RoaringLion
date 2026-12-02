@@ -28,6 +28,7 @@ from app.services.pcs_catalog import (
     match_pcs_events,
     search_pcs_catalog,
 )
+from app.engine.retro_market import rank_unl_hedge_ideas
 from app.engine.optimizer import (
     FrontierExplorerResponse,
     FrontierPoint,
@@ -37,6 +38,8 @@ from app.engine.optimizer import (
     OptimizerMode,
     OptimizerRequest,
     OptimizerResponse,
+    RetroHedgeIdeasRequest,
+    RetroHedgeIdeasResponse,
     OptimizerStatusCount,
     compute_efficient_frontier,
     compute_optimizer_baseline,
@@ -527,6 +530,32 @@ def create_extended_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/optimizer/retro-ideas", response_model=RetroHedgeIdeasResponse)
+    def retro_hedge_ideas(req: RetroHedgeIdeasRequest) -> RetroHedgeIdeasResponse:
+        """Rank hedge ideas against the UNL portfolio at one snapshot. Nothing is bought."""
+        yelt = sim_store.get_yelt(base_sim_id)
+        clean = (req.as_of_date or "").strip()
+        statuses = (
+            [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED]
+            if clean
+            else [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS]
+        )
+        candidates, _ = contract_store.query_contracts(statuses=statuses, exclude_structures=[StructureType.ILW])
+        snap = select_unl_snapshot_contracts(candidates, as_of_date=clean or None)
+        try:
+            events, _snap_hash = _make_optimizer_unl_resolver()(clean or None, req.view)
+            ranked = rank_unl_hedge_ideas(events, yelt.trial_ids, yelt.num_trials, req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return RetroHedgeIdeasResponse(
+            as_of_date=clean or None,
+            programme_count=len(snap),
+            subject_expected_loss_m=ranked["subject_expected_loss_m"],
+            subject_tvar250_m=ranked["subject_tvar250_m"],
+            considered=ranked["considered"],
+            ideas=ranked["ideas"],
+        )
 
     # ── Phase 5: Cat Model API Orchestrator & Synthetic Freq-Sev Generator ──
 
