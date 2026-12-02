@@ -64,6 +64,7 @@ import {
   type FrontierPreset,
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
+import { loadRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
 
 interface FrontierExplorerResponse {
   mode: string;
@@ -251,6 +252,14 @@ export function PortfolioOptimizer({
   const [includeRetro, setIncludeRetro] = useState(true);
   const [retroLimit, setRetroLimit] = useState(25);
   const [retroTrigger, setRetroTrigger] = useState(40);
+  const [suggestRetro, setSuggestRetro] = useState(false);
+  const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
+  const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
+  const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(15);
+  const [minRetroLayers, setMinRetroLayers] = useState<number | null>(null);
+  const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(2);
+  const [minRetroRol, setMinRetroRol] = useState<number | null>(null);
+  const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
   const [numPoints, setNumPoints] = useState(12);
 
   // Dynamic constraints builder (Analyze Re-style Add/Remove Constraints)
@@ -406,6 +415,21 @@ export function PortfolioOptimizer({
       includeRetroIlwCandidate: includeRetro,
       retroIlwLimitM: retroLimit,
       retroIlwTriggerBn: retroTrigger,
+      suggestRetroFromMarket: suggestRetro,
+      ...(suggestRetro
+        ? {
+            retroMarketCurves: [
+              { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
+              { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
+            ],
+            minRetroPremiumM: minRetroPremium,
+            maxRetroPremiumM: maxRetroPremium,
+            minRetroLayers: minRetroLayers,
+            maxRetroLayers: maxRetroLayers,
+            minRetroRolPct: minRetroRol,
+            maxRetroRolPct: maxRetroRol,
+          }
+        : {}),
     };
   };
 
@@ -425,6 +449,14 @@ export function PortfolioOptimizer({
       includeRetro,
       retroLimit,
       retroTrigger,
+      suggestRetro,
+      retroCurves,
+      minRetroPremium,
+      maxRetroPremium,
+      minRetroLayers,
+      maxRetroLayers,
+      minRetroRol,
+      maxRetroRol,
       constraints,
       layerBounds,
       portfolioPolicy,
@@ -588,21 +620,17 @@ export function PortfolioOptimizer({
     }
   };
 
-  const applyLayerPreset = (preset: 'open' | 'band' | 'lockAll') => {
-    if (preset === 'open') {
-      // Dropping every override returns all layers, on every page, to the solver's open 0–100% defaults.
-      setLayerBounds({});
-      return;
-    }
+  const applyLayerPreset = (preset: 'band10' | 'band' | 'lockAll') => {
     const listed = listedLayers(candidates);
+    const width = preset === 'band10' ? 10 : bandPct;
     setLayerBounds((prev) => {
       const next = { ...prev };
       for (const l of listed) {
         const cur = clampSharePct(l.currentShare * 100);
         next[l.layerKey] =
-          preset === 'band'
-            ? computeAutoBandBound(l, bandPct)
-            : { minPct: cur, maxPct: cur, locked: true };
+          preset === 'lockAll'
+            ? { minPct: cur, maxPct: cur, locked: true }
+            : computeAutoBandBound(l, width);
       }
       return next;
     });
@@ -993,6 +1021,85 @@ export function PortfolioOptimizer({
                           value={retroTrigger}
                           onChange={(e) => setRetroTrigger(Number(e.target.value))}
                           style={{ width: 65, marginLeft: 4 }}
+                        />
+                      </label>
+                    </>
+                  )}
+                  <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={suggestRetro}
+                      onChange={(e) => {
+                        setRetroCurves(loadRetroCurves());
+                        setSuggestRetro(e.target.checked);
+                      }}
+                    />
+                    Suggest retro from market curves
+                  </label>
+                  {suggestRetro && (
+                    <>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Min spend $M
+                        <input
+                          type="number"
+                          min={0}
+                          value={minRetroPremium ?? ''}
+                          placeholder="0"
+                          onChange={(e) => setMinRetroPremium(e.target.value === '' ? null : Number(e.target.value))}
+                          style={{ width: 64, marginLeft: 4 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Max spend $M
+                        <input
+                          type="number"
+                          min={0}
+                          value={maxRetroPremium ?? ''}
+                          onChange={(e) => setMaxRetroPremium(e.target.value === '' ? null : Number(e.target.value))}
+                          style={{ width: 64, marginLeft: 4 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Min layers
+                        <input
+                          type="number"
+                          min={0}
+                          max={12}
+                          value={minRetroLayers ?? ''}
+                          placeholder="0"
+                          onChange={(e) => setMinRetroLayers(e.target.value === '' ? null : Number(e.target.value))}
+                          style={{ width: 52, marginLeft: 4 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Max layers
+                        <input
+                          type="number"
+                          min={0}
+                          max={12}
+                          value={maxRetroLayers ?? ''}
+                          onChange={(e) => setMaxRetroLayers(e.target.value === '' ? null : Number(e.target.value))}
+                          style={{ width: 52, marginLeft: 4 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Min ROL %
+                        <input
+                          type="number"
+                          min={0}
+                          value={minRetroRol ?? ''}
+                          onChange={(e) => setMinRetroRol(e.target.value === '' ? null : Number(e.target.value))}
+                          style={{ width: 58, marginLeft: 4 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Max ROL %
+                        <input
+                          type="number"
+                          min={0}
+                          value={maxRetroRol ?? ''}
+                          onChange={(e) => setMaxRetroRol(e.target.value === '' ? null : Number(e.target.value))}
+                          style={{ width: 58, marginLeft: 4 }}
                         />
                       </label>
                     </>
@@ -1415,8 +1522,12 @@ export function PortfolioOptimizer({
                   Layer Participation Constraints (Min % / Max % ≤ 100% / Lock)
                 </span>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <button className="btn btn-ghost" onClick={() => applyLayerPreset('open')}>
-                    0–100% Open
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => applyLayerPreset('band10')}
+                    title="Relative ±10% around the current line (a 10% line becomes 9–11%). A 0% line stays 0–100%."
+                  >
+                    ±10%
                   </button>
                   <span className="band-control-group">
                     <input
@@ -1449,8 +1560,8 @@ export function PortfolioOptimizer({
               </div>
               {morePagesThanListed && (
                 <div className="deal-sub" style={{ marginBottom: 8 }}>
-                  ±{bandPct}% Band (relative to current line, max 100%) and Lock All apply to the layers listed on this
-                  page. 0–100% Open clears every bound. Layers you have not changed stay open up to 100%.
+                  ±10%, ±{bandPct}% Band (relative to the current line, max 100%) and Lock All apply to the layers
+                  listed on this page. Layers you have not changed stay open up to 100%.
                 </div>
               )}
               <OptimizerCandidatesTable

@@ -14,6 +14,7 @@ import roaring_lion_engine as rle
 from pydantic import Field, model_validator
 
 from app.engine.ilw import evaluate_ilw_trial_payouts
+from app.engine.retro_market import build_market_retro_items, reprice_market_retro, subject_annual
 from app.engine.pricing_link import LAYER_NODE_TYPES, _layer_share_and_premium, deployed_capital_m, extract_rollup_layers
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import evaluate_programme_dag, validate_dag_acyclic
@@ -125,6 +126,16 @@ RocMetricType = Literal["VAR", "TVAR", "EXPECTED"]
 BASELINE_ROC_RETURN_PERIODS = [5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
 
 
+class RetroMarketPoint(CamelModel):
+    lol_pct: float = Field(ge=0, le=200, allow_inf_nan=False)
+    rol_pct: float = Field(ge=0, le=500, allow_inf_nan=False)
+
+
+class RetroMarketCurve(CamelModel):
+    structure: Literal["AGGREGATE", "OCCURRENCE"] = "AGGREGATE"
+    points: list[RetroMarketPoint] = []
+
+
 class RocConstraint(CamelModel):
     metric: RocMetricType = "VAR"
     return_period: float | None = Field(default=10.0, ge=2.0, le=1000.0, allow_inf_nan=False)
@@ -178,6 +189,14 @@ class OptimizerRequest(CamelModel):
     retro_ilw_limit_m: float = Field(default=25.0, ge=0, le=1_000_000, allow_inf_nan=False)
     retro_ilw_rol: float = Field(default=0.20, ge=0, le=5, allow_inf_nan=False)
     retro_ilw_trigger_bn: float = Field(default=40.0, ge=0, allow_inf_nan=False)
+    suggest_retro_from_market: bool = False
+    retro_market_curves: list[RetroMarketCurve] = []
+    min_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    max_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    min_retro_layers: int | None = Field(default=None, ge=0, le=12)
+    max_retro_layers: int | None = Field(default=None, ge=0, le=12)
+    min_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
+    max_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
     max_retro_spend_pct_gross_prem: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
 
     def effective_max_deployed_capital(self) -> float:
@@ -192,6 +211,20 @@ class OptimizerRequest(CamelModel):
             raise ValueError("minDeployedCollateral must be <= effective Fund Capital ceiling")
         if self.min_line_size_share > self.max_line_size_share:
             raise ValueError("minLineSizeShare must be <= maxLineSizeShare")
+        if (
+            self.min_retro_premium_m is not None
+            and self.max_retro_premium_m is not None
+            and self.min_retro_premium_m > self.max_retro_premium_m
+        ):
+            raise ValueError("minRetroPremiumM must be <= maxRetroPremiumM")
+        if self.min_retro_layers is not None and self.max_retro_layers is not None and self.min_retro_layers > self.max_retro_layers:
+            raise ValueError("minRetroLayers must be <= maxRetroLayers")
+        if (
+            self.min_retro_rol_pct is not None
+            and self.max_retro_rol_pct is not None
+            and self.min_retro_rol_pct > self.max_retro_rol_pct
+        ):
+            raise ValueError("minRetroRolPct must be <= maxRetroRolPct")
         if (
             self.min_attachment_m is not None
             and self.max_attachment_m is not None
@@ -1020,6 +1053,14 @@ def _build_vectors(
             mat[row_idx] = -payout
         row_idx += 1
 
+    if req.suggest_retro_from_market and build_matrix and mat.size:
+        shares = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
+        market_items = build_market_retro_items(subject_annual(items, mat, shares), yelt, req)
+        if market_items:
+            extra = np.vstack([-(it.pop("recovery")) for it in market_items]).astype(np.float32)
+            mat = np.vstack([mat, extra])
+            items.extend(market_items)
+
     return items, mat
 
 
@@ -1186,6 +1227,9 @@ def _resolve_item_bounds_detailed(
             lb = ub = s
             locked = True
             explicit_lock = True
+        elif it.get("retro_blocked"):
+            lb, ub = 0.0, 0.0
+            locked = True
         elif is_hedge:
             lb, ub = 0.0, 1.0
             locked = False
@@ -1838,7 +1882,11 @@ def _build_highs_model(
     h.setOptionValue("output_flag", False)
     h.setOptionValue("time_limit", 15.0)
 
-    use_milp = req.min_line_size_share > 1e-6
+    retro_idxs = [i for i, it in enumerate(items) if it.get("retro_market") and not it.get("retro_blocked")]
+    line_milp = req.min_line_size_share > 1e-6
+    retro_binary = bool(retro_idxs) and (req.min_retro_layers is not None or req.max_retro_layers is not None)
+    n_retro_bin = len(retro_idxs) if retro_binary else 0
+    use_milp = line_milp or retro_binary
 
     # Decision variables w_0..w_{m-1} (strictly capped in [0, 1])
     var_bounds = _resolve_item_bounds(req, items)
@@ -1852,13 +1900,19 @@ def _build_highs_model(
 
     # Optional binary indicators y_i for semi-continuous min line size
     y_start = m
-    if use_milp:
+    if line_milp:
         for i in range(m):
             h.addVar(0.0, 1.0)
             h.changeColIntegrality(y_start + i, highspy.HighsVarType.kInteger)
 
+    retro_y_start = m + (m if line_milp else 0)
+    if n_retro_bin:
+        for _ in range(n_retro_bin):
+            h.addVar(0.0, 1.0)
+            h.changeColIntegrality(retro_y_start + _, highspy.HighsVarType.kInteger)
+
     # CVaR variables for 1-in-100 and 1-in-250 (and 1-in-1000 when optimizing Return / TVaR 1000)
-    alpha100_idx = m + (m if use_milp else 0)
+    alpha100_idx = retro_y_start + n_retro_bin
     z100_start = alpha100_idx + 1
     alpha250_idx = z100_start + s_count
     z250_start = alpha250_idx + 1
@@ -1925,8 +1979,8 @@ def _build_highs_model(
         row_cursor += 1
         return idx
 
-    # Semi-continuous linking rows
-    if use_milp:
+    # Semi-continuous linking rows (min line share only; retro on/off binaries are separate)
+    if line_milp:
         for i, it in enumerate(items):
             lb_i, ub_i, locked_i = var_bounds[i]
             if not is_hedge_direction(it["direction"]) and not locked_i and lb_i == 0.0 and ub_i >= req.min_line_size_share:
@@ -1948,6 +2002,28 @@ def _build_highs_model(
             cap_idxs,
             cap_coeffs,
             tag="deployed_capital",
+        )
+
+    if retro_idxs and (req.min_retro_premium_m is not None or req.max_retro_premium_m is not None):
+        add_named_row(
+            "Retro premium spend ($M)",
+            float(req.min_retro_premium_m or 0.0),
+            float(req.max_retro_premium_m if req.max_retro_premium_m is not None else 1_000_000.0),
+            retro_idxs,
+            [float(items[i]["prem_1x"]) for i in retro_idxs],
+            tag="retro_spend",
+        )
+    if n_retro_bin:
+        for j, i in enumerate(retro_idxs):
+            h.addRow(0.0, 0.0, 2, [i, retro_y_start + j], [1.0, -1.0])
+            row_cursor += 1
+        add_named_row(
+            "Retro covers bought",
+            float(req.min_retro_layers or 0),
+            float(req.max_retro_layers if req.max_retro_layers is not None else n_retro_bin),
+            list(range(retro_y_start, retro_y_start + n_retro_bin)),
+            [1.0] * n_retro_bin,
+            tag="retro_count",
         )
 
     # 2. 1-in-100 TVaR (Rockafellar-Uryasev)
@@ -2690,6 +2766,13 @@ def solve_portfolio_optimization(
             req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
         )
         del tail_mat
+        if status_str in ("Optimal", "Feasible") and reprice_market_retro(items, mat, opt_w, req, yelt):
+            tail_idx = _select_tail_scenarios(mat)
+            tail_mat = mat[:, tail_idx]
+            solver_name, status_str, opt_w, diags = _solve_core(
+                req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
+            )
+            del tail_mat
 
     opt_multi = rle.euler_cotvar_multi(_weighted_mat(mat, opt_w, w_mat_buf), [100.0, 250.0, 1000.0])
     opt_tvar_100 = float(opt_multi[0][1])
@@ -3418,6 +3501,35 @@ def explore_efficient_frontier(
                     constraints=diags,
                     return_period_contributions=rp_stack,
                 )
+
+    if req.suggest_retro_from_market and frontier_pts:
+        book_w = np.array(
+            [
+                float(next((layer.optimal_share for layer in frontier_pts[budget_idx].layers if layer.layer_key == it["layer_key"]), it["current_share"]))
+                for it in items
+            ],
+            dtype=np.float64,
+        )
+        if reprice_market_retro(items, mat, book_w, req, yelt):
+            del handle
+            handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
+            cap = float(frontier_pts[budget_idx].target_tvar_250_m)
+            solver_name, status_str, opt_w, diags = _solve_handle(
+                handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
+            )
+            snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
+                items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
+            )
+            frontier_pts[budget_idx] = FrontierExplorerPoint(
+                point_index=budget_idx,
+                target_tvar_250_m=round(cap, 2),
+                status=status_str,
+                solver=solver_name,
+                metrics=snap,
+                layers=layer_rows,
+                constraints=diags,
+                return_period_contributions=rp_stack,
+            )
 
     del w_mat_buf, mat, tail_mat, handle
     _trim_memory()
