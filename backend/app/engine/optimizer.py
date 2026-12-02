@@ -3511,7 +3511,10 @@ def explore_efficient_frontier(
             dtype=np.float64,
         )
         if reprice_market_retro(items, mat, book_w, req, yelt):
+            # Integer column indexing copies, so the sweep's tail_mat still holds the pre-reprice recoveries.
             del handle
+            tail_idx = _select_tail_scenarios(mat)
+            tail_mat = mat[:, tail_idx]
             handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
             cap = float(frontier_pts[budget_idx].target_tvar_250_m)
             solver_name, status_str, opt_w, diags = _solve_handle(
