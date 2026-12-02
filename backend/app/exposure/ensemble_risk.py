@@ -15,7 +15,6 @@ from app.exposure.atcf_adecks import ENSEMBLE_FAMILIES, ModelTrack
 from app.exposure.hurricane_impact import CountyMeta, county_geo
 
 DEFAULT_STRIKE_THRESHOLD_NM = 60.0
-MIN_LEAD_HOURS = 24
 INTENSITY_LEAD_BUCKETS: tuple[int, ...] = (0, 12, 24, 36, 48, 72, 96, 120)
 
 ATLANTIC_COASTAL_STATES: frozenset[str] = frozenset({
@@ -93,14 +92,17 @@ def _point_to_segment_km(
 def _passes_within(
     track: ModelTrack, county: CountyMeta, threshold_km: float,
 ) -> tuple[bool, int]:
-    if len(track.fixes) < 2 or track.fixes[-1].hours_out < MIN_LEAD_HOURS:
+    if len(track.fixes) < 2:
         return False, 0
     peak = 0
     hit = False
     for i in range(len(track.fixes) - 1):
         a = track.fixes[i]
         b = track.fixes[i + 1]
-        if a.hours_out < MIN_LEAD_HOURS:
+        # Analysis-only segments (both ends at or before hour 0) are not a
+        # forecast. Every later segment counts, including a landfall inside
+        # the first day.
+        if a.hours_out <= 0 and b.hours_out <= 0:
             continue
         d_km = _point_to_segment_km(county.lat, county.lon, a.lat, a.lon, b.lat, b.lon)
         if d_km <= threshold_km:

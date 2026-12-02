@@ -8,7 +8,12 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app.exposure.atcf_adecks import ModelFix, ModelTrack
+from app.exposure.atcf_adecks import ModelFix, ModelTrack, OfficialFix
+from app.exposure.ibtracs import lookup_ibtracs_fields
+from app.exposure.nhc_gis import NHCForecastFix
+from app.exposure.sea_surface_temp import clear_cache, latest_mur_time, sst_field
+from app.exposure.wind_forecast import outer_cap_sample_points
+from app.routes_live_weather import advect_live_recon, motion_centers
 from app.exposure.ensemble_envelope import build_envelope
 from app.exposure.ensemble_risk import ATLANTIC_COASTAL_STATES, compute_ensemble_risk
 from app.exposure.hurdat2 import TrackPoint
@@ -252,6 +257,224 @@ def test_constrained_shape_tiv_rule_enforced():
     r_huge = client.post("/api/exposure/shape-tiv", json={"geometries": [huge_conus_poly]})
     assert r_huge.status_code == 422
     assert "limit" in r_huge.json()["detail"].lower()
+
+
+def test_strike_probability_counts_landfall_inside_24h():
+    tracks = [
+        ModelTrack(
+            tech_id=f"AP{i + 1:02d}",
+            label=f"GEFS member {i + 1:02d}",
+            family="gefs_ens",
+            init_cycle="2024-10-09T12Z",
+            fixes=[
+                ModelFix(0, 24.0, -81.6, 70, 990),
+                ModelFix(12, 25.76, -80.19, 105, 960),
+            ],
+        )
+        for i in range(4)
+    ]
+    risk = compute_ensemble_risk(tracks, threshold_nm=60.0, coastal_states=ATLANTIC_COASTAL_STATES)
+    assert risk.ensemble_total == 4
+    assert any(c.state_usps == "FL" and c.strike_probability > 0.5 for c in risk.strike_by_county)
+
+
+def test_michael_curated_rmw_uses_2018_key():
+    hit = lookup_ibtracs_fields("AL142018", "2018-10-10T06:00:00Z")
+    assert hit is not None and hit.rmw_nm == 12.0
+    assert lookup_ibtracs_fields("AL142018", "2020-10-10T06:00:00Z") is None
+
+
+def test_live_sst_uses_latest_erddap_field():
+    clear_cache()
+    seen: dict[str, str] = {}
+
+    def fake_csv(west, south, east, north, time_iso):
+        seen["time"] = time_iso
+        return (
+            "time,latitude,longitude,sst\n"
+            "UTC,degrees_north,degrees_east,degree_C\n"
+            "2026-11-16T00:00:00Z,20.0,-60.0,28.4\n"
+        )
+
+    with (
+        patch("app.exposure.sea_surface_temp.latest_mur_time", return_value="2026-11-16T00:00:00Z"),
+        patch("app.exposure.sea_surface_temp._mur_csv", side_effect=fake_csv),
+    ):
+        pts, source = sst_field((-61.0, 19.0, -59.0, 21.0))
+    assert source == "mur"
+    assert seen["time"] == "2026-11-16T00:00:00Z"
+    assert pts and pts[0].temp_c == 28.4
+
+    with patch("app.exposure.sea_surface_temp.latest_mur_time", return_value=None):
+        empty, down = sst_field((-61.0, 19.0, -59.0, 21.0))
+    assert empty == []
+    assert down == "unavailable"
+
+    class _Body:
+        def read(self):
+            return b"time\nUTC\n2026-11-16T00:00:00Z\n"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    clear_cache()
+    with patch("app.exposure.sea_surface_temp.urllib.request.urlopen", return_value=_Body()):
+        assert latest_mur_time() == "2026-11-16T00:00:00Z"
+
+
+def test_outer_cap_keeps_northern_end_of_a_long_track():
+    track = [(10.0 + i * 0.5, -100.0 + i * 0.5) for i in range(81)]
+    pts = outer_cap_sample_points(track)
+    assert 1 <= len(pts) <= 80
+    assert min(lat for lat, _lon in pts) < 14.0
+    assert max(lat for lat, _lon in pts) > 46.0
+
+
+def test_motion_centers_slide_sfmr_and_empty_history_drops_stale_fixes():
+    official = [
+        OfficialFix(0, 25.0, -84.0, 80, 980, "TS", None, None, None, None, "2024100915"),
+        OfficialFix(3, 26.0, -83.0, 90, 970, "HU", None, None, None, None, "2024100915"),
+    ]
+    forecast = [
+        NHCForecastFix(25.0, -84.0, 80, 0, ""),
+        NHCForecastFix(27.0, -82.0, 100, 6, ""),
+    ]
+    centers = motion_centers(official, forecast)
+    # A forecast with no advisory clock is not stamped onto the a-deck cycle.
+    assert any(abs(lat - 26.0) < 0.05 for _iso, lat, _lon in centers)
+    assert all(lat < 26.5 for _iso, lat, _lon in centers)
+    now = datetime(2024, 10, 9, 18, 0, tzinfo=timezone.utc)
+    samples = [(25.2, -83.8, 110.0, 40.0, "2024-10-09T15:30:00Z", "AF304")]
+    assert advect_recon_obs(samples, [], now) == []
+    moved = advect_recon_obs(samples, centers, now)
+    assert len(moved) == 1
+    assert moved[0].lat > 25.2
+    assert moved[0].source == "recon"
+
+
+def test_kmz_clock_anchors_forecast_not_a_newer_carq_cycle():
+    # 3:00 PM EDT is 19:00 UTC. A CARQ cycle three hours later must not move the KMZ track.
+    official = [
+        OfficialFix(0, 25.4, -83.2, 95, 965, "HU", None, None, None, None, "2024100921"),
+    ]
+    forecast = [
+        NHCForecastFix(25.0, -84.0, 80, 0, "3:00 PM EDT Wed Oct 09 2024"),
+        NHCForecastFix(27.0, -82.0, 105, 6, "9:00 PM EDT Wed Oct 09 2024"),
+    ]
+    centers = {iso: (lat, lon) for iso, lat, lon in motion_centers(official, forecast)}
+    assert centers["2024-10-09T19:00:00Z"] == (25.0, -84.0)
+    assert centers["2024-10-10T01:00:00Z"] == (27.0, -82.0)
+    assert "2024-10-10T03:00:00Z" not in centers
+    assert centers["2024-10-09T21:00:00Z"] == (25.4, -83.2)
+
+    # A-deck down: the local KMZ clock is still a center history, and later hours follow it.
+    quiet = motion_centers([], [
+        NHCForecastFix(25.0, -84.0, 80, 0, "8:00 PM EDT Tue Oct 08 2024"),
+        NHCForecastFix(26.5, -82.5, 95, 12, ""),
+    ])
+    by_time = {iso: (lat, lon) for iso, lat, lon in quiet}
+    assert by_time["2024-10-09T00:00:00Z"] == (25.0, -84.0)
+    assert by_time["2024-10-09T12:00:00Z"] == (26.5, -82.5)
+    assert motion_centers([], [NHCForecastFix(25.0, -84.0, 80, 0, "5 PM AST Thu Oct 10 2024")])[0][0] == "2024-10-10T21:00:00Z"
+
+
+def test_wind_field_advects_each_flown_storm():
+    recon = {
+        "fixes": [
+            {
+                "lat": 25.2, "lon": -83.8, "surfaceKt": 110.0, "flDirDeg": 40.0,
+                "observedAt": "2024-10-09T16:00:00Z", "aircraft": "AF304", "stormName": "MILTON",
+            },
+            {
+                "lat": 31.4, "lon": -75.2, "surfaceKt": 90.0, "flDirDeg": 20.0,
+                "observedAt": "2024-10-09T16:00:00Z", "aircraft": "NOAA42", "stormName": "HELENE",
+            },
+        ],
+        "activeStorms": [
+            {"stormId": "AL142024", "name": "MILTON", "lat": 25.0, "lon": -84.0},
+            {"stormId": "AL092024", "name": "HELENE", "lat": 31.5, "lon": -75.0},
+        ],
+    }
+
+    def fake_centers(storm_id: str):
+        if storm_id == "AL142024":
+            return [("2024-10-09T18:00:00Z", 25.5, -83.5)]
+        if storm_id == "AL092024":
+            return [("2024-10-09T18:00:00Z", 32.0, -74.5)]
+        return []
+
+    captured: list[tuple[str, list]] = []
+
+    def fake_advect(samples, centers, now):
+        captured.append((samples[0][5], list(centers)))
+        return []
+
+    with (
+        patch("app.routes_live_weather.centers_for_storm", side_effect=fake_centers),
+        patch("app.routes_live_weather.advect_recon_obs", side_effect=fake_advect),
+    ):
+        advect_live_recon(recon, datetime(2024, 10, 9, 18, tzinfo=timezone.utc))
+    by_aircraft = {aircraft: centers for aircraft, centers in captured}
+    assert by_aircraft["AF304"][0][2] == -83.5
+    assert by_aircraft["NOAA42"][0][2] == -74.5
+
+
+def test_live_routes_pass_forecast_and_official_centers_into_recon_advection():
+    client = TestClient(app)
+    official = [
+        OfficialFix(0, 25.0, -84.0, 80, 980, "TS", None, None, None, None, "2024100915"),
+        OfficialFix(12, 28.0, -81.0, 100, 960, "HU", None, None, None, None, "2024100915"),
+    ]
+    forecast = [
+        NHCForecastFix(25.0, -84.0, 80, 0, ""),
+        NHCForecastFix(29.0, -80.0, 110, 24, ""),
+    ]
+    recon = {
+        "fixes": [{
+            "lat": 25.2,
+            "lon": -83.8,
+            "surfaceKt": 100.0,
+            "flDirDeg": 40.0,
+            "observedAt": "2024-10-09T16:00:00Z",
+            "aircraft": "AF304",
+        }],
+        "activeStorms": [{"stormId": "AL142024"}],
+    }
+    captured: list[list[tuple[str, float, float]]] = []
+
+    def fake_advect(samples, centers, now):
+        captured.append(list(centers))
+        return []
+
+    with (
+        patch("app.routes_live_weather.fetch_live_recon", return_value=recon),
+        patch("app.routes_live_weather.fetch_official_fixes", return_value=official),
+        patch("app.routes_live_weather.fetch_forecast_track", return_value=forecast),
+        patch("app.routes_live_weather.fetch_track_cone", return_value=[]),
+        patch("app.routes_live_weather.fetch_wind_radii", return_value=[]),
+        patch("app.routes_live_weather.fetch_peak_surge", return_value=[]),
+        patch("app.routes_live_weather.fetch_active_nhc_storms", return_value=[{"stormId": "AL142024", "name": "MILTON", "lat": 25.0, "lon": -84.0, "intensityKt": 80, "classification": "HU", "isLive": True}]),
+        patch("app.routes_live_weather.buoys_in_bbox", return_value=[]),
+        patch("app.routes_live_weather.land_stations_in_bbox", return_value=[]),
+        patch("app.routes_live_weather.sst_field", return_value=([], "unavailable")),
+        patch("app.routes_live_weather._safe_alerts", return_value=([], None)),
+        patch("app.routes_live_weather.wind_field_grid", return_value=([], 0.25, [])),
+        patch("app.routes_live_weather.regrid_with_recon", return_value=None),
+        patch("app.routes_live_weather.advect_recon_obs", side_effect=fake_advect),
+    ):
+        wind = client.get("/api/live/wind-field", params={"bbox": "-90,20,-70,35"})
+        recon_r = client.get("/api/live/storms/AL142024/recon", params={"bbox": "-90,20,-70,35"})
+        bundle = client.get("/api/live/storms/AL142024")
+    assert wind.status_code == 200
+    assert recon_r.status_code == 200
+    assert bundle.status_code == 200
+    assert len(captured) == 3
+    for centers in captured:
+        assert centers
+        assert any(lat >= 28.0 for _iso, lat, _lon in centers)
 
 
 def test_ibtracs_track_fields_present_beside_hurdat2():
