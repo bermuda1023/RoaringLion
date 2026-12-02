@@ -70,6 +70,24 @@ class ContractRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+class IssuedProgrammeIdRecord(Base):
+    """Append-only registry of issued programme IDs and unique codes.
+
+    Rows are never deleted when a programme is retired or deleted so an
+    identifier can never be re-issued across pricing, layers, claims,
+    dossiers, portfolio rollups, or intake.
+    """
+
+    __tablename__ = "issued_programme_ids"
+
+    id_key: Mapped[str] = mapped_column(String(120), primary_key=True)
+    id_kind: Mapped[str] = mapped_column(String(30), index=True)  # PROGRAMME_ID | UNIQUE_CODE
+    identifier: Mapped[str] = mapped_column(String(100), index=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class SimSetRecord(Base):
     __tablename__ = "sim_sets"
 

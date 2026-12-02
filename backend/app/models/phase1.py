@@ -338,6 +338,7 @@ class ContractCreate(CamelModel):
 
 
 class ContractUpdate(CamelModel):
+    programme_id: str | None = None
     status: ProgrammeStatus | None = None
     direction: ContractDirection | None = None
     is_hedge: bool | None = None

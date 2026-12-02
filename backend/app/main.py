@@ -293,6 +293,18 @@ def update_contract(programme_id: str, patch: ContractUpdate) -> ContractFull:
     return full
 
 
+@app.delete("/api/contracts/{programme_id}")
+def delete_contract(programme_id: str) -> dict:
+    try:
+        retired = CONTRACT_STORE.delete_contract(programme_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if retired is None:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    _sync_memory_aliases()
+    return {"deleted": True, "programmeId": programme_id, "retiredIdentifiers": retired}
+
+
 def _layers_with_loss_ratio(c: ContractFull, *, include_all_links: bool = False) -> list[ContractLayer]:
     layers = contract_layers(c, all_contracts=CONTRACT_STORE.list_contracts() if include_all_links else None)
     if not layers:

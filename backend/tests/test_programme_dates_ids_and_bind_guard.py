@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -261,3 +263,164 @@ def test_pricing_node_drives_layer_metrics_dossier_and_portfolio_rollup():
     assert len(body["layerAllocations"]) == 1
     assert body["layerAllocations"][0]["layerId"] == l1["nodeId"]
     assert abs(body["layerAllocations"][0]["el"] - p["expectedLoss"]) < 1e-3
+
+
+def test_programme_identifiers_are_immutable_via_api():
+    r = _create_deal("ImmutableId")
+    assert r.status_code == 200, r.text
+    created = r.json()
+    pid = created["programmeId"]
+    ucode = created["profile"]["uniqueCode"]
+    assert ucode
+
+    # Attempting to change programmeId via PUT is rejected with 422
+    r_pid_change = client.put(f"/api/contracts/{pid}", json={"programmeId": f"{pid}-renamed"})
+    assert r_pid_change.status_code == 422
+    assert "immutable" in r_pid_change.json()["detail"].lower()
+
+    # Sending the same programmeId is a benign no-op
+    r_pid_same = client.put(f"/api/contracts/{pid}", json={"programmeId": pid})
+    assert r_pid_same.status_code == 200
+    assert r_pid_same.json()["programmeId"] == pid
+
+    # Attempting to change uniqueCode (new value, different case, or clearing to empty) is rejected with 422
+    for bad_code in (f"{ucode}-NEW", ucode.lower(), ""):
+        r_ucode_change = client.put(
+            f"/api/contracts/{pid}",
+            json={"profile": {**created["profile"], "uniqueCode": bad_code}},
+        )
+        assert r_ucode_change.status_code == 422, f"Expected 422 for uniqueCode={bad_code!r}"
+        assert "immutable" in r_ucode_change.json()["detail"].lower()
+
+    # Partial profile update omitting uniqueCode preserves the original immutable uniqueCode
+    r_partial = client.put(
+        f"/api/contracts/{pid}",
+        json={"profile": {"cedentCreditRating": "S&P AA-"}},
+    )
+    assert r_partial.status_code == 200, r_partial.text
+    assert r_partial.json()["profile"]["uniqueCode"] == ucode
+    assert r_partial.json()["profile"]["cedentCreditRating"] == "S&P AA-"
+
+    # Linkages (layers, pricing output, dossier, claims) stay tied to the original immutable ID
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert all(l["programmeId"] == pid for l in layers)
+    dossier = client.get(f"/api/contracts/{pid}/dossier").json()
+    assert dossier["contract"]["programmeId"] == pid
+    assert dossier["contract"]["profile"]["uniqueCode"] == ucode
+
+
+def test_retired_and_deleted_programme_ids_and_unique_codes_are_never_reused():
+    # Create a quoted deal with explicit programmeId and uniqueCode
+    suffix = uuid.uuid4().hex[:8]
+    custom_pid = f"prog-retire-never-reuse-{suffix}"
+    custom_code = f"RL-2027-R{suffix[:5].upper()}"
+    r_create = client.post(
+        "/api/contracts",
+        json={
+            "programmeId": custom_pid,
+            "cedentName": "Retire Test Mutual",
+            "programmeName": "Retire Test XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "inceptionDate": "2027-04-01",
+            "expiryDate": "2028-03-31",
+            "limit": 25.0,
+            "attachment": 50.0,
+            "depositPremium": 5.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": custom_code, "cedentGroup": "Retire Test Mutual"},
+        },
+    )
+    assert r_create.status_code == 200, r_create.text
+    assert r_create.json()["programmeId"] == custom_pid
+    assert r_create.json()["profile"]["uniqueCode"] == custom_code
+
+    # Duplicate programmeId (case-insensitive) and uniqueCode (case-insensitive) are rejected while active
+    r_dup_pid = _create_deal("DupCasePid", programme_id=custom_pid.upper())
+    assert r_dup_pid.status_code == 422
+
+    r_dup_code = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "Dup Code Mutual",
+            "programmeName": "Dup Code XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 20.0,
+            "attachment": 40.0,
+            "depositPremium": 4.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": custom_code.lower()},
+        },
+    )
+    assert r_dup_code.status_code == 422
+    assert "already exists" in r_dup_code.json()["detail"]
+
+    # Retire the programme to DECLINED -> IDs remain reserved
+    r_retire = client.put(f"/api/contracts/{custom_pid}", json={"status": "DECLINED"})
+    assert r_retire.status_code == 200
+    assert r_retire.json()["status"] == "DECLINED"
+
+    # Delete the non-bound programme -> contract removed, but identifiers permanently retired
+    r_del = client.delete(f"/api/contracts/{custom_pid}")
+    assert r_del.status_code == 200, r_del.text
+    del_body = r_del.json()
+    assert del_body["deleted"] is True
+    assert custom_pid in del_body["retiredIdentifiers"]
+    assert custom_code in del_body["retiredIdentifiers"]
+    assert client.get(f"/api/programmes/{custom_pid}").status_code == 404
+
+    # Re-issuing the deleted programmeId (same or different case) must be rejected with 422
+    for reused_pid in (custom_pid, custom_pid.upper()):
+        r_reuse_pid = _create_deal("ReusePid", programme_id=reused_pid)
+        assert r_reuse_pid.status_code == 422
+        assert "cannot be reused" in r_reuse_pid.json()["detail"]
+
+    # Re-issuing the deleted uniqueCode (same or different case) must be rejected with 422
+    for reused_code in (custom_code, custom_code.lower()):
+        r_reuse_code = client.post(
+            "/api/contracts",
+            json={
+                "cedentName": "Reuse Code Mutual",
+                "programmeName": "Reuse Code XL",
+                "treatyYear": 2027,
+                "renewalPeriod": "AP27",
+                "office": "BDA",
+                "underwriter": "Lead Underwriter",
+                "broker": "Broker A",
+                "status": "QUOTED",
+                "direction": "ASSUMED",
+                "structure": "OCC_XL",
+                "limit": 20.0,
+                "attachment": 40.0,
+                "depositPremium": 4.0,
+                "rol": 0.2,
+                "regionPerils": ["US-FL-WS"],
+                "perils": ["WS"],
+                "profile": {"uniqueCode": reused_code},
+            },
+        )
+        assert r_reuse_code.status_code == 422
+        assert "cannot be reused" in r_reuse_code.json()["detail"]
+
+    # Bound live-book programmes cannot be deleted via DELETE /api/contracts/{id}
+    r_del_bound = client.delete("/api/contracts/prog-farmers-us-27")
+    assert r_del_bound.status_code == 422
+    assert "bound" in r_del_bound.json()["detail"].lower()
+    assert client.get("/api/programmes/prog-farmers-us-27").status_code == 200

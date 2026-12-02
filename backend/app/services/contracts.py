@@ -10,9 +10,10 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
-from app.db.models import ContractNoteRecord, ContractRecord, SimSetRecord
+from app.db.models import ContractNoteRecord, ContractRecord, IssuedProgrammeIdRecord, SimSetRecord
 from app.engine.pricing_link import deployed_capital_m
 from app.models.domain import (
     GraphEdgeSpec,
@@ -78,6 +79,150 @@ _SOURCE_NODE_TYPES = (NodeType.LOSS_SOURCE, NodeType.INDUSTRY_INDEX_SOURCE, Node
 
 _OUTPUT_TYPES = (NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT)
 _AUTO_LAYER_CODE_RE = re.compile(r"^L(\d+)$", re.IGNORECASE)
+_RETIRED_PROGRAMME_STATUSES = frozenset({
+    ProgrammeStatus.EXPIRED.value,
+    ProgrammeStatus.DECLINED.value,
+    ProgrammeStatus.NTU.value,
+})
+
+
+def _programme_id_key(programme_id: str) -> str:
+    return f"programme_id:{programme_id.strip().lower()}"
+
+
+def _unique_code_key(unique_code: str) -> str:
+    return f"unique_code:{unique_code.strip().lower()}"
+
+
+def _extract_unique_code(profile_json: str | None) -> str:
+    if not profile_json:
+        return ""
+    try:
+        raw = json.loads(profile_json)
+    except Exception:
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    return str(raw.get("unique_code") or raw.get("uniqueCode") or "").strip()
+
+
+def _register_issued_identifier(
+    db,
+    *,
+    id_kind: Literal["PROGRAMME_ID", "UNIQUE_CODE"],
+    identifier: str,
+    programme_id: str,
+    retired_at: datetime | None = None,
+) -> None:
+    cleaned = identifier.strip()
+    if not cleaned:
+        return
+    id_key = _programme_id_key(cleaned) if id_kind == "PROGRAMME_ID" else _unique_code_key(cleaned)
+    existing = db.get(IssuedProgrammeIdRecord, id_key)
+    if existing is None:
+        db.add(
+            IssuedProgrammeIdRecord(
+                id_key=id_key,
+                id_kind=id_kind,
+                identifier=cleaned,
+                programme_id=programme_id,
+                retired_at=retired_at,
+            )
+        )
+    elif existing.programme_id == programme_id and retired_at is not None and existing.retired_at is None:
+        existing.retired_at = retired_at
+
+
+def _sync_issued_registry(db) -> None:
+    """Backfill the append-only issued-identifier registry from all existing contracts."""
+    rows = db.query(ContractRecord.programme_id, ContractRecord.status, ContractRecord.profile_json).all()
+    if not rows:
+        return
+    existing_keys = {r[0] for r in db.query(IssuedProgrammeIdRecord.id_key).all()}
+    now = datetime.now(timezone.utc)
+    added = False
+    for pid, status, profile_json in rows:
+        retired_at = now if status in _RETIRED_PROGRAMME_STATUSES else None
+        pid_key = _programme_id_key(pid)
+        if pid_key not in existing_keys:
+            db.add(
+                IssuedProgrammeIdRecord(
+                    id_key=pid_key,
+                    id_kind="PROGRAMME_ID",
+                    identifier=pid.strip(),
+                    programme_id=pid,
+                    retired_at=retired_at,
+                )
+            )
+            existing_keys.add(pid_key)
+            added = True
+        ucode = _extract_unique_code(profile_json)
+        if ucode:
+            ucode_key = _unique_code_key(ucode)
+            if ucode_key not in existing_keys:
+                db.add(
+                    IssuedProgrammeIdRecord(
+                        id_key=ucode_key,
+                        id_kind="UNIQUE_CODE",
+                        identifier=ucode,
+                        programme_id=pid,
+                        retired_at=retired_at,
+                    )
+                )
+                existing_keys.add(ucode_key)
+                added = True
+    if added:
+        db.commit()
+
+
+def _is_programme_id_taken(db, programme_id: str) -> tuple[bool, bool]:
+    """Return `(in_active_contracts, in_issued_registry)` case-insensitively."""
+    cleaned_lower = programme_id.strip().lower()
+    in_active = (
+        db.query(ContractRecord.programme_id)
+        .filter(func.lower(ContractRecord.programme_id) == cleaned_lower)
+        .first()
+        is not None
+    )
+    in_registry = db.get(IssuedProgrammeIdRecord, _programme_id_key(programme_id)) is not None
+    return in_active, in_registry
+
+
+def _is_unique_code_taken(db, unique_code: str, *, exclude_programme_id: str | None = None) -> tuple[bool, bool]:
+    """Return `(in_active_contracts, in_issued_registry)` case-insensitively."""
+    cleaned_lower = unique_code.strip().lower()
+    in_active = False
+    for pid, raw_prof in db.query(ContractRecord.programme_id, ContractRecord.profile_json).all():
+        if exclude_programme_id and pid == exclude_programme_id:
+            continue
+        if _extract_unique_code(raw_prof).lower() == cleaned_lower:
+            in_active = True
+            break
+    reg = db.get(IssuedProgrammeIdRecord, _unique_code_key(unique_code))
+    in_registry = reg is not None and (exclude_programme_id is None or reg.programme_id != exclude_programme_id)
+    return in_active, in_registry
+
+
+def _allocate_programme_id(db) -> str:
+    for _ in range(64):
+        candidate = f"prog-{uuid.uuid4().hex[:8]}"
+        in_active, in_registry = _is_programme_id_taken(db, candidate)
+        if not in_active and not in_registry:
+            return candidate
+    raise ValueError("Could not allocate a unique programme ID")
+
+
+def _allocate_unique_code(db, treaty_year: int, prog_id: str) -> str:
+    first = f"RL-{treaty_year}-{prog_id[-6:].upper()}"
+    in_active, in_registry = _is_unique_code_taken(db, first)
+    if not in_active and not in_registry:
+        return first
+    for _ in range(64):
+        candidate = f"RL-{treaty_year}-{uuid.uuid4().hex[:6].upper()}"
+        in_active, in_registry = _is_unique_code_taken(db, candidate)
+        if not in_active and not in_registry:
+            return candidate
+    raise ValueError("Could not allocate a unique programme code")
 
 
 def _next_layer_code(used_lower: set[str]) -> str:
@@ -1281,6 +1426,7 @@ class ContractStore:
                             })
                             rec.graph_json = graph.model_dump_json()
                     db.commit()
+                _sync_issued_registry(db)
                 return
             for idx, prog in enumerate((
                 _build_farmers_programme(default_sim_set_id),
@@ -1600,6 +1746,8 @@ class ContractStore:
             seed_lineage,
             _existing_contracts=existing,
         )
+        with get_session() as db:
+            _sync_issued_registry(db)
 
     def list_contracts(
         self,
@@ -1890,7 +2038,37 @@ class ContractStore:
         *,
         _existing_contracts: list[ContractFull] | None = None,
     ) -> ContractFull:
-        prog_id = payload.programme_id or f"prog-{uuid.uuid4().hex[:8]}"
+        with get_session() as db:
+            if payload.programme_id is not None:
+                prog_id = payload.programme_id.strip()
+                if not prog_id:
+                    raise ValueError("Programme ID must not be empty")
+                in_active, in_registry = _is_programme_id_taken(db, prog_id)
+                if in_active:
+                    raise ValueError(f"Programme ID '{prog_id}' already exists")
+                if in_registry:
+                    raise ValueError(f"Programme ID '{prog_id}' was previously issued and cannot be reused")
+            else:
+                prog_id = _allocate_programme_id(db)
+
+            profile = (
+                payload.profile.model_copy()
+                if payload.profile is not None
+                else ProgrammeProfile(cedent_group=payload.cedent_name)
+            )
+            requested_code = (profile.unique_code or "").strip()
+            if requested_code:
+                code_active, code_registry = _is_unique_code_taken(db, requested_code)
+                if code_active:
+                    raise ValueError(f"Programme unique code '{requested_code}' already exists")
+                if code_registry:
+                    raise ValueError(f"Programme unique code '{requested_code}' was previously issued and cannot be reused")
+                profile.unique_code = requested_code
+            else:
+                profile.unique_code = _allocate_unique_code(db, payload.treaty_year, prog_id)
+
+            existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
+
         direction = payload.direction
         if payload.is_hedge is True and not is_hedge_direction(direction):
             direction = ContractDirection.EXTERNAL_RETRO
@@ -1918,6 +2096,7 @@ class ContractStore:
                 "instrument": instrument,
                 "sim_set_id": sim_set_id,
                 "portfolio_snapshot_date": snapshot_date,
+                "profile": profile,
             }
         )
 
@@ -1934,10 +2113,6 @@ class ContractStore:
             if _existing_contracts is not None
             else (self.list_contracts() if need_existing else [])
         )
-        with get_session() as db:
-            existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
-        if any(pid == prog_id for pid, _ in existing_rows):
-            raise ValueError(f"Programme ID '{prog_id}' already exists")
         graph = normalized_payload.graph or _default_graph_for_contract(
             normalized_payload,
             prog_id,
@@ -2017,7 +2192,7 @@ class ContractStore:
             uplift_set_json=uplift.model_dump_json(),
             graph_json=graph.model_dump_json(),
             ilw_spec_json=json.dumps(normalized_payload.ilw_spec) if normalized_payload.ilw_spec else None,
-            profile_json=(normalized_payload.profile or ProgrammeProfile(unique_code=f"RL-{normalized_payload.treaty_year}-{prog_id[-6:].upper()}", cedent_group=normalized_payload.cedent_name)).model_dump_json(),
+            profile_json=profile.model_dump_json(),
             version=1,
             content_hash=chash,
         )
@@ -2025,9 +2200,20 @@ class ContractStore:
             _roll_up_layers(rec, graph)
         else:
             _sync_profile_rarc_from_layers(rec, _active_rollup_layers(rec, graph))
+        retired_at = datetime.now(timezone.utc) if normalized_payload.status.value in _RETIRED_PROGRAMME_STATUSES else None
         with get_session() as db:
             db.add(rec)
-            db.commit()
+            _register_issued_identifier(
+                db, id_kind="PROGRAMME_ID", identifier=prog_id, programme_id=prog_id, retired_at=retired_at
+            )
+            _register_issued_identifier(
+                db, id_kind="UNIQUE_CODE", identifier=profile.unique_code, programme_id=prog_id, retired_at=retired_at
+            )
+            try:
+                db.commit()
+            except IntegrityError as exc:
+                db.rollback()
+                raise ValueError(f"Programme identifier '{prog_id}' or unique code '{profile.unique_code}' is already in use") from exc
             db.refresh(rec)
             full = _record_to_full(rec)
 
@@ -2035,12 +2221,42 @@ class ContractStore:
         lineage.add_link(prog_id, graph.graph_id, LinkType.USES_STRUCTURE)
         return full
 
+    def delete_contract(self, programme_id: str) -> list[str] | None:
+        """Delete a non-bound programme while permanently retiring its issued identifiers."""
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            if not rec:
+                return None
+            if rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value):
+                raise ValueError(f"Cannot delete bound live-book programme '{programme_id}'")
+            now = datetime.now(timezone.utc)
+            retired: list[str] = [rec.programme_id]
+            _register_issued_identifier(
+                db, id_kind="PROGRAMME_ID", identifier=rec.programme_id, programme_id=rec.programme_id, retired_at=now
+            )
+            ucode = _extract_unique_code(rec.profile_json)
+            if ucode:
+                _register_issued_identifier(
+                    db, id_kind="UNIQUE_CODE", identifier=ucode, programme_id=rec.programme_id, retired_at=now
+                )
+                retired.append(ucode)
+            db.delete(rec)
+            db.commit()
+            return retired
+
     def update_contract(self, programme_id: str, patch: ContractUpdate) -> ContractFull | None:
         with get_session() as db:
             rec = db.get(ContractRecord, programme_id)
             if not rec:
                 return None
             data = patch.model_dump(exclude_unset=True)
+            if "programme_id" in patch.model_fields_set:
+                incoming_pid = (patch.programme_id or "").strip() if patch.programme_id is not None else ""
+                if incoming_pid != rec.programme_id:
+                    raise ValueError(
+                        f"Programme ID '{rec.programme_id}' is immutable once assigned and cannot be modified"
+                    )
+                data.pop("programme_id", None)
             rewire_needed = False
             if "is_hedge" in data and data["is_hedge"] is not None:
                 want_hedge = bool(data.pop("is_hedge"))
@@ -2056,7 +2272,31 @@ class ContractStore:
                     rec.custom_tags_json = json.dumps(v)
                 elif k == "profile" and v is not None:
                     prev_prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
+                    prev_code = (prev_prof.unique_code or "").strip()
+                    if patch.profile is not None and "unique_code" in patch.profile.model_fields_set:
+                        incoming_code = (patch.profile.unique_code or "").strip()
+                        if prev_code and incoming_code != prev_code:
+                            raise ValueError(
+                                f"Programme unique code '{prev_code}' is immutable once assigned and cannot be modified"
+                            )
+                        if not prev_code and incoming_code:
+                            code_active, code_registry = _is_unique_code_taken(
+                                db, incoming_code, exclude_programme_id=rec.programme_id
+                            )
+                            if code_active:
+                                raise ValueError(f"Programme unique code '{incoming_code}' already exists")
+                            if code_registry:
+                                raise ValueError(
+                                    f"Programme unique code '{incoming_code}' was previously issued and cannot be reused"
+                                )
+                            _register_issued_identifier(
+                                db,
+                                id_kind="UNIQUE_CODE",
+                                identifier=incoming_code,
+                                programme_id=rec.programme_id,
+                            )
                     next_prof = ProgrammeProfile(**v)
+                    next_prof.unique_code = prev_code or (next_prof.unique_code or "").strip()
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
                     rec.profile_json = next_prof.model_dump_json()
                     _sync_profile_rarc_from_layers(
@@ -2150,6 +2390,17 @@ class ContractStore:
                         "edges": [e.model_dump() for e in graph.edges],
                     })
                     rec.graph_json = graph.model_dump_json()
+
+            if "status" in data and rec.status in _RETIRED_PROGRAMME_STATUSES:
+                now = datetime.now(timezone.utc)
+                _register_issued_identifier(
+                    db, id_kind="PROGRAMME_ID", identifier=rec.programme_id, programme_id=rec.programme_id, retired_at=now
+                )
+                ucode = _extract_unique_code(rec.profile_json)
+                if ucode:
+                    _register_issued_identifier(
+                        db, id_kind="UNIQUE_CODE", identifier=ucode, programme_id=rec.programme_id, retired_at=now
+                    )
 
             rec.version += 1
             rec.content_hash = canonical_hash({
@@ -2531,7 +2782,7 @@ class ContractStore:
                 prefix = "".join(ch for ch in src.renewal_period if ch.isalpha()) or "J"
                 next_period = f"{prefix}{yr_short}"
 
-            new_id = f"prog-{uuid.uuid4().hex[:8]}"
+            new_id = _allocate_programme_id(db)
             chain_id = src.chain_id or f"chain-{src.programme_id}"
             src.chain_id = chain_id
 
@@ -2542,9 +2793,10 @@ class ContractStore:
             new_prem = round(new_limit * new_rol, 4)
 
             src_prof = ProgrammeProfile(**json.loads(src.profile_json)) if src.profile_json else ProgrammeProfile()
+            new_unique_code = _allocate_unique_code(db, next_year, new_id)
             new_prof = src_prof.model_copy(
                 update={
-                    "unique_code": f"RL-{next_year}-{new_id[-4:].upper()}",
+                    "unique_code": new_unique_code,
                     "new_or_renewal": "RENEWAL",
                     "prior_year_limit_m": src.limit,
                     "prior_year_premium_m": src.deposit_premium,
@@ -2648,6 +2900,8 @@ class ContractStore:
                 content_hash=canonical_hash({"id": new_id, "prior": src.programme_id, "year": next_year}),
             )
             db.add(rec)
+            _register_issued_identifier(db, id_kind="PROGRAMME_ID", identifier=new_id, programme_id=new_id)
+            _register_issued_identifier(db, id_kind="UNIQUE_CODE", identifier=new_unique_code, programme_id=new_id)
             db.commit()
             db.refresh(rec)
             out = _record_to_full(rec)
