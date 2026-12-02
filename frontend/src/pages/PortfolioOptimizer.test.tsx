@@ -222,6 +222,12 @@ describe('PortfolioOptimizer deal status selection', () => {
     vi.clearAllMocks();
   });
 
+  it('opens on the 1. Optimization Config tab by default', async () => {
+    const configBtn = screen.getByRole('button', { name: '1. Optimization Config' });
+    expect(configBtn.className).toContain('active');
+    expect(screen.getByText('Objectives & Solver Settings')).toBeTruthy();
+  });
+
   it('builds the portfolio from the default statuses until the user changes them', async () => {
     await screen.findAllByText('Farmers Group');
     expect(lastExplorePayload().includedStatuses).toBeNull();
@@ -543,6 +549,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
   it('displays Return / TVaR ratios on KPI strip and jumps directly to the peak point', async () => {
     renderWithMultiPointFrontier();
+    fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     await screen.findByText(/Point #3 \/ 3/);
 
     // KPI strip displays Return / TVaR 100, 250, 1000 and Ret / Std Dev
@@ -564,6 +571,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
   it('switches chart presets, toggles the tangent line on Return vs TVaR, and supports Max Return/TVaR objective', async () => {
     renderWithMultiPointFrontier();
+    fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     await screen.findByText(/Point #3 \/ 3/);
 
     const ySelect = screen.getByLabelText('Y-axis metric') as HTMLSelectElement;

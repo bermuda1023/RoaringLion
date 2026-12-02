@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_data_dir, get_session
@@ -34,12 +35,15 @@ from app.db.models import ContractNoteRecord, SubmissionDraftRecord, WatchedInge
 from app.models.domain import BreadcrumbStep, GraphEdgeSpec, GraphNodeSpec, GraphSpec
 from app.models.enums import NodeType, PerilCode, ProgrammeStatus
 from app.models.intake import (
+    DocumentClaimExtractStatus,
     EmailAttachmentInput,
     EmailDoorStatus,
     EmailMessageInput,
     EmailPollResult,
+    ExtractedClaimRow,
     FolderDoorStatus,
     FolderScanResult,
+    IntakeClaimsPullResponse,
     IntakeDoor,
     IntakeDraftStatus,
     IntakeExtractedData,
@@ -66,6 +70,7 @@ from app.services.intake_parsers import (
     MAX_UPLOAD_MB,
     MAX_YELT_TRIALS,
     MIN_YELT_TRIALS,
+    extract_claims_from_bytes,
     parse_submission_bytes,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
@@ -878,6 +883,11 @@ class SubmissionIntakeService:
                     if existing is not None:
                         return existing
                 raise
+
+        # Persist raw document bytes for non-YELT/ELT submissions so downstream hooks
+        # (e.g. per-client claims extraction) can re-parse the original Excel/PDF/text file.
+        if parsed.file_kind in (IntakeFileKind.PDF, IntakeFileKind.EXCEL, IntakeFileKind.TEXT):
+            self._persist_raw_submission_file(draft_id, filename, raw_bytes)
 
         gc.collect()
         return self._record_to_out(rec)
@@ -1816,3 +1826,298 @@ class SubmissionIntakeService:
                 action=action,  # type: ignore[arg-type]
                 manifest=manifest,
             )
+
+    # ───────────────────── Per-Client Submission Claims Extraction ─────────────────────
+
+    @staticmethod
+    def _intake_files_dir() -> Path:
+        root = get_data_dir() / "intake_files"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _persist_raw_submission_file(self, draft_id: str, filename: str, raw_bytes: bytes) -> Path | None:
+        ext = Path(filename).suffix.lower() or ".bin"
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+            ext = ".bin"
+        try:
+            dest = self._intake_files_dir() / f"{draft_id}{ext}"
+            dest.write_bytes(raw_bytes)
+            return dest
+        except OSError as exc:
+            logger.warning("Failed to persist raw intake file for draft %s: %s", draft_id, exc)
+            return None
+
+    def _find_raw_submission_file(self, draft_id: str, filename: str) -> Path | None:
+        root = self._intake_files_dir()
+        ext = Path(filename).suffix.lower()
+        if ext and re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+            candidate = root / f"{draft_id}{ext}"
+            if candidate.is_file():
+                return candidate
+        for candidate in root.glob(f"{draft_id}.*"):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def pull_claims_for_client(
+        self,
+        *,
+        programme_id: str | None = None,
+        cedent_name: str | None = None,
+        draft_ids: list[str] | None = None,
+    ) -> IntakeClaimsPullResponse:
+        """Pull and extract claim rows from submission documents already ingested for a client/programme.
+
+        Reads stored submission documents (Excel, PDF, CSV, TXT) behind the intake pipeline
+        and extracts claim rows without requiring a fixed template. Never invents claim rows
+        or mutates live claims/contracts.
+        """
+        contract = self.contract_store.get_contract(programme_id) if programme_id else None
+        resolved_cedent = (cedent_name or (contract.cedent_name if contract else "") or "").strip()
+        default_currency = contract.currency if contract else "USD"
+
+        if not programme_id and not resolved_cedent and not draft_ids:
+            return IntakeClaimsPullResponse(
+                programme_id=None,
+                cedent_name=None,
+                documents_scanned=0,
+                claims=[],
+                documents=[],
+                errors=["Provide programmeId, cedentName, or draftIds to pull claims from submission documents."],
+            )
+
+        with get_session() as db:
+            q = db.query(SubmissionDraftRecord).filter(
+                SubmissionDraftRecord.status != IntakeDraftStatus.DISCARDED.value
+            )
+            if draft_ids:
+                q = q.filter(SubmissionDraftRecord.draft_id.in_(draft_ids))
+                if programme_id:
+                    q = q.filter(
+                        or_(
+                            SubmissionDraftRecord.target_programme_id == programme_id,
+                            SubmissionDraftRecord.confirmed_programme_id == programme_id,
+                        )
+                    )
+            elif programme_id:
+                q = q.filter(
+                    SubmissionDraftRecord.source_file_type.notin_(
+                        [IntakeFileKind.YELT.value, IntakeFileKind.ELT.value]
+                    ),
+                    or_(
+                        SubmissionDraftRecord.target_programme_id == programme_id,
+                        SubmissionDraftRecord.confirmed_programme_id == programme_id,
+                    ),
+                )
+            else:
+                # Cedent-only lookup: narrow in SQL via exact-cedent contracts or JSON cedent match
+                cedent_norm = resolved_cedent.lower()
+                exact_prog_ids = [
+                    c.programme_id
+                    for c in self.contract_store.list_contracts()
+                    if (c.cedent_name or "").strip().lower() == cedent_norm
+                ]
+                q = q.filter(
+                    SubmissionDraftRecord.source_file_type.notin_(
+                        [IntakeFileKind.YELT.value, IntakeFileKind.ELT.value]
+                    )
+                )
+                cedent_filters = [
+                    func.lower(SubmissionDraftRecord.extracted_json).contains(cedent_norm)
+                ]
+                if exact_prog_ids:
+                    cedent_filters.append(SubmissionDraftRecord.target_programme_id.in_(exact_prog_ids))
+                    cedent_filters.append(SubmissionDraftRecord.confirmed_programme_id.in_(exact_prog_ids))
+                q = q.filter(or_(*cedent_filters))
+
+            recs = q.order_by(SubmissionDraftRecord.created_at.desc()).all()
+
+        cedent_norm = resolved_cedent.lower()
+        matched_recs: list[tuple[SubmissionDraftRecord, IntakeExtractedData]] = []
+        for rec in recs:
+            extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+            if draft_ids or programme_id:
+                matched_recs.append((rec, extracted))
+                continue
+            ext_ced = (extracted.cedent_name or "").strip().lower()
+            if ext_ced == cedent_norm:
+                matched_recs.append((rec, extracted))
+
+        all_claims: list[ExtractedClaimRow] = []
+        doc_statuses: list[DocumentClaimExtractStatus] = []
+        errors: list[str] = []
+
+        for rec, extracted in matched_recs:
+            # Skip pure stochastic YELT/ELT sim files unless explicitly targeted by draft_ids
+            if rec.source_file_type in (IntakeFileKind.YELT.value, IntakeFileKind.ELT.value):
+                continue
+
+            raw_path = self._find_raw_submission_file(rec.draft_id, rec.source_filename)
+            if raw_path is not None:
+                try:
+                    raw_bytes = raw_path.read_bytes()
+                except OSError as exc:
+                    err_msg = f"Could not read stored submission file '{rec.source_filename}': {exc}"
+                    doc_statuses.append(
+                        DocumentClaimExtractStatus(
+                            draft_id=rec.draft_id,
+                            filename=rec.source_filename,
+                            file_type=rec.source_file_type,
+                            status="FAILED",
+                            claims_count=0,
+                            error=err_msg,
+                        )
+                    )
+                    errors.append(err_msg)
+                    continue
+
+                rows, err_msg, warnings = extract_claims_from_bytes(
+                    raw_bytes,
+                    filename=rec.source_filename,
+                    default_currency=extracted.currency or default_currency,
+                )
+                if err_msg:
+                    doc_statuses.append(
+                        DocumentClaimExtractStatus(
+                            draft_id=rec.draft_id,
+                            filename=rec.source_filename,
+                            file_type=rec.source_file_type,
+                            status="FAILED",
+                            claims_count=0,
+                            error=err_msg,
+                            warnings=warnings,
+                        )
+                    )
+                    errors.append(err_msg)
+                    continue
+
+                stamped = [
+                    r.model_copy(update={"source_draft_id": rec.draft_id, "source_filename": rec.source_filename})
+                    for r in rows
+                ]
+                all_claims.extend(stamped)
+                doc_statuses.append(
+                    DocumentClaimExtractStatus(
+                        draft_id=rec.draft_id,
+                        filename=rec.source_filename,
+                        file_type=rec.source_file_type,
+                        status="EXTRACTED" if stamped else "NO_CLAIMS_FOUND",
+                        claims_count=len(stamped),
+                        warnings=warnings,
+                    )
+                )
+            elif extracted.loss_history:
+                stamped = [
+                    ExtractedClaimRow(
+                        occurrence_date=lh.occurrence_date,
+                        year=lh.year,
+                        amount_m=lh.ground_up_loss_m,
+                        currency=lh.currency or default_currency,
+                        peril_cause=lh.region_peril_key,
+                        region_peril_key=lh.region_peril_key,
+                        description=lh.event_name,
+                        source_draft_id=rec.draft_id,
+                        source_filename=rec.source_filename,
+                        confidence=0.80,
+                    )
+                    for lh in extracted.loss_history
+                    if lh.ground_up_loss_m > 0
+                ]
+                all_claims.extend(stamped)
+                doc_statuses.append(
+                    DocumentClaimExtractStatus(
+                        draft_id=rec.draft_id,
+                        filename=rec.source_filename,
+                        file_type=rec.source_file_type,
+                        status="EXTRACTED" if stamped else "NO_CLAIMS_FOUND",
+                        claims_count=len(stamped),
+                    )
+                )
+            else:
+                doc_statuses.append(
+                    DocumentClaimExtractStatus(
+                        draft_id=rec.draft_id,
+                        filename=rec.source_filename,
+                        file_type=rec.source_file_type,
+                        status="NO_CLAIMS_FOUND",
+                        claims_count=0,
+                        warnings=[
+                            f"No raw document file or extracted loss history found for '{rec.source_filename}'."
+                        ],
+                    )
+                )
+
+        gc.collect()
+        return IntakeClaimsPullResponse(
+            programme_id=programme_id,
+            cedent_name=resolved_cedent or None,
+            documents_scanned=len(doc_statuses),
+            claims=all_claims,
+            documents=doc_statuses,
+            errors=errors,
+        )
+
+    def extract_claims_from_upload(
+        self,
+        *,
+        raw_bytes: bytes,
+        filename: str,
+        programme_id: str | None = None,
+    ) -> IntakeClaimsPullResponse:
+        """Extract claims directly from an uploaded Excel/PDF/CSV/TXT document without mutating live claims."""
+        contract = self.contract_store.get_contract(programme_id) if programme_id else None
+        default_currency = contract.currency if contract else "USD"
+        ext = Path(filename).suffix.lower()
+        file_type = (
+            IntakeFileKind.EXCEL.value
+            if ext in (".xlsx", ".xlsm")
+            else IntakeFileKind.PDF.value
+            if ext == ".pdf"
+            else IntakeFileKind.TEXT.value
+        )
+
+        rows, err_msg, warnings = extract_claims_from_bytes(
+            raw_bytes,
+            filename=filename,
+            default_currency=default_currency,
+        )
+        gc.collect()
+
+        if err_msg:
+            return IntakeClaimsPullResponse(
+                programme_id=programme_id,
+                cedent_name=contract.cedent_name if contract else None,
+                documents_scanned=1,
+                claims=[],
+                documents=[
+                    DocumentClaimExtractStatus(
+                        draft_id=None,
+                        filename=filename,
+                        file_type=file_type,
+                        status="FAILED",
+                        claims_count=0,
+                        error=err_msg,
+                        warnings=warnings,
+                    )
+                ],
+                errors=[err_msg],
+            )
+
+        return IntakeClaimsPullResponse(
+            programme_id=programme_id,
+            cedent_name=contract.cedent_name if contract else None,
+            documents_scanned=1,
+            claims=rows,
+            documents=[
+                DocumentClaimExtractStatus(
+                    draft_id=None,
+                    filename=filename,
+                    file_type=file_type,
+                    status="EXTRACTED" if rows else "NO_CLAIMS_FOUND",
+                    claims_count=len(rows),
+                    warnings=warnings,
+                )
+            ],
+            errors=[],
+        )
+

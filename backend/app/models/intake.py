@@ -184,3 +184,44 @@ class IntakeStatusResponse(CamelModel):
     folder: FolderDoorStatus
     pending_count: int = 0
     max_upload_mb: int = 25
+
+
+class ExtractedClaimRow(CamelModel):
+    occurrence_date: str | None = None
+    year: int | None = None
+    amount_m: float = Field(ge=0, allow_inf_nan=False)
+    currency: str = "USD"
+    peril_cause: str | None = None
+    region_peril_key: str | None = None
+    description: str
+    claim_no: str | None = None
+    status: str | None = None
+    source_draft_id: str | None = None
+    source_filename: str = ""
+    confidence: float = Field(default=0.75, ge=0, le=1)
+
+
+class DocumentClaimExtractStatus(CamelModel):
+    draft_id: str | None = None
+    filename: str
+    file_type: str
+    status: Literal["EXTRACTED", "NO_CLAIMS_FOUND", "FAILED"]
+    claims_count: int = 0
+    error: str | None = None
+    warnings: list[str] = []
+
+
+class IntakeClaimsPullRequest(CamelModel):
+    programme_id: str | None = None
+    cedent_name: str | None = None
+    draft_ids: list[str] | None = None
+
+
+class IntakeClaimsPullResponse(CamelModel):
+    programme_id: str | None = None
+    cedent_name: str | None = None
+    documents_scanned: int = 0
+    claims: list[ExtractedClaimRow] = []
+    documents: list[DocumentClaimExtractStatus] = []
+    errors: list[str] = []
+

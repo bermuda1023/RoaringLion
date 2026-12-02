@@ -62,7 +62,14 @@ from app.models.phase1 import (
     SimSetDetail,
 )
 from app.services.branching import BranchCreate, BranchDiffResponse, BranchOut, BranchService
-from app.services.claims import ClaimCreate, ClaimOut, ClaimRevision, ClaimsService
+from app.services.claims import (
+    ClaimBatchImportRequest,
+    ClaimBatchImportResponse,
+    ClaimCreate,
+    ClaimOut,
+    ClaimRevision,
+    ClaimsService,
+)
 from app.services.contracts import (
     ContractStore,
     compute_programme_loss_ratio,
@@ -271,6 +278,16 @@ def create_extended_router(
         if any(c.claim_no == payload.claim_no for c in existing):
             raise HTTPException(status_code=409, detail=f"Claim {payload.claim_no} already exists for this programme; revise it instead")
         return claims_svc.create_claim(payload)
+
+    @router.post("/api/claims/import-batch", response_model=ClaimBatchImportResponse)
+    def import_claims_batch(req: ClaimBatchImportRequest) -> ClaimBatchImportResponse:
+        check_permission("underwriter", "create", "claim")
+        if not contract_store.get_contract(req.programme_id):
+            raise HTTPException(status_code=404, detail="Programme not found")
+        try:
+            return claims_svc.import_claims_batch(req.programme_id, req.claims)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/api/claims/{claim_id}/revise", response_model=ClaimOut)
     def revise_claim(claim_id: str, rev: ClaimRevision) -> ClaimOut:
