@@ -545,3 +545,179 @@ def test_live_weather_memory_caps_and_streaming():
     assert len(stations) == 1
     assert set(stations[0]["properties"].keys()) == {"stationIdentifier", "name"}
     assert "forecast" not in stations[0]["properties"]
+
+
+def test_atcf_selects_newest_cycles_past_32mb_without_holding_full_decompressed_file():
+    import gzip
+    from app.exposure.atcf_adecks import (
+        _ADECK_CACHE,
+        fetch_model_tracks,
+        fetch_official_fixes,
+        list_available_cycles,
+    )
+
+    _ADECK_CACHE.clear()
+    # Build a >34 MB decompressed chronological ATCF file where older cycles
+    # occupy the first 34 MB and the newest cycle sits at the very end.
+    old_line = b"AL, 14, 2024100100, 03, AVNO, 000, 180N, 750W, 45, 1002, TS, 34, NEQ, 0, 0, 0, 0\n"
+    repeat_count = (34 * 1024 * 1024) // len(old_line) + 1
+    tail = (
+        b"AL, 14, 2024100912, 03, AVNO, 000, 245N, 835W, 120, 945, HU\n"
+        b"AL, 14, 2024100912, 03, AVNO, 024, 270N, 820W, 130, 938, HU\n"
+        b"AL, 14, 2024100912, 03, OFCL, 000, 245N, 835W, 125, 942, HU\n"
+        b"AL, 14, 2024100912, 03, OFCL, 012, 260N, 827W, 130, 940, HU\n"
+    )
+    buf = gzip.compress(old_line * repeat_count + tail, compresslevel=1)
+    assert len(buf) < 4 * 1024 * 1024
+
+    with patch("app.exposure.atcf_adecks._download_adeck", return_value=buf):
+        tracks = fetch_model_tracks("AL142024")
+        official = fetch_official_fixes("AL142024")
+        cycles = list_available_cycles("AL142024")
+
+    by_tech = {t.tech_id: t for t in tracks}
+    assert set(by_tech.keys()) == {"OFCL", "AVNO"}
+    assert all(t.init_cycle == "2024-10-09T12Z" for t in tracks)
+    assert [f.hours_out for f in by_tech["AVNO"].fixes] == [0, 24]
+    assert len(official) == 2
+    assert official[0].init_cycle == "2024100912"
+    assert cycles[0] == "2024-10-09T12Z"
+
+
+def test_nws_alerts_stream_and_slim_large_payload_above_4mb():
+    import io
+    import json
+    from app.exposure import overlays
+    from app.exposure.weather_alerts import MAX_RING_VERTICES, fetch_active_alerts
+
+    # Construct a >5 MB GeoJSON feed with bulky irrelevant alerts up front and
+    # Hurricane Warning + Flash Flood Warning with a 500-vertex ring at the end.
+    bulky_prose = "X" * 16_000
+    irrelevant_feat = json.dumps({
+        "id": "irrelevant",
+        "type": "Feature",
+        "geometry": None,
+        "properties": {
+            "id": "irrelevant",
+            "event": "Heat Advisory",
+            "headline": "Heat Advisory",
+            "severity": "Moderate",
+            "description": bulky_prose,
+        },
+    })
+    big_ring = [[-80.5 + (i % 50) * 0.01, 25.5 + (i // 50) * 0.01] for i in range(500)]
+    big_ring.append(big_ring[0])
+    hurricane_feat = json.dumps({
+        "id": "hw-1",
+        "type": "Feature",
+        "geometry": {"type": "Polygon", "coordinates": [big_ring]},
+        "properties": {
+            "id": "hw-1",
+            "event": "Hurricane Warning",
+            "headline": "Hurricane Warning for South Florida",
+            "severity": "Extreme",
+            "urgency": "Immediate",
+            "certainty": "Observed",
+            "areaDesc": "Miami-Dade",
+            "description": bulky_prose,
+        },
+    })
+    flood_feat = json.dumps({
+        "id": "ff-1",
+        "type": "Feature",
+        "geometry": {"type": "Polygon", "coordinates": [big_ring]},
+        "properties": {
+            "id": "ff-1",
+            "event": "Flash Flood Warning",
+            "headline": "Flash Flood Warning for Broward",
+            "severity": "Severe",
+            "areaDesc": "Broward",
+            "description": bulky_prose,
+        },
+    })
+    # 330 * ~16 KB > 5.2 MB raw GeoJSON
+    raw_geojson = (
+        '{"type":"FeatureCollection","features":['
+        + ",".join([irrelevant_feat] * 330 + [hurricane_feat, flood_feat])
+        + "]}"
+    ).encode("utf-8")
+    assert len(raw_geojson) > 5 * 1024 * 1024
+
+    class _StreamResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch("app.exposure.weather_alerts.urllib.request.urlopen", return_value=_StreamResp(raw_geojson)):
+        alerts = fetch_active_alerts()
+    events = {a.event for a in alerts}
+    assert "Hurricane Warning" in events
+    assert "Flash Flood Warning" in events
+    hw = next(a for a in alerts if a.event == "Hurricane Warning")
+    assert hw.geometry is not None
+    assert len(hw.geometry["coordinates"][0]) <= MAX_RING_VERTICES
+    assert hw.geometry["coordinates"][0][0] == hw.geometry["coordinates"][0][-1]
+
+    # Also verify overlays.fetch_live_flood streams >5 MB via httpx.Client.stream without blanking
+    overlays._LIVE_CACHE.clear()
+
+    class _FakeHttpxStream:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_bytes(self, chunk_size=65_536):
+            for i in range(0, len(raw_geojson), chunk_size):
+                yield raw_geojson[i : i + chunk_size]
+
+    with patch("httpx.Client.stream", return_value=_FakeHttpxStream()):
+        flood = overlays.fetch_live_flood(min_severity="Minor")
+    assert flood["live"] is True
+    assert flood["counts"]["alerts"] == 1
+    assert flood["alerts"]["features"][0]["properties"]["event"] == "Flash Flood Warning"
+    assert len(flood["alerts"]["features"][0]["geometry"]["coordinates"][0]) <= MAX_RING_VERTICES
+
+
+def test_firms_capped_result_is_cached_and_marked_partial():
+    import io
+    from app.exposure import live_wildfire
+
+    live_wildfire._FIRMS_CACHE.clear()
+    rows = ["latitude,longitude,bright_ti4,frp,confidence,satellite,acq_date,acq_time"]
+    for i in range(12):
+        rows.append(f"34.{i:02d},-118.{i:02d},330.0,25.5,nominal,N20,2026-12-02,1200")
+    csv_bytes = ("\n".join(rows) + "\n").encode("utf-8")
+
+    calls = 0
+
+    def _fake_urlopen(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _Resp(csv_bytes)
+
+    with (
+        patch.object(live_wildfire, "MAX_STORED_FIRES", 5),
+        patch("app.exposure.live_wildfire.urllib.request.urlopen", side_effect=_fake_urlopen),
+    ):
+        fires_1, note_1 = live_wildfire.fetch_firms_active_fires(map_key="test-key", day_range=1)
+        fires_2, note_2 = live_wildfire.fetch_firms_active_fires(map_key="test-key", day_range=1)
+
+    assert len(fires_1) == 5
+    assert note_1 is not None and "partial" in note_1.lower()
+    assert calls == 1, "Capped FIRMS result must be cached instead of re-downloading on every request"
+    assert len(fires_2) == 5
+    assert note_2 == note_1

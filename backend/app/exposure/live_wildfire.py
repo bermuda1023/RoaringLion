@@ -36,8 +36,9 @@ HEAT_CLUSTER_GRID_DEG = 0.02
 FOOTPRINT_GRID_DEG = 0.01
 
 _CACHE_MAX_ENTRIES = 6
-_FIRMS_CACHE: OrderedDict[str, tuple[float, list["ActiveFire"]]] = OrderedDict()
+_FIRMS_CACHE: OrderedDict[str, tuple[float, list["ActiveFire"], str | None]] = OrderedDict()
 _FIRMS_TTL_S = 30 * 60
+_FIRMS_CAPPED_TTL_S = 5 * 60
 _CONF_RANK = {"low": 0, "nominal": 1, "high": 2}
 
 
@@ -104,19 +105,26 @@ def _firms_windows(total_days: int) -> list[tuple[int, str | None]]:
     return windows
 
 
-def _cache_get(key: str) -> list[ActiveFire] | None:
+def _cache_get(key: str) -> tuple[list[ActiveFire], str | None] | None:
     hit = _FIRMS_CACHE.get(key)
     if hit is None:
         return None
-    if (time.monotonic() - hit[0]) >= _FIRMS_TTL_S:
+    expires_at, fires, note = hit
+    if time.monotonic() >= expires_at:
         _FIRMS_CACHE.pop(key, None)
         return None
     _FIRMS_CACHE.move_to_end(key)
-    return hit[1]
+    return fires, note
 
 
-def _cache_put(key: str, value: list[ActiveFire]) -> None:
-    _FIRMS_CACHE[key] = (time.monotonic(), value)
+def _cache_put(
+    key: str,
+    value: list[ActiveFire],
+    *,
+    note: str | None = None,
+    ttl_s: float = _FIRMS_TTL_S,
+) -> None:
+    _FIRMS_CACHE[key] = (time.monotonic() + ttl_s, value, note)
     _FIRMS_CACHE.move_to_end(key)
     while len(_FIRMS_CACHE) > _CACHE_MAX_ENTRIES:
         _FIRMS_CACHE.popitem(last=False)
@@ -147,12 +155,13 @@ def fetch_firms_active_fires(
     )
     cached = _cache_get(cache_key)
     if cached is not None:
-        return cached, None
+        return cached
 
     out: list[ActiveFire] = []
     windows = _firms_windows(day_range)
     expected = len(FIRMS_SOURCES) * len(windows)
     ok = 0
+    capped = False
     deadline = time.monotonic() + FIRMS_TOTAL_BUDGET_S
 
     for source in FIRMS_SOURCES:
@@ -197,20 +206,28 @@ def fetch_firms_active_fires(
                             )
                         )
                         if len(out) >= MAX_STORED_FIRES:
+                            capped = True
                             break
             except Exception:
                 continue
-            if len(out) >= MAX_STORED_FIRES:
+            if capped:
                 break
-        if len(out) >= MAX_STORED_FIRES:
+        if capped:
             break
 
     if ok == 0:
         return [], "NASA FIRMS heat layer unavailable (provider did not respond)."
+    if capped:
+        note = (
+            f"NASA FIRMS heat is partial: capped at {MAX_STORED_FIRES:,} detections "
+            f"({ok}/{expected} windows scanned)."
+        )
+        _cache_put(cache_key, out, note=note, ttl_s=_FIRMS_CAPPED_TTL_S)
+        return out, note
     if ok < expected:
         covered = round(day_range * ok / expected)
         return out, f"NASA FIRMS heat is partial ({ok}/{expected} windows, ~{covered}d of {day_range}d)."
-    _cache_put(cache_key, out)
+    _cache_put(cache_key, out, note=None, ttl_s=_FIRMS_TTL_S)
     return out, None
 
 

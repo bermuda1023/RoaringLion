@@ -22,7 +22,10 @@ FETCH_TIMEOUT_S = 20
 MAX_CYCLE_LAG_HOURS = 24
 MAX_ADECK_DOWNLOAD_BYTES = 8 * 1024 * 1024
 MAX_ADECK_CACHE_BYTES = 4 * 1024 * 1024
-MAX_ADECK_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+# Safety ceiling against gzip bombs only; lines are streamed O(1) in RAM so
+# legitimate 40+ MB chronological a-decks are scanned all the way to the newest
+# cycles at the end of the file without holding the decompressed text in RAM.
+MAX_ADECK_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 # Store compressed .dat.gz payloads (up to 4 entries x 4 MB = <=16 MB) instead
 # of decompressed ASCII (which can exceed 40 MB per major hurricane).
 _ADECK_CACHE: TtlCache[tuple[str, int, int], bytes] = TtlCache(ttl_s=300, maxsize=4)
@@ -397,7 +400,16 @@ def list_available_cycles(
     payload = _download_adeck(basin, cy, year, refresh=refresh)
     if payload is None:
         return []
-    cycles = {r["init"] for r in _parse_lines(payload)}
+    cycles: set[str] = set()
+    for raw in _iter_raw_lines(payload):
+        if not raw or raw.startswith("#"):
+            continue
+        parts_row = raw.split(",", 4)
+        if len(parts_row) < 4:
+            continue
+        ic = parts_row[2].strip()
+        if len(ic) == 10 and ic.isdigit():
+            cycles.add(ic)
     ordered = sorted(cycles, reverse=True)
     return [_format_init_iso(c) for c in ordered[:limit]]
 
@@ -413,11 +425,19 @@ def fetch_official_fixes(atcf_id: str, *, refresh: bool = False) -> list[Officia
     payload = _download_adeck(basin, cy, year, refresh=refresh)
     if payload is None:
         return []
-    rows = [r for r in _parse_lines(payload) if r["tech"] in _OFFICIAL_TECH_RANK]
+    latest = ""
+    rows: list[dict] = []
+    for r in _parse_lines(payload):
+        if r["tech"] not in _OFFICIAL_TECH_RANK:
+            continue
+        ic = r["init"]
+        if ic > latest:
+            latest = ic
+            rows = [r]
+        elif ic == latest:
+            rows.append(r)
     if not rows:
         return []
-    latest = max(r["init"] for r in rows)
-    rows = [r for r in rows if r["init"] == latest]
     by_tau: dict[int, list[dict]] = defaultdict(list)
     for r in rows:
         by_tau[r["tau"]].append(r)
