@@ -89,11 +89,15 @@ print(json.dumps({"peakMb": round(peak_mb, 2), "steadyMb": round(steady_mb, 2)})
 
 def test_peak_rss_stays_within_512mb_render_budget():
     """Measure isolated backend worker RSS across Exposure Eclipse endpoints under Render's 512 MB cap."""
+    import gc
+
+    gc.collect()
     proc = subprocess.run(
         [sys.executable, "-c", _PROBE_SCRIPT],
         capture_output=True,
         text=True,
         check=True,
+        start_new_session=True,
     )
     metrics = json.loads(proc.stdout.strip().splitlines()[-1])
     peak_mb = float(metrics["peakMb"])

@@ -72,6 +72,8 @@ class RollupLayerEntry:
     event_node_id: str | None = None
     event_scale: float = 1.0
     source_programme_id: str = ""
+    layer_structure: str = "OCCURRENCE"
+    attachment_1x_m: float | None = None
 
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
@@ -129,8 +131,22 @@ def _layer_limit_attachment(node: Any) -> tuple[float | None, float | None]:
         NodeType.ILW_OPTION: ("limit", "trigger"),
     }.get(node.node_type)
     if not keys:
+        if node.node_type == NodeType.CASCADING_TOWER:
+            subs = p.get("layers", []) or []
+            if subs:
+                return _opt_float(subs[0].get("occLimit")), _opt_float(subs[0].get("occAttachment"))
         return None, None
     return _opt_float(p.get(keys[0])), _opt_float(p.get(keys[1]))
+
+
+def _layer_structure_type(node: Any) -> str:
+    if node.node_type in (NodeType.AGG_XL, NodeType.AGG_QUOTA_SHARE):
+        return "AGGREGATE"
+    if node.node_type in (NodeType.QUOTA_SHARE, NodeType.SURPLUS_SHARE):
+        return "PROPORTIONAL"
+    if node.node_type == NodeType.ILW_OPTION:
+        return "ILW"
+    return "OCCURRENCE"
 
 
 def _ratio(num: float, den: float | None) -> float | None:
@@ -336,6 +352,8 @@ def extract_rollup_layers(
 
             target_signed, target_prem_1x = _layer_share_and_premium(target_layer, target_prog.signed_line)
             target_limit_1x = _layer_limit_1x(target_layer, target_prog.limit)
+            _, target_att_1x = _layer_limit_attachment(target_layer)
+            target_struct = _layer_structure_type(target_layer)
 
             in_edges = [e for e in prog.graph.edges if e.target == px.node_id and e.source in nodes_by_id]
             feeder_id, _, _ = _feeder_metadata(in_edges, nodes_by_id)
@@ -426,6 +444,8 @@ def extract_rollup_layers(
                     event_node_id=px.node_id,
                     event_scale=loss_scale_placed,
                     source_programme_id=prog.programme_id,
+                    layer_structure=target_struct,
+                    attachment_1x_m=target_att_1x,
                 )
             )
 
@@ -443,6 +463,8 @@ def extract_rollup_layers(
                 continue
             placed, prem_1x = _layer_share_and_premium(node, prog.signed_line)
             lim_1x = _layer_limit_1x(node, prog.limit)
+            _, att_1x = _layer_limit_attachment(node)
+            node_struct = _layer_structure_type(node)
             inv_placed = 1.0 / max(placed, 1e-6)
             raw_loss = ann_map[node.node_id]
             raw_rip = rip_map[node.node_id]
@@ -488,6 +510,8 @@ def extract_rollup_layers(
                     event_node_id=node.node_id,
                     event_scale=1.0,
                     source_programme_id=prog.programme_id,
+                    layer_structure=node_struct,
+                    attachment_1x_m=att_1x,
                 )
             )
 

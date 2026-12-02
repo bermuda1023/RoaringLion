@@ -3,6 +3,7 @@ import { fmtInt, fmtMoneyM, fmtRatioPct } from '../utils/format';
 import {
   clampSharePct,
   computeLayerCapital1xM,
+  isHedgeDirection,
   normalizeLayerBound,
   type RowConflictHighlight,
 } from '../utils/optimizerConstraints';
@@ -13,6 +14,11 @@ export interface LayerBoundState {
   minPct: number;
   maxPct: number;
   locked: boolean;
+  excluded?: boolean;
+  minLimitM?: number | null;
+  maxLimitM?: number | null;
+  minPremiumM?: number | null;
+  maxPremiumM?: number | null;
 }
 
 export function defaultLayerBound(layer: OptimizerLayerCatalogItem): LayerBoundState {
@@ -22,6 +28,11 @@ export function defaultLayerBound(layer: OptimizerLayerCatalogItem): LayerBoundS
     minPct,
     maxPct,
     locked: false,
+    excluded: false,
+    minLimitM: null,
+    maxLimitM: null,
+    minPremiumM: null,
+    maxPremiumM: null,
   };
 }
 
@@ -144,13 +155,22 @@ export function OptimizerCandidatesTable({
               <th className="num">Cur %</th>
               <th className="num">Min %</th>
               <th className="num">Max %</th>
+              <th className="num" title="Exclude layer from optimizer">
+                Excl
+              </th>
+              <th className="num" title="Max limit at current line, $M">
+                Max lim
+              </th>
+              <th className="num" title="Max premium at current line, $M">
+                Max prem
+              </th>
               <th className="num">Lock</th>
             </tr>
           </thead>
           <tbody>
             {page && page.layers.length === 0 && (
               <tr>
-                <td colSpan={5} className="empty-cell">
+                <td colSpan={8} className="empty-cell">
                   {emptyMessage(page)}
                 </td>
               </tr>
@@ -196,7 +216,7 @@ export function OptimizerCandidatesTable({
                       min={0}
                       max={100}
                       step="any"
-                      disabled={b.locked}
+                      disabled={b.locked || b.excluded}
                       value={b.minPct}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, { ...b, minPct: clampSharePct(Number(e.target.value)) })
@@ -212,7 +232,7 @@ export function OptimizerCandidatesTable({
                       min={0}
                       max={100}
                       step="any"
-                      disabled={b.locked}
+                      disabled={b.locked || b.excluded}
                       value={b.maxPct}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, { ...b, maxPct: clampSharePct(Number(e.target.value)) })
@@ -224,10 +244,65 @@ export function OptimizerCandidatesTable({
                   <td className="num">
                     <input
                       type="checkbox"
-                      aria-label={`Lock ${l.cedentName} ${l.layerName} at its current share`}
-                      checked={b.locked}
+                      aria-label={`Exclude ${l.cedentName} ${l.layerName} from optimization`}
+                      checked={Boolean(b.excluded)}
+                      disabled={b.locked}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, {
+                          ...b,
+                          excluded: e.target.checked,
+                          minPct: e.target.checked ? 0 : b.minPct,
+                          maxPct: e.target.checked ? 0 : b.maxPct,
+                          locked: false,
+                        })
+                      }
+                    />
+                  </td>
+                  <td className="num">
+                    <input
+                      type="number"
+                      aria-label={`Max limit $M for ${l.cedentName} ${l.layerName}`}
+                      min={0}
+                      step="any"
+                      disabled={b.excluded || isHedgeDirection(l.direction)}
+                      value={b.maxLimitM ?? ''}
+                      placeholder="—"
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const val = raw === '' ? null : Number(raw);
+                        onBoundChange(l.layerKey, { ...b, maxLimitM: Number.isFinite(val) ? val : null });
+                      }}
+                      className="bound-input"
+                      style={{ width: 62 }}
+                    />
+                  </td>
+                  <td className="num">
+                    <input
+                      type="number"
+                      aria-label={`Max premium $M for ${l.cedentName} ${l.layerName}`}
+                      min={0}
+                      step="any"
+                      disabled={b.excluded}
+                      value={b.maxPremiumM ?? ''}
+                      placeholder="—"
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const val = raw === '' ? null : Number(raw);
+                        onBoundChange(l.layerKey, { ...b, maxPremiumM: Number.isFinite(val) ? val : null });
+                      }}
+                      className="bound-input"
+                      style={{ width: 62 }}
+                    />
+                  </td>
+                  <td className="num">
+                    <input
+                      type="checkbox"
+                      aria-label={`Lock ${l.cedentName} ${l.layerName} at its current share`}
+                      checked={b.locked}
+                      disabled={b.excluded}
+                      onChange={(e) =>
+                        onBoundChange(l.layerKey, {
+                          ...b,
                           minPct: e.target.checked ? cur : b.minPct,
                           maxPct: e.target.checked ? cur : b.maxPct,
                           locked: e.target.checked,

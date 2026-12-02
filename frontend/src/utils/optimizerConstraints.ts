@@ -30,6 +30,9 @@ export function normalizeLayerBound(
   bound: LayerBoundState,
   changedField?: 'min' | 'max',
 ): LayerBoundState {
+  if (bound.excluded) {
+    return { ...bound, minPct: 0, maxPct: 0, locked: false };
+  }
   let minPct = clampSharePct(bound.minPct);
   let maxPct = clampSharePct(bound.maxPct);
   if (changedField === 'min' && minPct > maxPct) {
@@ -128,6 +131,9 @@ function effectiveBoundsForLayer(
 ): { minShare: number; maxShare: number; locked: boolean } {
   const b = bounds[layer.layerKey];
   if (b) {
+    if (b.excluded) {
+      return { minShare: 0, maxShare: 0, locked: false };
+    }
     if (b.locked) {
       const s = clampSharePct(layer.currentShare * 100) / 100;
       return { minShare: s, maxShare: s, locked: true };

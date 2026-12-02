@@ -163,6 +163,9 @@ describe('OptimizerCandidatesTable', () => {
     const props = renderTable({ error: new Error('Backend unreachable') });
     expect(screen.getByText('Backend unreachable')).toBeTruthy();
     fireEvent.click(screen.getByRole('checkbox', { name: /Lock Beta Declined Re/ }));
-    expect(props.onBoundChange).toHaveBeenCalledWith('b::l', { minPct: 50, maxPct: 50, locked: true });
+    expect(props.onBoundChange).toHaveBeenCalledWith(
+      'b::l',
+      expect.objectContaining({ minPct: 50, maxPct: 50, locked: true }),
+    );
   });
 });

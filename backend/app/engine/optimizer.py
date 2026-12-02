@@ -99,11 +99,41 @@ class LayerParticipationBound(CamelModel):
     min_share: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
     max_share: float = Field(default=1.0, ge=0, le=1.0, allow_inf_nan=False)
     locked: bool = False
+    excluded: bool = False
+    min_limit_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    max_limit_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    min_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    max_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _check_bound_order(self):
-        if not self.locked and self.min_share > self.max_share:
-            raise ValueError(f"minShare must be <= maxShare for {self.layer_key}")
+        if not self.locked and not self.excluded:
+            if self.min_share > self.max_share:
+                raise ValueError(f"minShare must be <= maxShare for {self.layer_key}")
+            if self.min_limit_m is not None and self.max_limit_m is not None and self.min_limit_m > self.max_limit_m:
+                raise ValueError(f"minLimitM must be <= maxLimitM for {self.layer_key}")
+            if (
+                self.min_premium_m is not None
+                and self.max_premium_m is not None
+                and self.min_premium_m > self.max_premium_m
+            ):
+                raise ValueError(f"minPremiumM must be <= maxPremiumM for {self.layer_key}")
+        return self
+
+
+RocMetricType = Literal["VAR", "TVAR", "EXPECTED"]
+BASELINE_ROC_RETURN_PERIODS = [5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
+
+
+class RocConstraint(CamelModel):
+    metric: RocMetricType = "VAR"
+    return_period: float | None = Field(default=10.0, ge=2.0, le=1000.0, allow_inf_nan=False)
+    min_roc_pct: float = Field(default=0.0, ge=-100.0, le=200.0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _check_rp(self):
+        if self.metric in ("VAR", "TVAR") and self.return_period is None:
+            raise ValueError(f"returnPeriod is required for {self.metric} RoC constraint")
         return self
 
 
@@ -128,6 +158,16 @@ class OptimizerRequest(CamelModel):
     max_tvar_250_m: float = Field(default=135.0, gt=0, le=1_000_000, allow_inf_nan=False)
     max_el_capital_ratio: float | None = Field(default=None, gt=0, le=5, allow_inf_nan=False)
     max_single_cedent_limit_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
+    max_single_layer_limit_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
+    max_single_layer_capital_pct: float | None = Field(default=None, gt=0, le=100.0, allow_inf_nan=False)
+    max_aggregate_share_pct: float | None = Field(default=None, ge=0, le=100.0, allow_inf_nan=False)
+    max_occurrence_share_pct: float | None = Field(default=None, ge=0, le=100.0, allow_inf_nan=False)
+    min_layer_rol_pct: float | None = Field(default=None, ge=0, le=500.0, allow_inf_nan=False)
+    min_layer_adequacy_multiple: float | None = Field(default=None, ge=0, le=100.0, allow_inf_nan=False)
+    min_layer_standalone_roc_pct: float | None = Field(default=None, ge=-100.0, le=500.0, allow_inf_nan=False)
+    min_attachment_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    max_attachment_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    roc_constraints: list[RocConstraint] = []
     region_peril_caps: list[RegionPerilCap] = []
     tvar_caps: list[TvarCapConstraint] = []
     layer_bounds: list[LayerParticipationBound] = []
@@ -152,6 +192,12 @@ class OptimizerRequest(CamelModel):
             raise ValueError("minDeployedCollateral must be <= effective Fund Capital ceiling")
         if self.min_line_size_share > self.max_line_size_share:
             raise ValueError("minLineSizeShare must be <= maxLineSizeShare")
+        if (
+            self.min_attachment_m is not None
+            and self.max_attachment_m is not None
+            and self.min_attachment_m > self.max_attachment_m
+        ):
+            raise ValueError("minAttachmentM must be <= maxAttachmentM")
         if self.included_statuses is not None:
             if not self.included_statuses:
                 raise ValueError("includedStatuses must name at least one status (omit it to use the mode's defaults)")
@@ -176,6 +222,10 @@ class OptimizerLayerCatalogItem(CamelModel):
     el_1x_m: float
     expected_profit_1x_m: float
     rol_pct: float
+    layer_structure: str = "OCCURRENCE"
+    attachment_1x_m: float | None = None
+    adequacy_multiple: float | None = None
+    standalone_roc_pct: float = 0.0
     default_min_share: float
     default_max_share: float
 
@@ -234,6 +284,7 @@ class ConstraintConflict(CamelModel):
         "SINGLE_CEDENT_CLIPS_LAYER_MAX",
         "SINGLE_CEDENT_CAP_EXCEEDS_LARGEST_MAX",
         "FUND_CAPITAL_MIN_EXCEEDS_CAP",
+        "LAYER_BOUND_CONFLICT",
     ]
     severity: Literal["ERROR", "WARNING"]
     cedent_name: str | None = None
@@ -243,6 +294,54 @@ class ConstraintConflict(CamelModel):
     excess_m: float
     message: str
     offending_layers: list[ConflictLayerDetail] = []
+
+
+class ConstraintBaselineReadout(CamelModel):
+    key: str
+    label: str
+    current_value: float
+    target_value: float
+    delta: float  # positive = headroom, negative = breach
+    unit: Literal["$M", "%", "x", "ratio"]
+    comparator: Literal["<=", ">="]
+    status: Literal["PASS", "BREACH"]
+    detail: str = ""
+
+
+class OptimizerBaselineResponse(CamelModel):
+    mode: str
+    view: str
+    included_statuses: list[ProgrammeStatus] = []
+    fund_capital_m: float
+    deployed_capital_m: float
+    gross_premium_m: float
+    net_income_m: float
+    expected_loss_m: float
+    expected_profit_m: float
+    mean_roc_pct: float
+    el_capital_ratio: float
+    var_by_rp: dict[str, float] = {}
+    tvar_by_rp: dict[str, float] = {}
+    roc_var_by_rp: dict[str, float] = {}
+    roc_tvar_by_rp: dict[str, float] = {}
+    tvar_by_region_peril_rp: dict[str, float] = {}
+    limit_by_region_peril: dict[str, float] = {}
+    max_single_cedent_limit_m: float = 0.0
+    max_single_cedent_name: str = ""
+    max_single_layer_limit_m: float = 0.0
+    max_single_layer_capital_m: float = 0.0
+    max_single_layer_capital_pct: float = 0.0
+    max_single_layer_label: str = ""
+    aggregate_share_pct: float = 0.0
+    occurrence_share_pct: float = 0.0
+    min_active_rol_pct: float | None = None
+    min_active_adequacy_multiple: float | None = None
+    min_active_standalone_roc_pct: float | None = None
+    min_active_attachment_m: float | None = None
+    max_active_attachment_m: float | None = None
+    retro_spend_pct_gross_prem: float = 0.0
+    constraint_evaluations: list[ConstraintBaselineReadout] = []
+    compute_ms: float = 0.0
 
 
 class OptimizedDealRow(CamelModel):
@@ -762,6 +861,13 @@ def _build_vectors(
             rip_1x = entry.expected_rip_1x
             el_1x = float(np.mean(loss_1x))
             lkey = f"{entry.programme_id}::{entry.layer_id}"
+            lim_1x = 0.0 if entry.is_hedge else entry.limit_1x
+            cap_1x = deployed_capital_m(entry.limit_1x, entry.prem_1x, is_hedge=entry.is_hedge)
+            net_inc_1x = (-entry.prem_1x - rip_1x) if entry.is_hedge else (entry.prem_1x + rip_1x)
+            prof_1x = (el_1x - entry.prem_1x - rip_1x) if entry.is_hedge else (entry.prem_1x + rip_1x - el_1x)
+            rol_pct = (entry.prem_1x / lim_1x) * 100.0 if lim_1x > 1e-9 else 0.0
+            adequacy_mult = (entry.prem_1x / el_1x) if (not entry.is_hedge and el_1x > 1e-9) else None
+            sa_roc_pct = (prof_1x / cap_1x) * 100.0 if cap_1x > 1e-9 else 0.0
             items.append({
                 "layer_key": lkey,
                 "programme_id": entry.programme_id,
@@ -772,11 +878,17 @@ def _build_vectors(
                 "direction": entry.direction,
                 "status": entry.status,
                 "current_share": entry.signed_line,
-                "limit_1x": 0.0 if entry.is_hedge else entry.limit_1x,
+                "limit_1x": lim_1x,
                 "prem_1x": entry.prem_1x,
-                "capital_1x": deployed_capital_m(entry.limit_1x, entry.prem_1x, is_hedge=entry.is_hedge),
+                "net_income_1x": net_inc_1x,
+                "capital_1x": cap_1x,
                 "el_1x": el_1x,
-                "profit_1x": (el_1x - entry.prem_1x - rip_1x) if entry.is_hedge else (entry.prem_1x + rip_1x - el_1x),
+                "profit_1x": prof_1x,
+                "rol_pct": rol_pct,
+                "adequacy_multiple": adequacy_mult,
+                "standalone_roc_pct": sa_roc_pct,
+                "layer_structure": entry.layer_structure,
+                "attachment_1x_m": entry.attachment_1x_m,
                 "region_perils": entry.region_perils,
             })
             if build_matrix:
@@ -823,6 +935,15 @@ def _build_vectors(
             el_1x = float(np.mean(loss_1x))
             p_dir = p.direction.value if hasattr(p.direction, "value") else str(p.direction)
             p_is_hedge = bool(getattr(p, "is_hedge", False))
+            eff_lim_1x = 0.0 if p_is_hedge else lim_1x
+            net_inc_1x = (-prem_1x - rip_1x) if p_is_hedge else (prem_1x + rip_1x)
+            prof_1x = (el_1x - prem_1x - rip_1x) if p_is_hedge else (prem_1x + rip_1x - el_1x)
+            rol_pct = (prem_1x / eff_lim_1x) * 100.0 if eff_lim_1x > 1e-9 else 0.0
+            adequacy_mult = (prem_1x / el_1x) if (not p_is_hedge and el_1x > 1e-9) else None
+            sa_roc_pct = (prof_1x / cap_1x) * 100.0 if cap_1x > 1e-9 else 0.0
+            first_struct = p_entries[0].layer_structure if p_entries else "OCCURRENCE"
+            atts = [e.attachment_1x_m for e in p_entries if e.attachment_1x_m is not None]
+            min_att = min(atts) if atts else None
             items.append({
                 "layer_key": p.programme_id,
                 "programme_id": p.programme_id,
@@ -833,11 +954,17 @@ def _build_vectors(
                 "direction": p_dir,
                 "status": p.status.value,
                 "current_share": 0.0 if no_line_held else p.signed_line,
-                "limit_1x": 0.0 if p_is_hedge else lim_1x,
+                "limit_1x": eff_lim_1x,
                 "prem_1x": prem_1x,
+                "net_income_1x": net_inc_1x,
                 "capital_1x": cap_1x,
                 "el_1x": el_1x,
-                "profit_1x": (el_1x - prem_1x - rip_1x) if p_is_hedge else (prem_1x + rip_1x - el_1x),
+                "profit_1x": prof_1x,
+                "rol_pct": rol_pct,
+                "adequacy_multiple": adequacy_mult,
+                "standalone_roc_pct": sa_roc_pct,
+                "layer_structure": first_struct,
+                "attachment_1x_m": min_att,
                 "region_perils": p.region_perils,
             })
             if build_matrix:
@@ -864,6 +991,8 @@ def _build_vectors(
         prem_ilw = req.retro_ilw_limit_m * req.retro_ilw_rol
         el_ilw = float(np.mean(payout))
         ilw_label = f"Retro FL ${req.retro_ilw_trigger_bn:g}B Binary ILW"
+        cap_ilw = deployed_capital_m(0.0, prem_ilw, is_hedge=True)
+        prof_ilw = el_ilw - prem_ilw
         items.append({
             "layer_key": "cand-retro-ilw-fl",
             "programme_id": "cand-retro-ilw-fl",
@@ -876,9 +1005,15 @@ def _build_vectors(
             "current_share": 0.0,
             "limit_1x": 0.0,
             "prem_1x": prem_ilw,
-            "capital_1x": deployed_capital_m(0.0, prem_ilw, is_hedge=True),
+            "net_income_1x": -prem_ilw,
+            "capital_1x": cap_ilw,
             "el_1x": el_ilw,
-            "profit_1x": el_ilw - prem_ilw,
+            "profit_1x": prof_ilw,
+            "rol_pct": req.retro_ilw_rol * 100.0,
+            "adequacy_multiple": None,
+            "standalone_roc_pct": (prof_ilw / cap_ilw) * 100.0 if cap_ilw > 1e-9 else 0.0,
+            "layer_structure": "ILW",
+            "attachment_1x_m": None,
             "region_perils": ["US-FL-WS"],
         })
         if build_matrix:
@@ -919,6 +1054,12 @@ def list_optimizable_layers(
     out: list[OptimizerLayerCatalogItem] = []
     for it in items:
         rol_pct = (it["prem_1x"] / it["limit_1x"]) * 100.0 if it["limit_1x"] > 0 else (req.retro_ilw_rol * 100.0)
+        cap_1x = _item_capital_1x(it)
+        adeq = it.get("adequacy_multiple")
+        att = it.get("attachment_1x_m")
+        sa_roc = it.get("standalone_roc_pct")
+        if sa_roc is None:
+            sa_roc = (float(it["profit_1x"]) / cap_1x) * 100.0 if cap_1x > 1e-9 else 0.0
         out.append(
             OptimizerLayerCatalogItem(
                 layer_key=it["layer_key"],
@@ -933,10 +1074,14 @@ def list_optimizable_layers(
                 current_share=round(it["current_share"], 4),
                 limit_1x_m=round(it["limit_1x"], 4),
                 premium_1x_m=round(it["prem_1x"], 4),
-                capital_1x_m=round(_item_capital_1x(it), 4),
+                capital_1x_m=round(cap_1x, 4),
                 el_1x_m=round(it["el_1x"], 4),
                 expected_profit_1x_m=round(it["profit_1x"], 4),
                 rol_pct=round(rol_pct, 2),
+                layer_structure=str(it.get("layer_structure") or "OCCURRENCE"),
+                attachment_1x_m=round(float(att), 4) if att is not None else None,
+                adequacy_multiple=round(float(adeq), 3) if adeq is not None else None,
+                standalone_roc_pct=round(float(sa_roc), 2),
                 default_min_share=0.0,
                 default_max_share=1.0,
             )
@@ -957,40 +1102,149 @@ def _item_capital_1x(it: dict[str, Any]) -> float:
     )
 
 
-def _resolve_item_bounds(req: OptimizerRequest, items: list[dict[str, Any]]) -> list[tuple[float, float, bool]]:
-    """Resolve effective (lb, ub, locked) participation bounds per item, capped at [0, 1]."""
+def _item_net_income_1x(it: dict[str, Any]) -> float:
+    """Per-100%-share net underwriting income before losses (signed premium + expected RIP)."""
+    if "net_income_1x" in it:
+        return float(it["net_income_1x"])
+    is_hedge = is_hedge_direction(it.get("direction", "ASSUMED"))
+    el = float(it.get("el_1x", 0.0))
+    prof = float(it.get("profit_1x", 0.0))
+    return (prof - el) if is_hedge else (prof + el)
+
+
+def _item_filter_reason(req: OptimizerRequest, it: dict[str, Any]) -> str | None:
+    """Return a short reason if an assumed layer fails any configured quality or attachment filter."""
+    if is_hedge_direction(it.get("direction", "ASSUMED")):
+        return None
+    lim_1x = float(it.get("limit_1x", 0.0))
+    prem_1x = float(it.get("prem_1x", 0.0))
+    el_1x = float(it.get("el_1x", 0.0))
+    cap_1x = _item_capital_1x(it)
+    prof_1x = float(it.get("profit_1x", 0.0))
+    rol_pct = float(it["rol_pct"]) if "rol_pct" in it else ((prem_1x / lim_1x) * 100.0 if lim_1x > 1e-9 else 0.0)
+    adeq = it.get("adequacy_multiple")
+    if adeq is None and el_1x > 1e-9:
+        adeq = prem_1x / el_1x
+    sa_roc = float(it["standalone_roc_pct"]) if "standalone_roc_pct" in it else ((prof_1x / cap_1x) * 100.0 if cap_1x > 1e-9 else 0.0)
+    att = it.get("attachment_1x_m")
+
+    if req.min_layer_rol_pct is not None and rol_pct < float(req.min_layer_rol_pct) - 1e-6:
+        return f"ROL {rol_pct:.1f}% < min {req.min_layer_rol_pct:.1f}%"
+    if req.min_layer_adequacy_multiple is not None:
+        if adeq is not None and float(adeq) < float(req.min_layer_adequacy_multiple) - 1e-6:
+            return f"Adequacy {float(adeq):.2f}x < min {req.min_layer_adequacy_multiple:.2f}x"
+    if req.min_layer_standalone_roc_pct is not None and sa_roc < float(req.min_layer_standalone_roc_pct) - 1e-6:
+        return f"Standalone RoC {sa_roc:.1f}% < min {req.min_layer_standalone_roc_pct:.1f}%"
+    if req.min_attachment_m is not None and att is not None and float(att) < float(req.min_attachment_m) - 1e-6:
+        return f"Attachment ${float(att):.1f}m < min ${req.min_attachment_m:.1f}m"
+    if req.max_attachment_m is not None and att is not None and float(att) > float(req.max_attachment_m) + 1e-6:
+        return f"Attachment ${float(att):.1f}m > max ${req.max_attachment_m:.1f}m"
+    return None
+
+
+def _resolve_item_bounds_detailed(
+    req: OptimizerRequest, items: list[dict[str, Any]]
+) -> list[tuple[float, float, bool, str | None]]:
+    """Resolve effective (lb, ub, locked, conflict_reason) per item in [0, 1]."""
     bounds_by_key = {b.layer_key: b for b in req.layer_bounds}
-    resolved: list[tuple[float, float, bool]] = []
+    resolved: list[tuple[float, float, bool, str | None]] = []
     max_default = min(1.0, float(req.max_line_size_share))
+
     for it in items:
+        is_hedge = is_hedge_direction(it["direction"])
+        lim_1x = float(it.get("limit_1x", 0.0))
+        prem_1x = float(it.get("prem_1x", 0.0))
+        cap_1x = _item_capital_1x(it)
         b = bounds_by_key.get(it["layer_key"]) or bounds_by_key.get(it["programme_id"])
+
+        explicit_lock = False
+        explicit_exclude = False
         if b is not None:
-            if b.locked:
+            if b.excluded:
+                lb, ub = 0.0, 0.0
+                locked = True
+                explicit_exclude = True
+            elif b.locked:
                 s = min(1.0, max(0.0, float(it["current_share"])))
                 lb = ub = s
                 locked = True
+                explicit_lock = True
             else:
                 lb = min(1.0, max(0.0, float(b.min_share)))
-                ub = min(1.0, max(lb, float(b.max_share)))
-                locked = abs(ub - lb) < 1e-9
+                ub = min(1.0, max(0.0, float(b.max_share)))
+                if b.min_limit_m is not None and lim_1x > 1e-9:
+                    lb = max(lb, float(b.min_limit_m) / lim_1x)
+                if b.max_limit_m is not None and lim_1x > 1e-9:
+                    ub = min(ub, float(b.max_limit_m) / lim_1x)
+                if b.min_premium_m is not None and prem_1x > 1e-9:
+                    lb = max(lb, float(b.min_premium_m) / prem_1x)
+                if b.max_premium_m is not None and prem_1x > 1e-9:
+                    ub = min(ub, float(b.max_premium_m) / prem_1x)
+                locked = False
         elif req.lock_bound_deals and it["status"] == "BOUND":
             s = min(1.0, max(0.0, float(it["current_share"])))
             lb = ub = s
             locked = True
-        elif is_hedge_direction(it["direction"]):
+            explicit_lock = True
+        elif is_hedge:
             lb, ub = 0.0, 1.0
             locked = False
         else:
             lb, ub = 0.0, max_default
             locked = False
-        resolved.append((lb, ub, locked))
+
+        conflict_reason: str | None = None
+        if not explicit_exclude and not is_hedge:
+            # Single-layer limit cap
+            if req.max_single_layer_limit_m is not None and lim_1x > 1e-9:
+                cap_share = float(req.max_single_layer_limit_m) / lim_1x
+                if cap_share < ub:
+                    ub = cap_share
+                    if lb > ub + 1e-6:
+                        conflict_reason = (
+                            f"Min share ({lb * 100:.1f}%) exceeds Single Layer Limit cap "
+                            f"(${req.max_single_layer_limit_m:.1f}m -> {cap_share * 100:.1f}%)"
+                        )
+            # Single-layer capital % cap
+            if req.max_single_layer_capital_pct is not None and cap_1x > 1e-9:
+                cap_m = (float(req.max_single_layer_capital_pct) / 100.0) * float(req.total_capital)
+                cap_share = cap_m / cap_1x
+                if cap_share < ub:
+                    ub = cap_share
+                    if lb > ub + 1e-6 and conflict_reason is None:
+                        conflict_reason = (
+                            f"Min share ({lb * 100:.1f}%) exceeds Single Layer Capital cap "
+                            f"({req.max_single_layer_capital_pct:.1f}% = ${cap_m:.1f}m -> {cap_share * 100:.1f}%)"
+                        )
+            # Layer quality / attachment filters (do not override an explicit lock)
+            if not explicit_lock:
+                filt_reason = _item_filter_reason(req, it)
+                if filt_reason is not None:
+                    ub = 0.0
+                    if lb > 1e-6 and conflict_reason is None:
+                        conflict_reason = f"Min share ({lb * 100:.1f}%) conflicts with filter ({filt_reason})"
+
+        lb = min(1.0, max(0.0, lb))
+        ub = min(1.0, max(0.0, ub))
+        if lb > ub + 1e-6 and conflict_reason is None:
+            conflict_reason = f"Resolved min share ({lb * 100:.1f}%) exceeds max share ({ub * 100:.1f}%)"
+        if not locked and conflict_reason is None and abs(ub - lb) < 1e-9:
+            locked = True
+        resolved.append((lb, ub, locked, conflict_reason))
     return resolved
 
 
+def _resolve_item_bounds(req: OptimizerRequest, items: list[dict[str, Any]]) -> list[tuple[float, float, bool]]:
+    """Resolve effective (lb, ub, locked) participation bounds per item, capped at [0, 1]."""
+    detailed = _resolve_item_bounds_detailed(req, items)
+    return [(lb, max(lb, ub), locked) for lb, ub, locked, _ in detailed]
+
+
 def detect_constraint_conflicts(req: OptimizerRequest, items: list[dict[str, Any]]) -> list[ConstraintConflict]:
-    """Detect Single-Cedent Max and Fund Capital constraint conflicts against layer min/max/locked bounds."""
+    """Detect Single-Cedent Max, Fund Capital, and layer bound/filter conflicts."""
     conflicts: list[ConstraintConflict] = []
-    var_bounds = _resolve_item_bounds(req, items)
+    detailed_bounds = _resolve_item_bounds_detailed(req, items)
+    var_bounds = [(lb, max(lb, ub), locked) for lb, ub, locked, _ in detailed_bounds]
     assumed = [
         (i, it, var_bounds[i])
         for i, it in enumerate(items)
@@ -1017,6 +1271,24 @@ def detect_constraint_conflicts(req: OptimizerRequest, items: list[dict[str, Any
             capital_1x_m=round(cap1x, 4),
             min_capital_m=round(lb * cap1x, 4),
         )
+
+    # 0. Per-layer bound / filter inversions
+    for it, (lb, ub, locked, reason) in zip(items, detailed_bounds):
+        if reason is not None:
+            lim1x = float(it["limit_1x"])
+            conflicts.append(
+                ConstraintConflict(
+                    kind="LAYER_BOUND_CONFLICT",
+                    severity="ERROR",
+                    cedent_name=it["cedent_name"],
+                    cap_limit_m=round(ub * lim1x, 2),
+                    required_min_limit_m=round(lb * lim1x, 2),
+                    max_possible_limit_m=round(ub * lim1x, 2),
+                    excess_m=round(max(0.0, (lb - ub) * lim1x), 2),
+                    message=f"{it['cedent_name']} · {it['layer_name']}: {reason}.",
+                    offending_layers=[_detail(it, lb, ub, locked)],
+                )
+            )
 
     # 1. Fund Capital vs minimum required Deployed Capital from layer min/locked bounds (assumed collateral + hedge premium cost)
     eff_cap = req.effective_max_deployed_capital()
@@ -1439,6 +1711,89 @@ def _pick_peak_index(
     return max(near_peak, key=lambda p: (p.metrics.expected_profit_m, getattr(p.metrics, ratio_attr, 0.0))).point_index
 
 
+def _portfolio_loss_vec(mat: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Compute exact 1D portfolio annual loss vector row-by-row in float64 (~800KB for 100k trials)."""
+    m, n_trials = mat.shape
+    port = np.zeros(n_trials, dtype=np.float64)
+    for i in range(m):
+        w_i = float(weights[i])
+        if abs(w_i) > 1e-12:
+            port += w_i * mat[i]
+    return port
+
+
+def _eval_var_tvar_at_rps(port_loss: np.ndarray, return_periods: list[float]) -> dict[float, tuple[float, float]]:
+    """Compute exact (VaR, TVaR) at each return period matching Rust `compute_euler_cotvar_multi`."""
+    n = len(port_loss)
+    if n == 0:
+        return {float(rp): (0.0, 0.0) for rp in return_periods}
+    sorted_desc = np.sort(port_loss)[::-1]
+    out: dict[float, tuple[float, float]] = {}
+    for rp in return_periods:
+        rp_f = float(rp)
+        k = max(1, min(n, int(round((1.0 / rp_f) * n))))
+        var_val = float(sorted_desc[k - 1])
+        tvar_val = float(np.mean(sorted_desc[:k]))
+        out[rp_f] = (var_val, tvar_val)
+    return out
+
+
+def _tvar_subgradient(mat: np.ndarray, port_loss: np.ndarray, return_period: float) -> np.ndarray:
+    """Exact Euler Co-TVaR subgradient g where g^T w = TVaR_rp(L(w)) at w and g^T w' <= TVaR_rp(L(w')) for all w'."""
+    m, n = mat.shape
+    if n == 0 or m == 0:
+        return np.zeros(m, dtype=np.float64)
+    k = max(1, min(n, int(round((1.0 / float(return_period)) * n))))
+    if k >= n:
+        tail_idx = np.arange(n, dtype=np.int64)
+    else:
+        tail_idx = np.argpartition(port_loss, n - k)[n - k :]
+    grad = np.empty(m, dtype=np.float64)
+    for i in range(m):
+        grad[i] = float(np.mean(mat[i, tail_idx]))
+    return grad
+
+
+def _var_local_gradient(
+    mat: np.ndarray,
+    port_loss: np.ndarray,
+    weights: np.ndarray,
+    return_period: float,
+    var_val: float,
+) -> np.ndarray:
+    """Local Co-VaR linear approximation around the 1-in-rp rank, scaled so dot(grad, weights) == var_val."""
+    m, n = mat.shape
+    if n == 0 or m == 0:
+        return np.zeros(m, dtype=np.float64)
+    k = max(1, min(n, int(round((1.0 / float(return_period)) * n))))
+    half = max(15, min(150, int(round(0.0015 * n))))
+    lo = max(0, (k - 1) - half)
+    hi = min(n, (k - 1) + half + 1)
+    top_k = min(n, hi)
+    if top_k >= n:
+        order = np.argsort(port_loss)[::-1]
+        band_idx = order[lo:hi]
+    else:
+        part = np.argpartition(port_loss, n - top_k)[n - top_k :]
+        top_sorted = part[np.argsort(port_loss[part])[::-1]]
+        band_idx = top_sorted[lo:hi]
+    grad = np.empty(m, dtype=np.float64)
+    for i in range(m):
+        grad[i] = float(np.mean(mat[i, band_idx]))
+    raw_dot = float(np.dot(grad, weights))
+    if abs(raw_dot) > 1e-9 and var_val > 1e-9:
+        grad *= var_val / raw_dot
+    return grad
+
+
+def _roc_constraint_label(rc: RocConstraint) -> str:
+    if rc.metric == "EXPECTED":
+        return "Min Expected RoC (%)"
+    rp = int(round(float(rc.return_period or 10.0)))
+    suffix = "TVaR" if rc.metric == "TVAR" else "VaR"
+    return f"Min 1-in-{rp} RoC ({suffix}) (%)"
+
+
 @dataclass
 class _HighsModelHandle:
     highs: highspy.Highs
@@ -1446,6 +1801,7 @@ class _HighsModelHandle:
     use_milp: bool
     cur_w: np.ndarray
     profit_1x: np.ndarray
+    net_income_1x: np.ndarray
     total_capital: float
     named_rows: list[tuple[str, int, float, str | None]]
     tvar_100_row: int
@@ -1460,6 +1816,7 @@ class _HighsModelHandle:
     alpha1000_idx: int | None = None
     z1000_start: int | None = None
     inv_1000: float | None = None
+    roc_constraints: list[RocConstraint] | None = None
 
 
 def _build_highs_model(
@@ -1475,6 +1832,7 @@ def _build_highs_model(
     s_count = tail_mat.shape[1]
     cur_w = np.array([it["current_share"] for it in items], dtype=np.float64)
     profit_1x = np.array([float(it["profit_1x"]) for it in items], dtype=np.float64)
+    net_income_1x = np.array([_item_net_income_1x(it) for it in items], dtype=np.float64)
 
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
@@ -1673,6 +2031,71 @@ def _build_highs_model(
             [1.0] + [inv_rp] * s_count,
         )
 
+    # 9. Aggregate / Occurrence mix caps (% of total assumed deployed limit)
+    if req.max_aggregate_share_pct is not None and assumed_idxs:
+        p_agg = float(req.max_aggregate_share_pct) / 100.0
+        agg_coeffs = [
+            float(items[i]["limit_1x"]) * ((1.0 - p_agg) if items[i].get("layer_structure") == "AGGREGATE" else -p_agg)
+            for i in assumed_idxs
+        ]
+        add_named_row(
+            f"Max Aggregate Mix ({req.max_aggregate_share_pct:.1f}% Limit)",
+            -highspy.kHighsInf,
+            0.0,
+            assumed_idxs,
+            agg_coeffs,
+            tag="agg_mix",
+        )
+    if req.max_occurrence_share_pct is not None and assumed_idxs:
+        p_occ = float(req.max_occurrence_share_pct) / 100.0
+        occ_coeffs = [
+            float(items[i]["limit_1x"]) * ((1.0 - p_occ) if items[i].get("layer_structure") == "OCCURRENCE" else -p_occ)
+            for i in assumed_idxs
+        ]
+        add_named_row(
+            f"Max Occurrence Mix ({req.max_occurrence_share_pct:.1f}% Limit)",
+            -highspy.kHighsInf,
+            0.0,
+            assumed_idxs,
+            occ_coeffs,
+            tag="occ_mix",
+        )
+
+    # 10. Return-on-Capital (RoC) constraints:
+    # - EXPECTED: pure linear constraint on expected profit
+    # - TVAR: seed globally valid outer-approximation cuts; refined to exact 100k TVaR via cutting planes
+    # - VAR: refined to exact 100k VaR via local Co-VaR cutting planes (+ convex TVaR fallback)
+    yield_m = float(req.total_capital) * 0.03
+    for rc in req.roc_constraints:
+        if rc.metric == "EXPECTED":
+            min_profit_m = (float(rc.min_roc_pct) / 100.0) * float(req.total_capital) - yield_m
+            add_named_row(
+                _roc_constraint_label(rc),
+                min_profit_m,
+                highspy.kHighsInf,
+                list(range(m)),
+                [float(profit_1x[i]) for i in range(m)],
+                tag=f"roc_expected:{rc.min_roc_pct}",
+            )
+
+    tvar_roc_constraints = [rc for rc in req.roc_constraints if rc.metric == "TVAR"]
+    if tvar_roc_constraints and m > 0 and n_trials > 0:
+        seed_weights: list[np.ndarray] = []
+        if float(np.sum(np.abs(cur_w))) > 1e-6:
+            seed_weights.append(cur_w)
+        eq_w = np.array([0.0 if is_hedge_direction(it["direction"]) else 1.0 for it in items], dtype=np.float64)
+        if float(np.sum(eq_w)) > 1e-6:
+            seed_weights.append(eq_w)
+        for sw in seed_weights:
+            s_loss = _portfolio_loss_vec(mat, sw)
+            for rc in tvar_roc_constraints:
+                rp = float(rc.return_period or 10.0)
+                rhs = yield_m - (float(rc.min_roc_pct) / 100.0) * float(req.total_capital)
+                grad = _tvar_subgradient(mat, s_loss, rp)
+                coeffs = [float(grad[i] - net_income_1x[i]) for i in range(m)]
+                h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), coeffs)
+                row_cursor += 1
+
     # Scenario epigraph rows for 100yr, 250yr, optional 1000yr, and extra TVaR constraints
     for s in range(s_count):
         col = tail_mat[:, s]
@@ -1701,6 +2124,7 @@ def _build_highs_model(
         use_milp=use_milp,
         cur_w=cur_w,
         profit_1x=profit_1x,
+        net_income_1x=net_income_1x,
         total_capital=req.total_capital,
         named_rows=named_rows,
         tvar_100_row=tvar_100_row,
@@ -1715,6 +2139,7 @@ def _build_highs_model(
         alpha1000_idx=alpha1000_idx,
         z1000_start=z1000_start,
         inv_1000=inv_1000,
+        roc_constraints=list(req.roc_constraints),
     )
 
 
@@ -1737,6 +2162,7 @@ def _extract_diagnostics(
     opt_tvar_250 = float(multi[1][1])
 
     diags: list[ConstraintDiagnostic] = []
+    yield_m = handle.total_capital * 0.03
     for label, r_idx, orig_ub, tag in handle.named_rows:
         ub = ub_map.get(r_idx, orig_ub)
         raw_act = float(row_values[r_idx]) if r_idx < len(row_values) else 0.0
@@ -1749,6 +2175,27 @@ def _extract_diagnostics(
         elif tag == "el_cap":
             act = act / handle.total_capital
             limit_disp = ub / handle.total_capital
+        elif tag and tag.startswith("roc_expected:"):
+            min_roc_pct = float(tag.split(":", 1)[1])
+            act = ((float(np.dot(opt_w, handle.profit_1x)) + yield_m) / handle.total_capital) * 100.0
+            limit_disp = min_roc_pct
+            slack = act - limit_disp
+            shadow = None
+            if r_idx < len(row_duals) and not handle.use_milp:
+                raw_dual = abs(float(row_duals[r_idx]))
+                if math.isfinite(raw_dual):
+                    shadow = round(raw_dual, 5)
+            diags.append(
+                ConstraintDiagnostic(
+                    name=label,
+                    limit_value=round(limit_disp, 4),
+                    actual_value=round(act, 4),
+                    slack=round(slack, 4),
+                    binding=abs(slack) < 0.25,
+                    shadow_price=shadow,
+                )
+            )
+            continue
         slack = limit_disp - act
         shadow: float | None = None
         if r_idx < len(row_duals) and not handle.use_milp:
@@ -1765,7 +2212,110 @@ def _extract_diagnostics(
                 shadow_price=shadow,
             )
         )
+
+    rp_rocs = [rc for rc in (handle.roc_constraints or []) if rc.metric in ("VAR", "TVAR")]
+    if rp_rocs:
+        port_loss = _portfolio_loss_vec(mat, opt_w)
+        unique_rps = sorted({float(rc.return_period or 10.0) for rc in rp_rocs})
+        vt = _eval_var_tvar_at_rps(port_loss, unique_rps)
+        net_inc = float(np.dot(opt_w, handle.net_income_1x))
+        for rc in rp_rocs:
+            rp = float(rc.return_period or 10.0)
+            loss_rp = vt[rp][0] if rc.metric == "VAR" else vt[rp][1]
+            act_roc = ((net_inc + yield_m - loss_rp) / handle.total_capital) * 100.0
+            slack = act_roc - float(rc.min_roc_pct)
+            diags.append(
+                ConstraintDiagnostic(
+                    name=_roc_constraint_label(rc),
+                    limit_value=round(float(rc.min_roc_pct), 4),
+                    actual_value=round(act_roc, 4),
+                    slack=round(slack, 4),
+                    binding=abs(slack) < 0.25,
+                    shadow_price=None,
+                )
+            )
+
     return diags
+
+
+def _enforce_roc_cutting_planes(
+    handle: _HighsModelHandle,
+    *,
+    mat: np.ndarray,
+    status_str: str,
+    sol: Any,
+    opt_w: np.ndarray,
+    max_iters: int = 16,
+    tol_pct: float = 0.05,
+    restore_var_cuts: bool = False,
+) -> tuple[str, Any, np.ndarray, int]:
+    """Iteratively add exact TVaR / local Co-VaR cuts until all return-period RoC constraints hold on 100k trials.
+
+    Returns (status_str, sol, opt_w, temp_var_cut_start_row) where temp_var_cut_start_row >= 0
+    when temporary VAR cuts were appended and should be deleted after extracting diagnostics.
+    """
+    rp_rocs = [rc for rc in (handle.roc_constraints or []) if rc.metric in ("VAR", "TVAR")]
+    if not rp_rocs or status_str not in ("Optimal", "Feasible"):
+        return status_str, sol, opt_w, -1
+
+    h = handle.highs
+    m = handle.m
+    yield_m = handle.total_capital * 0.03
+    unique_rps = sorted({float(rc.return_period or 10.0) for rc in rp_rocs})
+    temp_var_start = h.getNumRow() if restore_var_cuts else -1
+    var_cuts_added = 0
+
+    best_feasible_w: np.ndarray | None = None
+    best_feasible_sol: Any = None
+    best_feasible_status: str | None = None
+    best_feasible_profit = -float("inf")
+
+    for it_num in range(max_iters):
+        port_loss = _portfolio_loss_vec(mat, opt_w)
+        vt = _eval_var_tvar_at_rps(port_loss, unique_rps)
+        net_inc = float(np.dot(opt_w, handle.net_income_1x))
+
+        violated_cuts: list[tuple[RocConstraint, float, bool]] = []
+        for rc in rp_rocs:
+            rp = float(rc.return_period or 10.0)
+            loss_rp = vt[rp][0] if rc.metric == "VAR" else vt[rp][1]
+            act_roc = ((net_inc + yield_m - loss_rp) / handle.total_capital) * 100.0
+            if act_roc < float(rc.min_roc_pct) - tol_pct:
+                use_tvar_grad = rc.metric == "TVAR" or it_num >= 8
+                violated_cuts.append((rc, loss_rp, use_tvar_grad))
+
+        if not violated_cuts:
+            prof = float(np.dot(opt_w, handle.profit_1x))
+            if prof > best_feasible_profit:
+                best_feasible_w = opt_w.copy()
+                best_feasible_sol = sol
+                best_feasible_status = status_str
+                best_feasible_profit = prof
+            break
+
+        for rc, loss_rp, use_tvar_grad in violated_cuts:
+            rp = float(rc.return_period or 10.0)
+            rhs = yield_m - (float(rc.min_roc_pct) / 100.0) * handle.total_capital
+            if use_tvar_grad:
+                grad = _tvar_subgradient(mat, port_loss, rp)
+            else:
+                grad = _var_local_gradient(mat, port_loss, opt_w, rp, loss_rp)
+            coeffs = [float(grad[i] - handle.net_income_1x[i]) for i in range(m)]
+            h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), coeffs)
+            if rc.metric == "VAR":
+                var_cuts_added += 1
+
+        h.run()
+        status_str = h.modelStatusToString(h.getModelStatus())
+        sol = h.getSolution()
+        if status_str not in ("Optimal", "Feasible") or len(sol.col_value) < m:
+            if best_feasible_w is not None:
+                return best_feasible_status or "Feasible", best_feasible_sol, best_feasible_w, (temp_var_start if var_cuts_added > 0 else -1)
+            return status_str, sol, handle.cur_w, (temp_var_start if var_cuts_added > 0 else -1)
+        cand_w = np.array(sol.col_value[:m], dtype=np.float64)
+        opt_w = cand_w if np.all(np.isfinite(cand_w)) else handle.cur_w
+
+    return status_str, sol, opt_w, (temp_var_start if (restore_var_cuts and var_cuts_added > 0) else -1)
 
 
 def _solve_handle(
@@ -1775,6 +2325,7 @@ def _solve_handle(
     max_tvar_100_m: float | None = None,
     max_tvar_250_m: float | None = None,
     w_mat_buf: np.ndarray | None = None,
+    restore_var_cuts: bool = False,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
     """Run HiGHS on an existing model handle (optionally updating TVaR upper bounds)."""
     h = handle.highs
@@ -1796,9 +2347,20 @@ def _solve_handle(
     else:
         opt_w = handle.cur_w
 
+    status_str, sol, opt_w, temp_cut_start = _enforce_roc_cutting_planes(
+        handle,
+        mat=mat,
+        status_str=status_str,
+        sol=sol,
+        opt_w=opt_w,
+        restore_var_cuts=restore_var_cuts,
+    )
+
     diags = _extract_diagnostics(
         handle, mat=mat, opt_w=opt_w, sol=sol, ub_overrides=ub_overrides, w_mat_buf=w_mat_buf
     )
+    if temp_cut_start >= 0 and h.getNumRow() > temp_cut_start:
+        h.deleteRows(temp_cut_start, h.getNumRow() - 1)
     solver_name = "HiGHS MILP" if handle.use_milp else "HiGHS LP"
     return solver_name, status_str, opt_w, diags
 
@@ -1862,6 +2424,14 @@ def _solve_max_return_on_tvar(
     if not np.all(np.isfinite(w0)):
         diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
         return solver_name, status_str, handle.cur_w, diags, None
+
+    if any(rc.metric in ("VAR", "TVAR") for rc in (handle.roc_constraints or [])):
+        status_str, sol, w0, _ = _enforce_roc_cutting_planes(
+            handle, mat=mat, status_str=status_str, sol=sol, opt_w=w0, max_iters=12
+        )
+        if status_str not in ("Optimal", "Feasible"):
+            diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
+            return solver_name, status_str, handle.cur_w, diags, None
 
     best_w = w0.copy()
     best_sol = sol
@@ -1960,6 +2530,11 @@ def _solve_max_return_on_tvar(
                     best_w = w_pol
                     best_sol = pol_sol
                     best_status = pol_status
+
+    if any(rc.metric in ("VAR", "TVAR") for rc in (handle.roc_constraints or [])):
+        best_status, best_sol, best_w, _ = _enforce_roc_cutting_planes(
+            handle, mat=mat, status_str=best_status, sol=best_sol, opt_w=best_w, max_iters=12
+        )
 
     diags = _extract_diagnostics(handle, mat=mat, opt_w=best_w, sol=best_sol, w_mat_buf=w_mat_buf)
     del handle, h
@@ -2255,7 +2830,12 @@ def compute_efficient_frontier(
     points: list[FrontierPoint] = []
     for cap in tvar_grid:
         _, status_str, opt_w, _ = _solve_handle(
-            handle, mat=mat, max_tvar_100_m=float(cap), max_tvar_250_m=float(cap), w_mat_buf=w_mat_buf
+            handle,
+            mat=mat,
+            max_tvar_100_m=float(cap),
+            max_tvar_250_m=float(cap),
+            w_mat_buf=w_mat_buf,
+            restore_var_cuts=True,
         )
         _, opt_tvar_250, _ = rle.euler_cotvar(_weighted_mat(mat, opt_w, w_mat_buf), 250.0)
         opt_profit = float(sum(opt_w[i] * items[i]["profit_1x"] for i in range(m)))
@@ -2701,7 +3281,7 @@ def explore_efficient_frontier(
     # so the grid spans the active frontier cleanly instead of piling duplicate points on a flat plateau.
     hi_cap = max(req.max_tvar_250_m * 1.35, init_snap.tvar_250_m * 1.45)
     _, probe_status, probe_w, _ = _solve_handle(
-        handle, mat=mat, max_tvar_100_m=hi_cap, max_tvar_250_m=hi_cap, w_mat_buf=w_mat_buf
+        handle, mat=mat, max_tvar_100_m=hi_cap, max_tvar_250_m=hi_cap, w_mat_buf=w_mat_buf, restore_var_cuts=True
     )
     probe_tvar_250 = 0.0
     if probe_status in ("Optimal", "Feasible"):
@@ -2792,7 +3372,7 @@ def explore_efficient_frontier(
         # Let the 1-in-250 sweep trace a strictly monotonic Pareto frontier without
         # an artificial 1-in-100 kink; explicit user tvar_caps still apply verbatim.
         solver_name, status_str, opt_w, diags = _solve_handle(
-            handle, mat=mat, max_tvar_100_m=float(cap), max_tvar_250_m=float(cap), w_mat_buf=w_mat_buf
+            handle, mat=mat, max_tvar_100_m=float(cap), max_tvar_250_m=float(cap), w_mat_buf=w_mat_buf, restore_var_cuts=True
         )
         snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
             items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
@@ -2961,4 +3541,345 @@ def explore_efficient_frontier(
         deal_stability=deal_stability,
         conflicts=conflicts,
         manifest=manifest,
+    )
+
+
+def compute_optimizer_baseline(
+    *,
+    req: OptimizerRequest,
+    programmes: list[ProgrammeDeal],
+    yelt: YeltTable,
+    ind_yelt: YeltTable,
+    all_programmes: dict[str, ProgrammeDeal] | None = None,
+    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+) -> OptimizerBaselineResponse:
+    """Compute exact current-portfolio baseline metrics & pass/breach readouts for every configured constraint."""
+    t0 = time.perf_counter()
+    layer_req = req.model_copy(update={"granularity": "LAYER"})
+    items, mat = _build_vectors(
+        programmes,
+        yelt,
+        ind_yelt,
+        layer_req,
+        all_programmes,
+        portfolio_unl_resolver=portfolio_unl_resolver,
+    )
+    m, n_trials = mat.shape
+    if not any(not is_hedge_direction(it["direction"]) for it in items):
+        raise ValueError(NO_DEALS_MESSAGE)
+
+    included_statuses = resolve_optimizer_statuses(req.mode, req.included_statuses)
+    cur_w = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
+    port_loss = _portfolio_loss_vec(mat, cur_w)
+
+    # Collect all return periods: standard set + any requested in roc_constraints / tvar_caps
+    rp_set: set[float] = set(BASELINE_ROC_RETURN_PERIODS)
+    for rc in req.roc_constraints:
+        if rc.return_period is not None:
+            rp_set.add(float(rc.return_period))
+    for tc in req.tvar_caps:
+        rp_set.add(float(tc.return_period))
+    all_rps = sorted(rp_set)
+    vt_map = _eval_var_tvar_at_rps(port_loss, all_rps)
+
+    total_cap = float(req.total_capital)
+    yield_m = total_cap * 0.03
+    net_income_m = float(sum(cur_w[i] * _item_net_income_1x(items[i]) for i in range(m)))
+    expected_profit_m = float(sum(cur_w[i] * float(items[i]["profit_1x"]) for i in range(m)))
+    deployed_capital_m_val = float(sum(cur_w[i] * _item_capital_1x(items[i]) for i in range(m)))
+    gross_prem_m = float(
+        sum(cur_w[i] * float(items[i]["prem_1x"]) for i in range(m) if not is_hedge_direction(items[i]["direction"]))
+    )
+    hedge_prem_m = float(
+        sum(cur_w[i] * float(items[i]["prem_1x"]) for i in range(m) if is_hedge_direction(items[i]["direction"]))
+    )
+    expected_loss_m = float(np.mean(port_loss)) if n_trials > 0 else 0.0
+    mean_roc_pct = ((expected_profit_m + yield_m) / total_cap) * 100.0
+    el_cap_ratio = max(0.0, expected_loss_m) / total_cap
+    retro_spend_pct = (hedge_prem_m / gross_prem_m) * 100.0 if gross_prem_m > 1e-9 else 0.0
+
+    def _rp_key(rp: float) -> str:
+        return str(int(round(rp))) if abs(rp - round(rp)) < 1e-6 else f"{rp:g}"
+
+    var_by_rp: dict[str, float] = {}
+    tvar_by_rp: dict[str, float] = {}
+    roc_var_by_rp: dict[str, float] = {}
+    roc_tvar_by_rp: dict[str, float] = {}
+    for rp in all_rps:
+        k = _rp_key(rp)
+        v_loss, tv_loss = vt_map[rp]
+        var_by_rp[k] = round(v_loss, 4)
+        tvar_by_rp[k] = round(tv_loss, 4)
+        roc_var_by_rp[k] = round(((net_income_m + yield_m - v_loss) / total_cap) * 100.0, 2)
+        roc_tvar_by_rp[k] = round(((net_income_m + yield_m - tv_loss) / total_cap) * 100.0, 2)
+
+    # Region-peril TVaR for any scoped tvar_caps
+    tvar_by_rp_scope: dict[str, float] = {}
+    scoped_rps_by_key: dict[str, set[float]] = {}
+    for tc in req.tvar_caps:
+        if tc.region_peril_key:
+            scoped_rps_by_key.setdefault(tc.region_peril_key, set()).add(float(tc.return_period))
+    for rp_key_str, rps_needed in scoped_rps_by_key.items():
+        sub_idxs = [i for i, it in enumerate(items) if rp_key_str in it["region_perils"]]
+        if sub_idxs and n_trials > 0:
+            sub_loss = np.zeros(n_trials, dtype=np.float64)
+            for i in sub_idxs:
+                w_i = float(cur_w[i])
+                if abs(w_i) > 1e-12:
+                    sub_loss += w_i * mat[i]
+            sub_vt = _eval_var_tvar_at_rps(sub_loss, sorted(rps_needed))
+            for rp in rps_needed:
+                tvar_by_rp_scope[f"{rp_key_str}::{_rp_key(rp)}"] = round(sub_vt[rp][1], 4)
+        else:
+            for rp in rps_needed:
+                tvar_by_rp_scope[f"{rp_key_str}::{_rp_key(rp)}"] = 0.0
+
+    del mat
+    _trim_memory()
+
+    # Portfolio limit & concentration metrics on current weights
+    limit_by_rp: dict[str, float] = {}
+    cedent_limits: dict[str, float] = {}
+    total_assumed_limit = 0.0
+    agg_limit = 0.0
+    occ_limit = 0.0
+    max_layer_lim = 0.0
+    max_layer_cap = 0.0
+    max_layer_label = ""
+    active_rols: list[float] = []
+    active_adeqs: list[float] = []
+    active_sa_rocs: list[float] = []
+    active_atts: list[float] = []
+
+    for i, it in enumerate(items):
+        w = float(cur_w[i])
+        if is_hedge_direction(it["direction"]):
+            continue
+        cur_lim = w * float(it["limit_1x"])
+        cur_cap = w * _item_capital_1x(it)
+        total_assumed_limit += cur_lim
+        struct = str(it.get("layer_structure") or "OCCURRENCE")
+        if struct == "AGGREGATE":
+            agg_limit += cur_lim
+        elif struct == "OCCURRENCE":
+            occ_limit += cur_lim
+        for rpk in it["region_perils"]:
+            limit_by_rp[rpk] = limit_by_rp.get(rpk, 0.0) + cur_lim
+        ced = str(it["cedent_name"])
+        cedent_limits[ced] = cedent_limits.get(ced, 0.0) + cur_lim
+        if cur_lim > max_layer_lim:
+            max_layer_lim = cur_lim
+            max_layer_label = f"{it['cedent_name']} · {it['layer_name']}"
+        if cur_cap > max_layer_cap:
+            max_layer_cap = cur_cap
+        if w > 1e-6:
+            active_rols.append(float(it.get("rol_pct", 0.0)))
+            if it.get("adequacy_multiple") is not None:
+                active_adeqs.append(float(it["adequacy_multiple"]))
+            active_sa_rocs.append(float(it.get("standalone_roc_pct", 0.0)))
+            if it.get("attachment_1x_m") is not None:
+                active_atts.append(float(it["attachment_1x_m"]))
+
+    max_ced_name = ""
+    max_ced_lim = 0.0
+    for ced, lim_val in cedent_limits.items():
+        if lim_val > max_ced_lim:
+            max_ced_lim = lim_val
+            max_ced_name = ced
+
+    max_layer_cap_pct = (max_layer_cap / total_cap) * 100.0 if total_cap > 1e-9 else 0.0
+    agg_share_pct = (agg_limit / total_assumed_limit) * 100.0 if total_assumed_limit > 1e-9 else 0.0
+    occ_share_pct = (occ_limit / total_assumed_limit) * 100.0 if total_assumed_limit > 1e-9 else 0.0
+
+    # Evaluate every configured constraint against current portfolio
+    evals: list[ConstraintBaselineReadout] = []
+
+    def _add_le(key: str, label: str, cur_v: float, tgt_v: float, unit: Literal["$M", "%", "x", "ratio"], detail: str = ""):
+        delta = tgt_v - cur_v
+        evals.append(
+            ConstraintBaselineReadout(
+                key=key,
+                label=label,
+                current_value=round(cur_v, 4),
+                target_value=round(tgt_v, 4),
+                delta=round(delta, 4),
+                unit=unit,
+                comparator="<=",
+                status="PASS" if delta >= -1e-6 else "BREACH",
+                detail=detail,
+            )
+        )
+
+    def _add_ge(key: str, label: str, cur_v: float, tgt_v: float, unit: Literal["$M", "%", "x", "ratio"], detail: str = ""):
+        delta = cur_v - tgt_v
+        evals.append(
+            ConstraintBaselineReadout(
+                key=key,
+                label=label,
+                current_value=round(cur_v, 4),
+                target_value=round(tgt_v, 4),
+                delta=round(delta, 4),
+                unit=unit,
+                comparator=">=",
+                status="PASS" if delta >= -1e-6 else "BREACH",
+                detail=detail,
+            )
+        )
+
+    eff_cap = req.effective_max_deployed_capital()
+    _add_le("fund_capital", "Deployed Capital <= Fund Capital", deployed_capital_m_val, eff_cap, "$M")
+    _add_le("max_tvar_100", "Max 1-in-100 TVaR", tvar_by_rp.get("100", 0.0), float(req.max_tvar_100_m), "$M")
+    _add_le("max_tvar_250", "Max 1-in-250 TVaR", tvar_by_rp.get("250", 0.0), float(req.max_tvar_250_m), "$M")
+
+    for idx, rc in enumerate(req.roc_constraints):
+        if rc.metric == "EXPECTED":
+            _add_ge(f"roc:{idx}", _roc_constraint_label(rc), mean_roc_pct, float(rc.min_roc_pct), "%")
+        else:
+            rpk = _rp_key(float(rc.return_period or 10.0))
+            cur_roc = roc_var_by_rp.get(rpk, 0.0) if rc.metric == "VAR" else roc_tvar_by_rp.get(rpk, 0.0)
+            _add_ge(f"roc:{idx}", _roc_constraint_label(rc), cur_roc, float(rc.min_roc_pct), "%")
+
+    for idx, tc in enumerate(req.tvar_caps):
+        rpk = _rp_key(float(tc.return_period))
+        if tc.region_peril_key:
+            cur_tv = tvar_by_rp_scope.get(f"{tc.region_peril_key}::{rpk}", 0.0)
+            lbl = f"Max 1-in-{rpk} TVaR [{tc.region_peril_key}]"
+        else:
+            cur_tv = tvar_by_rp.get(rpk, 0.0)
+            lbl = f"Max 1-in-{rpk} TVaR"
+        _add_le(f"tvar:{idx}", lbl, cur_tv, float(tc.max_tvar_m), "$M")
+
+    for idx, cap in enumerate(req.region_peril_caps):
+        cur_lim = limit_by_rp.get(cap.region_peril_key, 0.0)
+        _add_le(f"rp_cap:{idx}", f"Region-Peril Cap: {cap.region_peril_key}", cur_lim, float(cap.max_limit_m), "$M")
+
+    if req.max_el_capital_ratio is not None:
+        _add_le("el_cap", "Max EL / Capital Ratio", el_cap_ratio, float(req.max_el_capital_ratio), "ratio")
+
+    if req.max_single_cedent_limit_m is not None:
+        _add_le(
+            "single_cedent",
+            "Max Single Cedent Limit",
+            max_ced_lim,
+            float(req.max_single_cedent_limit_m),
+            "$M",
+            detail=f"Largest: {max_ced_name}" if max_ced_name else "",
+        )
+
+    if req.max_single_layer_limit_m is not None:
+        _add_le(
+            "single_layer_limit",
+            "Max Single Layer Limit",
+            max_layer_lim,
+            float(req.max_single_layer_limit_m),
+            "$M",
+            detail=f"Largest: {max_layer_label}" if max_layer_label else "",
+        )
+
+    if req.max_single_layer_capital_pct is not None:
+        _add_le(
+            "single_layer_capital_pct",
+            "Max Single Layer Share of Capital",
+            max_layer_cap_pct,
+            float(req.max_single_layer_capital_pct),
+            "%",
+            detail=f"Largest: {max_layer_label}" if max_layer_label else "",
+        )
+
+    if req.max_aggregate_share_pct is not None:
+        _add_le("max_agg_share", "Max Aggregate Mix (% Limit)", agg_share_pct, float(req.max_aggregate_share_pct), "%")
+
+    if req.max_occurrence_share_pct is not None:
+        _add_le("max_occ_share", "Max Occurrence Mix (% Limit)", occ_share_pct, float(req.max_occurrence_share_pct), "%")
+
+    if req.min_layer_rol_pct is not None and active_rols:
+        n_below = sum(1 for v in active_rols if v < float(req.min_layer_rol_pct) - 1e-6)
+        _add_ge(
+            "min_layer_rol",
+            "Min Layer ROL",
+            min(active_rols),
+            float(req.min_layer_rol_pct),
+            "%",
+            detail=f"{n_below} held layer(s) below" if n_below else "All held layers pass",
+        )
+
+    if req.min_layer_adequacy_multiple is not None and active_adeqs:
+        n_below = sum(1 for v in active_adeqs if v < float(req.min_layer_adequacy_multiple) - 1e-6)
+        _add_ge(
+            "min_layer_adequacy",
+            "Min Layer Adequacy (ROL/LOL)",
+            min(active_adeqs),
+            float(req.min_layer_adequacy_multiple),
+            "x",
+            detail=f"{n_below} held layer(s) below" if n_below else "All held layers pass",
+        )
+
+    if req.min_layer_standalone_roc_pct is not None and active_sa_rocs:
+        n_below = sum(1 for v in active_sa_rocs if v < float(req.min_layer_standalone_roc_pct) - 1e-6)
+        _add_ge(
+            "min_layer_standalone_roc",
+            "Min Layer Standalone RoC",
+            min(active_sa_rocs),
+            float(req.min_layer_standalone_roc_pct),
+            "%",
+            detail=f"{n_below} held layer(s) below" if n_below else "All held layers pass",
+        )
+
+    if req.min_attachment_m is not None and active_atts:
+        n_below = sum(1 for v in active_atts if v < float(req.min_attachment_m) - 1e-6)
+        _add_ge(
+            "min_attachment",
+            "Min Layer Attachment",
+            min(active_atts),
+            float(req.min_attachment_m),
+            "$M",
+            detail=f"{n_below} held layer(s) below" if n_below else "All held layers pass",
+        )
+
+    if req.max_attachment_m is not None and active_atts:
+        n_above = sum(1 for v in active_atts if v > float(req.max_attachment_m) + 1e-6)
+        _add_le(
+            "max_attachment",
+            "Max Layer Attachment",
+            max(active_atts),
+            float(req.max_attachment_m),
+            "$M",
+            detail=f"{n_above} held layer(s) above" if n_above else "All held layers pass",
+        )
+
+    compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return OptimizerBaselineResponse(
+        mode=req.mode,
+        view=req.view.value,
+        included_statuses=included_statuses,
+        fund_capital_m=round(total_cap, 2),
+        deployed_capital_m=round(deployed_capital_m_val, 2),
+        gross_premium_m=round(gross_prem_m, 4),
+        net_income_m=round(net_income_m, 4),
+        expected_loss_m=round(expected_loss_m, 4),
+        expected_profit_m=round(expected_profit_m, 4),
+        mean_roc_pct=round(mean_roc_pct, 2),
+        el_capital_ratio=round(el_cap_ratio, 4),
+        var_by_rp=var_by_rp,
+        tvar_by_rp=tvar_by_rp,
+        roc_var_by_rp=roc_var_by_rp,
+        roc_tvar_by_rp=roc_tvar_by_rp,
+        tvar_by_region_peril_rp=tvar_by_rp_scope,
+        limit_by_region_peril={k: round(v, 4) for k, v in limit_by_rp.items()},
+        max_single_cedent_limit_m=round(max_ced_lim, 4),
+        max_single_cedent_name=max_ced_name,
+        max_single_layer_limit_m=round(max_layer_lim, 4),
+        max_single_layer_capital_m=round(max_layer_cap, 4),
+        max_single_layer_capital_pct=round(max_layer_cap_pct, 2),
+        max_single_layer_label=max_layer_label,
+        aggregate_share_pct=round(agg_share_pct, 2),
+        occurrence_share_pct=round(occ_share_pct, 2),
+        min_active_rol_pct=round(min(active_rols), 2) if active_rols else None,
+        min_active_adequacy_multiple=round(min(active_adeqs), 3) if active_adeqs else None,
+        min_active_standalone_roc_pct=round(min(active_sa_rocs), 2) if active_sa_rocs else None,
+        min_active_attachment_m=round(min(active_atts), 2) if active_atts else None,
+        max_active_attachment_m=round(max(active_atts), 2) if active_atts else None,
+        retro_spend_pct_gross_prem=round(retro_spend_pct, 2),
+        constraint_evaluations=evals,
+        compute_ms=compute_ms,
     )

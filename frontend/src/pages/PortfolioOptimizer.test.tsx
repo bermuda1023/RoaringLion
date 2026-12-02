@@ -116,6 +116,47 @@ function candidatesPage(url: string): OptimizerCandidatesPage {
   };
 }
 
+function baselineResponse() {
+  return {
+    mode: 'FORWARD_PLANNING',
+    view: 'ADJUSTED',
+    includedStatuses: defaultStatusesForMode('FORWARD_PLANNING'),
+    fundCapitalM: 450,
+    deployedCapitalM: 100,
+    meanRocPct: 9,
+    constraintEvaluations: [
+      {
+        key: 'fund_capital',
+        label: 'Deployed Capital <= Fund Capital',
+        currentValue: 100,
+        targetValue: 450,
+        delta: 350,
+        unit: '$M',
+        comparator: '<=',
+        status: 'PASS',
+      },
+      {
+        key: 'el_cap',
+        label: 'Max EL / Capital Ratio',
+        currentValue: 0.05,
+        targetValue: 0.35,
+        delta: 0.3,
+        unit: 'ratio',
+        comparator: '<=',
+        status: 'PASS',
+      },
+    ],
+    computeMs: 4,
+  };
+}
+
+function routeOptimizerPost(url: string, body?: unknown) {
+  if (url.startsWith('/api/optimizer/baseline')) {
+    return baselineResponse();
+  }
+  return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null });
+}
+
 function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null }) {
   const statuses = payload.includedStatuses ?? defaultStatusesForMode('FORWARD_PLANNING');
   const layers = dealsIn(statuses).map((d) => ({
@@ -186,9 +227,13 @@ function lastExplorePayload() {
 
 /** Run the explorer from the config tab and return the request it sent. */
 async function runAndGetPayload(): Promise<ExplorePayload> {
-  const before = postMock.mock.calls.length;
+  const beforeExplore = postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length;
   fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
-  await waitFor(() => expect(postMock.mock.calls.length).toBe(before + 1));
+  await waitFor(() =>
+    expect(postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length).toBe(
+      beforeExplore + 1,
+    ),
+  );
   const payload = lastExplorePayload();
   fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
   return payload;
@@ -208,7 +253,7 @@ async function openConfig() {
 describe('PortfolioOptimizer deal status selection', () => {
   beforeEach(() => {
     fetchMock.mockImplementation(async (url: string) => candidatesPage(url) as never);
-    postMock.mockImplementation(async (_url: string, body?: unknown) => exploreResponse(body as never) as never);
+    postMock.mockImplementation(async (url: string, body?: unknown) => routeOptimizerPost(url, body) as never);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
@@ -348,7 +393,17 @@ describe('PortfolioOptimizer deal status selection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(candidateUrls().at(-1)?.get('offset')).toBe('25'));
     expect((await runAndGetPayload()).layerBounds).toEqual([
-      { layerKey: 'prog-farmers::lyr', minShare: 0.1, maxShare: 1.0, locked: false },
+      {
+        layerKey: 'prog-farmers::lyr',
+        minShare: 0.1,
+        maxShare: 1.0,
+        locked: false,
+        excluded: false,
+        minLimitM: null,
+        maxLimitM: null,
+        minPremiumM: null,
+        maxPremiumM: null,
+      },
     ]);
   });
 
@@ -366,7 +421,17 @@ describe('PortfolioOptimizer deal status selection', () => {
     await screen.findByText('ILW Market Hedge');
     fireEvent.click(screen.getByRole('button', { name: 'Lock All' }));
     const hedge = (await runAndGetPayload()).layerBounds.find((b) => b.layerKey === 'cand-retro-ilw-fl');
-    expect(hedge).toEqual({ layerKey: 'cand-retro-ilw-fl', minShare: 0, maxShare: 0, locked: true });
+    expect(hedge).toEqual({
+      layerKey: 'cand-retro-ilw-fl',
+      minShare: 0,
+      maxShare: 0,
+      locked: true,
+      excluded: false,
+      minLimitM: null,
+      maxLimitM: null,
+      minPremiumM: null,
+      maxPremiumM: null,
+    });
 
     fireEvent.click(screen.getByRole('button', { name: '0–100% Open' }));
     expect((await runAndGetPayload()).layerBounds).toEqual([]);
@@ -538,7 +603,9 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     };
 
     fetchMock.mockImplementation(async (url: string) => candidatesPage(url) as never);
-    postMock.mockImplementation(async () => multiResp as never);
+    postMock.mockImplementation(async (url: string, body?: unknown) =>
+      url.startsWith('/api/optimizer/baseline') ? (baselineResponse() as never) : (multiResp as never),
+    );
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
@@ -757,7 +824,9 @@ describe('PortfolioOptimizer capital, relative banding, 100% cap & single-cedent
     };
 
     fetchMock.mockImplementation(async () => customPage as never);
-    postMock.mockImplementation(async () => customResp as never);
+    postMock.mockImplementation(async (url: string, body?: unknown) =>
+      url.startsWith('/api/optimizer/baseline') ? (baselineResponse() as never) : (customResp as never),
+    );
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
