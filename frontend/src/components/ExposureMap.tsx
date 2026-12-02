@@ -538,7 +538,14 @@ export function ExposureMap({
         metric,
         yoyMode,
       );
-      feature.point = { ...feature.point, tivM: feature.tivM, locationCount: feature.locationCount };
+      feature.point = {
+        ...feature.point,
+        tivM: feature.tivM,
+        locationCount: feature.locationCount,
+        industryTivM: feature.industryTivM,
+        clientMarketSharePct: feature.marketSharePct,
+        shareOfPortfolioPct: feature.sharePct,
+      };
     }
     return { stateFeatures: [...states.values()], countyFeatures: counties, outsidePoints: outside };
   }, [mergedPoints, totalTivM, metric, yoyMode]);

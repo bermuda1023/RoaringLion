@@ -244,3 +244,107 @@ def test_map_drilldown_hurricane_impact_and_stress_reconcile_exactly():
     assert se_port["totalTivM"] > 0 and len(se_port["mapFeatures"]) > 50
 
 
+def _mix_shares(mix: dict[str, float]) -> dict[str, float]:
+    total = sum(mix.values())
+    assert total > 0
+    return {k: v / total for k, v in mix.items()}
+
+
+def test_programme_geography_detail_recomputes_all_five_mixes_and_reconciles():
+    """Clicking different states or counties in Deal View recomputes all 5 mixes for that geography."""
+    client = TestClient(app)
+
+    deal = client.get("/api/exposure/programmes/prog-farmers-us-27").json()
+    fl = client.get("/api/exposure/programmes/prog-farmers-us-27/geography/US-FL").json()
+    tx = client.get("/api/exposure/programmes/prog-farmers-us-27/geography/US-TX").json()
+    dade = client.get("/api/exposure/programmes/prog-farmers-us-27/geography/US-FL-12086").json()
+    orange = client.get("/api/exposure/programmes/prog-farmers-us-27/geography/US-FL-12095").json()
+
+    # 1. State and county totals reconcile strictly to the clicked geography (never the whole deal restated)
+    assert fl["level"] == "state"
+    assert tx["level"] == "state"
+    assert dade["level"] == "county"
+    assert orange["level"] == "county"
+    assert 0 < dade["totalTivM"] < fl["totalTivM"] < deal["totalTivM"]
+    assert 0 < orange["totalTivM"] < fl["totalTivM"] < deal["totalTivM"]
+    assert 0 < tx["totalTivM"] < deal["totalTivM"]
+
+    # 2. All 5 mixes (construction, distance to coast, property age, occupancy, stories) are present and reconcile
+    mix_keys = ("byConstructionM", "byCoastalBandM", "byYearBuiltM", "byOccupancyM", "byStoriesM")
+    for geo in (fl, tx, dade, orange):
+        for mk in mix_keys:
+            assert geo[mk], f"Missing {mk} for {geo['geographyId']}"
+            assert abs(sum(geo[mk].values()) - geo["totalTivM"]) < 0.15, (
+                f"{mk} sum {sum(geo[mk].values())} != totalTivM {geo['totalTivM']} for {geo['geographyId']}"
+            )
+
+    # 3. Different states and different counties return different mixes (both dollars AND percentage shares)
+    assert fl["byConstructionM"] != tx["byConstructionM"]
+    assert fl["byCoastalBandM"] != tx["byCoastalBandM"]
+    assert fl["byYearBuiltM"] != tx["byYearBuiltM"]
+    assert fl["byOccupancyM"] != tx["byOccupancyM"]
+    assert fl["byStoriesM"] != tx["byStoriesM"]
+
+    for mk in ("byConstructionM", "byYearBuiltM", "byOccupancyM", "byStoriesM"):
+        fl_sh = _mix_shares(fl[mk])
+        tx_sh = _mix_shares(tx[mk])
+        assert any(abs(fl_sh[k] - tx_sh.get(k, 0.0)) > 0.005 for k in fl_sh), (
+            f"{mk} shares must differ between US-FL and US-TX"
+        )
+        dade_sh = _mix_shares(dade[mk])
+        orange_sh = _mix_shares(orange[mk])
+        assert any(abs(dade_sh[k] - orange_sh.get(k, 0.0)) > 0.005 for k in dade_sh), (
+            f"{mk} shares must differ between Miami-Dade and Orange County"
+        )
+
+    # Miami-Dade is at the coast while Orange County is +10 miles inland
+    assert set(dade["byCoastalBandM"].keys()) == {"a=> At the Coast"}
+    assert set(orange["byCoastalBandM"].keys()) == {"g=> +10 Miles from Coast"}
+
+    # 4. Property attribute & peril filters narrow the clicked geography detail consistently
+    fl_wood = client.get(
+        "/api/exposure/programmes/prog-farmers-us-27/geography/US-FL",
+        params={"constructions": "Wood", "occupancies": "RESIDENTIAL"},
+    ).json()
+    assert 0 < fl_wood["totalTivM"] < fl["totalTivM"]
+    assert set(fl_wood["byConstructionM"].keys()) == {"Wood"}
+    assert set(fl_wood["byOccupancyM"].keys()) == {"RESIDENTIAL"}
+    assert abs(fl_wood["byConstructionM"]["Wood"] - fl_wood["totalTivM"]) < 0.05
+
+
+def test_portfolio_geography_detail_differs_across_geographies_and_includes_all_five_mixes():
+    """Portfolio geography detail returns distinct mixes across states/counties and keeps industry TIV separate."""
+    client = TestClient(app)
+
+    fl = client.get("/api/exposure/portfolio/geography/US-FL", params={"statuses": "ALL"}).json()
+    ca = client.get("/api/exposure/portfolio/geography/US-CA", params={"statuses": "ALL"}).json()
+    dade = client.get("/api/exposure/portfolio/geography/US-FL-12086", params={"statuses": "ALL"}).json()
+    orange = client.get("/api/exposure/portfolio/geography/US-FL-12095", params={"statuses": "ALL"}).json()
+
+    mix_keys = ("byConstructionM", "byCoastalBandM", "byYearBuiltM", "byOccupancyM", "byStoriesM")
+    for geo in (fl, ca, dade, orange):
+        assert geo["totalTivM"] > 0
+        for mk in mix_keys:
+            assert geo[mk], f"Missing {mk} for {geo['geographyId']}"
+            assert abs(sum(geo[mk].values()) - geo["totalTivM"]) < 0.25
+
+    # Two states with different underlying books must return different percentage mixes
+    for mk in ("byConstructionM", "byYearBuiltM", "byOccupancyM", "byStoriesM"):
+        fl_sh = _mix_shares(fl[mk])
+        ca_sh = _mix_shares(ca[mk])
+        assert any(abs(fl_sh[k] - ca_sh.get(k, 0.0)) > 0.01 for k in fl_sh), (
+            f"{mk} shares must differ between US-FL and US-CA"
+        )
+
+    # County totals stay strictly below state totals and reflect their own coastal band
+    assert 0 < dade["totalTivM"] < fl["totalTivM"]
+    assert 0 < orange["totalTivM"] < fl["totalTivM"]
+    assert set(dade["byCoastalBandM"].keys()) == {"a=> At the Coast"}
+    assert set(orange["byCoastalBandM"].keys()) == {"g=> +10 Miles from Coast"}
+
+    # Industry TIV is reported separately and never contaminates portfolio client TIV
+    assert fl["industryTivM"] is not None and fl["industryTivM"] > fl["totalTivM"]
+    assert dade["industryTivM"] is not None and dade["industryTivM"] < fl["industryTivM"]
+
+
+
