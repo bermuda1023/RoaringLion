@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
-from fastapi.testclient import TestClient
+from concurrent.futures import ThreadPoolExecutor
+import threading
+import uuid
 
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
+
+from app.db.database import get_session
+from app.db.models import ContractRecord, IssuedProgrammeIdRecord
 from app.main import app
+from app.services.contracts import _register_issued_identifier
 
 client = TestClient(app)
 
@@ -261,3 +270,341 @@ def test_pricing_node_drives_layer_metrics_dossier_and_portfolio_rollup():
     assert len(body["layerAllocations"]) == 1
     assert body["layerAllocations"][0]["layerId"] == l1["nodeId"]
     assert abs(body["layerAllocations"][0]["el"] - p["expectedLoss"]) < 1e-3
+
+
+def test_programme_identifiers_are_immutable_via_api():
+    r = _create_deal("ImmutableId")
+    assert r.status_code == 200, r.text
+    created = r.json()
+    pid = created["programmeId"]
+    ucode = created["profile"]["uniqueCode"]
+    assert ucode
+
+    # Attempting to change programmeId via PUT is rejected with 422
+    r_pid_change = client.put(f"/api/contracts/{pid}", json={"programmeId": f"{pid}-renamed"})
+    assert r_pid_change.status_code == 422
+    assert "immutable" in r_pid_change.json()["detail"].lower()
+
+    # Sending the same programmeId is a benign no-op
+    r_pid_same = client.put(f"/api/contracts/{pid}", json={"programmeId": pid})
+    assert r_pid_same.status_code == 200
+    assert r_pid_same.json()["programmeId"] == pid
+
+    # Attempting to change uniqueCode (new value, different case, or clearing to empty) is rejected with 422
+    for bad_code in (f"{ucode}-NEW", ucode.lower(), ""):
+        r_ucode_change = client.put(
+            f"/api/contracts/{pid}",
+            json={"profile": {**created["profile"], "uniqueCode": bad_code}},
+        )
+        assert r_ucode_change.status_code == 422, f"Expected 422 for uniqueCode={bad_code!r}"
+        assert "immutable" in r_ucode_change.json()["detail"].lower()
+
+    # Partial profile update omitting uniqueCode preserves the original immutable uniqueCode
+    r_partial = client.put(
+        f"/api/contracts/{pid}",
+        json={"profile": {"cedentCreditRating": "S&P AA-"}},
+    )
+    assert r_partial.status_code == 200, r_partial.text
+    assert r_partial.json()["profile"]["uniqueCode"] == ucode
+    assert r_partial.json()["profile"]["cedentCreditRating"] == "S&P AA-"
+
+    # Linkages (layers, pricing output, dossier, claims) stay tied to the original immutable ID
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert all(l["programmeId"] == pid for l in layers)
+    dossier = client.get(f"/api/contracts/{pid}/dossier").json()
+    assert dossier["contract"]["programmeId"] == pid
+    assert dossier["contract"]["profile"]["uniqueCode"] == ucode
+
+
+def test_retired_and_deleted_programme_ids_and_unique_codes_are_never_reused():
+    # Create a quoted deal with explicit programmeId and uniqueCode
+    suffix = uuid.uuid4().hex[:8]
+    custom_pid = f"prog-retire-never-reuse-{suffix}"
+    custom_code = f"RL-2027-R{suffix[:5].upper()}"
+    r_create = client.post(
+        "/api/contracts",
+        json={
+            "programmeId": custom_pid,
+            "cedentName": "Retire Test Mutual",
+            "programmeName": "Retire Test XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "inceptionDate": "2027-04-01",
+            "expiryDate": "2028-03-31",
+            "limit": 25.0,
+            "attachment": 50.0,
+            "depositPremium": 5.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": custom_code, "cedentGroup": "Retire Test Mutual"},
+        },
+    )
+    assert r_create.status_code == 200, r_create.text
+    assert r_create.json()["programmeId"] == custom_pid
+    assert r_create.json()["profile"]["uniqueCode"] == custom_code
+
+    # Duplicate programmeId (case-insensitive) and uniqueCode (case-insensitive) are rejected while active
+    r_dup_pid = _create_deal("DupCasePid", programme_id=custom_pid.upper())
+    assert r_dup_pid.status_code == 422
+
+    r_dup_code = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "Dup Code Mutual",
+            "programmeName": "Dup Code XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 20.0,
+            "attachment": 40.0,
+            "depositPremium": 4.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": custom_code.lower()},
+        },
+    )
+    assert r_dup_code.status_code == 422
+    assert "already exists" in r_dup_code.json()["detail"]
+
+    # Retire the programme to DECLINED -> IDs remain reserved
+    r_retire = client.put(f"/api/contracts/{custom_pid}", json={"status": "DECLINED"})
+    assert r_retire.status_code == 200
+    assert r_retire.json()["status"] == "DECLINED"
+
+    # Delete the non-bound programme -> contract removed, but identifiers permanently retired
+    r_del = client.delete(f"/api/contracts/{custom_pid}")
+    assert r_del.status_code == 200, r_del.text
+    del_body = r_del.json()
+    assert del_body["deleted"] is True
+    assert custom_pid in del_body["retiredIdentifiers"]
+    assert custom_code in del_body["retiredIdentifiers"]
+    assert client.get(f"/api/programmes/{custom_pid}").status_code == 404
+
+    # Re-issuing the deleted programmeId (same or different case) must be rejected with 422
+    for reused_pid in (custom_pid, custom_pid.upper()):
+        r_reuse_pid = _create_deal("ReusePid", programme_id=reused_pid)
+        assert r_reuse_pid.status_code == 422
+        assert "cannot be reused" in r_reuse_pid.json()["detail"]
+
+    # Re-issuing the deleted uniqueCode (same or different case) must be rejected with 422
+    for reused_code in (custom_code, custom_code.lower()):
+        r_reuse_code = client.post(
+            "/api/contracts",
+            json={
+                "cedentName": "Reuse Code Mutual",
+                "programmeName": "Reuse Code XL",
+                "treatyYear": 2027,
+                "renewalPeriod": "AP27",
+                "office": "BDA",
+                "underwriter": "Lead Underwriter",
+                "broker": "Broker A",
+                "status": "QUOTED",
+                "direction": "ASSUMED",
+                "structure": "OCC_XL",
+                "limit": 20.0,
+                "attachment": 40.0,
+                "depositPremium": 4.0,
+                "rol": 0.2,
+                "regionPerils": ["US-FL-WS"],
+                "perils": ["WS"],
+                "profile": {"uniqueCode": reused_code},
+            },
+        )
+        assert r_reuse_code.status_code == 422
+        assert "cannot be reused" in r_reuse_code.json()["detail"]
+
+    # Bound live-book programmes cannot be deleted via DELETE /api/contracts/{id}
+    r_del_bound = client.delete("/api/contracts/prog-farmers-us-27")
+    assert r_del_bound.status_code == 422
+    assert "bound" in r_del_bound.json()["detail"].lower()
+    assert client.get("/api/programmes/prog-farmers-us-27").status_code == 200
+
+
+def test_registry_helper_rejects_other_owner_and_db_enforces_uniqueness():
+    suffix = uuid.uuid4().hex[:8]
+    owner_pid = f"prog-owner-{suffix}"
+    other_pid = f"prog-other-{suffix}"
+    owner_code = f"RL-2027-O{suffix[:5].upper()}"
+
+    r_owner = client.post(
+        "/api/contracts",
+        json={
+            "programmeId": owner_pid,
+            "cedentName": "Owner Mutual",
+            "programmeName": "Owner Cat XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "AP27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 20.0,
+            "attachment": 40.0,
+            "depositPremium": 4.0,
+            "rol": 0.2,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+            "profile": {"uniqueCode": owner_code},
+        },
+    )
+    assert r_owner.status_code == 200, r_owner.text
+
+    # Regression test: _register_issued_identifier must NEVER silently ignore a row owned by another programme
+    with get_session() as db:
+        for allow_owner in (False, True):
+            with pytest.raises(ValueError, match="cannot be reused"):
+                _register_issued_identifier(
+                    db,
+                    id_kind="UNIQUE_CODE",
+                    identifier=owner_code.lower(),
+                    programme_id=other_pid,
+                    allow_existing_owner=allow_owner,
+                )
+            with pytest.raises(ValueError, match="cannot be reused"):
+                _register_issued_identifier(
+                    db,
+                    id_kind="PROGRAMME_ID",
+                    identifier=owner_pid.upper(),
+                    programme_id=other_pid,
+                    allow_existing_owner=allow_owner,
+                )
+
+        # Database unique constraints reject duplicate unique_code_key and case-insensitive programme_id directly
+        owner_rec = db.get(ContractRecord, owner_pid)
+        assert owner_rec is not None
+        assert owner_rec.unique_code_key == owner_code.lower()
+
+        dup_code_rec = ContractRecord(
+            programme_id=other_pid,
+            unique_code_key=owner_code.lower(),
+            chain_id=f"chain-{other_pid}",
+            cedent_name="Dup Mutual",
+            programme_name="Dup XL",
+            treaty_year=2027,
+            renewal_period="AP27",
+            office="BDA",
+            underwriter="Lead Underwriter",
+            broker="Broker A",
+            status="QUOTED",
+            direction="ASSUMED",
+            structure="OCC_XL",
+            instrument="UNL",
+            placement="OPEN_MARKET",
+            sim_set_id=owner_rec.sim_set_id,
+        )
+        db.add(dup_code_rec)
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+        dup_case_pid_rec = ContractRecord(
+            programme_id=owner_pid.upper(),
+            unique_code_key=f"rl-2027-u{suffix[:5]}",
+            chain_id=f"chain-{owner_pid.upper()}",
+            cedent_name="Dup Case Mutual",
+            programme_name="Dup Case XL",
+            treaty_year=2027,
+            renewal_period="AP27",
+            office="BDA",
+            underwriter="Lead Underwriter",
+            broker="Broker A",
+            status="QUOTED",
+            direction="ASSUMED",
+            structure="OCC_XL",
+            instrument="UNL",
+            placement="OPEN_MARKET",
+            sim_set_id=owner_rec.sim_set_id,
+        )
+        db.add(dup_case_pid_rec)
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+        # issued_programme_ids primary key rejects duplicate id_key directly
+        db.add(
+            IssuedProgrammeIdRecord(
+                id_key=f"unique_code:{owner_code.lower()}",
+                id_kind="UNIQUE_CODE",
+                identifier=owner_code,
+                programme_id=other_pid,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+
+def test_concurrent_creates_cannot_commit_duplicate_unique_code_or_programme_id():
+    suffix = uuid.uuid4().hex[:8]
+    shared_code = f"RL-2027-C{suffix[:5].upper()}"
+    barrier_code = threading.Barrier(2)
+
+    def _create_with_code(idx: int):
+        barrier_code.wait(timeout=5)
+        code = shared_code if idx == 0 else shared_code.lower()
+        return client.post(
+            "/api/contracts",
+            json={
+                "cedentName": f"Concurrent Code {idx}",
+                "programmeName": f"Concurrent Code XL {idx}",
+                "treatyYear": 2027,
+                "renewalPeriod": "AP27",
+                "office": "BDA",
+                "underwriter": "Lead Underwriter",
+                "broker": "Broker A",
+                "status": "QUOTED",
+                "direction": "ASSUMED",
+                "structure": "OCC_XL",
+                "limit": 20.0,
+                "attachment": 40.0,
+                "depositPremium": 4.0,
+                "rol": 0.2,
+                "regionPerils": ["US-FL-WS"],
+                "perils": ["WS"],
+                "profile": {"uniqueCode": code},
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_create_with_code, i) for i in range(2)]
+        responses = [f.result() for f in futs]
+
+    statuses = sorted(r.status_code for r in responses)
+    assert statuses == [200, 422], [(r.status_code, r.text) for r in responses]
+    all_contracts = client.get("/api/contracts").json()
+    matching = [c for c in all_contracts if (c["profile"]["uniqueCode"] or "").lower() == shared_code.lower()]
+    assert len(matching) == 1
+
+    # Same concurrency check for case-insensitive programmeId
+    shared_pid = f"prog-conc-{suffix}"
+    barrier_pid = threading.Barrier(2)
+
+    def _create_with_pid(idx: int):
+        barrier_pid.wait(timeout=5)
+        pid = shared_pid if idx == 0 else shared_pid.upper()
+        return _create_deal(f"ConcurrentPid{idx}", programme_id=pid)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_create_with_pid, i) for i in range(2)]
+        pid_responses = [f.result() for f in futs]
+
+    pid_statuses = sorted(r.status_code for r in pid_responses)
+    assert pid_statuses == [200, 422], [(r.status_code, r.text) for r in pid_responses]
+    all_after = client.get("/api/contracts").json()
+    matching_pids = [c for c in all_after if c["programmeId"].lower() == shared_pid.lower()]
+    assert len(matching_pids) == 1

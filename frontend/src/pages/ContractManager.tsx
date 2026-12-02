@@ -438,7 +438,9 @@ export function ContractManager({
         inceptionDate: draftInceptionDate || null,
         expiryDate: draftExpiryDate || null,
         portfolioSnapshotDate: !isIlw && isHedge ? draftSnapshotDate || draftInceptionDate || '2027-01-01' : null,
-        profile: draftProfile,
+        profile: draftProfile
+          ? { ...draftProfile, uniqueCode: dossierQ.data?.contract.profile?.uniqueCode ?? draftProfile.uniqueCode }
+          : draftProfile,
       });
     },
     onSuccess: () => {
@@ -1145,11 +1147,41 @@ export function ContractManager({
                       </label>
                     )}
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Programme ID
+                      <input
+                        aria-label="Programme ID"
+                        data-testid="programme-id-readonly"
+                        value={d.contract.programmeId}
+                        readOnly
+                        aria-readonly="true"
+                        title="Immutable programme identifier — cannot be edited once assigned"
+                        className="mono"
+                        style={{
+                          width: '100%',
+                          marginTop: 3,
+                          opacity: 0.78,
+                          cursor: 'not-allowed',
+                          background: 'var(--surface-sunken)',
+                        }}
+                      />
+                    </label>
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       Unique Code
                       <input
-                        value={draftProfile.uniqueCode}
-                        onChange={(e) => setDraftProfile({ ...draftProfile, uniqueCode: e.target.value })}
-                        style={{ width: '100%', marginTop: 3 }}
+                        aria-label="Unique Code"
+                        data-testid="unique-code-readonly"
+                        value={draftProfile.uniqueCode || d.contract.programmeId}
+                        readOnly
+                        aria-readonly="true"
+                        title="Immutable programme unique code — cannot be edited once assigned"
+                        className="mono"
+                        style={{
+                          width: '100%',
+                          marginTop: 3,
+                          opacity: 0.78,
+                          cursor: 'not-allowed',
+                          background: 'var(--surface-sunken)',
+                        }}
                       />
                     </label>
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>

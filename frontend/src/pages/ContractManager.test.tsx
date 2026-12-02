@@ -483,4 +483,56 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect((screen.getByLabelText('Inception Date') as HTMLInputElement).value).toBe('2027-04-01');
     expect((screen.getByLabelText('Expiry Date') as HTMLInputElement).value).toBe('2028-03-31');
   });
+
+  it('locks Programme ID and Unique Code as read-only in Programme Profile and preserves immutable identifiers on save', async () => {
+    const putPayloads: any[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.endsWith('/api/contracts') && method === 'GET') {
+          return new Response(JSON.stringify([contractFixture]), { status: 200 });
+        }
+        if (url.includes('/dossier')) {
+          return new Response(JSON.stringify(dossierFixture), { status: 200 });
+        }
+        if (url.includes('/api/contracts/prog-farmers-us-27') && method === 'PUT') {
+          putPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+          return new Response(JSON.stringify(contractFixture), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const progIdInput = (await screen.findByTestId('programme-id-readonly')) as HTMLInputElement;
+    const uniqueCodeInput = screen.getByTestId('unique-code-readonly') as HTMLInputElement;
+
+    expect(progIdInput.value).toBe('prog-farmers-us-27');
+    expect(progIdInput.readOnly).toBe(true);
+    expect(progIdInput.getAttribute('aria-readonly')).toBe('true');
+
+    expect(uniqueCodeInput.value).toBe('RL-2027-001');
+    expect(uniqueCodeInput.readOnly).toBe(true);
+    expect(uniqueCodeInput.getAttribute('aria-readonly')).toBe('true');
+
+    // Attempting to fire change events cannot mutate either identifier
+    fireEvent.change(progIdInput, { target: { value: 'prog-hacked' } });
+    fireEvent.change(uniqueCodeInput, { target: { value: 'RL-9999-XXX' } });
+    expect(progIdInput.value).toBe('prog-farmers-us-27');
+    expect(uniqueCodeInput.value).toBe('RL-2027-001');
+
+    // Saving profile sends the immutable uniqueCode and never sends a modified programmeId
+    fireEvent.click(screen.getByRole('button', { name: 'Save Programme Profile' }));
+    await waitFor(() => expect(putPayloads.length).toBe(1));
+    expect(putPayloads[0].programmeId).toBeUndefined();
+    expect(putPayloads[0].profile.uniqueCode).toBe('RL-2027-001');
+  });
 });
