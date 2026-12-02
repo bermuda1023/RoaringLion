@@ -84,6 +84,34 @@ export function representativeBand(bands: WindBand[]): WindBand | null {
   return live.reduce((best, b) => (b.areaFraction > best.areaFraction ? b : best));
 }
 
+/**
+ * Largest-remainder (Hamilton) integer rounding for wind-band area fractions so
+ * displayed percentages always sum cleanly to 100% (or the rounded total of fractions).
+ */
+export function roundBandPercents(bands: WindBand[]): number[] {
+  if (!bands.length) return [];
+  const raw = bands.map((b) => Math.max(0, b.areaFraction) * 100);
+  const target = Math.round(raw.reduce((acc, v) => acc + v, 0));
+  const floors = raw.map((v) => Math.floor(v));
+  let remainder = target - floors.reduce((acc, v) => acc + v, 0);
+  if (remainder > 0) {
+    const order = raw
+      .map((v, idx) => ({ idx, frac: v - floors[idx]! }))
+      .sort((a, b) => b.frac - a.frac || a.idx - b.idx);
+    for (let i = 0; i < remainder && i < order.length; i++) {
+      floors[order[i]!.idx]! += 1;
+    }
+  } else if (remainder < 0) {
+    const order = raw
+      .map((v, idx) => ({ idx, frac: v - floors[idx]! }))
+      .sort((a, b) => a.frac - b.frac || a.idx - b.idx);
+    for (let i = 0; i < -remainder && i < order.length; i++) {
+      if (floors[order[i]!.idx]! > 0) floors[order[i]!.idx]! -= 1;
+    }
+  }
+  return floors;
+}
+
 export function loadSshws(): SshwsAssumptions {
   try {
     const raw = window.localStorage?.getItem('kraken-sshws-assumptions');

@@ -111,4 +111,47 @@ describe('HurricaneImpactPanel county expansion', () => {
     expect(onSelect).toHaveBeenLastCalledWith('12071');
     expect(screen.getByTestId('ee-impact-county-clients-12071')).toBeTruthy();
   });
+
+  it('rounds wind-band tooltip to 100% and uses exact per-programme PCS loss in pcs mode', () => {
+    const multi: PricedCounty = {
+      ...lee,
+      windBands: [
+        { category: 1, areaFraction: 0.046, maxWindKt: 75 },
+        { category: 2, areaFraction: 0.107, maxWindKt: 90 },
+        { category: 3, areaFraction: 0.135, maxWindKt: 108 },
+        { category: 4, areaFraction: 0.304, maxWindKt: 130 },
+        { category: 5, areaFraction: 0.408, maxWindKt: 145 },
+      ],
+      tivM: 200,
+      pcsLossM: 30,
+      programmeCount: 2,
+      byProgramme: [
+        { programmeId: 'p1', cedentName: 'Homeowners Co', programmeName: 'Res XL', tivM: 100, lossMeanM: 10, pcsLossM: 20 },
+        { programmeId: 'p2', cedentName: 'Commercial Co', programmeName: 'Com XL', tivM: 100, lossMeanM: 10, pcsLossM: 10 },
+      ],
+      exposedFraction: 0.5,
+      loss: { mean: 15, low: 9, high: 27 },
+    };
+    const { container } = render(
+      <HurricaneImpactPanel
+        data={{ ...impact('AL041992'), counties: [multi] }}
+        rows={[multi]}
+        totals={{ mean: 15, low: 9, high: 27 }}
+        damageModel="pcs"
+        onDamageModel={() => {}}
+        assumptions={DEFAULT_SSHWS}
+        onAssumptions={() => {}}
+        onCountyExposure={() => {}}
+        onExport={() => {}}
+        isLoading={false}
+        error={null}
+        selectedCountyGeoid="12071"
+      />,
+    );
+    const slices = container.querySelector('.ee-impact-slices');
+    expect(slices?.getAttribute('title')).toBe('Cat 1 5% · Cat 2 11% · Cat 3 13% · Cat 4 30% · Cat 5 41%');
+    const clientsText = screen.getByTestId('ee-impact-county-clients-12071').textContent ?? '';
+    expect(clientsText).toContain('$10.0m');
+    expect(clientsText).toContain('$5.0m');
+  });
 });

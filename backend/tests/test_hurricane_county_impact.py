@@ -172,3 +172,75 @@ def test_deal_attribute_mixes_match_portfolio_for_the_same_programme():
     _assert_mix_matches(homeowners["yearBuiltMix"], ho_book["byYearBuiltM"])
     _assert_mix_matches(homeowners["storiesMix"], ho_book["byStoriesM"])
 
+
+def test_map_drilldown_hurricane_impact_and_stress_reconcile_exactly():
+    """Map county TIV, geography drilldown, hurricane impact, and portfolio stress share one county source of truth."""
+    client = TestClient(app)
+
+    # 1. Deal View (prog-farmers-us-26 + Hurricane Andrew AL041992)
+    deal = client.get("/api/exposure/programmes/prog-farmers-us-26").json()
+    deal_geos = {g["geographyId"]: g for g in deal["geographies"]}
+    imp_deal = client.post(
+        "/api/exposure/hurricanes/impact",
+        json={"stormId": "AL041992", "scope": "deal", "programmeId": "prog-farmers-us-26"},
+    ).json()
+    imp_deal_counties = {c["geographyId"]: c for c in imp_deal["counties"]}
+    for gid in ("US-FL-12086", "US-FL-12087"):
+        assert gid in deal_geos and gid in imp_deal_counties
+        assert abs(deal_geos[gid]["tivM"] - imp_deal_counties[gid]["tivM"]) < 0.02
+        by_prog = imp_deal_counties[gid]["byProgramme"]
+        assert len(by_prog) == imp_deal_counties[gid]["programmeCount"] == 1
+        assert abs(sum(p["tivM"] for p in by_prog) - imp_deal_counties[gid]["tivM"]) < 0.02
+
+    # 2. Portfolio View (ALL + Hurricane Andrew AL041992)
+    port = client.get("/api/exposure/portfolio", params={"statuses": "ALL"}).json()
+    port_md = next(f for f in port["mapFeatures"] if f["geographyId"] == "US-FL-12086")
+    geo_md = client.get("/api/exposure/portfolio/geography/US-FL-12086", params={"statuses": "ALL"}).json()
+    imp_port = client.post(
+        "/api/exposure/hurricanes/impact",
+        json={"stormId": "AL041992", "scope": "portfolio", "statuses": ["ALL"]},
+    ).json()
+    imp_port_md = next(c for c in imp_port["counties"] if c["geographyId"] == "US-FL-12086")
+    stress = client.post(
+        "/api/exposure/portfolio/stress-test",
+        json={"statuses": ["ALL"], "eventKind": "HURRICANE", "stormId": "AL041992"},
+    ).json()
+    stress_md = next(c for c in stress["byCounty"] if c["geographyId"] == "US-FL-12086")
+
+    assert abs(port["totalTivM"] - imp_port["summary"]["scopeTivM"]) < 0.05
+    assert abs(port["totalTivM"] - stress["summary"]["totalBookTivM"]) < 0.05
+    assert abs(port_md["tivM"] - geo_md["totalTivM"]) < 0.02
+    assert abs(port_md["tivM"] - imp_port_md["tivM"]) < 0.02
+    assert abs(port_md["tivM"] - stress_md["exposedTivM"]) < 0.02
+    assert port_md["programmeCount"] == geo_md["programmeCount"] == imp_port_md["programmeCount"]
+    assert len(imp_port_md["byProgramme"]) == imp_port_md["programmeCount"] > 10
+    assert abs(sum(p["tivM"] for p in imp_port_md["byProgramme"]) - imp_port_md["tivM"]) < 0.2
+    assert abs(sum(p["lossMeanM"] for p in imp_port_md["byProgramme"]) - imp_port_md["lossMeanM"]) < 0.05
+    assert abs(sum(p["pcsLossM"] for p in imp_port_md["byProgramme"]) - imp_port_md["pcsLossM"]) < 0.05
+
+    # 3. Portfolio View with property attribute + region filters
+    flt_qs = {"statuses": "BOUND", "occupancies": "RESIDENTIAL", "constructions": "Wood", "regions": "US-FL"}
+    f_port = client.get("/api/exposure/portfolio", params=flt_qs).json()
+    f_port_md = next(f for f in f_port["mapFeatures"] if f["geographyId"] == "US-FL-12086")
+    f_geo_md = client.get("/api/exposure/portfolio/geography/US-FL-12086", params=flt_qs).json()
+    f_imp = client.post(
+        "/api/exposure/hurricanes/impact",
+        json={
+            "stormId": "AL041992",
+            "scope": "portfolio",
+            "statuses": ["BOUND"],
+            "occupancies": ["RESIDENTIAL"],
+            "constructions": ["Wood"],
+            "regions": ["US-FL"],
+        },
+    ).json()
+    f_imp_md = next(c for c in f_imp["counties"] if c["geographyId"] == "US-FL-12086")
+    assert abs(f_port["totalTivM"] - f_imp["summary"]["scopeTivM"]) < 0.05
+    assert abs(f_port_md["tivM"] - f_geo_md["totalTivM"]) < 0.02
+    assert abs(f_port_md["tivM"] - f_imp_md["tivM"]) < 0.02
+
+    # 4. Region-group filter (US-SE) matches its constituent states (NC/SC/GA/AL)
+    se_port = client.get("/api/exposure/portfolio", params={"statuses": "ALL", "regions": "US-SE"}).json()
+    assert se_port["totalTivM"] > 0 and len(se_port["mapFeatures"]) > 50
+
+

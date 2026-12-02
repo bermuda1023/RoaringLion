@@ -6,11 +6,16 @@ from typing import Any, Literal
 
 from pydantic import Field
 
-from app.exposure.catalog import build_client_exposure_detail
+from app.exposure.catalog import (
+    _attribute_scale_factor,
+    build_client_exposure_detail,
+    geo_matches_region_set,
+)
 from app.exposure.damage_curves import resolve_curve_set
 from app.exposure.hurdat2 import KT_TO_MPH, TrackPoint, fetch_hurdat2_catalog
 from app.exposure.hurricane_impact import (
     DEFAULT_SSHWS_ASSUMPTIONS,
+    CountyTiv,
     StormImpact,
     cached_storm_impact,
     client_county_tiv,
@@ -23,8 +28,8 @@ from app.models.common import CamelModel
 from app.models.phase1 import ContractFull
 
 TIV_BASIS_NOTE = (
-    "County TIV allocates each state's client windstorm TIV across its counties by share of "
-    "US windstorm industry TIV, so state totals tie to the exposure footprint."
+    "County TIV matches the Exposure Map and Geography Drilldown directly (each state's "
+    "windstorm TIV is distributed across its counties by US windstorm industry TIV share)."
 )
 
 
@@ -39,6 +44,11 @@ class HurricaneImpactRequest(CamelModel):
     offices: list[str] | None = None
     cedents: list[str] | None = None
     search: str | None = None
+    occupancies: list[str] | None = None
+    constructions: list[str] | None = None
+    year_built: list[str] | None = None
+    stories: list[str] | None = None
+    coastal_bands: list[str] | None = None
     damage_model: Literal["custom", "pcs"] = "custom"
     by_category: dict[str, dict[str, float]] | None = None
     county_exposed_fraction: dict[str, float] = Field(default_factory=dict)
@@ -107,15 +117,69 @@ def build_hurricane_impact(
     # county -> list[(programme, CountyTiv, segment weights)]
     contributions: dict[str, list[tuple[ContractFull, Any, dict[str, float]]]] = {}
     scope_tiv_m = 0.0
+    matched_programmes = 0
     currency = scoped[0].currency if scoped else "USD"
+
+    peril_set = {p.strip().upper() for p in req.perils if p.strip()} if (req.scope == "portfolio" and req.perils) else None
+    region_set = {r.strip().upper() for r in req.regions if r.strip()} if (req.scope == "portfolio" and req.regions) else None
+    occ_set = {x.strip().upper() for x in req.occupancies if x.strip()} if (req.scope == "portfolio" and req.occupancies) else None
+    const_set = {x.strip() for x in req.constructions if x.strip()} if (req.scope == "portfolio" and req.constructions) else None
+    yb_set = {x.strip() for x in req.year_built if x.strip()} if (req.scope == "portfolio" and req.year_built) else None
+    st_set = {x.strip() for x in req.stories if x.strip()} if (req.scope == "portfolio" and req.stories) else None
+    coast_set = {x.strip().lower() for x in req.coastal_bands if x.strip()} if (req.scope == "portfolio" and req.coastal_bands) else None
+
     for c in scoped:
         prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
         edm_ov, job_id = linked.get(c.programme_id, (None, None))
         detail = build_client_exposure_detail(c, prior_contract=prior, linked_edm_override=edm_ov, linked_job_id=job_id)
-        scope_tiv_m += detail.total_tiv_m
-        seg_w = segment_weights(detail.segment_tiv_m)
-        for gid, ct in client_county_tiv(detail.geographies, detail.segment_tiv_m).items():
-            contributions.setdefault(gid, []).append((c, ct, seg_w))
+
+        if req.scope == "portfolio":
+            attr_scale = _attribute_scale_factor(
+                c, occupancies=occ_set, constructions=const_set, year_built=yb_set, stories=st_set
+            )
+            if attr_scale <= 0.0:
+                continue
+            filtered_geos = [
+                g
+                for g in detail.geographies
+                if (not peril_set or g.peril in peril_set)
+                and geo_matches_region_set(g, region_set)
+                and (not coast_set or g.coastal_band.lower() in coast_set)
+            ]
+            if not filtered_geos:
+                continue
+            max_by_gid: dict[str, float] = {}
+            for g in filtered_geos:
+                if g.tiv_m > max_by_gid.get(g.geography_id, 0.0):
+                    max_by_gid[g.geography_id] = g.tiv_m
+            scope_tiv_m += sum(max_by_gid.values()) * attr_scale
+            matched_programmes += 1
+
+            raw_seg = (
+                {k: v for k, v in detail.segment_tiv_m.items() if k.upper() in occ_set}
+                if occ_set
+                else detail.segment_tiv_m
+            )
+            seg_w = segment_weights(raw_seg)
+            for gid, ct in client_county_tiv(filtered_geos, raw_seg).items():
+                scaled_ct = (
+                    CountyTiv(
+                        round(ct.tiv_m * attr_scale, 4),
+                        round(ct.residential_m * attr_scale, 4),
+                        round(ct.commercial_m * attr_scale, 4),
+                        round(ct.auto_m * attr_scale, 4),
+                    )
+                    if attr_scale < 1.0
+                    else ct
+                )
+                if scaled_ct.tiv_m > 0:
+                    contributions.setdefault(gid, []).append((c, scaled_ct, seg_w))
+        else:
+            scope_tiv_m += detail.total_tiv_m
+            matched_programmes += 1
+            seg_w = segment_weights(detail.segment_tiv_m)
+            for gid, ct in client_county_tiv(detail.geographies, detail.segment_tiv_m).items():
+                contributions.setdefault(gid, []).append((c, ct, seg_w))
 
     counties_out: list[dict[str, Any]] = []
     by_state: dict[str, dict[str, Any]] = {}
@@ -159,7 +223,7 @@ def build_hurricane_impact(
             "pcsLossM": round(pcs_mean, 3),
             "customLossM": round(custom_mean, 3),
             "programmeCount": len(contribs),
-            "byProgramme": prog_rows[:10],
+            "byProgramme": prog_rows,
         })
         for k, v in (("tiv", tiv), ("res", res), ("com", com), ("auto", auto), ("mean", mean), ("low", low), ("high", high), ("pcs", pcs_mean), ("custom", custom_mean)):
             tot[k] += v
@@ -178,7 +242,7 @@ def build_hurricane_impact(
         "synthetic": synthetic,
         "scope": req.scope,
         "programmeId": req.programme_id if req.scope == "deal" else None,
-        "programmeCount": len(scoped),
+        "programmeCount": matched_programmes,
         "currency": currency,
         "damageModel": req.damage_model,
         "assumptions": {str(k): v for k, v in assumptions.items()},

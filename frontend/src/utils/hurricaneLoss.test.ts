@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SSHWS, customCountyLoss, pcsCountyLoss, representativeBand } from './hurricaneLoss';
+import { DEFAULT_SSHWS, customCountyLoss, pcsCountyLoss, representativeBand, roundBandPercents } from './hurricaneLoss';
 
 describe('hurricaneLoss (ExposureEclipse damage assumptions)', () => {
   it('prices each wind slice of a county with its own category ratio, not the peak', () => {
@@ -28,5 +28,18 @@ describe('hurricaneLoss (ExposureEclipse damage assumptions)', () => {
         { category: 2, areaFraction: 0.6, maxWindKt: 90 },
       ])?.category,
     ).toBe(2);
+  });
+
+  it('rounds wind-band percentages via largest remainder so they sum to 100%', () => {
+    const bands = [
+      { category: 1, areaFraction: 0.046, maxWindKt: 75 },
+      { category: 2, areaFraction: 0.107, maxWindKt: 90 },
+      { category: 3, areaFraction: 0.135, maxWindKt: 108 },
+      { category: 4, areaFraction: 0.304, maxWindKt: 130 },
+      { category: 5, areaFraction: 0.408, maxWindKt: 145 },
+    ];
+    const pcts = roundBandPercents(bands);
+    expect(pcts.reduce((a, b) => a + b, 0)).toBe(100);
+    expect(pcts).toEqual([5, 11, 13, 30, 41]);
   });
 });

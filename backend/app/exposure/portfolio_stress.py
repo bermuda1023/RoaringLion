@@ -25,8 +25,10 @@ from pydantic import Field
 from app.exposure.catalog import (
     SCENARIO_PRESETS,
     ExposureGeoRow,
+    _attribute_scale_factor,
     _effective_region_perils,
     build_client_exposure_detail,
+    geo_matches_region_set,
     industry_index_tiv_m_for_ilw,
 )
 from app.exposure.damage_curves import lognormal_band, resolve_curve_set
@@ -89,6 +91,11 @@ class PortfolioStressTestRequest(CamelModel):
     offices: list[str] | None = None
     cedents: list[str] | None = None
     search: str | None = None
+    occupancies: list[str] | None = None
+    constructions: list[str] | None = None
+    year_built: list[str] | None = None
+    stories: list[str] | None = None
+    coastal_bands: list[str] | None = None
 
     # Event definition
     event_kind: Literal["HURRICANE", "WILDFIRE", "FLOOD", "PRESET", "CUSTOM"] = "HURRICANE"
@@ -317,6 +324,14 @@ def run_portfolio_stress_test(
 
     ev_region_set = set(ev_regions)
     ev_rp_set = set(ev_rps)
+    peril_filter_set = {p.strip().upper() for p in req.perils if p.strip()} if req.perils else None
+    region_filter_set = {r.strip().upper() for r in req.regions if r.strip()} if req.regions else None
+    occ_set = {x.strip().upper() for x in req.occupancies if x.strip()} if req.occupancies else None
+    const_set = {x.strip() for x in req.constructions if x.strip()} if req.constructions else None
+    yb_set = {x.strip() for x in req.year_built if x.strip()} if req.year_built else None
+    st_set = {x.strip() for x in req.stories if x.strip()} if req.stories else None
+    coast_set = {x.strip().lower() for x in req.coastal_bands if x.strip()} if req.coastal_bands else None
+    evaluated_count = 0
 
     for c in scoped_contracts:
         prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
@@ -327,32 +342,54 @@ def run_portfolio_stress_test(
             linked_edm_override=edm_ov,
             linked_job_id=job_id,
         )
+        attr_scale = _attribute_scale_factor(
+            c, occupancies=occ_set, constructions=const_set, year_built=yb_set, stories=st_set
+        )
+        if attr_scale <= 0.0:
+            continue
+        filtered_geos = [
+            g
+            for g in detail.geographies
+            if (not peril_filter_set or g.peril in peril_filter_set)
+            and geo_matches_region_set(g, region_filter_set)
+            and (not coast_set or g.coastal_band.lower() in coast_set)
+        ]
+        if not filtered_geos:
+            continue
+        evaluated_count += 1
         layer_terms = layers_from_contract(c)
-        unique_geos = _dedup_geos(detail.geographies)
-        seg_total = sum(detail.segment_tiv_m.values()) or 1.0
-        seg_weights = {seg: val / seg_total for seg, val in detail.segment_tiv_m.items()}
+        unique_geos = _dedup_geos(filtered_geos)
+        raw_seg = (
+            {k: v for k, v in detail.segment_tiv_m.items() if k.upper() in occ_set}
+            if occ_set
+            else detail.segment_tiv_m
+        )
+        seg_total = sum(raw_seg.values()) or 1.0
+        seg_weights = {seg: val / seg_total for seg, val in raw_seg.items()}
 
         has_ilw_layer = any(l.is_ilw for l in layer_terms)
         is_pure_ilw = (
             (bool(layer_terms) and all(l.is_ilw for l in layer_terms))
             or (not layer_terms and (c.structure.value == "ILW" or c.instrument.value == "INDUSTRY_INDEX"))
         )
-        total_book_tiv_m += detail.total_tiv_m
+        scoped_prog_tiv_m = sum(g.tiv_m for g in unique_geos) * attr_scale
+        total_book_tiv_m += scoped_prog_tiv_m
 
         # Per-geography exposure & ground-up loss strictly respecting geographic overlap
         geo_losses: list[tuple[ExposureGeoRow, float, float, float]] = []  # (geo, peak_wind_mph, exp_tiv_m, gu_loss_m)
         prog_peak_wind = 0.0
         if storm_impact is not None:
-            county_tiv = client_county_tiv(detail.geographies, detail.segment_tiv_m)
+            county_tiv = client_county_tiv(filtered_geos, raw_seg)
             live_weights = {k: v for k, v in seg_weights.items() if v > 0}
             for ci in storm_impact.counties:
                 ct = county_tiv.get(ci.geography_id)
                 if ct is None or ct.tiv_m <= 0:
                     continue
+                scaled_tiv = ct.tiv_m * attr_scale
                 w_mph = round(ci.max_wind_kt * KT_TO_MPH, 1)
                 prog_peak_wind = max(prog_peak_wind, w_mph)
                 gu_g, _, _ = price_county(
-                    ct.tiv_m, ci, model=req.damage_model, assumptions=assumptions,
+                    scaled_tiv, ci, model=req.damage_model, assumptions=assumptions,
                     curve=curve, segment_weights=live_weights,
                 )
                 row = SimpleNamespace(
@@ -361,9 +398,9 @@ def run_portfolio_stress_test(
                     region=f"US-{ci.state}",
                     lat=ci.lat,
                     lon=ci.lon,
-                    tiv_m=ct.tiv_m,
+                    tiv_m=scaled_tiv,
                 )
-                geo_losses.append((row, w_mph, ct.tiv_m, round(gu_g, 4)))
+                geo_losses.append((row, w_mph, scaled_tiv, round(gu_g, 4)))
         for g in unique_geos if storm_impact is None else ():
             if track_pts is not None:
                 w_mph = _wind_mph_for_geo(g)
@@ -372,7 +409,7 @@ def run_portfolio_stress_test(
                 if w_mph > prog_peak_wind:
                     prog_peak_wind = w_mph
                 dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
-                exp_tiv = g.tiv_m
+                exp_tiv = g.tiv_m * attr_scale
                 gu_g = round(exp_tiv * dr_geo, 4)
                 geo_losses.append((g, w_mph, exp_tiv, gu_g))
             else:
@@ -390,7 +427,7 @@ def run_portfolio_stress_test(
                     if req.exposed_fraction is not None
                     else (preset.exposed_fraction if preset else (0.28 if req.event_kind == "WILDFIRE" else 0.25 if req.event_kind == "FLOOD" else 0.45))
                 )
-                exp_tiv = round(g.tiv_m * frac, 4)
+                exp_tiv = round(g.tiv_m * attr_scale * frac, 4)
                 if req.wind_mph is not None or (preset and preset.wind_mph is not None):
                     w_mph = req.wind_mph if req.wind_mph is not None else float(preset.wind_mph or 0.0)
                     prog_peak_wind = max(prog_peak_wind, w_mph)
@@ -656,7 +693,7 @@ def run_portfolio_stress_test(
         "eventRegionPerils": ev_rps,
         "curveSetId": curve.id,
         "summary": {
-            "programmesEvaluated": len(scoped_contracts),
+            "programmesEvaluated": evaluated_count,
             "programmesImpacted": programmes_impacted,
             "programmesFilteredOut": programmes_filtered_out,
             "programmesNoOverlap": programmes_no_overlap,

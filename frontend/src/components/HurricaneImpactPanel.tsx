@@ -5,6 +5,7 @@ import {
   SSHWS_KEYS,
   SSHWS_LABEL,
   representativeBand,
+  roundBandPercents,
   type DamageModel,
   type LossBand,
   type SshwsAssumptions,
@@ -35,7 +36,7 @@ export interface ImpactCounty {
   pcsLossM: number;
   customLossM: number;
   programmeCount: number;
-  byProgramme: { programmeId: string; cedentName: string; programmeName: string; tivM: number; lossMeanM: number }[];
+  byProgramme: { programmeId: string; cedentName: string; programmeName: string; tivM: number; lossMeanM: number; pcsLossM?: number }[];
 }
 
 export interface HurricaneImpactResponse {
@@ -78,8 +79,14 @@ function money(m: number): string {
 }
 
 function WindSlices({ bands }: { bands: WindBand[] }) {
+  const pcts = roundBandPercents(bands);
   return (
-    <div className="ee-impact-slices" title={bands.map((b) => `${b.category < 0 ? 'Clear' : b.category === 0 ? 'TS' : `Cat ${b.category}`} ${Math.round(b.areaFraction * 100)}%`).join(' · ')}>
+    <div
+      className="ee-impact-slices"
+      title={bands
+        .map((b, i) => `${b.category < 0 ? 'Clear' : b.category === 0 ? 'TS' : `Cat ${b.category}`} ${pcts[i] ?? 0}%`)
+        .join(' · ')}
+    >
       {bands.map((b) => (
         <span
           key={b.category}
@@ -336,6 +343,7 @@ export function HurricaneImpactPanel({
                 c={c}
                 chipCat={chipCat}
                 chipKt={chipKt}
+                damageModel={damageModel}
                 isExpanded={isExpanded}
                 isSelected={isSelected}
                 canExpand={canExpand}
@@ -367,6 +375,7 @@ function CountyImpactRow({
   c,
   chipCat,
   chipKt,
+  damageModel,
   isExpanded,
   isSelected,
   canExpand,
@@ -378,6 +387,7 @@ function CountyImpactRow({
   c: PricedCounty;
   chipCat: number;
   chipKt: number;
+  damageModel: DamageModel;
   isExpanded: boolean;
   isSelected: boolean;
   canExpand: boolean;
@@ -468,7 +478,10 @@ function CountyImpactRow({
             </div>
             <div style={{ display: 'grid', gap: 4 }}>
               {c.byProgramme.map((p) => {
-                const clientLoss = p.tivM * effDr;
+                const clientLoss =
+                  damageModel === 'pcs' && typeof p.pcsLossM === 'number'
+                    ? p.pcsLossM * c.exposedFraction
+                    : p.tivM * effDr;
                 return (
                   <div
                     key={p.programmeId}
