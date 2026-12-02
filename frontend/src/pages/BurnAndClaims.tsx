@@ -59,8 +59,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       const sourceRows = overrideCustomRows ?? (useExtractedHistory ? pullResult?.claims ?? [] : []);
       const customOwnHistory = sourceRows.length > 0 ? toCustomHistory(sourceRows) : undefined;
       const years = customOwnHistory?.map((r) => r.year) ?? [];
-      const startYear = years.length > 0 ? Math.min(1990, ...years) : 1990;
-      const endYear = years.length > 0 ? Math.max(2025, ...years) : 2025;
+      // Scope client loss runs strictly to the years they actually cover (never pad with zero years).
+      const startYear = years.length > 0 ? Math.min(...years) : 1990;
+      const endYear = years.length > 0 ? Math.max(...years) : 2025;
       return postJson<Record<string, any>>('/api/burn-cost/evaluate', {
         programmeId: programme.programmeId,
         startYear,
@@ -81,7 +82,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     mutationFn: () =>
       intakeApi.pullClaims({
         programmeId: programme.programmeId,
-        cedentName: programme.cedentName,
       }),
     onSuccess: (res) => {
       setPullResult(res);
@@ -98,18 +98,26 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     },
   });
 
+  const stableClaimKey = (r: ExtractedClaimRow, yr: number) => {
+    const raw = `${r.sourceFilename}|${r.occurrenceDate ?? yr}|${r.description.trim().toLowerCase()}|${r.amountM.toFixed(6)}`;
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i += 1) {
+      hash ^= raw.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `SUB-${yr}-${(hash >>> 0).toString(36).toUpperCase().slice(0, 6)}`;
+  };
+
   const importExtractedMut = useMutation({
-    mutationFn: async (rows: ExtractedClaimRow[]) => {
-      let imported = 0;
-      for (let i = 0; i < rows.length; i += 1) {
-        const r = rows[i];
+    mutationFn: (rows: ExtractedClaimRow[]) => {
+      const claimsPayload = rows.map((r) => {
         const yr = r.year ?? (r.occurrenceDate ? Number(r.occurrenceDate.slice(0, 4)) : 2024);
         const safeYr = Number.isFinite(yr) && yr >= 1900 && yr <= 2100 ? yr : 2024;
         const occ = r.occurrenceDate
           ? `${r.occurrenceDate.slice(0, 10)}T12:00:00Z`
           : `${safeYr}-09-01T12:00:00Z`;
-        await postJson('/api/claims', {
-          claimNo: r.claimNo || `SUB-${safeYr}-${String(i + 1).padStart(3, '0')}`,
+        return {
+          claimNo: r.claimNo || stableClaimKey(r, safeYr),
           programmeId: programme.programmeId,
           eventName: r.description,
           occurrenceDatetime: occ,
@@ -118,13 +126,20 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           status: r.status || 'ESTIMATE',
           currency: r.currency || programme.currency || 'USD',
           note: `Extracted from ${r.sourceFilename}${r.perilCause ? ` (${r.perilCause})` : ''}`,
-        });
-        imported += 1;
-      }
-      return imported;
+        };
+      });
+      return postJson<{ importedCount: number; skippedCount: number }>('/api/claims/import-batch', {
+        programmeId: programme.programmeId,
+        claims: claimsPayload,
+      });
     },
-    onSuccess: (count) => {
-      setImportNotice(`Imported ${count} extracted claim${count === 1 ? '' : 's'} into this deal's Claims Ledger.`);
+    onSuccess: ({ importedCount, skippedCount }) => {
+      const skipPart = skippedCount > 0 ? ` (${skippedCount} duplicate${skippedCount === 1 ? '' : 's'} skipped)` : '';
+      setImportNotice(
+        `Imported ${importedCount} extracted claim${importedCount === 1 ? '' : 's'} into this deal's Claims Ledger${skipPart}.`,
+      );
+    },
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
       qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });
     },

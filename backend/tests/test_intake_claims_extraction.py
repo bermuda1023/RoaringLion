@@ -162,3 +162,163 @@ def test_extract_claims_direct_upload_and_clean_failure_on_corrupt_pdf():
     assert len(bad_body["errors"]) == 1
     assert "Could not parse PDF" in bad_body["errors"][0]
     assert bad_body["documents"][0]["status"] == "FAILED"
+
+
+def test_amount_scaling_treats_bare_dollars_as_dollars_and_explicit_millions_as_millions():
+    # Bare numeric column (AUTO): 50000 -> $0.05M (never $50,000M)
+    auto_xlsx = _make_sample_xlsx(
+        [
+            ["Date of Loss", "Description", "Cause of Loss", "Loss Amount"],
+            ["2023-05-12", "Midwest Hail Event", "Hail", 50000],
+        ]
+    )
+    r_auto = client.post(
+        "/api/intake/claims/extract",
+        files={"file": ("bare_amount.xlsx", auto_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_auto.status_code == 200, r_auto.text
+    auto_claims = r_auto.json()["claims"]
+    assert len(auto_claims) == 1
+    assert auto_claims[0]["amountM"] == 0.05
+
+    # Explicit dollars ($) column (RAW): 500 -> $0.0005M (never $500M)
+    raw_xlsx = _make_sample_xlsx(
+        [
+            ["Date of Loss", "Description", "Cause of Loss", "Incurred ($)"],
+            ["2023-06-01", "Minor Wind Claim", "Windstorm", 500],
+        ]
+    )
+    r_raw = client.post(
+        "/api/intake/claims/extract",
+        files={"file": ("raw_dollars.xlsx", raw_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_raw.status_code == 200, r_raw.text
+    raw_claims = r_raw.json()["claims"]
+    assert len(raw_claims) == 1
+    assert raw_claims[0]["amountM"] == 0.0005
+
+    # Explicit millions ($M) column: 91.25 -> $91.25M
+    mil_xlsx = _make_sample_xlsx(
+        [
+            ["Loss Year", "Event Name", "Peril", "GU Loss ($M)"],
+            [2022, "Hurricane Ian", "Windstorm", 91.25],
+        ]
+    )
+    r_mil = client.post(
+        "/api/intake/claims/extract",
+        files={"file": ("explicit_millions.xlsx", mil_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_mil.status_code == 200, r_mil.text
+    mil_claims = r_mil.json()["claims"]
+    assert len(mil_claims) == 1
+    assert mil_claims[0]["amountM"] == 91.25
+
+
+def test_pull_claims_scopes_strictly_to_programme_and_does_not_mix_shared_cedent_tokens():
+    # Ingest a submission for a different programme whose cedent name shares the word "Group"
+    other_xlsx = _make_sample_xlsx(
+        [
+            ["Cedent", "Other Group Mutual"],
+            [],
+            ["Loss Year", "Event Name", "GU Loss ($M)"],
+            [2023, "Unrelated Other Group Loss", 77.7],
+        ]
+    )
+    contracts = client.get("/api/contracts").json()
+    other_prog = next(c["programmeId"] for c in contracts if c["programmeId"] != "prog-farmers-us-27")
+    r_other = client.post(
+        "/api/intake/drop-in",
+        files={"file": ("other_group_loss.xlsx", other_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"programme_id": other_prog},
+    )
+    assert r_other.status_code == 200, r_other.text
+
+    # Pull for prog-farmers-us-27 (even if cedentName is supplied) must NOT include other_prog's claims
+    r_pull = client.post(
+        "/api/intake/claims/pull",
+        json={"programmeId": "prog-farmers-us-27", "cedentName": "Group"},
+    )
+    assert r_pull.status_code == 200, r_pull.text
+    descs = [c["description"] for c in r_pull.json()["claims"]]
+    assert "Unrelated Other Group Loss" not in descs
+
+    # Cedent-only lookup with short shared token "Group" must NOT match "Other Group Mutual"
+    r_tok = client.post(
+        "/api/intake/claims/pull",
+        json={"cedentName": "Group"},
+    )
+    assert r_tok.status_code == 200, r_tok.text
+    assert all(c["description"] != "Unrelated Other Group Loss" for c in r_tok.json()["claims"])
+
+
+def test_claims_batch_import_is_atomic_and_idempotent():
+    prog_id = "prog-farmers-us-27"
+    before = client.get("/api/claims", params={"programmeId": prog_id}).json()
+
+    # 1. Atomic rollback: one valid row + one mismatched programmeId -> 422 and zero rows committed
+    r_fail = client.post(
+        "/api/claims/import-batch",
+        json={
+            "programmeId": prog_id,
+            "claims": [
+                {
+                    "claimNo": "BATCH-ATOMIC-1",
+                    "programmeId": prog_id,
+                    "eventName": "Atomic Test Storm",
+                    "occurrenceDatetime": "2024-08-15T12:00:00Z",
+                    "regionPerilKey": "US-FL-WS",
+                    "groundUpLoss": 12.5,
+                    "status": "ESTIMATE",
+                },
+                {
+                    "claimNo": "BATCH-ATOMIC-2",
+                    "programmeId": "prog-other-mismatch",
+                    "eventName": "Bad Target Storm",
+                    "occurrenceDatetime": "2024-09-15T12:00:00Z",
+                    "regionPerilKey": "US-FL-WS",
+                    "groundUpLoss": 5.0,
+                    "status": "ESTIMATE",
+                },
+            ],
+        },
+    )
+    assert r_fail.status_code == 422
+    after_fail = client.get("/api/claims", params={"programmeId": prog_id}).json()
+    assert len(after_fail) == len(before)
+
+    # 2. Idempotent batch import + in-batch dedupe + safe retry
+    batch_payload = {
+        "programmeId": prog_id,
+        "claims": [
+            {
+                "claimNo": "BATCH-IDEM-1",
+                "programmeId": prog_id,
+                "eventName": "Idempotent Hurricane One",
+                "occurrenceDatetime": "2022-09-28T12:00:00Z",
+                "regionPerilKey": "US-FL-WS",
+                "groundUpLoss": 33.4,
+                "status": "PAID",
+            },
+            {
+                # Duplicate of the first row inside the same batch with a different generated claimNo
+                "claimNo": "BATCH-IDEM-DUP",
+                "programmeId": prog_id,
+                "eventName": "Idempotent Hurricane One",
+                "occurrenceDatetime": "2022-09-28T12:00:00Z",
+                "regionPerilKey": "US-FL-WS",
+                "groundUpLoss": 33.4,
+                "status": "PAID",
+            },
+        ],
+    }
+    r1 = client.post("/api/claims/import-batch", json=batch_payload)
+    assert r1.status_code == 200, r1.text
+    assert r1.json()["importedCount"] == 1
+    assert r1.json()["skippedCount"] == 1
+
+    # Retrying the same batch inserts 0 duplicates
+    r2 = client.post("/api/claims/import-batch", json=batch_payload)
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["importedCount"] == 0
+    assert r2.json()["skippedCount"] == 2
+

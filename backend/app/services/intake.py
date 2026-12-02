@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_data_dir, get_session
@@ -1891,30 +1892,55 @@ class SubmissionIntakeService:
             )
             if draft_ids:
                 q = q.filter(SubmissionDraftRecord.draft_id.in_(draft_ids))
+                if programme_id:
+                    q = q.filter(
+                        or_(
+                            SubmissionDraftRecord.target_programme_id == programme_id,
+                            SubmissionDraftRecord.confirmed_programme_id == programme_id,
+                        )
+                    )
+            elif programme_id:
+                q = q.filter(
+                    SubmissionDraftRecord.source_file_type.notin_(
+                        [IntakeFileKind.YELT.value, IntakeFileKind.ELT.value]
+                    ),
+                    or_(
+                        SubmissionDraftRecord.target_programme_id == programme_id,
+                        SubmissionDraftRecord.confirmed_programme_id == programme_id,
+                    ),
+                )
+            else:
+                # Cedent-only lookup: narrow in SQL via exact-cedent contracts or JSON cedent match
+                cedent_norm = resolved_cedent.lower()
+                exact_prog_ids = [
+                    c.programme_id
+                    for c in self.contract_store.list_contracts()
+                    if (c.cedent_name or "").strip().lower() == cedent_norm
+                ]
+                q = q.filter(
+                    SubmissionDraftRecord.source_file_type.notin_(
+                        [IntakeFileKind.YELT.value, IntakeFileKind.ELT.value]
+                    )
+                )
+                cedent_filters = [
+                    func.lower(SubmissionDraftRecord.extracted_json).contains(cedent_norm)
+                ]
+                if exact_prog_ids:
+                    cedent_filters.append(SubmissionDraftRecord.target_programme_id.in_(exact_prog_ids))
+                    cedent_filters.append(SubmissionDraftRecord.confirmed_programme_id.in_(exact_prog_ids))
+                q = q.filter(or_(*cedent_filters))
+
             recs = q.order_by(SubmissionDraftRecord.created_at.desc()).all()
 
         cedent_norm = resolved_cedent.lower()
         matched_recs: list[tuple[SubmissionDraftRecord, IntakeExtractedData]] = []
         for rec in recs:
             extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
-            if draft_ids:
+            if draft_ids or programme_id:
                 matched_recs.append((rec, extracted))
                 continue
-            by_prog = bool(
-                programme_id
-                and (rec.target_programme_id == programme_id or rec.confirmed_programme_id == programme_id)
-            )
             ext_ced = (extracted.cedent_name or "").strip().lower()
-            by_cedent = bool(
-                cedent_norm
-                and ext_ced
-                and (
-                    cedent_norm == ext_ced
-                    or (len(cedent_norm) >= 3 and cedent_norm in ext_ced)
-                    or (len(ext_ced) >= 3 and ext_ced in cedent_norm)
-                )
-            )
-            if by_prog or by_cedent:
+            if ext_ced == cedent_norm:
                 matched_recs.append((rec, extracted))
 
         all_claims: list[ExtractedClaimRow] = []

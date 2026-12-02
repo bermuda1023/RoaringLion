@@ -1013,9 +1013,9 @@ def _parse_claim_date_value(raw: Any) -> tuple[str | None, int | None]:
 def _header_amount_scale(header_text: str) -> str:
     """Detect whether a column header expresses amounts in millions, thousands, or raw currency."""
     h = header_text.lower()
-    if re.search(r"\b(?:m|mm|mn|mil|mill|million|millions)\b|\(\$?m\)", h):
+    if re.search(r"(?:^|[\s_($])(?:m|mm|mn|mil|mill|million|millions)(?:$|[\s_)])|\(\$?m\)", h):
         return "M"
-    if re.search(r"\b(?:k|000s|thousands?)\b|\(\$?k\)", h):
+    if re.search(r"(?:^|[\s_($])(?:k|000s|thousands?)(?:$|[\s_)])|\(\$?k\)", h):
         return "K"
     if re.search(r"\b(?:usd|eur|gbp|dollars?)\b|\(\$\)", h):
         return "RAW"
@@ -1023,7 +1023,12 @@ def _header_amount_scale(header_text: str) -> str:
 
 
 def _parse_claim_amount_m(raw: Any, *, header_scale: str = "AUTO") -> float | None:
-    """Parse a claim amount into $M, respecting explicit units or header scale."""
+    """Parse a claim amount into $M.
+
+    Bare dollar figures are treated as dollars (divided by 1,000,000), never inflated
+    into millions. A value is only treated as already in millions when the header
+    or cell explicitly specifies millions (or thousands for K).
+    """
     if raw is None:
         return None
     if isinstance(raw, bool):
@@ -1033,12 +1038,10 @@ def _parse_claim_amount_m(raw: Any, *, header_scale: str = "AUTO") -> float | No
         if not (v == v) or v <= 0:
             return None
         if header_scale == "M":
-            return round(v, 4)
+            return round(v, 6)
         if header_scale == "K":
-            return round(v / 1_000.0, 4)
-        if header_scale == "RAW":
-            return round(v / 1_000_000.0, 4) if v >= 1_000 else round(v, 4)
-        return round(v / 1_000_000.0, 4) if v >= 100_000 else round(v, 4)
+            return round(v / 1_000.0, 6)
+        return round(v / 1_000_000.0, 6)
 
     s = str(raw).strip()
     if not s:
@@ -1059,18 +1062,16 @@ def _parse_claim_amount_m(raw: Any, *, header_scale: str = "AUTO") -> float | No
         return None
     unit = (m.group(2) or "").lower()
     if unit in ("b", "bn", "billion"):
-        return round(num * 1_000.0, 4)
+        return round(num * 1_000.0, 6)
     if unit in ("m", "mm", "mn", "million"):
-        return round(num, 4)
+        return round(num, 6)
     if unit in ("k", "thousand"):
-        return round(num / 1_000.0, 4)
+        return round(num / 1_000.0, 6)
     if header_scale == "M":
-        return round(num, 4)
+        return round(num, 6)
     if header_scale == "K":
-        return round(num / 1_000.0, 4)
-    if header_scale == "RAW":
-        return round(num / 1_000_000.0, 4) if num >= 1_000 else round(num, 4)
-    return round(num / 1_000_000.0, 4) if num >= 100_000 else round(num, 4)
+        return round(num / 1_000.0, 6)
+    return round(num / 1_000_000.0, 6)
 
 
 def _detect_peril_cause(text: str) -> str | None:
@@ -1095,7 +1096,22 @@ def _match_header_role(raw_header: str) -> str | None:
         return None
     if norm in _CLAIM_DATE_HEADERS or any(tok in norm for tok in ("loss_date", "date_of_loss", "occ_date", "occurrence_date", "event_date", "accident_date", "loss_year")):
         return "date"
-    if norm in _CLAIM_AMOUNT_HEADERS or any(tok in norm for tok in ("incurred", "ground_up", "gross_loss", "paid_loss", "claim_amount", "loss_amount", "ultimate_loss", "total_loss")):
+    if norm in _CLAIM_AMOUNT_HEADERS or any(
+        tok in norm
+        for tok in (
+            "incurred",
+            "ground_up",
+            "gu_loss",
+            "gross_loss",
+            "paid_loss",
+            "claim_amount",
+            "loss_amount",
+            "ultimate_loss",
+            "total_loss",
+            "loss_m",
+            "loss_k",
+        )
+    ):
         return "amount"
     if norm in _CLAIM_PERIL_HEADERS or any(tok in norm for tok in ("cause_of_loss", "peril", "hazard")):
         return "peril"
