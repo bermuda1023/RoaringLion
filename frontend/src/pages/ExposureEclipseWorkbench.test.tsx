@@ -534,6 +534,9 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
     await waitFor(() => {
       expect(sidebar.textContent).toContain('Florida Mutual');
     });
+    window.innerWidth = 1440;
+    fireEvent.keyDown(screen.getByTestId('ee-pane-divider-left'), { key: 'ArrowRight' });
+    expect((sidebar as HTMLElement).style.width).toBe('316px');
     expect(sidebar.textContent).not.toContain('Hidden Other Cedent');
 
     // Industry card is clickable even when scoped to a single programme

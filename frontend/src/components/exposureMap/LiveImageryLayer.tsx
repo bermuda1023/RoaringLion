@@ -16,6 +16,7 @@ import {
   satelliteFor,
   tileTemplate,
 } from './satelliteChoice';
+import { dropRaster, syncRaster } from './imageryRaster';
 import { radarCovers, radarTileUrl } from './radarChoice';
 import type { ImageryStatus } from './weatherTypes';
 
@@ -35,46 +36,10 @@ interface Props {
   onStatusChange?: (status: ImageryStatus | null) => void;
 }
 
-function drop(map: MbMap, src: string, layer: string) {
-  try {
-    if (map.getLayer(layer)) map.removeLayer(layer);
-    if (map.getSource(src)) map.removeSource(src);
-  } catch {
-    /* ignore */
-  }
-}
-
-function upsertRaster(
-  map: MbMap,
-  src: string,
-  layer: string,
-  tiles: string,
-  maxzoom: number,
-  attribution: string,
-  opacity: number,
-) {
-  drop(map, src, layer);
-  map.addSource(src, {
-    type: 'raster',
-    tiles: [tiles],
-    tileSize: 256,
-    maxzoom,
-    attribution,
-  });
-  const beforeId = map.getLayer('ee-live-wind-fill')
-    ? 'ee-live-wind-fill'
-    : map.getLayer('ee-hurricane-swaths-fill')
-      ? 'ee-hurricane-swaths-fill'
-      : undefined;
-  map.addLayer(
-    {
-      id: layer,
-      type: 'raster',
-      source: src,
-      paint: { 'raster-opacity': opacity, 'raster-fade-duration': 0 },
-    },
-    beforeId,
-  );
+function imageryUnder(map: MbMap): string | undefined {
+  if (map.getLayer('ee-live-wind-fill')) return 'ee-live-wind-fill';
+  if (map.getLayer('ee-hurricane-swaths-fill')) return 'ee-hurricane-swaths-fill';
+  return undefined;
 }
 
 export function LiveImageryLayer({
@@ -166,34 +131,51 @@ export function LiveImageryLayer({
     };
   }, [showLightning, glmOk, tick]);
 
+  const satTiles =
+    sat.host === 'gibs' && sat.tiles ? `${sat.tiles}?r=${tick}` : tileTemplate(sat.product ?? '', stampSat);
+  const radarTiles = radarTileUrl(0, tick);
+  const glmTiles = tileTemplate(GLM_PRODUCT, stampGlm);
+
   useEffect(() => {
     if (!map) return;
     const apply = () => {
+      const under = imageryUnder(map);
       if (showSatellite) {
-        const tiles =
-          sat.host === 'gibs' && sat.tiles
-            ? `${sat.tiles}?r=${tick}`
-            : tileTemplate(sat.product ?? '', stampSat);
-        upsertRaster(map, SAT_SRC, SAT_LAYER, tiles, sat.maxzoom, sat.attribution, 0.72);
+        syncRaster(map, SAT_SRC, SAT_LAYER, satTiles, sat.maxzoom, sat.attribution, 0.72, under);
       } else {
-        drop(map, SAT_SRC, SAT_LAYER);
+        dropRaster(map, SAT_SRC, SAT_LAYER);
       }
 
       if (showRadar && radarOk) {
-        upsertRaster(map, RADAR_SRC, RADAR_LAYER, radarTileUrl(0, tick), 7, 'Iowa Environmental Mesonet', 0.78);
+        syncRaster(map, RADAR_SRC, RADAR_LAYER, radarTiles, 7, 'Iowa Environmental Mesonet', 0.78, under);
       } else {
-        drop(map, RADAR_SRC, RADAR_LAYER);
+        dropRaster(map, RADAR_SRC, RADAR_LAYER);
       }
 
       if (showLightning && glmOk) {
-        upsertRaster(map, GLM_SRC, GLM_LAYER, tileTemplate(GLM_PRODUCT, stampGlm), 7, 'SSEC RealEarth', 0.85);
+        syncRaster(map, GLM_SRC, GLM_LAYER, glmTiles, 7, 'SSEC RealEarth', 0.85, under);
       } else {
-        drop(map, GLM_SRC, GLM_LAYER);
+        dropRaster(map, GLM_SRC, GLM_LAYER);
       }
     };
     if (map.isStyleLoaded()) apply();
     else map.once('style.load', apply);
-  }, [map, showSatellite, showRadar, showLightning, sat, radarOk, glmOk, stampSat, stampGlm, tick]);
+    return () => {
+      map.off('style.load', apply);
+    };
+  }, [
+    map,
+    showSatellite,
+    showRadar,
+    showLightning,
+    radarOk,
+    glmOk,
+    satTiles,
+    radarTiles,
+    glmTiles,
+    sat.maxzoom,
+    sat.attribution,
+  ]);
 
   useEffect(() => {
     if (!onStatusChange) return;
@@ -213,9 +195,9 @@ export function LiveImageryLayer({
   useEffect(() => {
     return () => {
       if (!map) return;
-      drop(map, SAT_SRC, SAT_LAYER);
-      drop(map, RADAR_SRC, RADAR_LAYER);
-      drop(map, GLM_SRC, GLM_LAYER);
+      dropRaster(map, SAT_SRC, SAT_LAYER);
+      dropRaster(map, RADAR_SRC, RADAR_LAYER);
+      dropRaster(map, GLM_SRC, GLM_LAYER);
     };
   }, [map]);
 
