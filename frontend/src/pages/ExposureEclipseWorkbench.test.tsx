@@ -1370,4 +1370,160 @@ describe('Exposure Eclipse county hurricane impact + sidebar swap', () => {
     expect(panel).toBeTruthy();
     window.localStorage.removeItem('kraken-sshws-assumptions');
   });
+
+  it('recomputes construction, coast, age, occupancy, and stories for each clicked geography in Deal View', async () => {
+    const json = (data: unknown) =>
+      new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+    const geoCalls: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/exposure/presets')) return json([]);
+      if (url.includes('/api/exposure/programmes/prog-multi/geography/US-FL-12086')) {
+        geoCalls.push('US-FL-12086');
+        return json({
+          programmeId: 'prog-multi',
+          geographyId: 'US-FL-12086',
+          name: 'Miami-Dade, FL',
+          level: 'county',
+          currency: 'USD',
+          totalTivM: 210,
+          locationCount: 583,
+          shareOfScopePct: 21.0,
+          industryTivM: 420000,
+          clientMarketSharePct: 0.05,
+          perils: ['WS'],
+          byConstructionM: { Masonry: 92, 'Reinforced Concrete': 64, Wood: 34, Steel: 20 },
+          byCoastalBandM: { 'a=> At the Coast': 210 },
+          byYearBuiltM: { '2010+': 80, '1995–2009': 70, '1970–1994': 40, 'Pre-1970': 20 },
+          byOccupancyM: { COMMERCIAL: 115, RESIDENTIAL: 75, INDUSTRIAL: 15, AUTO: 5 },
+          byStoriesM: { '4–7 Stories': 95, '8+ Stories': 65, '1–3 Stories': 50 },
+        });
+      }
+      if (url.includes('/api/exposure/programmes/prog-multi/geography/US-TX-48201')) {
+        geoCalls.push('US-TX-48201');
+        return json({
+          programmeId: 'prog-multi',
+          geographyId: 'US-TX-48201',
+          name: 'Harris, TX',
+          level: 'county',
+          currency: 'USD',
+          totalTivM: 340,
+          locationCount: 944,
+          shareOfScopePct: 34.0,
+          industryTivM: 510000,
+          clientMarketSharePct: 0.067,
+          perils: ['WS'],
+          byConstructionM: { Wood: 185, Masonry: 82, 'Reinforced Concrete': 43, Steel: 30 },
+          byCoastalBandM: { 'e=> 2.0 - 5 Miles from Coast': 340 },
+          byYearBuiltM: { '1970–1994': 140, '1995–2009': 100, 'Pre-1970': 60, '2010+': 40 },
+          byOccupancyM: { RESIDENTIAL: 210, COMMERCIAL: 90, INDUSTRIAL: 25, AUTO: 15 },
+          byStoriesM: { '1–3 Stories': 245, '4–7 Stories': 65, '8+ Stories': 30 },
+        });
+      }
+      if (url.includes('/api/exposure/programmes/prog-multi')) {
+        return json({
+          programmeId: 'prog-multi',
+          exposureEclipseProgrammeId: 'ee-prog-multi',
+          cedentId: 'ced-multi',
+          cedentName: 'Multi-State Mutual',
+          programmeName: 'US Wind Cat XL',
+          treatyYear: 2027,
+          office: 'BDA',
+          status: 'BOUND',
+          structure: 'OCC_XL',
+          currency: 'USD',
+          serverName: 'BERMUDA-SQL01',
+          edmDatabaseName: 'EDM_MULTI_2027',
+          ertStatus: 'ERT_READY',
+          totalTivM: 1000,
+          priorTivM: null,
+          yoyTivChangePct: null,
+          locationCount: 2777,
+          limitM: 50,
+          attachmentM: 80,
+          signedLine: 1,
+          regionPerils: ['US-FL-WS', 'US-TX-WS'],
+          perils: ['WS'],
+          granularTivM: { 'US-FL-WS': 500, 'US-TX-WS': 500 },
+          segmentTivM: { RESIDENTIAL: 480, COMMERCIAL: 360, INDUSTRIAL: 110, AUTO: 50 },
+          linkedEdmDatabaseName: null,
+          linkedViaCatModelJob: null,
+          geographies: [
+            {
+              geographyId: 'US-FL-12086',
+              name: 'Miami-Dade, FL',
+              country: 'US',
+              region: 'US-FL',
+              lat: 25.76,
+              lon: -80.19,
+              regionPeril: 'US-FL-WS',
+              peril: 'WS',
+              tivM: 210,
+              buildingM: 126,
+              contentsM: 63,
+              biM: 21,
+              locationCount: 583,
+              coastalBand: 'a=> At the Coast',
+            },
+            {
+              geographyId: 'US-TX-48201',
+              name: 'Harris, TX',
+              country: 'US',
+              region: 'US-TX',
+              lat: 29.76,
+              lon: -95.37,
+              regionPeril: 'US-TX-WS',
+              peril: 'WS',
+              tivM: 340,
+              buildingM: 204,
+              contentsM: 102,
+              biM: 34,
+              locationCount: 944,
+              coastalBand: 'e=> 2.0 - 5 Miles from Coast',
+            },
+          ],
+          constructionMix: { Wood: 420, Masonry: 290, 'Reinforced Concrete': 170, Steel: 120 },
+          yearBuiltMix: { '1995–2009': 320, '1970–1994': 280, '2010+': 220, 'Pre-1970': 180 },
+          storiesMix: { '1–3 Stories': 640, '4–7 Stories': 240, '8+ Stories': 120 },
+          distanceToCoastMix: { 'a=> At the Coast': 500, 'e=> 2.0 - 5 Miles from Coast': 500 },
+          layers: [{ layerId: 'l1', layerCode: 'L1', layerType: 'OCC_XL', name: '1st XL', attachmentM: 80, limitM: 50, signedLine: 1 }],
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const progs = [{ programmeId: 'prog-multi', cedentName: 'Multi-State Mutual', programmeName: 'US Wind Cat XL', treatyYear: 2027, status: 'BOUND' }] as unknown as ProgrammeDeal[];
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench embedded programmes={progs} selectedProgId="prog-multi" onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    // Click Miami-Dade, FL in the map table fallback
+    fireEvent.click(await screen.findByText('Miami-Dade, FL'));
+    await waitFor(() => expect(geoCalls).toContain('US-FL-12086'));
+    await waitFor(() => expect(screen.getByTestId('ee-geo-mix-construction').textContent).toContain('$92m'));
+    expect(screen.getByTestId('ee-geo-mix-construction').textContent).not.toContain('$420m');
+    expect(screen.getByTestId('ee-geo-mix-coastal').textContent).toContain('a=> At the Coast');
+    expect(screen.getByTestId('ee-geo-mix-coastal').textContent).toContain('$210m');
+    expect(screen.getByTestId('ee-geo-mix-age').textContent).toContain('2010+');
+    expect(screen.getByTestId('ee-geo-mix-age').textContent).toContain('$80m');
+    expect(screen.getByTestId('ee-geo-mix-occupancy').textContent).toContain('COMMERCIAL');
+    expect(screen.getByTestId('ee-geo-mix-occupancy').textContent).toContain('$115m');
+    expect(screen.getByTestId('ee-geo-mix-stories').textContent).toContain('4–7 Stories');
+    expect(screen.getByTestId('ee-geo-mix-stories').textContent).toContain('$95m');
+
+    // Click Harris, TX and verify every mix recomputes to Harris's numbers
+    fireEvent.click(screen.getByText('Harris, TX'));
+    await waitFor(() => expect(geoCalls).toContain('US-TX-48201'));
+    await waitFor(() => expect(screen.getByTestId('ee-geo-mix-construction').textContent).toContain('$185m'));
+    expect(screen.getByTestId('ee-geo-mix-coastal').textContent).toContain('e=> 2.0 - 5 Miles from Coast');
+    expect(screen.getByTestId('ee-geo-mix-coastal').textContent).toContain('$340m');
+    expect(screen.getByTestId('ee-geo-mix-age').textContent).toContain('$140m');
+    expect(screen.getByTestId('ee-geo-mix-occupancy').textContent).toContain('$210m');
+    expect(screen.getByTestId('ee-geo-mix-stories').textContent).toContain('$245m');
+  });
 });

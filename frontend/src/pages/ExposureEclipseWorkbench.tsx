@@ -404,6 +404,8 @@ interface PortfolioGeographyDetailResponse {
   locationCount: number;
   programmeCount: number;
   shareOfBookPct: number;
+  industryTivM?: number | null;
+  clientMarketSharePct?: number | null;
   programmes: {
     programmeId: string;
     cedentName: string;
@@ -426,6 +428,108 @@ interface PortfolioGeographyDetailResponse {
   byYearBuiltM: Record<string, number>;
   byStoriesM: Record<string, number>;
   byCoastalBandM: Record<string, number>;
+}
+
+interface ProgrammeGeographyDetailResponse {
+  programmeId: string;
+  geographyId: string;
+  name: string;
+  level: 'state' | 'county' | 'zone';
+  currency: string;
+  totalTivM: number;
+  locationCount: number;
+  shareOfScopePct: number;
+  industryTivM?: number | null;
+  clientMarketSharePct?: number | null;
+  perils: string[];
+  byOccupancyM: Record<string, number>;
+  byConstructionM: Record<string, number>;
+  byYearBuiltM: Record<string, number>;
+  byStoriesM: Record<string, number>;
+  byCoastalBandM: Record<string, number>;
+}
+
+function scaleMixRecord(mix: Record<string, number> | undefined, targetTivM: number): Record<string, number> {
+  if (!mix || targetTivM <= 0) return {};
+  const entries = Object.entries(mix).filter(([, v]) => v > 0);
+  const sum = entries.reduce((acc, [, v]) => acc + v, 0);
+  if (sum <= 0) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of entries.sort((a, b) => b[1] - a[1])) {
+    out[k] = Math.round((targetTivM * (v / sum)) * 100) / 100;
+  }
+  return out;
+}
+
+function computeDealFallbackMixes(
+  detail: ExposureClientDetail,
+  selectedGeoId: string | null,
+  activePerils: string[],
+): {
+  totalTivM: number;
+  locationCount: number;
+  byConstructionM: Record<string, number>;
+  byCoastalBandM: Record<string, number>;
+  byYearBuiltM: Record<string, number>;
+  byOccupancyM: Record<string, number>;
+  byStoriesM: Record<string, number>;
+} {
+  const perilSet = activePerils.length ? new Set(activePerils) : null;
+  const gidU = selectedGeoId ? selectedGeoId.trim().toUpperCase() : null;
+  const isStateId = Boolean(gidU && gidU.length === 5 && gidU.startsWith('US-') && /^[A-Z]{2}$/.test(gidU.slice(3)));
+
+  const matchedByGeo = new Map<string, ExposureGeoRow>();
+  for (const g of detail.geographies) {
+    if (perilSet && (!g.peril || !perilSet.has(g.peril))) continue;
+    if (gidU) {
+      const gIdU = g.geographyId.toUpperCase();
+      const gRegU = g.region.toUpperCase();
+      const hit =
+        gIdU === gidU ||
+        (isStateId && (gRegU === gidU || gIdU.startsWith(`${gidU}-`))) ||
+        (!isStateId && gRegU === gidU);
+      if (!hit) continue;
+    }
+    const prev = matchedByGeo.get(g.geographyId);
+    if (!prev || g.tivM > prev.tivM) {
+      matchedByGeo.set(g.geographyId, g);
+    }
+  }
+
+  if (!gidU && !perilSet) {
+    return {
+      totalTivM: detail.totalTivM,
+      locationCount: detail.locationCount,
+      byConstructionM: detail.constructionMix ?? {},
+      byCoastalBandM: detail.distanceToCoastMix ?? {},
+      byYearBuiltM: detail.yearBuiltMix ?? {},
+      byOccupancyM: detail.segmentTivM ?? {},
+      byStoriesM: detail.storiesMix ?? {},
+    };
+  }
+
+  let totalTivM = 0;
+  let locationCount = 0;
+  const coastRaw: Record<string, number> = {};
+  for (const g of matchedByGeo.values()) {
+    totalTivM += g.tivM;
+    locationCount += g.locationCount ?? 0;
+    coastRaw[g.coastalBand] = (coastRaw[g.coastalBand] ?? 0) + g.tivM;
+  }
+  const byCoastalBandM: Record<string, number> = {};
+  for (const [k, v] of Object.entries(coastRaw).sort((a, b) => b[1] - a[1])) {
+    byCoastalBandM[k] = Math.round(v * 100) / 100;
+  }
+
+  return {
+    totalTivM: Math.round(totalTivM * 100) / 100,
+    locationCount,
+    byConstructionM: scaleMixRecord(detail.constructionMix, totalTivM),
+    byCoastalBandM,
+    byYearBuiltM: scaleMixRecord(detail.yearBuiltMix, totalTivM),
+    byOccupancyM: scaleMixRecord(detail.segmentTivM, totalTivM),
+    byStoriesM: scaleMixRecord(detail.storiesMix, totalTivM),
+  };
 }
 
 const ATTR_OCCUPANCIES = ['RESIDENTIAL', 'COMMERCIAL', 'INDUSTRIAL', 'AUTO'];
@@ -664,18 +768,49 @@ export function ExposureEclipseWorkbench({
     enabled: subView === 'portfolio',
   });
 
+  const effectivePortfolioPerils = useMemo(() => {
+    if (portPerils.length && activePerils.length) {
+      const activeSet = new Set(activePerils);
+      const inter = portPerils.filter((p) => activeSet.has(p));
+      return inter.length ? inter : ['__NONE__'];
+    }
+    return portPerils.length ? portPerils : activePerils;
+  }, [portPerils, activePerils]);
+
   const portfolioGeoQ = useQuery({
     queryKey: [
       'exposurePortfolioGeo',
       selectedGeo?.geographyId,
-      portStatuses, portPerils, portRegions, portOffices, portCedent, portSearch,
+      portStatuses, effectivePortfolioPerils, portRegions, portOffices, portCedent, portSearch,
       attrOccupancies, attrConstructions, attrYearBuilt, attrStories, attrCoastalBands,
     ],
-    queryFn: () =>
-      fetchJson<PortfolioGeographyDetailResponse>(
-        `/api/exposure/portfolio/geography/${encodeURIComponent(selectedGeo!.geographyId)}?${buildPortfolioFilterParams().toString()}`,
-      ),
+    queryFn: () => {
+      const qs = buildPortfolioFilterParams();
+      if (effectivePortfolioPerils.length) qs.set('perils', effectivePortfolioPerils.join(','));
+      else qs.delete('perils');
+      return fetchJson<PortfolioGeographyDetailResponse>(
+        `/api/exposure/portfolio/geography/${encodeURIComponent(selectedGeo!.geographyId)}?${qs.toString()}`,
+      );
+    },
     enabled: subView === 'portfolio' && !industryActive && Boolean(selectedGeo?.geographyId),
+  });
+
+  const dealGeoQ = useQuery({
+    queryKey: [
+      'exposureDealGeo',
+      selectedProgId,
+      selectedGeo?.geographyId,
+      activePerils,
+    ],
+    queryFn: () => {
+      const qs = new URLSearchParams();
+      if (activePerils.length) qs.set('perils', activePerils.join(','));
+      const q = qs.toString();
+      return fetchJson<ProgrammeGeographyDetailResponse>(
+        `/api/exposure/programmes/${encodeURIComponent(selectedProgId)}/geography/${encodeURIComponent(selectedGeo!.geographyId)}${q ? `?${q}` : ''}`,
+      );
+    },
+    enabled: subView === 'deal' && !industryActive && Boolean(selectedProgId) && Boolean(selectedGeo?.geographyId),
   });
 
   const industryQ = useQuery({
@@ -925,6 +1060,33 @@ export function ExposureEclipseWorkbench({
   }, [subView, selectedProgId, detailQ.data?.programmeId, resolvedPreset?.presetId]);
 
   const detail = detailQ.data?.programmeId === selectedProgId ? detailQ.data : undefined;
+
+  const matchedDealGeo = useMemo(() => {
+    if (subView !== 'deal' || industryActive || !selectedGeo || !dealGeoQ.data) return null;
+    if (dealGeoQ.data.programmeId !== selectedProgId) return null;
+    if (dealGeoQ.data.geographyId.toUpperCase() !== selectedGeo.geographyId.toUpperCase()) return null;
+    return dealGeoQ.data;
+  }, [subView, industryActive, selectedGeo, dealGeoQ.data, selectedProgId]);
+
+  const matchedPortfolioGeo = useMemo(() => {
+    if (subView !== 'portfolio' || industryActive || !selectedGeo || !portfolioGeoQ.data) return null;
+    if (portfolioGeoQ.data.geographyId.toUpperCase() !== selectedGeo.geographyId.toUpperCase()) return null;
+    return portfolioGeoQ.data;
+  }, [subView, industryActive, selectedGeo, portfolioGeoQ.data]);
+
+  const dealPanelMixes = useMemo(() => {
+    if (!detail || subView !== 'deal' || industryActive) return null;
+    if (matchedDealGeo) {
+      return {
+        byConstructionM: matchedDealGeo.byConstructionM,
+        byCoastalBandM: matchedDealGeo.byCoastalBandM,
+        byYearBuiltM: matchedDealGeo.byYearBuiltM,
+        byOccupancyM: matchedDealGeo.byOccupancyM,
+        byStoriesM: matchedDealGeo.byStoriesM,
+      };
+    }
+    return computeDealFallbackMixes(detail, selectedGeo?.geographyId ?? null, activePerils);
+  }, [detail, subView, industryActive, matchedDealGeo, selectedGeo?.geographyId, activePerils]);
   const activeProgMeta = programmes.find((p) => p.programmeId === selectedProgId);
   const pushRes = pushResult?.programmeId === selectedProgId ? pushResult : null;
   const primaryScenario = pushRes?.scenarios?.[0];
@@ -3524,88 +3686,131 @@ export function ExposureEclipseWorkbench({
               />
             )}
 
-            {selectedGeo ? (
-              <div className="ee-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                  <div>
-                    <div style={{ fontWeight: 700, fontSize: 13.5 }}>{selectedGeo.name}</div>
-                    <div style={{ fontSize: 11, color: 'var(--ee-ink-500)' }}>
-                      {selectedGeo.geographyId} · {selectedGeo.region}
+            {selectedGeo ? (() => {
+              const displayTivM =
+                matchedDealGeo?.totalTivM ??
+                matchedPortfolioGeo?.totalTivM ??
+                selectedGeo.tivM;
+              const displayLocations =
+                matchedDealGeo?.locationCount ??
+                matchedPortfolioGeo?.locationCount ??
+                selectedGeo.locationCount ??
+                0;
+              const displaySharePct =
+                matchedDealGeo?.shareOfScopePct ??
+                matchedPortfolioGeo?.shareOfBookPct ??
+                selectedGeo.shareOfPortfolioPct;
+              const displayIndustryTivM =
+                matchedDealGeo?.industryTivM ??
+                matchedPortfolioGeo?.industryTivM ??
+                selectedGeo.industryTivM;
+              const displayMarketSharePct =
+                matchedDealGeo?.clientMarketSharePct ??
+                matchedPortfolioGeo?.clientMarketSharePct ??
+                selectedGeo.clientMarketSharePct;
+              return (
+                <div className="ee-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 13.5 }}>{selectedGeo.name}</div>
+                      <div style={{ fontSize: 11, color: 'var(--ee-ink-500)' }}>
+                        {selectedGeo.geographyId} · {selectedGeo.region}
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      className="ee-btn"
+                      style={{ padding: '1px 6px', fontSize: 11 }}
+                      onClick={() => setSelectedGeo(null)}
+                    >
+                      ✕
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="ee-btn"
-                    style={{ padding: '1px 6px', fontSize: 11 }}
-                    onClick={() => setSelectedGeo(null)}
-                  >
-                    ✕
-                  </button>
-                </div>
 
-                <div
-                  style={{
-                    marginTop: 8,
-                    display: 'grid',
-                    gridTemplateColumns: '1fr auto',
-                    gap: '4px 8px',
-                    fontSize: 11.5,
-                  }}
-                >
-                  <span style={{ color: 'var(--ee-ink-500)' }}>TIV</span>
-                  <strong>{fmtMoneyM(selectedGeo.tivM, 1)}</strong>
-                  <span style={{ color: 'var(--ee-ink-500)' }}>Locations</span>
-                  <strong>{fmtNum(selectedGeo.locationCount ?? 0, 0)}</strong>
-                  {selectedGeo.shareOfPortfolioPct != null && (
-                    <>
-                      <span style={{ color: 'var(--ee-ink-500)' }}>Share of Scope</span>
-                      <strong>{selectedGeo.shareOfPortfolioPct.toFixed(1)}%</strong>
-                    </>
-                  )}
-                  {selectedGeo.industryTivM != null && (
-                    <>
-                      <span style={{ color: 'var(--ee-ink-500)' }}>Industry TIV (US-WS)</span>
-                      <strong>{fmtMoneyB(selectedGeo.industryTivM / 1000, 2)}</strong>
-                    </>
-                  )}
-                  {selectedGeo.clientMarketSharePct != null && (
-                    <>
-                      <span style={{ color: 'var(--ee-ink-500)' }}>Client Market Share</span>
-                      <strong>{selectedGeo.clientMarketSharePct.toFixed(2)}%</strong>
-                    </>
-                  )}
+                  <div
+                    style={{
+                      marginTop: 8,
+                      display: 'grid',
+                      gridTemplateColumns: '1fr auto',
+                      gap: '4px 8px',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <span style={{ color: 'var(--ee-ink-500)' }}>TIV</span>
+                    <strong>{fmtMoneyM(displayTivM, 1)}</strong>
+                    <span style={{ color: 'var(--ee-ink-500)' }}>Locations</span>
+                    <strong>{fmtNum(displayLocations, 0)}</strong>
+                    {displaySharePct != null && (
+                      <>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>Share of Scope</span>
+                        <strong>{displaySharePct.toFixed(1)}%</strong>
+                      </>
+                    )}
+                    {displayIndustryTivM != null && (
+                      <>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>Industry TIV (US-WS)</span>
+                        <strong>{fmtMoneyB(displayIndustryTivM / 1000, 2)}</strong>
+                      </>
+                    )}
+                    {displayMarketSharePct != null && (
+                      <>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>Client Market Share</span>
+                        <strong>{displayMarketSharePct.toFixed(2)}%</strong>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ) : (
+              );
+            })() : (
               <div className="ee-card" style={{ fontSize: 11.5, color: 'var(--ee-ink-500)' }}>
                 Click any state, county, or zone on the map to inspect TIV, market share, and coastal breakdowns.
               </div>
             )}
 
-            {subView === 'deal' && detail && (
+            {subView === 'deal' && !industryActive && detail && dealPanelMixes && (
               <>
-                <div className="ee-card">
-                  <div className="ee-section-label">Construction Mix</div>
-                  <div style={{ display: 'grid', gap: 3, fontSize: 11.5 }}>
-                    {Object.entries(detail.constructionMix).map(([k, v]) => (
-                      <div key={k} style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span style={{ color: 'var(--ee-ink-600)' }}>{k}</span>
-                        <strong>{fmtMoneyM(v, 0)}</strong>
+                {(
+                  [
+                    ['Construction Mix', dealPanelMixes.byConstructionM, 'ee-geo-mix-construction'],
+                    ['Distance to Coast', dealPanelMixes.byCoastalBandM, 'ee-geo-mix-coastal'],
+                    ['Property Age', dealPanelMixes.byYearBuiltM, 'ee-geo-mix-age'],
+                    ['Occupancy', dealPanelMixes.byOccupancyM, 'ee-geo-mix-occupancy'],
+                    ['Stories', dealPanelMixes.byStoriesM, 'ee-geo-mix-stories'],
+                  ] as const
+                ).map(([title, mapObj, testId]) => {
+                  const rows = Object.entries(mapObj);
+                  if (!rows.length) return null;
+                  const total = rows.reduce((a, [, v]) => a + v, 0) || 1;
+                  return (
+                    <div key={title} className="ee-card" data-testid={testId}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
+                        <div className="ee-section-label">{title}</div>
+                        <span style={{ fontSize: 10, color: 'var(--ee-ink-500)' }}>
+                          {selectedGeo ? selectedGeo.name : 'Full programme'}
+                        </span>
                       </div>
-                    ))}
-                  </div>
-                </div>
-                <div className="ee-card">
-                  <div className="ee-section-label">Distance to Coast</div>
-                  <div style={{ display: 'grid', gap: 3, fontSize: 11.5 }}>
-                    {Object.entries(detail.distanceToCoastMix).map(([k, v]) => (
-                      <div key={k} style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-                        <span style={{ color: 'var(--ee-ink-600)' }}>{k}</span>
-                        <strong>{fmtMoneyM(v, 0)}</strong>
+                      <div style={{ display: 'grid', gap: 5, fontSize: 11 }}>
+                        {rows.map(([k, v]) => {
+                          const pct = (v / total) * 100;
+                          return (
+                            <div key={k}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                                <span style={{ color: 'var(--ee-ink-700)' }}>{k}</span>
+                                <span>
+                                  <strong>{fmtMoneyM(v, v >= 10 ? 0 : 1)}</strong>{' '}
+                                  <span style={{ color: 'var(--ee-ink-500)', fontSize: 10 }}>({pct.toFixed(0)}%)</span>
+                                </span>
+                              </div>
+                              <div style={{ height: 5, background: 'var(--ee-ink-100)', borderRadius: 3, overflow: 'hidden', marginTop: 2 }}>
+                                <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: 'var(--ee-brand-500)' }} />
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
-                    ))}
-                  </div>
-                </div>
+                    </div>
+                  );
+                })}
               </>
             )}
 
@@ -3671,17 +3876,18 @@ export function ExposureEclipseWorkbench({
                 {/* Clickable visual attribute pivot bars for this clicked state/county */}
                 {(
                   [
-                    ['Occupancy', portfolioGeoQ.data.byOccupancyM, attrOccupancies, setAttrOccupancies],
-                    ['Build Material', portfolioGeoQ.data.byConstructionM, attrConstructions, setAttrConstructions],
-                    ['Property Age', portfolioGeoQ.data.byYearBuiltM, attrYearBuilt, setAttrYearBuilt],
-                    ['Stories', portfolioGeoQ.data.byStoriesM, attrStories, setAttrStories],
+                    ['Construction Mix', portfolioGeoQ.data.byConstructionM, attrConstructions, setAttrConstructions, 'ee-geo-mix-construction'],
+                    ['Distance to Coast', portfolioGeoQ.data.byCoastalBandM, attrCoastalBands, setAttrCoastalBands, 'ee-geo-mix-coastal'],
+                    ['Property Age', portfolioGeoQ.data.byYearBuiltM, attrYearBuilt, setAttrYearBuilt, 'ee-geo-mix-age'],
+                    ['Occupancy', portfolioGeoQ.data.byOccupancyM, attrOccupancies, setAttrOccupancies, 'ee-geo-mix-occupancy'],
+                    ['Stories', portfolioGeoQ.data.byStoriesM, attrStories, setAttrStories, 'ee-geo-mix-stories'],
                   ] as const
-                ).map(([title, mapObj, activeList, setter]) => {
+                ).map(([title, mapObj, activeList, setter, testId]) => {
                   const rows = Object.entries(mapObj);
                   if (!rows.length) return null;
                   const total = rows.reduce((a, [, v]) => a + v, 0) || 1;
                   return (
-                    <div key={title} className="ee-card">
+                    <div key={title} className="ee-card" data-testid={testId}>
                       <div className="ee-section-label">{title} (click bar to filter)</div>
                       <div style={{ display: 'grid', gap: 5, fontSize: 11 }}>
                         {rows.map(([k, v]) => {
@@ -3693,9 +3899,9 @@ export function ExposureEclipseWorkbench({
                               onClick={() => setter((prev) => toggleInList(prev, k))}
                               style={{ cursor: 'pointer', padding: '2px 4px', borderRadius: 4, background: on ? 'var(--ee-brand-50)' : undefined }}
                             >
-                              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
                                 <span style={{ fontWeight: on ? 700 : 500, color: on ? 'var(--ee-brand-700)' : 'var(--ee-ink-700)' }}>{k}</span>
-                                <span><strong>{fmtMoneyM(v, 0)}</strong> <span style={{ color: 'var(--ee-ink-500)', fontSize: 10 }}>({pct.toFixed(0)}%)</span></span>
+                                <span><strong>{fmtMoneyM(v, v >= 10 ? 0 : 1)}</strong> <span style={{ color: 'var(--ee-ink-500)', fontSize: 10 }}>({pct.toFixed(0)}%)</span></span>
                               </div>
                               <div style={{ height: 5, background: 'var(--ee-ink-100)', borderRadius: 3, overflow: 'hidden', marginTop: 2 }}>
                                 <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: on ? '#d97706' : 'var(--ee-brand-500)' }} />
