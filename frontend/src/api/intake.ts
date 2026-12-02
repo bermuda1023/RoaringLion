@@ -1,4 +1,4 @@
-import { API_BASE, fetchJson, postJson, type ContractFull, type LossFileRecord } from './client';
+import { apiUrl, fetchJson, postJson, type ContractFull, type LossFileRecord } from './client';
 import type { GraphSpec, RunManifest } from '../types/contracts';
 
 export type IntakeDoor = 'DROP_IN' | 'EMAIL' | 'FOLDER';
@@ -163,7 +163,7 @@ export interface IntakeClaimsPullResponse {
 }
 
 async function putJson<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(apiUrl(path), {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -198,7 +198,7 @@ export const intakeApi = {
     const fd = new FormData();
     fd.append('file', file);
     if (programmeId) fd.append('programme_id', programmeId);
-    const res = await fetch(`${API_BASE}/api/intake/drop-in`, {
+    const res = await fetch(apiUrl('/api/intake/drop-in'), {
       method: 'POST',
       body: fd,
     });
@@ -238,7 +238,7 @@ export const intakeApi = {
     const fd = new FormData();
     fd.append('file', file);
     if (programmeId) fd.append('programme_id', programmeId);
-    const res = await fetch(`${API_BASE}/api/intake/claims/extract`, {
+    const res = await fetch(apiUrl('/api/intake/claims/extract'), {
       method: 'POST',
       body: fd,
     });

@@ -782,7 +782,7 @@ def create_live_weather_router(
         radii_url = f"{base_api}_WW_latest.kmz"
         surge_url = f"{base_api}_PEAK_SURGE_latest.kml"
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             f_track = pool.submit(fetch_forecast_track, track_url, refresh=refresh)
             f_cone = pool.submit(fetch_track_cone, cone_url, refresh=refresh)
             f_radii = pool.submit(fetch_wind_radii, radii_url, refresh=refresh)
@@ -818,7 +818,7 @@ def create_live_weather_router(
             bbox = (-98.0, 18.0, -72.0, 36.0)
             notes.append(f"No active NHC GIS forecast track returned for {sid}.")
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             f_buoys = pool.submit(buoys_in_bbox, *bbox)
             f_land = pool.submit(land_stations_in_bbox, *bbox, max_stations=50)
             f_sst = pool.submit(sst_field, bbox)

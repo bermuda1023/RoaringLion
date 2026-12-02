@@ -1,5 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchJson, postJson } from './client';
+import { apiUrl, fetchJson, normalizeApiBase, postJson } from './client';
+
+describe('apiUrl & normalizeApiBase', () => {
+  it('trims whitespace and trailing slashes from API base and joins path without spaces', () => {
+    expect(normalizeApiBase(' https://roaringlion-api.onrender.com/ ')).toBe('https://roaringlion-api.onrender.com');
+    expect(normalizeApiBase('https://roaringlion-api.onrender.com///  ')).toBe('https://roaringlion-api.onrender.com');
+    expect(apiUrl('/api/programmes', 'https://roaringlion-api.onrender.com ')).toBe(
+      'https://roaringlion-api.onrender.com/api/programmes',
+    );
+    expect(apiUrl(' /api/health ', ' https://roaringlion-api.onrender.com/ ')).toBe(
+      'https://roaringlion-api.onrender.com/api/health',
+    );
+    expect(apiUrl('api/contracts', 'https://roaringlion-api.onrender.com')).toBe(
+      'https://roaringlion-api.onrender.com/api/contracts',
+    );
+    expect(apiUrl('/api/programmes', '')).toBe('/api/programmes');
+  });
+});
 
 describe('fetchJson', () => {
   afterEach(() => {
@@ -53,7 +70,9 @@ describe('fetchJson', () => {
 
   it('surfaces an informative message when backend stays unreachable after retry', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
-    await expect(fetchJson('/api/optimizer/candidates')).rejects.toThrow(/Could not reach backend API/);
+    await expect(fetchJson('/api/optimizer/candidates')).rejects.toThrow(
+      'Could not reach backend API (/api/optimizer/candidates). The server may be restarting or unreachable.',
+    );
   });
 
   it('does not retry aborted requests or non-idempotent POST mutations', async () => {

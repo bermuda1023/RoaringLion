@@ -9,11 +9,10 @@ or when a storm/fix has no recorded RMW.
 from __future__ import annotations
 
 import csv
-import io
 import urllib.request
 from dataclasses import dataclass
 
-from app.exposure.ttl_cache import TtlCache
+from app.exposure.ttl_cache import TtlCache, iter_bounded_lines
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 IBTRACS_LAST3YRS_URL = (
@@ -22,6 +21,7 @@ IBTRACS_LAST3YRS_URL = (
     "v04r01/access/csv/ibtracs.last3years.list.v04r01.csv"
 )
 FETCH_TIMEOUT_S = 15
+MAX_IBTRACS_BYTES = 64 * 1024 * 1024
 
 # Curated recon-measured RMW (nm) for major retired US landfalling hurricanes
 # so historical replay/impact gets IBTrACS-quality RMW with zero memory overhead.
@@ -80,54 +80,52 @@ def _load_recent_index() -> dict[tuple[str, str], IbtracsFixFields]:
     if hit is not None:
         return hit
     req = urllib.request.Request(IBTRACS_LAST3YRS_URL, headers={"User-Agent": USER_AGENT})
+    idx: dict[tuple[str, str], IbtracsFixFields] = {}
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            reader = csv.reader(iter_bounded_lines(resp, MAX_IBTRACS_BYTES))
+            header = next(reader, None)
+            if not header:
+                return {}
+            _units = next(reader, None)
+            try:
+                i_atcf = header.index("USA_ATCF_ID")
+                i_time = header.index("ISO_TIME")
+                i_rmw = header.index("USA_RMW")
+                i_r64 = [header.index(f"USA_R64_{q}") for q in ("NE", "SE", "SW", "NW")]
+                i_r50 = [header.index(f"USA_R50_{q}") for q in ("NE", "SE", "SW", "NW")]
+                i_r34 = [header.index(f"USA_R34_{q}") for q in ("NE", "SE", "SW", "NW")]
+            except ValueError:
+                return {}
+
+            max_col = max(i_atcf, i_time, i_rmw, *i_r64, *i_r50, *i_r34)
+            for row in reader:
+                if len(row) <= max_col:
+                    continue
+                atcf = row[i_atcf].strip().upper()
+                if not atcf.startswith(("AL", "EP")):
+                    continue
+                dt_key = _normalize_dt(row[i_time])
+                if not dt_key:
+                    continue
+                rmw_raw = row[i_rmw].strip()
+                rmw: float | None = None
+                if rmw_raw:
+                    try:
+                        v = float(rmw_raw)
+                        if v > 0:
+                            rmw = round(v, 1)
+                    except ValueError:
+                        pass
+                r34 = _parse_quads(row, i_r34)
+                r50 = _parse_quads(row, i_r50)
+                r64 = _parse_quads(row, i_r64)
+                if rmw is not None or r34 or r50 or r64:
+                    idx[(atcf, dt_key)] = IbtracsFixFields(
+                        rmw_nm=rmw, r34_quads=r34, r50_quads=r50, r64_quads=r64,
+                    )
     except Exception:
         return {}
-
-    reader = csv.reader(io.StringIO(raw))
-    header = next(reader, None)
-    if not header:
-        return {}
-    _units = next(reader, None)
-    try:
-        i_atcf = header.index("USA_ATCF_ID")
-        i_time = header.index("ISO_TIME")
-        i_rmw = header.index("USA_RMW")
-        i_r64 = [header.index(f"USA_R64_{q}") for q in ("NE", "SE", "SW", "NW")]
-        i_r50 = [header.index(f"USA_R50_{q}") for q in ("NE", "SE", "SW", "NW")]
-        i_r34 = [header.index(f"USA_R34_{q}") for q in ("NE", "SE", "SW", "NW")]
-    except ValueError:
-        return {}
-
-    idx: dict[tuple[str, str], IbtracsFixFields] = {}
-    max_col = max(i_atcf, i_time, i_rmw, *i_r64, *i_r50, *i_r34)
-    for row in reader:
-        if len(row) <= max_col:
-            continue
-        atcf = row[i_atcf].strip().upper()
-        if not atcf.startswith(("AL", "EP")):
-            continue
-        dt_key = _normalize_dt(row[i_time])
-        if not dt_key:
-            continue
-        rmw_raw = row[i_rmw].strip()
-        rmw: float | None = None
-        if rmw_raw:
-            try:
-                v = float(rmw_raw)
-                if v > 0:
-                    rmw = round(v, 1)
-            except ValueError:
-                pass
-        r34 = _parse_quads(row, i_r34)
-        r50 = _parse_quads(row, i_r50)
-        r64 = _parse_quads(row, i_r64)
-        if rmw is not None or r34 or r50 or r64:
-            idx[(atcf, dt_key)] = IbtracsFixFields(
-                rmw_nm=rmw, r34_quads=r34, r50_quads=r50, r64_quads=r64,
-            )
     if idx:
         _RECENT_CACHE.set("recent", idx)
     return idx

@@ -172,10 +172,18 @@ export interface StaleManifestInfo {
   staleReasons: string[];
 }
 
-export const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
+export function normalizeApiBase(raw: string | undefined): string {
+  return (raw ?? '').trim().replace(/\/+$/, '');
+}
 
-export function apiUrl(path: string): string {
-  return `${API_BASE}${path}`;
+export const API_BASE = normalizeApiBase(import.meta.env.VITE_API_BASE_URL);
+
+export function apiUrl(path: string, base: string = API_BASE): string {
+  const trimmedPath = path.trim();
+  if (/^https?:\/\//i.test(trimmedPath)) return trimmedPath;
+  const cleanBase = normalizeApiBase(base);
+  const normalizedPath = trimmedPath.startsWith('/') ? trimmedPath : `/${trimmedPath}`;
+  return `${cleanBase}${normalizedPath}`;
 }
 
 export function readableError(status: number, text: string): string {
@@ -240,7 +248,7 @@ export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> 
   if (!res) {
     const detail =
       lastErr instanceof TypeError
-        ? `Could not reach backend API (${API_BASE || 'same-origin'} ${url}). The server may be restarting or unreachable.`
+        ? `Could not reach backend API (${target}). The server may be restarting or unreachable.`
         : lastErr instanceof Error
           ? lastErr.message
           : String(lastErr ?? 'Network error');

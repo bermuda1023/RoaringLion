@@ -16,11 +16,13 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
-from app.exposure.ttl_cache import TtlCache
+from app.exposure.ttl_cache import TtlCache, read_bounded
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 FETCH_TIMEOUT_S = 15
-_DOWNLOAD_CACHE: TtlCache[str, bytes] = TtlCache(ttl_s=180, maxsize=64)
+MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
+MAX_CACHE_ITEM_BYTES = 1 * 1024 * 1024
+_DOWNLOAD_CACHE: TtlCache[str, bytes] = TtlCache(ttl_s=180, maxsize=12)
 
 _HOURS_RE = re.compile(r"(\d+)\s*hr\s*Forecast", re.IGNORECASE)
 _WIND_RE = re.compile(r"Maximum Wind:\s*(\d+)\s*knots?", re.IGNORECASE)
@@ -51,8 +53,8 @@ def _download(url: str, *, refresh: bool = False) -> bytes:
             return hit
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-        payload = resp.read()
-    if payload:
+        payload = read_bounded(resp, MAX_DOWNLOAD_BYTES)
+    if payload and len(payload) <= MAX_CACHE_ITEM_BYTES:
         _DOWNLOAD_CACHE.set(url, payload)
     return payload
 

@@ -267,7 +267,7 @@ export function App() {
         )}
         {programmesQ.isError && (
           <div className="error-banner">
-            <strong>Backend API unreachable</strong> ({API_BASE || 'same-origin /api'}):{' '}
+            <strong>Backend API unreachable</strong> ({API_BASE || '/api'}):{' '}
             {String((programmesQ.error as Error)?.message ?? 'Network error')}. If this is deployed on Vercel, host the
             FastAPI + Rust backend via the root <code>Dockerfile</code> (e.g. Render/Railway/Fly.io) and set{' '}
             <code>VITE_API_BASE_URL</code> in Vercel Project Settings, then redeploy.

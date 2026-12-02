@@ -23,9 +23,10 @@ NWM_ATTRIBUTION_URL = "https://water.noaa.gov/about/nwm"
 
 FETCH_TIMEOUT_S = 12
 CACHE_TTL_S = 600.0
-_CACHE_MAX_ENTRIES = 16
+_CACHE_MAX_ENTRIES = 4
 ESRI_TRANSFER_LIMIT = 2000
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_INUNDATION_FEATURES = 500
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_BBOX_DEG2 = 25.0
 DEFAULT_SIMPLIFY_DEG = 0.001
 
@@ -139,8 +140,12 @@ def fetch_inundation(
             raise InundationUnavailable(str(data.get("error")))
 
         raw = data.get("features") or []
-        feats = [c for c in (_clean(f) for f in raw) if c is not None]
-        truncated = bool(data.get("exceededTransferLimit")) or len(raw) >= ESRI_TRANSFER_LIMIT
+        feats = [c for c in (_clean(f) for f in raw[:MAX_INUNDATION_FEATURES]) if c is not None]
+        truncated = (
+            bool(data.get("exceededTransferLimit"))
+            or len(raw) >= ESRI_TRANSFER_LIMIT
+            or len(raw) > MAX_INUNDATION_FEATURES
+        )
         ref = next(
             (
                 f.get("properties", {}).get("reference_time")

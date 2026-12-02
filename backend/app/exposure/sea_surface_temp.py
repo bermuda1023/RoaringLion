@@ -11,7 +11,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from app.exposure.hurricane_impact import county_geo
-from app.exposure.ttl_cache import TtlCache
+from app.exposure.ttl_cache import TtlCache, read_bounded
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 INTENSIFICATION_THRESHOLD_C = 26.5
@@ -19,9 +19,12 @@ INTENSIFICATION_THRESHOLD_C = 26.5
 MUR_BASE = "https://coastwatch.pfeg.noaa.gov/erddap/griddap/jplMURSST41mday.csv"
 MUR_TIMEOUT_S = 15
 LAND_MASK_RADIUS_NM = 25.0
+MAX_MUR_BYTES = 4 * 1024 * 1024
+MAX_MUR_CACHE_BYTES = 1 * 1024 * 1024
+MAX_SST_POINTS = 4000
 
 _MUR_CACHE: TtlCache[tuple[float, float, float, float, str], str] = TtlCache(
-    ttl_s=3600.0, maxsize=16,
+    ttl_s=3600.0, maxsize=4,
 )
 _MUR_TIME_CACHE: TtlCache[str, str] = TtlCache(ttl_s=6 * 3600.0, maxsize=1)
 
@@ -41,7 +44,11 @@ def _mur_stride_for_bbox(span_deg: float) -> int:
         return 10
     if span_deg <= 25:
         return 25
-    return 50
+    if span_deg <= 45:
+        return 50
+    if span_deg <= 80:
+        return 80
+    return 120
 
 
 def latest_mur_time() -> str | None:
@@ -57,7 +64,7 @@ def latest_mur_time() -> str | None:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=MUR_TIMEOUT_S) as r:
-            body = r.read().decode("utf-8", errors="replace")
+            body = read_bounded(r, 64 * 1024).decode("utf-8", errors="replace")
     except Exception:
         return None
     found: str | None = None
@@ -86,10 +93,11 @@ def _mur_csv(west: float, south: float, east: float, north: float, time_iso: str
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=MUR_TIMEOUT_S) as r:
-            body = r.read().decode("utf-8")
+            raw = read_bounded(r, MAX_MUR_BYTES)
+            body = raw.decode("utf-8", errors="replace")
     except Exception:
         return None
-    if body:
+    if body and len(raw) <= MAX_MUR_CACHE_BYTES:
         _MUR_CACHE.set(key, body)
     return body
 
@@ -158,6 +166,8 @@ def sst_field(
                 favorable_for_intensification=t >= INTENSIFICATION_THRESHOLD_C,
             )
         )
+        if len(pts) >= MAX_SST_POINTS:
+            break
     if not pts:
         return [], "unavailable"
     return _drop_us_land(pts), "mur"

@@ -682,7 +682,8 @@ def list_hurricane_tracks(
 
 _LIVE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _LIVE_TTL_S = 300.0
-_LIVE_MAX_ENTRIES = 8
+_LIVE_MAX_ENTRIES = 4
+_LIVE_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 WFIGS_URL = (
     "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"
@@ -831,7 +832,7 @@ def fetch_live_wildfire(
             params["spatialRel"] = "esriSpatialRelIntersects"
         with httpx.Client(timeout=5.0, follow_redirects=True) as client:
             resp = client.get(WFIGS_URL, params=params, headers={"User-Agent": "RoaringLion-ExposureEclipse/1.0"})
-            if resp.status_code == 200:
+            if resp.status_code == 200 and len(resp.content) <= _LIVE_MAX_RESPONSE_BYTES:
                 payload = resp.json()
                 raw_feats = payload.get("features") or []
                 for f in raw_feats[:80]:
@@ -915,7 +916,8 @@ def fetch_live_wildfire(
         },
         "notes": notes,
     }
-    _cache_put(cache_key, result)
+    if live or active_fires_out:
+        _cache_put(cache_key, result)
     return result
 
 
@@ -947,40 +949,42 @@ def fetch_live_flood(
     features: list[dict[str, Any]] = []
     live = False
     try:
+        from app.exposure.weather_alerts import iter_geojson_features, slim_geometry
+
         with httpx.Client(timeout=5.0, follow_redirects=True) as client:
-            resp = client.get(
+            with client.stream(
+                "GET",
                 NWS_ALERTS_URL,
                 params={"status": "actual", "message_type": "alert"},
                 headers={"User-Agent": "RoaringLion-ExposureEclipse/1.0", "Accept": "application/geo+json"},
-            )
-            if resp.status_code == 200:
-                payload = resp.json()
-                for f in (payload.get("features") or []):
-                    props = f.get("properties") or {}
-                    ev = str(props.get("event") or "")
-                    if ev not in FLOOD_EVENTS:
-                        continue
-                    sev = str(props.get("severity") or "Minor")
-                    if SEVERITY_RANK.get(sev, 1) < min_rank:
-                        continue
-                    geom = f.get("geometry")
-                    if not geom:
-                        continue
-                    features.append(
-                        {
-                            "type": "Feature",
-                            "properties": {
-                                "event": ev,
-                                "severity": sev,
-                                "areaDesc": props.get("areaDesc") or "",
-                                "headline": props.get("headline") or ev,
-                            },
-                            "geometry": geom,
-                        }
-                    )
-                    if len(features) >= 120:
-                        break
-                live = True
+            ) as resp:
+                if resp.status_code == 200:
+                    for f in iter_geojson_features(resp.iter_bytes(chunk_size=65_536)):
+                        props = f.get("properties") or {}
+                        ev = str(props.get("event") or "")
+                        if ev not in FLOOD_EVENTS:
+                            continue
+                        sev = str(props.get("severity") or "Minor")
+                        if SEVERITY_RANK.get(sev, 1) < min_rank:
+                            continue
+                        geom = f.get("geometry")
+                        if not geom:
+                            continue
+                        features.append(
+                            {
+                                "type": "Feature",
+                                "properties": {
+                                    "event": ev,
+                                    "severity": sev,
+                                    "areaDesc": props.get("areaDesc") or "",
+                                    "headline": props.get("headline") or ev,
+                                },
+                                "geometry": slim_geometry(geom),
+                            }
+                        )
+                        if len(features) >= 120:
+                            break
+                    live = True
     except Exception:
         notes.append("Live NWS flood alert feed unavailable.")
 
@@ -1011,5 +1015,6 @@ def fetch_live_flood(
         "counts": {"alerts": len(features), "inundation": len(inundation_features)},
         "notes": notes,
     }
-    _cache_put(cache_key, result)
+    if live or inundation_meta["available"]:
+        _cache_put(cache_key, result)
     return result

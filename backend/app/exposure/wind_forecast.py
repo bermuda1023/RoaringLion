@@ -15,16 +15,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import OrderedDict, deque
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from app.exposure.ttl_cache import TtlCache
+from app.exposure.ttl_cache import TtlCache, read_bounded
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 FETCH_TIMEOUT_S = 15
+MAX_OPEN_METEO_BYTES = 4 * 1024 * 1024
 
 MODELS: tuple[tuple[str, str], ...] = (
     ("gfs_seamless", "gfs"),
@@ -53,15 +54,14 @@ def _mps_to_kt(v: float | None) -> float | None:
     return v * 1.94384 if v is not None else None
 
 
-_POINT_CACHE_MAX = 256
-_point_cache: OrderedDict[tuple[float, float, str], dict] = OrderedDict()
+_POINT_CACHE_MAX = 32
+_point_cache: TtlCache[tuple[float, float, str], dict] = TtlCache(ttl_s=600, maxsize=_POINT_CACHE_MAX)
 
 
 def _fetch_open_meteo_hourly(lat: float, lon: float, model_key: str) -> dict | None:
     key = (lat, lon, model_key)
     hit = _point_cache.get(key)
     if hit is not None:
-        _point_cache.move_to_end(key)
         return hit
 
     params = {
@@ -77,13 +77,11 @@ def _fetch_open_meteo_hourly(lat: float, lon: float, model_key: str) -> dict | N
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(read_bounded(resp, MAX_OPEN_METEO_BYTES).decode("utf-8"))
     except Exception:
         return None
 
-    _point_cache[key] = data
-    while len(_point_cache) > _POINT_CACHE_MAX:
-        _point_cache.popitem(last=False)
+    _point_cache.set(key, data)
     return data
 
 
@@ -177,7 +175,7 @@ _DAILY_FIELDS = (
 )
 _DAILY_DAYS = 5
 _DAILY_CACHE: TtlCache[tuple[float, float, str], dict] = TtlCache(
-    ttl_s=30 * 60, maxsize=128,
+    ttl_s=30 * 60, maxsize=32,
 )
 
 
@@ -249,7 +247,7 @@ def _fetch_open_meteo_daily(lat: float, lon: float, model_key: str) -> dict | No
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(read_bounded(resp, MAX_OPEN_METEO_BYTES).decode("utf-8"))
     except Exception:
         return None
     times = ((data or {}).get("daily") or {}).get("time") or []
@@ -357,14 +355,14 @@ _CHUNK_SIZE = 200
 _RETRY_ATTEMPTS = 2
 _RETRY_BACKOFF_S = 0.6
 _FORECAST_HOURS: tuple[int, ...] = (0, 6, 12, 18, 24, 30, 36, 42, 48, 60, 72, 96, 120)
-_MAX_MODEL_CELLS = 250
+_MAX_MODEL_CELLS = 200
 _LOCATION_BUDGET = 500
 _LOCATION_WINDOW_S = 60.0
 _location_events: deque[tuple[float, int]] = deque()
 _location_lock = threading.Lock()
 _GRID_DEADLINE_S = 28.0
-_GRID_CACHE: TtlCache[tuple, ModelWindGrid] = TtlCache(ttl_s=180, maxsize=12)
-_SHEAR_CACHE: TtlCache[tuple, ModelWindGrid] = TtlCache(ttl_s=180, maxsize=12)
+_GRID_CACHE: TtlCache[tuple, ModelWindGrid] = TtlCache(ttl_s=180, maxsize=4)
+_SHEAR_CACHE: TtlCache[tuple, ModelWindGrid] = TtlCache(ttl_s=180, maxsize=4)
 
 
 class OpenMeteoRateLimited(Exception):
@@ -447,8 +445,10 @@ def _extract_bulk_frames(
     return coords, frames_per_hour
 
 
-_BULK_CACHE_MAX = 48
-_bulk_cache: OrderedDict[tuple[str, str, str, str], tuple[dict, ...]] = OrderedDict()
+_BULK_CACHE_MAX = 4
+_bulk_cache: TtlCache[tuple[str, str, str, str], tuple[dict, ...]] = TtlCache(
+    ttl_s=180, maxsize=_BULK_CACHE_MAX,
+)
 
 _SURFACE_HOURLY = "wind_speed_10m,wind_direction_10m"
 _SHEAR_HOURLY = (
@@ -501,7 +501,6 @@ def _fetch_bulk_chunk(
     if not refresh:
         hit = _bulk_cache.get(key)
         if hit is not None:
-            _bulk_cache.move_to_end(key)
             return hit
 
     params = {
@@ -519,7 +518,7 @@ def _fetch_bulk_chunk(
     for attempt in range(_RETRY_ATTEMPTS + 1):
         try:
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(read_bounded(resp, MAX_OPEN_METEO_BYTES).decode("utf-8"))
             payload = data if isinstance(data, list) else [data]
             items = tuple(payload)
             break
@@ -540,9 +539,7 @@ def _fetch_bulk_chunk(
             break
 
     if items and _chunk_has_real_wind(items, fields):
-        _bulk_cache[key] = items
-        while len(_bulk_cache) > _BULK_CACHE_MAX:
-            _bulk_cache.popitem(last=False)
+        _bulk_cache.set(key, items)
     return items
 
 
@@ -871,7 +868,7 @@ def _fetch_outer_cap(grid: list[tuple[float, float]]) -> list[tuple[float, float
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(read_bounded(resp, MAX_OPEN_METEO_BYTES).decode("utf-8"))
         except Exception:
             return
         rows = data if isinstance(data, list) else [data]

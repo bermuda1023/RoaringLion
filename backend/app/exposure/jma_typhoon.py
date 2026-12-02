@@ -14,7 +14,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
-from app.exposure.ttl_cache import TtlCache
+from app.exposure.ttl_cache import TtlCache, read_bounded
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 TARGET_URL = "https://www.jma.go.jp/bosai/typhoon/data/targetTc.json"
@@ -45,7 +45,8 @@ NOTE = (
 )
 
 _LIST_CACHE: TtlCache[str, list["JmaSummary"]] = TtlCache(ttl_s=300, maxsize=1)
-_STORM_CACHE: TtlCache[str, "JmaStorm"] = TtlCache(ttl_s=300, maxsize=8)
+_STORM_CACHE: TtlCache[str, "JmaStorm"] = TtlCache(ttl_s=300, maxsize=4)
+MAX_JMA_BYTES = 2 * 1024 * 1024
 
 
 def is_jma_id(storm_id: str) -> bool:
@@ -129,7 +130,7 @@ def _get_json(url: str):
     )
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-            payload = resp.read()
+            payload = read_bounded(resp, MAX_JMA_BYTES)
     except urllib.error.HTTPError as exc:
         exc.close()
         return None

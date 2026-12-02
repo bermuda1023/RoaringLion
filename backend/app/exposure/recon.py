@@ -440,6 +440,8 @@ def _format_recon_payload(
 
 
 _RECON_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RECON_CACHE_MAX = 4
+_MAX_RECON_BODY_BYTES = 2 * 1024 * 1024
 
 
 def fetch_active_nhc_storms() -> list[dict[str, Any]]:
@@ -488,7 +490,7 @@ def fetch_live_recon(*, include_replay_fallback: bool = True) -> dict[str, Any]:
             for _basin, url in LIVE_HDOB_URLS:
                 try:
                     resp = client.get(url, headers={"User-Agent": USER_AGENT})
-                    if resp.status_code == 200:
+                    if resp.status_code == 200 and len(resp.content) <= _MAX_RECON_BODY_BYTES:
                         for b in _extract_bulletins(resp.text):
                             fixes.extend(parse_hdob_bulletin(b))
                 except Exception:
@@ -496,7 +498,7 @@ def fetch_live_recon(*, include_replay_fallback: bool = True) -> dict[str, Any]:
             for _basin, url in LIVE_VDM_URLS:
                 try:
                     resp = client.get(url, headers={"User-Agent": USER_AGENT})
-                    if resp.status_code == 200:
+                    if resp.status_code == 200 and len(resp.content) <= _MAX_RECON_BODY_BYTES:
                         for b in _extract_bulletins(resp.text):
                             v = parse_vdm_bulletin(b)
                             if v is not None:
@@ -523,5 +525,8 @@ def fetch_live_recon(*, include_replay_fallback: bool = True) -> dict[str, Any]:
         active_storms=active_storms,
         notes=notes,
     )
+    if len(_RECON_CACHE) >= _RECON_CACHE_MAX and cache_key not in _RECON_CACHE:
+        oldest = min(_RECON_CACHE, key=lambda k: _RECON_CACHE[k][0])
+        _RECON_CACHE.pop(oldest, None)
     _RECON_CACHE[cache_key] = (now, result)
     return result

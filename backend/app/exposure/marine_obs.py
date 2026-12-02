@@ -14,11 +14,16 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from functools import lru_cache
+
+from app.exposure.ttl_cache import TtlCache, iter_bounded_lines, read_bounded
 
 NWS_USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 NDBC_LATEST_URL = "https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt"
 FETCH_TIMEOUT_S = 15
+MAX_NDBC_BYTES = 4 * 1024 * 1024
+MAX_NWS_BYTES = 2 * 1024 * 1024
+_NWS_STATE_MAX_PAGES = 4
+_NWS_STATE_CACHE: TtlCache[str, tuple[dict, ...]] = TtlCache(ttl_s=3600.0, maxsize=12)
 
 
 @dataclass(slots=True, frozen=True)
@@ -83,42 +88,41 @@ def _ndbc_all() -> list[BuoyObservation]:
         return hit[1]
 
     req = urllib.request.Request(NDBC_LATEST_URL, headers={"User-Agent": NWS_USER_AGENT})
+    out: list[BuoyObservation] = []
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:
-            text = r.read().decode("utf-8", errors="replace")
+            for line in iter_bounded_lines(r, MAX_NDBC_BYTES):
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) < 21:
+                    continue
+                try:
+                    lat = float(parts[1])
+                    lon = float(parts[2])
+                    yyyy, mm, dd, hh, mn = parts[3:8]
+                    iso = f"{yyyy}-{int(mm):02d}-{int(dd):02d}T{int(hh):02d}:{int(mn):02d}:00Z"
+                except (ValueError, IndexError):
+                    continue
+                out.append(
+                    BuoyObservation(
+                        station_id=parts[0],
+                        lat=lat,
+                        lon=lon,
+                        wind_kt=_mps_to_kt(_parse_ndbc_float(parts[9])),
+                        wind_dir_deg=_parse_ndbc_float(parts[8]),
+                        gust_kt=_mps_to_kt(_parse_ndbc_float(parts[10])),
+                        wave_height_ft=_m_to_ft(_parse_ndbc_float(parts[11])),
+                        pressure_mb=_parse_ndbc_float(parts[15]),
+                        air_temp_f=_c_to_f(_parse_ndbc_float(parts[17])),
+                        water_temp_f=_c_to_f(_parse_ndbc_float(parts[18])),
+                        observed_at=iso,
+                    )
+                )
     except Exception:
         return hit[1] if hit is not None else []
-
-    out: list[BuoyObservation] = []
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) < 21:
-            continue
-        try:
-            lat = float(parts[1])
-            lon = float(parts[2])
-            yyyy, mm, dd, hh, mn = parts[3:8]
-            iso = f"{yyyy}-{int(mm):02d}-{int(dd):02d}T{int(hh):02d}:{int(mn):02d}:00Z"
-        except (ValueError, IndexError):
-            continue
-        out.append(
-            BuoyObservation(
-                station_id=parts[0],
-                lat=lat,
-                lon=lon,
-                wind_kt=_mps_to_kt(_parse_ndbc_float(parts[9])),
-                wind_dir_deg=_parse_ndbc_float(parts[8]),
-                gust_kt=_mps_to_kt(_parse_ndbc_float(parts[10])),
-                wave_height_ft=_m_to_ft(_parse_ndbc_float(parts[11])),
-                pressure_mb=_parse_ndbc_float(parts[15]),
-                air_temp_f=_c_to_f(_parse_ndbc_float(parts[17])),
-                water_temp_f=_c_to_f(_parse_ndbc_float(parts[18])),
-                observed_at=iso,
-            )
-        )
-    _NDBC_CACHE["all"] = (now, out)
+    if out:
+        _NDBC_CACHE["all"] = (now, out)
     return out
 
 
@@ -146,7 +150,7 @@ def _nws_get(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as r:
-            return json.loads(r.read().decode("utf-8"))
+            return json.loads(read_bounded(r, MAX_NWS_BYTES).decode("utf-8"))
     except Exception:
         return None
 
@@ -158,7 +162,7 @@ def _nws_get_absolute(url: str) -> dict | None:
     )
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:
-            return json.loads(r.read().decode("utf-8"))
+            return json.loads(read_bounded(r, MAX_NWS_BYTES).decode("utf-8"))
     except Exception:
         return None
 
@@ -202,11 +206,28 @@ def _states_overlapping_bbox(
     ]
 
 
-@lru_cache(maxsize=32)
+def _compact_station_feature(feature: dict) -> dict | None:
+    geom = feature.get("geometry") or {}
+    coords = geom.get("coordinates") or [None, None]
+    if len(coords) < 2 or coords[0] is None or coords[1] is None:
+        return None
+    props = feature.get("properties") or {}
+    sid = props.get("stationIdentifier") or ""
+    if not sid:
+        return None
+    return {
+        "geometry": {"coordinates": (float(coords[0]), float(coords[1]))},
+        "properties": {"stationIdentifier": str(sid), "name": str(props.get("name") or sid)},
+    }
+
+
 def _nws_stations_for_state(state: str) -> tuple[dict, ...]:
+    hit = _NWS_STATE_CACHE.get(state)
+    if hit is not None:
+        return hit
     stations: list[dict] = []
     next_url: str | None = None
-    for _ in range(12):
+    for _ in range(_NWS_STATE_MAX_PAGES):
         if next_url is None:
             page = _nws_get("/stations", params={"limit": 500, "state": state})
         else:
@@ -214,13 +235,19 @@ def _nws_stations_for_state(state: str) -> tuple[dict, ...]:
         if not page:
             break
         features = page.get("features") or []
-        stations.extend(features)
+        for f in features:
+            compact = _compact_station_feature(f)
+            if compact is not None:
+                stations.append(compact)
         if len(features) < 500:
             break
         next_url = (page.get("pagination") or {}).get("next") or None
         if not next_url:
             break
-    return tuple(stations)
+    out = tuple(stations)
+    if out:
+        _NWS_STATE_CACHE.set(state, out)
+    return out
 
 
 def _nws_stations_in_bbox(
@@ -328,7 +355,7 @@ def land_stations_in_bbox(
     out: list[LandObservation] = []
     if not chosen:
         return out
-    pool = ThreadPoolExecutor(max_workers=12)
+    pool = ThreadPoolExecutor(max_workers=8)
     futures = [
         pool.submit(_fetch_latest_obs, sid, name, lat, lon)
         for sid, name, lat, lon in chosen

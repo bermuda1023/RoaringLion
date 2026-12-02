@@ -26,10 +26,27 @@ r_hurr = client.get("/api/exposure/overlays/hurricanes", params={"minCategory": 
 assert r_hurr.status_code == 200
 assert r_hurr.json()["count"] >= 10
 
-for hazard in ("tornado", "hail"):
+for hazard in ("tornado", "hail", "wildfire"):
     r_haz = client.get(f"/api/exposure/overlays/hazards/{hazard}")
     assert r_haz.status_code == 200
     assert len(r_haz.json()["grid"]) > 100
+
+# Exercise live weather endpoints under provider-down conditions (must return
+# empty layers cleanly without raising or spiking RSS)
+from unittest.mock import patch
+with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+    for path, params in (
+        ("/api/live/wind-model-grid", {"bbox": "-98,18,-72,36", "model": "gfs"}),
+        ("/api/live/wind-shear-grid", {"bbox": "-98,18,-72,36", "model": "ecmwf"}),
+        ("/api/live/buoys", {"bbox": "-98,18,-72,36"}),
+        ("/api/live/sst", {"bbox": "-98,18,-72,36"}),
+        ("/api/live/gtwo", {"basin": "atl"}),
+        ("/api/live/jma-typhoons", {"refresh": "true"}),
+        ("/api/live/storms/AL142024/models", {}),
+        ("/api/live/flood/inundation", {"bbox": "-95.8,29.3,-94.8,30.1"}),
+    ):
+        r_live = client.get(path, params=params)
+        assert r_live.status_code == 200, f"{path} failed: {r_live.status_code}"
 
 r_impact = client.post(
     "/api/exposure/hurricanes/impact",

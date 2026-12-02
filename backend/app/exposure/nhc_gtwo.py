@@ -10,14 +10,15 @@ import urllib.request
 from dataclasses import dataclass
 
 from app.exposure.nhc_gis import _extract_coord_list, _iter_placemarks, _kml_from_kmz
-from app.exposure.ttl_cache import TtlCache
+from app.exposure.ttl_cache import TtlCache, read_bounded
 
 USER_AGENT = "RoaringLion-ExposureEclipse/1.0"
 FETCH_TIMEOUT_S = 15
+MAX_GTWO_BYTES = 4 * 1024 * 1024
 GTWO_URL = "https://www.nhc.noaa.gov/xgtwo/gtwo_{basin}.kmz"
 GTWO_BASINS: tuple[str, ...] = ("atl", "pac", "cpac")
 
-_KML_CACHE: TtlCache[str, bytes] = TtlCache(ttl_s=600, maxsize=8)
+_KML_CACHE: TtlCache[str, bytes] = TtlCache(ttl_s=600, maxsize=4)
 
 _STYLE_BUCKET: dict[str, tuple[str, int]] = {
     "0": ("none", 0), "1": ("low", 20), "2": ("medium", 50), "3": ("high", 80),
@@ -77,7 +78,7 @@ def _download_kml(url: str) -> bytes | None:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-            payload = resp.read()
+            payload = read_bounded(resp, MAX_GTWO_BYTES)
     except Exception:
         return None
     if url.lower().endswith(".kmz"):
