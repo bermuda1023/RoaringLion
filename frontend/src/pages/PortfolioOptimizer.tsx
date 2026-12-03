@@ -64,7 +64,7 @@ import {
   type FrontierPreset,
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
-import { loadRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
+import { DEFAULT_RETRO_CURVES, fetchRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
 import {
   FrontierRetroStackPanel,
   type RetroApplyResponse,
@@ -282,7 +282,7 @@ export function PortfolioOptimizer({
   const [buyAggXl, setBuyAggXl] = useState(true);
   const [buyCatXl, setBuyCatXl] = useState(true);
   const [retroAsOf, setRetroAsOf] = useState('');
-  const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
+  const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(DEFAULT_RETRO_CURVES);
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
   const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
   const [minRetroLayers, setMinRetroLayers] = useState<number | null>(null);
@@ -547,9 +547,9 @@ export function PortfolioOptimizer({
   );
 
   const exploreMut = useMutation({
-    mutationFn: (opts?: { suggestRetroOverride?: boolean }) => {
+    mutationFn: async (opts?: { suggestRetroOverride?: boolean }) => {
       const sig = currentConstraintSig;
-      const curves = loadRetroCurves();
+      const curves = await fetchRetroCurves();
       setRetroCurves(curves);
       const payload = buildPayload({
         suggestRetroOverride: opts?.suggestRetroOverride,
@@ -1062,7 +1062,7 @@ export function PortfolioOptimizer({
                       data-testid="joint-retro-toggle"
                       checked={suggestRetro}
                       onChange={(e) => {
-                        setRetroCurves(loadRetroCurves());
+                        void fetchRetroCurves().then(setRetroCurves).catch(() => undefined);
                         setSuggestRetro(e.target.checked);
                         setAppliedRetroResult(null);
                       }}

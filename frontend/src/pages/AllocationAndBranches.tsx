@@ -1,9 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
 import { fmtMoneyM, fmtPct } from '../utils/format';
-import { loadRetroCurves, saveRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
+import {
+  DEFAULT_RETRO_CURVES,
+  RETRO_BOOK_ID,
+  fetchRetroCurves,
+  saveRetroCurves,
+  type RetroMarketCurves,
+} from '../utils/retroMarketCurve';
 
 export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: number }) {
   const qc = useQueryClient();
@@ -12,11 +18,27 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
   const [branchName, setBranchName] = useState('Cut FL Wind 50%');
   const [farmersShare, setFarmersShare] = useState(0.5);
   const [targetRoc, setTargetRoc] = useState(0.0);
-  const [curves, setCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const curvesKey = ['retro-market-curves', RETRO_BOOK_ID] as const;
+  const curvesQ = useQuery({
+    queryKey: curvesKey,
+    queryFn: () => fetchRetroCurves(RETRO_BOOK_ID),
+  });
+  const curves = curvesQ.data ?? DEFAULT_RETRO_CURVES;
+  const saveSeq = useRef(0);
 
   const updateCurves = (next: RetroMarketCurves) => {
-    setCurves(next);
-    saveRetroCurves(next);
+    const seq = ++saveSeq.current;
+    setSaveError(null);
+    qc.setQueryData(curvesKey, next);
+    void saveRetroCurves(next, RETRO_BOOK_ID).then(
+      (saved) => {
+        if (seq === saveSeq.current) qc.setQueryData(curvesKey, saved);
+      },
+      (err: unknown) => {
+        if (seq === saveSeq.current) setSaveError(err instanceof Error ? err.message : String(err));
+      },
+    );
   };
 
   const allocMut = useMutation({
@@ -91,8 +113,12 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
         </div>
         <p className="deal-sub" style={{ marginTop: 0 }}>
           Two curves, because an aggregate XL and a catastrophe XL are not the same market. Loss on line is expected
-          recovery divided by limit. The optimizer can price a suggested buy off these curves.
+          recovery divided by limit. The optimizer can price a suggested buy off these curves. The chart is saved on
+          this book, so another computer shows the same line.
         </p>
+        {(curvesQ.error || saveError) && (
+          <div className="error-banner">{String((curvesQ.error as Error | null)?.message ?? saveError)}</div>
+        )}
         <div className="grid-2">
           <RetroMarketCurveChart
             title="Aggregate XL"

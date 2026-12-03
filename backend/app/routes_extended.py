@@ -33,6 +33,7 @@ from app.services.pcs_catalog import (
     search_pcs_catalog,
 )
 from app.engine.retro_market import build_hedge_package, rank_unl_hedge_ideas
+from app.services.retro_curves import BookRetroCurves, BookRetroCurvesWrite, load_book_retro_curves, save_book_retro_curves
 from app.engine.optimizer import (
     FrontierExplorerResponse,
     FrontierPoint,
@@ -547,6 +548,24 @@ def create_extended_router(
             branch=br,
             lineage=lineage,
         )
+
+    @router.get("/api/books/{book_id}/retro-market-curves", response_model=BookRetroCurves)
+    def get_book_retro_curves(book_id: str) -> BookRetroCurves:
+        """The book's saved rate-on-line chart. Missing books start from the default curve."""
+        if not book_id.strip():
+            raise HTTPException(status_code=404, detail="Book not found")
+        return load_book_retro_curves(book_id.strip())
+
+    @router.put("/api/books/{book_id}/retro-market-curves", response_model=BookRetroCurves)
+    def put_book_retro_curves(book_id: str, body: BookRetroCurvesWrite) -> BookRetroCurves:
+        """Save the chart on the book. This does not bind or change any live programme.
+
+        Creating retro contracts still requires POST /api/optimizer/retro-apply with
+        confirmed=true. Binding a programme still requires POST /api/programmes/{id}/bind.
+        """
+        if not book_id.strip():
+            raise HTTPException(status_code=404, detail="Book not found")
+        return save_book_retro_curves(book_id.strip(), body)
 
     @router.get("/api/scenarios", response_model=list[ScenarioOut])
     def list_scenarios() -> list[ScenarioOut]:
