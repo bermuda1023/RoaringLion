@@ -549,8 +549,9 @@ export function PortfolioOptimizer({
   const exploreMut = useMutation({
     mutationFn: async (opts?: { suggestRetroOverride?: boolean }) => {
       const sig = currentConstraintSig;
-      const curves = await fetchRetroCurves();
-      setRetroCurves(curves);
+      const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
+      const curves = useRetro ? await fetchRetroCurves() : undefined;
+      if (curves) setRetroCurves(curves);
       const payload = buildPayload({
         suggestRetroOverride: opts?.suggestRetroOverride,
         curvesOverride: curves,
@@ -1055,8 +1056,9 @@ export function PortfolioOptimizer({
                       data-testid="joint-retro-toggle"
                       checked={suggestRetro}
                       onChange={(e) => {
-                        void fetchRetroCurves().then(setRetroCurves).catch(() => undefined);
-                        setSuggestRetro(e.target.checked);
+                        const on = e.target.checked;
+                        if (on) void fetchRetroCurves().then(setRetroCurves).catch(() => undefined);
+                        setSuggestRetro(on);
                         setAppliedRetroResult(null);
                       }}
                     />

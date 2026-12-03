@@ -4,7 +4,6 @@ import { fetchJson, postJson } from '../api/client';
 import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
 import { fmtMoneyM, fmtPct } from '../utils/format';
 import {
-  DEFAULT_RETRO_CURVES,
   RETRO_BOOK_ID,
   fetchRetroCurves,
   saveRetroCurves,
@@ -24,10 +23,11 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
     queryKey: curvesKey,
     queryFn: () => fetchRetroCurves(RETRO_BOOK_ID),
   });
-  const curves = curvesQ.data ?? DEFAULT_RETRO_CURVES;
+  const curves = curvesQ.data;
   const saveSeq = useRef(0);
 
   const updateCurves = (next: RetroMarketCurves) => {
+    if (!curvesQ.data) return;
     const seq = ++saveSeq.current;
     setSaveError(null);
     qc.setQueryData(curvesKey, next);
@@ -119,18 +119,22 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
         {(curvesQ.error || saveError) && (
           <div className="error-banner">{String((curvesQ.error as Error | null)?.message ?? saveError)}</div>
         )}
-        <div className="grid-2">
-          <RetroMarketCurveChart
-            title="Aggregate XL"
-            points={curves.aggregate}
-            onChange={(aggregate) => updateCurves({ ...curves, aggregate })}
-          />
-          <RetroMarketCurveChart
-            title="Catastrophe XL"
-            points={curves.occurrence}
-            onChange={(occurrence) => updateCurves({ ...curves, occurrence })}
-          />
-        </div>
+        {curves ? (
+          <div className="grid-2">
+            <RetroMarketCurveChart
+              title="Aggregate XL"
+              points={curves.aggregate}
+              onChange={(aggregate) => updateCurves({ ...curves, aggregate })}
+            />
+            <RetroMarketCurveChart
+              title="Catastrophe XL"
+              points={curves.occurrence}
+              onChange={(occurrence) => updateCurves({ ...curves, occurrence })}
+            />
+          </div>
+        ) : (
+          curvesQ.isPending && <p className="deal-sub">Loading the chart saved on this book.</p>
+        )}
       </div>
 
       <div className="card">

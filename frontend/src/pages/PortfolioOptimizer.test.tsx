@@ -668,6 +668,22 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(freed.lockInForceHedges).toBe(false);
   });
 
+  it('still runs the frontier when the saved chart cannot be read and retro is off', async () => {
+    await screen.findAllByText('Farmers Group');
+    const retroReadsBefore = fetchMock.mock.calls.filter(([url]) => String(url) === retroCurvesUrl()).length;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url) === retroCurvesUrl()) throw new Error('chart unavailable');
+      return candidatesPage(url) as never;
+    });
+    const before = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length;
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() =>
+      expect(postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length).toBe(before + 1),
+    );
+    expect(fetchMock.mock.calls.filter(([url]) => String(url) === retroCurvesUrl()).length).toBe(retroReadsBefore);
+    expect(screen.queryByText('chart unavailable')).toBeNull();
+  });
+
   it('shows the server\'s reason when a run is rejected', async () => {
     await openConfig();
     postMock.mockRejectedValueOnce(new Error('No programmes match the selected deal statuses, so there is no portfolio to optimize'));
