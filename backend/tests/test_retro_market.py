@@ -773,6 +773,57 @@ def test_frontier_resolve_keeps_the_layer_cap_on_every_point(monkeypatch):
         assert len(bought) <= 12
 
 
+def test_repriced_frontier_point_still_maximises_profit_under_another_objective(monkeypatch):
+    """A re-solve keeps max expected profit at the point's cap, and still keeps the layer cap."""
+    import app.engine.optimizer as opt
+
+    real_build = opt._build_highs_model
+    real_reprice = opt.reprice_market_retro
+    state = {"loop": False}
+    built: list[tuple[str, int | None]] = []
+
+    def reprice(*args, **kwargs):
+        state["loop"] = True
+        return real_reprice(*args, **kwargs)
+
+    def build(*, req, **kwargs):
+        handle = real_build(req=req, **kwargs)
+        if state["loop"]:
+            built.append((req.objective, req.max_retro_layers))
+        return handle
+
+    monkeypatch.setattr(opt, "reprice_market_retro", reprice)
+    monkeypatch.setattr(opt, "_build_highs_model", build)
+    response = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            "mode": "CURRENT",
+            "granularity": "LAYER",
+            "objective": "MIN_TVAR_250",
+            "totalCapital": 400.0,
+            "maxTvar100M": 300.0,
+            "maxTvar250M": 360.0,
+            "includeRetroIlwCandidate": False,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _curve(2.0),
+            "maxRetroLayers": 2,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert built, "no frontier point was re-solved after repricing"
+    assert all(objective == "MAX_EXPECTED_PROFIT" and cap == 2 for objective, cap in built), built
+    body = response.json()
+    for pt in body["frontier"]:
+        if pt["status"] not in ("Optimal", "Feasible"):
+            continue
+        bought = [
+            layer
+            for layer in pt["layers"]
+            if str(layer["layerKey"]).startswith("retro-mkt-") and layer["optimalShare"] > 1e-3
+        ]
+        assert len(bought) <= 2
+
+
 def test_retro_apply_rolls_back_when_a_later_layer_fails(monkeypatch):
     from app.services.contracts import ContractStore
 

@@ -3557,8 +3557,8 @@ def explore_efficient_frontier(
 
     # Always trace the Pareto frontier with MAX_EXPECTED_PROFIT at each TVaR budget so every point
     # is genuinely Pareto-efficient, regardless of which primary objective selects the recommended point.
-    # Layer-count caps are on/off integers. Keep them off the frontier sweep so those solves stay linear,
-    # and enforce the count once on the recommended point below.
+    # Layer-count caps are on/off integers. Keep them off the frontier sweep so those solves stay linear.
+    # A later re-solve puts the caps back, and still maximises expected profit at that point's cap.
     sweep_req = layer_req.model_copy(
         update={"objective": "MAX_EXPECTED_PROFIT", "min_retro_layers": None, "max_retro_layers": None}
     )
@@ -3732,13 +3732,19 @@ def explore_efficient_frontier(
                 bought_cnt < min_rl or (max_rl is not None and bought_cnt > max_rl)
             )
             # Any price or recovery change versus the sweep is re-solved, including Cat XL inuring into Agg XL.
-            # The re-solve keeps the user's layer caps. The sweep request drops them.
+            # Keep the sweep objective so every point still maximises profit at its cap, and put the layer caps back.
             if retro_market_idxs and (differs or violates_count):
                 del handle
                 if idx == budget_idx:
                     tail_idx = _select_tail_scenarios(mat)
                 tail_mat = mat[:, tail_idx]
-                handle = _build_highs_model(req=layer_req, items=items, mat=mat, tail_mat=tail_mat)
+                resolve_req = sweep_req.model_copy(
+                    update={
+                        "min_retro_layers": layer_req.min_retro_layers,
+                        "max_retro_layers": layer_req.max_retro_layers,
+                    }
+                )
+                handle = _build_highs_model(req=resolve_req, items=items, mat=mat, tail_mat=tail_mat)
                 cap = float(pt.target_tvar_250_m)
                 solver_name, status_str, opt_w, diags = _solve_handle(
                     handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
