@@ -1,5 +1,6 @@
 import type { FrontierExplorerPoint, PortfolioMetricsSnapshot } from '../components/OptimizerCharts';
 import { fmtMoneyM, fmtNum, fmtPct } from './format';
+import { returnOnCollateralPct } from './optimizerObjectives';
 
 export type XAxisKey =
   | 'tvar250M'
@@ -199,6 +200,45 @@ export function findPeakReturnRiskPoint(
       return b.metrics.expectedProfitM - a.metrics.expectedProfitM;
     }
     return getRatioValue(b.metrics, ratioKey) - getRatioValue(a.metrics, ratioKey);
+  });
+  return nearPeak[0] ?? null;
+}
+
+/**
+ * Expected underwriting profit as a percent of trust collateral.
+ * Uses the snapshot's return when the solver sent it, otherwise profit ÷ deployed collateral.
+ * Deployed collateral for an assumed deal is max(0, limit − premium) × line.
+ */
+export function collateralReturnPct(
+  m: Pick<PortfolioMetricsSnapshot, 'returnOnCollateralPct' | 'expectedProfitM' | 'deployedCollateralM'>,
+): number {
+  if (typeof m.returnOnCollateralPct === 'number' && Number.isFinite(m.returnOnCollateralPct)) {
+    return m.returnOnCollateralPct;
+  }
+  return returnOnCollateralPct(m.expectedProfitM, m.deployedCollateralM);
+}
+
+/**
+ * Feasible frontier point with the highest return on trust collateral.
+ * Near-ties (within `tieTol` percentage points) break toward higher expected profit.
+ */
+export function findPeakReturnOnCollateralPoint(
+  frontier: FrontierExplorerPoint[],
+  tieTol = 1e-3,
+): FrontierExplorerPoint | null {
+  const feasible = frontier.filter((p) => p.status === 'Optimal' || p.status === 'Feasible');
+  if (!feasible.length) return null;
+  let maxPct = -Infinity;
+  for (const p of feasible) {
+    const r = collateralReturnPct(p.metrics);
+    if (r > maxPct) maxPct = r;
+  }
+  const nearPeak = feasible.filter((p) => collateralReturnPct(p.metrics) >= maxPct - tieTol);
+  nearPeak.sort((a, b) => {
+    if (b.metrics.expectedProfitM !== a.metrics.expectedProfitM) {
+      return b.metrics.expectedProfitM - a.metrics.expectedProfitM;
+    }
+    return collateralReturnPct(b.metrics) - collateralReturnPct(a.metrics);
   });
   return nearPeak[0] ?? null;
 }

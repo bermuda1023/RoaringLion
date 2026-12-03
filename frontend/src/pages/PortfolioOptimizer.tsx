@@ -56,7 +56,9 @@ import {
   Y_AXIS_OPTIONS,
   activeRiskHorizon,
   canShowTangent,
+  collateralReturnPct,
   detectActivePreset,
+  findPeakReturnOnCollateralPoint,
   findPeakReturnRiskPoint,
   formatRatioDual,
   formatRatioHeadline,
@@ -570,8 +572,13 @@ export function PortfolioOptimizer({
     },
     onSuccess: ({ res, sig }) => {
       setLastSolvedConstraintSig(sig);
-      setSelectedIdx(res.recommendedIndex);
       setForkedBranchMsg(null);
+      if (objective === 'MAX_RETURN_ON_COLLATERAL') {
+        const peak = findPeakReturnOnCollateralPoint(res.frontier);
+        setSelectedIdx(peak ? peak.pointIndex : res.recommendedIndex);
+      } else {
+        setSelectedIdx(res.recommendedIndex);
+      }
       if (objective === 'MAX_RETURN_ON_TVAR_250') {
         setYKey('returnToTvar250');
         setXKey('tvar250M');
@@ -622,10 +629,16 @@ export function PortfolioOptimizer({
 
   const horizon = useMemo(() => activeRiskHorizon(xKey, yKey), [xKey, yKey]);
   const activePreset = useMemo(() => detectActivePreset(xKey, yKey), [xKey, yKey]);
-  const peakPoint = useMemo(
+  const collateralObjective = objective === 'MAX_RETURN_ON_COLLATERAL';
+  const collateralPeak = useMemo(
+    () => (data ? findPeakReturnOnCollateralPoint(data.frontier) : null),
+    [data],
+  );
+  const ratioPeak = useMemo(
     () => (data ? findPeakReturnRiskPoint(data.frontier, horizon.ratioKey) : null),
     [data, horizon.ratioKey],
   );
+  const peakPoint = collateralObjective ? collateralPeak : ratioPeak;
   const peakByRatio = useMemo(() => {
     if (!data) return null;
     return {
@@ -1773,10 +1786,24 @@ export function PortfolioOptimizer({
                         type="button"
                         className={`btn btn-peak ${isAtPeak ? 'at-peak' : ''}`}
                         onClick={() => setSelectedIdx(peakPoint.pointIndex)}
-                        title={`Jump to the constrained frontier point maximizing ${horizon.label}`}
+                        title={
+                          collateralObjective
+                            ? 'Jump to the frontier point with the highest expected return on trust collateral'
+                            : `Jump to the constrained frontier point maximizing ${horizon.label}`
+                        }
                       >
-                        {isAtPeak ? '★ At Peak' : '★ Jump to Peak'} {horizon.shortLabel} (#{peakPoint.pointIndex + 1} ·{' '}
-                        {formatRatioHeadline(getRatioValue(peakPoint.metrics, horizon.ratioKey), horizon.isMultiple)})
+                        {isAtPeak ? '★ At Peak' : '★ Jump to Peak'}{' '}
+                        {collateralObjective ? (
+                          <>
+                            On collateral (#{peakPoint.pointIndex + 1} ·{' '}
+                            {fmtPct(collateralReturnPct(peakPoint.metrics), 2)})
+                          </>
+                        ) : (
+                          <>
+                            {horizon.shortLabel} (#{peakPoint.pointIndex + 1} ·{' '}
+                            {formatRatioHeadline(getRatioValue(peakPoint.metrics, horizon.ratioKey), horizon.isMultiple)})
+                          </>
+                        )}
                       </button>
                     )}
                     <button
@@ -1825,18 +1852,26 @@ export function PortfolioOptimizer({
 
                 {/* Top KPI Strip (compact single row on desktop) */}
                 <div className="grid-kpi">
-                  <div className="kpi">
-                    <div className="kpi-label">Expected Return</div>
+                  <div
+                    className={`kpi${collateralObjective ? ' kpi-highlight' : ''}`}
+                    data-testid="expected-return-kpi"
+                  >
+                    <div className="kpi-label-row">
+                      <span className="kpi-label">Expected Return</span>
+                      {collateralObjective && collateralPeak?.pointIndex === activePoint.pointIndex && (
+                        <span className="kpi-peak-tag">Peak</span>
+                      )}
+                    </div>
                     <div className="kpi-val" style={{ color: 'var(--positive)' }}>
                       {fmtMoneyM(activePoint.metrics.expectedProfitM, 2)}
                     </div>
                     <div className="kpi-sub">
-                      On collateral{' '}
-                      {fmtPct(
-                        activePoint.metrics.returnOnCollateralPct ??
-                          returnOnCollateralPct(activePoint.metrics.expectedProfitM, activePoint.metrics.deployedCollateralM),
-                        2,
-                      )}
+                      <span
+                        data-testid="on-collateral-return"
+                        style={collateralObjective ? { color: 'var(--positive)', fontWeight: 700 } : undefined}
+                      >
+                        On collateral {fmtPct(collateralReturnPct(activePoint.metrics), 2)}
+                      </span>
                       {' · '}
                       On fund {fmtPct(activePoint.metrics.meanRocPct, 2)}
                     </div>
@@ -1851,12 +1886,14 @@ export function PortfolioOptimizer({
                     </div>
                   </div>
                   <div
-                    className={`kpi ${horizon.ratioKey === 'returnToTvar100' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToTvar100' ? 'kpi-highlight' : ''}`}
                     title={`Return / TVaR 1-in-100: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar100'))}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / TVaR 100</span>
-                      {peakByRatio?.returnToTvar100 === activePoint.pointIndex && <span className="kpi-peak-tag">Peak</span>}
+                      {!collateralObjective && peakByRatio?.returnToTvar100 === activePoint.pointIndex && (
+                        <span className="kpi-peak-tag">Peak</span>
+                      )}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar100'))}
@@ -1864,25 +1901,29 @@ export function PortfolioOptimizer({
                     <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}×</div>
                   </div>
                   <div
-                    className={`kpi ${horizon.ratioKey === 'returnToTvar250' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToTvar250' ? 'kpi-highlight' : ''}`}
                     title={`Return / TVaR 1-in-250: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar250'))}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / TVaR 250</span>
-                      {peakByRatio?.returnToTvar250 === activePoint.pointIndex && <span className="kpi-peak-tag">Peak</span>}
+                      {!collateralObjective && peakByRatio?.returnToTvar250 === activePoint.pointIndex && (
+                        <span className="kpi-peak-tag">Peak</span>
+                      )}
                     </div>
-                    <div className="kpi-val" style={{ color: 'var(--positive)' }}>
+                    <div className="kpi-val" style={collateralObjective ? undefined : { color: 'var(--positive)' }}>
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar250'))}
                     </div>
                     <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}×</div>
                   </div>
                   <div
-                    className={`kpi ${horizon.ratioKey === 'returnToTvar1000' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToTvar1000' ? 'kpi-highlight' : ''}`}
                     title={`Return / TVaR 1-in-1000: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / TVaR 1000</span>
-                      {peakByRatio?.returnToTvar1000 === activePoint.pointIndex && <span className="kpi-peak-tag">Peak</span>}
+                      {!collateralObjective && peakByRatio?.returnToTvar1000 === activePoint.pointIndex && (
+                        <span className="kpi-peak-tag">Peak</span>
+                      )}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}
@@ -1890,12 +1931,14 @@ export function PortfolioOptimizer({
                     <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}×</div>
                   </div>
                   <div
-                    className={`kpi ${horizon.ratioKey === 'returnToStdDev' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToStdDev' ? 'kpi-highlight' : ''}`}
                     title={`Return / Loss Std Dev · EL / Capital ${fmtRatioPct(activePoint.metrics.elCapitalRatio, 1)}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / Std Dev</span>
-                      {peakByRatio?.returnToStdDev === activePoint.pointIndex && <span className="kpi-peak-tag">Peak</span>}
+                      {!collateralObjective && peakByRatio?.returnToStdDev === activePoint.pointIndex && (
+                        <span className="kpi-peak-tag">Peak</span>
+                      )}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToStdDev'), true)}
@@ -1990,6 +2033,8 @@ export function PortfolioOptimizer({
                       yKey={yKey}
                       showTangent={showTangent}
                       onSelectPoint={setSelectedIdx}
+                      markedPeak={collateralObjective ? collateralPeak : undefined}
+                      markedPeakLabel={collateralObjective ? 'On collateral' : undefined}
                     />
                   </div>
 
@@ -2051,12 +2096,8 @@ export function PortfolioOptimizer({
                           { label: 'Return on fund capital (%)', a: data.initialPortfolio.meanRocPct, b: activePoint.metrics.meanRocPct, goodUp: true, fmt: 'pct' as const },
                           {
                             label: 'Return on trust collateral (%)',
-                            a:
-                              data.initialPortfolio.returnOnCollateralPct ??
-                              returnOnCollateralPct(data.initialPortfolio.expectedProfitM, data.initialPortfolio.deployedCollateralM),
-                            b:
-                              activePoint.metrics.returnOnCollateralPct ??
-                              returnOnCollateralPct(activePoint.metrics.expectedProfitM, activePoint.metrics.deployedCollateralM),
+                            a: collateralReturnPct(data.initialPortfolio),
+                            b: collateralReturnPct(activePoint.metrics),
                             goodUp: true,
                             fmt: 'pct' as const,
                           },
