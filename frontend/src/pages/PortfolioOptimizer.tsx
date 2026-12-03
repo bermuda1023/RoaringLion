@@ -9,6 +9,7 @@ import {
   type LayerBoundState,
 } from '../components/OptimizerCandidatesTable';
 import { OptimizerStatusFilter } from '../components/OptimizerStatusFilter';
+import { OptimizerMethodology } from '../components/OptimizerMethodology';
 import { OptimizerStabilityPanel } from '../components/OptimizerStabilityPanel';
 import {
   PROGRAMME_STATUSES,
@@ -157,7 +158,7 @@ function sentTvarCapIndex(constraints: DynamicConstraint[], idx: number): number
   return constraints.slice(0, idx + 1).filter((c) => c.kind === 'TVAR' && !isPortfolioTvarRow(c)).length - 1;
 }
 
-type SubTab = 'results' | 'config' | 'portfolio';
+type SubTab = 'results' | 'config' | 'portfolio' | 'method';
 
 const REGION_PERILS = ['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-CA-EQ', 'JP-KANTO-EQ', 'EU-DE-WS'];
 
@@ -858,6 +859,13 @@ export function PortfolioOptimizer({
               onClick={() => setSubTab('portfolio')}
             >
               3. Portfolio Dashboard
+            </button>
+            <button
+              type="button"
+              className={`tab ${subTab === 'method' ? 'active' : ''}`}
+              onClick={() => setSubTab('method')}
+            >
+              4. Methodology
             </button>
             <button
               className="btn"
@@ -2323,6 +2331,8 @@ export function PortfolioOptimizer({
             </div>
           </>
         )}
+
+        {subTab === 'method' && <OptimizerMethodology />}
       </div>
     </>
   );

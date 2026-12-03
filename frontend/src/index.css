@@ -936,6 +936,50 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
   line-height: 1.45;
   color: var(--text);
 }
+.method-note {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 100%;
+}
+.method-note h2,
+.method-note h3 {
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-strong);
+  margin: 0 0 8px;
+}
+.method-note h2 { font-size: var(--fs-heading); }
+.method-note h3 {
+  font-size: var(--text-body);
+  margin-top: 12px;
+}
+.method-note p,
+.method-note li {
+  font-size: var(--text-body);
+  line-height: 1.55;
+  color: var(--text);
+  max-width: 72ch;
+}
+.method-note p { margin: 0 0 8px; }
+.method-note p:last-child,
+.method-note ul:last-child,
+.method-note ol:last-child { margin-bottom: 0; }
+.method-note ul,
+.method-note ol {
+  margin: 0 0 8px;
+  padding-left: 1.25em;
+}
+.method-note li { margin-bottom: 6px; }
+.method-note li:last-child { margin-bottom: 0; }
+.method-note .table-wrap { margin: 4px 0 12px; overflow-x: visible; }
+.method-note .method-table { table-layout: fixed; width: 100%; white-space: normal; }
+.method-note .method-table th,
+.method-note .method-table td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
 .baseline-chip {
   display: inline-flex;
   flex-wrap: wrap;
