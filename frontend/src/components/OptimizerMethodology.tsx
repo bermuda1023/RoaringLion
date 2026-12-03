@@ -1,0 +1,411 @@
+/**
+ * Sign-off note for the Frontier Explorer. The text describes the solver,
+ * the sweep, and the retro pricing that already run. It does not compute
+ * a price, a line, or a metric, and it does not store anything.
+ */
+export function OptimizerMethodology() {
+  return (
+    <div className="method-note" data-testid="optimizer-methodology">
+      <section className="panel">
+        <h2>What this note is</h2>
+        <p>
+          This is the method the Frontier Explorer runs, written so it can be read and signed off.
+          Opening this tab does not change a price, a line, a constraint, or a metric. Inwards
+          premium, expected reinstatement premium, and expected loss stay the 1× figures the pricing
+          rollup already produced. The solver only chooses a line on each layer and multiplies those
+          figures by that line.
+        </p>
+        <p>
+          Market retro is priced by the retro routine already in the optimizer: the saved
+          rate-on-line curve, occurrence recovery for Cat XL, and annual recovery for Agg XL. This
+          note does not add a charge, a reinstatement, or a curve. Where a figure on the results
+          is only a display of a metric the point already has, the last section says so.
+        </p>
+      </section>
+
+      <section className="panel">
+        <h2>What a frontier point is</h2>
+        <p>
+          A frontier point is one portfolio. It is a line, as a share of 100%, on every layer in the
+          book, together with any market retro covers bought on that point. The book is the layers
+          in the deal statuses selected on the config tab. The view of risk, adjusted or unadjusted,
+          is the loss view the pricing rollup already used for those layers.
+        </p>
+        <p>
+          The point is the portfolio that maximizes expected underwriting profit at one tail budget.
+          The budget is a cap on 1-in-250 TVaR. For that solve the same number is also the cap on
+          1-in-100 TVaR, so the curve is not bent by the shorter tail. The point keeps the budget,
+          the HiGHS status, the solver name, the portfolio metrics, the layer lines, the constraint
+          diagnostics, and, when joint retro is on, the retro stack.
+        </p>
+        <p>
+          Expected underwriting profit on an assumed layer is premium plus expected reinstatement
+          premium, minus expected loss, at a 100% line, times the chosen line. On a hedge it is
+          expected recovery minus the premium, including reinstatement premium where that hedge has
+          one. Assumed losses enter the trial matrix as positive. Hedge recoveries enter as negative,
+          so the portfolio loss for a year is the net loss.
+        </p>
+      </section>
+
+      <section className="panel">
+        <h2>How the sweep works</h2>
+        <p>
+          Every budget on the curve is solved by maximizing expected underwriting profit. The
+          dropdown chooses which point is recommended. For the two ratio objectives it also replaces
+          one budget with the exact ratio portfolio. For max expected return it can move one other
+          budget onto the tail of a 1-in-250 ratio solve, and that budget is then solved for profit
+          again. The lines from that ratio solve are not copied onto the curve.
+        </p>
+        <ol>
+          <li>
+            The layer economics and the trial-loss matrix are built once, from the pricing rollup.
+            Market retro covers, if requested, are added to that same matrix.
+          </li>
+          <li>
+            A probe maximizes profit with the 1-in-100 and 1-in-250 caps relaxed to the larger of
+            1.35 times the 1-in-250 cap on the screen and 1.45 times the current book’s 1-in-250
+            TVaR. When that portfolio’s 1-in-250 TVaR is above $5m, the top of the curve is the
+            lower of that TVaR and the relaxed cap. Otherwise the relaxed cap is the top. The grid
+            then does not stack duplicate points on a flat plateau. If the probe does not solve,
+            the relaxed cap is the top as well.
+          </li>
+          <li>
+            The slider sets how many budgets are placed, from 6 to 18. The screen opens at 12. They
+            are spaced evenly from a low budget up to that top. The low budget is 35% of the smaller
+            of the screen’s 1-in-250 cap, the current book’s 1-in-250 TVaR, and the probed top, and
+            it is not set below $15m. If that low budget is within $1m of the top, it is reset to
+            35% of the top and not below $5m, and the top is kept at least $5m above it. The
+            screen’s own 1-in-250 cap is then pinned onto the nearest budget. If that cap sits above
+            the probed top, it replaces the top budget.
+          </li>
+          <li>
+            One further solve follows the dropdown. For max expected return, the engine also solves
+            profit divided by 1-in-250 TVaR with the tail caps relaxed to the probe. If that
+            portfolio’s 1-in-250 TVaR is at or below the top of the curve, the nearest budget other
+            than the pinned cap is moved onto that TVaR, and the curve is solved again there. The
+            exact lines from that ratio solve are not copied onto the curve. For best return per unit of tail, and for
+            return on trust collateral, the fractional programme is solved under the caps on the
+            screen, including a layer-count cap if one is set, and that exact portfolio replaces the
+            nearest budget other than the pinned cap.
+          </li>
+          <li>
+            Every other budget is a fresh maximization of expected underwriting profit. Both the
+            1-in-100 cap and the 1-in-250 cap are set to that budget. A tail cap the user added for
+            a region, or for a return period other than 100 and 250, stays as written. So do fund
+            capital, layer bounds, and the other rows in Dynamic Portfolio Constraints.
+          </li>
+          <li>
+            The TVaR printed on the point is the full-catalogue TVaR, not the reduced tail the
+            solver used internally. It is the mean of the heaviest years, taking round(N ÷ return
+            period) of them and at least one. If a profit-sweep point’s full-catalogue 1-in-250
+            TVaR is above its budget by more than 2% plus $0.35m, the missing heavy years are added
+            and those points are solved once more.
+          </li>
+        </ol>
+        <p>
+          The recommended point depends on the dropdown. A point counts as inside the caps when its
+          full-catalogue 1-in-100 TVaR and 1-in-250 TVaR are each at or under 1.02 times that cap
+          plus $0.5m. Points far below the cap stay inside. If no feasible point is inside, the
+          choice uses every feasible point. Max expected return uses the point on the pinned
+          1-in-250 budget when that solve is optimal or feasible. Otherwise it uses the highest
+          profit per unit of 1-in-250 TVaR in that set. Best return per unit of tail uses the
+          highest profit per unit of the tail the menu has selected, 1-in-100, 1-in-250, or
+          1-in-1000, in that same set. A tie within 0.001 keeps the larger profit. Return on trust
+          collateral points at the slot from step 4, even when its tail is outside the caps. Joint
+          retro can reprice that slot and solve it again as a profit maximization at the same
+          budget. The recommendation still points at the slot, now holding the replaced portfolio.
+          If the slot was not placed, the recommendation is the highest collateral return in the
+          set, with the same tie rule.
+        </p>
+        <p>
+          If a hard conflict makes the model infeasible before any solve, every point is marked
+          infeasible and shows the current book. No frontier is invented in its place.
+        </p>
+      </section>
+
+      <section className="panel">
+        <h2>HiGHS, and when the model becomes a MILP</h2>
+        <p>
+          Each solve is a HiGHS programme. The decision on a layer is its line. A line sits between
+          a lower and an upper bound, and those bounds sit inside 0 to 1. The profit objective
+          enters HiGHS with the sign flipped, because HiGHS minimizes: maximizing profit is
+          minimizing minus profit.
+        </p>
+        <p>
+          The tail caps inside the programme are Rockafellar–Uryasev CVaR on a reduced year set of
+          at most 3,600 years. The reduced set keeps each layer’s own heavy years, the heaviest
+          years of the sum of positive losses, and the heaviest years after each layer is scaled by
+          its own maximum, so a small peril is not dropped just because the gross sum is dominated
+          by a large one. For a tail probability p the cap is written
+        </p>
+        <p>
+          α + (1 ÷ (p × N)) × Σ z<sub>s</sub> ≤ budget, with z<sub>s</sub> ≥ loss of year s − α and
+          z<sub>s</sub> ≥ 0.
+        </p>
+        <p>
+          N is the full catalogue length. A year left out of the reduced set contributes nothing to
+          that sum. p is 0.01 for 1-in-100, 0.004 for 1-in-250, and 0.001 for 1-in-1000. The
+          1-in-1000 variables are built when the dropdown is best return per unit of the 1-in-1000
+          tail. After the solve, the TVaR on the point is recomputed on every year. The ratio solve
+          and the collateral solve, not the profit sweep, rebuild that reduced set when the
+          full-catalogue 1-in-100 or 1-in-250 TVaR exceeds its cap by more than 1.5% plus $0.25m.
+          They do this for up to two further rounds. A ratio solve can also add years when the tail
+          it is dividing by is missing from the reduced set, even if those two caps hold. The profit
+          sweep uses the separate 2% plus $0.35m check above, and it rebuilds once.
+        </p>
+        <p>
+          The programme stays linear while every decision is a line between two bounds. Two integer
+          paths turn it into a mixed-integer programme. The solver name on the point then says
+          HiGHS MILP.
+        </p>
+        <ul>
+          <li>
+            <strong>Minimum line.</strong> The field Min Line Share % (MILP &gt; 0) does this when
+            it is above zero. Each inwards layer that is not locked, is allowed to be zero, and
+            whose upper bound is at least that minimum gets a 0/1 variable. Its line is then either
+            0 or at least the minimum, and still at most its upper bound. A hedge does not get this
+            variable. A layer that already has a positive lower bound does not get one either: it
+            cannot be switched off.
+          </li>
+          <li>
+            <strong>Layer-count cap.</strong> If joint retro is on and a minimum or a maximum number
+            of retro layers is filled in, each market cover gets a 0/1 variable. The line cannot
+            exceed that variable. When the minimum is at least one, a cover that is counted must
+            also take at least a 5% line. The sum of the variables has to lie between the minimum
+            and the maximum. The profit sweep leaves these integers off, so that part of the curve
+            stays linear unless a minimum line is also set. The exact ratio or collateral portfolio
+            is solved with the integers on. After a point is repriced, the caps are put back and the
+            point is solved again, still maximizing expected underwriting profit at that point’s
+            budget, including the slot that held the exact ratio or collateral portfolio. The
+            collateral recommendation still points at that slot. A re-solved point is named HiGHS
+            MILP. If that second solve is not optimal or feasible, the point keeps the lines from
+            the sweep.
+          </li>
+        </ul>
+        <p>
+          An integer model stays on one-thread dual simplex. A linear model may use more than one
+          core, but only in a mode that keeps the same pivot sequence as the one-thread solve, so
+          the extra cores do not change the portfolio. A linear solve reports a shadow price on each
+          linear row. A return-period minimum-return row has no shadow price on any solve. A
+          mixed-integer solve reports none. The time limit is 15 seconds. When the only integers are
+          the retro layer-count variables, the limit is 4 seconds and HiGHS may stop within a 0.5%
+          relative gap. A solve that stops feasible, short of proven optimal, is still kept, and
+          the point says Feasible.
+        </p>
+        <p>
+          A ratio solve is named HiGHS LP (Fractional) or HiGHS MILP (Fractional). A collateral
+          solve is named HiGHS LP (Collateral) or HiGHS MILP (Collateral). A sweep point, and a
+          point re-solved after repricing, is named HiGHS LP or HiGHS MILP, because that solve
+          maximizes profit.
+        </p>
+      </section>
+
+      <section className="panel">
+        <h2>The objectives in the dropdown</h2>
+        <p>
+          The primary objective menu has three choices. Nothing else is offered there. Tail size is
+          not one of them.
+        </p>
+        <div className="table-wrap">
+          <table className="method-table">
+            <thead>
+              <tr>
+                <th>Dropdown</th>
+                <th>What is maximized</th>
+                <th>What it is divided by</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Max expected return</td>
+                <td>Expected underwriting profit, in $m.</td>
+                <td>Nothing. It is not divided by trust collateral or by a tail.</td>
+              </tr>
+              <tr>
+                <td>Best return per unit of tail</td>
+                <td>The same expected underwriting profit.</td>
+                <td>
+                  Full-catalogue TVaR at the tail return period next to the menu: 1-in-100 (the
+                  worst 1% of years), 1-in-250 (the worst 0.4%, and the period the screen opens
+                  on), or 1-in-1000 (the worst 0.1%).
+                </td>
+              </tr>
+              <tr>
+                <td>Return on trust collateral</td>
+                <td>The same expected underwriting profit.</td>
+                <td>
+                  Trust collateral. For an assumed deal that is max(0, limit − premium) × line. For
+                  a hedge it is premium × line. On a market Cat XL the collateral is the original
+                  deposit. The expected reinstatement premium is a cost in the profit, and it is not
+                  added to the collateral.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          The two ratios are fractional programmes, solved by Dinkelbach’s method. The first solve
+          maximizes profit. For return on trust collateral, λ is expected underwriting profit
+          divided by trust collateral, and every later λ uses that same collateral. For best return
+          per unit of tail, the first λ is expected underwriting profit divided by the
+          full-catalogue TVaR, and every later λ is expected underwriting profit divided by the
+          reduced-set CVaR. Each later solve maximizes profit minus λ times that denominator, which
+          is still a linear programme, or the same mixed-integer programme if a minimum line or a
+          layer count is on. This repeats up to eight times. One polish solve then maximizes profit
+          while holding the ratio at the best ratio found, so a ridge of equal ratios is reported at
+          the largest profit rather than at a shrunk portfolio. For the tail ratio, that floor is the
+          lower of the latest reduced-set λ and the best full-catalogue ratio. The polished portfolio
+          is kept only when its full-catalogue ratio is still at least as good.
+        </p>
+        <p>
+          Return on fund, shown beside trust collateral as a percent, is a different ratio. It is
+          (expected underwriting profit + 3% of fund capital) ÷ fund capital. The 3% is not added
+          to the profit the dropdown maximizes. The ratios drawn on the results chart, including
+          profit divided by 1-in-500 TVaR and profit divided by standard deviation, are the same
+          kind of display: the point’s profit divided by a tail statistic the point already has.
+          Choosing max expected return does not optimize them. 1-in-500 and standard deviation are
+          not in the dropdown.
+        </p>
+      </section>
+
+      <section className="panel">
+        <h2>Tail limits are constraints</h2>
+        <p>
+          The 1-in-100 and 1-in-250 rows under Dynamic Portfolio Constraints are upper bounds. The
+          screen opens with them at $95m and $115m. The run uses whatever is in the rows. They
+          limit the tail. They are not the objective, and the dropdown cannot be switched to
+          “minimize the tail”.
+        </p>
+        <p>
+          A portfolio-wide 1-in-100 row is the 1-in-100 cap, and a portfolio-wide 1-in-250 row is
+          the 1-in-250 cap. If a period has several portfolio-wide rows, the tightest is sent. A row
+          with a region, or a row at a return period other than 100 or 250, is an extra cap and is
+          not replaced when the sweep moves the two portfolio-wide caps to the point’s budget. If a
+          portfolio-wide row is removed, that cap is sent at $1,000,000m, so it does not bind.
+        </p>
+        <p>
+          The other rows in that list are constraints on the same programme: a region-peril limit, a
+          cap on expected loss divided by fund capital, a single-cedent limit, and a minimum return
+          on fund capital. A return-period version of that minimum is checked on the full catalogue.
+          If the solve misses it, a linear cut is added and HiGHS is run again. Deployed trust
+          collateral has to stay within fund capital on every point. That is a constraint, not an
+          objective.
+        </p>
+      </section>
+
+      <section className="panel">
+        <h2>Joint retro</h2>
+        <p>
+          Joint retro is off until Optimize retro hedges with the frontier is ticked. The run then
+          loads the rate-on-line curves saved on the book. A structure with no saved points uses the
+          built-in curve, which is the curve the screen shows before a book curve has loaded. Rate
+          on line is linear in loss on line, and the ends of the curve are held flat. Loss on line
+          is expected recovery at a 100% line, divided by the limit.
+        </p>
+        <p>
+          The menu is built once, on the current book. It has up to twelve covers: Aggregate XL and
+          Catastrophe XL, when each box is ticked, two attachments, and limits of $10m, $25m and
+          $50m. An attachment is the loss at about 1-in-5 and 1-in-10. For Cat XL that loss is the
+          largest event in the year. For Agg XL it is the annual loss. An attachment below $0.5m is
+          lifted to $0.5m, and a second attachment is kept only when it is more than $1m above the
+          first. The subject is the assumed book’s annual loss, net of in-force hedges that are
+          kept. Along the curve, those same attachments and limits are priced again on each point’s
+          own subject. The curve does not invent a new attachment as the lines change.
+        </p>
+        <h3>Cat XL occurrence limit and reinstatements</h3>
+        <p>
+          Cat XL is an occurrence cover. The year’s subject is split across catalogue events in
+          proportion to event size. Each event pays at most one occurrence limit above its
+          attachment. The year pays at most (1 + reinstatements) × the occurrence limit.
+        </p>
+        <p>
+          The screen opens at one reinstatement at 100% of the original premium. One reinstatement
+          means the year can pay the occurrence limit twice. The premium is the original premium,
+          limit times rate on line, plus expected reinstatement premium. Reinstatement premium is
+          charged pro rata on the limit that is used again, at the reinstatement percent, and it
+          stops after the number of reinstatements. The last limit is not reinstated, so it adds
+          recovery and no further premium. Zero reinstatements means one occurrence limit for the
+          year and no reinstatement premium. Aggregate XL does not use these terms.
+        </p>
+        <h3>Agg XL, annual, inuring after Cat XL</h3>
+        <p>
+          Agg XL applies its attachment and its limit to the annual loss left after the Cat XL
+          recovery on that point has been taken off. Cat XL inures to Agg XL. The premium is limit
+          times rate on line. There is no reinstatement premium.
+        </p>
+        <p>
+          Covers of the same structure whose bands overlap cannot add to more than a 100% line on
+          the overlap. That constraint is linear. A minimum or maximum premium spend is also linear.
+          A minimum or maximum number of layers is the mixed-integer layer-count path above. Hedge
+          premium the solver is still free to choose is also capped at 25% of gross assumed premium.
+          Premium on a hedge whose line is locked does not count toward that 25%, because it is
+          already bought.
+        </p>
+        <p>
+          Each point is repriced from the original menu, not from the point before it, because the
+          subject follows that point’s lines and the Cat XL recovery changes the Agg XL subject. If
+          the premium, the expected recovery, or the recovery by year moves, or the layer count is
+          outside its cap, the point is solved again at the same profit objective and the same tail
+          budget, with the layer-count caps restored.
+        </p>
+        <h3>In-force hedges stay locked</h3>
+        <p>
+          Keep in-force hedges in the portfolio is on when the screen opens. A hedge already in the
+          book, with status BOUND or BOUND_FOR_OPS and a current line above zero, is locked: its
+          lower line and its upper line are both its current line. The solver cannot drop it or
+          resize it. Market ideas are sized on the loss those hedges leave. Unticking the box lets
+          the solver drop or resize those hedges, between a zero line and a 100% line. A hedge
+          locked or excluded by hand follows that instruction either way. A cover whose rate on line
+          is outside the band is left off the menu. If a later reprice puts a cover that is already
+          on the menu outside the band, or finds no price, that cover is fixed at a zero line for
+          that point.
+        </p>
+        <p>
+          The stack on the results tab is a display of covers that point already bought. Premium,
+          expected recovery, net cost, and 1-in-250 relief are read off those covers. Relief is the
+          change in full-catalogue 1-in-250 TVaR as the bought covers are applied in order, Cat XL
+          before Agg XL, then by attachment. It is not a second pricing model.
+        </p>
+      </section>
+
+      <section className="panel">
+        <h2>Figures that display an existing metric</h2>
+        <p>
+          These numbers are already on the frontier point, or on the current-book readout. The
+          screen formats them. It does not reprice the layer underneath.
+        </p>
+        <ul>
+          <li>
+            Expected underwriting profit is the profit the solver maximizes for a sweep point.
+          </li>
+          <li>
+            Trust collateral, and its share of fund capital, is the capital sum the deployed-capital
+            constraint already uses. Return on collateral is expected underwriting profit divided by
+            that trust collateral, shown as a percent. It is 0 when no collateral is posted.
+          </li>
+          <li>
+            Return on fund is expected underwriting profit plus 3% of fund capital, divided by fund
+            capital. The 3% is not underwriting profit.
+          </li>
+          <li>
+            1-in-100, 1-in-250, 1-in-500 and 1-in-1000 TVaR, and the VaR beside them, are the
+            full-catalogue tail statistics already computed for the point. TVaR is the mean of the
+            worst round(N ÷ return period) years. VaR is the loss at the edge of that tail.
+          </li>
+          <li>
+            Profit per unit of tail, and profit per unit of standard deviation, are that profit
+            divided by those statistics. The chart can mark the peak of the ratio on its axis. That
+            mark is a reading of the curve, not a change to the objective, except where the dropdown
+            itself selected that ratio.
+          </li>
+          <li>
+            Co-TVaR by layer, and the return-period stack, are the Euler allocation of that TVaR.
+            The layer contributions add up to the portfolio TVaR. Co-VaR at 1-in-250 is the mean
+            layer loss in a band of 200 years centered on the 1-in-250 VaR rank, scaled so the layers
+            add up to the portfolio VaR.
+          </li>
+        </ul>
+      </section>
+    </div>
+  );
+}

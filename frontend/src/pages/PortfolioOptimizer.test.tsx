@@ -364,6 +364,21 @@ describe('PortfolioOptimizer deal status selection', () => {
     vi.clearAllMocks();
   });
 
+  it('opens the methodology note beside the optimizer steps', async () => {
+    const methodBtn = screen.getByRole('button', { name: '4. Methodology' });
+    expect(methodBtn.className).not.toContain('active');
+    fireEvent.click(methodBtn);
+    expect(methodBtn.className).toContain('active');
+    const note = screen.getByTestId('optimizer-methodology');
+    expect(note.textContent).toMatch(/Return on trust collateral/);
+    expect(note.textContent).toMatch(/expected underwriting profit/);
+    expect(note.textContent).toMatch(/one reinstatement at 100%/);
+    expect(screen.queryByLabelText('Primary objective')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    expect(screen.getByLabelText('Primary objective')).toBeTruthy();
+    expect(screen.queryByTestId('optimizer-methodology')).toBeNull();
+  });
+
   it('opens on the 1. Optimization Config tab by default', async () => {
     const configBtn = screen.getByRole('button', { name: '1. Optimization Config' });
     expect(configBtn.className).toContain('active');
