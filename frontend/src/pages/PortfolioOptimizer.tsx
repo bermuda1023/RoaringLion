@@ -146,6 +146,15 @@ function constraintKindIndex(constraints: DynamicConstraint[], idx: number, kind
   return constraints.slice(0, idx + 1).filter((c) => c.kind === kind).length - 1;
 }
 
+function isPortfolioTvarRow(c: DynamicConstraint): c is Extract<DynamicConstraint, { kind: 'TVAR' }> {
+  return c.kind === 'TVAR' && !c.regionPerilKey && (c.returnPeriod === 100 || c.returnPeriod === 250);
+}
+
+/** Index of this row in the tvarCaps array that is actually sent. Portfolio-wide 1-in-100 and 1-in-250 rows are not in that array. */
+function sentTvarCapIndex(constraints: DynamicConstraint[], idx: number): number {
+  return constraints.slice(0, idx + 1).filter((c) => c.kind === 'TVAR' && !isPortfolioTvarRow(c)).length - 1;
+}
+
 type SubTab = 'results' | 'config' | 'portfolio';
 
 const REGION_PERILS = ['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-CA-EQ', 'JP-KANTO-EQ', 'EU-DE-WS'];
@@ -1401,12 +1410,6 @@ export function PortfolioOptimizer({
                                 style={{ width: 70, marginLeft: 4 }}
                               />
                             </label>
-                            {!c.regionPerilKey && (c.returnPeriod === 100 || c.returnPeriod === 250) && (
-                              <ConstraintBaselineChip
-                                ev={baselineEvals[c.returnPeriod === 100 ? 'max_tvar_100' : 'max_tvar_250']}
-                                compact
-                              />
-                            )}
                           </>
                         )}
 
@@ -1533,8 +1536,13 @@ export function PortfolioOptimizer({
                         )}
 
                         <div className="constraint-row-baseline">
-                          {c.kind === 'TVAR' && (
-                            <ConstraintBaselineChip ev={baselineEvals[`tvar:${constraintKindIndex(constraints, idx, 'TVAR')}`]} />
+                          {c.kind === 'TVAR' && isPortfolioTvarRow(c) && (
+                            <ConstraintBaselineChip
+                              ev={baselineEvals[c.returnPeriod === 100 ? 'max_tvar_100' : 'max_tvar_250']}
+                            />
+                          )}
+                          {c.kind === 'TVAR' && !isPortfolioTvarRow(c) && (
+                            <ConstraintBaselineChip ev={baselineEvals[`tvar:${sentTvarCapIndex(constraints, idx)}`]} />
                           )}
                           {c.kind === 'RP_CAP' && (
                             <ConstraintBaselineChip

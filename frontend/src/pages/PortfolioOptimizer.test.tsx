@@ -702,6 +702,69 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(withFloor.objective).toBe('MAX_EXPECTED_PROFIT');
     expect(withFloor.rocConstraints).toEqual([{ metric: 'VAR', returnPeriod: 10, minRocPct: 0 }]);
   });
+
+  it('matches each Tail VaR chip to the cap that is sent', async () => {
+    postMock.mockImplementation(async (url: string, body?: unknown) => {
+      if (String(url).startsWith('/api/optimizer/baseline')) {
+        const base = baselineResponse();
+        return {
+          ...base,
+          constraintEvaluations: [
+            ...base.constraintEvaluations,
+            {
+              key: 'max_tvar_100',
+              label: 'Max 1-in-100 TVaR',
+              currentValue: 40,
+              targetValue: 95,
+              delta: 55,
+              unit: '$M',
+              comparator: '<=',
+              status: 'PASS',
+            },
+            {
+              key: 'max_tvar_250',
+              label: 'Max 1-in-250 TVaR',
+              currentValue: 60,
+              targetValue: 115,
+              delta: 55,
+              unit: '$M',
+              comparator: '<=',
+              status: 'PASS',
+            },
+            {
+              key: 'tvar:0',
+              label: 'Max 1-in-500 TVaR [US-FL-WS]',
+              currentValue: 80,
+              targetValue: 50,
+              delta: -30,
+              unit: '$M',
+              comparator: '<=',
+              status: 'BREACH',
+            },
+          ],
+        };
+      }
+      return routeOptimizerPost(url, body);
+    });
+    await openConfig();
+    fireEvent.change(screen.getByLabelText(/Fund Capital/), { target: { value: '451' } });
+
+    const row100 = screen.getByLabelText('Max 1-in-100 TVaR $M').closest('div') as HTMLElement;
+    const row250 = screen.getByLabelText('Max 1-in-250 TVaR $M').closest('div') as HTMLElement;
+    await waitFor(() => expect(within(row100).getByTestId('baseline-chip-max_tvar_100')).toBeTruthy());
+    expect(within(row100).getAllByText('Pass')).toHaveLength(1);
+    expect(within(row100).queryByText(/Current book/)).toBeNull();
+    expect(within(row100).queryByText('Breach')).toBeNull();
+    expect(within(row250).getByTestId('baseline-chip-max_tvar_250')).toBeTruthy();
+    expect(within(row250).getAllByText('Pass')).toHaveLength(1);
+    expect(within(row250).queryByText(/Current book/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '+ TVaR Cap' }));
+    const extra = screen.getByLabelText('Max 1-in-500 TVaR $M').closest('div') as HTMLElement;
+    fireEvent.change(within(extra).getAllByRole('combobox')[1], { target: { value: 'US-FL-WS' } });
+    await waitFor(() => expect(within(extra).getByTestId('baseline-chip-tvar:0').textContent).toContain('Breach'));
+    expect(within(extra).queryByText(/Current book/)).toBeNull();
+  });
 });
 
 describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
