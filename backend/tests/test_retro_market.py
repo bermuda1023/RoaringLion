@@ -398,10 +398,18 @@ def test_joint_frontier_changes_premium_recovery_and_tail_vs_inwards_only():
     assert pt1["metrics"]["retroPremiumM"] > pt0["metrics"]["retroPremiumM"] + 0.1
     assert pt1["metrics"]["retroExpectedRecoveryM"] > pt0["metrics"]["retroExpectedRecoveryM"] + 0.1
     assert pt1["metrics"]["tvar250M"] < pt0["metrics"]["tvar250M"] - 1.0
-    # Curve premium equals limit * ROL at modeled loss-on-line for every bought layer.
+    # Curve premium is limit × ROL at the modeled loss-on-line. Cat XL adds the pro-rata
+    # reinstatement premium on top (default one reinstatement at 100%). Agg XL does not.
     for layer in stack["layers"]:
-        expected_1x_prem = layer["limitM"] * layer["rolPct"] / 100.0
-        assert layer["premiumM"] == pytest.approx(expected_1x_prem * layer["linePct"] / 100.0, abs=1e-2)
+        curve_prem = layer["limitM"] * layer["rolPct"] / 100.0 * layer["linePct"] / 100.0
+        if layer["structure"] == "OCCURRENCE":
+            assert layer["reinstatements"] == pytest.approx(1.0)
+            assert layer["reinstatementPct"] == pytest.approx(100.0)
+            ceiling = curve_prem * (1.0 + layer["reinstatements"] * layer["reinstatementPct"] / 100.0)
+            assert curve_prem - 1e-2 <= layer["premiumM"] <= ceiling + 1e-2
+        else:
+            assert layer["reinstatements"] is None
+            assert layer["premiumM"] == pytest.approx(curve_prem, abs=1e-2)
     # In-force hedges remain in the book by default and are not offered as a new purchase.
     in_force_ids = {h["programmeId"] for h in b1["inForceHedges"]}
     assert "prog-syn-037" in in_force_ids
@@ -854,3 +862,225 @@ def test_retro_apply_rolls_back_when_a_later_layer_fails(monkeypatch):
         client.delete(f"/api/contracts/{pid}")
     assert response.status_code == 422, response.text
     assert after == before
+
+
+def test_cat_xl_defaults_to_one_reinstatement_at_100_percent():
+    from types import SimpleNamespace
+
+    from app.engine.optimizer import OptimizerRequest, RetroHedgeIdeasRequest
+    from app.engine.retro_market import _priced_candidates, cat_xl_terms
+
+    opt = OptimizerRequest()
+    ideas = RetroHedgeIdeasRequest()
+    assert opt.cat_xl_reinstatements == pytest.approx(1.0)
+    assert opt.cat_xl_reinstatement_pct == pytest.approx(100.0)
+    assert ideas.cat_xl_reinstatements == pytest.approx(1.0)
+    assert ideas.cat_xl_reinstatement_pct == pytest.approx(100.0)
+    assert cat_xl_terms(SimpleNamespace()) == (1.0, 1.0)
+
+    # Four events in one year. Each can use the whole 10m occurrence limit, so the uncapped sum is 40.
+    subject = np.array([120.0])
+    yelt = SimpleNamespace(trial_ids=np.array([1, 1, 1, 1]), losses=np.full(4, 30.0))
+    points = [SimpleNamespace(lol_pct=lol, rol_pct=10.0) for lol in (5, 15, 30, 50)]
+
+    def price(**terms):
+        req = SimpleNamespace(
+            include_retro_agg_xl=False,
+            include_retro_cat_xl=True,
+            retro_market_curves=[SimpleNamespace(structure="OCCURRENCE", points=points)],
+            min_retro_rol_pct=None,
+            max_retro_rol_pct=None,
+            **terms,
+        )
+        rows = [row for row in _priced_candidates(subject, yelt, req, only=[("OCCURRENCE", 0.0, 10.0)]) if not row.get("blocked")]
+        assert len(rows) == 1
+        return rows[0]
+
+    omitted = price()
+    explicit = price(cat_xl_reinstatements=1.0, cat_xl_reinstatement_pct=100.0)
+    assert omitted["reinstatements"] == pytest.approx(1.0)
+    assert omitted["reinstatement_pct"] == pytest.approx(100.0)
+    assert float(omitted["recovery"][0]) == pytest.approx(float(explicit["recovery"][0]))
+    assert omitted["prem_1x"] == pytest.approx(explicit["prem_1x"])
+    # Original premium is 10m x 10% = 1.0. One full reinstatement at 100% adds the same 1.0.
+    assert omitted["prem_1x"] == pytest.approx(2.0)
+    # Deployed capital stays the original deposit. Reinstatement premium is a cost, not collateral.
+    assert omitted["capital_1x"] == pytest.approx(1.0)
+
+
+def test_tail_year_cannot_recover_more_than_reinstated_occurrence_limits():
+    from app.engine.retro_market import occurrence_recovery
+
+    # Six equal events share one year's subject. Each event is large enough to exhaust the occurrence limit.
+    annual = np.array([180.0, 0.0])
+    trial_ids = np.array([1, 1, 1, 1, 1, 1])
+    event_losses = np.full(6, 30.0)
+    limit = 10.0
+
+    def year_recovery(reinstatements: float) -> float:
+        recovery = occurrence_recovery(annual, trial_ids, event_losses, 0.0, limit, reinstatements=reinstatements)
+        assert recovery[1] == pytest.approx(0.0)
+        assert float(recovery[0]) <= (1.0 + reinstatements) * limit + 1e-9
+        return float(recovery[0])
+
+    # Zero reinstatements: one limit for the year. One reinstatement: the limit, paid once more.
+    assert year_recovery(0.0) == pytest.approx(limit)
+    assert year_recovery(1.0) == pytest.approx(2.0 * limit)
+    assert year_recovery(2.0) == pytest.approx(3.0 * limit)
+    # The default, used when the caller does not pass a count, is one reinstatement.
+    assert float(occurrence_recovery(annual, trial_ids, event_losses, 0.0, limit)[0]) == pytest.approx(2.0 * limit)
+
+
+def test_cat_xl_premium_includes_pro_rata_reinstatement_and_agg_xl_does_not():
+    from types import SimpleNamespace
+
+    from app.engine.retro_market import _priced_candidates, expected_reinstatement_premium
+
+    # One event uses 4 of a 10m limit. One reinstatement at 100% is 40% of the original premium.
+    subject = np.array([4.0])
+    yelt = SimpleNamespace(trial_ids=np.array([1]), losses=np.array([4.0]))
+    points = [SimpleNamespace(lol_pct=lol, rol_pct=10.0) for lol in (5, 15, 30, 50)]
+
+    def cover(structure: str, **terms):
+        req = SimpleNamespace(
+            include_retro_agg_xl=structure == "AGGREGATE",
+            include_retro_cat_xl=structure == "OCCURRENCE",
+            retro_market_curves=[SimpleNamespace(structure=structure, points=points)],
+            min_retro_rol_pct=None,
+            max_retro_rol_pct=None,
+            **terms,
+        )
+        rows = [row for row in _priced_candidates(subject, yelt, req, only=[(structure, 0.0, 10.0)]) if not row.get("blocked")]
+        assert len(rows) == 1
+        return rows[0]
+
+    cat = cover("OCCURRENCE", cat_xl_reinstatements=1.0, cat_xl_reinstatement_pct=100.0)
+    deposit = 10.0 * 0.10
+    recovery = np.asarray(cat["recovery"], dtype=np.float64)
+    rip = expected_reinstatement_premium(recovery, 10.0, deposit, 1.0, 1.0)
+    assert float(recovery[0]) == pytest.approx(4.0)
+    assert rip == pytest.approx(0.4 * deposit)
+    assert cat["prem_1x"] == pytest.approx(deposit + rip)
+    assert cat["capital_1x"] == pytest.approx(deposit)
+
+    half = cover("OCCURRENCE", cat_xl_reinstatements=1.0, cat_xl_reinstatement_pct=50.0)
+    assert half["prem_1x"] == pytest.approx(deposit + 0.5 * rip)
+
+    # The second limit is not reinstated, so a year that uses two full limits pays one reinstatement, not two.
+    exhausted = np.array([20.0])
+    full_rip = expected_reinstatement_premium(exhausted, 10.0, deposit, 1.0, 1.0)
+    assert full_rip == pytest.approx(deposit)
+
+    agg = cover("AGGREGATE", cat_xl_reinstatements=1.0, cat_xl_reinstatement_pct=100.0)
+    assert float(agg["recovery"][0]) == pytest.approx(4.0)
+    assert agg["prem_1x"] == pytest.approx(deposit)
+    assert agg["capital_1x"] == pytest.approx(deposit)
+    assert "reinstatements" not in agg
+
+
+def test_confirm_writes_cat_xl_reinstatement_terms_and_leaves_in_force_hedges_alone():
+    hedge_id = "prog-syn-037"
+    before = client.get(f"/api/contracts/{hedge_id}/layers").json()
+    assert before
+
+    rejected = client.post(
+        "/api/optimizer/retro-apply",
+        json={
+            "confirmed": False,
+            "layers": [
+                {
+                    "structure": "OCCURRENCE",
+                    "attachmentM": 10.0,
+                    "limitM": 25.0,
+                    "linePct": 100.0,
+                    "rolPct": 10.0,
+                    "reinstatements": 0,
+                    "reinstatementPct": 0,
+                }
+            ],
+        },
+    )
+    assert rejected.status_code == 400
+    assert client.get(f"/api/contracts/{hedge_id}/layers").json() == before
+
+    created_ids: list[str] = []
+    try:
+        applied = client.post(
+            "/api/optimizer/retro-apply",
+            json={
+                "confirmed": True,
+                "status": "QUOTED",
+                "layers": [
+                    {
+                        "structure": "OCCURRENCE",
+                        "attachmentM": 10.0,
+                        "limitM": 25.0,
+                        "linePct": 100.0,
+                        "rolPct": 10.0,
+                        "reinstatements": 0,
+                        "reinstatementPct": 0,
+                    },
+                    {
+                        "structure": "OCCURRENCE",
+                        "attachmentM": 40.0,
+                        "limitM": 25.0,
+                        "linePct": 50.0,
+                        "rolPct": 8.0,
+                        "reinstatements": 2,
+                        "reinstatementPct": 50,
+                    },
+                    {
+                        "structure": "AGGREGATE",
+                        "attachmentM": 20.0,
+                        "limitM": 25.0,
+                        "linePct": 50.0,
+                        "rolPct": 8.0,
+                        "reinstatements": 3,
+                        "reinstatementPct": 100,
+                    },
+                ],
+            },
+        )
+        assert applied.status_code == 200, applied.text
+        created = applied.json()["createdContracts"]
+        created_ids = [row["programmeId"] for row in created]
+        by_attachment = {row["attachment"]: row["programmeId"] for row in created}
+
+        none = client.get(f"/api/contracts/{by_attachment[10.0]}/layers").json()
+        assert none[0]["reinstatements"] == pytest.approx(0.0)
+        assert none[0]["ripRate"] == pytest.approx(0.0)
+        # Deposit stays the original premium. Reinstatement is a contract term, not folded into the deposit.
+        assert none[0]["depositPremium"] == pytest.approx(2.5)
+
+        two = client.get(f"/api/contracts/{by_attachment[40.0]}/layers").json()
+        assert two[0]["reinstatements"] == pytest.approx(2.0)
+        assert two[0]["ripRate"] == pytest.approx(0.5)
+        assert two[0]["depositPremium"] == pytest.approx(2.0)
+
+        agg = client.get(f"/api/contracts/{by_attachment[20.0]}/layers").json()
+        assert agg[0]["nodeType"] == "AGG_XL"
+        assert agg[0]["reinstatements"] is None
+        assert agg[0]["ripRate"] is None
+
+        # An apply that omits the terms still records the default of one reinstatement at 100%.
+        omitted = client.post(
+            "/api/optimizer/retro-apply",
+            json={
+                "confirmed": True,
+                "status": "QUOTED",
+                "layers": [
+                    {"structure": "OCCURRENCE", "attachmentM": 15.0, "limitM": 10.0, "linePct": 100.0, "rolPct": 12.0}
+                ],
+            },
+        )
+        assert omitted.status_code == 200, omitted.text
+        omitted_id = omitted.json()["createdContracts"][0]["programmeId"]
+        created_ids.append(omitted_id)
+        default_layer = client.get(f"/api/contracts/{omitted_id}/layers").json()[0]
+        assert default_layer["reinstatements"] == pytest.approx(1.0)
+        assert default_layer["ripRate"] == pytest.approx(1.0)
+    finally:
+        for pid in created_ids:
+            client.delete(f"/api/contracts/{pid}")
+
+    assert client.get(f"/api/contracts/{hedge_id}/layers").json() == before

@@ -150,6 +150,9 @@ class RetroHedgeIdeasRequest(CamelModel):
     as_of_date: str | None = None
     include_retro_agg_xl: bool = True
     include_retro_cat_xl: bool = True
+    # Cat XL pays the occurrence limit once, then this many times again. 1 at 100% is one full pro-rata reinstatement.
+    cat_xl_reinstatements: float = Field(default=1.0, ge=0, le=20)
+    cat_xl_reinstatement_pct: float = Field(default=100.0, ge=0, le=500, allow_inf_nan=False)
     retro_market_curves: list[RetroMarketCurve] = []
     min_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     max_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
@@ -196,6 +199,9 @@ class RetroPackageLayer(CamelModel):
     tvar250_relief_m: float
     attach_probability_pct: float
     exhaust_probability_pct: float
+    # Set on Cat XL layers. One reinstatement means the year can pay the occurrence limit twice.
+    reinstatements: float | None = None
+    reinstatement_pct: float | None = None
 
 
 class RetroHedgePackage(CamelModel):
@@ -225,6 +231,8 @@ class RetroHedgeIdea(CamelModel):
     expected_profit_m: float
     tvar250_relief_m: float
     verdict: Literal["WORTH_TRYING", "TAIL_HEDGE"]
+    reinstatements: float | None = None
+    reinstatement_pct: float | None = None
 
 
 class RetroHedgeIdeasResponse(CamelModel):
@@ -298,6 +306,9 @@ class OptimizerRequest(CamelModel):
     suggest_retro_from_market: bool = False
     include_retro_agg_xl: bool = True
     include_retro_cat_xl: bool = True
+    # Same Cat XL reinstatement terms as the hedge-ideas request. Agg XL stays one annual limit.
+    cat_xl_reinstatements: float = Field(default=1.0, ge=0, le=20)
+    cat_xl_reinstatement_pct: float = Field(default=100.0, ge=0, le=500, allow_inf_nan=False)
     retro_market_curves: list[RetroMarketCurve] = []
     min_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     max_retro_premium_m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)

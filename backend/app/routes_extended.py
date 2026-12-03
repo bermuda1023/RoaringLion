@@ -82,6 +82,7 @@ from app.models.enums import (
 )
 from app.models.phase1 import (
     ContractCreate,
+    ContractLayerSpec,
     ContractFull,
     ContractNoteCreate,
     ContractNoteOut,
@@ -147,6 +148,9 @@ class RetroApplyLayer(CamelModel):
     line_pct: float = Field(gt=0, le=100, allow_inf_nan=False)
     rol_pct: float = Field(ge=0, le=500, allow_inf_nan=False)
     name: str | None = None
+    # Cat XL only. Omitted keeps the contract default of one reinstatement at 100%.
+    reinstatements: float | None = Field(default=None, ge=0, le=20)
+    reinstatement_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
 
 
 class RetroApplyRequest(CamelModel):
@@ -753,6 +757,31 @@ def create_extended_router(
                 rol_frac = round(float(layer.rol_pct) / 100.0, 6)
                 deposit_prem = round(float(layer.limit_m) * rol_frac, 6)
                 prog_name = (layer.name or "").strip() or f"Retro {kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M"
+                # Stamp the priced Cat XL terms onto the new contract only. Agg XL stays annual.
+                # The deposit stays the original premium; the kernel charges reinstatement pro rata.
+                layer_specs: list[ContractLayerSpec] = []
+                if not is_agg and (
+                    "reinstatements" in layer.model_fields_set or "reinstatement_pct" in layer.model_fields_set
+                ):
+                    layer_specs = [
+                        ContractLayerSpec(
+                            name=prog_name,
+                            layer_type="OCC_XL",
+                            limit=float(layer.limit_m),
+                            attachment=float(layer.attachment_m),
+                            deposit_premium=deposit_prem,
+                            rol=rol_frac,
+                            reinstatements=1.0 if layer.reinstatements is None else float(layer.reinstatements),
+                            rip_rate=(
+                                1.0
+                                if layer.reinstatement_pct is None
+                                else round(float(layer.reinstatement_pct) / 100.0, 6)
+                            ),
+                            written_line=signed_line,
+                            signed_line=signed_line,
+                            brokerage_pct=0.0,
+                        )
+                    ]
                 payload = ContractCreate(
                     programme_id=None,
                     cedent_name="RoaringLion UNL Book",
@@ -784,6 +813,7 @@ def create_extended_router(
                     region_perils=[],
                     perils=[PerilCode.WS, PerilCode.EQ],
                     custom_tags=["Retro", "Hedge", "UNL", "Optimizer"],
+                    layers=layer_specs,
                     profile=ProgrammeProfile(
                         legal_entity="RoaringLion Re Transformer",
                         trading_unit="Retro & Hedging",
