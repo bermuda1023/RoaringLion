@@ -312,6 +312,13 @@ function lastExplorePayload() {
   return calls[calls.length - 1][1] as ExplorePayload;
 }
 
+/** Solve, frontier, and explore posts. Baseline reads are not a run. */
+function solverPosts() {
+  return postMock.mock.calls.filter(([url]) =>
+    /\/api\/optimizer\/(solve|frontier|explore)(\?|$)/.test(String(url)),
+  );
+}
+
 /** Run the explorer from the config tab and return the request it sent. */
 async function runAndGetPayload(): Promise<ExplorePayload> {
   const beforeExplore = postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length;
@@ -360,13 +367,28 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.getByText('Objectives & Solver Settings')).toBeTruthy();
   });
 
+  it('does not solve, sweep, or explore until Run Frontier Explorer is clicked', async () => {
+    await screen.findAllByText('Farmers Group');
+    await waitFor(() =>
+      expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/baseline'))).toBe(true),
+    );
+    expect(solverPosts()).toEqual([]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() => expect(solverPosts()).toHaveLength(1));
+    expect(String(solverPosts()[0][0])).toMatch(/^\/api\/optimizer\/explore\?/);
+  });
+
   it('builds the portfolio from the default statuses until the user changes them', async () => {
     await screen.findAllByText('Farmers Group');
-    expect(lastExplorePayload().includedStatuses).toBeNull();
+    expect(solverPosts()).toEqual([]);
     expect(candidateUrls().every((qs) => qs.getAll('includedStatuses').length === 0)).toBe(true);
     expect(within(rowFor('Farmers Group')).getByText('BOUND')).toBeTruthy();
     expect(within(rowFor('Pacific Mutual')).getByText('QUOTED')).toBeTruthy();
     expect(screen.queryByText('Zed Declined Re')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() => expect(lastExplorePayload().includedStatuses).toBeNull());
 
     const declined = await openConfig();
     expect(declined.checked).toBe(false);
@@ -430,6 +452,9 @@ describe('PortfolioOptimizer deal status selection', () => {
 
   it('warns that results are out of date after the status selection changes', async () => {
     await screen.findAllByText('Farmers Group');
+    expect(screen.queryByText(/status selection changed after this run/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await screen.findByText(/Point #1/);
     expect(screen.queryByText(/status selection changed after this run/)).toBeNull();
     fireEvent.click(await openConfig());
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
@@ -914,6 +939,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
   it('displays Return / TVaR ratios on KPI strip and jumps directly to the peak point', async () => {
     renderWithMultiPointFrontier();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     await screen.findByText(/Point #3 \/ 3/);
 
@@ -936,6 +962,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
   it('switches chart presets, toggles the tangent line on Return vs TVaR, and supports Max Return/TVaR objective', async () => {
     renderWithMultiPointFrontier();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     await screen.findByText(/Point #3 \/ 3/);
 

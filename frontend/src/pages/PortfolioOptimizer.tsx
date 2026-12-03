@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout';
 import { DealStatusBadge, LayerStatusBadge } from '../components/DealStatusBadge';
@@ -600,13 +600,6 @@ export function PortfolioOptimizer({
       qc.invalidateQueries({ queryKey: ['portfolioRollup'] });
     },
   });
-
-  const didAutoRunRef = useRef(false);
-  useEffect(() => {
-    if (didAutoRunRef.current) return;
-    didAutoRunRef.current = true;
-    exploreMut.mutate();
-  }, []);
 
   const data = exploreMut.data?.res;
   const activePoint: FrontierExplorerPoint | null =
