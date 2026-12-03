@@ -14,8 +14,10 @@ Verifies:
 from __future__ import annotations
 
 import builtins
+import importlib
 import sys
 import types
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -296,3 +298,117 @@ def test_modal_app_definition_requests_cpu_and_memory(monkeypatch: pytest.Monkey
     assert recorded["function_kwargs"]["memory"] == 16384
     assert recorded["function_kwargs"]["timeout"] == 600
     assert modal_app.run_optimizer_job.__name__ == MODAL_FUNCTION_NAME
+
+
+def _install_recording_modal(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Fake ``modal`` that records image mounts and function resources. No network."""
+    recorded: dict[str, Any] = {"local_dirs": []}
+
+    class _FakeImage:
+        def apt_install(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
+            return self
+
+        def run_commands(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
+            return self
+
+        def env(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
+            return self
+
+        def uv_pip_install(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
+            return self
+
+        def add_local_dir(self, local_path: str, remote_path: str, **kwargs: Any) -> _FakeImage:
+            recorded["local_dirs"].append(
+                {"local_path": str(local_path), "remote_path": remote_path, **kwargs}
+            )
+            return self
+
+        @classmethod
+        def debian_slim(cls, *, python_version: str = "3.12") -> _FakeImage:
+            recorded["python_version"] = python_version
+            return cls()
+
+    class _FakeApp:
+        def __init__(self, *, name: str) -> None:
+            recorded["app_name"] = name
+
+        def function(self, **kwargs: Any):
+            recorded["function_kwargs"] = kwargs
+
+            def _decorator(fn):
+                return fn
+
+            return _decorator
+
+        def local_entrypoint(self):
+            def _decorator(fn):
+                return fn
+
+            return _decorator
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = _FakeApp  # type: ignore[attr-defined]
+    fake_modal.Image = _FakeImage  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    return recorded
+
+
+def test_modal_app_repo_layout_mounts_engine_and_backend_app(monkeypatch: pytest.MonkeyPatch):
+    """Client-side import (modal deploy) still finds engine/ and backend/app."""
+    recorded = _install_recording_modal(monkeypatch)
+    monkeypatch.delitem(sys.modules, "app.modal_app", raising=False)
+
+    modal_app = importlib.import_module("app.modal_app")
+    repo_root = Path(__file__).resolve().parents[2]
+    assert modal_app.ENGINE_DIR == repo_root / "engine"
+    assert modal_app.BACKEND_APP_DIR == repo_root / "backend" / "app"
+    assert modal_app.ENGINE_DIR.is_dir()
+    assert modal_app.BACKEND_APP_DIR.is_dir()
+
+    engine_mount, backend_mount = recorded["local_dirs"]
+    assert engine_mount["local_path"] == str(modal_app.ENGINE_DIR)
+    assert engine_mount["remote_path"] == "/build/engine"
+    assert engine_mount["copy"] is True
+    assert engine_mount["ignore"] == ["target", "*.so", "*.dylib", "*.dll"]
+    assert backend_mount["local_path"] == str(modal_app.BACKEND_APP_DIR)
+    assert backend_mount["remote_path"] == "/app/backend/app"
+
+    assert recorded["app_name"] == DEFAULT_MODAL_APP_NAME
+    assert recorded["function_kwargs"]["cpu"] == 8.0
+    assert recorded["function_kwargs"]["memory"] == 16384
+    assert recorded["function_kwargs"]["timeout"] == 600
+    assert modal_app.run_optimizer_job.__name__ == MODAL_FUNCTION_NAME
+
+
+def test_modal_app_container_root_import_does_not_raise_index_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Importing the entrypoint as /root/modal_app.py must not raise IndexError.
+
+    Modal places the deployed file at /root/modal_app.py. That path has no
+    parents[2], which is the container startup crash.
+    """
+    recorded = _install_recording_modal(monkeypatch)
+    source_path = Path(__file__).resolve().parents[1] / "app" / "modal_app.py"
+    source = source_path.read_text(encoding="utf-8")
+    container_file = "/root/modal_app.py"
+    namespace: dict[str, Any] = {
+        "__file__": container_file,
+        "__name__": "modal_app_container_root",
+        "__package__": None,
+    }
+    try:
+        exec(compile(source, container_file, "exec"), namespace)
+    except IndexError as exc:
+        raise AssertionError(
+            f"importing modal_app with __file__={container_file!r} raised IndexError: {exc}"
+        ) from exc
+
+    assert len(Path(container_file).resolve().parents) == 2
+    assert namespace["_resolve_repo_root"](container_file) == Path("/root")
+    assert namespace["run_optimizer_job"].__name__ == MODAL_FUNCTION_NAME
+    assert recorded["app_name"] == DEFAULT_MODAL_APP_NAME
+    assert recorded["python_version"] == "3.12"
+    assert recorded["function_kwargs"]["cpu"] == 8.0
+    assert recorded["function_kwargs"]["memory"] == 16384
+    assert recorded["function_kwargs"]["timeout"] == 600
