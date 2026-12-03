@@ -33,6 +33,8 @@ from app.services.optimizer_dispatch import (
     MODAL_FUNCTION_NAME,
     MODAL_TOKEN_ID_ENV,
     MODAL_TOKEN_SECRET_ENV,
+    MODAL_WORKER_CPU_CORES,
+    MODAL_WORKER_MEMORY_GB,
     decode_yelt,
     encode_yelt,
     execute_optimizer_payload,
@@ -297,6 +299,8 @@ def test_modal_app_definition_requests_cpu_and_memory(monkeypatch: pytest.Monkey
     assert recorded["function_kwargs"]["cpu"] == 8.0
     assert recorded["function_kwargs"]["memory"] == 16384
     assert recorded["function_kwargs"]["timeout"] == 600
+    assert modal_app.CPU_CORES == float(MODAL_WORKER_CPU_CORES)
+    assert modal_app.MEMORY_MIB == MODAL_WORKER_MEMORY_GB * 1024
     assert modal_app.run_optimizer_job.__name__ == MODAL_FUNCTION_NAME
 
 

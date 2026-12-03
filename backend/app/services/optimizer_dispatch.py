@@ -45,6 +45,17 @@ MODAL_ENVIRONMENT_ENV = "MODAL_ENVIRONMENT"
 DEFAULT_MODAL_APP_NAME = "roaring-lion-optimizer"
 MODAL_FUNCTION_NAME = "run_optimizer_job"
 
+# Capacity /api/health reports for the optimizer. These match the machines the
+# job actually runs on. They are not a live probe and this module never imports
+# or calls Modal (modal_app imports the SDK and must stay off the request path).
+# Modal worker: modal_app.CPU_CORES (8 physical) and MEMORY_MIB (16384 = 16 GB),
+# used only when both token env vars are set. Otherwise the API host is 1 CPU
+# and 2 GB.
+MODAL_WORKER_CPU_CORES = 8
+MODAL_WORKER_MEMORY_GB = 16
+API_HOST_CPU_CORES = 1
+API_HOST_MEMORY_GB = 2
+
 OptimizerOperation = Literal["solve", "frontier", "explore"]
 
 _BUILTIN_BASE_SIM_ID = "sim-synth-cat-v1-100k"
@@ -58,6 +69,18 @@ def is_modal_configured(env: Mapping[str, str] | None = None) -> bool:
     token_id = (source.get(MODAL_TOKEN_ID_ENV) or "").strip()
     token_secret = (source.get(MODAL_TOKEN_SECRET_ENV) or "").strip()
     return bool(token_id and token_secret)
+
+
+def optimizer_compute_status(env: Mapping[str, str] | None = None) -> dict[str, int]:
+    """CPU cores and memory (GB) connected for optimizer runs.
+
+    Modal's 8-core / 16 GB worker is reported only when both token env vars are
+    non-empty. Otherwise the API host (1 CPU, 2 GB) is reported. Does not import
+    or call Modal, and never returns token values.
+    """
+    if is_modal_configured(env):
+        return {"cpuCores": MODAL_WORKER_CPU_CORES, "memoryGb": MODAL_WORKER_MEMORY_GB}
+    return {"cpuCores": API_HOST_CPU_CORES, "memoryGb": API_HOST_MEMORY_GB}
 
 
 def modal_target_config(env: Mapping[str, str] | None = None) -> tuple[str, str | None]:

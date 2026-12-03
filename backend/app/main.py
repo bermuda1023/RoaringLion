@@ -164,6 +164,8 @@ def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
 
 @app.get("/api/health")
 def health() -> dict:
+    from app.services.optimizer_dispatch import optimizer_compute_status
+
     sims = SIM_STORE.list_sim_sets()
     contracts = CONTRACT_STORE.list_contracts()
     return {
@@ -172,6 +174,7 @@ def health() -> dict:
         "simSetsLoaded": len([s for s in sims if not s.is_industry_catalog]),
         "industryCatalogsLoaded": len([s for s in sims if s.is_industry_catalog]),
         "programmesLoaded": len(contracts),
+        "optimizerCompute": optimizer_compute_status(),
     }
 
 
