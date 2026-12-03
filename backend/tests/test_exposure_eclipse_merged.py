@@ -241,9 +241,9 @@ def test_portfolio_exposure_view_and_render_memory_budget():
     assert r_eq.status_code == 200
     assert r_eq.json()["totalTivM"] < port["totalTivM"]
 
-    # Check Render RSS budget (peak < 400 MB)
+    # Check Render RSS budget (2 GB RAM host, peak < 1400 MB)
     peak_rss_mb = _rss_mb()
-    assert peak_rss_mb < 400.0, f"Peak RSS {peak_rss_mb:.1f} MB exceeded 400 MB Render budget"
+    assert peak_rss_mb < 1400.0, f"Peak RSS {peak_rss_mb:.1f} MB exceeded 1400 MB Render budget"
 
 
 def test_regression_preset_explicit_45_percent_and_coast_mix_and_25_scenarios():

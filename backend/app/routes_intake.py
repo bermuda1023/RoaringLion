@@ -70,7 +70,7 @@ async def _read_request_body_bounded(request: Request, max_bytes: int) -> bytes:
 
 
 async def _read_upload_bounded(upload: UploadFile) -> bytes:
-    """Read an UploadFile in bounded chunks to protect the 512 MB Render memory budget."""
+    """Read an UploadFile in bounded chunks to protect the 2 GB RAM Render host (1400 MB process cap)."""
     chunks: list[bytes] = []
     total = 0
     while True:

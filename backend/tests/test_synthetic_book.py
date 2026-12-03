@@ -292,8 +292,8 @@ def test_health_programmes_and_contracts_counts_agree():
     assert {p["programmeId"] for p in programmes} == {c["programmeId"] for c in contracts}
 
 
-def test_peak_rss_stays_within_512mb_render_budget():
-    """Verify full startup + contracts + portfolio comparison + 12-point optimizer explore stays well under 400MB RSS."""
+def test_peak_rss_stays_within_2gb_render_budget():
+    """Verify full startup + contracts + portfolio comparison + 12-point optimizer explore stays under 1400 MB RSS (2 GB RAM host)."""
     import os
     import subprocess
     import sys
@@ -334,7 +334,7 @@ def test_peak_rss_stays_within_512mb_render_budget():
     import json
 
     stats = json.loads(lines[-1])
-    assert stats["peak_mb"] < 400.0, f"Peak RSS {stats['peak_mb']} MB exceeds 400 MB safety budget for 512 MB Render"
-    assert stats["rss_mb"] < 300.0, f"Steady RSS {stats['rss_mb']} MB exceeds 300 MB steady budget"
+    assert stats["peak_mb"] < 1400.0, f"Peak RSS {stats['peak_mb']} MB exceeds 1400 MB process cap for 2 GB RAM Render"
+    assert stats["rss_mb"] < 1050.0, f"Steady RSS {stats['rss_mb']} MB exceeds 1050 MB steady budget"
 
 
