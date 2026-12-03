@@ -13,6 +13,7 @@ import { SimSetCatalog } from './pages/SimSetCatalog';
 import { StructuringStudio } from './pages/StructuringStudio';
 import { SubmissionsInbox } from './pages/SubmissionsInbox';
 import type { HealthStatus, ViewOfRisk } from './types/contracts';
+import { openProgrammeId } from './utils/browserSelection';
 import { fmtOptimizerCompute } from './utils/format';
 import { useContentOverflowsY } from './utils/sidebarOverflow';
 
@@ -117,7 +118,8 @@ export function App() {
       return next;
     });
   };
-  const [selectedProgId, setSelectedProgId] = useState<string>('prog-farmers-us-27');
+  // Session-only. A reload starts with nothing selected and does not restore a browser-saved account.
+  const [sessionProgrammeId, setSessionProgrammeId] = useState<string | null>(null);
   const [portfolioView, setPortfolioView] = useState<ViewOfRisk>('ADJUSTED');
   const [totalCapital, setTotalCapital] = useState<number>(450);
 
@@ -153,7 +155,9 @@ export function App() {
       qc.invalidateQueries({ queryKey: ['contracts'] });
     }
   }, [programmesQ.data?.length, qc]);
-  const selectedProg = programmesQ.data?.find((p) => p.programmeId === selectedProgId) ?? programmesQ.data?.[0];
+  const selectedProgId = openProgrammeId(programmesQ.data, sessionProgrammeId);
+  const setSelectedProgId = (id: string) => setSessionProgrammeId(id || null);
+  const selectedProg = programmesQ.data?.find((p) => p.programmeId === selectedProgId);
 
   const benchmarksQ = useQuery({ queryKey: ['benchmarks'], queryFn: api.getBenchmarks, enabled: tab === 'benchmarks' });
   const manifestsQ = useQuery({ queryKey: ['manifests', tab], queryFn: api.listManifests, enabled: tab === 'benchmarks' });
@@ -335,6 +339,28 @@ export function App() {
               setTab('dag');
             }}
           />
+        )}
+
+        {tab === 'dag' && !selectedProg && (
+          <div className="card" data-testid="programme-chooser">
+            <div className="card-title">
+              <span>Choose a programme</span>
+            </div>
+            {programmesQ.isPending && <p>Loading programmes…</p>}
+            {programmesQ.data?.length === 0 && <p>No programmes yet.</p>}
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+              {programmesQ.data?.map((p) => (
+                <button
+                  key={p.programmeId}
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setSelectedProgId(p.programmeId)}
+                >
+                  {p.cedentName} — {p.programmeName}
+                </button>
+              ))}
+            </div>
+          </div>
         )}
 
         {tab === 'dag' && selectedProg && programmesQ.data && (

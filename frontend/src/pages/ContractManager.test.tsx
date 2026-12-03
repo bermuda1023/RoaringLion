@@ -124,6 +124,8 @@ describe('ContractManager CMS cleanups', () => {
       </QueryClientProvider>,
     );
 
+    fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
+
     // KPI ribbon shows ROL / Loss Ratio (22.7% / 11.0%), no Tech ROL
     expect(await screen.findByText('ROL / Loss Ratio')).toBeTruthy();
     expect(screen.getByText('22.7% / 11.0%')).toBeTruthy();
@@ -397,8 +399,10 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
       </QueryClientProvider>,
     );
 
-    // First row opens inline directly under its own <tr>
+    // A click opens the dossier inline directly under its own <tr>. Nothing is open before that.
     const firstRow = (await screen.findByText('Farmers Group')).closest('tr')!;
+    expect(screen.queryByTestId('dossier-row-prog-farmers-us-27')).toBeNull();
+    fireEvent.click(firstRow);
     const firstExpanded = await screen.findByTestId('dossier-row-prog-farmers-us-27');
     expect(firstRow.nextElementSibling).toBe(firstExpanded);
 
@@ -469,6 +473,7 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
 
     // Inception & expiry dates appear in the programme ledger row
     expect(await screen.findByText('2027-04-01')).toBeTruthy();
+    fireEvent.click(screen.getByText('Unlinked Cedent').closest('tr')!);
     expect(screen.getByText('2028-03-31')).toBeTruthy();
 
     // Bind button is disabled because L1 has no linked Pricing Output node
@@ -512,6 +517,7 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
       </QueryClientProvider>,
     );
 
+    fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
     const progIdInput = (await screen.findByTestId('programme-id-readonly')) as HTMLInputElement;
     const uniqueCodeInput = screen.getByTestId('unique-code-readonly') as HTMLInputElement;
 
