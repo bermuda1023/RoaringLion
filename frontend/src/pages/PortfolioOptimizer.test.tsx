@@ -653,6 +653,55 @@ describe('PortfolioOptimizer deal status selection', () => {
     await waitFor(() => expect(screen.queryByText('Could not reach backend API')).toBeNull());
     expect(await screen.findByText(/Point #1/)).toBeTruthy();
   });
+
+  it('offers return objectives and treats the 1-in-100 and 1-in-250 tail limits as constraints', async () => {
+    await openConfig();
+    const objective = screen.getByLabelText(/Primary Objective/) as HTMLSelectElement;
+    expect([...objective.options].map((option) => option.text)).toEqual([
+      'Max expected return',
+      'Best return per unit of tail',
+    ]);
+    expect(screen.queryByRole('option', { name: 'Min 1-in-250 TVaR' })).toBeNull();
+    expect(screen.queryByText(/Target 1-in-250 TVaR/)).toBeNull();
+    expect(screen.queryByText(/Max 1-in-100 TVaR/)).toBeNull();
+
+    const seeded = (await runAndGetPayload()) as ExplorePayload & {
+      maxTvar100M?: number;
+      maxTvar250M?: number;
+      tvarCaps?: { returnPeriod: number; regionPerilKey: string | null }[];
+      rocConstraints?: unknown[];
+    };
+    expect(seeded.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(seeded.maxTvar100M).toBe(95);
+    expect(seeded.maxTvar250M).toBe(115);
+    expect(seeded.tvarCaps ?? []).toEqual([]);
+    expect(screen.getByLabelText('Max 1-in-100 TVaR $M')).toBeTruthy();
+    expect(screen.getByLabelText('Max 1-in-250 TVaR $M')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText(/Primary Objective/), { target: { value: 'TAIL' } });
+    fireEvent.change(screen.getByLabelText('Tail return period'), { target: { value: '100' } });
+    const at100 = (await runAndGetPayload()) as ExplorePayload;
+    expect(at100.objective).toBe('MAX_RETURN_ON_TVAR_100');
+    fireEvent.change(screen.getByLabelText('Tail return period'), { target: { value: '1000' } });
+    const at1000 = (await runAndGetPayload()) as ExplorePayload;
+    expect(at1000.objective).toBe('MAX_RETURN_ON_TVAR_1000');
+
+    fireEvent.change(screen.getByLabelText(/Primary Objective/), { target: { value: 'RETURN' } });
+    const periodSelect = screen.getByLabelText('TVaR return period 2') as HTMLSelectElement;
+    expect(periodSelect.value).toBe('250');
+    fireEvent.click(within(periodSelect.closest('div') as HTMLElement).getByRole('button', { name: 'Remove' }));
+    const freed = (await runAndGetPayload()) as ExplorePayload & { maxTvar250M?: number; maxTvar100M?: number };
+    expect(freed.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(freed.maxTvar250M).toBe(1_000_000);
+    expect(freed.maxTvar100M).toBe(95);
+
+    fireEvent.click(screen.getByRole('button', { name: '+ Return on Capital' }));
+    const withFloor = (await runAndGetPayload()) as ExplorePayload & {
+      rocConstraints?: { metric: string; returnPeriod: number | null; minRocPct: number }[];
+    };
+    expect(withFloor.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(withFloor.rocConstraints).toEqual([{ metric: 'VAR', returnPeriod: 10, minRocPct: 0 }]);
+  });
 });
 
 describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
@@ -846,10 +895,10 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(xSelect.value).toBe('stdDevM');
     expect(screen.getByRole('button', { name: /At Peak Ret\/Std Dev \(#3 · 3\.03×\)/ })).toBeTruthy();
 
-    // Choose Max Return / TVaR 1-in-250 objective in Config and run
+    // Choose best return per unit of tail. The default return period is 1-in-250.
     fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
     fireEvent.change(screen.getByLabelText(/Primary Objective/), {
-      target: { value: 'MAX_RETURN_ON_TVAR_250' },
+      target: { value: 'TAIL' },
     });
     expect(screen.getByText(/fractional LP\/MILP/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
