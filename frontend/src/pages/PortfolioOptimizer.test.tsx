@@ -11,7 +11,7 @@ import {
   type ProgrammeStatus,
 } from '../types/contracts';
 import { defaultStatusesForMode } from '../utils/optimizerStatuses';
-import { RETRO_CURVE_STORAGE_KEY } from '../utils/retroMarketCurve';
+import { retroCurvesUrl } from '../utils/retroMarketCurve';
 import { PortfolioOptimizer } from './PortfolioOptimizer';
 
 vi.mock('../api/client', () => ({ fetchJson: vi.fn(), postJson: vi.fn() }));
@@ -297,7 +297,10 @@ const fetchMock = vi.mocked(fetchJson);
 const postMock = vi.mocked(postJson);
 
 function candidateUrls(): URLSearchParams[] {
-  return fetchMock.mock.calls.map(([url]) => new URL(url, 'http://x').searchParams);
+  return fetchMock.mock.calls
+    .map(([url]) => String(url))
+    .filter((url) => url.includes('/api/optimizer/candidates'))
+    .map((url) => new URL(url, 'http://x').searchParams);
 }
 
 interface ExplorePayload {
@@ -555,18 +558,34 @@ describe('PortfolioOptimizer deal status selection', () => {
 
   it('optimizes retro hedges jointly inside the frontier explorer and confirms adding the stack to the book', async () => {
     localStorage.setItem(
-      RETRO_CURVE_STORAGE_KEY,
+      'roaringlion.retroMarketCurves',
       JSON.stringify({
         aggregate: [
-          { lolPct: 5, rolPct: 9 },
-          { lolPct: 50, rolPct: 40 },
+          { lolPct: 5, rolPct: 1 },
+          { lolPct: 50, rolPct: 1 },
         ],
         occurrence: [
-          { lolPct: 5, rolPct: 12 },
-          { lolPct: 50, rolPct: 55 },
+          { lolPct: 5, rolPct: 1 },
+          { lolPct: 50, rolPct: 1 },
         ],
       }),
     );
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === retroCurvesUrl()) {
+        return {
+          bookId: 'fund-main-j27',
+          aggregate: [
+            { lolPct: 5, rolPct: 9 },
+            { lolPct: 50, rolPct: 40 },
+          ],
+          occurrence: [
+            { lolPct: 5, rolPct: 12 },
+            { lolPct: 50, rolPct: 55 },
+          ],
+        } as never;
+      }
+      return candidatesPage(url) as never;
+    });
     await openConfig();
     const off = (await runAndGetPayload()) as ExplorePayload & {
       suggestRetroFromMarket?: boolean;
@@ -593,6 +612,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(on.lockInForceHedges).toBe(true);
     expect(on.retroCostOfCapitalPct).toBe(10);
     expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
+    expect(localStorage.getItem('roaringlion.retroMarketCurves')).toContain('"rolPct":1');
 
     // Switch to Frontier results tab to inspect the joint retro stack for the active point
     fireEvent.click(screen.getByRole('button', { name: /2\. Results Dashboard/ }));
