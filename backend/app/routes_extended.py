@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
+import numpy as np
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
@@ -28,6 +32,8 @@ from app.services.pcs_catalog import (
     match_pcs_events,
     search_pcs_catalog,
 )
+from app.engine.retro_market import build_hedge_package, rank_unl_hedge_ideas
+from app.services.retro_curves import BookRetroCurves, BookRetroCurvesWrite, load_book_retro_curves, save_book_retro_curves
 from app.engine.optimizer import (
     FrontierExplorerResponse,
     FrontierPoint,
@@ -37,15 +43,15 @@ from app.engine.optimizer import (
     OptimizerMode,
     OptimizerRequest,
     OptimizerResponse,
+    RetroHedgeIdeasRequest,
+    RetroHedgeIdeasResponse,
     OptimizerStatusCount,
-    compute_efficient_frontier,
+    _build_vectors,
     compute_optimizer_baseline,
     default_optimizer_statuses,
-    explore_efficient_frontier,
     list_optimizable_layers,
     optimizer_link_target_statuses,
     resolve_optimizer_statuses,
-    solve_portfolio_optimization,
 )
 from app.engine.pricing_periods_fx import (
     DEFAULT_FX_TABLES,
@@ -60,18 +66,34 @@ from app.engine.pricing_periods_fx import (
 )
 from app.engine.slice_runner import evaluate_portfolio_rollup, evaluate_programme_dag
 from app.engine.synthetic import SyntheticLossRequest, generate_synthetic_freq_sev
+from app.models.common import CamelModel
 from app.models.domain import DeterministicRunResponse, ProgrammeDeal
-from app.models.enums import NodeType, ProgrammeStatus, StructureType, ViewOfRisk, is_hedge_direction
+from app.db.database import get_session
+from app.models.enums import (
+    ContractDirection,
+    InstrumentType,
+    LinkType,
+    NodeType,
+    PerilCode,
+    PlacementType,
+    ProgrammeStatus,
+    StructureType,
+    ViewOfRisk,
+    is_hedge_direction,
+)
 from app.models.phase1 import (
+    ContractCreate,
     ContractFull,
     ContractNoteCreate,
     ContractNoteOut,
     LinkPriorRequest,
+    ProgrammeProfile,
     RenewalChainRow,
     RenewProgrammeRequest,
     SimSetDetail,
 )
 from app.services.branching import BranchCreate, BranchDiffResponse, BranchOut, BranchService
+from app.services.optimizer_dispatch import OptimizerOperation, dispatch_optimizer_run
 from app.services.claims import (
     ClaimBatchImportRequest,
     ClaimBatchImportResponse,
@@ -92,7 +114,12 @@ from app.services.exports import build_portfolio_csv, build_portfolio_tearsheet_
 from app.services.fund_ops import CashEntry, EventReserve, FundOpsStore, InvestorSeries, MarketMark, SlipIntakeDraft, check_permission
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import resolve_pricing_links
-from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
+from app.services.portfolio_snapshot import (
+    compute_unl_portfolio_events,
+    is_ilw_programme,
+    select_in_force_hedges,
+    select_unl_snapshot_contracts,
+)
 from app.services.sim_sets import SimSetStore
 
 
@@ -112,6 +139,41 @@ class ModelChangePayload(BaseModel):
     oldSimSetId: str
     newSimSetId: str
     view: ViewOfRisk = ViewOfRisk.ADJUSTED
+
+
+class RetroApplyLayer(CamelModel):
+    structure: Literal["AGGREGATE", "OCCURRENCE"]
+    attachment_m: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    limit_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    line_pct: float = Field(gt=0, le=100, allow_inf_nan=False)
+    rol_pct: float = Field(ge=0, le=500, allow_inf_nan=False)
+    name: str | None = None
+
+
+class RetroApplyRequest(CamelModel):
+    layers: list[RetroApplyLayer] = []
+    status: Literal["QUOTED", "BOUND"] = "QUOTED"
+    as_of_date: str | None = None
+    treaty_year: int = Field(default=2027, ge=2000, le=2100)
+    confirmed: bool = False
+
+
+class RetroAppliedContract(CamelModel):
+    programme_id: str
+    programme_name: str
+    structure: str
+    status: str
+    signed_line: float
+    limit: float
+    attachment: float
+    deposit_premium: float
+    rol: float
+
+
+class RetroApplyResponse(CamelModel):
+    created_contracts: list[RetroAppliedContract]
+    count: int
+    status: str
 
 
 def create_extended_router(
@@ -174,11 +236,13 @@ def create_extended_router(
         search: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        with_ilw_hedges: bool = False,
     ) -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal], int]:
         """Non-ILW deals in the selected statuses, filtered (and optionally searched and paged) in SQL.
 
         Returns the deals, a lookup that also holds the contracts their Pricing Outputs link to, and the
-        number of deals matching before paging.
+        number of deals matching before paging. `with_ilw_hedges` adds bound ILW hedges, which are
+        part of the book being optimized even though ILWs are not offered as assumed candidates.
         """
         contracts, total = contract_store.query_contracts(
             statuses=resolve_optimizer_statuses(mode, included_statuses),
@@ -203,7 +267,81 @@ def create_extended_router(
                 exclude_structures=[StructureType.ILW],
             )
             lookup.update({c.programme_id: contract_to_programme_deal(c) for c in targets})
+        if with_ilw_hedges:
+            statuses = [
+                s
+                for s in resolve_optimizer_statuses(mode, included_statuses)
+                if s in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)
+            ]
+            if statuses:
+                bound, _ = contract_store.query_contracts(statuses=statuses)
+                for c in select_in_force_hedges(bound):
+                    if c.programme_id in lookup or not is_ilw_programme(c.structure, c.instrument):
+                        continue
+                    deal = contract_to_programme_deal(c)
+                    deals.append(deal)
+                    lookup[deal.programme_id] = deal
         return deals, lookup, total
+
+    def _in_force_hedge_recovery(
+        as_of_date: str | None,
+        view: ViewOfRisk,
+        resolver,
+    ) -> tuple[np.ndarray | None, list[dict[str, Any]]]:
+        """Annual recovery of the hedges in force at the snapshot, at their current lines."""
+        clean = (as_of_date or "").strip()
+        statuses = [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS]
+        if clean:
+            statuses.append(ProgrammeStatus.EXPIRED)
+        contracts, _ = contract_store.query_contracts(statuses=statuses)
+        hedges = select_in_force_hedges(contracts, as_of_date=clean or None)
+        if not hedges:
+            return None, []
+        deals = [contract_to_programme_deal(c) for c in hedges]
+        lookup = {d.programme_id: d for d in deals}
+        linked_ids = {
+            str(n.params.get("contractId") or "").strip()
+            for d in deals
+            for n in d.graph.nodes
+            if n.node_type == NodeType.PRICING_OUTPUT
+        } - set(lookup) - {""}
+        if linked_ids:
+            targets, _ = contract_store.query_contracts(programme_ids=linked_ids)
+            lookup.update({c.programme_id: contract_to_programme_deal(c) for c in targets})
+        vec_req = OptimizerRequest(granularity="LAYER", view=view, included_statuses=statuses)
+        items, mat = _build_vectors(
+            deals,
+            sim_store.get_yelt(base_sim_id),
+            sim_store.get_yelt(ind_sim_id),
+            vec_req,
+            all_programmes=lookup,
+            portfolio_unl_resolver=resolver,
+        )
+        recovery = np.zeros(mat.shape[1], dtype=np.float64)
+        by_programme: dict[str, dict[str, Any]] = {}
+        structure_of = {c.programme_id: getattr(c.structure, "value", str(c.structure)) for c in hedges}
+        for i, it in enumerate(items):
+            if not is_hedge_direction(it["direction"]):
+                continue
+            share = max(0.0, float(it["current_share"]))
+            row = -np.asarray(mat[i], dtype=np.float64) * share
+            recovery += row
+            pid = str(it["programme_id"])
+            entry = by_programme.setdefault(
+                pid,
+                {
+                    "programme_id": pid,
+                    "name": str(it.get("programme_name") or pid),
+                    "structure": structure_of.get(pid, str(it.get("layer_structure") or "")),
+                    "status": str(it.get("status") or ""),
+                    "line_pct": round(share * 100.0, 2),
+                    "premium_m": 0.0,
+                    "expected_recovery_m": 0.0,
+                },
+            )
+            entry["premium_m"] = round(entry["premium_m"] + share * float(it.get("prem_1x") or 0.0), 4)
+            entry["expected_recovery_m"] = round(entry["expected_recovery_m"] + float(np.mean(row)), 4)
+        return recovery, list(by_programme.values())
 
     def _make_optimizer_unl_resolver():
         """SQL-scoped UNL snapshot resolver for optimizer routes (never calls `list_contracts()`)."""
@@ -244,10 +382,31 @@ def create_extended_router(
 
         return _resolve
 
-    def _run_optimizer(fn, req: OptimizerRequest, **kwargs):
-        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses)
+    def _load_optimizer_unl_deals() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
+        """Load UNL snapshot candidate deals from SQLite without running local simulation."""
+        candidates, _ = contract_store.query_contracts(
+            statuses=[ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED],
+            exclude_structures=[StructureType.ILW],
+        )
+        unl_deals = [contract_to_programme_deal(c) for c in candidates]
+        by_id = {d.programme_id: d for d in unl_deals}
+        linked_ids = {
+            str(n.params.get("contractId") or "").strip()
+            for d in unl_deals
+            for n in d.graph.nodes
+            if n.node_type == NodeType.PRICING_OUTPUT
+        } - set(by_id) - {""}
+        linked_deals: dict[str, ProgrammeDeal] = {}
+        if linked_ids:
+            targets, _ = contract_store.query_contracts(programme_ids=linked_ids)
+            linked_deals = {c.programme_id: contract_to_programme_deal(c) for c in targets}
+        return unl_deals, linked_deals
+
+    def _run_optimizer(operation: OptimizerOperation, req: OptimizerRequest, *, num_points: int | None = None):
+        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
         try:
-            return fn(
+            return dispatch_optimizer_run(
+                operation=operation,
                 req=req,
                 programmes=deals,
                 yelt=sim_store.get_yelt(base_sim_id),
@@ -255,7 +414,8 @@ def create_extended_router(
                 lineage=lineage,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
-                **kwargs,
+                unl_snapshot_loader=_load_optimizer_unl_deals,
+                num_points=num_points,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -389,6 +549,24 @@ def create_extended_router(
             lineage=lineage,
         )
 
+    @router.get("/api/books/{book_id}/retro-market-curves", response_model=BookRetroCurves)
+    def get_book_retro_curves(book_id: str) -> BookRetroCurves:
+        """The book's saved rate-on-line chart. Missing books start from the default curve."""
+        if not book_id.strip():
+            raise HTTPException(status_code=404, detail="Book not found")
+        return load_book_retro_curves(book_id.strip())
+
+    @router.put("/api/books/{book_id}/retro-market-curves", response_model=BookRetroCurves)
+    def put_book_retro_curves(book_id: str, body: BookRetroCurvesWrite) -> BookRetroCurves:
+        """Save the chart on the book. This does not bind or change any live programme.
+
+        Creating retro contracts still requires POST /api/optimizer/retro-apply with
+        confirmed=true. Binding a programme still requires POST /api/programmes/{id}/bind.
+        """
+        if not book_id.strip():
+            raise HTTPException(status_code=404, detail="Book not found")
+        return save_book_retro_curves(book_id.strip(), body)
+
     @router.get("/api/scenarios", response_model=list[ScenarioOut])
     def list_scenarios() -> list[ScenarioOut]:
         return forge_svc.list_scenarios()
@@ -405,11 +583,11 @@ def create_extended_router(
 
     @router.post("/api/optimizer/solve", response_model=OptimizerResponse)
     def run_optimizer(req: OptimizerRequest) -> OptimizerResponse:
-        return _run_optimizer(solve_portfolio_optimization, req)
+        return _run_optimizer("solve", req)
 
     @router.post("/api/optimizer/frontier", response_model=list[FrontierPoint])
     def run_frontier(req: OptimizerRequest, num_points: int = Query(default=6, ge=2, le=12)) -> list[FrontierPoint]:
-        return _run_optimizer(compute_efficient_frontier, req, num_points=num_points)
+        return _run_optimizer("frontier", req, num_points=num_points)
 
     @router.get("/api/optimizer/layers", response_model=list[OptimizerLayerCatalogItem])
     def get_optimizer_layers(
@@ -510,12 +688,12 @@ def create_extended_router(
         req: OptimizerRequest,
         num_points: int = Query(default=12, ge=4, le=20),
     ) -> FrontierExplorerResponse:
-        return _run_optimizer(explore_efficient_frontier, req, num_points=num_points)
+        return _run_optimizer("explore", req, num_points=num_points)
 
     @router.post("/api/optimizer/baseline", response_model=OptimizerBaselineResponse)
     def get_optimizer_baseline(req: OptimizerRequest) -> OptimizerBaselineResponse:
         """Compute exact current-portfolio baseline metrics & pass/breach readouts for configured constraints."""
-        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses)
+        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
         try:
             return compute_optimizer_baseline(
                 req=req,
@@ -527,6 +705,156 @@ def create_extended_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/optimizer/retro-ideas", response_model=RetroHedgeIdeasResponse)
+    def retro_hedge_ideas(req: RetroHedgeIdeasRequest) -> RetroHedgeIdeasResponse:
+        """One suggested retro package plus single-cover ideas, on the UNL snapshot net of in-force hedges.
+
+        Nothing is bought, and the assumed lines are not re-optimized.
+        """
+        yelt = sim_store.get_yelt(base_sim_id)
+        clean = (req.as_of_date or "").strip()
+        statuses = (
+            [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED]
+            if clean
+            else [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS]
+        )
+        candidates, _ = contract_store.query_contracts(statuses=statuses, exclude_structures=[StructureType.ILW])
+        snap = select_unl_snapshot_contracts(candidates, as_of_date=clean or None)
+        resolver = _make_optimizer_unl_resolver()
+        try:
+            events, _snap_hash = resolver(clean or None, req.view)
+            in_force_rec, in_force = (
+                _in_force_hedge_recovery(clean or None, req.view, resolver)
+                if req.include_in_force_hedges
+                else (None, [])
+            )
+            package = build_hedge_package(events, yelt.trial_ids, yelt.num_trials, req, in_force_rec)
+            ranked = rank_unl_hedge_ideas(events, yelt.trial_ids, yelt.num_trials, req, in_force_rec)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return RetroHedgeIdeasResponse(
+            as_of_date=clean or None,
+            programme_count=len(snap),
+            subject_expected_loss_m=ranked["subject_expected_loss_m"],
+            subject_tvar250_m=ranked["subject_tvar250_m"],
+            considered=ranked["considered"],
+            in_force_hedges=in_force,
+            in_force_premium_m=round(sum(h["premium_m"] for h in in_force), 4),
+            in_force_expected_recovery_m=round(sum(h["expected_recovery_m"] for h in in_force), 4),
+            package=package,
+            ideas=ranked["ideas"],
+        )
+
+    @router.post("/api/optimizer/retro-apply", response_model=RetroApplyResponse)
+    def apply_retro_stack(req: RetroApplyRequest) -> RetroApplyResponse:
+        """Create real UNL retro hedge contracts from a confirmed optimizer retro stack."""
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Confirmation is required before creating retro hedge contracts in the book.",
+            )
+        if not req.layers:
+            raise HTTPException(status_code=422, detail="At least one retro layer is required.")
+
+        snapshot_date = (req.as_of_date or "").strip() or f"{req.treaty_year}-01-01"
+        renewal_period = f"J{str(req.treaty_year)[-2:]}"
+        target_status = ProgrammeStatus(req.status)
+        created: list[RetroAppliedContract] = []
+        # One transaction: a later layer failure rolls back every contract from this request.
+        db = get_session()
+        pending: list[Any] = []
+        try:
+            for layer in req.layers:
+                is_agg = layer.structure == "AGGREGATE"
+                kind = "Agg XL" if is_agg else "Cat XL"
+                signed_line = round(max(0.0, min(1.0, float(layer.line_pct) / 100.0)), 6)
+                rol_frac = round(float(layer.rol_pct) / 100.0, 6)
+                deposit_prem = round(float(layer.limit_m) * rol_frac, 6)
+                prog_name = (layer.name or "").strip() or f"Retro {kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M"
+                payload = ContractCreate(
+                    programme_id=None,
+                    cedent_name="RoaringLion UNL Book",
+                    programme_name=prog_name,
+                    treaty_year=req.treaty_year,
+                    renewal_period=renewal_period,
+                    office="BDA",
+                    underwriter="Lead Underwriter",
+                    broker="Retro Market",
+                    status=target_status,
+                    direction=ContractDirection.EXTERNAL_RETRO,
+                    is_hedge=True,
+                    structure=StructureType.AGG_XL if is_agg else StructureType.OCC_XL,
+                    instrument=InstrumentType.UNL,
+                    placement=PlacementType.PRIVATE,
+                    inception_date=f"{req.treaty_year}-01-01",
+                    expiry_date=f"{req.treaty_year}-12-31",
+                    portfolio_snapshot_date=snapshot_date,
+                    written_line=signed_line,
+                    signed_line=signed_line,
+                    limit=float(layer.limit_m),
+                    attachment=float(layer.attachment_m),
+                    deposit_premium=deposit_prem,
+                    rol=rol_frac,
+                    brokerage_pct=0.0,
+                    collateral_required=0.0,
+                    currency="USD",
+                    sim_set_id=base_sim_id,
+                    region_perils=[],
+                    perils=[PerilCode.WS, PerilCode.EQ],
+                    custom_tags=["Retro", "Hedge", "UNL", "Optimizer"],
+                    profile=ProgrammeProfile(
+                        legal_entity="RoaringLion Re Transformer",
+                        trading_unit="Retro & Hedging",
+                        planning_class="UNL Retrocession",
+                        new_or_renewal="NEW",
+                        cedent_group="RoaringLion Cat Fund (Ceded)",
+                        cedent_country="BMU",
+                        broker_group="Retro Market",
+                        limit_basis="UNL",
+                        inuring_note=f"Added from Frontier Explorer joint retro stack ({kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M at {layer.line_pct:.0f}% line).",
+                    ),
+                )
+                pending.append(
+                    contract_store.create_contract(
+                        payload,
+                        lineage,
+                        session=db,
+                        commit=False,
+                        record_lineage=False,
+                    )
+                )
+            db.commit()
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+        for full in pending:
+            lineage.add_link(full.programme_id, full.sim_set_id, LinkType.USES_LOSSES)
+            lineage.add_link(full.programme_id, full.graph.graph_id, LinkType.USES_STRUCTURE)
+            created.append(
+                RetroAppliedContract(
+                    programme_id=full.programme_id,
+                    programme_name=full.programme_name,
+                    structure=full.structure.value,
+                    status=full.status.value,
+                    signed_line=full.signed_line,
+                    limit=full.limit,
+                    attachment=full.attachment,
+                    deposit_premium=full.deposit_premium,
+                    rol=full.rol,
+                )
+            )
+        return RetroApplyResponse(
+            created_contracts=created,
+            count=len(created),
+            status=target_status.value,
+        )
 
     # ── Phase 5: Cat Model API Orchestrator & Synthetic Freq-Sev Generator ──
 

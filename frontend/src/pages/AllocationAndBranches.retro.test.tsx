@@ -1,32 +1,110 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AllocationAndBranches } from './AllocationAndBranches';
 
+const fetchJson = vi.hoisted(() => vi.fn());
+const postJson = vi.hoisted(() => vi.fn(async () => ({ waterfall: {}, layers: [], retroCostConservationError: 0 })));
+
 vi.mock('../api/client', () => ({
-  fetchJson: vi.fn(async () => []),
-  postJson: vi.fn(async () => ({ waterfall: {}, layers: [], retroCostConservationError: 0 })),
+  fetchJson,
+  postJson,
 }));
 
 vi.mock('../components/RetroMarketCurveChart', () => ({
-  RetroMarketCurveChart: ({ title }: { title: string }) => <div>{title}</div>,
+  RetroMarketCurveChart: ({
+    title,
+    points,
+    onChange,
+  }: {
+    title: string;
+    points: { lolPct: number; rolPct: number }[];
+    onChange: (next: { lolPct: number; rolPct: number }[]) => void;
+  }) => (
+    <div>
+      <div>{title}</div>
+      <pre data-testid={`curve-${title}`}>{JSON.stringify(points)}</pre>
+      <button type="button" onClick={() => onChange([{ lolPct: 8, rolPct: 13 }, { lolPct: 42, rolPct: 50 }])}>
+        drag {title}
+      </button>
+    </div>
+  ),
 }));
+
+const serverCurves = {
+  bookId: 'fund-main-j27',
+  aggregate: [
+    { lolPct: 5, rolPct: 6 },
+    { lolPct: 50, rolPct: 45 },
+  ],
+  occurrence: [
+    { lolPct: 5, rolPct: 11 },
+    { lolPct: 40, rolPct: 48 },
+  ],
+};
 
 describe('Retro market curves', () => {
   beforeEach(() => {
     localStorage.clear();
+    fetchJson.mockReset();
+    postJson.mockClear();
   });
 
-  it('shows a separate curve for aggregate XL and catastrophe XL', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('shows a separate curve for aggregate XL and catastrophe XL', async () => {
+    fetchJson.mockImplementation(async (url: string) => (String(url).includes('retro-market-curves') ? serverCurves : []));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
         <AllocationAndBranches />
       </QueryClientProvider>,
     );
-    expect(screen.getByText('Aggregate XL')).toBeTruthy();
+    expect(await screen.findByText('Aggregate XL')).toBeTruthy();
     expect(screen.getByText('Catastrophe XL')).toBeTruthy();
     expect(screen.getByText(/rate on line vs loss on line/i)).toBeTruthy();
+  });
+
+  it('loads the Cat XL chart from the book on the server instead of localStorage', async () => {
+    localStorage.setItem(
+      'roaringlion.retroMarketCurves',
+      JSON.stringify({
+        aggregate: [{ lolPct: 1, rolPct: 2 }],
+        occurrence: [{ lolPct: 3, rolPct: 99 }],
+      }),
+    );
+    fetchJson.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/books/fund-main-j27/retro-market-curves')) {
+        if (init?.method === 'PUT') return { bookId: 'fund-main-j27', ...JSON.parse(String(init.body)) };
+        return serverCurves;
+      }
+      return [];
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AllocationAndBranches />
+      </QueryClientProvider>,
+    );
+
+    const cat = await screen.findByTestId('curve-Catastrophe XL');
+    expect(cat.textContent).toContain('"rolPct":11');
+    expect(cat.textContent).not.toContain('99');
+    expect(localStorage.getItem('roaringlion.retroMarketCurves')).toContain('99');
+
+    fireEvent.click(screen.getByRole('button', { name: 'drag Catastrophe XL' }));
+    await waitFor(() => {
+      const puts = fetchJson.mock.calls.filter((call) => call[1]?.method === 'PUT');
+      expect(puts).toHaveLength(1);
+      expect(String(puts[0][0])).toBe('/api/books/fund-main-j27/retro-market-curves');
+      const body = JSON.parse(String(puts[0][1].body));
+      expect(body.occurrence[0]).toEqual({ lolPct: 8, rolPct: 13 });
+      expect(body.aggregate[0].rolPct).toBe(6);
+    });
+    expect(localStorage.getItem('roaringlion.retroMarketCurves')).toContain('99');
+    expect(screen.getByTestId('curve-Catastrophe XL').textContent).toContain('"rolPct":13');
   });
 });

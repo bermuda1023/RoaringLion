@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout';
 import { DealStatusBadge, LayerStatusBadge } from '../components/DealStatusBadge';
@@ -64,8 +64,14 @@ import {
   type FrontierPreset,
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
-import { objectiveDefinition, OPTIMIZER_OBJECTIVES, returnOnCollateralPct } from '../utils/optimizerObjectives';
-import { loadRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
+import { objectiveDefinition, returnOnCollateralPct } from '../utils/optimizerObjectives';
+import { DEFAULT_RETRO_CURVES, fetchRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
+import {
+  FrontierRetroStackPanel,
+  type RetroApplyResponse,
+  type RetroInForceHedge,
+  type RetroPackageLayer,
+} from '../components/RetroPackageSummary';
 
 interface FrontierExplorerResponse {
   mode: string;
@@ -83,6 +89,7 @@ interface FrontierExplorerResponse {
   peakReturnToTvar1000Index?: number;
   peakReturnToStdDevIndex?: number;
   frontier: FrontierExplorerPoint[];
+  inForceHedges?: RetroInForceHedge[];
   dealStability?: DealStabilitySummary | null;
   conflicts?: ConstraintConflict[];
 }
@@ -106,6 +113,19 @@ type PortfolioPolicyState = {
   maxAttachmentM: number | null;
 };
 
+type WorkbenchObjective = 'RETURN' | 'TAIL' | 'COLLATERAL';
+const TAIL_RETURN_PERIODS = [100, 250, 1000] as const;
+type TailReturnPeriod = (typeof TAIL_RETURN_PERIODS)[number];
+const UNCONSTRAINED_TVAR_M = 1_000_000;
+
+function wireObjective(kind: WorkbenchObjective, period: TailReturnPeriod): OptimizerObjective {
+  if (kind === 'RETURN') return 'MAX_EXPECTED_PROFIT';
+  if (kind === 'COLLATERAL') return 'MAX_RETURN_ON_COLLATERAL';
+  if (period === 100) return 'MAX_RETURN_ON_TVAR_100';
+  if (period === 1000) return 'MAX_RETURN_ON_TVAR_1000';
+  return 'MAX_RETURN_ON_TVAR_250';
+}
+
 const EMPTY_PORTFOLIO_POLICY: PortfolioPolicyState = {
   maxSingleLayerLimitM: null,
   maxSingleLayerCapitalPct: null,
@@ -126,6 +146,15 @@ function optionalPositive(v: number | null | undefined): number | null {
 
 function constraintKindIndex(constraints: DynamicConstraint[], idx: number, kind: DynamicConstraint['kind']): number {
   return constraints.slice(0, idx + 1).filter((c) => c.kind === kind).length - 1;
+}
+
+function isPortfolioTvarRow(c: DynamicConstraint): c is Extract<DynamicConstraint, { kind: 'TVAR' }> {
+  return c.kind === 'TVAR' && !c.regionPerilKey && (c.returnPeriod === 100 || c.returnPeriod === 250);
+}
+
+/** Index of this row in the tvarCaps array that is actually sent. Portfolio-wide 1-in-100 and 1-in-250 rows are not in that array. */
+function sentTvarCapIndex(constraints: DynamicConstraint[], idx: number): number {
+  return constraints.slice(0, idx + 1).filter((c) => c.kind === 'TVAR' && !isPortfolioTvarRow(c)).length - 1;
 }
 
 type SubTab = 'results' | 'config' | 'portfolio';
@@ -237,8 +266,9 @@ export function PortfolioOptimizer({
   // Core Optimization Config state
   const [mode, setMode] = useState<OptimizerMode>('FORWARD_PLANNING');
   const [view, setView] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
-  const [objective, setObjective] = useState<OptimizerObjective>('MAX_EXPECTED_PROFIT');
-  const [riskLambda, setRiskLambda] = useState(0.15);
+  const [objectiveKind, setObjectiveKind] = useState<WorkbenchObjective>('RETURN');
+  const [tailReturnPeriod, setTailReturnPeriod] = useState<TailReturnPeriod>(250);
+  const objective = wireObjective(objectiveKind, tailReturnPeriod);
   const [localCapital, setLocalCapital] = useState(450);
   const totalCapital = controlledCapital ?? localCapital;
   const setTotalCapital = (next: number) => {
@@ -246,25 +276,28 @@ export function PortfolioOptimizer({
     if (onChangeCapital) onChangeCapital(clean);
     else setLocalCapital(clean);
   };
-  const [maxTvar100, setMaxTvar100] = useState(95);
-  const [maxTvar250, setMaxTvar250] = useState(115);
   const [minLine, setMinLine] = useState(0.0);
   const [bandPct, setBandPct] = useState(25);
-  const [includeRetro, setIncludeRetro] = useState(true);
-  const [retroLimit, setRetroLimit] = useState(25);
-  const [retroTrigger, setRetroTrigger] = useState(40);
   const [suggestRetro, setSuggestRetro] = useState(false);
-  const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(() => loadRetroCurves());
+  const [keepInForceHedges, setKeepInForceHedges] = useState(true);
+  const [retroCostOfCapital, setRetroCostOfCapital] = useState(10);
+  const [buyAggXl, setBuyAggXl] = useState(true);
+  const [buyCatXl, setBuyCatXl] = useState(true);
+  const [retroAsOf, setRetroAsOf] = useState('');
+  const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(DEFAULT_RETRO_CURVES);
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
-  const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(15);
+  const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
   const [minRetroLayers, setMinRetroLayers] = useState<number | null>(null);
-  const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(2);
+  const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(null);
   const [minRetroRol, setMinRetroRol] = useState<number | null>(null);
   const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
+  const [appliedRetroResult, setAppliedRetroResult] = useState<RetroApplyResponse | null>(null);
   const [numPoints, setNumPoints] = useState(12);
 
   // Dynamic constraints builder (Analyze Re-style Add/Remove Constraints)
   const [constraints, setConstraints] = useState<DynamicConstraint[]>([
+    { id: 'c-tvar-100', kind: 'TVAR', returnPeriod: 100, maxTvarM: 95, regionPerilKey: '' },
+    { id: 'c-tvar-250', kind: 'TVAR', returnPeriod: 250, maxTvarM: 115, regionPerilKey: '' },
     { id: 'c-fl', kind: 'RP_CAP', regionPerilKey: 'US-FL-WS', maxLimitM: 75 },
     { id: 'c-el', kind: 'EL_CAP', maxRatio: 0.35 },
   ]);
@@ -335,13 +368,23 @@ export function PortfolioOptimizer({
     setOffset(0);
   };
 
-  const buildPayload = () => {
+  const buildPayload = (opts?: { suggestRetroOverride?: boolean; curvesOverride?: RetroMarketCurves }) => {
     const regionPerilCaps = constraints
       .filter((c): c is Extract<DynamicConstraint, { kind: 'RP_CAP' }> => c.kind === 'RP_CAP')
       .map((c) => ({ regionPerilKey: c.regionPerilKey, maxLimitM: c.maxLimitM }));
 
-    const tvarCaps = constraints
-      .filter((c): c is Extract<DynamicConstraint, { kind: 'TVAR' }> => c.kind === 'TVAR')
+    const tvarRows = constraints.filter((c): c is Extract<DynamicConstraint, { kind: 'TVAR' }> => c.kind === 'TVAR');
+    const portfolioTvarCap = (period: number) => {
+      const caps = tvarRows
+        .filter((c) => c.returnPeriod === period && !c.regionPerilKey && Number.isFinite(c.maxTvarM) && c.maxTvarM > 0)
+        .map((c) => c.maxTvarM);
+      return caps.length > 0 ? Math.min(...caps) : UNCONSTRAINED_TVAR_M;
+    };
+    const maxTvar100 = portfolioTvarCap(100);
+    const maxTvar250 = portfolioTvarCap(250);
+    // Portfolio-wide 1-in-100 and 1-in-250 rows are the dedicated caps. Region rows and other return periods stay extra caps.
+    const tvarCaps = tvarRows
+      .filter((c) => Boolean(c.regionPerilKey) || (c.returnPeriod !== 100 && c.returnPeriod !== 250))
       .map((c) => ({
         returnPeriod: c.returnPeriod,
         maxTvarM: c.maxTvarM,
@@ -381,12 +424,14 @@ export function PortfolioOptimizer({
     });
 
     const pol = portfolioPolicy;
+    const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
+    const curves = opts?.curvesOverride ?? retroCurves;
     return {
       mode,
       includedStatuses: customStatuses,
       granularity: 'LAYER',
       objective,
-      riskAversionLambda: riskLambda,
+      riskAversionLambda: 0.15,
       view,
       totalCapital,
       maxDeployedCollateral: totalCapital,
@@ -413,24 +458,24 @@ export function PortfolioOptimizer({
       tvarCaps,
       layerBounds: boundsList,
       minLineSizeShare: minLine,
-      includeRetroIlwCandidate: includeRetro,
-      retroIlwLimitM: retroLimit,
-      retroIlwTriggerBn: retroTrigger,
-      suggestRetroFromMarket: suggestRetro,
-      ...(suggestRetro
-        ? {
-            retroMarketCurves: [
-              { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
-              { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
-            ],
-            minRetroPremiumM: minRetroPremium,
-            maxRetroPremiumM: maxRetroPremium,
-            minRetroLayers: minRetroLayers,
-            maxRetroLayers: maxRetroLayers,
-            minRetroRolPct: minRetroRol,
-            maxRetroRolPct: maxRetroRol,
-          }
-        : {}),
+      lockInForceHedges: keepInForceHedges,
+      includeRetroIlwCandidate: false,
+      suggestRetroFromMarket: useRetro,
+      includeRetroAggXl: buyAggXl,
+      includeRetroCatXl: buyCatXl,
+      retroMarketCurves: useRetro
+        ? [
+            { structure: 'AGGREGATE' as const, points: curves.aggregate },
+            { structure: 'OCCURRENCE' as const, points: curves.occurrence },
+          ]
+        : [],
+      minRetroPremiumM: useRetro ? minRetroPremium : null,
+      maxRetroPremiumM: useRetro ? maxRetroPremium : null,
+      minRetroLayers: useRetro ? minRetroLayers : null,
+      maxRetroLayers: useRetro ? maxRetroLayers : null,
+      minRetroRolPct: useRetro ? minRetroRol : null,
+      maxRetroRolPct: useRetro ? maxRetroRol : null,
+      retroCostOfCapitalPct: retroCostOfCapital,
     };
   };
 
@@ -441,16 +486,16 @@ export function PortfolioOptimizer({
       mode,
       customStatuses,
       objective,
-      riskLambda,
       view,
       totalCapital,
-      maxTvar100,
-      maxTvar250,
       minLine,
-      includeRetro,
-      retroLimit,
-      retroTrigger,
+      constraints,
+      layerBounds,
+      portfolioPolicy,
+      keepInForceHedges,
       suggestRetro,
+      buyAggXl,
+      buyCatXl,
       retroCurves,
       minRetroPremium,
       maxRetroPremium,
@@ -458,9 +503,7 @@ export function PortfolioOptimizer({
       maxRetroLayers,
       minRetroRol,
       maxRetroRol,
-      constraints,
-      layerBounds,
-      portfolioPolicy,
+      retroCostOfCapital,
     ],
   );
 
@@ -506,9 +549,15 @@ export function PortfolioOptimizer({
   );
 
   const exploreMut = useMutation({
-    mutationFn: () => {
+    mutationFn: async (opts?: { suggestRetroOverride?: boolean }) => {
       const sig = currentConstraintSig;
-      return postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, buildPayload()).then(
+      const curves = await fetchRetroCurves();
+      setRetroCurves(curves);
+      const payload = buildPayload({
+        suggestRetroOverride: opts?.suggestRetroOverride,
+        curvesOverride: curves,
+      });
+      return postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, payload).then(
         (res) => ({ res, sig }),
       );
     },
@@ -529,12 +578,30 @@ export function PortfolioOptimizer({
     },
   });
 
-  const didAutoRunRef = useRef(false);
-  useEffect(() => {
-    if (didAutoRunRef.current) return;
-    didAutoRunRef.current = true;
-    exploreMut.mutate();
-  }, []);
+  const applyRetroMut = useMutation({
+    mutationFn: ({ layers, status }: { layers: RetroPackageLayer[]; status: 'QUOTED' | 'BOUND' }) =>
+      postJson<RetroApplyResponse>('/api/optimizer/retro-apply', {
+        layers: layers.map((l) => ({
+          structure: l.structure,
+          attachmentM: l.attachmentM,
+          limitM: l.limitM,
+          linePct: l.linePct,
+          rolPct: l.rolPct,
+        })),
+        status,
+        asOfDate: retroAsOf.trim() || null,
+        confirmed: true,
+      }),
+    onSuccess: (res) => {
+      setAppliedRetroResult(res);
+      qc.invalidateQueries({ queryKey: ['optimizerCandidates'] });
+      qc.invalidateQueries({ queryKey: ['optimizerBaseline'] });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['health'] });
+      qc.invalidateQueries({ queryKey: ['portfolioRollup'] });
+    },
+  });
 
   const data = exploreMut.data?.res;
   const activePoint: FrontierExplorerPoint | null =
@@ -825,20 +892,35 @@ export function PortfolioOptimizer({
                     Primary objective
                     <select
                       aria-label="Primary objective"
-                      value={objective}
-                      onChange={(e) => setObjective(e.target.value as OptimizerObjective)}
+                      value={objectiveKind}
+                      onChange={(e) => setObjectiveKind(e.target.value as WorkbenchObjective)}
                       style={{ width: '100%', marginTop: 4 }}
                     >
-                      {OPTIMIZER_OBJECTIVES.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
+                      <option value="RETURN">Max expected return</option>
+                      <option value="TAIL">Best return per unit of tail</option>
+                      <option value="COLLATERAL">Return on trust collateral</option>
                     </select>
                     <span className="objective-definition" data-testid="objective-definition">
                       {objectiveDefinition(objective)}
                     </span>
                   </label>
+                  {objectiveKind === 'TAIL' && (
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Tail return period
+                      <select
+                        aria-label="Tail return period"
+                        value={tailReturnPeriod}
+                        onChange={(e) => setTailReturnPeriod(Number(e.target.value) as TailReturnPeriod)}
+                        style={{ width: '100%', marginTop: 4 }}
+                      >
+                        {TAIL_RETURN_PERIODS.map((period) => (
+                          <option key={period} value={period}>
+                            1-in-{period}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Horizon Mode
                     <select
@@ -924,30 +1006,6 @@ export function PortfolioOptimizer({
                     </div>
                   </div>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Target 1-in-250 TVaR ($M)
-                    <input
-                      type="number"
-                      value={maxTvar250}
-                      onChange={(e) => setMaxTvar250(Number(e.target.value))}
-                      style={{ width: '100%', marginTop: 4 }}
-                    />
-                    <div className="constraint-row-baseline">
-                      <ConstraintBaselineChip ev={baselineEvals.max_tvar_250} compact />
-                    </div>
-                  </label>
-                  <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Max 1-in-100 TVaR ($M)
-                    <input
-                      type="number"
-                      value={maxTvar100}
-                      onChange={(e) => setMaxTvar100(Number(e.target.value))}
-                      style={{ width: '100%', marginTop: 4 }}
-                    />
-                    <div className="constraint-row-baseline">
-                      <ConstraintBaselineChip ev={baselineEvals.max_tvar_100} compact />
-                    </div>
-                  </label>
-                  <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Min Line Share % (MILP &gt; 0)
                     <input
                       type="number"
@@ -970,18 +1028,6 @@ export function PortfolioOptimizer({
                       style={{ width: '100%', marginTop: 6 }}
                     />
                   </label>
-                  {objective === 'MAX_RISK_ADJUSTED_RETURN' && (
-                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Risk Aversion λ
-                      <input
-                        type="number"
-                        step="0.05"
-                        value={riskLambda}
-                        onChange={(e) => setRiskLambda(Number(e.target.value))}
-                        style={{ width: '100%', marginTop: 4 }}
-                      />
-                    </label>
-                  )}
                 </div>
 
                 {currentCapitalExceeded && (
@@ -1005,49 +1051,54 @@ export function PortfolioOptimizer({
                     borderTop: '1px solid var(--surface-3)',
                   }}
                 >
-                  <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <label
+                    style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                    title="Bound hedges stay at their current line in the frontier, and hedge ideas are sized on what they leave. Untick to let the optimizer drop or resize them."
+                  >
                     <input
                       type="checkbox"
-                      checked={includeRetro}
-                      onChange={(e) => setIncludeRetro(e.target.checked)}
+                      checked={keepInForceHedges}
+                      onChange={(e) => setKeepInForceHedges(e.target.checked)}
                     />
-                    Include Candidate Retro FL ILW Hedge
+                    Keep in-force hedges in the portfolio
                   </label>
-                  {includeRetro && (
-                    <>
-                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Limit ($M)
-                        <input
-                          type="number"
-                          value={retroLimit}
-                          onChange={(e) => setRetroLimit(Number(e.target.value))}
-                          style={{ width: 65, marginLeft: 4 }}
-                        />
-                      </label>
-                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Trigger ($B)
-                        <input
-                          type="number"
-                          value={retroTrigger}
-                          onChange={(e) => setRetroTrigger(Number(e.target.value))}
-                          style={{ width: 65, marginLeft: 4 }}
-                        />
-                      </label>
-                    </>
-                  )}
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                     <input
                       type="checkbox"
+                      data-testid="joint-retro-toggle"
                       checked={suggestRetro}
                       onChange={(e) => {
-                        setRetroCurves(loadRetroCurves());
+                        void fetchRetroCurves().then(setRetroCurves).catch(() => undefined);
                         setSuggestRetro(e.target.checked);
+                        setAppliedRetroResult(null);
                       }}
                     />
-                    Suggest retro from market curves
+                    Optimize retro hedges with the frontier
                   </label>
                   {suggestRetro && (
                     <>
+                      <span className="deal-sub">
+                        Agg XL and Cat XL covers priced off your retro market curves are optimized jointly with your inwards lines on every frontier point
+                        {keepInForceHedges ? ', net of in-force hedges' : ''}. Run Frontier Explorer to see each point&apos;s stack and add it to the book.
+                      </span>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Snapshot date
+                        <input
+                          type="date"
+                          aria-label="UNL snapshot date"
+                          value={retroAsOf}
+                          onChange={(e) => setRetroAsOf(e.target.value)}
+                          style={{ marginLeft: 4 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input type="checkbox" checked={buyAggXl} onChange={(e) => setBuyAggXl(e.target.checked)} />
+                        Aggregate XL
+                      </label>
+                      <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input type="checkbox" checked={buyCatXl} onChange={(e) => setBuyCatXl(e.target.checked)} />
+                        Catastrophe XL
+                      </label>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         Min spend $M
                         <input
@@ -1110,6 +1161,23 @@ export function PortfolioOptimizer({
                           value={maxRetroRol ?? ''}
                           onChange={(e) => setMaxRetroRol(e.target.value === '' ? null : Number(e.target.value))}
                           style={{ width: 58, marginLeft: 4 }}
+                        />
+                      </label>
+                      <label
+                        style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                        title="Reference cost of capital for comparing retro net cost against 1-in-250 TVaR relief."
+                      >
+                        Cost of capital %
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={retroCostOfCapital}
+                          onChange={(e) => {
+                            const next = Number(e.target.value);
+                            setRetroCostOfCapital(Number.isFinite(next) ? Math.min(100, Math.max(0, next)) : 10);
+                          }}
+                          style={{ width: 52, marginLeft: 4 }}
                         />
                       </label>
                     </>
@@ -1272,7 +1340,7 @@ export function PortfolioOptimizer({
 
                 {constraints.length === 0 ? (
                   <div style={{ color: 'var(--text-faint)', fontSize: 12 }}>
-                    No extra constraints added (base collateral &amp; 1-in-100 / 1-in-250 TVaR still apply).
+                    No extra constraints. Deployed capital still has to stay within fund capital.
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1305,6 +1373,7 @@ export function PortfolioOptimizer({
                         {c.kind === 'TVAR' && (
                           <>
                             <select
+                              aria-label={`TVaR return period ${idx + 1}`}
                               value={c.returnPeriod}
                               onChange={(e) =>
                                 setConstraints((cs) =>
@@ -1337,6 +1406,7 @@ export function PortfolioOptimizer({
                               Max $M
                               <input
                                 type="number"
+                                aria-label={`Max 1-in-${c.returnPeriod} TVaR $M`}
                                 value={c.maxTvarM}
                                 onChange={(e) =>
                                   setConstraints((cs) =>
@@ -1472,8 +1542,13 @@ export function PortfolioOptimizer({
                         )}
 
                         <div className="constraint-row-baseline">
-                          {c.kind === 'TVAR' && (
-                            <ConstraintBaselineChip ev={baselineEvals[`tvar:${constraintKindIndex(constraints, idx, 'TVAR')}`]} />
+                          {c.kind === 'TVAR' && isPortfolioTvarRow(c) && (
+                            <ConstraintBaselineChip
+                              ev={baselineEvals[c.returnPeriod === 100 ? 'max_tvar_100' : 'max_tvar_250']}
+                            />
+                          )}
+                          {c.kind === 'TVAR' && !isPortfolioTvarRow(c) && (
+                            <ConstraintBaselineChip ev={baselineEvals[`tvar:${sentTvarCapIndex(constraints, idx)}`]} />
                           )}
                           {c.kind === 'RP_CAP' && (
                             <ConstraintBaselineChip
@@ -1773,6 +1848,26 @@ export function PortfolioOptimizer({
                   </div>
                 </div>
 
+                {/* Joint Retro Hedge Stack for the active frontier point */}
+                {activePoint.retroStack && (
+                  <FrontierRetroStackPanel
+                    pointIndex={activePoint.pointIndex}
+                    pkg={activePoint.retroStack}
+                    inForceHedges={data.inForceHedges ?? []}
+                    applying={applyRetroMut.isPending}
+                    applyError={applyRetroMut.error ? String((applyRetroMut.error as Error).message) : null}
+                    appliedResult={appliedRetroResult}
+                    onConfirmApply={async (layers, status) => {
+                      await applyRetroMut.mutateAsync({ layers, status });
+                    }}
+                    onResimulate={() => {
+                      setSuggestRetro(false);
+                      setAppliedRetroResult(null);
+                      exploreMut.mutate({ suggestRetroOverride: false });
+                    }}
+                  />
+                )}
+
                 {/* Row 1: Pareto Frontier + Diverging Share Summary */}
                 <div className="grid-2" style={{ marginBottom: 14 }}>
                   <div className="panel">
@@ -1943,6 +2038,24 @@ export function PortfolioOptimizer({
                           { label: 'TVaR 1-in-1000 ($M)', a: data.initialPortfolio.tvar1000M, b: activePoint.metrics.tvar1000M, goodUp: false, fmt: 'money' as const },
                           { label: 'Loss Std Dev ($M)', a: data.initialPortfolio.stdDevM ?? 0, b: activePoint.metrics.stdDevM ?? 0, goodUp: false, fmt: 'money' as const },
                           { label: 'Deployed Capital ($M)', a: data.initialPortfolio.deployedCollateralM, b: activePoint.metrics.deployedCollateralM, goodUp: false, fmt: 'money' as const },
+                          ...((data.initialPortfolio.retroPremiumM ?? 0) > 0 || (activePoint.metrics.retroPremiumM ?? 0) > 0
+                            ? [
+                                {
+                                  label: 'Retro / Hedge Premium ($M)',
+                                  a: data.initialPortfolio.retroPremiumM ?? 0,
+                                  b: activePoint.metrics.retroPremiumM ?? 0,
+                                  goodUp: false,
+                                  fmt: 'money' as const,
+                                },
+                                {
+                                  label: 'Retro Expected Recovery ($M)',
+                                  a: data.initialPortfolio.retroExpectedRecoveryM ?? 0,
+                                  b: activePoint.metrics.retroExpectedRecoveryM ?? 0,
+                                  goodUp: true,
+                                  fmt: 'money' as const,
+                                },
+                              ]
+                            : []),
                           {
                             label: `Capital Utilization (% of ${fmtMoneyM(data.fundCapitalM ?? totalCapital, 0)})`,
                             a:

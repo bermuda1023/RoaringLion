@@ -1,7 +1,7 @@
 """Bounded, streaming-safe parsers for submission intake (YELT/ELT, PDF, Excel, Text).
 
 Heavy document libraries (`pypdf`, `openpyxl`) are imported lazily inside their parser
-functions so startup RSS on 512 MB containers stays unchanged.
+functions so startup RSS on 2 GB RAM containers (1400 MB process cap) stays minimal.
 """
 
 from __future__ import annotations

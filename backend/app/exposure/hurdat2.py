@@ -1,7 +1,7 @@
 """NOAA HURDAT2 historical hurricane catalog & parametric Holland/Willoughby wind-field generator.
 
 Ported from ExposureEclipse (`backend/app/services/hurdat2.py` + `county_wind.py`)
-and optimized for RoaringLion's 512 MB Render memory budget:
+and optimized for RoaringLion's 2 GB RAM Render host (1400 MB process cap):
 - Live-fetches NOAA HURDAT2 Atlantic best-track text file (`year >= 1950`) on demand
   with compact `slots=True` dataclasses (~3 MB RAM), plus a graceful offline fallback
   to curated major US landfalling hurricanes when NOAA is unreachable.
@@ -483,7 +483,7 @@ def _fallback_storms() -> list[HurdatStorm]:
     return out
 
 
-# Process-level TTL cache (max 1 catalog entry) to stay tiny under 512 MB Render cap
+# Process-level TTL cache (max 1 catalog entry) to stay well within the 2 GB RAM / 1400 MB process cap
 _CATALOG_CACHE: dict[str, Any] = {"ts": 0.0, "storms": None, "live": False, "source": ""}
 
 

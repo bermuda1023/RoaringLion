@@ -1,6 +1,6 @@
 """Lightweight Exposure Eclipse overlays & industry book for RoaringLion.
 
-Designed to stay well within Render's 512 MB RAM budget:
+Designed to stay well within Render's 2 GB RAM host and 1400 MB process cap:
 - Industry exposure CSV (86 KB, 1,276 US counties) is lazy-loaded once.
 - Hazard grids (tornado / hail, ~650 KB each) are read on demand and not pinned
   permanently in RAM.

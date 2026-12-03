@@ -1,6 +1,6 @@
 import * as echarts from 'echarts';
 import { useEffect, useRef } from 'react';
-import { clampDraggedPoint, type RetroCurvePoint } from '../utils/retroMarketCurve';
+import { chartRelationship, clampDraggedPoint, type RetroCurvePoint } from '../utils/retroMarketCurve';
 
 export function RetroMarketCurveChart({
   title,
@@ -25,6 +25,7 @@ export function RetroMarketCurveChart({
     chartRef.current = chart;
 
     const draw = (pts: RetroCurvePoint[]) => {
+      const view = chartRelationship(pts);
       chart.setOption({
         animation: false,
         grid: { left: 52, right: 16, top: 16, bottom: 40 },
@@ -34,20 +35,21 @@ export function RetroMarketCurveChart({
           name: 'Loss on line %',
           nameLocation: 'middle',
           nameGap: 26,
-          min: 0,
-          max: 80,
+          min: view.axis.lolMin,
+          max: view.axis.lolMax,
         },
         yAxis: {
           type: 'value',
           name: 'Rate on line %',
           nameGap: 36,
-          min: 0,
-          max: 80,
+          min: view.axis.rolMin,
+          max: view.axis.rolMax,
         },
         series: [
           {
             type: 'line',
-            data: pts.map((p) => [p.lolPct, p.rolPct]),
+            clip: true,
+            data: view.line.map((p) => [p.lolPct, p.rolPct]),
             showSymbol: false,
             silent: true,
             lineStyle: { width: 2, color: '#3d7ea6' },
@@ -55,7 +57,7 @@ export function RetroMarketCurveChart({
         ],
       });
       chart.setOption({
-        graphic: pts.map((p, index) => {
+        graphic: view.line.map((p, index) => {
           const pixel = chart.convertToPixel({ xAxisIndex: 0, yAxisIndex: 0 }, [p.lolPct, p.rolPct]);
           return {
             type: 'circle',
@@ -70,7 +72,8 @@ export function RetroMarketCurveChart({
               const y = this.position?.[1] ?? this.y ?? 0;
               const value = chart.convertFromPixel({ xAxisIndex: 0, yAxisIndex: 0 }, [x, y]) as number[];
               if (!value || value.length < 2 || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) return;
-              onChangeRef.current(clampDraggedPoint(pointsRef.current, index, value[0], value[1]));
+              const ordered = chartRelationship(pointsRef.current).line;
+              onChangeRef.current(clampDraggedPoint(ordered, index, value[0], value[1]));
             },
           };
         }),

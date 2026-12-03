@@ -184,6 +184,16 @@ class PortfolioBranchRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
+class BookRetroCurveRecord(Base):
+    """Rate-on-line vs loss-on-line chart for one book. Not a contract and not a bind."""
+
+    __tablename__ = "book_retro_curves"
+
+    book_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    curves_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
 class ScenarioRecord(Base):
     __tablename__ = "scenarios"
 

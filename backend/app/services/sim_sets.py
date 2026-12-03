@@ -31,7 +31,7 @@ def _sim_dir() -> Path:
 
 
 def _trim_memory() -> None:
-    """Release unused PyArrow/Python/glibc heap pages back to the OS (important on 512MB containers)."""
+    """Release unused PyArrow/Python/glibc heap pages back to the OS (keeps RSS within the 1400 MB process cap on 2 GB RAM containers)."""
     try:
         pa.default_memory_pool().release_unused()
     except Exception:

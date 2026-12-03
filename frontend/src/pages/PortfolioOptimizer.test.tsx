@@ -11,7 +11,7 @@ import {
   type ProgrammeStatus,
 } from '../types/contracts';
 import { defaultStatusesForMode } from '../utils/optimizerStatuses';
-import { RETRO_CURVE_STORAGE_KEY } from '../utils/retroMarketCurve';
+import { retroCurvesUrl } from '../utils/retroMarketCurve';
 import { PortfolioOptimizer } from './PortfolioOptimizer';
 
 vi.mock('../api/client', () => ({ fetchJson: vi.fn(), postJson: vi.fn() }));
@@ -155,10 +155,25 @@ function routeOptimizerPost(url: string, body?: unknown) {
   if (url.startsWith('/api/optimizer/baseline')) {
     return baselineResponse();
   }
-  return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null });
+  if (url.startsWith('/api/optimizer/retro-apply')) {
+    const req = (body ?? {}) as { layers?: { structure: string; limitM: number; attachmentM: number; linePct: number; rolPct: number }[]; status?: string };
+    const created = (req.layers ?? []).map((l, idx) => ({
+      programmeId: `prog-retro-created-${idx + 1}`,
+      programmeName: `Retro ${l.structure === 'AGGREGATE' ? 'Agg XL' : 'Cat XL'} ${l.limitM}M xs ${l.attachmentM.toFixed(1)}M`,
+      structure: l.structure === 'AGGREGATE' ? 'AGG_XL' : 'OCC_XL',
+      status: req.status ?? 'QUOTED',
+      signedLine: l.linePct / 100,
+      limit: l.limitM,
+      attachment: l.attachmentM,
+      depositPremium: (l.limitM * l.rolPct) / 100,
+      rol: l.rolPct / 100,
+    }));
+    return { createdContracts: created, count: created.length, status: req.status ?? 'QUOTED' };
+  }
+  return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean });
 }
 
-function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null }) {
+function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean }) {
   const statuses = payload.includedStatuses ?? defaultStatusesForMode('FORWARD_PLANNING');
   const layers = dealsIn(statuses).map((d) => ({
     layerKey: `${d.programmeId}::lyr`,
@@ -183,6 +198,60 @@ function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null }
     coVar250M: 7,
     coVar250Pct: 30,
   }));
+  const retroStack = payload.suggestRetroFromMarket
+    ? {
+        layers: [
+          {
+            structure: 'OCCURRENCE' as const,
+            stackPosition: 1,
+            addedStep: 1,
+            attachmentM: 30,
+            limitM: 25,
+            exhaustM: 55,
+            linePct: 50,
+            lineLimitM: 12.5,
+            lolPct: 10,
+            rolPct: 14,
+            premiumM: 1.75,
+            expectedRecoveryM: 1.25,
+            netCostM: 0.5,
+            tvar250ReliefM: 11,
+            attachProbabilityPct: 12,
+            exhaustProbabilityPct: 2,
+          },
+          {
+            structure: 'OCCURRENCE' as const,
+            stackPosition: 2,
+            addedStep: 2,
+            attachmentM: 55,
+            limitM: 25,
+            exhaustM: 80,
+            linePct: 100,
+            lineLimitM: 25,
+            lolPct: 3,
+            rolPct: 10,
+            premiumM: 2.5,
+            expectedRecoveryM: 0.75,
+            netCostM: 1.75,
+            tvar250ReliefM: 20,
+            attachProbabilityPct: 2,
+            exhaustProbabilityPct: 0.5,
+          },
+        ],
+        premiumM: 4.25,
+        expectedRecoveryM: 2,
+        netCostM: 2.25,
+        lineLimitM: 37.5,
+        gross: { expectedLossM: 42, var100M: 80, tvar250M: 100 },
+        current: { expectedLossM: 40, var100M: 72, tvar250M: 90 },
+        after: { expectedLossM: 38, var100M: 50, tvar250M: 59 },
+        tvar250ReliefM: 31,
+        var100ReliefM: 22,
+        considered: 12,
+        costOfCapitalPct: 10,
+        notes: [],
+      }
+    : null;
   return {
     mode: 'FORWARD_PLANNING',
     granularity: 'LAYER',
@@ -192,16 +261,33 @@ function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null }
     initialPortfolio: METRICS,
     initialLayers: layers,
     recommendedIndex: 0,
+    inForceHedges:
+      payload.lockInForceHedges !== false
+        ? [
+            {
+              programmeId: 'prog-hedge-1',
+              name: 'US Peak Wind UNL Retro XL',
+              structure: 'OCC_XL',
+              status: 'BOUND',
+              linePct: 100,
+              premiumM: 3.3,
+              expectedRecoveryM: 0.3,
+            },
+          ]
+        : [],
     frontier: [
       {
         pointIndex: 0,
         targetTvar250M: 115,
         status: 'Optimal',
         solver: 'HiGHS LP',
-        metrics: METRICS,
+        metrics: payload.suggestRetroFromMarket
+          ? { ...METRICS, retroPremiumM: 7.55, retroExpectedRecoveryM: 2.3, tvar250M: 59 }
+          : METRICS,
         layers,
         constraints: [],
         returnPeriodContributions: [],
+        retroStack,
       },
     ],
   };
@@ -211,7 +297,10 @@ const fetchMock = vi.mocked(fetchJson);
 const postMock = vi.mocked(postJson);
 
 function candidateUrls(): URLSearchParams[] {
-  return fetchMock.mock.calls.map(([url]) => new URL(url, 'http://x').searchParams);
+  return fetchMock.mock.calls
+    .map(([url]) => String(url))
+    .filter((url) => url.includes('/api/optimizer/candidates'))
+    .map((url) => new URL(url, 'http://x').searchParams);
 }
 
 interface ExplorePayload {
@@ -224,6 +313,13 @@ interface ExplorePayload {
 function lastExplorePayload() {
   const calls = postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore'));
   return calls[calls.length - 1][1] as ExplorePayload;
+}
+
+/** Solve, frontier, and explore posts. Baseline reads are not a run. */
+function solverPosts() {
+  return postMock.mock.calls.filter(([url]) =>
+    /\/api\/optimizer\/(solve|frontier|explore)(\?|$)/.test(String(url)),
+  );
 }
 
 /** Run the explorer from the config tab and return the request it sent. */
@@ -274,13 +370,28 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.getByText('Objectives & Solver Settings')).toBeTruthy();
   });
 
+  it('does not solve, sweep, or explore until Run Frontier Explorer is clicked', async () => {
+    await screen.findAllByText('Farmers Group');
+    await waitFor(() =>
+      expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/baseline'))).toBe(true),
+    );
+    expect(solverPosts()).toEqual([]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() => expect(solverPosts()).toHaveLength(1));
+    expect(String(solverPosts()[0][0])).toMatch(/^\/api\/optimizer\/explore\?/);
+  });
+
   it('builds the portfolio from the default statuses until the user changes them', async () => {
     await screen.findAllByText('Farmers Group');
-    expect(lastExplorePayload().includedStatuses).toBeNull();
+    expect(solverPosts()).toEqual([]);
     expect(candidateUrls().every((qs) => qs.getAll('includedStatuses').length === 0)).toBe(true);
     expect(within(rowFor('Farmers Group')).getByText('BOUND')).toBeTruthy();
     expect(within(rowFor('Pacific Mutual')).getByText('QUOTED')).toBeTruthy();
     expect(screen.queryByText('Zed Declined Re')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() => expect(lastExplorePayload().includedStatuses).toBeNull());
 
     const declined = await openConfig();
     expect(declined.checked).toBe(false);
@@ -344,6 +455,9 @@ describe('PortfolioOptimizer deal status selection', () => {
 
   it('warns that results are out of date after the status selection changes', async () => {
     await screen.findAllByText('Farmers Group');
+    expect(screen.queryByText(/status selection changed after this run/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await screen.findByText(/Point #1/);
     expect(screen.queryByText(/status selection changed after this run/)).toBeNull();
     fireEvent.click(await openConfig());
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
@@ -442,34 +556,116 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.queryByRole('button', { name: '0–100% Open' })).toBeNull();
   });
 
-  it('sends the saved retro curves only when the suggestion is on', async () => {
+  it('optimizes retro hedges jointly inside the frontier explorer and confirms adding the stack to the book', async () => {
     localStorage.setItem(
-      RETRO_CURVE_STORAGE_KEY,
+      'roaringlion.retroMarketCurves',
       JSON.stringify({
         aggregate: [
-          { lolPct: 5, rolPct: 9 },
-          { lolPct: 50, rolPct: 40 },
+          { lolPct: 5, rolPct: 1 },
+          { lolPct: 50, rolPct: 1 },
         ],
         occurrence: [
-          { lolPct: 5, rolPct: 12 },
-          { lolPct: 50, rolPct: 55 },
+          { lolPct: 5, rolPct: 1 },
+          { lolPct: 50, rolPct: 1 },
         ],
       }),
     );
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === retroCurvesUrl()) {
+        return {
+          bookId: 'fund-main-j27',
+          aggregate: [
+            { lolPct: 5, rolPct: 9 },
+            { lolPct: 50, rolPct: 40 },
+          ],
+          occurrence: [
+            { lolPct: 5, rolPct: 12 },
+            { lolPct: 50, rolPct: 55 },
+          ],
+        } as never;
+      }
+      return candidatesPage(url) as never;
+    });
     await openConfig();
-    const off = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean; retroMarketCurves?: unknown };
+    const off = (await runAndGetPayload()) as ExplorePayload & {
+      suggestRetroFromMarket?: boolean;
+      retroMarketCurves?: unknown[];
+    };
     expect(off.suggestRetroFromMarket).toBe(false);
-    expect(off.retroMarketCurves).toBeUndefined();
+    expect(off.retroMarketCurves).toEqual([]);
+    expect(screen.queryByRole('checkbox', { name: 'Include Candidate Retro FL ILW Hedge' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Try hedge ideas' })).toBeNull();
 
-    fireEvent.click(screen.getByRole('checkbox', { name: /Suggest retro from market curves/ }));
+    // Turn on joint retro optimization and run Frontier Explorer
+    fireEvent.click(screen.getByRole('checkbox', { name: /Optimize retro hedges with the frontier/ }));
     const on = (await runAndGetPayload()) as ExplorePayload & {
       suggestRetroFromMarket?: boolean;
+      includeRetroAggXl?: boolean;
+      includeRetroCatXl?: boolean;
+      lockInForceHedges?: boolean;
+      retroCostOfCapitalPct?: number;
       retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
     };
     expect(on.suggestRetroFromMarket).toBe(true);
-    expect(on.retroMarketCurves?.[0].structure).toBe('AGGREGATE');
+    expect(on.includeRetroAggXl).toBe(true);
+    expect(on.includeRetroCatXl).toBe(true);
+    expect(on.lockInForceHedges).toBe(true);
+    expect(on.retroCostOfCapitalPct).toBe(10);
     expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
-    expect(on.retroMarketCurves?.[1].structure).toBe('OCCURRENCE');
+    expect(localStorage.getItem('roaringlion.retroMarketCurves')).toContain('"rolPct":1');
+
+    // Switch to Frontier results tab to inspect the joint retro stack for the active point
+    fireEvent.click(screen.getByRole('button', { name: /2\. Results Dashboard/ }));
+    const stackPanel = await screen.findByTestId('frontier-retro-stack');
+    expect(within(stackPanel).getByTestId('frontier-retro-totals').textContent).toContain('$4.25');
+    expect(within(stackPanel).getByText(/Layer 2 of the Cat XL tower/)).toBeTruthy();
+    expect(within(stackPanel).getByRole('table', { name: 'Retro purchase impact' }).textContent).toContain('After in-force hedges');
+    expect(within(screen.getByTestId('frontier-in-force-hedges')).getByText('US Peak Wind UNL Retro XL')).toBeTruthy();
+
+    // Open confirm modal and Cancel -> book is NOT mutated
+    fireEvent.click(screen.getByTestId('open-retro-apply-btn'));
+    expect(screen.getByTestId('retro-apply-confirm-dialog')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('retro-apply-cancel-btn'));
+    expect(screen.queryByTestId('retro-apply-confirm-dialog')).toBeNull();
+    expect(postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-apply'))).toHaveLength(0);
+
+    // Open confirm modal and Confirm -> calls /api/optimizer/retro-apply with confirmed: true
+    fireEvent.click(screen.getByTestId('open-retro-apply-btn'));
+    fireEvent.click(screen.getByTestId('retro-apply-confirm-btn'));
+    expect(await screen.findByTestId('retro-apply-success')).toBeTruthy();
+    const applyCalls = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-apply'));
+    expect(applyCalls).toHaveLength(1);
+    const applyBody = applyCalls[0][1] as { confirmed: boolean; status: string; layers: unknown[] };
+    expect(applyBody.confirmed).toBe(true);
+    expect(applyBody.status).toBe('QUOTED');
+    expect(applyBody.layers).toHaveLength(2);
+
+    // Simulate Book Again triggers a fresh frontier run with suggestRetroFromMarket: false
+    const exploreCountBefore = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length;
+    fireEvent.click(screen.getByTestId('retro-apply-resimulate-btn'));
+    await waitFor(() => {
+      const exploreCalls = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore'));
+      expect(exploreCalls.length).toBe(exploreCountBefore + 1);
+      const lastBody = exploreCalls.at(-1)?.[1] as { suggestRetroFromMarket?: boolean };
+      expect(lastBody.suggestRetroFromMarket).toBe(false);
+    });
+
+    // Toggling Catastrophe XL off is reflected in the frontier payload
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Optimize retro hedges with the frontier/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Catastrophe XL' }));
+    const aggOnly = (await runAndGetPayload()) as ExplorePayload & { includeRetroCatXl?: boolean };
+    expect(aggOnly.includeRetroCatXl).toBe(false);
+  });
+
+  it('keeps in-force hedges in the optimized portfolio unless told otherwise', async () => {
+    await openConfig();
+    const locked = (await runAndGetPayload()) as ExplorePayload & { lockInForceHedges?: boolean };
+    expect(locked.lockInForceHedges).toBe(true);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Keep in-force hedges in the portfolio' }));
+    const freed = (await runAndGetPayload()) as ExplorePayload & { lockInForceHedges?: boolean };
+    expect(freed.lockInForceHedges).toBe(false);
   });
 
   it('shows the server\'s reason when a run is rejected', async () => {
@@ -501,6 +697,120 @@ describe('PortfolioOptimizer deal status selection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(screen.queryByText('Could not reach backend API')).toBeNull());
     expect(await screen.findByText(/Point #1/)).toBeTruthy();
+  });
+
+  it('offers return objectives and treats the 1-in-100 and 1-in-250 tail limits as constraints', async () => {
+    await openConfig();
+    const objective = screen.getByLabelText(/Primary objective/) as HTMLSelectElement;
+    expect([...objective.options].map((option) => option.text)).toEqual([
+      'Max expected return',
+      'Best return per unit of tail',
+      'Return on trust collateral',
+    ]);
+    expect(screen.queryByRole('option', { name: 'Min 1-in-250 TVaR' })).toBeNull();
+    expect(screen.queryByRole('option', { name: /λ × 1-in-250 TVaR/ })).toBeNull();
+    expect(screen.queryByText(/Target 1-in-250 TVaR/)).toBeNull();
+    expect(screen.queryByText(/Max 1-in-100 TVaR/)).toBeNull();
+
+    const seeded = (await runAndGetPayload()) as ExplorePayload & {
+      maxTvar100M?: number;
+      maxTvar250M?: number;
+      tvarCaps?: { returnPeriod: number; regionPerilKey: string | null }[];
+      rocConstraints?: unknown[];
+    };
+    expect(seeded.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(seeded.maxTvar100M).toBe(95);
+    expect(seeded.maxTvar250M).toBe(115);
+    expect(seeded.tvarCaps ?? []).toEqual([]);
+    expect(screen.getByLabelText('Max 1-in-100 TVaR $M')).toBeTruthy();
+    expect(screen.getByLabelText('Max 1-in-250 TVaR $M')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'TAIL' } });
+    fireEvent.change(screen.getByLabelText('Tail return period'), { target: { value: '100' } });
+    const at100 = (await runAndGetPayload()) as ExplorePayload;
+    expect(at100.objective).toBe('MAX_RETURN_ON_TVAR_100');
+    fireEvent.change(screen.getByLabelText('Tail return period'), { target: { value: '1000' } });
+    const at1000 = (await runAndGetPayload()) as ExplorePayload;
+    expect(at1000.objective).toBe('MAX_RETURN_ON_TVAR_1000');
+
+    fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'RETURN' } });
+    const periodSelect = screen.getByLabelText('TVaR return period 2') as HTMLSelectElement;
+    expect(periodSelect.value).toBe('250');
+    fireEvent.click(within(periodSelect.closest('div') as HTMLElement).getByRole('button', { name: 'Remove' }));
+    const freed = (await runAndGetPayload()) as ExplorePayload & { maxTvar250M?: number; maxTvar100M?: number };
+    expect(freed.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(freed.maxTvar250M).toBe(1_000_000);
+    expect(freed.maxTvar100M).toBe(95);
+
+    fireEvent.click(screen.getByRole('button', { name: '+ Return on Capital' }));
+    const withFloor = (await runAndGetPayload()) as ExplorePayload & {
+      rocConstraints?: { metric: string; returnPeriod: number | null; minRocPct: number }[];
+    };
+    expect(withFloor.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(withFloor.rocConstraints).toEqual([{ metric: 'VAR', returnPeriod: 10, minRocPct: 0 }]);
+  });
+
+  it('matches each Tail VaR chip to the cap that is sent', async () => {
+    postMock.mockImplementation(async (url: string, body?: unknown) => {
+      if (String(url).startsWith('/api/optimizer/baseline')) {
+        const base = baselineResponse();
+        return {
+          ...base,
+          constraintEvaluations: [
+            ...base.constraintEvaluations,
+            {
+              key: 'max_tvar_100',
+              label: 'Max 1-in-100 TVaR',
+              currentValue: 40,
+              targetValue: 95,
+              delta: 55,
+              unit: '$M',
+              comparator: '<=',
+              status: 'PASS',
+            },
+            {
+              key: 'max_tvar_250',
+              label: 'Max 1-in-250 TVaR',
+              currentValue: 60,
+              targetValue: 115,
+              delta: 55,
+              unit: '$M',
+              comparator: '<=',
+              status: 'PASS',
+            },
+            {
+              key: 'tvar:0',
+              label: 'Max 1-in-500 TVaR [US-FL-WS]',
+              currentValue: 80,
+              targetValue: 50,
+              delta: -30,
+              unit: '$M',
+              comparator: '<=',
+              status: 'BREACH',
+            },
+          ],
+        };
+      }
+      return routeOptimizerPost(url, body);
+    });
+    await openConfig();
+    fireEvent.change(screen.getByLabelText(/Fund Capital/), { target: { value: '451' } });
+
+    const row100 = screen.getByLabelText('Max 1-in-100 TVaR $M').closest('div') as HTMLElement;
+    const row250 = screen.getByLabelText('Max 1-in-250 TVaR $M').closest('div') as HTMLElement;
+    await waitFor(() => expect(within(row100).getByTestId('baseline-chip-max_tvar_100')).toBeTruthy());
+    expect(within(row100).getAllByText('Pass')).toHaveLength(1);
+    expect(within(row100).queryByText(/Current book/)).toBeNull();
+    expect(within(row100).queryByText('Breach')).toBeNull();
+    expect(within(row250).getByTestId('baseline-chip-max_tvar_250')).toBeTruthy();
+    expect(within(row250).getAllByText('Pass')).toHaveLength(1);
+    expect(within(row250).queryByText(/Current book/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '+ TVaR Cap' }));
+    const extra = screen.getByLabelText('Max 1-in-500 TVaR $M').closest('div') as HTMLElement;
+    fireEvent.change(within(extra).getAllByRole('combobox')[1], { target: { value: 'US-FL-WS' } });
+    await waitFor(() => expect(within(extra).getByTestId('baseline-chip-tvar:0').textContent).toContain('Breach'));
+    expect(within(extra).queryByText(/Current book/)).toBeNull();
   });
 });
 
@@ -651,6 +961,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
   it('displays Return / TVaR ratios on KPI strip and jumps directly to the peak point', async () => {
     renderWithMultiPointFrontier();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     await screen.findByText(/Point #3 \/ 3/);
 
@@ -673,6 +984,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
   it('switches chart presets, toggles the tangent line on Return vs TVaR, and supports Max Return/TVaR objective', async () => {
     renderWithMultiPointFrontier();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     await screen.findByText(/Point #3 \/ 3/);
 
@@ -695,14 +1007,22 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(xSelect.value).toBe('stdDevM');
     expect(screen.getByRole('button', { name: /At Peak Ret\/Std Dev \(#3 · 3\.03×\)/ })).toBeTruthy();
 
-    // Choose Max Return / TVaR 1-in-250 objective in Config and run
+    // Choose best return per unit of tail. The default return period is 1-in-250.
     fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
     fireEvent.change(screen.getByLabelText(/Primary objective/), {
-      target: { value: 'MAX_RETURN_ON_TVAR_250' },
+      target: { value: 'TAIL' },
     });
     expect(screen.getByTestId('objective-definition').textContent).toMatch(/1-in-250/);
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_TVAR_250'));
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    const objectiveSelect = screen.getByLabelText(/Primary objective/) as HTMLSelectElement;
+    expect(Array.from(objectiveSelect.options).map((o) => o.value)).toEqual(['RETURN', 'TAIL', 'COLLATERAL']);
+    fireEvent.change(objectiveSelect, { target: { value: 'COLLATERAL' } });
+    expect(screen.getByTestId('objective-definition').textContent).toMatch(/trust collateral/);
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_COLLATERAL'));
   });
 });
 

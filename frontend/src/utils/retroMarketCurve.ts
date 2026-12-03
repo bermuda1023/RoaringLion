@@ -1,3 +1,5 @@
+import { fetchJson } from '../api/client';
+
 export interface RetroCurvePoint {
   lolPct: number;
   rolPct: number;
@@ -8,7 +10,8 @@ export interface RetroMarketCurves {
   occurrence: RetroCurvePoint[];
 }
 
-export const RETRO_CURVE_STORAGE_KEY = 'roaringlion.retroMarketCurves';
+/** The UNL book the Retro & Scenarios chart belongs to. */
+export const RETRO_BOOK_ID = 'fund-main-j27';
 
 export const DEFAULT_RETRO_CURVES: RetroMarketCurves = {
   aggregate: [
@@ -25,6 +28,30 @@ export const DEFAULT_RETRO_CURVES: RetroMarketCurves = {
   ],
 };
 
+export interface CurveLineDomain {
+  lolMin: number;
+  lolMax: number;
+  rolMin: number;
+  rolMax: number;
+}
+
+/** Neither axis shows a rate or loss on line above this. */
+export const AXIS_CAP_PCT = 40;
+
+export interface ChartRelationship {
+  /** Natural ends of the relationship. The line runs from these minima to these maxima. */
+  domain: CurveLineDomain;
+  /** Visible axes. Capped at 40%, or the data's own min and max when those sit inside the cap. */
+  axis: CurveLineDomain;
+  line: RetroCurvePoint[];
+}
+
+/** Zoom an axis to the data when that range is inside the cap, otherwise stop at the cap. */
+export function zoomedAxis(naturalMin: number, naturalMax: number, cap = AXIS_CAP_PCT): { min: number; max: number } {
+  if (naturalMax <= cap) return { min: naturalMin, max: naturalMax };
+  return { min: Math.min(naturalMin, cap), max: cap };
+}
+
 function isPoint(value: unknown): value is RetroCurvePoint {
   if (!value || typeof value !== 'object') return false;
   const point = value as RetroCurvePoint;
@@ -34,25 +61,92 @@ function isPoint(value: unknown): value is RetroCurvePoint {
 export function normalizeCurve(points: RetroCurvePoint[] | undefined, fallback: RetroCurvePoint[]): RetroCurvePoint[] {
   const clean = (points ?? []).filter(isPoint).slice(0, 6);
   const source = clean.length >= 2 ? clean : fallback;
-  return [...source].sort((a, b) => a.lolPct - b.lolPct);
+  return [...source].sort((a, b) => a.lolPct - b.lolPct || a.rolPct - b.rolPct);
 }
 
-export function loadRetroCurves(): RetroMarketCurves {
-  try {
-    const raw = localStorage.getItem(RETRO_CURVE_STORAGE_KEY);
-    if (!raw) return DEFAULT_RETRO_CURVES;
-    const parsed = JSON.parse(raw) as Partial<RetroMarketCurves>;
-    return {
-      aggregate: normalizeCurve(parsed.aggregate, DEFAULT_RETRO_CURVES.aggregate),
-      occurrence: normalizeCurve(parsed.occurrence, DEFAULT_RETRO_CURVES.occurrence),
-    };
-  } catch {
-    return DEFAULT_RETRO_CURVES;
+export function retroCurvesUrl(bookId = RETRO_BOOK_ID): string {
+  return `/api/books/${encodeURIComponent(bookId)}/retro-market-curves`;
+}
+
+/** Load the chart saved on the book. Browser storage is not consulted. */
+export async function fetchRetroCurves(bookId = RETRO_BOOK_ID): Promise<RetroMarketCurves> {
+  const doc = await fetchJson<Partial<RetroMarketCurves> | null>(retroCurvesUrl(bookId));
+  const raw = doc && typeof doc === 'object' ? doc : {};
+  return {
+    aggregate: normalizeCurve(raw.aggregate, DEFAULT_RETRO_CURVES.aggregate),
+    occurrence: normalizeCurve(raw.occurrence, DEFAULT_RETRO_CURVES.occurrence),
+  };
+}
+
+/** Save the chart on the book. This does not bind a programme or create a contract. */
+export async function saveRetroCurves(curves: RetroMarketCurves, bookId = RETRO_BOOK_ID): Promise<RetroMarketCurves> {
+  const body = {
+    aggregate: normalizeCurve(curves.aggregate, DEFAULT_RETRO_CURVES.aggregate),
+    occurrence: normalizeCurve(curves.occurrence, DEFAULT_RETRO_CURVES.occurrence),
+  };
+  const doc = await fetchJson<Partial<RetroMarketCurves> | null>(retroCurvesUrl(bookId), {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+  const raw = doc && typeof doc === 'object' ? doc : body;
+  return {
+    aggregate: normalizeCurve(raw.aggregate, body.aggregate),
+    occurrence: normalizeCurve(raw.occurrence, body.occurrence),
+  };
+}
+
+/**
+ * Displayed line and the zoomed axes.
+ *
+ * The line runs from the natural minimum loss on line and rate on line to the
+ * natural maximum, and every point sits on it. Each axis stops at 40%, or
+ * tighter when that curve's own min and max are already inside 40%. Pricing
+ * interpolation is unchanged; this is only what the chart draws.
+ */
+export function chartRelationship(points: RetroCurvePoint[]): ChartRelationship {
+  const line = normalizeCurve(points, DEFAULT_RETRO_CURVES.occurrence);
+  const lol = line.map((p) => p.lolPct);
+  const rol = line.map((p) => p.rolPct);
+  const domain = {
+    lolMin: Math.min(...lol),
+    lolMax: Math.max(...lol),
+    rolMin: Math.min(...rol),
+    rolMax: Math.max(...rol),
+  };
+  const lolAxis = zoomedAxis(domain.lolMin, domain.lolMax);
+  const rolAxis = zoomedAxis(domain.rolMin, domain.rolMax);
+  return {
+    domain,
+    axis: { lolMin: lolAxis.min, lolMax: lolAxis.max, rolMin: rolAxis.min, rolMax: rolAxis.max },
+    line,
+  };
+}
+
+/** Rate on line of the displayed relationship at a loss on line. Flat outside the ends. */
+export function relationshipRol(line: RetroCurvePoint[], lolPct: number): number {
+  const pts = chartRelationship(line).line;
+  if (lolPct <= pts[0].lolPct) return pts[0].rolPct;
+  const last = pts[pts.length - 1];
+  if (lolPct >= last.lolPct) return last.rolPct;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (a.lolPct <= lolPct && lolPct <= b.lolPct) {
+      const span = b.lolPct - a.lolPct;
+      if (span <= 1e-9) return b.rolPct;
+      return a.rolPct + ((lolPct - a.lolPct) / span) * (b.rolPct - a.rolPct);
+    }
   }
+  return last.rolPct;
 }
 
-export function saveRetroCurves(curves: RetroMarketCurves): void {
-  localStorage.setItem(RETRO_CURVE_STORAGE_KEY, JSON.stringify(curves));
+/** True when the point is a vertex or sits on a segment of the relationship line. */
+export function pointLiesOnRelationship(line: RetroCurvePoint[], point: RetroCurvePoint, eps = 1e-6): boolean {
+  const pts = chartRelationship(line).line;
+  for (const vertex of pts) {
+    if (Math.abs(vertex.lolPct - point.lolPct) <= eps && Math.abs(vertex.rolPct - point.rolPct) <= eps) return true;
+  }
+  return Math.abs(relationshipRol(pts, point.lolPct) - point.rolPct) <= eps && point.lolPct >= pts[0].lolPct - eps && point.lolPct <= pts[pts.length - 1].lolPct + eps;
 }
 
 /** Keep a dragged point between its neighbours so the curve stays ordered. */
@@ -64,10 +158,10 @@ export function clampDraggedPoint(
 ): RetroCurvePoint[] {
   const next = points.map((p) => ({ ...p }));
   const left = index === 0 ? 0 : next[index - 1].lolPct + 0.5;
-  const right = index === next.length - 1 ? 80 : next[index + 1].lolPct - 0.5;
+  const right = index === next.length - 1 ? 200 : next[index + 1].lolPct - 0.5;
   next[index] = {
     lolPct: Math.min(right, Math.max(left, lolPct)),
-    rolPct: Math.min(150, Math.max(0, rolPct)),
+    rolPct: Math.min(500, Math.max(0, rolPct)),
   };
   return next;
 }

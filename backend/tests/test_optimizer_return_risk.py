@@ -71,7 +71,10 @@ def test_frontier_explorer_exposes_return_risk_ratios_and_is_monotone_without_di
 
 
 def test_single_point_solve_max_return_on_tvar_objectives_respect_constraints():
-    base = client.post("/api/optimizer/solve", json=BASE_PAYLOAD)
+    # Locked in-force hedges recover whatever the assumed lines are, which pins the knee at a
+    # near-flat book; free them so the knee search itself is what is tested.
+    payload = {**BASE_PAYLOAD, "lockInForceHedges": False}
+    base = client.post("/api/optimizer/solve", json=payload)
     assert base.status_code == 200
     base_body = base.json()
     assert base_body["afterReturnToTvar250"] > 0
@@ -81,7 +84,7 @@ def test_single_point_solve_max_return_on_tvar_objectives_respect_constraints():
         ("MAX_RETURN_ON_TVAR_100", "afterReturnToTvar100"),
         ("MAX_RETURN_ON_TVAR_1000", "afterReturnToTvar1000"),
     ]:
-        r = client.post("/api/optimizer/solve", json={**BASE_PAYLOAD, "objective": obj})
+        r = client.post("/api/optimizer/solve", json={**payload, "objective": obj})
         assert r.status_code == 200
         body = r.json()
         assert body["objective"] == obj

@@ -1,0 +1,422 @@
+"""Thin dispatch layer for running optimizer / frontier workloads locally or on Modal.
+
+Design invariants:
+- No top-level `modal` import: local runs must work even when `modal` is not installed.
+- Modal is selected strictly when both `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` are
+  present and non-empty in the environment; otherwise execution stays 100% in-process.
+- Never log, return, or serialize token values.
+- Calls the exact existing engine entrypoints (`solve_portfolio_optimization`,
+  `compute_efficient_frontier`, `explore_efficient_frontier`) without altering any
+  pricing, simulation, or optimization math.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from app.engine.optimizer import (
+    FrontierExplorerResponse,
+    FrontierPoint,
+    OptimizerRequest,
+    OptimizerResponse,
+    compute_efficient_frontier,
+    explore_efficient_frontier,
+    solve_portfolio_optimization,
+)
+from app.engine.sim_generator import YeltTable, generate_synthetic_sim_set
+from app.models.domain import ProgrammeDeal
+from app.models.enums import NodeType, ViewOfRisk
+from app.services.lineage import LineageRegistry
+from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
+from app.services.sim_sets import build_aligned_industry_catalog
+
+MODAL_TOKEN_ID_ENV = "MODAL_TOKEN_ID"
+MODAL_TOKEN_SECRET_ENV = "MODAL_TOKEN_SECRET"
+MODAL_APP_NAME_ENV = "MODAL_APP_NAME"
+MODAL_ENVIRONMENT_ENV = "MODAL_ENVIRONMENT"
+
+DEFAULT_MODAL_APP_NAME = "roaring-lion-optimizer"
+MODAL_FUNCTION_NAME = "run_optimizer_job"
+
+OptimizerOperation = Literal["solve", "frontier", "explore"]
+
+_BUILTIN_BASE_SIM_ID = "sim-synth-cat-v1-100k"
+_BUILTIN_IND_SIM_ID = "ind-synth-cat-v1-100k"
+_REMOTE_YELT_CACHE: dict[tuple[str, int, str], YeltTable] = {}
+
+
+def is_modal_configured(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when both Modal API token env vars are non-empty."""
+    source = os.environ if env is None else env
+    token_id = (source.get(MODAL_TOKEN_ID_ENV) or "").strip()
+    token_secret = (source.get(MODAL_TOKEN_SECRET_ENV) or "").strip()
+    return bool(token_id and token_secret)
+
+
+def modal_target_config(env: Mapping[str, str] | None = None) -> tuple[str, str | None]:
+    """Return `(app_name, environment_name)` for Modal Function lookup."""
+    source = os.environ if env is None else env
+    app_name = (source.get(MODAL_APP_NAME_ENV) or "").strip() or DEFAULT_MODAL_APP_NAME
+    environment_name = (source.get(MODAL_ENVIRONMENT_ENV) or "").strip() or None
+    return app_name, environment_name
+
+
+def encode_yelt(yelt: YeltTable, *, is_industry: bool = False) -> dict[str, Any]:
+    """Serialize a YeltTable for cross-process transport.
+
+    Built-in synthetic catalogues are sent as a compact reference verified by `content_hash`
+    on the worker; any custom or uploaded YELT is sent as zstd-compressed Parquet bytes.
+    """
+    if not is_industry and yelt.sim_set_id == _BUILTIN_BASE_SIM_ID:
+        return {
+            "kind": "builtin_synthetic",
+            "is_industry": False,
+            "sim_set_id": yelt.sim_set_id,
+            "num_trials": int(yelt.num_trials),
+            "content_hash": yelt.content_hash,
+        }
+    if is_industry and yelt.sim_set_id == _BUILTIN_IND_SIM_ID:
+        return {
+            "kind": "builtin_synthetic",
+            "is_industry": True,
+            "sim_set_id": yelt.sim_set_id,
+            "num_trials": int(yelt.num_trials),
+            "content_hash": yelt.content_hash,
+        }
+
+    buf = io.BytesIO()
+    pa_table = pa.table(
+        {
+            "trial_id": pa.array(yelt.trial_ids, type=pa.uint32()),
+            "event_id": pa.array(yelt.event_ids, type=pa.uint64()),
+            "day_of_year": pa.array(yelt.day_of_year, type=pa.uint16()),
+            "rp_id": pa.array(yelt.rp_ids, type=pa.int32()),
+            "loss_amount": pa.array(yelt.losses, type=pa.float64()),
+        }
+    )
+    pq.write_table(pa_table, buf, compression="zstd")
+    return {
+        "kind": "parquet",
+        "sim_set_id": yelt.sim_set_id,
+        "name": yelt.name,
+        "event_catalog_id": yelt.event_catalog_id,
+        "num_trials": int(yelt.num_trials),
+        "currency": yelt.currency,
+        "content_hash": yelt.content_hash,
+        "parquet_bytes": buf.getvalue(),
+    }
+
+
+def decode_yelt(spec: dict[str, Any]) -> YeltTable:
+    """Reconstruct a YeltTable inside the worker process."""
+    kind = spec["kind"]
+    if kind == "builtin_synthetic":
+        sim_set_id = str(spec["sim_set_id"])
+        num_trials = int(spec["num_trials"])
+        content_hash = str(spec["content_hash"])
+        is_industry = bool(spec.get("is_industry", False))
+        cache_key = (sim_set_id, num_trials, content_hash)
+        cached = _REMOTE_YELT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        base_key = (_BUILTIN_BASE_SIM_ID, num_trials, content_hash)
+        if not is_industry:
+            table = generate_synthetic_sim_set(num_trials=num_trials)
+            if table.content_hash != content_hash:
+                raise ValueError(
+                    f"Built-in synthetic YELT hash mismatch for {sim_set_id}: "
+                    f"expected {content_hash}, got {table.content_hash}"
+                )
+            _REMOTE_YELT_CACHE[base_key] = table
+            return table
+
+        base_table = next(
+            (v for (sid, nt, _), v in _REMOTE_YELT_CACHE.items() if sid == _BUILTIN_BASE_SIM_ID and nt == num_trials),
+            None,
+        )
+        if base_table is None:
+            base_table = generate_synthetic_sim_set(num_trials=num_trials)
+            _REMOTE_YELT_CACHE[(_BUILTIN_BASE_SIM_ID, num_trials, base_table.content_hash)] = base_table
+        ind_table = build_aligned_industry_catalog(base_table)
+        if ind_table.content_hash != content_hash:
+            raise ValueError(
+                f"Built-in industry YELT hash mismatch for {sim_set_id}: "
+                f"expected {content_hash}, got {ind_table.content_hash}"
+            )
+        _REMOTE_YELT_CACHE[cache_key] = ind_table
+        return ind_table
+
+    if kind == "parquet":
+        pa_table = pq.read_table(io.BytesIO(spec["parquet_bytes"]))
+        return YeltTable(
+            sim_set_id=str(spec["sim_set_id"]),
+            name=str(spec["name"]),
+            event_catalog_id=str(spec["event_catalog_id"]),
+            num_trials=int(spec["num_trials"]),
+            currency=str(spec["currency"]),
+            trial_ids=np.ascontiguousarray(pa_table["trial_id"].to_numpy(), dtype=np.uint32),
+            event_ids=np.ascontiguousarray(pa_table["event_id"].to_numpy(), dtype=np.uint64),
+            day_of_year=np.ascontiguousarray(pa_table["day_of_year"].to_numpy(), dtype=np.uint16),
+            rp_ids=np.ascontiguousarray(pa_table["rp_id"].to_numpy(), dtype=np.int32),
+            losses=np.ascontiguousarray(pa_table["loss_amount"].to_numpy(), dtype=np.float64),
+            content_hash=str(spec["content_hash"]),
+        )
+
+    raise ValueError(f"Unsupported YELT payload kind: {kind!r}")
+
+
+def _needs_unl_snapshot(programmes: list[ProgrammeDeal]) -> bool:
+    return any(
+        n.node_type == NodeType.PORTFOLIO_ROLLUP
+        for p in programmes
+        for n in p.graph.nodes
+    )
+
+
+def build_optimizer_payload(
+    *,
+    operation: OptimizerOperation,
+    req: OptimizerRequest,
+    programmes: list[ProgrammeDeal],
+    yelt: YeltTable,
+    ind_yelt: YeltTable,
+    all_programmes: dict[str, ProgrammeDeal] | None = None,
+    num_points: int | None = None,
+    unl_snapshot_deals: list[ProgrammeDeal] | None = None,
+    unl_linked_deals: dict[str, ProgrammeDeal] | None = None,
+) -> dict[str, Any]:
+    """Serialize all inputs needed to execute an optimizer job remotely on Modal."""
+    payload: dict[str, Any] = {
+        "operation": operation,
+        "req": req.model_dump(mode="json"),
+        "programmes": [p.model_dump(mode="json") for p in programmes],
+        "all_programmes": (
+            {k: v.model_dump(mode="json") for k, v in all_programmes.items()}
+            if all_programmes is not None
+            else None
+        ),
+        "yelt": encode_yelt(yelt, is_industry=False),
+        "ind_yelt": encode_yelt(ind_yelt, is_industry=True),
+        "num_points": num_points,
+    }
+    if unl_snapshot_deals is not None:
+        payload["unl_snapshot_deals"] = [p.model_dump(mode="json") for p in unl_snapshot_deals]
+        payload["unl_linked_deals"] = {
+            k: v.model_dump(mode="json") for k, v in (unl_linked_deals or {}).items()
+        }
+    return payload
+
+
+def _make_remote_unl_resolver(
+    unl_snapshot_deals: list[ProgrammeDeal],
+    unl_linked_deals: dict[str, ProgrammeDeal],
+    yelt: YeltTable,
+) -> Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]]:
+    cache: dict[tuple[str, str], tuple[np.ndarray, str]] = {}
+    all_d: dict[str, ProgrammeDeal] = {d.programme_id: d for d in unl_snapshot_deals}
+    all_d.update(unl_linked_deals)
+
+    def _resolve(as_of_date: str | None, view: ViewOfRisk) -> tuple[np.ndarray, str]:
+        clean_date = (as_of_date or "").strip()
+        key = (clean_date, view.value)
+        if key not in cache:
+            snap_deals = select_unl_snapshot_contracts(unl_snapshot_deals, as_of_date=clean_date or None)
+            cache[key] = compute_unl_portfolio_events(
+                snap_deals,
+                yelt,
+                view,
+                all_deals=all_d,
+                as_of_date=clean_date or None,
+            )
+        return cache[key]
+
+    return _resolve
+
+
+def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute a serialized optimizer payload using the existing engine.
+
+    Runs inside the Modal CPU container (and can be called directly in unit tests).
+    """
+    operation: OptimizerOperation = payload["operation"]
+    req = OptimizerRequest.model_validate(payload["req"])
+    programmes = [ProgrammeDeal.model_validate(p) for p in payload["programmes"]]
+    raw_all = payload.get("all_programmes")
+    all_programmes = (
+        {k: ProgrammeDeal.model_validate(v) for k, v in raw_all.items()}
+        if raw_all is not None
+        else None
+    )
+    yelt = decode_yelt(payload["yelt"])
+    ind_yelt = decode_yelt(payload["ind_yelt"])
+
+    resolver = None
+    if payload.get("unl_snapshot_deals") is not None:
+        unl_deals = [ProgrammeDeal.model_validate(p) for p in payload["unl_snapshot_deals"]]
+        unl_linked = {
+            k: ProgrammeDeal.model_validate(v)
+            for k, v in (payload.get("unl_linked_deals") or {}).items()
+        }
+        resolver = _make_remote_unl_resolver(unl_deals, unl_linked, yelt)
+
+    lineage = LineageRegistry(persist=False)
+    num_points = payload.get("num_points")
+
+    if operation == "solve":
+        res = solve_portfolio_optimization(
+            req=req,
+            programmes=programmes,
+            yelt=yelt,
+            ind_yelt=ind_yelt,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            portfolio_unl_resolver=resolver,
+        )
+        return {"operation": operation, "result": res.model_dump(mode="json")}
+
+    if operation == "frontier":
+        kwargs: dict[str, Any] = {}
+        if num_points is not None:
+            kwargs["num_points"] = int(num_points)
+        pts = compute_efficient_frontier(
+            req=req,
+            programmes=programmes,
+            yelt=yelt,
+            ind_yelt=ind_yelt,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            portfolio_unl_resolver=resolver,
+            **kwargs,
+        )
+        return {"operation": operation, "result": [pt.model_dump(mode="json") for pt in pts]}
+
+    if operation == "explore":
+        kwargs = {}
+        if num_points is not None:
+            kwargs["num_points"] = int(num_points)
+        res = explore_efficient_frontier(
+            req=req,
+            programmes=programmes,
+            yelt=yelt,
+            ind_yelt=ind_yelt,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            portfolio_unl_resolver=resolver,
+            **kwargs,
+        )
+        return {"operation": operation, "result": res.model_dump(mode="json")}
+
+    raise ValueError(f"Unknown optimizer operation: {operation!r}")
+
+
+def deserialize_optimizer_result(operation: OptimizerOperation, envelope: dict[str, Any]) -> Any:
+    """Rehydrate the Pydantic response model returned by `execute_optimizer_payload`."""
+    raw = envelope["result"]
+    if operation == "solve":
+        return OptimizerResponse.model_validate(raw)
+    if operation == "frontier":
+        return [FrontierPoint.model_validate(pt) for pt in raw]
+    if operation == "explore":
+        return FrontierExplorerResponse.model_validate(raw)
+    raise ValueError(f"Unknown optimizer operation: {operation!r}")
+
+
+def _invoke_modal_function(
+    payload: dict[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Lazily import `modal` and invoke the deployed CPU function via `Function.from_name`."""
+    import modal  # noqa: PLC0415 — lazy import so local runs never depend on modal
+
+    app_name, environment_name = modal_target_config(env)
+    lookup_kwargs: dict[str, Any] = {}
+    if environment_name is not None:
+        lookup_kwargs["environment_name"] = environment_name
+    fn = modal.Function.from_name(app_name, MODAL_FUNCTION_NAME, **lookup_kwargs)
+    return fn.remote(payload)
+
+
+def dispatch_optimizer_run(
+    *,
+    operation: OptimizerOperation,
+    req: OptimizerRequest,
+    programmes: list[ProgrammeDeal],
+    yelt: YeltTable,
+    ind_yelt: YeltTable,
+    lineage: LineageRegistry,
+    all_programmes: dict[str, ProgrammeDeal] | None = None,
+    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
+    num_points: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Any:
+    """Run an optimizer/frontier job on Modal when configured, otherwise locally in-process."""
+    if not is_modal_configured(env):
+        kwargs: dict[str, Any] = {}
+        if num_points is not None:
+            kwargs["num_points"] = num_points
+        if operation == "solve":
+            return solve_portfolio_optimization(
+                req=req,
+                programmes=programmes,
+                yelt=yelt,
+                ind_yelt=ind_yelt,
+                lineage=lineage,
+                all_programmes=all_programmes,
+                portfolio_unl_resolver=portfolio_unl_resolver,
+            )
+        if operation == "frontier":
+            return compute_efficient_frontier(
+                req=req,
+                programmes=programmes,
+                yelt=yelt,
+                ind_yelt=ind_yelt,
+                lineage=lineage,
+                all_programmes=all_programmes,
+                portfolio_unl_resolver=portfolio_unl_resolver,
+                **kwargs,
+            )
+        if operation == "explore":
+            return explore_efficient_frontier(
+                req=req,
+                programmes=programmes,
+                yelt=yelt,
+                ind_yelt=ind_yelt,
+                lineage=lineage,
+                all_programmes=all_programmes,
+                portfolio_unl_resolver=portfolio_unl_resolver,
+                **kwargs,
+            )
+        raise ValueError(f"Unknown optimizer operation: {operation!r}")
+
+    unl_deals = None
+    unl_linked = None
+    if unl_snapshot_loader is not None and _needs_unl_snapshot(programmes):
+        unl_deals, unl_linked = unl_snapshot_loader()
+
+    payload = build_optimizer_payload(
+        operation=operation,
+        req=req,
+        programmes=programmes,
+        yelt=yelt,
+        ind_yelt=ind_yelt,
+        all_programmes=all_programmes,
+        num_points=num_points,
+        unl_snapshot_deals=unl_deals,
+        unl_linked_deals=unl_linked,
+    )
+    envelope = _invoke_modal_function(payload, env=env)
+    result = deserialize_optimizer_result(operation, envelope)
+    manifest = getattr(result, "manifest", None)
+    if manifest is not None:
+        lineage.save_manifest(manifest)
+    return result

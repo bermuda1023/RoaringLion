@@ -2,7 +2,7 @@
 
 Provides recon-measured radius of maximum winds (USA_RMW) and quadrant wind
 radii (USA_R34/R50/R64) without pinning the full 70 MB IBTrACS CSV in RAM
-(Render 512 MB budget). Falls back cleanly to None when NCEI is unreachable
+(2 GB RAM Render host, 1400 MB process cap). Falls back cleanly to None when NCEI is unreachable
 or when a storm/fix has no recorded RMW.
 """
 

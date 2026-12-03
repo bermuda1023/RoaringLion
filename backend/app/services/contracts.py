@@ -7,7 +7,7 @@ import re
 import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
@@ -136,6 +136,38 @@ def _register_issued_identifier(
             retired_at=retired_at,
         )
     )
+
+
+def _retire_unique_code_if_unowned_or_owned(
+    db,
+    *,
+    unique_code: str,
+    programme_id: str,
+    retired_at: datetime,
+) -> None:
+    """Ensure a retired/deleted programme's unique_code stays permanently reserved.
+
+    If a legacy duplicate programme shares a unique_code whose registry row is already
+    owned by another programme, leave that existing reservation intact so retiring or
+    deleting the duplicate succeeds while the code remains permanently blocked from reuse.
+    """
+    cleaned = unique_code.strip()
+    if not cleaned:
+        return
+    id_key = _unique_code_key(cleaned)
+    existing = db.get(IssuedProgrammeIdRecord, id_key)
+    if existing is None:
+        db.add(
+            IssuedProgrammeIdRecord(
+                id_key=id_key,
+                id_kind="UNIQUE_CODE",
+                identifier=cleaned,
+                programme_id=programme_id,
+                retired_at=retired_at,
+            )
+        )
+    elif existing.programme_id == programme_id and existing.retired_at is None:
+        existing.retired_at = retired_at
 
 
 def _sync_issued_registry(db) -> None:
@@ -2044,6 +2076,9 @@ class ContractStore:
         lineage: LineageRegistry,
         *,
         _existing_contracts: list[ContractFull] | None = None,
+        session: Any | None = None,
+        commit: bool = True,
+        record_lineage: bool = True,
     ) -> ContractFull:
         direction = payload.direction
         if payload.is_hedge is True and not is_hedge_direction(direction):
@@ -2064,7 +2099,9 @@ class ContractStore:
         if is_unl_retro_hedge(direction, structure, instrument) and not snapshot_date:
             snapshot_date = payload.inception_date or f"{payload.treaty_year}-01-01"
 
-        with get_session() as db:
+        owns_session = session is None
+        db = session if session is not None else get_session()
+        try:
             if payload.programme_id is not None:
                 prog_id = payload.programme_id.strip()
                 if not prog_id:
@@ -2227,7 +2264,10 @@ class ContractStore:
                 allow_existing_owner=False,
             )
             try:
-                db.commit()
+                if commit:
+                    db.commit()
+                else:
+                    db.flush()
             except IntegrityError as exc:
                 db.rollback()
                 raise ValueError(
@@ -2235,9 +2275,13 @@ class ContractStore:
                 ) from exc
             db.refresh(rec)
             full = _record_to_full(rec)
+        finally:
+            if owns_session:
+                db.close()
 
-        lineage.add_link(prog_id, sim_set_id, LinkType.USES_LOSSES)
-        lineage.add_link(prog_id, graph.graph_id, LinkType.USES_STRUCTURE)
+        if record_lineage:
+            lineage.add_link(prog_id, sim_set_id, LinkType.USES_LOSSES)
+            lineage.add_link(prog_id, graph.graph_id, LinkType.USES_STRUCTURE)
         return full
 
     def delete_contract(self, programme_id: str) -> list[str] | None:
@@ -2260,13 +2304,11 @@ class ContractStore:
             )
             ucode = _extract_unique_code(rec.profile_json)
             if ucode:
-                _register_issued_identifier(
+                _retire_unique_code_if_unowned_or_owned(
                     db,
-                    id_kind="UNIQUE_CODE",
-                    identifier=ucode,
+                    unique_code=ucode,
                     programme_id=rec.programme_id,
                     retired_at=now,
-                    allow_existing_owner=True,
                 )
                 retired.append(ucode)
             db.delete(rec)
@@ -2325,10 +2367,10 @@ class ContractStore:
                                 programme_id=rec.programme_id,
                                 allow_existing_owner=False,
                             )
+                            rec.unique_code_key = incoming_code.lower()
                     next_prof = ProgrammeProfile(**v)
                     next_prof.unique_code = prev_code or (next_prof.unique_code or "").strip()
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
-                    rec.unique_code_key = next_prof.unique_code.strip().lower() or None
                     rec.profile_json = next_prof.model_dump_json()
                     _sync_profile_rarc_from_layers(
                         rec,
@@ -2434,13 +2476,11 @@ class ContractStore:
                 )
                 ucode = _extract_unique_code(rec.profile_json)
                 if ucode:
-                    _register_issued_identifier(
+                    _retire_unique_code_if_unowned_or_owned(
                         db,
-                        id_kind="UNIQUE_CODE",
-                        identifier=ucode,
+                        unique_code=ucode,
                         programme_id=rec.programme_id,
                         retired_at=now,
-                        allow_existing_owner=True,
                     )
 
             rec.version += 1
