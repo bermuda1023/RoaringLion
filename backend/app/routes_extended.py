@@ -46,14 +46,11 @@ from app.engine.optimizer import (
     RetroHedgeIdeasResponse,
     OptimizerStatusCount,
     _build_vectors,
-    compute_efficient_frontier,
     compute_optimizer_baseline,
     default_optimizer_statuses,
-    explore_efficient_frontier,
     list_optimizable_layers,
     optimizer_link_target_statuses,
     resolve_optimizer_statuses,
-    solve_portfolio_optimization,
 )
 from app.engine.pricing_periods_fx import (
     DEFAULT_FX_TABLES,
@@ -95,6 +92,7 @@ from app.models.phase1 import (
     SimSetDetail,
 )
 from app.services.branching import BranchCreate, BranchDiffResponse, BranchOut, BranchService
+from app.services.optimizer_dispatch import OptimizerOperation, dispatch_optimizer_run
 from app.services.claims import (
     ClaimBatchImportRequest,
     ClaimBatchImportResponse,
@@ -383,10 +381,31 @@ def create_extended_router(
 
         return _resolve
 
-    def _run_optimizer(fn, req: OptimizerRequest, **kwargs):
+    def _load_optimizer_unl_deals() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
+        """Load UNL snapshot candidate deals from SQLite without running local simulation."""
+        candidates, _ = contract_store.query_contracts(
+            statuses=[ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED],
+            exclude_structures=[StructureType.ILW],
+        )
+        unl_deals = [contract_to_programme_deal(c) for c in candidates]
+        by_id = {d.programme_id: d for d in unl_deals}
+        linked_ids = {
+            str(n.params.get("contractId") or "").strip()
+            for d in unl_deals
+            for n in d.graph.nodes
+            if n.node_type == NodeType.PRICING_OUTPUT
+        } - set(by_id) - {""}
+        linked_deals: dict[str, ProgrammeDeal] = {}
+        if linked_ids:
+            targets, _ = contract_store.query_contracts(programme_ids=linked_ids)
+            linked_deals = {c.programme_id: contract_to_programme_deal(c) for c in targets}
+        return unl_deals, linked_deals
+
+    def _run_optimizer(operation: OptimizerOperation, req: OptimizerRequest, *, num_points: int | None = None):
         deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
         try:
-            return fn(
+            return dispatch_optimizer_run(
+                operation=operation,
                 req=req,
                 programmes=deals,
                 yelt=sim_store.get_yelt(base_sim_id),
@@ -394,7 +413,8 @@ def create_extended_router(
                 lineage=lineage,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
-                **kwargs,
+                unl_snapshot_loader=_load_optimizer_unl_deals,
+                num_points=num_points,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -544,11 +564,11 @@ def create_extended_router(
 
     @router.post("/api/optimizer/solve", response_model=OptimizerResponse)
     def run_optimizer(req: OptimizerRequest) -> OptimizerResponse:
-        return _run_optimizer(solve_portfolio_optimization, req)
+        return _run_optimizer("solve", req)
 
     @router.post("/api/optimizer/frontier", response_model=list[FrontierPoint])
     def run_frontier(req: OptimizerRequest, num_points: int = Query(default=6, ge=2, le=12)) -> list[FrontierPoint]:
-        return _run_optimizer(compute_efficient_frontier, req, num_points=num_points)
+        return _run_optimizer("frontier", req, num_points=num_points)
 
     @router.get("/api/optimizer/layers", response_model=list[OptimizerLayerCatalogItem])
     def get_optimizer_layers(
@@ -649,7 +669,7 @@ def create_extended_router(
         req: OptimizerRequest,
         num_points: int = Query(default=12, ge=4, le=20),
     ) -> FrontierExplorerResponse:
-        return _run_optimizer(explore_efficient_frontier, req, num_points=num_points)
+        return _run_optimizer("explore", req, num_points=num_points)
 
     @router.post("/api/optimizer/baseline", response_model=OptimizerBaselineResponse)
     def get_optimizer_baseline(req: OptimizerRequest) -> OptimizerBaselineResponse:
