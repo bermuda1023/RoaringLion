@@ -12,7 +12,9 @@ import { PortfolioReturns } from './pages/PortfolioReturns';
 import { SimSetCatalog } from './pages/SimSetCatalog';
 import { StructuringStudio } from './pages/StructuringStudio';
 import { SubmissionsInbox } from './pages/SubmissionsInbox';
-import type { ViewOfRisk } from './types/contracts';
+import type { HealthStatus, ViewOfRisk } from './types/contracts';
+import { fmtOptimizerCompute } from './utils/format';
+import { useContentOverflowsY } from './utils/sidebarOverflow';
 
 type TabKey =
   | 'cms'
@@ -123,10 +125,12 @@ export function App() {
   const programmesQ = useQuery({ queryKey: ['programmes'], queryFn: api.listProgrammes });
   const healthQ = useQuery({
     queryKey: ['health'],
-    queryFn: () => fetchJson<{ status: string; programmesLoaded?: number }>('/api/health'),
+    queryFn: () => fetchJson<HealthStatus>('/api/health'),
     refetchInterval: 30_000,
     retry: 1,
   });
+  const [sidebarEl, setSidebarEl] = useState<HTMLElement | null>(null);
+  const sidebarOverflows = useContentOverflowsY(sidebarEl);
 
   // Keep header Programmes pill and CMS Contracts ledger in sync across backend deploys/restarts.
   useEffect(() => {
@@ -159,6 +163,9 @@ export function App() {
 
   const page = PAGE_INFO[tab];
   const apiUp = healthQ.isSuccess;
+  const compute = healthQ.data?.optimizerCompute;
+  const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
+  const statusLabel = healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline';
 
   const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'dag', 'exposure'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
@@ -184,7 +191,13 @@ export function App() {
 
   return (
     <div className={`app-shell ${navCollapsed ? 'nav-collapsed' : ''}`}>
-      <aside className="sidebar" data-testid="kraken-sidebar">
+      <aside
+        ref={setSidebarEl}
+        className="sidebar"
+        data-testid="kraken-sidebar"
+        data-overflow={sidebarOverflows ? 'true' : 'false'}
+        style={{ scrollbarWidth: sidebarOverflows ? 'thin' : 'none' }}
+      >
         <div className="brand">
           <div className="brand-mark">K</div>
           <div className="brand-text">
@@ -222,11 +235,14 @@ export function App() {
           ))}
         </nav>
         <div className="sidebar-footer">
-          <div>
+          <div data-testid="sidebar-status">
             <span className={`status-dot ${healthQ.isPending ? 'pending' : apiUp ? 'ok' : 'down'}`} />
-            <span className="nav-label">
-              {healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline'}
-            </span>
+            <span className="nav-label">{statusLabel}</span>
+            {computeLabel && (
+              <span className="nav-label sidebar-compute" data-testid="optimizer-compute">
+                {computeLabel}
+              </span>
+            )}
           </div>
           <div className="nav-label">Simulation &amp; portfolio engine</div>
           <div className="nav-label sidebar-credit">Built by Anfossi Capital</div>

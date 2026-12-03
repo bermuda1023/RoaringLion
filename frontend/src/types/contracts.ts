@@ -777,3 +777,18 @@ export interface DealStabilitySummary {
   shrinkThemes: StabilityBucketThemes;
   deals: DealStabilityRow[];
 }
+
+/** CPU and memory the optimizer runs on. From `GET /api/health`. */
+export interface OptimizerComputeStatus {
+  cpuCores: number;
+  memoryGb: number;
+}
+
+export interface HealthStatus {
+  status: string;
+  engine?: string;
+  simSetsLoaded?: number;
+  industryCatalogsLoaded?: number;
+  programmesLoaded?: number;
+  optimizerCompute?: OptimizerComputeStatus;
+}
