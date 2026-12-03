@@ -18,7 +18,25 @@ from typing import Any
 
 import modal
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+
+def _resolve_repo_root(module_file: str | Path) -> Path:
+    """Return the checkout root when this file is still ``backend/app/modal_app.py``.
+
+    ``modal deploy`` imports the file from the checkout. ``parents[2]`` is then the
+    repo root, and the image build copies ``engine/`` and ``backend/app`` from there.
+
+    Inside the container Modal imports the same module as ``/root/modal_app.py``.
+    That path has only two parents (``/root`` and ``/``), so ``parents[2]`` raises
+    ``IndexError`` and the container dies before ``run_optimizer_job`` runs. The
+    image was already built on the client; fall back to the module directory.
+    """
+    resolved = Path(module_file).resolve()
+    if len(resolved.parents) >= 3:
+        return resolved.parents[2]
+    return resolved.parent
+
+
+REPO_ROOT = _resolve_repo_root(__file__)
 ENGINE_DIR = REPO_ROOT / "engine"
 BACKEND_APP_DIR = REPO_ROOT / "backend" / "app"
 
