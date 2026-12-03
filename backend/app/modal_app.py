@@ -45,6 +45,12 @@ CPU_CORES = 8.0
 MEMORY_MIB = 16384
 TIMEOUT_SECONDS = 600
 
+# Exact pin, same as backend/pyproject.toml. The worker imports the ORM
+# (optimizer_dispatch -> lineage -> app.db). sqlalchemy.orm.context then
+# loads sqlalchemy.sql.base as an attribute (`sql.base`). An unpinned
+# sqlalchemy>=2.0 floats to the newest release; 2.0.58 still exposes it.
+SQLALCHEMY_REQUIREMENT = "sqlalchemy==2.0.58"
+
 app = modal.App(name=APP_NAME)
 
 optimizer_image = (
@@ -83,7 +89,7 @@ optimizer_image = (
         "polars>=1.0",
         "pyarrow>=17.0",
         "highspy>=1.8",
-        "sqlalchemy>=2.0",
+        SQLALCHEMY_REQUIREMENT,
         "httpx>=0.27",
         "pypdf>=5.0",
         "openpyxl>=3.1",

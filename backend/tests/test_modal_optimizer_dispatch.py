@@ -314,7 +314,8 @@ def _install_recording_modal(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         def env(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
             return self
 
-        def uv_pip_install(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
+        def uv_pip_install(self, *args: Any, **_kwargs: Any) -> _FakeImage:
+            recorded.setdefault("pip_packages", []).extend(str(arg) for arg in args)
             return self
 
         def add_local_dir(self, local_path: str, remote_path: str, **kwargs: Any) -> _FakeImage:
@@ -412,3 +413,33 @@ def test_modal_app_container_root_import_does_not_raise_index_error(
     assert recorded["function_kwargs"]["cpu"] == 8.0
     assert recorded["function_kwargs"]["memory"] == 16384
     assert recorded["function_kwargs"]["timeout"] == 600
+
+
+def test_modal_image_pins_sqlalchemy_that_exposes_sql_base(monkeypatch: pytest.MonkeyPatch):
+    """The Modal image must not install an unpinned sqlalchemy>=2.0.
+
+    The worker imports the ORM. sqlalchemy.orm.context then does attribute
+    access ``sql.base`` (module sqlalchemy.sql). 2.0.58 still provides that
+    attribute and matches the backend dependency.
+    """
+    import sqlalchemy.sql as sql
+    import sqlalchemy.sql.base as sql_base
+
+    recorded = _install_recording_modal(monkeypatch)
+    monkeypatch.delitem(sys.modules, "app.modal_app", raising=False)
+    modal_app = importlib.import_module("app.modal_app")
+
+    sql_specs = [pkg for pkg in recorded["pip_packages"] if pkg.startswith("sqlalchemy")]
+    assert sql_specs == ["sqlalchemy==2.0.58"]
+    assert modal_app.SQLALCHEMY_REQUIREMENT == "sqlalchemy==2.0.58"
+    assert "sqlalchemy>=2.0" not in recorded["pip_packages"]
+
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"sqlalchemy==2.0.58"' in pyproject
+    assert "sqlalchemy>=2.0" not in pyproject
+
+    # Attribute access is the path that raises `module 'sqlalchemy.sql' has no attribute 'base'`.
+    assert getattr(sql, "base") is sql_base
+    from sqlalchemy.sql.base import CompileState
+
+    assert CompileState is sql_base.CompileState
