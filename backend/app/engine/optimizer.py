@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import math
+import os
 import time
 from typing import Any, Literal
 
@@ -1969,6 +1970,74 @@ def _roc_constraint_label(rc: RocConstraint) -> str:
     return f"Min 1-in-{rp} RoC ({suffix}) (%)"
 
 
+# Modal sets this to the physical cores reserved for the optimizer function.
+# Unset on the API host: that process is 1 CPU and must keep one-thread dual simplex.
+OPTIMIZER_CORES_ENV = "ROARINGLION_OPTIMIZER_CORES"
+# HiGHS 1.16 simplex_strategy: 1 dual serial, 2 dual SIP, 3 dual PAMI, 4 primal.
+# SIP shares each pivot across cores and keeps the serial pivot sequence, so the
+# portfolio matches one-core dual simplex. PAMI is a different solver.
+_HIGHS_DUAL_SIP = 2
+
+
+def configured_optimizer_cores(env: Mapping[str, str] | None = None) -> int:
+    """Cores an LP solve may use.
+
+    Unset, blank, unparseable, or values below 2 mean one core: the existing
+    serial dual simplex.
+    """
+    source = os.environ if env is None else env
+    raw = (source.get(OPTIMIZER_CORES_ENV) or "").strip()
+    if not raw:
+        return 1
+    try:
+        cores = int(raw)
+    except ValueError:
+        return 1
+    return cores if cores > 1 else 1
+
+
+def _available_cpus() -> int:
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        affinity = os.cpu_count() or 1
+    return max(1, affinity)
+
+
+def optimizer_thread_count(env: Mapping[str, str] | None = None) -> int:
+    """Threads HiGHS should use: the requested cores, capped by the CPUs this process can run on.
+
+    Requesting more SIP workers than the machine has makes the same solve much slower.
+    """
+    cores = configured_optimizer_cores(env)
+    if cores <= 1:
+        return 1
+    return max(1, min(cores, _available_cpus()))
+
+
+def _configure_highs_for_reserved_cores(h: highspy.Highs, *, use_milp: bool) -> None:
+    """Point an LP at the reserved cores without changing the simplex pivot sequence.
+
+    Integer layer-cap models stay on serial dual simplex. One core leaves HiGHS
+    at its default, which is the API host's current solver.
+    """
+    if use_milp:
+        return
+    workers = optimizer_thread_count()
+    if workers <= 1:
+        return
+    options = (
+        ("threads", workers),
+        ("simplex_strategy", _HIGHS_DUAL_SIP),
+        ("simplex_min_concurrency", workers),
+        ("simplex_max_concurrency", workers),
+    )
+    for name, value in options:
+        status = h.setOptionValue(name, value)
+        if int(status) != int(highspy.HighsStatus.kOk):
+            raise RuntimeError(f"HiGHS option {name}={value} was rejected: {status}")
+
+
 @dataclass
 class _HighsModelHandle:
     highs: highspy.Highs
@@ -2021,6 +2090,7 @@ def _build_highs_model(
     if retro_binary and not line_milp:
         h.setOptionValue("mip_rel_gap", 0.005)
         h.setOptionValue("time_limit", 4.0)
+    _configure_highs_for_reserved_cores(h, use_milp=use_milp)
 
     # Decision variables w_0..w_{m-1} (strictly capped in [0, 1])
     var_bounds = _resolve_item_bounds(req, items)
