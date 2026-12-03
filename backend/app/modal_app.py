@@ -67,6 +67,9 @@ optimizer_image = (
             "PATH": "/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "PYTHONPATH": "/app/backend",
             "RAYON_NUM_THREADS": str(int(CPU_CORES)),
+            # LP solves read this and run dual simplex across that many cores.
+            # The API host does not set it, so the 1-CPU process stays serial.
+            "ROARINGLION_OPTIMIZER_CORES": str(int(CPU_CORES)),
             "MALLOC_ARENA_MAX": "2",
         }
     )

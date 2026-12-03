@@ -311,7 +311,9 @@ def _install_recording_modal(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         def run_commands(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
             return self
 
-        def env(self, *_args: Any, **_kwargs: Any) -> _FakeImage:
+        def env(self, env_map: dict[str, str] | None = None, **kwargs: Any) -> _FakeImage:
+            recorded.setdefault("env", {}).update(env_map or {})
+            recorded.setdefault("env", {}).update(kwargs)
             return self
 
         def uv_pip_install(self, *args: Any, **_kwargs: Any) -> _FakeImage:
@@ -378,6 +380,8 @@ def test_modal_app_repo_layout_mounts_engine_and_backend_app(monkeypatch: pytest
     assert recorded["function_kwargs"]["cpu"] == 8.0
     assert recorded["function_kwargs"]["memory"] == 16384
     assert recorded["function_kwargs"]["timeout"] == 600
+    assert recorded["env"]["RAYON_NUM_THREADS"] == "8"
+    assert recorded["env"]["ROARINGLION_OPTIMIZER_CORES"] == "8"
     assert modal_app.run_optimizer_job.__name__ == MODAL_FUNCTION_NAME
 
 
