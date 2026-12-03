@@ -194,8 +194,8 @@ export function ContractManager({
   ]);
   const [regionPeril, setRegionPeril] = useState('US-FL-WS');
 
-  // Selected programme for 360° Programme Profile & Linkage Dossier (renders inline under clicked row)
-  const [activeId, setActiveId] = useState<string | null>('prog-farmers-us-27');
+  // Nothing is open until a row is clicked. The id is not read from or written to browser storage.
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [dossierTab, setDossierTab] = useState<DossierTab>('profile');
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');

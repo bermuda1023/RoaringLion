@@ -25,7 +25,7 @@ export function resolveEdmDatabaseName(
 
 export function CatModelsAndOps({
   programmes = [],
-  selectedProgId = 'prog-farmers-us-27',
+  selectedProgId = '',
   onSelectProgramme,
   onOpenStructure,
   onOpenExposure,

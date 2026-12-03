@@ -13,6 +13,7 @@ import { SimSetCatalog } from './pages/SimSetCatalog';
 import { StructuringStudio } from './pages/StructuringStudio';
 import { SubmissionsInbox } from './pages/SubmissionsInbox';
 import type { ViewOfRisk } from './types/contracts';
+import { programmeIdFromServer } from './utils/browserSelection';
 
 type TabKey =
   | 'cms'
@@ -115,7 +116,8 @@ export function App() {
       return next;
     });
   };
-  const [selectedProgId, setSelectedProgId] = useState<string>('prog-farmers-us-27');
+  // Session-only. A reload uses the first programme from the API and does not restore a browser-saved account.
+  const [sessionProgrammeId, setSessionProgrammeId] = useState<string | null>(null);
   const [portfolioView, setPortfolioView] = useState<ViewOfRisk>('ADJUSTED');
   const [totalCapital, setTotalCapital] = useState<number>(450);
 
@@ -149,7 +151,13 @@ export function App() {
       qc.invalidateQueries({ queryKey: ['contracts'] });
     }
   }, [programmesQ.data?.length, qc]);
-  const selectedProg = programmesQ.data?.find((p) => p.programmeId === selectedProgId) ?? programmesQ.data?.[0];
+  const selectedProgId = programmeIdFromServer(programmesQ.data, sessionProgrammeId);
+  const setSelectedProgId = (id: string) => setSessionProgrammeId(id);
+  const selectedProg = programmesQ.data?.find((p) => p.programmeId === selectedProgId);
+  useEffect(() => {
+    if (!selectedProgId || sessionProgrammeId === selectedProgId) return;
+    setSessionProgrammeId(selectedProgId);
+  }, [selectedProgId, sessionProgrammeId]);
 
   const benchmarksQ = useQuery({ queryKey: ['benchmarks'], queryFn: api.getBenchmarks, enabled: tab === 'benchmarks' });
   const manifestsQ = useQuery({ queryKey: ['manifests', tab], queryFn: api.listManifests, enabled: tab === 'benchmarks' });
