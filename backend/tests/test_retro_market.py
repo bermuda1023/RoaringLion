@@ -645,3 +645,212 @@ def test_summarize_point_retro_stack_keeps_cat_per_event_and_agg_annual_exhaust(
     assert by_struct["AGGREGATE"]["exhaust_probability_pct"] == pytest.approx(expected_agg_exhaust, abs=0.05)
     assert by_struct["OCCURRENCE"]["premium_m"] == pytest.approx(10.0 * 12.0 / 100.0, abs=1e-4)
     assert by_struct["AGGREGATE"]["premium_m"] == pytest.approx(10.0 * 8.0 / 100.0, abs=1e-4)
+
+
+def _sloped_curve() -> list[dict]:
+    return [
+        {
+            "structure": "AGGREGATE",
+            "points": [
+                {"lolPct": 2.0, "rolPct": 3.0},
+                {"lolPct": 15.0, "rolPct": 8.0},
+                {"lolPct": 40.0, "rolPct": 18.0},
+            ],
+        },
+        {
+            "structure": "OCCURRENCE",
+            "points": [
+                {"lolPct": 2.0, "rolPct": 4.0},
+                {"lolPct": 15.0, "rolPct": 10.0},
+                {"lolPct": 40.0, "rolPct": 24.0},
+            ],
+        },
+    ]
+
+
+def test_frontier_reprices_each_point_from_the_sweep_book(monkeypatch):
+    """Each frontier point is repriced from the sweep menu, and its metrics match that reprice."""
+    import app.engine.optimizer as opt
+
+    real = opt.reprice_market_retro
+    seen: list[tuple[float, ...]] = []
+
+    def wrapped(items, mat, weights, req, yelt):
+        prem = tuple(
+            round(float(it["prem_1x"]), 6) for it in items if it.get("retro_market") and not it.get("retro_blocked")
+        )
+        seen.append(prem)
+        return real(items, mat, weights, req, yelt)
+
+    monkeypatch.setattr(opt, "reprice_market_retro", wrapped)
+    response = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            "mode": "CURRENT",
+            "granularity": "LAYER",
+            "objective": "MAX_EXPECTED_PROFIT",
+            "totalCapital": 400.0,
+            "maxTvar100M": 300.0,
+            "maxTvar250M": 360.0,
+            "includeRetroIlwCandidate": False,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _sloped_curve(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(seen) >= 2
+    assert all(row == seen[0] for row in seen), seen
+
+    body = response.json()
+    checked = 0
+    for pt in body["frontier"]:
+        if pt["status"] not in ("Optimal", "Feasible"):
+            continue
+        stack = pt.get("retroStack") or {}
+        if not stack.get("layers"):
+            continue
+        # The stack and the point's layer rows must describe the same repriced book.
+        market = [
+            layer
+            for layer in pt["layers"]
+            if str(layer["layerKey"]).startswith("retro-mkt-") and layer["optimalShare"] > 1e-3
+        ]
+        checked += 1
+        assert stack["premiumM"] == pytest.approx(sum(layer["optimalPremiumM"] for layer in market), abs=0.05)
+        assert stack["expectedRecoveryM"] == pytest.approx(sum(layer["optimalElM"] for layer in market), abs=0.15)
+    assert checked >= 1
+
+
+def test_frontier_resolve_keeps_the_layer_cap_on_every_point(monkeypatch):
+    """A re-solve after repricing still uses the user's layer cap, including points that were inside it."""
+    import app.engine.optimizer as opt
+
+    real_build = opt._build_highs_model
+    real_reprice = opt.reprice_market_retro
+    state = {"loop": False}
+    built: list[int | None] = []
+
+    def reprice(*args, **kwargs):
+        state["loop"] = True
+        real_reprice(*args, **kwargs)
+        return True
+
+    def build(*, req, **kwargs):
+        handle = real_build(req=req, **kwargs)
+        if state["loop"]:
+            built.append(req.max_retro_layers)
+        return handle
+
+    monkeypatch.setattr(opt, "reprice_market_retro", reprice)
+    monkeypatch.setattr(opt, "_build_highs_model", build)
+    response = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            "mode": "CURRENT",
+            "granularity": "LAYER",
+            "objective": "MAX_EXPECTED_PROFIT",
+            "totalCapital": 400.0,
+            "maxTvar100M": 300.0,
+            "maxTvar250M": 360.0,
+            "includeRetroIlwCandidate": False,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _curve(2.0),
+            "maxRetroLayers": 12,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert built, "no frontier point was re-solved after repricing"
+    assert all(cap == 12 for cap in built), built
+    body = response.json()
+    for pt in body["frontier"]:
+        if pt["status"] not in ("Optimal", "Feasible"):
+            continue
+        bought = [
+            layer
+            for layer in pt["layers"]
+            if str(layer["layerKey"]).startswith("retro-mkt-") and layer["optimalShare"] > 1e-3
+        ]
+        assert len(bought) <= 12
+
+
+def test_repriced_frontier_point_still_maximises_profit_under_another_objective(monkeypatch):
+    """A re-solve keeps max expected profit at the point's cap, and still keeps the layer cap."""
+    import app.engine.optimizer as opt
+
+    real_build = opt._build_highs_model
+    real_reprice = opt.reprice_market_retro
+    state = {"loop": False}
+    built: list[tuple[str, int | None]] = []
+
+    def reprice(*args, **kwargs):
+        state["loop"] = True
+        return real_reprice(*args, **kwargs)
+
+    def build(*, req, **kwargs):
+        handle = real_build(req=req, **kwargs)
+        if state["loop"]:
+            built.append((req.objective, req.max_retro_layers))
+        return handle
+
+    monkeypatch.setattr(opt, "reprice_market_retro", reprice)
+    monkeypatch.setattr(opt, "_build_highs_model", build)
+    response = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            "mode": "CURRENT",
+            "granularity": "LAYER",
+            "objective": "MIN_TVAR_250",
+            "totalCapital": 400.0,
+            "maxTvar100M": 300.0,
+            "maxTvar250M": 360.0,
+            "includeRetroIlwCandidate": False,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _curve(2.0),
+            "maxRetroLayers": 2,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert built, "no frontier point was re-solved after repricing"
+    assert all(objective == "MAX_EXPECTED_PROFIT" and cap == 2 for objective, cap in built), built
+    body = response.json()
+    for pt in body["frontier"]:
+        if pt["status"] not in ("Optimal", "Feasible"):
+            continue
+        bought = [
+            layer
+            for layer in pt["layers"]
+            if str(layer["layerKey"]).startswith("retro-mkt-") and layer["optimalShare"] > 1e-3
+        ]
+        assert len(bought) <= 2
+
+
+def test_retro_apply_rolls_back_when_a_later_layer_fails(monkeypatch):
+    from app.services.contracts import ContractStore
+
+    real = ContractStore.create_contract
+    calls = {"n": 0}
+
+    def wrapped(self, payload, lineage, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise ValueError("second layer rejected")
+        return real(self, payload, lineage, **kwargs)
+
+    monkeypatch.setattr(ContractStore, "create_contract", wrapped)
+    before = {c["programmeId"] for c in client.get("/api/contracts").json()}
+    response = client.post(
+        "/api/optimizer/retro-apply",
+        json={
+            "confirmed": True,
+            "status": "QUOTED",
+            "layers": [
+                {"structure": "OCCURRENCE", "attachmentM": 10.0, "limitM": 25.0, "linePct": 100.0, "rolPct": 10.0},
+                {"structure": "AGGREGATE", "attachmentM": 20.0, "limitM": 25.0, "linePct": 50.0, "rolPct": 8.0},
+            ],
+        },
+    )
+    after = {c["programmeId"] for c in client.get("/api/contracts").json()}
+    for pid in after - before:
+        client.delete(f"/api/contracts/{pid}")
+    assert response.status_code == 422, response.text
+    assert after == before
