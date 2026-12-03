@@ -65,7 +65,12 @@ import {
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
 import { loadRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
-import { RetroPackageSummary, type RetroHedgeIdeasResponse } from '../components/RetroPackageSummary';
+import {
+  FrontierRetroStackPanel,
+  type RetroApplyResponse,
+  type RetroInForceHedge,
+  type RetroPackageLayer,
+} from '../components/RetroPackageSummary';
 
 interface FrontierExplorerResponse {
   mode: string;
@@ -83,6 +88,7 @@ interface FrontierExplorerResponse {
   peakReturnToTvar1000Index?: number;
   peakReturnToStdDevIndex?: number;
   frontier: FrontierExplorerPoint[];
+  inForceHedges?: RetroInForceHedge[];
   dealStability?: DealStabilitySummary | null;
   conflicts?: ConstraintConflict[];
 }
@@ -263,6 +269,7 @@ export function PortfolioOptimizer({
   const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(null);
   const [minRetroRol, setMinRetroRol] = useState<number | null>(null);
   const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
+  const [appliedRetroResult, setAppliedRetroResult] = useState<RetroApplyResponse | null>(null);
   const [numPoints, setNumPoints] = useState(12);
 
   // Dynamic constraints builder (Analyze Re-style Add/Remove Constraints)
@@ -337,7 +344,7 @@ export function PortfolioOptimizer({
     setOffset(0);
   };
 
-  const buildPayload = () => {
+  const buildPayload = (opts?: { suggestRetroOverride?: boolean; curvesOverride?: RetroMarketCurves }) => {
     const regionPerilCaps = constraints
       .filter((c): c is Extract<DynamicConstraint, { kind: 'RP_CAP' }> => c.kind === 'RP_CAP')
       .map((c) => ({ regionPerilKey: c.regionPerilKey, maxLimitM: c.maxLimitM }));
@@ -383,6 +390,8 @@ export function PortfolioOptimizer({
     });
 
     const pol = portfolioPolicy;
+    const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
+    const curves = opts?.curvesOverride ?? retroCurves;
     return {
       mode,
       includedStatuses: customStatuses,
@@ -417,27 +426,24 @@ export function PortfolioOptimizer({
       minLineSizeShare: minLine,
       lockInForceHedges: keepInForceHedges,
       includeRetroIlwCandidate: false,
+      suggestRetroFromMarket: useRetro,
+      includeRetroAggXl: buyAggXl,
+      includeRetroCatXl: buyCatXl,
+      retroMarketCurves: useRetro
+        ? [
+            { structure: 'AGGREGATE' as const, points: curves.aggregate },
+            { structure: 'OCCURRENCE' as const, points: curves.occurrence },
+          ]
+        : [],
+      minRetroPremiumM: useRetro ? minRetroPremium : null,
+      maxRetroPremiumM: useRetro ? maxRetroPremium : null,
+      minRetroLayers: useRetro ? minRetroLayers : null,
+      maxRetroLayers: useRetro ? maxRetroLayers : null,
+      minRetroRolPct: useRetro ? minRetroRol : null,
+      maxRetroRolPct: useRetro ? maxRetroRol : null,
+      retroCostOfCapitalPct: retroCostOfCapital,
     };
   };
-
-  const retroIdeaPayload = () => ({
-    view,
-    asOfDate: retroAsOf.trim() || null,
-    includeRetroAggXl: buyAggXl,
-    includeRetroCatXl: buyCatXl,
-    retroMarketCurves: [
-      { structure: 'AGGREGATE' as const, points: retroCurves.aggregate },
-      { structure: 'OCCURRENCE' as const, points: retroCurves.occurrence },
-    ],
-    minRetroPremiumM: minRetroPremium,
-    maxRetroPremiumM: maxRetroPremium,
-    minRetroLayers: minRetroLayers,
-    maxRetroLayers: maxRetroLayers,
-    minRetroRolPct: minRetroRol,
-    maxRetroRolPct: maxRetroRol,
-    includeInForceHedges: keepInForceHedges,
-    retroCostOfCapitalPct: retroCostOfCapital,
-  });
 
   const optimizerPayload = useMemo(
     () => buildPayload(),
@@ -456,6 +462,17 @@ export function PortfolioOptimizer({
       layerBounds,
       portfolioPolicy,
       keepInForceHedges,
+      suggestRetro,
+      buyAggXl,
+      buyCatXl,
+      retroCurves,
+      minRetroPremium,
+      maxRetroPremium,
+      minRetroLayers,
+      maxRetroLayers,
+      minRetroRol,
+      maxRetroRol,
+      retroCostOfCapital,
     ],
   );
 
@@ -501,9 +518,15 @@ export function PortfolioOptimizer({
   );
 
   const exploreMut = useMutation({
-    mutationFn: () => {
+    mutationFn: (opts?: { suggestRetroOverride?: boolean }) => {
       const sig = currentConstraintSig;
-      return postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, buildPayload()).then(
+      const curves = loadRetroCurves();
+      setRetroCurves(curves);
+      const payload = buildPayload({
+        suggestRetroOverride: opts?.suggestRetroOverride,
+        curvesOverride: curves,
+      });
+      return postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, payload).then(
         (res) => ({ res, sig }),
       );
     },
@@ -524,17 +547,28 @@ export function PortfolioOptimizer({
     },
   });
 
-  const retroIdeasMut = useMutation({
-    mutationFn: () => {
-      const curves = loadRetroCurves();
-      setRetroCurves(curves);
-      return postJson<RetroHedgeIdeasResponse>('/api/optimizer/retro-ideas', {
-        ...retroIdeaPayload(),
-        retroMarketCurves: [
-          { structure: 'AGGREGATE' as const, points: curves.aggregate },
-          { structure: 'OCCURRENCE' as const, points: curves.occurrence },
-        ],
-      });
+  const applyRetroMut = useMutation({
+    mutationFn: ({ layers, status }: { layers: RetroPackageLayer[]; status: 'QUOTED' | 'BOUND' }) =>
+      postJson<RetroApplyResponse>('/api/optimizer/retro-apply', {
+        layers: layers.map((l) => ({
+          structure: l.structure,
+          attachmentM: l.attachmentM,
+          limitM: l.limitM,
+          linePct: l.linePct,
+          rolPct: l.rolPct,
+        })),
+        status,
+        asOfDate: retroAsOf.trim() || null,
+        confirmed: true,
+      }),
+    onSuccess: (res) => {
+      setAppliedRetroResult(res);
+      qc.invalidateQueries({ queryKey: ['optimizerCandidates'] });
+      qc.invalidateQueries({ queryKey: ['optimizerBaseline'] });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['health'] });
+      qc.invalidateQueries({ queryKey: ['portfolioRollup'] });
     },
   });
 
@@ -1019,20 +1053,21 @@ export function PortfolioOptimizer({
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                     <input
                       type="checkbox"
+                      data-testid="joint-retro-toggle"
                       checked={suggestRetro}
                       onChange={(e) => {
                         setRetroCurves(loadRetroCurves());
                         setSuggestRetro(e.target.checked);
+                        setAppliedRetroResult(null);
                       }}
                     />
-                    Try hedge ideas on the UNL book
+                    Optimize retro hedges with the frontier
                   </label>
                   {suggestRetro && (
                     <>
                       <span className="deal-sub">
-                        The subject is the UNL portfolio at the snapshot (the bound book, if the date is blank)
-                        {keepInForceHedges ? ', after the hedges already in force recover' : ', gross of the hedges already in force'}.
-                        You get one suggested purchase, built a layer at a time, with its effect on the book. The assumed lines are not changed, and nothing is suggested when no cover pays its way.
+                        Agg XL and Cat XL covers priced off your retro market curves are optimized jointly with your inwards lines on every frontier point
+                        {keepInForceHedges ? ', net of in-force hedges' : ''}. Run Frontier Explorer to see each point&apos;s stack and add it to the book.
                       </span>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         Snapshot date
@@ -1118,7 +1153,7 @@ export function PortfolioOptimizer({
                       </label>
                       <label
                         style={{ fontSize: 11, color: 'var(--text-muted)' }}
-                        title="A layer goes in when its net cost (premium less expected recovery) is below this rate times the 1-in-250 capital it frees."
+                        title="Reference cost of capital for comparing retro net cost against 1-in-250 TVaR relief."
                       >
                         Cost of capital %
                         <input
@@ -1133,21 +1168,9 @@ export function PortfolioOptimizer({
                           style={{ width: 52, marginLeft: 4 }}
                         />
                       </label>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={(!buyAggXl && !buyCatXl) || retroIdeasMut.isPending}
-                        onClick={() => retroIdeasMut.mutate()}
-                      >
-                        {retroIdeasMut.isPending ? 'Trying hedge ideas…' : 'Try hedge ideas'}
-                      </button>
                     </>
                   )}
                 </div>
-                {suggestRetro && retroIdeasMut.error && (
-                  <div className="error-banner" style={{ marginTop: 8 }}>{String((retroIdeasMut.error as Error).message)}</div>
-                )}
-                {suggestRetro && retroIdeasMut.data && <RetroPackageSummary data={retroIdeasMut.data} />}
               </div>
 
               {/* Dynamic Constraints Builder */}
@@ -1797,6 +1820,26 @@ export function PortfolioOptimizer({
                   </div>
                 </div>
 
+                {/* Joint Retro Hedge Stack for the active frontier point */}
+                {activePoint.retroStack && (
+                  <FrontierRetroStackPanel
+                    pointIndex={activePoint.pointIndex}
+                    pkg={activePoint.retroStack}
+                    inForceHedges={data.inForceHedges ?? []}
+                    applying={applyRetroMut.isPending}
+                    applyError={applyRetroMut.error ? String((applyRetroMut.error as Error).message) : null}
+                    appliedResult={appliedRetroResult}
+                    onConfirmApply={async (layers, status) => {
+                      await applyRetroMut.mutateAsync({ layers, status });
+                    }}
+                    onResimulate={() => {
+                      setSuggestRetro(false);
+                      setAppliedRetroResult(null);
+                      exploreMut.mutate({ suggestRetroOverride: false });
+                    }}
+                  />
+                )}
+
                 {/* Row 1: Pareto Frontier + Diverging Share Summary */}
                 <div className="grid-2" style={{ marginBottom: 14 }}>
                   <div className="panel">
@@ -1956,6 +1999,24 @@ export function PortfolioOptimizer({
                           { label: 'TVaR 1-in-1000 ($M)', a: data.initialPortfolio.tvar1000M, b: activePoint.metrics.tvar1000M, goodUp: false, fmt: 'money' as const },
                           { label: 'Loss Std Dev ($M)', a: data.initialPortfolio.stdDevM ?? 0, b: activePoint.metrics.stdDevM ?? 0, goodUp: false, fmt: 'money' as const },
                           { label: 'Deployed Capital ($M)', a: data.initialPortfolio.deployedCollateralM, b: activePoint.metrics.deployedCollateralM, goodUp: false, fmt: 'money' as const },
+                          ...((data.initialPortfolio.retroPremiumM ?? 0) > 0 || (activePoint.metrics.retroPremiumM ?? 0) > 0
+                            ? [
+                                {
+                                  label: 'Retro / Hedge Premium ($M)',
+                                  a: data.initialPortfolio.retroPremiumM ?? 0,
+                                  b: activePoint.metrics.retroPremiumM ?? 0,
+                                  goodUp: false,
+                                  fmt: 'money' as const,
+                                },
+                                {
+                                  label: 'Retro Expected Recovery ($M)',
+                                  a: data.initialPortfolio.retroExpectedRecoveryM ?? 0,
+                                  b: activePoint.metrics.retroExpectedRecoveryM ?? 0,
+                                  goodUp: true,
+                                  fmt: 'money' as const,
+                                },
+                              ]
+                            : []),
                           {
                             label: `Capital Utilization (% of ${fmtMoneyM(data.fundCapitalM ?? totalCapital, 0)})`,
                             a:

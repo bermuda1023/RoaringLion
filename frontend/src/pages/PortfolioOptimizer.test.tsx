@@ -155,30 +155,54 @@ function routeOptimizerPost(url: string, body?: unknown) {
   if (url.startsWith('/api/optimizer/baseline')) {
     return baselineResponse();
   }
-  if (url.startsWith('/api/optimizer/retro-ideas')) {
-    return {
-      asOfDate: null,
-      programmeCount: 4,
-      subjectExpectedLossM: 40,
-      subjectTvar250M: 90,
-      considered: 6,
-      inForceHedges: [
-        {
-          programmeId: 'prog-hedge-1',
-          name: 'US Peak Wind UNL Retro XL',
-          structure: 'OCC_XL',
-          status: 'BOUND',
-          linePct: 100,
-          premiumM: 3.3,
-          expectedRecoveryM: 0.3,
-        },
-      ],
-      inForcePremiumM: 3.3,
-      inForceExpectedRecoveryM: 0.3,
-      package: {
+  if (url.startsWith('/api/optimizer/retro-apply')) {
+    const req = (body ?? {}) as { layers?: { structure: string; limitM: number; attachmentM: number; linePct: number; rolPct: number }[]; status?: string };
+    const created = (req.layers ?? []).map((l, idx) => ({
+      programmeId: `prog-retro-created-${idx + 1}`,
+      programmeName: `Retro ${l.structure === 'AGGREGATE' ? 'Agg XL' : 'Cat XL'} ${l.limitM}M xs ${l.attachmentM.toFixed(1)}M`,
+      structure: l.structure === 'AGGREGATE' ? 'AGG_XL' : 'OCC_XL',
+      status: req.status ?? 'QUOTED',
+      signedLine: l.linePct / 100,
+      limit: l.limitM,
+      attachment: l.attachmentM,
+      depositPremium: (l.limitM * l.rolPct) / 100,
+      rol: l.rolPct / 100,
+    }));
+    return { createdContracts: created, count: created.length, status: req.status ?? 'QUOTED' };
+  }
+  return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean });
+}
+
+function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean }) {
+  const statuses = payload.includedStatuses ?? defaultStatusesForMode('FORWARD_PLANNING');
+  const layers = dealsIn(statuses).map((d) => ({
+    layerKey: `${d.programmeId}::lyr`,
+    programmeId: d.programmeId,
+    layerId: 'lyr',
+    cedentName: d.cedentName,
+    programmeName: 'Cat XL',
+    layerName: '1st Cat XL',
+    direction: 'ASSUMED',
+    status: d.status,
+    regionPerils: ['US-FL-WS'],
+    currentShare: 0.5,
+    optimalShare: 0.75,
+    deltaShare: 0.25,
+    optimalLimitM: 15,
+    optimalPremiumM: 2.25,
+    optimalElM: 0.75,
+    optimalExpectedProfitM: 1.5,
+    coTvar100M: 5,
+    coTvar250M: 8,
+    coTvar250Pct: 30,
+    coVar250M: 7,
+    coVar250Pct: 30,
+  }));
+  const retroStack = payload.suggestRetroFromMarket
+    ? {
         layers: [
           {
-            structure: 'OCCURRENCE',
+            structure: 'OCCURRENCE' as const,
             stackPosition: 1,
             addedStep: 1,
             attachmentM: 30,
@@ -196,7 +220,7 @@ function routeOptimizerPost(url: string, body?: unknown) {
             exhaustProbabilityPct: 2,
           },
           {
-            structure: 'OCCURRENCE',
+            structure: 'OCCURRENCE' as const,
             stackPosition: 2,
             addedStep: 2,
             attachmentM: 55,
@@ -223,54 +247,11 @@ function routeOptimizerPost(url: string, body?: unknown) {
         after: { expectedLossM: 38, var100M: 50, tvar250M: 59 },
         tvar250ReliefM: 31,
         var100ReliefM: 22,
-        considered: 40,
+        considered: 12,
         costOfCapitalPct: 10,
         notes: [],
-      },
-      ideas: [
-        {
-          structure: 'AGGREGATE',
-          limitM: 25,
-          attachmentM: 40,
-          lolPct: 12,
-          rolPct: 9,
-          premiumM: 2.25,
-          expectedRecoveryM: 3,
-          expectedProfitM: 0.75,
-          tvar250ReliefM: 4,
-          verdict: 'WORTH_TRYING',
-        },
-      ],
-    };
-  }
-  return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null });
-}
-
-function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null }) {
-  const statuses = payload.includedStatuses ?? defaultStatusesForMode('FORWARD_PLANNING');
-  const layers = dealsIn(statuses).map((d) => ({
-    layerKey: `${d.programmeId}::lyr`,
-    programmeId: d.programmeId,
-    layerId: 'lyr',
-    cedentName: d.cedentName,
-    programmeName: 'Cat XL',
-    layerName: '1st Cat XL',
-    direction: 'ASSUMED',
-    status: d.status,
-    regionPerils: ['US-FL-WS'],
-    currentShare: 0.5,
-    optimalShare: 0.75,
-    deltaShare: 0.25,
-    optimalLimitM: 15,
-    optimalPremiumM: 2.25,
-    optimalElM: 0.75,
-    optimalExpectedProfitM: 1.5,
-    coTvar100M: 5,
-    coTvar250M: 8,
-    coTvar250Pct: 30,
-    coVar250M: 7,
-    coVar250Pct: 30,
-  }));
+      }
+    : null;
   return {
     mode: 'FORWARD_PLANNING',
     granularity: 'LAYER',
@@ -280,16 +261,33 @@ function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null }
     initialPortfolio: METRICS,
     initialLayers: layers,
     recommendedIndex: 0,
+    inForceHedges:
+      payload.lockInForceHedges !== false
+        ? [
+            {
+              programmeId: 'prog-hedge-1',
+              name: 'US Peak Wind UNL Retro XL',
+              structure: 'OCC_XL',
+              status: 'BOUND',
+              linePct: 100,
+              premiumM: 3.3,
+              expectedRecoveryM: 0.3,
+            },
+          ]
+        : [],
     frontier: [
       {
         pointIndex: 0,
         targetTvar250M: 115,
         status: 'Optimal',
         solver: 'HiGHS LP',
-        metrics: METRICS,
+        metrics: payload.suggestRetroFromMarket
+          ? { ...METRICS, retroPremiumM: 7.55, retroExpectedRecoveryM: 2.3, tvar250M: 59 }
+          : METRICS,
         layers,
         constraints: [],
         returnPeriodContributions: [],
+        retroStack,
       },
     ],
   };
@@ -530,7 +528,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.queryByRole('button', { name: '0–100% Open' })).toBeNull();
   });
 
-  it('sends the saved retro curves only when the suggestion is on', async () => {
+  it('optimizes retro hedges jointly inside the frontier explorer and confirms adding the stack to the book', async () => {
     localStorage.setItem(
       RETRO_CURVE_STORAGE_KEY,
       JSON.stringify({
@@ -545,43 +543,74 @@ describe('PortfolioOptimizer deal status selection', () => {
       }),
     );
     await openConfig();
-    const off = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean; retroMarketCurves?: unknown };
-    expect(off.suggestRetroFromMarket).toBeFalsy();
-    expect(off.retroMarketCurves).toBeUndefined();
-
-    const stillOff = (await runAndGetPayload()) as ExplorePayload & { suggestRetroFromMarket?: boolean };
-    expect(stillOff.suggestRetroFromMarket).toBeFalsy();
-    expect(screen.queryByRole('checkbox', { name: 'Include Candidate Retro FL ILW Hedge' })).toBeNull();
-
-    fireEvent.click(screen.getByRole('checkbox', { name: /Try hedge ideas on the UNL book/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
-    expect(await screen.findByText('Worth trying')).toBeTruthy();
-    const pkg = await screen.findByTestId('retro-package');
-    expect(within(pkg).getByText('Suggested retro purchase')).toBeTruthy();
-    expect(within(pkg).getByTestId('retro-package-totals').textContent).toContain('$4.25');
-    expect(within(pkg).getByText(/Layer 2 of the Cat XL tower/)).toBeTruthy();
-    expect(within(pkg).getByRole('table', { name: 'Retro purchase impact' }).textContent).toContain('After in-force hedges');
-    expect(within(screen.getByTestId('retro-in-force')).getByText('US Peak Wind UNL Retro XL')).toBeTruthy();
-    const ideasCall = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
-    const ideasBody = ideasCall?.[1] as {
-      includeRetroAggXl: boolean;
-      includeRetroCatXl: boolean;
-      includeInForceHedges: boolean;
-      retroCostOfCapitalPct: number;
-      retroMarketCurves: { structure: string; points: { rolPct: number }[] }[];
+    const off = (await runAndGetPayload()) as ExplorePayload & {
+      suggestRetroFromMarket?: boolean;
+      retroMarketCurves?: unknown[];
     };
-    expect(ideasBody.includeRetroAggXl).toBe(true);
-    expect(ideasBody.includeRetroCatXl).toBe(true);
-    expect(ideasBody.includeInForceHedges).toBe(true);
-    expect(ideasBody.retroCostOfCapitalPct).toBe(10);
-    expect(ideasBody.retroMarketCurves[0].points[0].rolPct).toBe(9);
+    expect(off.suggestRetroFromMarket).toBe(false);
+    expect(off.retroMarketCurves).toEqual([]);
+    expect(screen.queryByRole('checkbox', { name: 'Include Candidate Retro FL ILW Hedge' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Try hedge ideas' })).toBeNull();
 
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Catastrophe XL' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
+    // Turn on joint retro optimization and run Frontier Explorer
+    fireEvent.click(screen.getByRole('checkbox', { name: /Optimize retro hedges with the frontier/ }));
+    const on = (await runAndGetPayload()) as ExplorePayload & {
+      suggestRetroFromMarket?: boolean;
+      includeRetroAggXl?: boolean;
+      includeRetroCatXl?: boolean;
+      lockInForceHedges?: boolean;
+      retroCostOfCapitalPct?: number;
+      retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
+    };
+    expect(on.suggestRetroFromMarket).toBe(true);
+    expect(on.includeRetroAggXl).toBe(true);
+    expect(on.includeRetroCatXl).toBe(true);
+    expect(on.lockInForceHedges).toBe(true);
+    expect(on.retroCostOfCapitalPct).toBe(10);
+    expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
+
+    // Switch to Frontier results tab to inspect the joint retro stack for the active point
+    fireEvent.click(screen.getByRole('button', { name: /2\. Results Dashboard/ }));
+    const stackPanel = await screen.findByTestId('frontier-retro-stack');
+    expect(within(stackPanel).getByTestId('frontier-retro-totals').textContent).toContain('$4.25');
+    expect(within(stackPanel).getByText(/Layer 2 of the Cat XL tower/)).toBeTruthy();
+    expect(within(stackPanel).getByRole('table', { name: 'Retro purchase impact' }).textContent).toContain('After in-force hedges');
+    expect(within(screen.getByTestId('frontier-in-force-hedges')).getByText('US Peak Wind UNL Retro XL')).toBeTruthy();
+
+    // Open confirm modal and Cancel -> book is NOT mutated
+    fireEvent.click(screen.getByTestId('open-retro-apply-btn'));
+    expect(screen.getByTestId('retro-apply-confirm-dialog')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('retro-apply-cancel-btn'));
+    expect(screen.queryByTestId('retro-apply-confirm-dialog')).toBeNull();
+    expect(postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-apply'))).toHaveLength(0);
+
+    // Open confirm modal and Confirm -> calls /api/optimizer/retro-apply with confirmed: true
+    fireEvent.click(screen.getByTestId('open-retro-apply-btn'));
+    fireEvent.click(screen.getByTestId('retro-apply-confirm-btn'));
+    expect(await screen.findByTestId('retro-apply-success')).toBeTruthy();
+    const applyCalls = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-apply'));
+    expect(applyCalls).toHaveLength(1);
+    const applyBody = applyCalls[0][1] as { confirmed: boolean; status: string; layers: unknown[] };
+    expect(applyBody.confirmed).toBe(true);
+    expect(applyBody.status).toBe('QUOTED');
+    expect(applyBody.layers).toHaveLength(2);
+
+    // Simulate Book Again triggers a fresh frontier run with suggestRetroFromMarket: false
+    const exploreCountBefore = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length;
+    fireEvent.click(screen.getByTestId('retro-apply-resimulate-btn'));
     await waitFor(() => {
-      const again = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
-      expect((again?.[1] as { includeRetroCatXl: boolean }).includeRetroCatXl).toBe(false);
+      const exploreCalls = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore'));
+      expect(exploreCalls.length).toBe(exploreCountBefore + 1);
+      const lastBody = exploreCalls.at(-1)?.[1] as { suggestRetroFromMarket?: boolean };
+      expect(lastBody.suggestRetroFromMarket).toBe(false);
     });
+
+    // Toggling Catastrophe XL off is reflected in the frontier payload
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Optimize retro hedges with the frontier/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Catastrophe XL' }));
+    const aggOnly = (await runAndGetPayload()) as ExplorePayload & { includeRetroCatXl?: boolean };
+    expect(aggOnly.includeRetroCatXl).toBe(false);
   });
 
   it('keeps in-force hedges in the optimized portfolio unless told otherwise', async () => {
@@ -592,13 +621,6 @@ describe('PortfolioOptimizer deal status selection', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'Keep in-force hedges in the portfolio' }));
     const freed = (await runAndGetPayload()) as ExplorePayload & { lockInForceHedges?: boolean };
     expect(freed.lockInForceHedges).toBe(false);
-
-    fireEvent.click(screen.getByRole('checkbox', { name: /Try hedge ideas on the UNL book/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Try hedge ideas' }));
-    await waitFor(() => {
-      const call = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-ideas')).at(-1);
-      expect((call?.[1] as { includeInForceHedges: boolean }).includeInForceHedges).toBe(false);
-    });
   });
 
   it('shows the server\'s reason when a run is rejected', async () => {

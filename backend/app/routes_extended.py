@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -68,13 +68,26 @@ from app.engine.pricing_periods_fx import (
 )
 from app.engine.slice_runner import evaluate_portfolio_rollup, evaluate_programme_dag
 from app.engine.synthetic import SyntheticLossRequest, generate_synthetic_freq_sev
+from app.models.common import CamelModel
 from app.models.domain import DeterministicRunResponse, ProgrammeDeal
-from app.models.enums import NodeType, ProgrammeStatus, StructureType, ViewOfRisk, is_hedge_direction
+from app.models.enums import (
+    ContractDirection,
+    InstrumentType,
+    NodeType,
+    PerilCode,
+    PlacementType,
+    ProgrammeStatus,
+    StructureType,
+    ViewOfRisk,
+    is_hedge_direction,
+)
 from app.models.phase1 import (
+    ContractCreate,
     ContractFull,
     ContractNoteCreate,
     ContractNoteOut,
     LinkPriorRequest,
+    ProgrammeProfile,
     RenewalChainRow,
     RenewProgrammeRequest,
     SimSetDetail,
@@ -125,6 +138,41 @@ class ModelChangePayload(BaseModel):
     oldSimSetId: str
     newSimSetId: str
     view: ViewOfRisk = ViewOfRisk.ADJUSTED
+
+
+class RetroApplyLayer(CamelModel):
+    structure: Literal["AGGREGATE", "OCCURRENCE"]
+    attachment_m: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    limit_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    line_pct: float = Field(gt=0, le=100, allow_inf_nan=False)
+    rol_pct: float = Field(ge=0, le=500, allow_inf_nan=False)
+    name: str | None = None
+
+
+class RetroApplyRequest(CamelModel):
+    layers: list[RetroApplyLayer] = []
+    status: Literal["QUOTED", "BOUND"] = "QUOTED"
+    as_of_date: str | None = None
+    treaty_year: int = Field(default=2027, ge=2000, le=2100)
+    confirmed: bool = False
+
+
+class RetroAppliedContract(CamelModel):
+    programme_id: str
+    programme_name: str
+    structure: str
+    status: str
+    signed_line: float
+    limit: float
+    attachment: float
+    deposit_premium: float
+    rol: float
+
+
+class RetroApplyResponse(CamelModel):
+    created_contracts: list[RetroAppliedContract]
+    count: int
+    status: str
 
 
 def create_extended_router(
@@ -655,6 +703,95 @@ def create_extended_router(
             in_force_expected_recovery_m=round(sum(h["expected_recovery_m"] for h in in_force), 4),
             package=package,
             ideas=ranked["ideas"],
+        )
+
+    @router.post("/api/optimizer/retro-apply", response_model=RetroApplyResponse)
+    def apply_retro_stack(req: RetroApplyRequest) -> RetroApplyResponse:
+        """Create real UNL retro hedge contracts from a confirmed optimizer retro stack."""
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Confirmation is required before creating retro hedge contracts in the book.",
+            )
+        if not req.layers:
+            raise HTTPException(status_code=422, detail="At least one retro layer is required.")
+
+        snapshot_date = (req.as_of_date or "").strip() or f"{req.treaty_year}-01-01"
+        renewal_period = f"J{str(req.treaty_year)[-2:]}"
+        target_status = ProgrammeStatus(req.status)
+        created: list[RetroAppliedContract] = []
+
+        for layer in req.layers:
+            is_agg = layer.structure == "AGGREGATE"
+            kind = "Agg XL" if is_agg else "Cat XL"
+            signed_line = round(max(0.0, min(1.0, float(layer.line_pct) / 100.0)), 6)
+            rol_frac = round(float(layer.rol_pct) / 100.0, 6)
+            deposit_prem = round(float(layer.limit_m) * rol_frac, 6)
+            prog_name = (layer.name or "").strip() or f"Retro {kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M"
+            payload = ContractCreate(
+                programme_id=None,
+                cedent_name="RoaringLion UNL Book",
+                programme_name=prog_name,
+                treaty_year=req.treaty_year,
+                renewal_period=renewal_period,
+                office="BDA",
+                underwriter="Lead Underwriter",
+                broker="Retro Market",
+                status=target_status,
+                direction=ContractDirection.EXTERNAL_RETRO,
+                is_hedge=True,
+                structure=StructureType.AGG_XL if is_agg else StructureType.OCC_XL,
+                instrument=InstrumentType.UNL,
+                placement=PlacementType.PRIVATE,
+                inception_date=f"{req.treaty_year}-01-01",
+                expiry_date=f"{req.treaty_year}-12-31",
+                portfolio_snapshot_date=snapshot_date,
+                written_line=signed_line,
+                signed_line=signed_line,
+                limit=float(layer.limit_m),
+                attachment=float(layer.attachment_m),
+                deposit_premium=deposit_prem,
+                rol=rol_frac,
+                brokerage_pct=0.0,
+                collateral_required=0.0,
+                currency="USD",
+                sim_set_id=base_sim_id,
+                region_perils=[],
+                perils=[PerilCode.WS, PerilCode.EQ],
+                custom_tags=["Retro", "Hedge", "UNL", "Optimizer"],
+                profile=ProgrammeProfile(
+                    legal_entity="RoaringLion Re Transformer",
+                    trading_unit="Retro & Hedging",
+                    planning_class="UNL Retrocession",
+                    new_or_renewal="NEW",
+                    cedent_group="RoaringLion Cat Fund (Ceded)",
+                    cedent_country="BMU",
+                    broker_group="Retro Market",
+                    limit_basis="UNL",
+                    inuring_note=f"Added from Frontier Explorer joint retro stack ({kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M at {layer.line_pct:.0f}% line).",
+                ),
+            )
+            try:
+                full = contract_store.create_contract(payload, lineage)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            created.append(
+                RetroAppliedContract(
+                    programme_id=full.programme_id,
+                    programme_name=full.programme_name,
+                    structure=full.structure.value,
+                    status=full.status.value,
+                    signed_line=full.signed_line,
+                    limit=full.limit,
+                    attachment=full.attachment,
+                    deposit_premium=full.deposit_premium,
+                    rol=full.rol,
+                )
+            )
+        return RetroApplyResponse(
+            created_contracts=created,
+            count=len(created),
+            status=target_status.value,
         )
 
     # ── Phase 5: Cat Model API Orchestrator & Synthetic Freq-Sev Generator ──
