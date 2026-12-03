@@ -145,6 +145,8 @@ export function ParetoFrontierChart({
   yKey,
   showTangent = true,
   onSelectPoint,
+  markedPeak,
+  markedPeakLabel,
 }: {
   initial: PortfolioMetricsSnapshot;
   frontier: FrontierExplorerPoint[];
@@ -153,6 +155,9 @@ export function ParetoFrontierChart({
   yKey: YAxisKey;
   showTangent?: boolean;
   onSelectPoint: (idx: number) => void;
+  /** When set, the star marks this point instead of the chart axis's Return/Risk peak. */
+  markedPeak?: FrontierExplorerPoint | null;
+  markedPeakLabel?: string;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
@@ -169,9 +174,11 @@ export function ParetoFrontierChart({
       return a.metrics.expectedProfitM - b.metrics.expectedProfitM;
     });
     const sel = frontier[selectedIndex];
-    const peak = findPeakReturnRiskPoint(frontier, horizon.ratioKey);
+    const axisPeak = findPeakReturnRiskPoint(frontier, horizon.ratioKey);
+    const peak = markedPeak !== undefined ? markedPeak : axisPeak;
+    const peakLabel = markedPeakLabel ?? horizon.shortLabel;
     const tangent = showTangent && canShowTangent(xKey, yKey)
-      ? computeTangentRay(feasible, initial, xKey, yKey, peak)
+      ? computeTangentRay(feasible, initial, xKey, yKey, axisPeak)
       : null;
 
     const allMetrics = [initial, ...sorted.map((p) => p.metrics)];
@@ -190,7 +197,7 @@ export function ParetoFrontierChart({
           const d = params?.data;
           if (!d || d.kind === 'tangent') return '';
           if (d.kind === 'initial') {
-            return buildPointTooltip('Initial Portfolio', initial, xKey, yKey, false, horizon.shortLabel);
+            return buildPointTooltip('Initial Portfolio', initial, xKey, yKey, false, peakLabel);
           }
           const pt = frontier[d.pointIndex];
           if (!pt) return '';
@@ -200,7 +207,7 @@ export function ParetoFrontierChart({
             xKey,
             yKey,
             peak?.pointIndex === pt.pointIndex,
-            horizon.shortLabel,
+            peakLabel,
           );
         },
       },
@@ -288,7 +295,7 @@ export function ParetoFrontierChart({
         ...(peak
           ? [
               {
-                name: `Peak ${horizon.shortLabel}`,
+                name: `Peak ${peakLabel}`,
                 type: 'scatter',
                 symbol: PEAK_STAR_SYMBOL,
                 symbolSize: 18,
@@ -350,7 +357,7 @@ export function ParetoFrontierChart({
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [initial, frontier, selectedIndex, xKey, yKey, showTangent, onSelectPoint]);
+  }, [initial, frontier, selectedIndex, xKey, yKey, showTangent, onSelectPoint, markedPeak, markedPeakLabel]);
 
   return <div ref={ref} style={{ width: '100%', height: 320, cursor: 'pointer' }} />;
 }

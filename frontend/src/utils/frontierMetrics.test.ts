@@ -3,8 +3,10 @@ import type { FrontierExplorerPoint, PortfolioMetricsSnapshot } from '../compone
 import {
   activeRiskHorizon,
   canShowTangent,
+  collateralReturnPct,
   computeTangentRay,
   detectActivePreset,
+  findPeakReturnOnCollateralPoint,
   findPeakReturnRiskPoint,
   formatAxisTick,
   formatAxisValue,
@@ -95,6 +97,17 @@ describe('frontierMetrics helpers', () => {
     ];
     const peak = findPeakReturnRiskPoint(frontier, 'returnToTvar250');
     expect(peak?.pointIndex).toBe(1);
+  });
+
+  it('peaks on return on trust collateral, not the 1-in-250 TVaR ratio', () => {
+    const frontier = [
+      makePoint(0, { expectedProfitM: 20, deployedCollateralM: 80, returnToTvar250: 0.2 }),
+      makePoint(1, { expectedProfitM: 30, deployedCollateralM: 200, returnToTvar250: 0.784 }),
+      makePoint(2, { expectedProfitM: 40, deployedCollateralM: 400, returnToTvar250: 0.3 }, 'Infeasible'),
+    ];
+    expect(collateralReturnPct(frontier[0].metrics)).toBeCloseTo(25, 4);
+    expect(collateralReturnPct(frontier[1].metrics)).toBeCloseTo(15, 4);
+    expect(findPeakReturnOnCollateralPoint(frontier)?.pointIndex).toBe(0);
   });
 
   it('builds an origin iso-ratio tangent ray through the peak point', () => {
