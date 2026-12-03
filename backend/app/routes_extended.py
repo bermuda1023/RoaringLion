@@ -70,9 +70,11 @@ from app.engine.slice_runner import evaluate_portfolio_rollup, evaluate_programm
 from app.engine.synthetic import SyntheticLossRequest, generate_synthetic_freq_sev
 from app.models.common import CamelModel
 from app.models.domain import DeterministicRunResponse, ProgrammeDeal
+from app.db.database import get_session
 from app.models.enums import (
     ContractDirection,
     InstrumentType,
+    LinkType,
     NodeType,
     PerilCode,
     PlacementType,
@@ -720,61 +722,82 @@ def create_extended_router(
         renewal_period = f"J{str(req.treaty_year)[-2:]}"
         target_status = ProgrammeStatus(req.status)
         created: list[RetroAppliedContract] = []
+        # One transaction: a later layer failure rolls back every contract from this request.
+        db = get_session()
+        pending: list[Any] = []
+        try:
+            for layer in req.layers:
+                is_agg = layer.structure == "AGGREGATE"
+                kind = "Agg XL" if is_agg else "Cat XL"
+                signed_line = round(max(0.0, min(1.0, float(layer.line_pct) / 100.0)), 6)
+                rol_frac = round(float(layer.rol_pct) / 100.0, 6)
+                deposit_prem = round(float(layer.limit_m) * rol_frac, 6)
+                prog_name = (layer.name or "").strip() or f"Retro {kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M"
+                payload = ContractCreate(
+                    programme_id=None,
+                    cedent_name="RoaringLion UNL Book",
+                    programme_name=prog_name,
+                    treaty_year=req.treaty_year,
+                    renewal_period=renewal_period,
+                    office="BDA",
+                    underwriter="Lead Underwriter",
+                    broker="Retro Market",
+                    status=target_status,
+                    direction=ContractDirection.EXTERNAL_RETRO,
+                    is_hedge=True,
+                    structure=StructureType.AGG_XL if is_agg else StructureType.OCC_XL,
+                    instrument=InstrumentType.UNL,
+                    placement=PlacementType.PRIVATE,
+                    inception_date=f"{req.treaty_year}-01-01",
+                    expiry_date=f"{req.treaty_year}-12-31",
+                    portfolio_snapshot_date=snapshot_date,
+                    written_line=signed_line,
+                    signed_line=signed_line,
+                    limit=float(layer.limit_m),
+                    attachment=float(layer.attachment_m),
+                    deposit_premium=deposit_prem,
+                    rol=rol_frac,
+                    brokerage_pct=0.0,
+                    collateral_required=0.0,
+                    currency="USD",
+                    sim_set_id=base_sim_id,
+                    region_perils=[],
+                    perils=[PerilCode.WS, PerilCode.EQ],
+                    custom_tags=["Retro", "Hedge", "UNL", "Optimizer"],
+                    profile=ProgrammeProfile(
+                        legal_entity="RoaringLion Re Transformer",
+                        trading_unit="Retro & Hedging",
+                        planning_class="UNL Retrocession",
+                        new_or_renewal="NEW",
+                        cedent_group="RoaringLion Cat Fund (Ceded)",
+                        cedent_country="BMU",
+                        broker_group="Retro Market",
+                        limit_basis="UNL",
+                        inuring_note=f"Added from Frontier Explorer joint retro stack ({kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M at {layer.line_pct:.0f}% line).",
+                    ),
+                )
+                pending.append(
+                    contract_store.create_contract(
+                        payload,
+                        lineage,
+                        session=db,
+                        commit=False,
+                        record_lineage=False,
+                    )
+                )
+            db.commit()
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
-        for layer in req.layers:
-            is_agg = layer.structure == "AGGREGATE"
-            kind = "Agg XL" if is_agg else "Cat XL"
-            signed_line = round(max(0.0, min(1.0, float(layer.line_pct) / 100.0)), 6)
-            rol_frac = round(float(layer.rol_pct) / 100.0, 6)
-            deposit_prem = round(float(layer.limit_m) * rol_frac, 6)
-            prog_name = (layer.name or "").strip() or f"Retro {kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M"
-            payload = ContractCreate(
-                programme_id=None,
-                cedent_name="RoaringLion UNL Book",
-                programme_name=prog_name,
-                treaty_year=req.treaty_year,
-                renewal_period=renewal_period,
-                office="BDA",
-                underwriter="Lead Underwriter",
-                broker="Retro Market",
-                status=target_status,
-                direction=ContractDirection.EXTERNAL_RETRO,
-                is_hedge=True,
-                structure=StructureType.AGG_XL if is_agg else StructureType.OCC_XL,
-                instrument=InstrumentType.UNL,
-                placement=PlacementType.PRIVATE,
-                inception_date=f"{req.treaty_year}-01-01",
-                expiry_date=f"{req.treaty_year}-12-31",
-                portfolio_snapshot_date=snapshot_date,
-                written_line=signed_line,
-                signed_line=signed_line,
-                limit=float(layer.limit_m),
-                attachment=float(layer.attachment_m),
-                deposit_premium=deposit_prem,
-                rol=rol_frac,
-                brokerage_pct=0.0,
-                collateral_required=0.0,
-                currency="USD",
-                sim_set_id=base_sim_id,
-                region_perils=[],
-                perils=[PerilCode.WS, PerilCode.EQ],
-                custom_tags=["Retro", "Hedge", "UNL", "Optimizer"],
-                profile=ProgrammeProfile(
-                    legal_entity="RoaringLion Re Transformer",
-                    trading_unit="Retro & Hedging",
-                    planning_class="UNL Retrocession",
-                    new_or_renewal="NEW",
-                    cedent_group="RoaringLion Cat Fund (Ceded)",
-                    cedent_country="BMU",
-                    broker_group="Retro Market",
-                    limit_basis="UNL",
-                    inuring_note=f"Added from Frontier Explorer joint retro stack ({kind} {layer.limit_m:.0f}M xs {layer.attachment_m:.1f}M at {layer.line_pct:.0f}% line).",
-                ),
-            )
-            try:
-                full = contract_store.create_contract(payload, lineage)
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        for full in pending:
+            lineage.add_link(full.programme_id, full.sim_set_id, LinkType.USES_LOSSES)
+            lineage.add_link(full.programme_id, full.graph.graph_id, LinkType.USES_STRUCTURE)
             created.append(
                 RetroAppliedContract(
                     programme_id=full.programme_id,
