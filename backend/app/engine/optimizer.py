@@ -2026,7 +2026,10 @@ def _configure_highs_for_reserved_cores(h: highspy.Highs, *, use_milp: bool) -> 
     workers = optimizer_thread_count()
     if workers <= 1:
         return
+    # `parallel` defaults to "choose", and HiGHS then keeps one-thread dual simplex.
+    # Concurrent SIP runs only when parallel is on and the strategy is SIP.
     options = (
+        ("parallel", "on"),
         ("threads", workers),
         ("simplex_strategy", _HIGHS_DUAL_SIP),
         ("simplex_min_concurrency", workers),

@@ -48,12 +48,15 @@ def _request(**overrides: object) -> OptimizerRequest:
     return OptimizerRequest(**payload)  # type: ignore[arg-type]
 
 
-def _highs_options(h: highspy.Highs) -> dict[str, int]:
-    out: dict[str, int] = {}
+def _highs_options(h: highspy.Highs) -> dict[str, int | str]:
+    out: dict[str, int | str] = {}
     for name in ("threads", "simplex_strategy", "simplex_min_concurrency", "simplex_max_concurrency"):
         status, value = h.getOptionValue(name)
         assert int(status) == int(highspy.HighsStatus.kOk)
         out[name] = int(value)
+    status, parallel = h.getOptionValue("parallel")
+    assert int(status) == int(highspy.HighsStatus.kOk)
+    out["parallel"] = str(parallel)
     return out
 
 
@@ -79,6 +82,7 @@ def test_lp_solve_sets_sip_across_the_core_count(monkeypatch: pytest.MonkeyPatch
     h = highspy.Highs()
     _configure_highs_for_reserved_cores(h, use_milp=False)
     assert _highs_options(h) == {
+        "parallel": "on",
         "threads": 8,
         "simplex_strategy": 2,
         "simplex_min_concurrency": 8,
@@ -94,6 +98,7 @@ def test_one_core_and_layer_cap_milp_leave_the_serial_solver(monkeypatch: pytest
     assert _highs_options(serial) == before
     assert before["threads"] == 0
     assert before["simplex_strategy"] == 1
+    assert before["parallel"] == "choose"
 
     monkeypatch.setenv(OPTIMIZER_CORES_ENV, "8")
     monkeypatch.setattr("app.engine.optimizer._available_cpus", lambda: 8)
@@ -106,7 +111,7 @@ def test_frontier_sweep_uses_configured_cores_and_matches_serial(monkeypatch: py
     yelt, ind_yelt, deals, programmes = _portfolio()
     req = _request()
     monkeypatch.delenv(OPTIMIZER_CORES_ENV, raising=False)
-    seen: list[dict[str, int]] = []
+    seen: list[dict[str, int | str]] = []
     real = _configure_highs_for_reserved_cores
 
     def _spy(h: highspy.Highs, *, use_milp: bool) -> None:
@@ -126,6 +131,7 @@ def test_frontier_sweep_uses_configured_cores_and_matches_serial(monkeypatch: py
     assert seen
     assert {row["threads"] for row in seen} == {0}
     assert {row["simplex_strategy"] for row in seen} == {1}
+    assert {row["parallel"] for row in seen} == {"choose"}
 
     workers = 4
     monkeypatch.setattr("app.engine.optimizer._available_cpus", lambda: workers)
@@ -142,6 +148,7 @@ def test_frontier_sweep_uses_configured_cores_and_matches_serial(monkeypatch: py
         all_programmes=programmes,
     )
     assert seen
+    assert {row["parallel"] for row in seen} == {"on"}
     assert {row["threads"] for row in seen} == {workers}
     assert {row["simplex_strategy"] for row in seen} == {2}
     assert {row["simplex_max_concurrency"] for row in seen} == {workers}
