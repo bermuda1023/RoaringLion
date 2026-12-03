@@ -1,4 +1,4 @@
-"""Render 512 MB RAM memory-budget verification for RoaringLion + embedded Exposure Eclipse."""
+"""Render 2 GB RAM (1400 MB process cap) memory-budget verification for RoaringLion + embedded Exposure Eclipse."""
 
 from __future__ import annotations
 
@@ -87,8 +87,8 @@ print(json.dumps({"peakMb": round(peak_mb, 2), "steadyMb": round(steady_mb, 2)})
 """
 
 
-def test_peak_rss_stays_within_512mb_render_budget():
-    """Measure isolated backend worker RSS across Exposure Eclipse endpoints under Render's 512 MB cap."""
+def test_peak_rss_stays_within_2gb_render_budget():
+    """Measure isolated backend worker RSS across Exposure Eclipse endpoints under Render's 2 GB RAM / 1400 MB process cap."""
     import gc
 
     gc.collect()
@@ -102,5 +102,5 @@ def test_peak_rss_stays_within_512mb_render_budget():
     metrics = json.loads(proc.stdout.strip().splitlines()[-1])
     peak_mb = float(metrics["peakMb"])
     steady_mb = float(metrics["steadyMb"])
-    assert peak_mb < 400.0, f"Peak RSS {peak_mb:.1f} MB exceeded 400 MB Render budget"
-    assert steady_mb < 300.0, f"Steady RSS {steady_mb:.1f} MB exceeded 300 MB Render budget"
+    assert peak_mb < 1400.0, f"Peak RSS {peak_mb:.1f} MB exceeded 1400 MB Render budget"
+    assert steady_mb < 1050.0, f"Steady RSS {steady_mb:.1f} MB exceeded 1050 MB Render budget"

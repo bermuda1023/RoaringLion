@@ -1,6 +1,6 @@
 """PCS Catastrophe Event Catalog, drop-in loader (JSON/CSV/DB hook), and AI + deterministic matcher.
 
-Designed to stay lightweight on 512 MB containers:
+Designed to stay lightweight on 2 GB RAM containers (1400 MB process cap):
 - Seeded with major historical US PCS catastrophe events (1992-2025).
 - Supports drop-in external dataset loading via `ROARING_LION_PCS_CATALOG_PATH` (JSON or CSV)
   or programmatic registration via `register_pcs_catalog_loader(fn)` for DB-backed datasets.
