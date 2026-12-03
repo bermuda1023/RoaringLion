@@ -24,6 +24,152 @@ export function OptimizerMethodology() {
       </section>
 
       <section className="panel">
+        <h2>The linear programme</h2>
+        <p>
+          HiGHS is the linear and mixed-integer solver (the highspy build). It does not price a
+          layer and it does not run a catastrophe model. The pricing rollup has already turned the
+          book’s YELT into one annual loss per trial for each layer. HiGHS only chooses the line
+          on each of those stored vectors.
+        </p>
+        <h3>The YELT and expected loss</h3>
+        <p>
+          A YELT is a year-event loss table: one loss for each event in each trial. A row carries
+          the trial, the event, the day of the year, the region-peril, and the loss. Trials are
+          the simulation years, numbered 1 to N. A trial with no events is a year of zero loss.
+          The book is priced on the seeded catalogue of 100,000 trials. Every formula below uses
+          the trial count of the YELT it is given, and on this book that count is 100,000. An
+          uploaded event-loss table is simulated into a YELT before it is priced. This solve does
+          not run that simulation again.
+        </p>
+        <p>
+          The layer terms are applied to the events once. Inside a trial the events are taken in
+          catalogue order, and the recoveries are summed to one annual amount. Expected loss at a
+          100% line is the mean of those annual amounts. The zero years stay in the mean:
+        </p>
+        <p>
+          EL = (1 / N) × Σ<sub>t = 1…N</sub> L<sub>t</sub>, with N = 100,000 on this book.
+        </p>
+        <p>
+          For an assumed layer, L<sub>t</sub> is the year’s loss. For a hedge, L<sub>t</sub> is the
+          year’s recovery. The matrix stores a hedge recovery with a minus sign, so the portfolio
+          loss in a trial is the net loss.
+        </p>
+        <h3>1-in-N loss and TVaR</h3>
+        <p>
+          Sort the N annual portfolio losses from the heaviest year to the lightest,
+          L<sub>(1)</sub> ≥ L<sub>(2)</sub> ≥ … ≥ L<sub>(N)</sub>. The tail count is
+        </p>
+        <p>k = max(1, min(N, round(N / return period))).</p>
+        <p>
+          The 1-in-N loss is the order statistic L<sub>(k)</sub>, the k-th heaviest year. TVaR is
+          the tail average of those k years, not a fitted curve and not an interpolated quantile:
+        </p>
+        <p>TVaR = (1 / k) × Σ<sub>j = 1…k</sub> L<sub>(j)</sub>.</p>
+        <p>
+          On the book’s 100,000 trials, round(100,000 / 100) = 1,000 and round(100,000 / 250) =
+          400. The 1-in-100 loss is the 1,000th heaviest year, and the 1-in-100 TVaR is the mean
+          of those 1,000 years. The 1-in-250 loss is the 400th heaviest year, and the 1-in-250
+          TVaR is the mean of those 400 years. The same count gives the 1-in-1000 figure as the
+          mean of the 100 heaviest years. This is the statistic printed on the point.
+        </p>
+        <p>
+          The linear programme does not pass HiGHS that sorted list. It writes the tail cap in
+          Rockafellar–Uryasev form on a reduced year set, and the TVaR on the point is then
+          recomputed with the order statistic above on all 100,000 years.
+        </p>
+        <h3>Decision variables</h3>
+        <p>
+          There is one variable for each inwards line and one variable for each retro line. The
+          variable is the line w, a share of the 100% loss, premium, and limit already stored on
+          that vector. The line sits between a lower bound and an upper bound, and both bounds sit
+          inside 0 to 1. A locked hedge has the two bounds equal to the line already held.
+        </p>
+        <p>
+          The portfolio loss in trial t is L<sub>t</sub>(w) = Σ<sub>i</sub> w<sub>i</sub> X<sub>i,t</sub>.
+          X<sub>i,t</sub> is the stored annual amount at a 100% line: positive for an assumed
+          layer, negative for a hedge recovery.
+        </p>
+        <h3>The three objectives</h3>
+        <p>
+          Expected underwriting profit at a 100% line is fixed before the solve. On an assumed
+          layer it is premium plus expected reinstatement premium, minus expected loss. On a hedge
+          it is expected recovery minus the premium, including reinstatement premium where that
+          hedge has one. Portfolio profit multiplies each of those figures by its line:
+        </p>
+        <p>π(w) = Σ<sub>i</sub> w<sub>i</sub> π<sub>i</sub>.</p>
+        <p>
+          Max expected profit maximizes π(w). HiGHS minimizes, so the column cost on each line is
+          −π<sub>i</sub>. This objective is not divided by collateral or by a tail.
+        </p>
+        <p>
+          Return per unit of tail maximizes π(w) / TVaR<sub>r</sub>(w). The return period r is the
+          one next to the menu: 100, 250, or 1,000. TVaR<sub>r</sub> is the full-catalogue tail
+          average above. Each pass of the fractional solve maximizes π(w) − λ × (that tail), and λ
+          is the ratio from the pass before.
+        </p>
+        <p>
+          Return on trust collateral maximizes π(w) / C(w). Trust collateral is linear in the line,
+          C(w) = Σ<sub>i</sub> w<sub>i</sub> c<sub>i</sub>. For an assumed deal the 100% collateral
+          is max(0, limit − premium), so the cash posted is max(0, limit − premium) × line. For a
+          hedge, c<sub>i</sub> = max(0, premium) and the collateral is premium × line. On a market
+          Cat XL the premium in that formula is the original deposit. Expected reinstatement
+          premium reduces the profit and is not added to the collateral.
+        </p>
+        <h3>The constraints</h3>
+        <p>
+          Line bounds. Every inwards line and every retro line satisfies lower bound ≤ w ≤ upper
+          bound, with both bounds between 0 and 1.
+        </p>
+        <p>
+          Tail caps. For a tail probability p the cap HiGHS enforces on the reduced year set is
+        </p>
+        <p>
+          α + (1 / (p × N)) × Σ<sub>s</sub> z<sub>s</sub> ≤ budget, with z<sub>s</sub> ≥ L<sub>s</sub>(w) − α
+          and z<sub>s</sub> ≥ 0.
+        </p>
+        <p>
+          On this book N is 100,000. p is 0.01 for the 1-in-100 cap and 0.004 for the 1-in-250
+          cap, so those weights are 1 / 1,000 and 1 / 400. A year left out of the reduced set adds
+          nothing to the sum. The TVaR printed on the point is still the mean of the k heaviest
+          years of all N.
+        </p>
+        <p>
+          Reinstatement cap. This is applied when the annual vector is built, and HiGHS then scales
+          that already-capped vector by the line. On an occurrence cover, an event below the
+          franchise pays nothing. Otherwise the event pays at most the occurrence limit above its
+          attachment, and the events of the trial are applied in catalogue order. When a
+          reinstatement count is set, the year stops once payments reach (1 + reinstatement count)
+          × the occurrence limit. One reinstatement means the year can pay the occurrence limit
+          twice. Zero means one occurrence limit for the year. If an inwards occurrence layer has
+          no reinstatement count, the kernel applies no annual cap. Market Cat XL always has a
+          count: an omitted count is one reinstatement, so the cap is twice the occurrence limit.
+          Aggregate XL does not use this cap. Its limit applies to the year’s sum.
+        </p>
+        <h3>What HiGHS does with that programme</h3>
+        <p>
+          While every decision is a line between two bounds, the programme is linear. HiGHS solves
+          it by dual simplex. With one core, which is the case when no core count is reserved, that
+          is serial dual simplex, the one-thread solve HiGHS keeps by default. When two or more
+          cores are reserved, at least two of them are available to the process, and the model is
+          still linear, the same dual simplex runs in parallel. The parallel method is dual SIP.
+          Each pivot is shared across those cores, the pivot sequence stays the one-thread
+          sequence, and the lines do not change. The thread count is the reserved cores, capped by
+          the CPUs the process can use.
+        </p>
+        <p>
+          The programme becomes a mixed-integer linear programme, and the point is named HiGHS
+          MILP, when a decision has to be on or off. A minimum line above zero adds a 0/1 variable
+          on each eligible inwards layer. A minimum or a maximum number of retro layers adds a 0/1
+          variable on each market cover. An integer model stays on one-thread dual simplex. The
+          parallel option is not turned on.
+        </p>
+        <p>
+          This optimizes the existing YELT vectors. It does not rerun a catastrophe model, and it
+          does not draw a new set of trials.
+        </p>
+      </section>
+
+      <section className="panel">
         <h2>What a frontier point is</h2>
         <p>
           A frontier point is one portfolio. It is a line, as a share of 100%, on every layer in the
