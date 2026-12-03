@@ -107,4 +107,52 @@ describe('Retro market curves', () => {
     expect(localStorage.getItem('roaringlion.retroMarketCurves')).toContain('99');
     expect(screen.getByTestId('curve-Catastrophe XL').textContent).toContain('"rolPct":13');
   });
+
+  it('does not offer a drag until the book curve has loaded', async () => {
+    let release: (value: unknown) => void = () => undefined;
+    fetchJson.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/books/fund-main-j27/retro-market-curves')) {
+        if (init?.method === 'PUT') return { bookId: 'fund-main-j27', ...JSON.parse(String(init.body)) };
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      }
+      return [];
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AllocationAndBranches />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByRole('button', { name: 'drag Catastrophe XL' })).toBeNull();
+    expect(screen.getByText(/Loading the chart saved on this book/)).toBeTruthy();
+    release(serverCurves);
+    await screen.findByTestId('curve-Catastrophe XL');
+    fireEvent.click(screen.getByRole('button', { name: 'drag Catastrophe XL' }));
+    await waitFor(() => {
+      const puts = fetchJson.mock.calls.filter((call) => call[1]?.method === 'PUT');
+      expect(puts).toHaveLength(1);
+      const body = JSON.parse(String(puts[0][1].body));
+      expect(body.aggregate[0].rolPct).toBe(6);
+      expect(body.occurrence[0]).toEqual({ lolPct: 8, rolPct: 13 });
+    });
+  });
+
+  it('does not save the built-in curve when the book curve fails to load', async () => {
+    fetchJson.mockImplementation(async (url: string) => {
+      if (String(url).includes('retro-market-curves')) throw new Error('curve store down');
+      return [];
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AllocationAndBranches />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(/curve store down/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'drag Catastrophe XL' })).toBeNull();
+    expect(fetchJson.mock.calls.filter((call) => call[1]?.method === 'PUT')).toHaveLength(0);
+  });
 });

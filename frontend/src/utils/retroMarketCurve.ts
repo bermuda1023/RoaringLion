@@ -49,7 +49,85 @@ export interface ChartRelationship {
 /** Zoom an axis to the data when that range is inside the cap, otherwise stop at the cap. */
 export function zoomedAxis(naturalMin: number, naturalMax: number, cap = AXIS_CAP_PCT): { min: number; max: number } {
   if (naturalMax <= cap) return { min: naturalMin, max: naturalMax };
-  return { min: Math.min(naturalMin, cap), max: cap };
+  const min = Math.min(naturalMin, cap);
+  if (min < cap) return { min, max: cap };
+  // The whole curve is past the cap. Min and max would both be the cap and the axis would collapse.
+  return { min: 0, max: cap };
+}
+
+export interface PlotRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+function inAxis(point: RetroCurvePoint, axis: CurveLineDomain, eps = 1e-6): boolean {
+  return (
+    point.lolPct >= axis.lolMin - eps &&
+    point.lolPct <= axis.lolMax + eps &&
+    point.rolPct >= axis.rolMin - eps &&
+    point.rolPct <= axis.rolMax + eps
+  );
+}
+
+/** Where the segment from an inside point to an outside point leaves the visible axis. */
+function segmentExit(origin: RetroCurvePoint, target: RetroCurvePoint, axis: CurveLineDomain): RetroCurvePoint {
+  const dLol = target.lolPct - origin.lolPct;
+  const dRol = target.rolPct - origin.rolPct;
+  const candidates = [0];
+  if (Math.abs(dLol) > 1e-12) {
+    candidates.push((axis.lolMin - origin.lolPct) / dLol, (axis.lolMax - origin.lolPct) / dLol);
+  }
+  if (Math.abs(dRol) > 1e-12) {
+    candidates.push((axis.rolMin - origin.rolPct) / dRol, (axis.rolMax - origin.rolPct) / dRol);
+  }
+  let best = 0;
+  for (const t of candidates) {
+    if (t < -1e-9 || t > 1 + 1e-6) continue;
+    const candidate = { lolPct: origin.lolPct + t * dLol, rolPct: origin.rolPct + t * dRol };
+    if (!inAxis(candidate, axis)) continue;
+    if (t >= best) best = t;
+  }
+  return { lolPct: origin.lolPct + best * dLol, rolPct: origin.rolPct + best * dRol };
+}
+
+/**
+ * Pixel anchor for a drag handle. A point inside the axes stays on itself.
+ * A point past the cap sits where its segment leaves the visible plot, so the
+ * handle stays on the drawn line.
+ */
+export function handleAnchor(line: RetroCurvePoint[], index: number, axis: CurveLineDomain): RetroCurvePoint {
+  const point = line[index] ?? { lolPct: axis.lolMin, rolPct: axis.rolMin };
+  if (inAxis(point, axis)) return { lolPct: point.lolPct, rolPct: point.rolPct };
+  const neighbors = [index - 1, index + 1].filter((i) => i >= 0 && i < line.length);
+  for (const neighborIndex of neighbors) {
+    const neighbor = line[neighborIndex];
+    if (inAxis(neighbor, axis)) return segmentExit(neighbor, point, axis);
+  }
+  for (const neighborIndex of neighbors) {
+    const exit = segmentExit(line[neighborIndex], point, axis);
+    const neighbor = line[neighborIndex];
+    if (exit.lolPct !== neighbor.lolPct || exit.rolPct !== neighbor.rolPct) return exit;
+  }
+  return {
+    lolPct: Math.min(axis.lolMax, Math.max(axis.lolMin, point.lolPct)),
+    rolPct: Math.min(axis.rolMax, Math.max(axis.rolMin, point.rolPct)),
+  };
+}
+
+/** Keep a drag handle on the visible plot when its point sits past the axis cap. */
+export function clampPixelToPlot(pixel: readonly [number, number], plot: PlotRect, inset = 0): [number, number] {
+  const left = Math.min(plot.left, plot.right);
+  const right = Math.max(plot.left, plot.right);
+  const top = Math.min(plot.top, plot.bottom);
+  const bottom = Math.max(plot.top, plot.bottom);
+  const padX = Math.min(Math.max(0, inset), Math.max(0, right - left) / 2);
+  const padY = Math.min(Math.max(0, inset), Math.max(0, bottom - top) / 2);
+  return [
+    Math.min(right - padX, Math.max(left + padX, pixel[0])),
+    Math.min(bottom - padY, Math.max(top + padY, pixel[1])),
+  ];
 }
 
 function isPoint(value: unknown): value is RetroCurvePoint {

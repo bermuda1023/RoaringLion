@@ -1,6 +1,29 @@
 import * as echarts from 'echarts';
 import { useEffect, useRef } from 'react';
-import { chartRelationship, clampDraggedPoint, type RetroCurvePoint } from '../utils/retroMarketCurve';
+import {
+  chartRelationship,
+  clampDraggedPoint,
+  clampPixelToPlot,
+  handleAnchor,
+  type PlotRect,
+  type RetroCurvePoint,
+} from '../utils/retroMarketCurve';
+
+function finitePair(value: unknown): value is [number, number] {
+  return Array.isArray(value) && value.length >= 2 && Number.isFinite(value[0]) && Number.isFinite(value[1]);
+}
+
+function plotRect(chart: echarts.ECharts, lolMin: number, lolMax: number, rolMin: number, rolMax: number): PlotRect | null {
+  const sw = chart.convertToPixel({ xAxisIndex: 0, yAxisIndex: 0 }, [lolMin, rolMin]);
+  const ne = chart.convertToPixel({ xAxisIndex: 0, yAxisIndex: 0 }, [lolMax, rolMax]);
+  if (!finitePair(sw) || !finitePair(ne)) return null;
+  return {
+    left: Math.min(sw[0], ne[0]),
+    right: Math.max(sw[0], ne[0]),
+    top: Math.min(sw[1], ne[1]),
+    bottom: Math.max(sw[1], ne[1]),
+  };
+}
 
 export function RetroMarketCurveChart({
   title,
@@ -56,9 +79,12 @@ export function RetroMarketCurveChart({
           },
         ],
       });
+      const plot = plotRect(chart, view.axis.lolMin, view.axis.lolMax, view.axis.rolMin, view.axis.rolMax);
       chart.setOption({
-        graphic: view.line.map((p, index) => {
-          const pixel = chart.convertToPixel({ xAxisIndex: 0, yAxisIndex: 0 }, [p.lolPct, p.rolPct]);
+        graphic: view.line.map((_point, index) => {
+          const anchor = handleAnchor(view.line, index, view.axis);
+          const raw = chart.convertToPixel({ xAxisIndex: 0, yAxisIndex: 0 }, [anchor.lolPct, anchor.rolPct]);
+          const pixel = plot && finitePair(raw) ? clampPixelToPlot(raw, plot, 0) : finitePair(raw) ? raw : [0, 0];
           return {
             type: 'circle',
             id: `retro-pt-${index}`,
@@ -68,10 +94,11 @@ export function RetroMarketCurveChart({
             draggable: true,
             z: 100,
             ondragend: function (this: { position?: number[]; x?: number; y?: number }) {
-              const x = this.position?.[0] ?? this.x ?? 0;
-              const y = this.position?.[1] ?? this.y ?? 0;
+              const x = this.position?.[0] ?? this.x ?? pixel[0];
+              const y = this.position?.[1] ?? this.y ?? pixel[1];
+              if (Math.hypot(x - pixel[0], y - pixel[1]) < 3) return;
               const value = chart.convertFromPixel({ xAxisIndex: 0, yAxisIndex: 0 }, [x, y]) as number[];
-              if (!value || value.length < 2 || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) return;
+              if (!finitePair(value)) return;
               const ordered = chartRelationship(pointsRef.current).line;
               onChangeRef.current(clampDraggedPoint(ordered, index, value[0], value[1]));
             },
