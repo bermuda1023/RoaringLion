@@ -1,4 +1,23 @@
+import { useState } from 'react';
 import { fmtMoneyM, fmtPct } from '../utils/format';
+
+export interface RetroAppliedContract {
+  programmeId: string;
+  programmeName: string;
+  structure: string;
+  status: string;
+  signedLine: number;
+  limit: number;
+  attachment: number;
+  depositPremium: number;
+  rol: number;
+}
+
+export interface RetroApplyResponse {
+  createdContracts: RetroAppliedContract[];
+  count: number;
+  status: string;
+}
 
 export interface RetroHedgeIdea {
   structure: 'AGGREGATE' | 'OCCURRENCE';
@@ -303,6 +322,311 @@ export function RetroPackageSummary({ data }: { data: RetroHedgeIdeasResponse })
           </div>
         )}
       </details>
+    </div>
+  );
+}
+
+export function FrontierRetroStackPanel({
+  pointIndex,
+  pkg,
+  inForceHedges,
+  applying,
+  applyError,
+  appliedResult,
+  onConfirmApply,
+  onResimulate,
+}: {
+  pointIndex: number;
+  pkg: RetroHedgePackage;
+  inForceHedges: RetroInForceHedge[];
+  applying: boolean;
+  applyError: string | null;
+  appliedResult: RetroApplyResponse | null;
+  onConfirmApply: (layers: RetroPackageLayer[], status: 'QUOTED' | 'BOUND') => Promise<void> | void;
+  onResimulate: () => void;
+}) {
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [targetStatus, setTargetStatus] = useState<'QUOTED' | 'BOUND'>('QUOTED');
+  const hasInForce = inForceHedges.length > 0;
+  const inForcePrem = inForceHedges.reduce((acc, h) => acc + h.premiumM, 0);
+  const inForceRec = inForceHedges.reduce((acc, h) => acc + h.expectedRecoveryM, 0);
+
+  const handleConfirm = async () => {
+    await onConfirmApply(pkg.layers, targetStatus);
+    setConfirmOpen(false);
+  };
+
+  return (
+    <div className="panel" style={{ marginBottom: 14 }} data-testid="frontier-retro-stack">
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          marginBottom: 8,
+        }}
+      >
+        <div>
+          <h3 style={{ margin: 0, fontSize: 13, fontWeight: 600, color: 'var(--accent-soft)' }}>
+            Joint Retro Hedge Stack — Point #{pointIndex + 1}
+          </h3>
+          <div className="deal-sub" style={{ marginTop: 2 }}>
+            Optimized jointly with the inwards book on this frontier point. Scrubbing points updates both inwards lines and the outwards buy.
+          </div>
+        </div>
+        {pkg.layers.length > 0 && (
+          <button
+            type="button"
+            className="btn"
+            style={{ background: 'var(--teal-strong)', height: 30, fontSize: 12 }}
+            data-testid="open-retro-apply-btn"
+            disabled={applying}
+            onClick={() => setConfirmOpen(true)}
+          >
+            {applying ? 'Adding to book…' : `Add ${pkg.layers.length} Layer${pkg.layers.length === 1 ? '' : 's'} to Book…`}
+          </button>
+        )}
+      </div>
+
+      {applyError && (
+        <div className="error-banner" style={{ marginBottom: 8 }} role="alert">
+          {applyError}
+        </div>
+      )}
+
+      {appliedResult && (
+        <div
+          data-testid="retro-apply-success"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            padding: '8px 12px',
+            marginBottom: 10,
+            borderRadius: 6,
+            border: '1px solid var(--positive)',
+            background: 'var(--surface-sunken)',
+            fontSize: 12,
+          }}
+        >
+          <div>
+            Added <b>{appliedResult.count}</b> retro hedge contract{appliedResult.count === 1 ? '' : 's'} ({appliedResult.status}) to the book:{' '}
+            {appliedResult.createdContracts.map((c) => `${c.programmeName} (${c.programmeId})`).join(', ')}.
+          </div>
+          <button
+            type="button"
+            className="btn"
+            style={{ height: 28, fontSize: 12 }}
+            data-testid="retro-apply-resimulate-btn"
+            onClick={onResimulate}
+          >
+            Simulate Book Again
+          </button>
+        </div>
+      )}
+
+      {hasInForce && (
+        <details style={{ marginBottom: 8 }} data-testid="frontier-in-force-hedges">
+          <summary style={{ fontSize: 12, cursor: 'pointer', color: 'var(--text-muted)' }}>
+            In-force hedges held in book ({inForceHedges.length} · {fmtMoneyM(inForcePrem, 2)} prem · {fmtMoneyM(inForceRec, 2)} exp. recovery)
+          </summary>
+          <div className="table-wrap" style={{ marginTop: 6 }}>
+            <table className="compact-table" aria-label="In-force hedges">
+              <thead>
+                <tr>
+                  <th>Hedge</th>
+                  <th>Type</th>
+                  <th className="num">Line</th>
+                  <th className="num">Premium</th>
+                  <th className="num">Expected recovery</th>
+                </tr>
+              </thead>
+              <tbody>
+                {inForceHedges.map((h) => (
+                  <tr key={h.programmeId}>
+                    <td>{h.name}</td>
+                    <td>{h.structure.replace('_', ' ')}</td>
+                    <td className="num">{fmtPct(h.linePct, 0)}</td>
+                    <td className="num">{fmtMoneyM(h.premiumM, 2)}</td>
+                    <td className="num">{fmtMoneyM(h.expectedRecoveryM, 2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
+
+      {pkg.layers.length === 0 ? (
+        <div className="deal-sub" data-testid="frontier-retro-empty">
+          {pkg.notes[0] ?? 'No retro cover improved this frontier point within the configured curves and limits.'}
+        </div>
+      ) : (
+        <>
+          <div
+            style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, marginBottom: 8 }}
+            data-testid="frontier-retro-totals"
+          >
+            <span>
+              Retro premium <b>{fmtMoneyM(pkg.premiumM, 2)}</b>
+            </span>
+            <span>
+              Limit bought <b>{fmtMoneyM(pkg.lineLimitM, 1)}</b> across {pkg.layers.length} layer
+              {pkg.layers.length === 1 ? '' : 's'}
+            </span>
+            <span>
+              Expected recovery <b>{fmtMoneyM(pkg.expectedRecoveryM, 2)}</b>
+            </span>
+            <span>
+              Net cost <b>{fmtMoneyM(pkg.netCostM, 2)}</b>
+            </span>
+            <span>
+              1-in-250 relief <b>{fmtMoneyM(pkg.tvar250ReliefM, 1)}</b>
+            </span>
+          </div>
+          <LayerStack layers={pkg.layers} />
+          <div style={{ marginTop: 8 }}>
+            <ImpactTable pkg={pkg} hasInForce={hasInForce} />
+          </div>
+        </>
+      )}
+
+      {pkg.notes.length > 0 && pkg.layers.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          {pkg.notes.map((note) => (
+            <div key={note} className="deal-sub">
+              {note}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {confirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="retro-apply-dialog-title"
+          data-testid="retro-apply-confirm-dialog"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1000,
+            background: 'rgba(0, 0, 0, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <div
+            className="panel"
+            style={{
+              width: 'min(640px, 100%)',
+              maxHeight: '85vh',
+              overflowY: 'auto',
+              padding: 18,
+              border: '1px solid var(--border-strong)',
+            }}
+          >
+            <h3 id="retro-apply-dialog-title" style={{ margin: '0 0 6px', fontSize: 15 }}>
+              Add Suggested Retro Stack to Book
+            </h3>
+            <p className="deal-sub" style={{ margin: '0 0 12px', fontSize: 12 }}>
+              This creates {pkg.layers.length} real UNL retro hedge contract{pkg.layers.length === 1 ? '' : 's'} wired to your portfolio snapshot. Nothing is added until you confirm below.
+            </p>
+
+            <div className="table-wrap" style={{ marginBottom: 12 }}>
+              <table className="compact-table" aria-label="Retro contracts to create">
+                <thead>
+                  <tr>
+                    <th>Contract</th>
+                    <th className="num">Line</th>
+                    <th className="num">ROL</th>
+                    <th className="num">Premium</th>
+                    <th className="num">Exp. Recovery</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pkg.layers.map((l) => (
+                    <tr key={`confirm-${l.structure}-${l.attachmentM}-${l.limitM}`}>
+                      <td>
+                        Retro {retroKind(l.structure)} {fmtMoneyM(l.limitM, 0)} xs {fmtMoneyM(l.attachmentM, 1)}
+                      </td>
+                      <td className="num">{fmtPct(l.linePct, 0)}</td>
+                      <td className="num">{fmtPct(l.rolPct, 1)}</td>
+                      <td className="num">{fmtMoneyM(l.premiumM, 2)}</td>
+                      <td className="num">{fmtMoneyM(l.expectedRecoveryM, 2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <fieldset
+              style={{
+                border: '1px solid var(--surface-3)',
+                borderRadius: 6,
+                padding: '8px 12px',
+                margin: '0 0 14px',
+              }}
+            >
+              <legend style={{ fontSize: 11, color: 'var(--text-muted)', padding: '0 4px' }}>
+                Contract status on creation
+              </legend>
+              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="radio"
+                    name="retro-apply-status"
+                    value="QUOTED"
+                    checked={targetStatus === 'QUOTED'}
+                    onChange={() => setTargetStatus('QUOTED')}
+                  />
+                  Quoted (test in optimizer without binding live book)
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="radio"
+                    name="retro-apply-status"
+                    value="BOUND"
+                    checked={targetStatus === 'BOUND'}
+                    onChange={() => setTargetStatus('BOUND')}
+                  />
+                  Bound (in-force on live book &amp; portfolio rollup)
+                </label>
+              </div>
+            </fieldset>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                data-testid="retro-apply-cancel-btn"
+                disabled={applying}
+                onClick={() => setConfirmOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ background: 'var(--teal-strong)' }}
+                data-testid="retro-apply-confirm-btn"
+                disabled={applying}
+                onClick={handleConfirm}
+              >
+                {applying
+                  ? 'Creating contracts…'
+                  : `Confirm & Create ${pkg.layers.length} Hedge Contract${pkg.layers.length === 1 ? '' : 's'}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

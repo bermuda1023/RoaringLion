@@ -360,3 +360,288 @@ def test_failed_layer_cap_resolve_keeps_the_swept_recommended_point(monkeypatch)
     assert capped_handles, "the recommended point was not re-solved with the layer cap"
     body = response.json()
     assert all(p["status"] in ("Optimal", "Feasible") for p in body["frontier"])
+
+
+def test_joint_frontier_changes_premium_recovery_and_tail_vs_inwards_only():
+    base = {
+        "mode": "CURRENT",
+        "granularity": "LAYER",
+        "objective": "MAX_EXPECTED_PROFIT",
+        "totalCapital": 400.0,
+        "maxTvar100M": 300.0,
+        "maxTvar250M": 360.0,
+        "includeRetroIlwCandidate": False,
+    }
+    inwards_only = client.post("/api/optimizer/explore?num_points=4", json=base)
+    assert inwards_only.status_code == 200, inwards_only.text
+    b0 = inwards_only.json()
+    pt0 = b0["frontier"][b0["recommendedIndex"]]
+    assert pt0.get("retroStack") is None
+
+    joint = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            **base,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _curve(2.0),
+            "maxRetroLayers": 2,
+        },
+    )
+    assert joint.status_code == 200, joint.text
+    b1 = joint.json()
+    pt1 = b1["frontier"][b1["recommendedIndex"]]
+    stack = pt1["retroStack"]
+    assert stack is not None
+    assert len(stack["layers"]) >= 1
+    assert len(stack["layers"]) <= 2
+    # Frontier metrics include the retro buy: premium, expected recovery, and 1-in-250 tail all change.
+    assert pt1["metrics"]["retroPremiumM"] > pt0["metrics"]["retroPremiumM"] + 0.1
+    assert pt1["metrics"]["retroExpectedRecoveryM"] > pt0["metrics"]["retroExpectedRecoveryM"] + 0.1
+    assert pt1["metrics"]["tvar250M"] < pt0["metrics"]["tvar250M"] - 1.0
+    # Curve premium equals limit * ROL at modeled loss-on-line for every bought layer.
+    for layer in stack["layers"]:
+        expected_1x_prem = layer["limitM"] * layer["rolPct"] / 100.0
+        assert layer["premiumM"] == pytest.approx(expected_1x_prem * layer["linePct"] / 100.0, abs=1e-2)
+    # In-force hedges remain in the book by default and are not offered as a new purchase.
+    in_force_ids = {h["programmeId"] for h in b1["inForceHedges"]}
+    assert "prog-syn-037" in in_force_ids
+    for pid in in_force_ids:
+        matched = [l for l in pt1["layers"] if l["programmeId"] == pid]
+        assert matched
+        assert all(l["optimalShare"] == pytest.approx(l["currentShare"], abs=1e-6) for l in matched)
+    market_keys = {l["layerKey"] for l in pt1["layers"] if str(l["layerKey"]).startswith("retro-mkt-")}
+    assert market_keys.isdisjoint(in_force_ids)
+
+
+def test_different_inwards_constraints_select_different_outwards_stacks():
+    # Use a sloped ROL curve where higher LOL commands a higher ROL, so shrinking the inwards book
+    # changes both the optimal retro recoveries and the selected outwards buy.
+    sloped = [
+        {
+            "structure": "AGGREGATE",
+            "points": [
+                {"lolPct": 2.0, "rolPct": 3.0},
+                {"lolPct": 15.0, "rolPct": 8.0},
+                {"lolPct": 40.0, "rolPct": 18.0},
+            ],
+        },
+        {
+            "structure": "OCCURRENCE",
+            "points": [
+                {"lolPct": 2.0, "rolPct": 4.0},
+                {"lolPct": 15.0, "rolPct": 10.0},
+                {"lolPct": 40.0, "rolPct": 24.0},
+            ],
+        },
+    ]
+    common = {
+        "mode": "CURRENT",
+        "granularity": "LAYER",
+        "objective": "MAX_EXPECTED_PROFIT",
+        "includeRetroIlwCandidate": False,
+        "suggestRetroFromMarket": True,
+        "retroMarketCurves": sloped,
+        "maxRetroLayers": 2,
+    }
+    wide = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={**common, "totalCapital": 400.0, "maxTvar100M": 300.0, "maxTvar250M": 360.0},
+    )
+    assert wide.status_code == 200, wide.text
+    tight = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            **common,
+            "totalCapital": 140.0,
+            "maxTvar100M": 100.0,
+            "maxTvar250M": 130.0,
+            "maxSingleCedentLimitM": 15.0,
+        },
+    )
+    assert tight.status_code == 200, tight.text
+
+    w_body = wide.json()
+    t_body = tight.json()
+    w_stack = w_body["frontier"][w_body["recommendedIndex"]]["retroStack"]
+    t_stack = t_body["frontier"][t_body["recommendedIndex"]]["retroStack"]
+    assert w_stack is not None and t_stack is not None
+    # Different inwards constraint sets produce different outwards retro stacks (different layers, spend, or recoveries).
+    w_sig = [(l["structure"], l["attachmentM"], l["limitM"], round(l["linePct"], 1), round(l["expectedRecoveryM"], 2)) for l in w_stack["layers"]]
+    t_sig = [(l["structure"], l["attachmentM"], l["limitM"], round(l["linePct"], 1), round(l["expectedRecoveryM"], 2)) for l in t_stack["layers"]]
+    assert w_sig != t_sig
+
+
+def test_declining_every_cover_or_toggling_hedges_off_matches_inwards_only():
+    base = {
+        "mode": "CURRENT",
+        "granularity": "LAYER",
+        "objective": "MAX_EXPECTED_PROFIT",
+        "totalCapital": 400.0,
+        "maxTvar100M": 300.0,
+        "maxTvar250M": 360.0,
+        "includeRetroIlwCandidate": False,
+    }
+    inwards_only = client.post("/api/optimizer/explore?num_points=4", json=base).json()
+    m0 = inwards_only["frontier"][inwards_only["recommendedIndex"]]["metrics"]
+
+    # Case 1: Both Agg XL and Cat XL switched off
+    both_off = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            **base,
+            "suggestRetroFromMarket": True,
+            "includeRetroAggXl": False,
+            "includeRetroCatXl": False,
+            "retroMarketCurves": _curve(2.0),
+        },
+    ).json()
+    pt_off = both_off["frontier"][both_off["recommendedIndex"]]
+    assert pt_off["retroStack"]["layers"] == []
+    assert pt_off["metrics"]["expectedProfitM"] == pytest.approx(m0["expectedProfitM"], abs=1e-2)
+    assert pt_off["metrics"]["tvar250M"] == pytest.approx(m0["tvar250M"], abs=1e-2)
+    assert pt_off["metrics"]["retroPremiumM"] == pytest.approx(m0["retroPremiumM"], abs=1e-2)
+
+    # Case 2: Curve so expensive (400% ROL) that nothing qualifies
+    pricey = client.post(
+        "/api/optimizer/explore?num_points=4",
+        json={
+            **base,
+            "suggestRetroFromMarket": True,
+            "retroMarketCurves": _curve(400.0),
+            "minRetroLayers": 0,
+            "minRetroPremiumM": 0.0,
+        },
+    ).json()
+    pt_pricey = pricey["frontier"][pricey["recommendedIndex"]]
+    assert pt_pricey["retroStack"]["layers"] == []
+    assert pt_pricey["metrics"]["expectedProfitM"] == pytest.approx(m0["expectedProfitM"], abs=1e-2)
+    assert pt_pricey["metrics"]["tvar250M"] == pytest.approx(m0["tvar250M"], abs=1e-2)
+
+
+def test_confirming_retro_stack_creates_hedge_contracts_and_subsequent_simulation_sees_them():
+    before_contracts = client.get("/api/contracts").json()
+    before_ids = {c["programmeId"] for c in before_contracts}
+
+    layers_payload = [
+        {
+            "structure": "OCCURRENCE",
+            "attachmentM": 20.0,
+            "limitM": 25.0,
+            "linePct": 100.0,
+            "rolPct": 10.0,
+        },
+        {
+            "structure": "AGGREGATE",
+            "attachmentM": 30.0,
+            "limitM": 25.0,
+            "linePct": 50.0,
+            "rolPct": 8.0,
+        },
+    ]
+
+    # Without confirmation, nothing is created and the book is unchanged.
+    rejected = client.post(
+        "/api/optimizer/retro-apply",
+        json={"layers": layers_payload, "status": "QUOTED", "confirmed": False},
+    )
+    assert rejected.status_code == 400
+    assert {c["programmeId"] for c in client.get("/api/contracts").json()} == before_ids
+
+    # Baseline before adding hedges
+    baseline_req = {
+        "mode": "CURRENT",
+        "granularity": "LAYER",
+        "objective": "MAX_EXPECTED_PROFIT",
+        "totalCapital": 400.0,
+        "maxTvar100M": 300.0,
+        "maxTvar250M": 360.0,
+        "includeRetroIlwCandidate": False,
+    }
+    base_before = client.post("/api/optimizer/explore?num_points=4", json=baseline_req).json()
+    init_before = base_before["initialPortfolio"]
+
+    created_ids: list[str] = []
+    try:
+        applied = client.post(
+            "/api/optimizer/retro-apply",
+            json={"layers": layers_payload, "status": "QUOTED", "confirmed": True},
+        )
+        assert applied.status_code == 200, applied.text
+        body = applied.json()
+        assert body["count"] == 2
+        assert body["status"] == "QUOTED"
+        created_ids = [c["programmeId"] for c in body["createdContracts"]]
+        assert len(created_ids) == 2
+        assert set(created_ids).isdisjoint(before_ids)
+
+        # Following simulation (inwards-only explore on CURRENT book) sees the new hedge contracts'
+        # premium and recoveries immediately on the initial book!
+        base_after = client.post("/api/optimizer/explore?num_points=4", json=baseline_req).json()
+        init_after = base_after["initialPortfolio"]
+        # 25 * 10% * 100% + 25 * 8% * 50% = 2.5 + 1.0 = 3.5M added hedge premium
+        assert init_after["retroPremiumM"] == pytest.approx(init_before["retroPremiumM"] + 3.5, abs=0.05)
+        assert init_after["retroExpectedRecoveryM"] > init_before["retroExpectedRecoveryM"]
+        assert init_after["expectedLossM"] < init_before["expectedLossM"]
+        layer_pids = {l["programmeId"] for l in base_after["initialLayers"]}
+        assert set(created_ids).issubset(layer_pids)
+    finally:
+        for pid in created_ids:
+            client.delete(f"/api/contracts/{pid}")
+
+
+def test_summarize_point_retro_stack_keeps_cat_per_event_and_agg_annual_exhaust():
+    from types import SimpleNamespace
+    from app.engine.retro_market import summarize_point_retro_stack
+
+    # 2000 trials, 2 equal events per year: annual loss = 2 * per_event.
+    # For Cat XL (10 xs 10): single event exhausts at >= 20, while annual recovery can reach 10 when per_event >= 15.
+    rng = np.random.default_rng(19)
+    n = 2000
+    per_event = rng.pareto(1.6, n) * 6.0
+    events = np.repeat(per_event, 2)
+    trial_ids = np.repeat(np.arange(1, n + 1), 2)
+    yelt = SimpleNamespace(trial_ids=trial_ids, losses=events)
+    annual = 2.0 * per_event
+
+    cat_rec = 2.0 * np.clip(per_event - 10.0, 0.0, 10.0)
+    agg_rec = np.clip(annual - 20.0, 0.0, 10.0)
+    items = [
+        {"layer_key": "a", "direction": "ASSUMED", "retro_market": False, "prem_1x": 5.0, "el_1x": float(annual.mean())},
+        {
+            "layer_key": "retro-mkt-occurrence-10-xs-10.0",
+            "direction": "EXTERNAL_RETRO",
+            "retro_market": True,
+            "retro_structure": "OCCURRENCE",
+            "attachment_m": 10.0,
+            "cover_limit_m": 10.0,
+            "limit_1x": 10.0,
+            "rol_pct": 12.0,
+            "prem_1x": 1.2,
+            "el_1x": float(cat_rec.mean()),
+            "retro_blocked": False,
+        },
+        {
+            "layer_key": "retro-mkt-aggregate-10-xs-20.0",
+            "direction": "EXTERNAL_RETRO",
+            "retro_market": True,
+            "retro_structure": "AGGREGATE",
+            "attachment_m": 20.0,
+            "cover_limit_m": 10.0,
+            "limit_1x": 10.0,
+            "rol_pct": 8.0,
+            "prem_1x": 0.8,
+            "el_1x": float(agg_rec.mean()),
+            "retro_blocked": False,
+        },
+    ]
+    mat = np.vstack([annual, -cat_rec, -agg_rec]).astype(np.float32)
+    weights = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+    req = SimpleNamespace(include_retro_agg_xl=True, include_retro_cat_xl=True, retro_cost_of_capital_pct=10.0)
+    stack = summarize_point_retro_stack(items, mat, weights, yelt, req)
+    by_struct = {l["structure"]: l for l in stack["layers"]}
+    expected_cat_exhaust = float(np.mean(per_event >= 20.0 - 1e-6)) * 100.0
+    expected_agg_exhaust = float(np.mean(agg_rec >= 10.0 - 1e-6)) * 100.0
+    assert by_struct["OCCURRENCE"]["exhaust_probability_pct"] == pytest.approx(expected_cat_exhaust, abs=0.05)
+    assert by_struct["AGGREGATE"]["exhaust_probability_pct"] == pytest.approx(expected_agg_exhaust, abs=0.05)
+    assert by_struct["OCCURRENCE"]["premium_m"] == pytest.approx(10.0 * 12.0 / 100.0, abs=1e-4)
+    assert by_struct["AGGREGATE"]["premium_m"] == pytest.approx(10.0 * 8.0 / 100.0, abs=1e-4)

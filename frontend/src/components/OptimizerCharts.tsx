@@ -1,6 +1,7 @@
 import * as echarts from 'echarts';
 import { chartSeries, chartTheme } from './chartTheme';
 import { useEffect, useRef } from 'react';
+import type { RetroHedgePackage } from './RetroPackageSummary';
 import {
   AXIS_LABELS,
   activeRiskHorizon,
@@ -28,6 +29,9 @@ export interface PortfolioMetricsSnapshot {
   capitalHeadroomM?: number;
   capitalExceeded?: boolean;
   grossPremiumM: number;
+  retroPremiumM?: number;
+  retroExpectedRecoveryM?: number;
+  netPremiumM?: number;
   expectedLossM: number;
   elCapitalRatio: number;
   riskRewardRatio: number;
@@ -96,6 +100,7 @@ export interface FrontierExplorerPoint {
     shadowPrice: number | null;
   }[];
   returnPeriodContributions: ReturnPeriodStackRow[];
+  retroStack?: RetroHedgePackage | null;
 }
 
 const PALETTE = chartSeries;

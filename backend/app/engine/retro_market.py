@@ -114,14 +114,70 @@ def _within_rol(req: Any, rol_pct: float) -> bool:
     return True
 
 
-def subject_annual(items: list[dict[str, Any]], mat: np.ndarray, weights: np.ndarray) -> np.ndarray:
-    """Gross annual loss of the assumed book. Retro covers are not part of the subject."""
+def gross_assumed_annual(items: list[dict[str, Any]], mat: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Gross annual loss of the assumed book before any hedges or market retro."""
     acc = np.zeros(mat.shape[1], dtype=np.float64)
     for i, it in enumerate(items):
         if it.get("retro_market") or is_hedge_direction(it.get("direction")):
             continue
         acc += float(weights[i]) * np.asarray(mat[i], dtype=np.float64)
-    return acc
+    return np.maximum(acc, 0.0)
+
+
+def subject_annual(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    weights: np.ndarray,
+    *,
+    net_of_hedges: bool = True,
+) -> np.ndarray:
+    """Annual subject loss for market retro: assumed book net of active in-force hedges."""
+    acc = np.zeros(mat.shape[1], dtype=np.float64)
+    for i, it in enumerate(items):
+        if it.get("retro_market"):
+            continue
+        if not net_of_hedges and is_hedge_direction(it.get("direction")):
+            continue
+        acc += float(weights[i]) * np.asarray(mat[i], dtype=np.float64)
+    return np.maximum(acc, 0.0)
+
+
+def non_overlapping_cliques(items: list[dict[str, Any]], retro_idxs: list[int]) -> list[list[int]]:
+    """Maximal cliques of same-structure retro covers whose [attachment, exhaust) intervals overlap.
+
+    Adding `sum_{i in clique} w_i <= 1.0` keeps the HiGHS solve linear while preventing
+    overlapping covers from double-counting recovery on the same loss band.
+    """
+    by_struct: dict[str, list[tuple[int, float, float]]] = {}
+    for idx in retro_idxs:
+        it = items[idx]
+        s = str(it.get("retro_structure") or it.get("layer_structure") or "AGGREGATE")
+        att = float(it.get("attachment_m") or it.get("attachment_1x_m") or 0.0)
+        lim = float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0)
+        if lim > 1e-9:
+            by_struct.setdefault(s, []).append((idx, att, att + lim))
+
+    cliques: list[set[int]] = []
+    for entries in by_struct.values():
+        if len(entries) < 2:
+            continue
+        edges = sorted({pt for _, a0, a1 in entries for pt in (a0, a1)})
+        for e0, e1 in zip(edges, edges[1:]):
+            if e1 - e0 <= 1e-6:
+                continue
+            mid = 0.5 * (e0 + e1)
+            active = {idx for idx, a0, a1 in entries if a0 - 1e-6 <= mid <= a1 + 1e-6}
+            if len(active) >= 2:
+                cliques.append(active)
+
+    # Deduplicate and keep only maximal cliques (subsets are implied by supersets).
+    unique: list[set[int]] = []
+    for c in cliques:
+        if any(c <= existing for existing in unique):
+            continue
+        unique = [existing for existing in unique if not existing < c]
+        unique.append(c)
+    return [sorted(c) for c in unique]
 
 
 def _candidate_item(
@@ -187,19 +243,29 @@ def _priced_candidates(
     items: list[dict[str, Any]] = []
     if only is not None:
         menu = only
+        split = _event_subject(subject, yelt.trial_ids, yelt.losses) if any(s == "OCCURRENCE" for s, _, _ in menu) else None
     else:
         structures: list[str] = []
         if getattr(req, "include_retro_agg_xl", True):
             structures.append("AGGREGATE")
         if getattr(req, "include_retro_cat_xl", True):
             structures.append("OCCURRENCE")
-        menu = [
-            (structure, attachment, float(limit))
-            for structure in structures
-            for attachment in _attachments(subject)
-            for limit in RETRO_LIMITS_M
-        ]
-    split = _event_subject(subject, yelt.trial_ids, yelt.losses) if any(s == "OCCURRENCE" for s, _, _ in menu) else None
+        split = _event_subject(subject, yelt.trial_ids, yelt.losses) if "OCCURRENCE" in structures else None
+        occ_basis = subject
+        if split is not None:
+            trials_s, ev_s = split
+            max_ev = np.zeros(n, dtype=np.float64)
+            if ev_s.size:
+                np.maximum.at(max_ev, trials_s, ev_s)
+            if float(np.max(max_ev)) > 1e-6:
+                occ_basis = max_ev
+        menu = []
+        for structure in structures:
+            basis = occ_basis if structure == "OCCURRENCE" else subject
+            for attachment in _attachments(basis):
+                att_r = round(float(attachment), 1)
+                for limit in RETRO_LIMITS_M:
+                    menu.append((structure, att_r, float(limit)))
     for structure, attachment, limit in menu:
         if wanted is not None and (structure, round(attachment, 4), round(limit, 4)) not in wanted:
             continue
@@ -564,20 +630,63 @@ def reprice_market_retro(
     req: Any,
     yelt: YeltTable,
 ) -> bool:
-    """Reprice existing market covers on a new subject. Returns True when a cover was updated."""
+    """Reprice existing market covers on a new subject (with Cat XL inuring to Agg XL).
+
+    Returns True when any cover's premium, expected recovery, or blocked state changed materially.
+    """
     idxs = [i for i, it in enumerate(items) if it.get("retro_market")]
     if not idxs:
         return False
     subject = subject_annual(items, mat, weights)
-    only = [
-        (
-            str(items[i].get("retro_structure") or "AGGREGATE"),
-            float(items[i].get("attachment_m") or 0.0),
-            float(items[i].get("cover_limit_m") or items[i].get("limit_1x") or 0.0),
-        )
-        for i in idxs
-    ]
-    priced = _priced_candidates(subject, yelt, req, only=only)
+    occ_idxs = [i for i in idxs if str(items[i].get("retro_structure") or "AGGREGATE") == "OCCURRENCE"]
+    agg_idxs = [i for i in idxs if str(items[i].get("retro_structure") or "AGGREGATE") != "OCCURRENCE"]
+
+    priced: list[dict[str, Any]] = []
+    cat_rec = np.zeros(subject.shape[0], dtype=np.float64)
+    if occ_idxs:
+        occ_only = [
+            (
+                "OCCURRENCE",
+                float(items[i].get("attachment_m") or 0.0),
+                float(items[i].get("cover_limit_m") or items[i].get("limit_1x") or 0.0),
+            )
+            for i in occ_idxs
+        ]
+        occ_priced = _priced_candidates(subject, yelt, req, only=occ_only)
+        priced.extend(occ_priced)
+        occ_by_key = {
+            (
+                "OCCURRENCE",
+                round(float(it.get("attachment_m") or it.get("attachment") or 0.0), 4),
+                round(float(it.get("cover_limit_m") or it.get("limit") or 0.0), 4),
+            ): it
+            for it in occ_priced
+        }
+        for i in occ_idxs:
+            w = float(weights[i])
+            if w <= 1e-6:
+                continue
+            key = (
+                "OCCURRENCE",
+                round(float(items[i].get("attachment_m") or 0.0), 4),
+                round(float(items[i].get("cover_limit_m") or items[i].get("limit_1x") or 0.0), 4),
+            )
+            nxt = occ_by_key.get(key)
+            if nxt is not None and not nxt.get("blocked"):
+                cat_rec += w * np.asarray(nxt["recovery"], dtype=np.float64)
+
+    if agg_idxs:
+        agg_subject = np.maximum(subject - cat_rec, 0.0)
+        agg_only = [
+            (
+                "AGGREGATE",
+                float(items[i].get("attachment_m") or 0.0),
+                float(items[i].get("cover_limit_m") or items[i].get("limit_1x") or 0.0),
+            )
+            for i in agg_idxs
+        ]
+        priced.extend(_priced_candidates(agg_subject, yelt, req, only=agg_only))
+
     by_key = {
         (
             str(it.get("retro_structure") or it.get("structure")),
@@ -622,3 +731,127 @@ def reprice_market_retro(
         it["standalone_roc_pct"] = float(nxt["standalone_roc_pct"])
         mat[i] = -np.asarray(nxt["recovery"], dtype=np.float32)
     return changed
+
+
+def summarize_point_retro_stack(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    weights: np.ndarray,
+    yelt: YeltTable,
+    req: Any,
+) -> dict[str, Any]:
+    """Build a RetroHedgePackage summary for the market retro layers selected on a frontier point."""
+    n = int(mat.shape[1]) if mat.ndim == 2 else 0
+    gross = gross_assumed_annual(items, mat, weights) if n else np.zeros(0, dtype=np.float64)
+    current = subject_annual(items, mat, weights, net_of_hedges=True) if n else np.zeros(0, dtype=np.float64)
+
+    retro_all = [i for i, it in enumerate(items) if it.get("retro_market")]
+    bought_idxs = [i for i in retro_all if float(weights[i]) > 1e-3 and not items[i].get("retro_blocked")]
+
+    # Sort Cat XL before Agg XL, then by attachment ascending.
+    bought_idxs.sort(
+        key=lambda i: (
+            str(items[i].get("retro_structure") or "AGGREGATE") != "OCCURRENCE",
+            float(items[i].get("attachment_m") or 0.0),
+            float(items[i].get("cover_limit_m") or items[i].get("limit_1x") or 0.0),
+        )
+    )
+
+    has_occ = any(str(items[i].get("retro_structure") or "AGGREGATE") == "OCCURRENCE" for i in bought_idxs)
+    max_event = np.zeros(n, dtype=np.float64)
+    if has_occ and n > 0:
+        split = _event_subject(current, yelt.trial_ids, yelt.losses)
+        if split is not None:
+            trials_s, ev_s = split
+            if ev_s.size:
+                np.maximum.at(max_event, trials_s, ev_s)
+        else:
+            max_event = current
+
+    total_rec = np.zeros(n, dtype=np.float64)
+    for i in bought_idxs:
+        # mat[i] stores -recovery for hedge rows.
+        total_rec += float(weights[i]) * np.maximum(-np.asarray(mat[i], dtype=np.float64), 0.0)
+    after = np.maximum(current - total_rec, 0.0)
+
+    cur_summary = risk_summary(current)
+    after_summary = risk_summary(after)
+    gross_summary = risk_summary(gross)
+
+    stack_pos: dict[str, int] = {}
+    layers_out: list[dict[str, Any]] = []
+    running_retained = current.copy()
+    running_tvar = _tvar(running_retained, 250.0)
+    total_prem = 0.0
+    total_el = 0.0
+    total_line_limit = 0.0
+
+    for step_idx, i in enumerate(bought_idxs, start=1):
+        it = items[i]
+        w = float(weights[i])
+        structure = str(it.get("retro_structure") or "AGGREGATE")
+        att = float(it.get("attachment_m") or it.get("attachment_1x_m") or 0.0)
+        lim = float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0)
+        rol = float(it.get("rol_pct") or 0.0)
+        rec_1x = np.maximum(-np.asarray(mat[i], dtype=np.float64), 0.0)
+        el_1x = float(it.get("el_1x") or (np.mean(rec_1x) if n else 0.0))
+        lol = (el_1x / lim) * 100.0 if lim > 1e-9 else 0.0
+        prem_w = w * float(it.get("prem_1x") or (lim * rol / 100.0))
+        el_w = w * el_1x
+        next_retained = np.maximum(running_retained - w * rec_1x, 0.0)
+        next_tvar = _tvar(next_retained, 250.0)
+        relief = running_tvar - next_tvar
+        running_retained = next_retained
+        running_tvar = next_tvar
+
+        stack_pos[structure] = stack_pos.get(structure, 0) + 1
+        # Cat XL exhaust is per event; Agg XL exhaust is annual.
+        exhausted = max_event >= att + lim - 1e-6 if structure == "OCCURRENCE" else rec_1x >= lim - 1e-6
+        layers_out.append(
+            {
+                "structure": structure,
+                "stack_position": stack_pos[structure],
+                "added_step": step_idx,
+                "attachment_m": round(att, 4),
+                "limit_m": round(lim, 4),
+                "exhaust_m": round(att + lim, 4),
+                "line_pct": round(w * 100.0, 2),
+                "line_limit_m": round(w * lim, 4),
+                "lol_pct": round(lol, 2),
+                "rol_pct": round(rol, 2),
+                "premium_m": round(prem_w, 4),
+                "expected_recovery_m": round(el_w, 4),
+                "net_cost_m": round(prem_w - el_w, 4),
+                "tvar250_relief_m": round(relief, 4),
+                "attach_probability_pct": round(float(np.mean(rec_1x > 1e-9)) * 100.0, 2) if n else 0.0,
+                "exhaust_probability_pct": round(float(np.mean(exhausted)) * 100.0, 2) if n else 0.0,
+            }
+        )
+        total_prem += prem_w
+        total_el += el_w
+        total_line_limit += w * lim
+
+    notes: list[str] = []
+    agg_on = bool(getattr(req, "include_retro_agg_xl", True))
+    cat_on = bool(getattr(req, "include_retro_cat_xl", True))
+    if not agg_on and not cat_on:
+        notes.append("Neither Agg XL nor Cat XL is switched on.")
+    elif not layers_out:
+        notes.append("No retro cover improved this frontier point within the configured curves and limits.")
+
+    coc_pct = float(getattr(req, "retro_cost_of_capital_pct", DEFAULT_COST_OF_CAPITAL_PCT) or DEFAULT_COST_OF_CAPITAL_PCT)
+    return {
+        "layers": layers_out,
+        "premium_m": round(total_prem, 4),
+        "expected_recovery_m": round(total_el, 4),
+        "net_cost_m": round(total_prem - total_el, 4),
+        "line_limit_m": round(total_line_limit, 4),
+        "gross": gross_summary,
+        "current": cur_summary,
+        "after": after_summary,
+        "tvar250_relief_m": round(cur_summary["tvar250_m"] - after_summary["tvar250_m"], 4),
+        "var100_relief_m": round(cur_summary["var100_m"] - after_summary["var100_m"], 4),
+        "considered": len(retro_all),
+        "cost_of_capital_pct": round(coc_pct, 4),
+        "notes": notes,
+    }

@@ -14,7 +14,13 @@ import roaring_lion_engine as rle
 from pydantic import Field, model_validator
 
 from app.engine.ilw import evaluate_ilw_trial_payouts
-from app.engine.retro_market import build_market_retro_items, reprice_market_retro, subject_annual
+from app.engine.retro_market import (
+    build_market_retro_items,
+    non_overlapping_cliques,
+    reprice_market_retro,
+    subject_annual,
+    summarize_point_retro_stack,
+)
 from app.engine.pricing_link import LAYER_NODE_TYPES, _layer_share_and_premium, deployed_capital_m, extract_rollup_layers
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import evaluate_programme_dag, validate_dag_acyclic
@@ -299,6 +305,7 @@ class OptimizerRequest(CamelModel):
     max_retro_layers: int | None = Field(default=None, ge=0, le=12)
     min_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
     max_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
+    retro_cost_of_capital_pct: float = Field(default=10.0, ge=0, le=100, allow_inf_nan=False)
     max_retro_spend_pct_gross_prem: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
 
     def effective_max_deployed_capital(self) -> float:
@@ -557,6 +564,9 @@ class PortfolioMetricsSnapshot(CamelModel):
     capital_headroom_m: float = 0.0
     capital_exceeded: bool = False
     gross_premium_m: float
+    retro_premium_m: float = 0.0
+    retro_expected_recovery_m: float = 0.0
+    net_premium_m: float = 0.0
     expected_loss_m: float
     el_capital_ratio: float
     risk_reward_ratio: float
@@ -617,6 +627,7 @@ class FrontierExplorerPoint(CamelModel):
     layers: list[OptimizedLayerRow]
     constraints: list[ConstraintDiagnostic]
     return_period_contributions: list[ReturnPeriodStackRow]
+    retro_stack: RetroHedgePackage | None = None
 
 
 # Deal-stability classification thresholds (AnalyzeRe-style frontier participation stability).
@@ -750,6 +761,7 @@ class FrontierExplorerResponse(CamelModel):
     peak_return_to_tvar_1000_index: int = 0
     peak_return_to_std_dev_index: int = 0
     frontier: list[FrontierExplorerPoint]
+    in_force_hedges: list[RetroInForceHedge] = []
     deal_stability: DealStabilitySummary | None = None
     conflicts: list[ConstraintConflict] = []
     manifest: RunManifest
@@ -1673,6 +1685,9 @@ def _compute_portfolio_snapshot(
     cap_headroom = total_capital - deployed
     cap_exceeded = deployed > total_capital + 1e-6
     gross_prem = float(sum(weights[i] * items[i]["prem_1x"] for i in range(m) if not is_hedge_direction(items[i]["direction"])))
+    retro_prem = float(sum(weights[i] * items[i]["prem_1x"] for i in range(m) if is_hedge_direction(items[i]["direction"])))
+    retro_rec = float(sum(weights[i] * items[i]["el_1x"] for i in range(m) if is_hedge_direction(items[i]["direction"])))
+    net_prem = gross_prem - retro_prem
     exp_loss = float(np.mean(port_loss))
     std_dev = float(np.std(port_loss)) if n_trials > 0 else 0.0
     el_cap_ratio = max(0.0, exp_loss) / total_capital
@@ -1698,6 +1713,9 @@ def _compute_portfolio_snapshot(
         capital_headroom_m=round(cap_headroom, 2),
         capital_exceeded=cap_exceeded,
         gross_premium_m=round(gross_prem, 4),
+        retro_premium_m=round(retro_prem, 4),
+        retro_expected_recovery_m=round(retro_rec, 4),
+        net_premium_m=round(net_prem, 4),
         expected_loss_m=round(exp_loss, 4),
         el_capital_ratio=round(el_cap_ratio, 4),
         risk_reward_ratio=round(ret_tvar_250, 4),
@@ -2000,6 +2018,9 @@ def _build_highs_model(
     retro_binary = bool(retro_idxs) and (req.min_retro_layers is not None or req.max_retro_layers is not None)
     n_retro_bin = len(retro_idxs) if retro_binary else 0
     use_milp = line_milp or retro_binary
+    if retro_binary and not line_milp:
+        h.setOptionValue("mip_rel_gap", 0.005)
+        h.setOptionValue("time_limit", 4.0)
 
     # Decision variables w_0..w_{m-1} (strictly capped in [0, 1])
     var_bounds = _resolve_item_bounds(req, items)
@@ -2117,6 +2138,11 @@ def _build_highs_model(
             tag="deployed_capital",
         )
 
+    if retro_idxs:
+        # Linear non-overlapping constraints: at every loss level within a structure, total line <= 100%.
+        for clique in non_overlapping_cliques(items, retro_idxs):
+            h.addRow(-highspy.kHighsInf, 1.0, len(clique), clique, [1.0] * len(clique))
+            row_cursor += 1
     if retro_idxs and (req.min_retro_premium_m is not None or req.max_retro_premium_m is not None):
         add_named_row(
             "Retro premium spend ($M)",
@@ -2127,9 +2153,13 @@ def _build_highs_model(
             tag="retro_spend",
         )
     if n_retro_bin:
+        min_active_line = 0.05 if (req.min_retro_layers is not None and req.min_retro_layers > 0) else 0.0
         for j, i in enumerate(retro_idxs):
-            h.addRow(0.0, 0.0, 2, [i, retro_y_start + j], [1.0, -1.0])
+            h.addRow(-highspy.kHighsInf, 0.0, 2, [i, retro_y_start + j], [1.0, -1.0])
             row_cursor += 1
+            if min_active_line > 0.0:
+                h.addRow(-highspy.kHighsInf, 0.0, 2, [i, retro_y_start + j], [-1.0, min_active_line])
+                row_cursor += 1
         add_named_row(
             "Retro covers bought",
             float(req.min_retro_layers or 0),
@@ -3567,10 +3597,12 @@ def explore_efficient_frontier(
                 tvar_grid = tvar_grid[order]
 
     frontier_pts: list[FrontierExplorerPoint] = []
+    point_weights: list[np.ndarray] = []
     violated_slots: list[tuple[int, float, np.ndarray]] = []
     for idx, cap in enumerate(tvar_grid):
         if exact_ratio_point is not None and idx == exact_ratio_slot:
             frontier_pts.append(exact_ratio_point)
+            point_weights.append(pk_w.copy())
             continue
         # Let the 1-in-250 sweep trace a strictly monotonic Pareto frontier without
         # an artificial 1-in-100 kink; explicit user tvar_caps still apply verbatim.
@@ -3594,6 +3626,7 @@ def explore_efficient_frontier(
                 return_period_contributions=rp_stack,
             )
         )
+        point_weights.append(opt_w.copy())
 
     # Batch-enrich tail scenarios once if any swept point materially exceeded its TVaR-250 target
     if violated_slots:
@@ -3621,44 +3654,80 @@ def explore_efficient_frontier(
                     constraints=diags,
                     return_period_contributions=rp_stack,
                 )
+                point_weights[idx] = opt_w.copy()
 
     if req.suggest_retro_from_market and frontier_pts:
-        book_w = np.array(
-            [
-                float(next((layer.optimal_share for layer in frontier_pts[budget_idx].layers if layer.layer_key == it["layer_key"]), it["current_share"]))
-                for it in items
-            ],
-            dtype=np.float64,
+        retro_market_idxs = [i for i, it in enumerate(items) if it.get("retro_market")]
+        has_layer_counts = bool(retro_market_idxs) and (
+            layer_req.min_retro_layers is not None or layer_req.max_retro_layers is not None
         )
-        repriced = reprice_market_retro(items, mat, book_w, req, yelt)
-        has_layer_counts = layer_req.min_retro_layers is not None or layer_req.max_retro_layers is not None
-        if repriced or has_layer_counts:
-            # Integer column indexing copies, so the sweep's tail_mat still holds the pre-reprice recoveries.
-            # The sweep left the layer counts out, so the recommended point is re-solved with them even
-            # when no cover was repriced.
-            del handle
-            tail_idx = _select_tail_scenarios(mat)
-            tail_mat = mat[:, tail_idx]
-            handle = _build_highs_model(req=layer_req, items=items, mat=mat, tail_mat=tail_mat)
-            cap = float(frontier_pts[budget_idx].target_tvar_250_m)
-            solver_name, status_str, opt_w, diags = _solve_handle(
-                handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
+        min_rl = int(layer_req.min_retro_layers or 0)
+        max_rl = layer_req.max_retro_layers
+        for idx, pt in enumerate(frontier_pts):
+            if pt.status not in ("Optimal", "Feasible"):
+                continue
+            pt_w = point_weights[idx]
+            repriced = reprice_market_retro(items, mat, pt_w, req, yelt) if retro_market_idxs else False
+            bought_cnt = sum(1 for i in retro_market_idxs if float(pt_w[i]) > 1e-3 and not items[i].get("retro_blocked"))
+            violates_count = has_layer_counts and (
+                bought_cnt < min_rl or (max_rl is not None and bought_cnt > max_rl)
             )
-            # An infeasible or timed-out re-solve falls back to current shares; keep the swept point instead.
-            if status_str in ("Optimal", "Feasible"):
-                snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                    items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
+            needs_resolve = bool(retro_market_idxs) and (repriced or violates_count or (has_layer_counts and idx == budget_idx))
+            if needs_resolve:
+                del handle
+                if idx == budget_idx:
+                    tail_idx = _select_tail_scenarios(mat)
+                tail_mat = mat[:, tail_idx]
+                resolve_req = layer_req if (has_layer_counts and (violates_count or idx == budget_idx)) else sweep_req
+                handle = _build_highs_model(req=resolve_req, items=items, mat=mat, tail_mat=tail_mat)
+                cap = float(pt.target_tvar_250_m)
+                solver_name, status_str, opt_w, diags = _solve_handle(
+                    handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
                 )
-                frontier_pts[budget_idx] = FrontierExplorerPoint(
-                    point_index=budget_idx,
-                    target_tvar_250_m=round(cap, 2),
-                    status=status_str,
-                    solver=solver_name,
-                    metrics=snap,
-                    layers=layer_rows,
-                    constraints=diags,
-                    return_period_contributions=rp_stack,
-                )
+                if status_str in ("Optimal", "Feasible"):
+                    pt_w = opt_w.copy()
+                    point_weights[idx] = pt_w
+                    snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
+                        items, mat, pt_w, req.total_capital, w_mat_buf=w_mat_buf
+                    )
+                    pt = FrontierExplorerPoint(
+                        point_index=idx,
+                        target_tvar_250_m=round(cap, 2),
+                        status=status_str,
+                        solver=solver_name,
+                        metrics=snap,
+                        layers=layer_rows,
+                        constraints=diags,
+                        return_period_contributions=rp_stack,
+                    )
+            stack = RetroHedgePackage(**summarize_point_retro_stack(items, mat, pt_w, yelt, req))
+            frontier_pts[idx] = pt.model_copy(update={"retro_stack": stack})
+
+    in_force_by_pid: dict[str, dict[str, Any]] = {}
+    for it in items:
+        if it.get("retro_market") or not is_hedge_direction(it.get("direction")):
+            continue
+        if str(it.get("status") or "") not in IN_FORCE_HEDGE_STATUSES:
+            continue
+        sh = float(it.get("current_share") or 0.0)
+        if sh <= 1e-6:
+            continue
+        pid = str(it["programme_id"])
+        entry = in_force_by_pid.setdefault(
+            pid,
+            {
+                "programme_id": pid,
+                "name": str(it.get("programme_name") or pid),
+                "structure": str(it.get("layer_structure") or "OCCURRENCE"),
+                "status": str(it.get("status") or ""),
+                "line_pct": round(sh * 100.0, 2),
+                "premium_m": 0.0,
+                "expected_recovery_m": 0.0,
+            },
+        )
+        entry["premium_m"] = round(entry["premium_m"] + sh * float(it.get("prem_1x") or 0.0), 4)
+        entry["expected_recovery_m"] = round(entry["expected_recovery_m"] + sh * float(it.get("el_1x") or 0.0), 4)
+    in_force_hedges_out = [RetroInForceHedge(**v) for v in in_force_by_pid.values()]
 
     del w_mat_buf, mat, tail_mat, handle
     _trim_memory()
@@ -3779,6 +3848,7 @@ def explore_efficient_frontier(
         peak_return_to_tvar_1000_index=peak_1000_idx,
         peak_return_to_std_dev_index=peak_sd_idx,
         frontier=frontier_pts,
+        in_force_hedges=in_force_hedges_out,
         deal_stability=deal_stability,
         conflicts=conflicts,
         manifest=manifest,
