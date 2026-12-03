@@ -826,6 +826,47 @@ describe('PortfolioOptimizer deal status selection', () => {
     await waitFor(() => expect(within(extra).getByTestId('baseline-chip-tvar:0').textContent).toContain('Breach'));
     expect(within(extra).queryByText(/Current book/)).toBeNull();
   });
+
+  it('prices Cat XL with one reinstatement at 100% unless the count and rate are changed', async () => {
+    await openConfig();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Optimize retro hedges with the frontier/ }));
+    const count = screen.getByRole('spinbutton', { name: 'Cat XL reinstatements' }) as HTMLInputElement;
+    const rate = screen.getByRole('spinbutton', { name: 'Cat XL reinstatement percent' }) as HTMLInputElement;
+    expect(count.value).toBe('1');
+    expect(rate.value).toBe('100');
+
+    const priced = (await runAndGetPayload()) as ExplorePayload & {
+      catXlReinstatements?: number;
+      catXlReinstatementPct?: number;
+      includeRetroCatXl?: boolean;
+    };
+    expect(priced.includeRetroCatXl).toBe(true);
+    expect(priced.catXlReinstatements).toBe(1);
+    expect(priced.catXlReinstatementPct).toBe(100);
+
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Cat XL reinstatements' }), { target: { value: '0' } });
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Cat XL reinstatement percent' }), { target: { value: '50' } });
+    const changed = (await runAndGetPayload()) as ExplorePayload & {
+      catXlReinstatements?: number;
+      catXlReinstatementPct?: number;
+    };
+    expect(changed.catXlReinstatements).toBe(0);
+    expect(changed.catXlReinstatementPct).toBe(50);
+
+    fireEvent.click(screen.getByRole('button', { name: /2\. Results Dashboard/ }));
+    await screen.findByTestId('frontier-retro-stack');
+    fireEvent.click(screen.getByTestId('open-retro-apply-btn'));
+    fireEvent.click(screen.getByTestId('retro-apply-confirm-btn'));
+    await screen.findByTestId('retro-apply-success');
+    const applyBody = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/retro-apply')).at(-1)?.[1] as {
+      confirmed: boolean;
+      layers: { structure: string; reinstatements?: number; reinstatementPct?: number }[];
+    };
+    expect(applyBody.confirmed).toBe(true);
+    const catLayers = applyBody.layers.filter((layer) => layer.structure === 'OCCURRENCE');
+    expect(catLayers.length).toBeGreaterThan(0);
+    expect(catLayers.every((layer) => layer.reinstatements === 0 && layer.reinstatementPct === 50)).toBe(true);
+  });
 });
 
 describe('PortfolioOptimizer Return / Risk views and peak jump', () => {

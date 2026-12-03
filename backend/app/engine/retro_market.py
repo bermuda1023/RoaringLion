@@ -3,6 +3,9 @@
 Aggregate XL applies the attachment and limit to the portfolio's annual loss.
 Catastrophe XL (occurrence) splits that annual loss across catalogue events in
 proportion to event size, applies the layer to each event, and sums the year.
+A Cat XL year cannot recover more than (1 + reinstatements) occurrence limits.
+Its premium is the original rate-on-line premium plus pro-rata reinstatement premium.
+The default is one reinstatement at 100% of the original premium.
 """
 
 from __future__ import annotations
@@ -17,6 +20,9 @@ from app.models.enums import is_hedge_direction
 
 RETRO_LIMITS_M = (10.0, 25.0, 50.0)
 RETRO_ATTACH_RETURN_PERIODS = (5.0, 10.0)
+# One reinstatement pays the occurrence limit once more. The rate is a percent of the original premium.
+DEFAULT_CAT_XL_REINSTATEMENTS = 1.0
+DEFAULT_CAT_XL_REINSTATEMENT_PCT = 100.0
 
 DEFAULT_CURVES: dict[str, list[tuple[float, float]]] = {
     "AGGREGATE": [(5.0, 6.0), (15.0, 14.0), (30.0, 28.0), (50.0, 45.0)],
@@ -53,6 +59,62 @@ def aggregate_recovery(annual: np.ndarray, attachment: float, limit: float) -> n
     return np.clip(annual - float(attachment), 0.0, float(limit))
 
 
+def cat_xl_terms(req: Any) -> tuple[float, float]:
+    """Reinstatement count and rate for market Cat XL.
+
+    The rate is a fraction of the original premium (1.0 means 100%). Omitted values
+    are one reinstatement at 100%. Aggregate XL does not use these terms.
+    """
+    count = getattr(req, "cat_xl_reinstatements", None)
+    pct = getattr(req, "cat_xl_reinstatement_pct", None)
+    reinstatements = DEFAULT_CAT_XL_REINSTATEMENTS if count is None else max(0.0, float(count))
+    rate_pct = DEFAULT_CAT_XL_REINSTATEMENT_PCT if pct is None else max(0.0, float(pct))
+    return reinstatements, rate_pct / 100.0
+
+
+def annual_occurrence_cap(limit: float, reinstatements: float) -> float:
+    """Most a Cat XL can pay in one year: the original limit, plus each reinstatement."""
+    return (1.0 + max(0.0, float(reinstatements))) * float(limit)
+
+
+def cap_occurrence_year(recovery: np.ndarray, limit: float, reinstatements: float) -> np.ndarray:
+    return np.minimum(np.asarray(recovery, dtype=np.float64), annual_occurrence_cap(limit, reinstatements))
+
+
+def expected_reinstatement_premium(
+    annual_recovery: np.ndarray,
+    limit: float,
+    deposit: float,
+    reinstatements: float,
+    rate: float,
+) -> float:
+    """Expected pro-rata reinstatement premium on top of the original premium.
+
+    Using the limit is what reinstates it. The premium is charged on limit used,
+    up to `reinstatements` full limits, at `rate` times the original premium.
+    The last limit is not reinstated, so it does not add further premium.
+    """
+    if limit <= 1e-12 or deposit == 0.0 or rate <= 0.0 or reinstatements <= 0.0:
+        return 0.0
+    reinstatable = max(0.0, float(reinstatements)) * float(limit)
+    used = np.minimum(np.asarray(annual_recovery, dtype=np.float64), reinstatable)
+    return float(np.mean(used) / float(limit) * float(rate) * float(deposit))
+
+
+def occurrence_year_recovery(
+    trials: np.ndarray,
+    event_subject: np.ndarray,
+    attachment: float,
+    limit: float,
+    n_years: int,
+    reinstatements: float,
+) -> np.ndarray:
+    """Per-event occurrence recovery, summed by year and capped at (1 + reinstatements) limits."""
+    per_event = np.clip(event_subject - float(attachment), 0.0, float(limit))
+    annual = np.bincount(trials, weights=per_event, minlength=int(n_years)).astype(np.float64)
+    return cap_occurrence_year(annual, limit, reinstatements)
+
+
 def _event_subject(
     annual: np.ndarray,
     trial_ids: np.ndarray,
@@ -75,14 +137,20 @@ def occurrence_recovery(
     event_losses: np.ndarray,
     attachment: float,
     limit: float,
+    reinstatements: float | None = None,
 ) -> np.ndarray:
-    """Occurrence XL on a year whose events share the annual subject in proportion to event size."""
+    """Occurrence XL on a year whose events share the annual subject in proportion to event size.
+
+    Each event pays at most one occurrence limit. The year pays at most
+    (1 + reinstatements) limits. Omitted reinstatements means one, so two limits.
+    """
+    count = DEFAULT_CAT_XL_REINSTATEMENTS if reinstatements is None else max(0.0, float(reinstatements))
     split = _event_subject(annual, trial_ids, event_losses)
     if split is None:
+        # One event for the year cannot use a reinstatement. The annual cap is at least one limit.
         return aggregate_recovery(annual, attachment, limit)
     trials, event_subject = split
-    recovery = np.clip(event_subject - float(attachment), 0.0, float(limit))
-    return np.bincount(trials, weights=recovery, minlength=int(annual.shape[0])).astype(np.float64)
+    return occurrence_year_recovery(trials, event_subject, attachment, limit, int(annual.shape[0]), count)
 
 
 def _curve_points(req: Any) -> dict[str, list[tuple[float, float]]]:
@@ -187,16 +255,22 @@ def _candidate_item(
     limit: float,
     rol_pct: float,
     recovery: np.ndarray,
+    premium: float | None = None,
+    reinstatements: float | None = None,
+    reinstatement_pct: float | None = None,
 ) -> dict[str, Any]:
     el = float(np.mean(recovery))
-    premium = float(limit) * float(rol_pct) / 100.0
+    deposit = float(limit) * float(rol_pct) / 100.0
+    if premium is None:
+        premium = deposit
     profit = el - premium
-    capital = deployed_capital_m(0.0, premium, is_hedge=True)
+    # Deployed capital is the original deposit. Expected reinstatement premium is a cost, not collateral.
+    capital = deployed_capital_m(0.0, deposit, is_hedge=True)
     att_label = f"{attachment:.1f}"
     kind = "Cat XL" if structure == "OCCURRENCE" else "Agg XL"
     label = f"Retro {kind} {limit:.0f} xs {att_label}"
     key = f"retro-mkt-{structure.lower()}-{limit:.0f}-xs-{att_label}"
-    return {
+    item = {
         "layer_key": key,
         "programme_id": key,
         "layer_id": key,
@@ -225,6 +299,10 @@ def _candidate_item(
         "retro_blocked": False,
         "recovery": recovery.astype(np.float32),
     }
+    if reinstatements is not None:
+        item["reinstatements"] = float(reinstatements)
+        item["reinstatement_pct"] = float(0.0 if reinstatement_pct is None else reinstatement_pct)
+    return item
 
 
 def _priced_candidates(
@@ -239,6 +317,7 @@ def _priced_candidates(
         return []
     curves = _curve_points(req)
     n = int(subject.shape[0])
+    reinstatements, rip_rate = cat_xl_terms(req)
     wanted = {(s, round(a, 4), round(lim, 4)) for s, a, lim in only} if only is not None else None
     items: list[dict[str, Any]] = []
     if only is not None:
@@ -271,11 +350,7 @@ def _priced_candidates(
             continue
         if structure == "OCCURRENCE" and split is not None:
             trials, event_subject = split
-            recovery = np.bincount(
-                trials,
-                weights=np.clip(event_subject - attachment, 0.0, limit),
-                minlength=n,
-            ).astype(np.float64)
+            recovery = occurrence_year_recovery(trials, event_subject, attachment, limit, n, reinstatements)
         elif structure == "OCCURRENCE":
             recovery = aggregate_recovery(subject, attachment, limit)
         else:
@@ -286,13 +361,27 @@ def _priced_candidates(
         if not _within_rol(req, rol_pct):
             items.append({"blocked": True, "structure": structure, "attachment": attachment, "limit": limit, "recovery": recovery})
             continue
-        item = _candidate_item(
-            structure=structure,
-            attachment=attachment,
-            limit=limit,
-            rol_pct=rol_pct,
-            recovery=recovery,
-        )
+        deposit = float(limit) * rol_pct / 100.0
+        if structure == "OCCURRENCE":
+            rip = expected_reinstatement_premium(recovery, float(limit), deposit, reinstatements, rip_rate)
+            item = _candidate_item(
+                structure=structure,
+                attachment=attachment,
+                limit=limit,
+                rol_pct=rol_pct,
+                recovery=recovery,
+                premium=deposit + rip,
+                reinstatements=reinstatements,
+                reinstatement_pct=rip_rate * 100.0,
+            )
+        else:
+            item = _candidate_item(
+                structure=structure,
+                attachment=attachment,
+                limit=limit,
+                rol_pct=rol_pct,
+                recovery=recovery,
+            )
         items.append(item)
     return items
 
@@ -325,6 +414,7 @@ def rank_unl_hedge_ideas(
     _gross, annual, event_loss = net_of_in_force(events, trial_ids, int(num_trials), in_force_recovery)
     subject_tv = _tvar(annual, 250.0)
     curves = _curve_points(req)
+    reinstatements, rip_rate = cat_xl_terms(req)
     structures: list[str] = []
     if getattr(req, "include_retro_agg_xl", True):
         structures.append("AGGREGATE")
@@ -337,11 +427,9 @@ def rank_unl_hedge_ideas(
             for limit in RETRO_LIMITS_M:
                 considered += 1
                 if structure == "OCCURRENCE":
-                    recovery = np.bincount(
-                        trials,
-                        weights=np.clip(event_loss - attachment, 0.0, float(limit)),
-                        minlength=int(num_trials),
-                    ).astype(np.float64)
+                    recovery = occurrence_year_recovery(
+                        trials, event_loss, attachment, float(limit), int(num_trials), reinstatements
+                    )
                 else:
                     recovery = aggregate_recovery(annual, attachment, float(limit))
                 el = float(np.mean(recovery))
@@ -349,7 +437,13 @@ def rank_unl_hedge_ideas(
                 rol_pct = interpolate_rol_pct(curves.get(structure) or DEFAULT_CURVES["AGGREGATE"], lol_pct)
                 if not _within_rol(req, rol_pct):
                     continue
-                premium = float(limit) * rol_pct / 100.0
+                deposit = float(limit) * rol_pct / 100.0
+                if structure == "OCCURRENCE":
+                    premium = deposit + expected_reinstatement_premium(
+                        recovery, float(limit), deposit, reinstatements, rip_rate
+                    )
+                else:
+                    premium = deposit
                 profit = el - premium
                 relief = subject_tv - _tvar(annual - recovery, 250.0)
                 if profit >= -1e-4:
@@ -370,6 +464,8 @@ def rank_unl_hedge_ideas(
                         "expected_profit_m": round(profit, 4),
                         "tvar250_relief_m": round(relief, 4),
                         "verdict": verdict,
+                        "reinstatements": reinstatements if structure == "OCCURRENCE" else None,
+                        "reinstatement_pct": rip_rate * 100.0 if structure == "OCCURRENCE" else None,
                     }
                 )
     ideas.sort(key=lambda idea: (idea["verdict"] != "WORTH_TRYING", -idea["expected_profit_m"], -idea["tvar250_relief_m"]))
@@ -451,6 +547,7 @@ def build_hedge_package(
     n = int(num_trials)
     gross, net, ev_net = net_of_in_force(events, trial_ids, n, in_force_recovery)
     curves = _curve_points(req)
+    reinstatements, rip_rate = cat_xl_terms(req)
     structures: list[str] = []
     if getattr(req, "include_retro_cat_xl", True):
         structures.append("OCCURRENCE")
@@ -474,9 +571,7 @@ def build_hedge_package(
     def cat_recovery(att: float, lim: float) -> np.ndarray:
         key = (round(att, 4), round(lim, 4))
         if key not in cat_cache:
-            cat_cache[key] = np.bincount(
-                trials, weights=np.clip(ev_net - att, 0.0, lim), minlength=n
-            ).astype(np.float64)
+            cat_cache[key] = occurrence_year_recovery(trials, ev_net, att, lim, n, reinstatements)
         return cat_cache[key]
 
     def evaluate(layers: list[tuple[str, float, float, float]]) -> dict[str, Any] | None:
@@ -503,7 +598,12 @@ def build_hedge_package(
             rol = interpolate_rol_pct(curves.get(p["structure"]) or DEFAULT_CURVES["AGGREGATE"], lol)
             if not _within_rol(req, rol):
                 return None
-            p.update(el=el, lol=lol, rol=rol, premium=p["line"] * p["limit"] * rol / 100.0)
+            deposit = p["limit"] * rol / 100.0
+            if p["structure"] == "OCCURRENCE":
+                rip = expected_reinstatement_premium(p["rec"], p["limit"], deposit, reinstatements, rip_rate)
+            else:
+                rip = 0.0
+            p.update(el=el, lol=lol, rol=rol, premium=p["line"] * (deposit + rip))
             premium += p["premium"]
         if max_spend is not None and premium > float(max_spend) + 1e-6:
             return None
@@ -583,6 +683,8 @@ def build_hedge_package(
                 "tvar250_relief_m": round(steps[i]["tvar250_relief_m"], 4),
                 "attach_probability_pct": round(float(np.mean(rec > 1e-9)) * 100.0, 2),
                 "exhaust_probability_pct": round(float(np.mean(exhausted)) * 100.0, 2),
+                "reinstatements": reinstatements if structure == "OCCURRENCE" else None,
+                "reinstatement_pct": rip_rate * 100.0 if structure == "OCCURRENCE" else None,
             }
         )
 
@@ -729,6 +831,9 @@ def reprice_market_retro(
         it["capital_1x"] = float(nxt["capital_1x"])
         it["net_income_1x"] = float(nxt["net_income_1x"])
         it["standalone_roc_pct"] = float(nxt["standalone_roc_pct"])
+        if nxt.get("reinstatements") is not None:
+            it["reinstatements"] = float(nxt["reinstatements"])
+            it["reinstatement_pct"] = float(nxt.get("reinstatement_pct") or 0.0)
         mat[i] = -np.asarray(nxt["recovery"], dtype=np.float32)
     return changed
 
@@ -825,6 +930,8 @@ def summarize_point_retro_stack(
                 "tvar250_relief_m": round(relief, 4),
                 "attach_probability_pct": round(float(np.mean(rec_1x > 1e-9)) * 100.0, 2) if n else 0.0,
                 "exhaust_probability_pct": round(float(np.mean(exhausted)) * 100.0, 2) if n else 0.0,
+                "reinstatements": None if it.get("reinstatements") is None else float(it["reinstatements"]),
+                "reinstatement_pct": None if it.get("reinstatement_pct") is None else float(it["reinstatement_pct"]),
             }
         )
         total_prem += prem_w

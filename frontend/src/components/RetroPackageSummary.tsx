@@ -65,6 +65,8 @@ export interface RetroPackageLayer {
   tvar250ReliefM: number;
   attachProbabilityPct: number;
   exhaustProbabilityPct: number;
+  reinstatements?: number | null;
+  reinstatementPct?: number | null;
 }
 
 export interface RetroHedgePackage {
@@ -97,6 +99,11 @@ export interface RetroHedgeIdeasResponse {
 }
 
 const retroKind = (structure: string) => (structure === 'AGGREGATE' ? 'Agg XL' : 'Cat XL');
+
+function catReinstatementLabel(count: number, pct: number): string {
+  const noun = count === 1 ? 'reinstatement' : 'reinstatements';
+  return `${count} ${noun} at ${pct}%`;
+}
 
 const RISK_ROWS: { key: keyof RetroRiskSummary; label: string }[] = [
   { key: 'expectedLossM', label: 'Expected loss' },
@@ -159,6 +166,9 @@ function LayerStack({ layers }: { layers: RetroPackageLayer[] }) {
                   {l.stackPosition === 1 ? 'Bottom' : `Layer ${l.stackPosition}`} of the {retroKind(l.structure)} tower,
                   exhausts at {fmtMoneyM(l.exhaustM, 1)}; added at step {l.addedStep}
                 </div>
+                {l.structure === 'OCCURRENCE' && l.reinstatements != null && (
+                  <div className="deal-sub">{catReinstatementLabel(l.reinstatements, l.reinstatementPct ?? 100)}</div>
+                )}
               </td>
               <td className="num">{fmtPct(l.linePct, 0)}</td>
               <td className="num">{fmtMoneyM(l.lineLimitM, 1)}</td>
@@ -555,6 +565,9 @@ export function FrontierRetroStackPanel({
                     <tr key={`confirm-${l.structure}-${l.attachmentM}-${l.limitM}`}>
                       <td>
                         Retro {retroKind(l.structure)} {fmtMoneyM(l.limitM, 0)} xs {fmtMoneyM(l.attachmentM, 1)}
+                        {l.structure === 'OCCURRENCE' && l.reinstatements != null && (
+                          <div className="deal-sub">{catReinstatementLabel(l.reinstatements, l.reinstatementPct ?? 100)}</div>
+                        )}
                       </td>
                       <td className="num">{fmtPct(l.linePct, 0)}</td>
                       <td className="num">{fmtPct(l.rolPct, 1)}</td>

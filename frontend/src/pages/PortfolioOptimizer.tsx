@@ -281,6 +281,8 @@ export function PortfolioOptimizer({
   const [retroCostOfCapital, setRetroCostOfCapital] = useState(10);
   const [buyAggXl, setBuyAggXl] = useState(true);
   const [buyCatXl, setBuyCatXl] = useState(true);
+  const [catXlReinstatements, setCatXlReinstatements] = useState(1);
+  const [catXlReinstatementPct, setCatXlReinstatementPct] = useState(100);
   const [retroAsOf, setRetroAsOf] = useState('');
   const [retroCurves, setRetroCurves] = useState<RetroMarketCurves>(DEFAULT_RETRO_CURVES);
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
@@ -461,6 +463,8 @@ export function PortfolioOptimizer({
       suggestRetroFromMarket: useRetro,
       includeRetroAggXl: buyAggXl,
       includeRetroCatXl: buyCatXl,
+      catXlReinstatements,
+      catXlReinstatementPct,
       retroMarketCurves: useRetro
         ? [
             { structure: 'AGGREGATE' as const, points: curves.aggregate },
@@ -494,6 +498,8 @@ export function PortfolioOptimizer({
       suggestRetro,
       buyAggXl,
       buyCatXl,
+      catXlReinstatements,
+      catXlReinstatementPct,
       retroCurves,
       minRetroPremium,
       maxRetroPremium,
@@ -586,6 +592,12 @@ export function PortfolioOptimizer({
           limitM: l.limitM,
           linePct: l.linePct,
           rolPct: l.rolPct,
+          ...(l.structure === 'OCCURRENCE'
+            ? {
+                reinstatements: l.reinstatements ?? catXlReinstatements,
+                reinstatementPct: l.reinstatementPct ?? catXlReinstatementPct,
+              }
+            : {}),
         })),
         status,
         asOfDate: retroAsOf.trim() || null,
@@ -1088,6 +1100,48 @@ export function PortfolioOptimizer({
                         <input type="checkbox" checked={buyCatXl} onChange={(e) => setBuyCatXl(e.target.checked)} />
                         Catastrophe XL
                       </label>
+                      {buyCatXl && (
+                        <>
+                          <label
+                            style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                            title="How many times the occurrence limit can be paid again. One means at most two limits in a year. Zero means one limit for the year."
+                          >
+                            Reinstatements
+                            <input
+                              type="number"
+                              aria-label="Cat XL reinstatements"
+                              min={0}
+                              max={20}
+                              step={1}
+                              value={catXlReinstatements}
+                              onChange={(e) => {
+                                const next = e.target.value === '' ? 1 : Number(e.target.value);
+                                setCatXlReinstatements(Number.isFinite(next) ? Math.min(20, Math.max(0, next)) : 1);
+                              }}
+                              style={{ width: 52, marginLeft: 4 }}
+                            />
+                          </label>
+                          <label
+                            style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                            title="Additional premium as a percent of the original premium, charged pro rata on the limit that is reinstated."
+                          >
+                            Reinstatement %
+                            <input
+                              type="number"
+                              aria-label="Cat XL reinstatement percent"
+                              min={0}
+                              max={500}
+                              step={1}
+                              value={catXlReinstatementPct}
+                              onChange={(e) => {
+                                const next = e.target.value === '' ? 100 : Number(e.target.value);
+                                setCatXlReinstatementPct(Number.isFinite(next) ? Math.min(500, Math.max(0, next)) : 100);
+                              }}
+                              style={{ width: 58, marginLeft: 4 }}
+                            />
+                          </label>
+                        </>
+                      )}
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         Min spend $M
                         <input
