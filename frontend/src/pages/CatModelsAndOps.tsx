@@ -93,10 +93,13 @@ export function CatModelsAndOps({
               {programmes.length > 0 && onSelectProgramme && (
                 <select
                   value={selectedProgId}
-                  onChange={(e) => onSelectProgramme(e.target.value)}
+                  onChange={(e) => {
+                    if (e.target.value) onSelectProgramme(e.target.value);
+                  }}
                   aria-label="Target programme for cat model run"
                   style={{ maxWidth: 220 }}
                 >
+                  <option value="">Select a programme</option>
                   {programmes.map((p) => (
                     <option key={p.programmeId} value={p.programmeId}>
                       {p.cedentName} — {p.programmeName}
@@ -110,19 +113,19 @@ export function CatModelsAndOps({
                 <option value="KCC">KCC RiskInsight</option>
                 <option value="OASIS">Oasis LMF</option>
               </select>
-              <button className="btn" onClick={() => runModelMut.mutate()}>
+              <button className="btn" onClick={() => runModelMut.mutate()} disabled={!selectedProgId}>
                 Trigger API Run
               </button>
               <button className="btn btn-ghost" onClick={() => synthMut.mutate()}>
                 + Synthetic Freq-Sev
               </button>
               {onOpenStructure && (
-                <button className="btn btn-ghost" onClick={() => onOpenStructure(selectedProgId)}>
+                <button className="btn btn-ghost" onClick={() => onOpenStructure(selectedProgId)} disabled={!selectedProgId}>
                   Structure →
                 </button>
               )}
               {onOpenExposure && (
-                <button className="btn btn-ghost" onClick={() => onOpenExposure(selectedProgId)}>
+                <button className="btn btn-ghost" onClick={() => onOpenExposure(selectedProgId)} disabled={!selectedProgId}>
                   Exposure &amp; Map →
                 </button>
               )}

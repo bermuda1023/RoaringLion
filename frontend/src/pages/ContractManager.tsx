@@ -240,7 +240,7 @@ export function ContractManager({
     const rows = contractsQ.data;
     if (!rows || rows.length === 0) return;
     if (activeId !== null && !rows.some((c) => c.programmeId === activeId)) {
-      setActiveId(rows[0].programmeId);
+      setActiveId(null);
     }
     const cachedProgs = qc.getQueryData<unknown[]>(['programmes']);
     if (Array.isArray(cachedProgs) && cachedProgs.length !== rows.length) {

@@ -8,7 +8,7 @@ import {
   BOOK_SELECTION_KEY,
   FUND_SELECTION_KEY,
   LAST_PAGE_KEY,
-  programmeIdFromServer,
+  openProgrammeId,
 } from './utils/browserSelection';
 
 const selectionKeys = [ACCOUNT_SELECTION_KEY, BOOK_SELECTION_KEY, FUND_SELECTION_KEY, LAST_PAGE_KEY];
@@ -56,12 +56,13 @@ function jsonResponse(body: unknown): Response {
   });
 }
 
-describe('programmeIdFromServer', () => {
-  it('uses the API row when the session id is gone', () => {
+describe('openProgrammeId', () => {
+  it('stays empty until a click, and does not fall back to the first row', () => {
     const rows = [{ programmeId: 'prog-api-default' }, { programmeId: 'prog-other' }];
-    expect(programmeIdFromServer(rows, 'prog-deleted')).toBe('prog-api-default');
-    expect(programmeIdFromServer(rows, 'prog-other')).toBe('prog-other');
-    expect(programmeIdFromServer([], 'prog-other')).toBe('');
+    expect(openProgrammeId(rows, null)).toBe('');
+    expect(openProgrammeId(rows, 'prog-deleted')).toBe('');
+    expect(openProgrammeId(rows, 'prog-other')).toBe('prog-other');
+    expect(openProgrammeId([], 'prog-other')).toBe('');
   });
 });
 
@@ -152,23 +153,19 @@ describe('opening the app', () => {
     };
     const { unmount } = renderApp();
 
-    const linked = (await screen.findByLabelText('Linked programmes')) as HTMLSelectElement;
-    await waitFor(() => expect(linked.value).toBe('prog-api-default'));
-    expect(linked.value).not.toBe(rememberedId);
-    expect(linked.value).not.toBe('prog-farmers-us-27');
-    expect(screen.getAllByText('Harbour Mutual').length).toBeGreaterThan(0);
-    expect(screen.queryByText('Remembered Account')).toBeNull();
-    expect(screen.queryByText('Farmers Group')).toBeNull();
+    expect(await screen.findByTestId('programme-chooser')).toBeTruthy();
+    expect(screen.queryByLabelText('Linked programmes')).toBeNull();
+    expect(screen.queryByText(/Programme/)).toBeTruthy();
 
-    await screen.findByRole('option', { name: /Remembered Account/ });
-    fireEvent.change(linked, { target: { value: rememberedId } });
+    fireEvent.click(await screen.findByRole('button', { name: /Remembered Account/ }));
+    const linked = (await screen.findByLabelText('Linked programmes')) as HTMLSelectElement;
     await waitFor(() => expect(linked.value).toBe(rememberedId));
+    expect(screen.queryByTestId('programme-chooser')).toBeNull();
 
     unmount();
     renderApp();
-    const reopened = (await screen.findByLabelText('Linked programmes')) as HTMLSelectElement;
-    await waitFor(() => expect(reopened.value).toBe('prog-api-default'));
-    expect(reopened.value).not.toBe(rememberedId);
+    expect(await screen.findByTestId('programme-chooser')).toBeTruthy();
+    expect(screen.queryByLabelText('Linked programmes')).toBeNull();
 
     for (const key of selectionKeys) {
       expect(storageReads).not.toContain(key);
