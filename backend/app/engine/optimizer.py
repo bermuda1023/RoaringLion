@@ -47,6 +47,7 @@ STACK_RETURN_PERIODS = [2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0, 
 OptimizerMode = Literal["CURRENT", "FORWARD_PLANNING"]
 OptimizerObjective = Literal[
     "MAX_EXPECTED_PROFIT",
+    "MAX_RETURN_ON_COLLATERAL",
     "MAX_RETURN_ON_TVAR_250",
     "MAX_RETURN_ON_TVAR_100",
     "MAX_RETURN_ON_TVAR_1000",
@@ -473,6 +474,7 @@ class OptimizerBaselineResponse(CamelModel):
     expected_loss_m: float
     expected_profit_m: float
     mean_roc_pct: float
+    return_on_collateral_pct: float = 0.0
     el_capital_ratio: float
     var_by_rp: dict[str, float] = {}
     tvar_by_rp: dict[str, float] = {}
@@ -547,6 +549,8 @@ class OptimizerResponse(CamelModel):
     after_return_to_tvar_1000: float = 0.0
     before_mean_roc_pct: float
     after_mean_roc_pct: float
+    before_return_on_collateral_pct: float = 0.0
+    after_return_on_collateral_pct: float = 0.0
     fund_capital_m: float = 0.0
     before_deployed_capital_m: float = 0.0
     after_deployed_capital_m: float = 0.0
@@ -571,6 +575,7 @@ class PortfolioMetricsSnapshot(CamelModel):
     expected_profit_m: float
     mean_roc_pct: float
     deployed_collateral_m: float
+    return_on_collateral_pct: float = 0.0
     fund_capital_m: float = 0.0
     capital_utilization_pct: float = 0.0
     capital_headroom_m: float = 0.0
@@ -1258,6 +1263,18 @@ def list_optimizable_layers(
     return out
 
 
+def return_on_collateral_pct(profit_m: float, collateral_m: float) -> float:
+    """Expected underwriting profit as a percent of trust collateral.
+
+    Trust collateral is the cash posted for the line: max(0, limit − premium) on an
+    assumed deal, or the premium paid on a hedge. This is not return on fund capital,
+    which spreads (profit + a 3% yield on the whole fund) over Fund Capital.
+    """
+    if collateral_m <= 1e-6:
+        return 0.0
+    return (profit_m / collateral_m) * 100.0
+
+
 def _item_capital_1x(it: dict[str, Any]) -> float:
     """Per-100%-share deployed capital needed for an optimizer item: max(0, limit - premium) for assumed, max(0, premium) for hedges."""
     if "capital_1x" in it:
@@ -1693,6 +1710,7 @@ def _compute_portfolio_snapshot(
     yield_m = total_capital * 0.03
     mean_roc = ((profit_m + yield_m) / total_capital) * 100.0
     deployed = float(sum(weights[i] * _item_capital_1x(items[i]) for i in range(m)))
+    roc_on_collateral = return_on_collateral_pct(profit_m, deployed)
     cap_util_pct = (deployed / total_capital) * 100.0 if total_capital > 0 else 0.0
     cap_headroom = total_capital - deployed
     cap_exceeded = deployed > total_capital + 1e-6
@@ -1720,6 +1738,7 @@ def _compute_portfolio_snapshot(
         expected_profit_m=profit_r,
         mean_roc_pct=round(mean_roc, 2),
         deployed_collateral_m=round(deployed, 2),
+        return_on_collateral_pct=round(roc_on_collateral, 2),
         fund_capital_m=round(total_capital, 2),
         capital_utilization_pct=round(cap_util_pct, 2),
         capital_headroom_m=round(cap_headroom, 2),
@@ -2671,6 +2690,157 @@ def _solve_handle(
     return solver_name, status_str, opt_w, diags
 
 
+def _solve_max_return_on_collateral(
+    *,
+    req: OptimizerRequest,
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    tail_mat: np.ndarray,
+    w_mat_buf: np.ndarray | None = None,
+) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
+    """Maximize expected underwriting profit / trust collateral.
+
+    Trust collateral is linear in the line: max(0, limit − premium) for an assumed
+    deal (cash held in the trust) and the premium paid for a hedge. Dinkelbach's
+    method solves the fractional program with linear subproblems, then polishes to
+    the largest-profit portfolio that still holds the optimal ratio.
+    """
+    base_req = req.model_copy(update={"objective": "MAX_EXPECTED_PROFIT"})
+    handle = _build_highs_model(req=base_req, items=items, mat=mat, tail_mat=tail_mat)
+    h = handle.highs
+    m = handle.m
+    profit = handle.profit_1x
+    capital = np.array([_item_capital_1x(it) for it in items], dtype=np.float64)
+    solver_name = "HiGHS MILP (Collateral)" if handle.use_milp else "HiGHS LP (Collateral)"
+
+    h.run()
+    status_str = h.modelStatusToString(h.getModelStatus())
+    sol = h.getSolution()
+    if status_str not in ("Optimal", "Feasible") or len(sol.col_value) < m:
+        diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
+        return solver_name, status_str, handle.cur_w, diags
+
+    w0 = np.array(sol.col_value[:m], dtype=np.float64)
+    if not np.all(np.isfinite(w0)):
+        diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
+        return solver_name, status_str, handle.cur_w, diags
+
+    if any(rc.metric in ("VAR", "TVAR") for rc in (handle.roc_constraints or [])):
+        status_str, sol, w0, _ = _enforce_roc_cutting_planes(
+            handle, mat=mat, status_str=status_str, sol=sol, opt_w=w0, max_iters=12
+        )
+        if status_str not in ("Optimal", "Feasible"):
+            diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
+            return solver_name, status_str, handle.cur_w, diags
+
+    best_w = w0.copy()
+    best_sol = sol
+    best_status = status_str
+    profit0 = float(np.dot(best_w, profit))
+    collateral0 = float(np.dot(best_w, capital))
+    if profit0 <= 1e-6 or collateral0 <= 1e-6:
+        diags = _extract_diagnostics(handle, mat=mat, opt_w=best_w, sol=best_sol, w_mat_buf=w_mat_buf)
+        return solver_name, best_status, best_w, diags
+
+    lam = profit0 / collateral0
+    best_ratio = lam
+    best_profit = profit0
+
+    for _ in range(8):
+        for i in range(m):
+            h.changeColCost(i, -(float(profit[i]) - lam * float(capital[i])))
+        h.run()
+        st = h.modelStatusToString(h.getModelStatus())
+        if st not in ("Optimal", "Feasible"):
+            break
+        cur_sol = h.getSolution()
+        if len(cur_sol.col_value) < m:
+            break
+        w_k = np.array(cur_sol.col_value[:m], dtype=np.float64)
+        if not np.all(np.isfinite(w_k)):
+            break
+        prof_k = float(np.dot(w_k, profit))
+        col_k = float(np.dot(w_k, capital))
+        if prof_k <= 1e-6 or col_k <= 1e-6:
+            break
+        if prof_k - lam * col_k <= 1e-5:
+            break
+        next_lam = prof_k / col_k
+        improved = next_lam > best_ratio + 1e-6 or (abs(next_lam - best_ratio) <= 1e-6 and prof_k > best_profit)
+        if improved:
+            best_w = w_k.copy()
+            best_sol = cur_sol
+            best_status = st
+            best_ratio = next_lam
+            best_profit = prof_k
+        if next_lam <= lam + 1e-6:
+            break
+        lam = next_lam
+
+    for i in range(m):
+        h.changeColCost(i, -float(profit[i]))
+    ratio_lb = max(0.0, best_ratio - 1e-4)
+    polish_vals = [float(profit[i]) - ratio_lb * float(capital[i]) for i in range(m)]
+    h.addRow(0.0, highspy.kHighsInf, m, list(range(m)), polish_vals)
+    h.run()
+    pol_status = h.modelStatusToString(h.getModelStatus())
+    if pol_status in ("Optimal", "Feasible"):
+        pol_sol = h.getSolution()
+        if len(pol_sol.col_value) >= m:
+            w_pol = np.array(pol_sol.col_value[:m], dtype=np.float64)
+            if np.all(np.isfinite(w_pol)):
+                pol_prof = float(np.dot(w_pol, profit))
+                pol_col = float(np.dot(w_pol, capital))
+                pol_ratio = (pol_prof / pol_col) if pol_col > 1e-6 else 0.0
+                if pol_prof > 1e-6 and pol_ratio >= best_ratio - 5e-4 and pol_prof >= best_profit - 1e-4:
+                    best_w = w_pol
+                    best_sol = pol_sol
+                    best_status = pol_status
+
+    if any(rc.metric in ("VAR", "TVAR") for rc in (handle.roc_constraints or [])):
+        best_status, best_sol, best_w, _ = _enforce_roc_cutting_planes(
+            handle, mat=mat, status_str=best_status, sol=best_sol, opt_w=best_w, max_iters=12
+        )
+
+    diags = _extract_diagnostics(handle, mat=mat, opt_w=best_w, sol=best_sol, w_mat_buf=w_mat_buf)
+    del handle, h
+    return solver_name, best_status, best_w, diags
+
+
+def _solve_max_return_on_collateral_enriched(
+    *,
+    req: OptimizerRequest,
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    tail_idx: np.ndarray,
+    w_mat_buf: np.ndarray | None = None,
+) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic], np.ndarray]:
+    """Collateral-return solve, re-cutting the tail if the reduced scenarios understate TVaR caps."""
+    cur_idx = tail_idx
+    solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
+        req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx], w_mat_buf=w_mat_buf
+    )
+    if status_str in ("Optimal", "Feasible"):
+        for _ in range(2):
+            w_mat = _weighted_mat(mat, opt_w, w_mat_buf)
+            multi = rle.euler_cotvar_multi(w_mat, [100.0, 250.0])
+            if (
+                float(multi[0][1]) <= req.max_tvar_100_m * 1.015 + 0.25
+                and float(multi[1][1]) <= req.max_tvar_250_m * 1.015 + 0.25
+            ):
+                break
+            missing = _missing_tail_trials(mat, cur_idx, opt_w, top_k=1200)
+            if len(missing) == 0:
+                break
+            cur_idx = np.unique(np.concatenate([cur_idx, missing]))
+            solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
+                req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx], w_mat_buf=w_mat_buf
+            )
+            if status_str not in ("Optimal", "Feasible"):
+                break
+    return solver_name, status_str, opt_w, diags, cur_idx
+
+
 def _solve_max_return_on_tvar(
     *,
     req: OptimizerRequest,
@@ -2909,6 +3079,17 @@ def _solve_core(
     w_mat_buf: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
     """Run one HiGHS LP/MILP solve over pre-built vectors and return (solver, status, opt_w, diagnostics)."""
+    if req.objective == "MAX_RETURN_ON_COLLATERAL":
+        if tail_idx is None:
+            solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
+                req=req, items=items, mat=mat, tail_mat=tail_mat, w_mat_buf=w_mat_buf
+            )
+            return solver_name, status_str, opt_w, diags
+        solver_name, status_str, opt_w, diags, _ = _solve_max_return_on_collateral_enriched(
+            req=req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
+        )
+        return solver_name, status_str, opt_w, diags
+
     if req.objective in RATIO_OBJECTIVE_RP:
         rp = RATIO_OBJECTIVE_RP[req.objective]
         if tail_idx is not None:
@@ -3102,6 +3283,8 @@ def solve_portfolio_optimization(
         after_return_to_tvar_1000=_safe_ratio(opt_profit_r, opt_tvar_1000_r),
         before_mean_roc_pct=round(base_roc, 2),
         after_mean_roc_pct=round(opt_roc, 2),
+        before_return_on_collateral_pct=round(return_on_collateral_pct(base_profit, base_deployed), 2),
+        after_return_on_collateral_pct=round(return_on_collateral_pct(opt_profit, opt_deployed), 2),
         fund_capital_m=round(req.total_capital, 2),
         before_deployed_capital_m=round(base_deployed, 2),
         after_deployed_capital_m=round(opt_deployed, 2),
@@ -3678,9 +3861,11 @@ def explore_efficient_frontier(
     # - For a MAX_RETURN_ON_TVAR_* objective, enforce ALL configured constraints (including max_tvar_100_m
     #   and max_tvar_250_m) and include that exact fractional LP/MILP portfolio directly on the frontier.
     # - Otherwise, probe the sweep's TVaR-250 knee so the peak Return/TVaR-250 point is represented on the curve.
+    is_collateral_obj = req.objective == "MAX_RETURN_ON_COLLATERAL"
     is_ratio_obj = req.objective in RATIO_OBJECTIVE_RP
+    preserve_exact = is_ratio_obj or is_collateral_obj
     peak_rp = RATIO_OBJECTIVE_RP.get(req.objective, 250.0)
-    if is_ratio_obj:
+    if is_ratio_obj or is_collateral_obj:
         peak_req = layer_req
     else:
         peak_req = layer_req.model_copy(
@@ -3690,16 +3875,21 @@ def explore_efficient_frontier(
                 "max_tvar_250_m": max(hi_cap, req.max_tvar_250_m),
             }
         )
-    # Release the sweep handle before building the fractional HiGHS model so only one model sits in RAM at once
+    # Release the sweep handle before building the next HiGHS model so only one model sits in RAM at once
     del handle
-    pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_tvar_enriched(
-        req=peak_req,
-        items=items,
-        mat=mat,
-        tail_idx=tail_idx,
-        horizon_rp=peak_rp,
-        w_mat_buf=w_mat_buf,
-    )
+    if is_collateral_obj:
+        pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_collateral_enriched(
+            req=peak_req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
+        )
+    else:
+        pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_tvar_enriched(
+            req=peak_req,
+            items=items,
+            mat=mat,
+            tail_idx=tail_idx,
+            horizon_rp=peak_rp,
+            w_mat_buf=w_mat_buf,
+        )
     if len(tail_idx) != tail_mat.shape[1]:
         tail_mat = mat[:, tail_idx]
     handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
@@ -3714,7 +3904,7 @@ def explore_efficient_frontier(
             dists = np.abs(tvar_grid - pk_tvar_250)
             dists[budget_idx] = float("inf")
             pk_slot = int(np.argmin(dists))
-            if is_ratio_obj:
+            if preserve_exact:
                 # Preserve the exact fractional LP/MILP portfolio (critical for TVaR-100 / TVaR-1000
                 # and tight TVaR caps where the optimal portfolio may differ from a TVaR-250-only sweep).
                 exact_ratio_slot = pk_slot
@@ -3914,7 +4104,13 @@ def explore_efficient_frontier(
     ]
     rec_pool = within_caps if within_caps else feasible
 
-    if req.objective == "MAX_RETURN_ON_TVAR_250":
+    if req.objective == "MAX_RETURN_ON_COLLATERAL":
+        rec_idx = (
+            exact_ratio_final_idx
+            if exact_ratio_final_idx is not None
+            else (_pick_peak_index(rec_pool, "return_on_collateral_pct") if rec_pool else 0)
+        )
+    elif req.objective == "MAX_RETURN_ON_TVAR_250":
         rec_idx = _pick_peak_index(rec_pool, "return_to_tvar_250") if rec_pool else (exact_ratio_final_idx or peak_250_idx)
     elif req.objective == "MAX_RETURN_ON_TVAR_100":
         rec_idx = _pick_peak_index(rec_pool, "return_to_tvar_100") if rec_pool else (exact_ratio_final_idx or peak_100_idx)
@@ -4060,6 +4256,7 @@ def compute_optimizer_baseline(
     )
     expected_loss_m = float(np.mean(port_loss)) if n_trials > 0 else 0.0
     mean_roc_pct = ((expected_profit_m + yield_m) / total_cap) * 100.0
+    roc_on_collateral = return_on_collateral_pct(expected_profit_m, deployed_capital_m_val)
     el_cap_ratio = max(0.0, expected_loss_m) / total_cap
     retro_spend_pct = (hedge_prem_m / gross_prem_m) * 100.0 if gross_prem_m > 1e-9 else 0.0
 
@@ -4324,6 +4521,7 @@ def compute_optimizer_baseline(
         expected_loss_m=round(expected_loss_m, 4),
         expected_profit_m=round(expected_profit_m, 4),
         mean_roc_pct=round(mean_roc_pct, 2),
+        return_on_collateral_pct=round(roc_on_collateral, 2),
         el_capital_ratio=round(el_cap_ratio, 4),
         var_by_rp=var_by_rp,
         tvar_by_rp=tvar_by_rp,

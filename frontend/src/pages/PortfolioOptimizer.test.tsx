@@ -717,12 +717,14 @@ describe('PortfolioOptimizer deal status selection', () => {
 
   it('offers return objectives and treats the 1-in-100 and 1-in-250 tail limits as constraints', async () => {
     await openConfig();
-    const objective = screen.getByLabelText(/Primary Objective/) as HTMLSelectElement;
+    const objective = screen.getByLabelText(/Primary objective/) as HTMLSelectElement;
     expect([...objective.options].map((option) => option.text)).toEqual([
       'Max expected return',
       'Best return per unit of tail',
+      'Return on trust collateral',
     ]);
     expect(screen.queryByRole('option', { name: 'Min 1-in-250 TVaR' })).toBeNull();
+    expect(screen.queryByRole('option', { name: /λ × 1-in-250 TVaR/ })).toBeNull();
     expect(screen.queryByText(/Target 1-in-250 TVaR/)).toBeNull();
     expect(screen.queryByText(/Max 1-in-100 TVaR/)).toBeNull();
 
@@ -739,7 +741,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.getByLabelText('Max 1-in-100 TVaR $M')).toBeTruthy();
     expect(screen.getByLabelText('Max 1-in-250 TVaR $M')).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText(/Primary Objective/), { target: { value: 'TAIL' } });
+    fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'TAIL' } });
     fireEvent.change(screen.getByLabelText('Tail return period'), { target: { value: '100' } });
     const at100 = (await runAndGetPayload()) as ExplorePayload;
     expect(at100.objective).toBe('MAX_RETURN_ON_TVAR_100');
@@ -747,7 +749,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     const at1000 = (await runAndGetPayload()) as ExplorePayload;
     expect(at1000.objective).toBe('MAX_RETURN_ON_TVAR_1000');
 
-    fireEvent.change(screen.getByLabelText(/Primary Objective/), { target: { value: 'RETURN' } });
+    fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'RETURN' } });
     const periodSelect = screen.getByLabelText('TVaR return period 2') as HTMLSelectElement;
     expect(periodSelect.value).toBe('250');
     fireEvent.click(within(periodSelect.closest('div') as HTMLElement).getByRole('button', { name: 'Remove' }));
@@ -1064,12 +1066,20 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
     // Choose best return per unit of tail. The default return period is 1-in-250.
     fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
-    fireEvent.change(screen.getByLabelText(/Primary Objective/), {
+    fireEvent.change(screen.getByLabelText(/Primary objective/), {
       target: { value: 'TAIL' },
     });
-    expect(screen.getByText(/fractional LP\/MILP/)).toBeTruthy();
+    expect(screen.getByTestId('objective-definition').textContent).toMatch(/1-in-250/);
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_TVAR_250'));
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    const objectiveSelect = screen.getByLabelText(/Primary objective/) as HTMLSelectElement;
+    expect(Array.from(objectiveSelect.options).map((o) => o.value)).toEqual(['RETURN', 'TAIL', 'COLLATERAL']);
+    fireEvent.change(objectiveSelect, { target: { value: 'COLLATERAL' } });
+    expect(screen.getByTestId('objective-definition').textContent).toMatch(/trust collateral/);
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_COLLATERAL'));
   });
 });
 

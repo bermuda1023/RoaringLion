@@ -64,6 +64,7 @@ import {
   type FrontierPreset,
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
+import { objectiveDefinition, returnOnCollateralPct } from '../utils/optimizerObjectives';
 import { DEFAULT_RETRO_CURVES, fetchRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
 import {
   FrontierRetroStackPanel,
@@ -112,13 +113,14 @@ type PortfolioPolicyState = {
   maxAttachmentM: number | null;
 };
 
-type WorkbenchObjective = 'RETURN' | 'TAIL';
+type WorkbenchObjective = 'RETURN' | 'TAIL' | 'COLLATERAL';
 const TAIL_RETURN_PERIODS = [100, 250, 1000] as const;
 type TailReturnPeriod = (typeof TAIL_RETURN_PERIODS)[number];
 const UNCONSTRAINED_TVAR_M = 1_000_000;
 
 function wireObjective(kind: WorkbenchObjective, period: TailReturnPeriod): OptimizerObjective {
   if (kind === 'RETURN') return 'MAX_EXPECTED_PROFIT';
+  if (kind === 'COLLATERAL') return 'MAX_RETURN_ON_COLLATERAL';
   if (period === 100) return 'MAX_RETURN_ON_TVAR_100';
   if (period === 1000) return 'MAX_RETURN_ON_TVAR_1000';
   return 'MAX_RETURN_ON_TVAR_250';
@@ -898,17 +900,22 @@ export function PortfolioOptimizer({
                 <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 10 }}>
                   Objectives & Solver Settings
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
-                  <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Primary Objective
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+                  <label style={{ fontSize: 11, color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
+                    Primary objective
                     <select
+                      aria-label="Primary objective"
                       value={objectiveKind}
                       onChange={(e) => setObjectiveKind(e.target.value as WorkbenchObjective)}
                       style={{ width: '100%', marginTop: 4 }}
                     >
                       <option value="RETURN">Max expected return</option>
                       <option value="TAIL">Best return per unit of tail</option>
+                      <option value="COLLATERAL">Return on trust collateral</option>
                     </select>
+                    <span className="objective-definition" data-testid="objective-definition">
+                      {objectiveDefinition(objective)}
+                    </span>
                   </label>
                   {objectiveKind === 'TAIL' && (
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -976,9 +983,9 @@ export function PortfolioOptimizer({
                     title="Auto-calculated read-only: Σ max(0, (Limit − Deposit Premium) × Line) for assumed layers + Σ Hedge Premium × Line for hedge positions. Solver enforces Deployed Capital ≤ Fund Capital."
                   >
                     <div className="capital-readonly-label">
-                      Deployed Capital (Auto)
+                      Trust collateral
                       <span className={`capital-util-pill${currentCapitalExceeded ? ' exceeded' : ''}`}>
-                        {fmtPct(capitalUtilPct, 1)}
+                        {fmtPct(capitalUtilPct, 1)} of fund
                       </span>
                     </div>
                     <div className="capital-readonly-val">
@@ -989,12 +996,24 @@ export function PortfolioOptimizer({
                           : `${fmtMoneyM(capitalHeadroomM, 1)} headroom`}
                       </span>
                     </div>
-                    <div className="capital-readonly-formula">Σ (Limit − Prem) × Line + Hedge Prem ≤ Fund Cap</div>
+                    <div className="capital-readonly-formula">
+                      Assumed trust: max(0, limit − premium) × line. Hedge: premium × line. Capped by Fund Capital.
+                    </div>
                     <div className="constraint-row-baseline" style={{ marginTop: 6 }}>
                       <ConstraintBaselineChip ev={baselineEvals.fund_capital} />
                       {baselineQ.data && (
                         <span className="deal-sub" style={{ alignSelf: 'center' }}>
-                          Mean ROC {fmtPct(baselineQ.data.meanRocPct, 1)} on current book
+                          Return on collateral{' '}
+                          {fmtPct(
+                            baselineQ.data.returnOnCollateralPct ??
+                              returnOnCollateralPct(
+                                baselineQ.data.expectedProfitM ?? 0,
+                                baselineQ.data.deployedCapitalM,
+                              ),
+                            1,
+                          )}
+                          {' · '}
+                          Return on fund {fmtPct(baselineQ.data.meanRocPct, 1)}
                         </span>
                       )}
                     </div>
@@ -1031,12 +1050,6 @@ export function PortfolioOptimizer({
                     Capital ({fmtPct(capitalUtilPct, 1)} utilization; over by{' '}
                     <b>{fmtMoneyM(Math.abs(capitalHeadroomM), 2)}</b>). The optimizer will scale down lines to stay
                     within Fund Capital unless layer min/locked bounds prevent it.
-                  </div>
-                )}
-
-                {objective.startsWith('MAX_RETURN_ON_TVAR_') && (
-                  <div className="deal-sub" style={{ marginTop: 8 }}>
-                    Targets the peak <b>Expected Return / TVaR</b> portfolio under all active constraints via fractional LP/MILP and selects it automatically on the frontier.
                   </div>
                 )}
 
@@ -1817,7 +1830,16 @@ export function PortfolioOptimizer({
                     <div className="kpi-val" style={{ color: 'var(--positive)' }}>
                       {fmtMoneyM(activePoint.metrics.expectedProfitM, 2)}
                     </div>
-                    <div className="kpi-sub">Mean ROC {fmtPct(activePoint.metrics.meanRocPct, 2)}</div>
+                    <div className="kpi-sub">
+                      On collateral{' '}
+                      {fmtPct(
+                        activePoint.metrics.returnOnCollateralPct ??
+                          returnOnCollateralPct(activePoint.metrics.expectedProfitM, activePoint.metrics.deployedCollateralM),
+                        2,
+                      )}
+                      {' · '}
+                      On fund {fmtPct(activePoint.metrics.meanRocPct, 2)}
+                    </div>
                   </div>
                   <div className="kpi">
                     <div className="kpi-label">1-in-250 TVaR</div>
@@ -2026,7 +2048,18 @@ export function PortfolioOptimizer({
                       <tbody>
                         {[
                           { label: 'Expected Return ($M)', a: data.initialPortfolio.expectedProfitM, b: activePoint.metrics.expectedProfitM, goodUp: true, fmt: 'money' as const },
-                          { label: 'Mean ROC (%)', a: data.initialPortfolio.meanRocPct, b: activePoint.metrics.meanRocPct, goodUp: true, fmt: 'pct' as const },
+                          { label: 'Return on fund capital (%)', a: data.initialPortfolio.meanRocPct, b: activePoint.metrics.meanRocPct, goodUp: true, fmt: 'pct' as const },
+                          {
+                            label: 'Return on trust collateral (%)',
+                            a:
+                              data.initialPortfolio.returnOnCollateralPct ??
+                              returnOnCollateralPct(data.initialPortfolio.expectedProfitM, data.initialPortfolio.deployedCollateralM),
+                            b:
+                              activePoint.metrics.returnOnCollateralPct ??
+                              returnOnCollateralPct(activePoint.metrics.expectedProfitM, activePoint.metrics.deployedCollateralM),
+                            goodUp: true,
+                            fmt: 'pct' as const,
+                          },
                           {
                             label: 'Return / TVaR 1-in-100',
                             a: getRatioValue(data.initialPortfolio, 'returnToTvar100'),
