@@ -35,7 +35,7 @@ COPY backend/app /app/backend/app
 COPY bench/results.json /app/bench/results.json
 
 RUN pip install --no-cache-dir /tmp/wheels/*.whl \
-    && pip install --no-cache-dir /app/backend \
+    && pip install --no-cache-dir "/app/backend[modal]" \
     && rm -rf /tmp/wheels
 
 ENV PYTHONPATH=/app/backend \
