@@ -1081,6 +1081,103 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_COLLATERAL'));
   });
+
+  it('peaks on return on trust collateral and highlights that percent, not Ret/TVaR 250', async () => {
+    renderWithMultiPointFrontier();
+    const layer = {
+      layerKey: 'prog-farmers::lyr',
+      programmeId: 'prog-farmers',
+      layerId: 'lyr',
+      cedentName: 'Farmers Group',
+      programmeName: 'Cat XL',
+      layerName: '1st Cat XL',
+      direction: 'ASSUMED',
+      status: 'BOUND',
+      regionPerils: ['US-FL-WS'],
+      currentShare: 0.5,
+      optimalShare: 0.75,
+      deltaShare: 0.25,
+      optimalLimitM: 15,
+      optimalPremiumM: 2.25,
+      optimalElM: 0.75,
+      optimalExpectedProfitM: 1.5,
+      coTvar100M: 5,
+      coTvar250M: 8,
+      coTvar250Pct: 30,
+      coVar250M: 7,
+      coVar250Pct: 30,
+    };
+    // Profit ÷ trust collateral. The 78.4% Ret/TVaR point is not the collateral peak,
+    // and the server's recommended index points at that Ret/TVaR point.
+    const point = (pointIndex: number, profit: number, collateral: number, retTvar250: number) => ({
+      pointIndex,
+      targetTvar250M: 50 + pointIndex,
+      status: 'Optimal',
+      solver: 'HiGHS LP',
+      metrics: {
+        ...METRICS,
+        expectedProfitM: profit,
+        deployedCollateralM: collateral,
+        returnToTvar250: retTvar250,
+        riskRewardRatio: retTvar250,
+      },
+      layers: [layer],
+      constraints: [],
+      returnPeriodContributions: [],
+    });
+    const collateralFrontier = {
+      mode: 'FORWARD_PLANNING',
+      granularity: 'LAYER',
+      view: 'ADJUSTED',
+      includedStatuses: defaultStatusesForMode('FORWARD_PLANNING'),
+      computeMs: 18,
+      initialPortfolio: { ...METRICS, expectedProfitM: 20, deployedCollateralM: 80 },
+      initialLayers: [layer],
+      recommendedIndex: 1,
+      frontier: [
+        point(0, 20, 80, 0.2),
+        point(1, 30, 200, 0.784),
+        point(2, 40, 400, 0.3),
+      ],
+    };
+    postMock.mockImplementation(async (url: string) =>
+      url.startsWith('/api/optimizer/baseline') ? (baselineResponse() as never) : (collateralFrontier as never),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'COLLATERAL' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
+
+    expect(await screen.findByText(/Point #1 \/ 3/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Ret\/TVaR 250/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /At Peak On collateral \(#1 · 25\.00%\)/ })).toBeTruthy();
+
+    const card = screen.getByTestId('expected-return-kpi');
+    expect(card.className).toContain('kpi-highlight');
+    expect(within(card).getByTestId('on-collateral-return').textContent).toMatch(/On collateral 25\.00%/);
+    expect(document.querySelectorAll('.kpi.kpi-highlight')).toHaveLength(1);
+
+    const tvarCard = screen.getByText('Ret / TVaR 250').closest('.kpi') as HTMLElement;
+    expect(tvarCard.classList.contains('kpi-highlight')).toBe(false);
+    expect(within(tvarCard).queryByText('Peak')).toBeNull();
+
+    fireEvent.change(screen.getByRole('slider', { name: 'Frontier point scrubber' }), { target: { value: '1' } });
+    expect(await screen.findByText(/Point #2 \/ 3/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Ret\/TVaR 250/ })).toBeNull();
+    const jump = screen.getByRole('button', { name: /Jump to Peak On collateral \(#1 · 25\.00%\)/ });
+    const viewingTvarPeak = screen.getByTestId('expected-return-kpi');
+    expect(viewingTvarPeak.className).toContain('kpi-highlight');
+    expect(within(viewingTvarPeak).getByTestId('on-collateral-return').textContent).toMatch(/On collateral 15\.00%/);
+    expect(within(viewingTvarPeak).queryByText('78.4%')).toBeNull();
+    const tvarWhileViewing = screen.getByText('Ret / TVaR 250').closest('.kpi') as HTMLElement;
+    expect(tvarWhileViewing.classList.contains('kpi-highlight')).toBe(false);
+    expect(within(tvarWhileViewing).getByText('78.4%')).toBeTruthy();
+
+    fireEvent.click(jump);
+    expect(await screen.findByText(/Point #1 \/ 3/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /At Peak On collateral \(#1 · 25\.00%\)/ })).toBeTruthy();
+  });
 });
 
 describe('PortfolioOptimizer capital, relative banding, 100% cap & single-cedent conflicts', () => {

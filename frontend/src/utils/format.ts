@@ -17,6 +17,21 @@ export function fmtInt(value: number | null | undefined): string {
   return Math.round(value).toLocaleString('en-US');
 }
 
+/** Optimizer capacity from `/api/health`, e.g. "8 cores · 16 GB". Missing values stay blank. */
+export function fmtOptimizerCompute(
+  cpuCores: number | null | undefined,
+  memoryGb: number | null | undefined,
+): string | null {
+  if (cpuCores == null || memoryGb == null || !Number.isFinite(cpuCores) || !Number.isFinite(memoryGb)) {
+    return null;
+  }
+  const cores = Math.round(cpuCores);
+  const memory = Math.round(memoryGb);
+  if (cores < 1 || memory < 1) return null;
+  const coreWord = cores === 1 ? 'core' : 'cores';
+  return `${fmtInt(cores)} ${coreWord} · ${fmtInt(memory)} GB`;
+}
+
 export function fmtMoneyM(
   value: number | null | undefined,
   decimals = 2,
