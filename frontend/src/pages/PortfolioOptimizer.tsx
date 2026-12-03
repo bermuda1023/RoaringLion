@@ -112,6 +112,18 @@ type PortfolioPolicyState = {
   maxAttachmentM: number | null;
 };
 
+type WorkbenchObjective = 'RETURN' | 'TAIL';
+const TAIL_RETURN_PERIODS = [100, 250, 1000] as const;
+type TailReturnPeriod = (typeof TAIL_RETURN_PERIODS)[number];
+const UNCONSTRAINED_TVAR_M = 1_000_000;
+
+function wireObjective(kind: WorkbenchObjective, period: TailReturnPeriod): OptimizerObjective {
+  if (kind === 'RETURN') return 'MAX_EXPECTED_PROFIT';
+  if (period === 100) return 'MAX_RETURN_ON_TVAR_100';
+  if (period === 1000) return 'MAX_RETURN_ON_TVAR_1000';
+  return 'MAX_RETURN_ON_TVAR_250';
+}
+
 const EMPTY_PORTFOLIO_POLICY: PortfolioPolicyState = {
   maxSingleLayerLimitM: null,
   maxSingleLayerCapitalPct: null,
@@ -132,6 +144,15 @@ function optionalPositive(v: number | null | undefined): number | null {
 
 function constraintKindIndex(constraints: DynamicConstraint[], idx: number, kind: DynamicConstraint['kind']): number {
   return constraints.slice(0, idx + 1).filter((c) => c.kind === kind).length - 1;
+}
+
+function isPortfolioTvarRow(c: DynamicConstraint): c is Extract<DynamicConstraint, { kind: 'TVAR' }> {
+  return c.kind === 'TVAR' && !c.regionPerilKey && (c.returnPeriod === 100 || c.returnPeriod === 250);
+}
+
+/** Index of this row in the tvarCaps array that is actually sent. Portfolio-wide 1-in-100 and 1-in-250 rows are not in that array. */
+function sentTvarCapIndex(constraints: DynamicConstraint[], idx: number): number {
+  return constraints.slice(0, idx + 1).filter((c) => c.kind === 'TVAR' && !isPortfolioTvarRow(c)).length - 1;
 }
 
 type SubTab = 'results' | 'config' | 'portfolio';
@@ -243,8 +264,9 @@ export function PortfolioOptimizer({
   // Core Optimization Config state
   const [mode, setMode] = useState<OptimizerMode>('FORWARD_PLANNING');
   const [view, setView] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
-  const [objective, setObjective] = useState<OptimizerObjective>('MAX_EXPECTED_PROFIT');
-  const [riskLambda, setRiskLambda] = useState(0.15);
+  const [objectiveKind, setObjectiveKind] = useState<WorkbenchObjective>('RETURN');
+  const [tailReturnPeriod, setTailReturnPeriod] = useState<TailReturnPeriod>(250);
+  const objective = wireObjective(objectiveKind, tailReturnPeriod);
   const [localCapital, setLocalCapital] = useState(450);
   const totalCapital = controlledCapital ?? localCapital;
   const setTotalCapital = (next: number) => {
@@ -252,8 +274,6 @@ export function PortfolioOptimizer({
     if (onChangeCapital) onChangeCapital(clean);
     else setLocalCapital(clean);
   };
-  const [maxTvar100, setMaxTvar100] = useState(95);
-  const [maxTvar250, setMaxTvar250] = useState(115);
   const [minLine, setMinLine] = useState(0.0);
   const [bandPct, setBandPct] = useState(25);
   const [suggestRetro, setSuggestRetro] = useState(false);
@@ -274,6 +294,8 @@ export function PortfolioOptimizer({
 
   // Dynamic constraints builder (Analyze Re-style Add/Remove Constraints)
   const [constraints, setConstraints] = useState<DynamicConstraint[]>([
+    { id: 'c-tvar-100', kind: 'TVAR', returnPeriod: 100, maxTvarM: 95, regionPerilKey: '' },
+    { id: 'c-tvar-250', kind: 'TVAR', returnPeriod: 250, maxTvarM: 115, regionPerilKey: '' },
     { id: 'c-fl', kind: 'RP_CAP', regionPerilKey: 'US-FL-WS', maxLimitM: 75 },
     { id: 'c-el', kind: 'EL_CAP', maxRatio: 0.35 },
   ]);
@@ -349,8 +371,18 @@ export function PortfolioOptimizer({
       .filter((c): c is Extract<DynamicConstraint, { kind: 'RP_CAP' }> => c.kind === 'RP_CAP')
       .map((c) => ({ regionPerilKey: c.regionPerilKey, maxLimitM: c.maxLimitM }));
 
-    const tvarCaps = constraints
-      .filter((c): c is Extract<DynamicConstraint, { kind: 'TVAR' }> => c.kind === 'TVAR')
+    const tvarRows = constraints.filter((c): c is Extract<DynamicConstraint, { kind: 'TVAR' }> => c.kind === 'TVAR');
+    const portfolioTvarCap = (period: number) => {
+      const caps = tvarRows
+        .filter((c) => c.returnPeriod === period && !c.regionPerilKey && Number.isFinite(c.maxTvarM) && c.maxTvarM > 0)
+        .map((c) => c.maxTvarM);
+      return caps.length > 0 ? Math.min(...caps) : UNCONSTRAINED_TVAR_M;
+    };
+    const maxTvar100 = portfolioTvarCap(100);
+    const maxTvar250 = portfolioTvarCap(250);
+    // Portfolio-wide 1-in-100 and 1-in-250 rows are the dedicated caps. Region rows and other return periods stay extra caps.
+    const tvarCaps = tvarRows
+      .filter((c) => Boolean(c.regionPerilKey) || (c.returnPeriod !== 100 && c.returnPeriod !== 250))
       .map((c) => ({
         returnPeriod: c.returnPeriod,
         maxTvarM: c.maxTvarM,
@@ -397,7 +429,7 @@ export function PortfolioOptimizer({
       includedStatuses: customStatuses,
       granularity: 'LAYER',
       objective,
-      riskAversionLambda: riskLambda,
+      riskAversionLambda: 0.15,
       view,
       totalCapital,
       maxDeployedCollateral: totalCapital,
@@ -452,11 +484,8 @@ export function PortfolioOptimizer({
       mode,
       customStatuses,
       objective,
-      riskLambda,
       view,
       totalCapital,
-      maxTvar100,
-      maxTvar250,
       minLine,
       constraints,
       layerBounds,
@@ -867,18 +896,31 @@ export function PortfolioOptimizer({
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Primary Objective
                     <select
-                      value={objective}
-                      onChange={(e) => setObjective(e.target.value as OptimizerObjective)}
+                      value={objectiveKind}
+                      onChange={(e) => setObjectiveKind(e.target.value as WorkbenchObjective)}
                       style={{ width: '100%', marginTop: 4 }}
                     >
-                      <option value="MAX_EXPECTED_PROFIT">Max Expected Return</option>
-                      <option value="MAX_RETURN_ON_TVAR_250">Peak Ret / TVaR 250</option>
-                      <option value="MAX_RETURN_ON_TVAR_100">Peak Ret / TVaR 100</option>
-                      <option value="MAX_RETURN_ON_TVAR_1000">Peak Ret / TVaR 1000</option>
-                      <option value="MAX_RISK_ADJUSTED_RETURN">Risk-Adjusted (E[R] − λ·TVaR)</option>
-                      <option value="MIN_TVAR_250">Min 1-in-250 TVaR</option>
+                      <option value="RETURN">Max expected return</option>
+                      <option value="TAIL">Best return per unit of tail</option>
                     </select>
                   </label>
+                  {objectiveKind === 'TAIL' && (
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Tail return period
+                      <select
+                        aria-label="Tail return period"
+                        value={tailReturnPeriod}
+                        onChange={(e) => setTailReturnPeriod(Number(e.target.value) as TailReturnPeriod)}
+                        style={{ width: '100%', marginTop: 4 }}
+                      >
+                        {TAIL_RETURN_PERIODS.map((period) => (
+                          <option key={period} value={period}>
+                            1-in-{period}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Horizon Mode
                     <select
@@ -952,30 +994,6 @@ export function PortfolioOptimizer({
                     </div>
                   </div>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Target 1-in-250 TVaR ($M)
-                    <input
-                      type="number"
-                      value={maxTvar250}
-                      onChange={(e) => setMaxTvar250(Number(e.target.value))}
-                      style={{ width: '100%', marginTop: 4 }}
-                    />
-                    <div className="constraint-row-baseline">
-                      <ConstraintBaselineChip ev={baselineEvals.max_tvar_250} compact />
-                    </div>
-                  </label>
-                  <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Max 1-in-100 TVaR ($M)
-                    <input
-                      type="number"
-                      value={maxTvar100}
-                      onChange={(e) => setMaxTvar100(Number(e.target.value))}
-                      style={{ width: '100%', marginTop: 4 }}
-                    />
-                    <div className="constraint-row-baseline">
-                      <ConstraintBaselineChip ev={baselineEvals.max_tvar_100} compact />
-                    </div>
-                  </label>
-                  <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Min Line Share % (MILP &gt; 0)
                     <input
                       type="number"
@@ -998,18 +1016,6 @@ export function PortfolioOptimizer({
                       style={{ width: '100%', marginTop: 6 }}
                     />
                   </label>
-                  {objective === 'MAX_RISK_ADJUSTED_RETURN' && (
-                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Risk Aversion λ
-                      <input
-                        type="number"
-                        step="0.05"
-                        value={riskLambda}
-                        onChange={(e) => setRiskLambda(Number(e.target.value))}
-                        style={{ width: '100%', marginTop: 4 }}
-                      />
-                    </label>
-                  )}
                 </div>
 
                 {currentCapitalExceeded && (
@@ -1328,7 +1334,7 @@ export function PortfolioOptimizer({
 
                 {constraints.length === 0 ? (
                   <div style={{ color: 'var(--text-faint)', fontSize: 12 }}>
-                    No extra constraints added (base collateral &amp; 1-in-100 / 1-in-250 TVaR still apply).
+                    No extra constraints. Deployed capital still has to stay within fund capital.
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1361,6 +1367,7 @@ export function PortfolioOptimizer({
                         {c.kind === 'TVAR' && (
                           <>
                             <select
+                              aria-label={`TVaR return period ${idx + 1}`}
                               value={c.returnPeriod}
                               onChange={(e) =>
                                 setConstraints((cs) =>
@@ -1393,6 +1400,7 @@ export function PortfolioOptimizer({
                               Max $M
                               <input
                                 type="number"
+                                aria-label={`Max 1-in-${c.returnPeriod} TVaR $M`}
                                 value={c.maxTvarM}
                                 onChange={(e) =>
                                   setConstraints((cs) =>
@@ -1528,8 +1536,13 @@ export function PortfolioOptimizer({
                         )}
 
                         <div className="constraint-row-baseline">
-                          {c.kind === 'TVAR' && (
-                            <ConstraintBaselineChip ev={baselineEvals[`tvar:${constraintKindIndex(constraints, idx, 'TVAR')}`]} />
+                          {c.kind === 'TVAR' && isPortfolioTvarRow(c) && (
+                            <ConstraintBaselineChip
+                              ev={baselineEvals[c.returnPeriod === 100 ? 'max_tvar_100' : 'max_tvar_250']}
+                            />
+                          )}
+                          {c.kind === 'TVAR' && !isPortfolioTvarRow(c) && (
+                            <ConstraintBaselineChip ev={baselineEvals[`tvar:${sentTvarCapIndex(constraints, idx)}`]} />
                           )}
                           {c.kind === 'RP_CAP' && (
                             <ConstraintBaselineChip
