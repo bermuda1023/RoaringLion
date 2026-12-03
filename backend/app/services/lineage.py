@@ -111,6 +111,46 @@ class LineageRegistry:
                 )
         return manifest
 
+    def save_manifest(self, manifest: RunManifest) -> RunManifest:
+        """Persist a pre-built RunManifest (e.g., returned by a remote worker)."""
+        self._mem_manifests[manifest.manifest_id] = manifest
+        if self.persist:
+            with get_session() as db:
+                db.merge(
+                    LineageManifestRecord(
+                        manifest_id=manifest.manifest_id,
+                        run_type=manifest.run_type,
+                        created_at=manifest.created_at,
+                        actor=manifest.actor,
+                        engine_version=manifest.engine_version,
+                        input_hashes_json=json.dumps(manifest.input_hashes),
+                        parameters_json=json.dumps(manifest.parameters, default=str),
+                        output_hash=manifest.output_hash,
+                        breadcrumb_json=json.dumps([b.model_dump() for b in manifest.breadcrumb]),
+                    )
+                )
+                for step in manifest.breadcrumb:
+                    db.add(
+                        LineageLinkRecord(
+                            source_id=manifest.manifest_id,
+                            target_id=step.entity_id,
+                            link_type=LinkType.DERIVED_FROM.value,
+                            created_at=manifest.created_at,
+                        )
+                    )
+                db.commit()
+        else:
+            for step in manifest.breadcrumb:
+                self._mem_links.append(
+                    LineageLink(
+                        source_id=manifest.manifest_id,
+                        target_id=step.entity_id,
+                        link_type=LinkType.DERIVED_FROM,
+                        created_at=manifest.created_at,
+                    )
+                )
+        return manifest
+
     def _to_manifest(self, rec: LineageManifestRecord) -> RunManifest:
         return RunManifest(
             manifest_id=rec.manifest_id,
