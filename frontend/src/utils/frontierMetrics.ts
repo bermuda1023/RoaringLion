@@ -1,4 +1,5 @@
 import type { FrontierExplorerPoint, PortfolioMetricsSnapshot } from '../components/OptimizerCharts';
+import type { OptimizerObjective } from '../types/contracts';
 import { fmtMoneyM, fmtNum, fmtPct } from './format';
 import { returnOnCollateralPct } from './optimizerObjectives';
 
@@ -16,7 +17,8 @@ export type YAxisKey =
   | 'returnToTvar1000'
   | 'returnToStdDev'
   | 'expectedProfitM'
-  | 'meanRocPct';
+  | 'meanRocPct'
+  | 'returnOnCollateralPct';
 
 export type RatioMetricKey =
   | 'returnToTvar100'
@@ -57,7 +59,8 @@ export const Y_AXIS_OPTIONS: readonly { key: YAxisKey; label: string; shortLabel
   { key: 'returnToTvar1000', label: 'Return / TVaR 1-in-1000 (%)', shortLabel: 'Ret / TVaR 1000' },
   { key: 'returnToStdDev', label: 'Return / Std Dev (×)', shortLabel: 'Ret / Std Dev' },
   { key: 'expectedProfitM', label: 'Expected Return ($M)', shortLabel: 'Expected Return ($M)' },
-  { key: 'meanRocPct', label: 'Mean ROC (%)', shortLabel: 'Mean ROC (%)' },
+  { key: 'meanRocPct', label: 'Mean return on capital (%)', shortLabel: 'Mean return on capital' },
+  { key: 'returnOnCollateralPct', label: 'Return on collateral (%)', shortLabel: 'Return on collateral' },
 ] as const;
 
 export const AXIS_LABELS: Record<XAxisKey | YAxisKey, string> = Object.fromEntries([
@@ -148,6 +151,8 @@ export function getAxisPlotValue(m: PortfolioMetricsSnapshot, key: XAxisKey | YA
       return getRatioValue(m, 'returnToTvar1000') * 100;
     case 'returnToStdDev':
       return getRatioValue(m, 'returnToStdDev');
+    case 'returnOnCollateralPct':
+      return collateralReturnPct(m);
     case 'stdDevM':
       return typeof m.stdDevM === 'number' && Number.isFinite(m.stdDevM) ? m.stdDevM : 0;
     default: {
@@ -202,6 +207,127 @@ export function findPeakReturnRiskPoint(
     return getRatioValue(b.metrics, ratioKey) - getRatioValue(a.metrics, ratioKey);
   });
   return nearPeak[0] ?? null;
+}
+
+function feasibleFrontier(frontier: FrontierExplorerPoint[]): FrontierExplorerPoint[] {
+  return frontier.filter((p) => p.status === 'Optimal' || p.status === 'Feasible');
+}
+
+/** Feasible point with the highest score. Near-ties break toward higher expected profit. */
+export function findPeakByScore(
+  frontier: FrontierExplorerPoint[],
+  score: (metrics: PortfolioMetricsSnapshot) => number,
+  tieTol = 1e-6,
+): FrontierExplorerPoint | null {
+  const feasible = feasibleFrontier(frontier);
+  if (!feasible.length) return null;
+  let maxScore = -Infinity;
+  for (const point of feasible) {
+    const value = score(point.metrics);
+    if (value > maxScore) maxScore = value;
+  }
+  const near = feasible.filter((point) => score(point.metrics) >= maxScore - tieTol);
+  near.sort((a, b) => {
+    if (b.metrics.expectedProfitM !== a.metrics.expectedProfitM) {
+      return b.metrics.expectedProfitM - a.metrics.expectedProfitM;
+    }
+    return score(b.metrics) - score(a.metrics);
+  });
+  return near[0] ?? null;
+}
+
+/**
+ * Feasible point that wins the objective the user selected.
+ * This is a display choice. It does not change the solver's recommended index.
+ */
+export function findObjectivePeak(
+  frontier: FrontierExplorerPoint[],
+  objective: OptimizerObjective,
+  riskAversionLambda = 0.15,
+): FrontierExplorerPoint | null {
+  switch (objective) {
+    case 'MAX_EXPECTED_PROFIT':
+      return findPeakByScore(frontier, (m) => m.expectedProfitM);
+    case 'MAX_RETURN_ON_COLLATERAL':
+      return findPeakReturnOnCollateralPoint(frontier);
+    case 'MAX_RETURN_ON_TVAR_100':
+      return findPeakReturnRiskPoint(frontier, 'returnToTvar100');
+    case 'MAX_RETURN_ON_TVAR_250':
+      return findPeakReturnRiskPoint(frontier, 'returnToTvar250');
+    case 'MAX_RETURN_ON_TVAR_1000':
+      return findPeakReturnRiskPoint(frontier, 'returnToTvar1000');
+    case 'MIN_TVAR_250':
+      return findPeakByScore(frontier, (m) => -m.tvar250M);
+    case 'MAX_RISK_ADJUSTED_RETURN':
+      return findPeakByScore(frontier, (m) => m.expectedProfitM - riskAversionLambda * m.tvar250M);
+  }
+}
+
+/** Chart axes that match the selected objective. The user can still switch them afterwards. */
+export function axesForObjective(objective: OptimizerObjective): { xKey: XAxisKey; yKey: YAxisKey } {
+  switch (objective) {
+    case 'MAX_EXPECTED_PROFIT':
+      return { xKey: 'tvar250M', yKey: 'expectedProfitM' };
+    case 'MAX_RETURN_ON_COLLATERAL':
+      // Trust collateral, not mean ROC. Mean ROC is return on fund capital.
+      return { xKey: 'deployedCollateralM', yKey: 'returnOnCollateralPct' };
+    case 'MAX_RETURN_ON_TVAR_100':
+      return { xKey: 'tvar100M', yKey: 'returnToTvar100' };
+    case 'MAX_RETURN_ON_TVAR_250':
+      return { xKey: 'tvar250M', yKey: 'returnToTvar250' };
+    case 'MAX_RETURN_ON_TVAR_1000':
+      return { xKey: 'tvar1000M', yKey: 'returnToTvar1000' };
+    case 'MIN_TVAR_250':
+    case 'MAX_RISK_ADJUSTED_RETURN':
+      return { xKey: 'tvar250M', yKey: 'expectedProfitM' };
+  }
+}
+
+/** Short name of the objective star, used on the chart legend and the jump button. */
+export function objectivePeakLabel(objective: OptimizerObjective): string {
+  switch (objective) {
+    case 'MAX_EXPECTED_PROFIT':
+      return 'Expected return';
+    case 'MAX_RETURN_ON_COLLATERAL':
+      return 'On collateral';
+    case 'MAX_RETURN_ON_TVAR_100':
+      return 'Ret/TVaR 100';
+    case 'MAX_RETURN_ON_TVAR_250':
+      return 'Ret/TVaR 250';
+    case 'MAX_RETURN_ON_TVAR_1000':
+      return 'Ret/TVaR 1000';
+    case 'MIN_TVAR_250':
+      return 'TVaR 250';
+    case 'MAX_RISK_ADJUSTED_RETURN':
+      return 'Risk-adjusted return';
+  }
+}
+
+export type ObjectiveHighlight =
+  | 'profit'
+  | 'collateral'
+  | 'returnToTvar100'
+  | 'returnToTvar250'
+  | 'returnToTvar1000'
+  | 'tvar';
+
+/** Which results card is the selected objective. */
+export function objectiveHighlight(objective: OptimizerObjective): ObjectiveHighlight {
+  switch (objective) {
+    case 'MAX_EXPECTED_PROFIT':
+    case 'MAX_RISK_ADJUSTED_RETURN':
+      return 'profit';
+    case 'MAX_RETURN_ON_COLLATERAL':
+      return 'collateral';
+    case 'MAX_RETURN_ON_TVAR_100':
+      return 'returnToTvar100';
+    case 'MAX_RETURN_ON_TVAR_250':
+      return 'returnToTvar250';
+    case 'MAX_RETURN_ON_TVAR_1000':
+      return 'returnToTvar1000';
+    case 'MIN_TVAR_250':
+      return 'tvar';
+  }
 }
 
 /**
@@ -263,7 +389,7 @@ export function formatAxisValue(key: XAxisKey | YAxisKey, plotValue: number): st
     return `${fmtPct(plotValue, 1)} (${fmtNum(plotValue / 100, 3)}×)`;
   }
   if (key === 'returnToStdDev') return `${fmtNum(plotValue, 2)}×`;
-  if (key === 'meanRocPct') return fmtPct(plotValue, 2);
+  if (key === 'meanRocPct' || key === 'returnOnCollateralPct') return fmtPct(plotValue, 2);
   return fmtMoneyM(plotValue, 2);
 }
 
@@ -274,7 +400,7 @@ export function formatAxisTick(key: XAxisKey | YAxisKey, plotValue: number): str
     return `${plotValue.toFixed(1)}%`;
   }
   if (key === 'returnToStdDev') return `${plotValue.toFixed(2)}×`;
-  if (key === 'meanRocPct') return `${plotValue.toFixed(1)}%`;
+  if (key === 'meanRocPct' || key === 'returnOnCollateralPct') return `${plotValue.toFixed(1)}%`;
   return fmtMoneyM(plotValue, 0);
 }
 

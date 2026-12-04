@@ -43,6 +43,13 @@ export interface CandidatesQuery {
   offset: number;
 }
 
+/** Unpaged catalog used by book-wide participation presets. Search and offset are ignored. */
+export function layersUrl(q: Omit<CandidatesQuery, 'search' | 'limit' | 'offset'>): string {
+  const qs = new URLSearchParams({ view: q.view, mode: q.mode });
+  for (const s of q.includedStatuses ?? []) qs.append('includedStatuses', s);
+  return `/api/optimizer/layers?${qs.toString()}`;
+}
+
 export function candidatesUrl(q: CandidatesQuery): string {
   const qs = new URLSearchParams({ view: q.view, mode: q.mode });
   for (const s of q.includedStatuses ?? []) qs.append('includedStatuses', s);

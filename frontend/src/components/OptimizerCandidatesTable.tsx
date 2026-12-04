@@ -1,14 +1,18 @@
+import { useMemo, useState } from 'react';
 import type { OptimizerCandidatesPage, OptimizerLayerCatalogItem } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtRatioPct } from '../utils/format';
+import { LABEL_SEP } from '../utils/nodeLabels';
 import {
   clampSharePct,
   computeLayerCapital1xM,
-  isHedgeDirection,
+  isInForceHedgeLayer,
   normalizeLayerBound,
   type RowConflictHighlight,
 } from '../utils/optimizerConstraints';
 import { isOffRiskStatus } from '../utils/optimizerStatuses';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { LayerStatusBadge } from './DealStatusBadge';
+import { SortableTh } from './SortableTh';
 
 export interface LayerBoundState {
   minPct: number;
@@ -29,24 +33,50 @@ export function defaultLayerBound(layer: OptimizerLayerCatalogItem): LayerBoundS
     maxPct,
     locked: false,
     excluded: false,
-    minLimitM: null,
-    maxLimitM: null,
-    minPremiumM: null,
-    maxPremiumM: null,
   };
 }
 
+/** Structure name before the terms, e.g. "SCS Occ XL" from "SCS Occ XL — 30m xs 35m". */
+export function shortLayerLabel(layer: Pick<OptimizerLayerCatalogItem, 'layerName' | 'layerStructure'>): string {
+  const raw = (layer.layerName || '').trim();
+  const head = raw.split(LABEL_SEP)[0]?.trim() || raw;
+  if (head) return head;
+  const named: Record<string, string> = {
+    OCCURRENCE: 'Occ XL',
+    AGGREGATE: 'Agg XL',
+    ILW: 'ILW',
+    QUOTA_SHARE: 'QS',
+  };
+  return (layer.layerStructure && named[layer.layerStructure]) || 'Layer';
+}
+
+function glanceMoney(value: number | null | undefined, digits: number): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return fmtMoneyM(value, digits);
+}
+
 /**
- * Rows the table lists for a page. The retro hedge candidate is a decision variable, not a deal, so a
- * deal search leaves it out.
+ * Rows the table lists. In-force hedges are pinned on every page. The retro hedge candidate is a
+ * decision variable, not a deal, so a deal search leaves it out.
  */
 export function listedLayers(page: OptimizerCandidatesPage | undefined): OptimizerLayerCatalogItem[] {
   if (!page) return [];
-  return [...page.layers, ...(page.retroCandidate && !page.search ? [page.retroCandidate] : [])];
+  const seen = new Set<string>();
+  const rows: OptimizerLayerCatalogItem[] = [];
+  for (const layer of [...(page.inForceHedgeLayers ?? []), ...page.layers]) {
+    if (seen.has(layer.layerKey) || layer.layerKey === 'cand-retro-ilw-fl') continue;
+    seen.add(layer.layerKey);
+    rows.push(layer);
+  }
+  if (page.retroCandidate && !page.search && !seen.has(page.retroCandidate.layerKey)) {
+    rows.push(page.retroCandidate);
+  }
+  return rows;
 }
 
 /** Longest search the candidates endpoint accepts. */
 const MAX_SEARCH_LENGTH = 120;
+const COLUMN_COUNT = 10;
 
 function emptyMessage(page: OptimizerCandidatesPage): string {
   if (page.matchedProgrammes > 0 && page.programmeIds.length === 0) {
@@ -73,6 +103,15 @@ interface OptimizerCandidatesTableProps {
   bounds: Record<string, LayerBoundState>;
   onBoundChange: (layerKey: string, next: LayerBoundState) => void;
   rowConflicts?: Record<string, RowConflictHighlight>;
+  /** When on, in-force hedges display locked at their current line and the inputs stay disabled. */
+  keepInForceHedges?: boolean;
+}
+
+interface ListedRow {
+  layer: OptimizerLayerCatalogItem;
+  bound: LayerBoundState;
+  held: boolean;
+  cap1x: number;
 }
 
 /** The deals in the portfolio, one page of programmes at a time, with each layer's participation bounds. */
@@ -90,12 +129,56 @@ export function OptimizerCandidatesTable({
   bounds,
   onBoundChange,
   rowConflicts = {},
+  keepInForceHedges = true,
 }: OptimizerCandidatesTableProps) {
-  const rows = listedLayers(page);
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const listed = listedLayers(page);
+  const viewRows = useMemo<ListedRow[]>(() => {
+    return listed.map((layer) => {
+      const held = keepInForceHedges && isInForceHedgeLayer(layer);
+      const cur = clampSharePct(layer.currentShare * 100);
+      const bound = held
+        ? { minPct: cur, maxPct: cur, locked: true, excluded: false }
+        : (bounds[layer.layerKey] ?? defaultLayerBound(layer));
+      return { layer, bound, held, cap1x: computeLayerCapital1xM(layer) };
+    });
+  }, [listed, bounds, keepInForceHedges]);
+  const rows = useMemo(
+    () =>
+      sortBy(viewRows, sort, (row, column) => {
+        const layer = row.layer;
+        switch (column) {
+          case 'layer':
+            return `${layer.cedentName} ${shortLayerLabel(layer)}`;
+          case 'limit':
+            return layer.limit1xM;
+          case 'xs':
+            return layer.attachment1xM ?? null;
+          case 'el':
+            return layer.el1xM;
+          case 'cap':
+            return row.cap1x;
+          case 'cur':
+            return layer.currentShare;
+          case 'min':
+            return row.bound.minPct;
+          case 'max':
+            return row.bound.maxPct;
+          case 'excl':
+            return Boolean(row.bound.excluded);
+          case 'lock':
+            return row.bound.locked;
+          default:
+            return null;
+        }
+      }),
+    [viewRows, sort],
+  );
   const shown = page?.programmeIds.length ?? 0;
   const matched = page?.matchedProgrammes ?? 0;
   const firstShown = page?.offset ?? 0;
   const canPage = !!page && !isPreviousPage;
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column));
 
   return (
     <>
@@ -148,37 +231,63 @@ export function OptimizerCandidatesTable({
       )}
 
       <div className="table-wrap">
-        <table>
+        <table className="dense-table layer-bounds">
+          <colgroup>
+            <col style={{ width: '28%' }} />
+            <col style={{ width: '9%' }} />
+            <col style={{ width: '9%' }} />
+            <col style={{ width: '9%' }} />
+            <col style={{ width: '9%' }} />
+            <col style={{ width: '8%' }} />
+            <col style={{ width: '8%' }} />
+            <col style={{ width: '8%' }} />
+            <col style={{ width: '6%' }} />
+            <col style={{ width: '6%' }} />
+          </colgroup>
           <thead>
             <tr>
-              <th>Layer &amp; deal status</th>
-              <th className="num">Cur %</th>
-              <th className="num">Min %</th>
-              <th className="num">Max %</th>
-              <th className="num" title="Exclude layer from optimizer">
+              <SortableTh column="layer" sort={sort} onSort={onSort}>
+                Layer
+              </SortableTh>
+              <SortableTh column="limit" sort={sort} onSort={onSort} className="num" title="Limit at 100% share">
+                Lim
+              </SortableTh>
+              <SortableTh column="xs" sort={sort} onSort={onSort} className="num" title="Retention (attachment)">
+                xs
+              </SortableTh>
+              <SortableTh column="el" sort={sort} onSort={onSort} className="num" title="Expected loss at 100% share">
+                EL
+              </SortableTh>
+              <SortableTh column="cap" sort={sort} onSort={onSort} className="num" title="Capital at 100% share">
+                Cap
+              </SortableTh>
+              <SortableTh column="cur" sort={sort} onSort={onSort} className="num">
+                Cur
+              </SortableTh>
+              <SortableTh column="min" sort={sort} onSort={onSort} className="num">
+                Min
+              </SortableTh>
+              <SortableTh column="max" sort={sort} onSort={onSort} className="num">
+                Max
+              </SortableTh>
+              <SortableTh column="excl" sort={sort} onSort={onSort} className="num" title="Exclude layer from optimizer">
                 Excl
-              </th>
-              <th className="num" title="Max limit at current line, $M">
-                Max lim
-              </th>
-              <th className="num" title="Max premium at current line, $M">
-                Max prem
-              </th>
-              <th className="num">Lock</th>
+              </SortableTh>
+              <SortableTh column="lock" sort={sort} onSort={onSort} className="num">
+                Lock
+              </SortableTh>
             </tr>
           </thead>
           <tbody>
-            {page && page.layers.length === 0 && (
+            {page && rows.length === 0 && (
               <tr>
-                <td colSpan={8} className="empty-cell">
+                <td colSpan={COLUMN_COUNT} className="empty-cell">
                   {emptyMessage(page)}
                 </td>
               </tr>
             )}
-            {rows.map((l) => {
-              const b = bounds[l.layerKey] ?? defaultLayerBound(l);
+            {rows.map(({ layer: l, bound: b, held, cap1x }) => {
               const cur = clampSharePct(l.currentShare * 100);
-              const cap1x = computeLayerCapital1xM(l);
               const conflict = rowConflicts[l.layerKey];
               const rowClasses = [
                 isOffRiskStatus(l.status) ? 'row-off-risk' : '',
@@ -186,21 +295,23 @@ export function OptimizerCandidatesTable({
               ]
                 .filter(Boolean)
                 .join(' ');
+              const label = shortLayerLabel(l);
+              const heldTitle = held ? 'Held at its current line by Keep in-force hedges.' : undefined;
               return (
                 <tr
                   key={l.layerKey}
                   className={rowClasses || undefined}
                   data-conflict={conflict ? conflict.severity : undefined}
-                  title={conflict ? conflict.reasons.join(' ') : undefined}
+                  data-in-force-hedge={held ? 'true' : undefined}
+                  title={conflict ? conflict.reasons.join(' ') : heldTitle}
                 >
                   <td className="deal-cell">
                     <div className="deal-name">
-                      {l.cedentName}
+                      <span className="layer-name-text">
+                        <span>{l.cedentName}</span>
+                        <span> · {label}</span>
+                      </span>
                       <LayerStatusBadge status={l.status} direction={l.direction} />
-                    </div>
-                    <div className="deal-sub">
-                      {l.layerName} · {fmtMoneyM(l.limit1xM, 0)} lim · {fmtMoneyM(cap1x, 0)} cap · EL{' '}
-                      {fmtMoneyM(l.el1xM, 2)}
                     </div>
                     {conflict && (
                       <div className={`conflict-pill ${conflict.severity === 'ERROR' ? 'error' : 'warning'}`} role="status">
@@ -208,6 +319,10 @@ export function OptimizerCandidatesTable({
                       </div>
                     )}
                   </td>
+                  <td className="num">{glanceMoney(l.limit1xM, l.limit1xM >= 10 ? 0 : 1)}</td>
+                  <td className="num">{glanceMoney(l.attachment1xM, (l.attachment1xM ?? 0) >= 10 ? 0 : 1)}</td>
+                  <td className="num">{glanceMoney(l.el1xM, Math.abs(l.el1xM) >= 10 ? 1 : 2)}</td>
+                  <td className="num">{glanceMoney(cap1x, cap1x >= 10 ? 0 : 1)}</td>
                   <td className="num">{fmtRatioPct(l.currentShare, 0)}</td>
                   <td className="num">
                     <input
@@ -216,8 +331,9 @@ export function OptimizerCandidatesTable({
                       min={0}
                       max={100}
                       step="any"
-                      disabled={b.locked || b.excluded}
+                      disabled={held || b.locked || b.excluded}
                       value={b.minPct}
+                      title={heldTitle}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, { ...b, minPct: clampSharePct(Number(e.target.value)) })
                       }
@@ -232,8 +348,9 @@ export function OptimizerCandidatesTable({
                       min={0}
                       max={100}
                       step="any"
-                      disabled={b.locked || b.excluded}
+                      disabled={held || b.locked || b.excluded}
                       value={b.maxPct}
+                      title={heldTitle}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, { ...b, maxPct: clampSharePct(Number(e.target.value)) })
                       }
@@ -246,7 +363,7 @@ export function OptimizerCandidatesTable({
                       type="checkbox"
                       aria-label={`Exclude ${l.cedentName} ${l.layerName} from optimization`}
                       checked={Boolean(b.excluded)}
-                      disabled={b.locked}
+                      disabled={held || b.locked}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, {
                           ...b,
@@ -260,46 +377,11 @@ export function OptimizerCandidatesTable({
                   </td>
                   <td className="num">
                     <input
-                      type="number"
-                      aria-label={`Max limit $M for ${l.cedentName} ${l.layerName}`}
-                      min={0}
-                      step="any"
-                      disabled={b.excluded || isHedgeDirection(l.direction)}
-                      value={b.maxLimitM ?? ''}
-                      placeholder="—"
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        const val = raw === '' ? null : Number(raw);
-                        onBoundChange(l.layerKey, { ...b, maxLimitM: Number.isFinite(val) ? val : null });
-                      }}
-                      className="bound-input"
-                      style={{ width: 62 }}
-                    />
-                  </td>
-                  <td className="num">
-                    <input
-                      type="number"
-                      aria-label={`Max premium $M for ${l.cedentName} ${l.layerName}`}
-                      min={0}
-                      step="any"
-                      disabled={b.excluded}
-                      value={b.maxPremiumM ?? ''}
-                      placeholder="—"
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        const val = raw === '' ? null : Number(raw);
-                        onBoundChange(l.layerKey, { ...b, maxPremiumM: Number.isFinite(val) ? val : null });
-                      }}
-                      className="bound-input"
-                      style={{ width: 62 }}
-                    />
-                  </td>
-                  <td className="num">
-                    <input
                       type="checkbox"
                       aria-label={`Lock ${l.cedentName} ${l.layerName} at its current share`}
                       checked={b.locked}
-                      disabled={b.excluded}
+                      disabled={held || b.excluded}
+                      title={heldTitle}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, {
                           ...b,

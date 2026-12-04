@@ -114,7 +114,55 @@ function candidatesPage(url: string): OptimizerCandidatesPage {
       defaultMaxShare: 1.0,
     })),
     retroCandidate: HEDGE,
+    inForceHedgeLayers: [IN_FORCE_HEDGE],
   };
+}
+
+const OFFPAGE: OptimizerLayerCatalogItem = {
+  layerKey: 'prog-offpage::lyr',
+  programmeId: 'prog-offpage',
+  layerId: 'lyr',
+  cedentName: 'Offpage Mutual',
+  programmeName: 'Cat XL',
+  layerName: 'SCS Occ XL — 30m xs 35m',
+  direction: 'ASSUMED',
+  status: 'BOUND',
+  regionPerils: ['US-FL-WS'],
+  currentShare: 0.2,
+  limit1xM: 30,
+  premium1xM: 4,
+  attachment1xM: 35,
+  el1xM: 0.29,
+  expectedProfit1xM: 3,
+  rolPct: 13,
+  defaultMinShare: 0,
+  defaultMaxShare: 1,
+};
+
+const IN_FORCE_HEDGE: OptimizerLayerCatalogItem = {
+  layerKey: 'prog-syn-037::L1',
+  programmeId: 'prog-syn-037',
+  layerId: 'L1',
+  cedentName: 'RoaringLion UNL Retro',
+  programmeName: 'US Peak Wind UNL Retro XL',
+  layerName: 'US Wind UNL Retro',
+  direction: 'EXTERNAL_RETRO',
+  status: 'BOUND',
+  regionPerils: ['US-FL-WS'],
+  currentShare: 1,
+  limit1xM: 30,
+  premium1xM: 3.3,
+  attachment1xM: 80,
+  el1xM: 0.4,
+  expectedProfit1xM: -1,
+  rolPct: 11,
+  defaultMinShare: 0,
+  defaultMaxShare: 1,
+};
+
+function bookCatalog(url: string): OptimizerLayerCatalogItem[] {
+  const page = candidatesPage(url);
+  return [...page.layers, OFFPAGE, IN_FORCE_HEDGE];
 }
 
 function baselineResponse() {
@@ -367,7 +415,9 @@ async function openConfig() {
 
 describe('PortfolioOptimizer deal status selection', () => {
   beforeEach(() => {
-    fetchMock.mockImplementation(async (url: string) => candidatesPage(url) as never);
+    fetchMock.mockImplementation(async (url: string) =>
+      (String(url).includes('/api/optimizer/layers') ? bookCatalog(url) : candidatesPage(url)) as never,
+    );
     postMock.mockImplementation(async (url: string, body?: unknown) => routeOptimizerPost(url, body) as never);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -547,27 +597,46 @@ describe('PortfolioOptimizer deal status selection', () => {
         maxShare: 1.0,
         locked: false,
         excluded: false,
-        minLimitM: null,
-        maxLimitM: null,
-        minPremiumM: null,
-        maxPremiumM: null,
       },
     ]);
   });
 
-  it('applies Lock All to the listed layers only, leaving a hedge hidden by a search alone', async () => {
+  it('applies Lock All and ±10% to every layer in the book, including one that is not on this page', async () => {
     await openConfig();
     await screen.findByText('ILW Market Hedge');
+    expect(screen.getByText(/RoaringLion UNL Retro/)).toBeTruthy();
+    expect(within(rowFor('RoaringLion UNL Retro')).getByText('BOUND')).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Max lim' })).toBeNull();
+    expect(screen.getByRole('columnheader', { name: 'Lim' })).toBeTruthy();
+    const heldLock = screen.getByRole('checkbox', { name: /Lock RoaringLion UNL Retro/ }) as HTMLInputElement;
+    expect(heldLock.checked).toBe(true);
+    expect(heldLock.disabled).toBe(true);
+
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
     await waitFor(() => expect(screen.queryByText('ILW Market Hedge')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'Lock All' }));
+    await waitFor(() => {
+      const min = screen.getByRole('spinbutton', { name: /Minimum share % for Farmers Group/ }) as HTMLInputElement;
+      expect(min.value).toBe('50');
+    });
     const whileSearching = await runAndGetPayload();
-    expect(whileSearching.layerBounds.map((b) => b.layerKey).sort()).toEqual(['prog-farmers::lyr', 'prog-pacific::lyr']);
-    expect(whileSearching.layerBounds.every((b) => b.locked && b.minShare === 0.5 && b.maxShare === 0.5)).toBe(true);
+    expect(whileSearching.layerBounds.map((b) => b.layerKey).sort()).toEqual([
+      'prog-farmers::lyr',
+      'prog-offpage::lyr',
+      'prog-pacific::lyr',
+    ]);
+    expect(whileSearching.layerBounds.find((b) => b.layerKey === 'prog-offpage::lyr')).toMatchObject({
+      minShare: 0.2,
+      maxShare: 0.2,
+      locked: true,
+    });
+    expect(whileSearching.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
+    expect(whileSearching.layerBounds.some((b) => b.layerKey === 'cand-retro-ilw-fl')).toBe(false);
 
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: '' } });
     await screen.findByText('ILW Market Hedge');
     fireEvent.click(screen.getByRole('button', { name: 'Lock All' }));
+    await waitFor(() => expect(screen.queryByText(/Applying/)).toBeNull());
     const hedge = (await runAndGetPayload()).layerBounds.find((b) => b.layerKey === 'cand-retro-ilw-fl');
     expect(hedge).toEqual({
       layerKey: 'cand-retro-ilw-fl',
@@ -575,17 +644,21 @@ describe('PortfolioOptimizer deal status selection', () => {
       maxShare: 0,
       locked: true,
       excluded: false,
-      minLimitM: null,
-      maxLimitM: null,
-      minPremiumM: null,
-      maxPremiumM: null,
     });
 
     fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => {
+      const min = screen.getByRole('spinbutton', { name: /Minimum share % for Farmers Group/ }) as HTMLInputElement;
+      expect(min.value).toBe('45');
+    });
     const banded = await runAndGetPayload();
     const farmers = banded.layerBounds.find((b) => b.layerKey === 'prog-farmers::lyr');
+    const offpage = banded.layerBounds.find((b) => b.layerKey === 'prog-offpage::lyr');
     expect(farmers?.minShare).toBe(0.45);
     expect(farmers?.maxShare).toBe(0.55);
+    expect(offpage?.minShare).toBe(0.18);
+    expect(offpage?.maxShare).toBe(0.22);
+    expect(banded.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
     expect(screen.queryByRole('button', { name: '0–100% Open' })).toBeNull();
   });
 
@@ -1108,13 +1181,11 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(within(kpiStrip).getByText('Ret / Std Dev')).toBeTruthy();
     expect(within(kpiStrip).getByText('38.3%')).toBeTruthy();
 
-    // Jump to Peak button moves from Point #3 (38.3%) to Point #2 (44.2%)
-    const jumpBtn = screen.getByRole('button', { name: /Jump to Peak Ret\/TVaR 250 \(#2 · 44\.2%\)/ });
-    fireEvent.click(jumpBtn);
-
-    expect(await screen.findByText(/Point #2 \/ 3/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: /At Peak Ret\/TVaR 250 \(#2 · 44\.2%\)/ })).toBeTruthy();
-    expect(screen.getByText('44.2%')).toBeTruthy();
+    // Max expected return wins at point #3 ($28.50m), not the Ret/TVaR 250 peak.
+    expect(screen.getByRole('button', { name: /At Peak Expected return \(#3 · \$28\.50m\)/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Ret\/TVaR 250/ })).toBeNull();
+    const ySelect = screen.getByLabelText('Y-axis metric') as HTMLSelectElement;
+    expect(ySelect.value).toBe('expectedProfitM');
   });
 
   it('switches chart presets, toggles the tangent line on Return vs TVaR, and supports Max Return/TVaR objective', async () => {
@@ -1125,22 +1196,22 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
     const ySelect = screen.getByLabelText('Y-axis metric') as HTMLSelectElement;
     const xSelect = screen.getByLabelText('X-axis metric') as HTMLSelectElement;
-    expect(ySelect.value).toBe('returnToTvar250');
-    expect(xSelect.value).toBe('tvar250M');
-    expect(screen.queryByLabelText(/Tangent/)).toBeNull();
-
-    // Switch to Return vs TVaR preset -> enables Tangent toggle
-    fireEvent.click(screen.getByRole('button', { name: 'Return vs TVaR' }));
     expect(ySelect.value).toBe('expectedProfitM');
     expect(xSelect.value).toBe('tvar250M');
     const tangentBox = screen.getByLabelText(/Tangent/) as HTMLInputElement;
     expect(tangentBox.checked).toBe(true);
 
-    // Switch to Ret / Std Dev preset -> active peak updates to Ret/Std Dev (#3 · 3.03×)
+    // Switch to Return vs TVaR preset -> keeps expected return on Y
+    fireEvent.click(screen.getByRole('button', { name: 'Return vs TVaR' }));
+    expect(ySelect.value).toBe('expectedProfitM');
+    expect(xSelect.value).toBe('tvar250M');
+    expect(tangentBox.checked).toBe(true);
+
+    // Switching axes does not move the objective star off expected return.
     fireEvent.click(screen.getByRole('button', { name: 'Ret / Std Dev' }));
     expect(ySelect.value).toBe('returnToStdDev');
     expect(xSelect.value).toBe('stdDevM');
-    expect(screen.getByRole('button', { name: /At Peak Ret\/Std Dev \(#3 · 3\.03×\)/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /At Peak Expected return \(#3 · \$28\.50m\)/ })).toBeTruthy();
 
     // Choose best return per unit of tail. The default return period is 1-in-250.
     fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
@@ -1230,6 +1301,12 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(await screen.findByText(/Point #1 \/ 3/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Ret\/TVaR 250/ })).toBeNull();
     expect(screen.getByRole('button', { name: /At Peak On collateral \(#1 · 25\.00%\)/ })).toBeTruthy();
+    const ySelect = screen.getByLabelText('Y-axis metric') as HTMLSelectElement;
+    expect(ySelect.value).toBe('returnOnCollateralPct');
+    fireEvent.change(ySelect, { target: { value: 'meanRocPct' } });
+    expect(ySelect.value).toBe('meanRocPct');
+    expect(screen.getByRole('button', { name: /At Peak On collateral \(#1 · 25\.00%\)/ })).toBeTruthy();
+    fireEvent.change(ySelect, { target: { value: 'returnOnCollateralPct' } });
 
     const card = screen.getByTestId('expected-return-kpi');
     expect(card.className).toContain('kpi-highlight');
@@ -1410,7 +1487,9 @@ describe('PortfolioOptimizer capital, relative banding, 100% cap & single-cedent
       conflicts: [],
     };
 
-    fetchMock.mockImplementation(async () => customPage as never);
+    fetchMock.mockImplementation(async (url: string) =>
+      (String(url).includes('/api/optimizer/layers') ? customLayers : customPage) as never,
+    );
     postMock.mockImplementation(async (url: string, body?: unknown) =>
       url.startsWith('/api/optimizer/baseline') ? (baselineResponse() as never) : (customResp as never),
     );
@@ -1455,6 +1534,10 @@ describe('PortfolioOptimizer capital, relative banding, 100% cap & single-cedent
     fireEvent.click(screen.getByRole('button', { name: '±25% Band' }));
 
     // 10% ± 25% -> 7.5% to 12.5%
+    await waitFor(() => {
+      const box = screen.getByRole('spinbutton', { name: /Minimum share % for TenPct Mutual/ }) as HTMLInputElement;
+      expect(box.value).toBe('7.5');
+    });
     const tenMin = screen.getByRole('spinbutton', { name: /Minimum share % for TenPct Mutual/ }) as HTMLInputElement;
     const tenMax = screen.getByRole('spinbutton', { name: /Maximum share % for TenPct Mutual/ }) as HTMLInputElement;
     expect(tenMin.value).toBe('7.5');

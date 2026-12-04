@@ -5,10 +5,10 @@ import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout'
 import { DealStatusBadge, LayerStatusBadge } from '../components/DealStatusBadge';
 import {
   OptimizerCandidatesTable,
-  listedLayers,
   type LayerBoundState,
 } from '../components/OptimizerCandidatesTable';
 import { OptimizerStatusFilter } from '../components/OptimizerStatusFilter';
+import { SortableTh } from '../components/SortableTh';
 import { OptimizerMethodology } from '../components/OptimizerMethodology';
 import { OptimizerStabilityPanel } from '../components/OptimizerStabilityPanel';
 import {
@@ -30,6 +30,7 @@ import {
   computeLayerDeployedCapitalM,
   detectOptimizerConflicts,
   isHedgeDirection,
+  isInForceHedgeLayer,
   normalizeLayerBound,
 } from '../utils/optimizerConstraints';
 import {
@@ -37,6 +38,7 @@ import {
   countProgrammesByStatus,
   defaultStatusesForMode,
   isOffRiskStatus,
+  layersUrl,
   sameStatuses,
   toggleStatus,
 } from '../utils/optimizerStatuses';
@@ -55,18 +57,20 @@ import {
   FRONTIER_PRESETS,
   X_AXIS_OPTIONS,
   Y_AXIS_OPTIONS,
-  activeRiskHorizon,
+  axesForObjective,
   canShowTangent,
   collateralReturnPct,
   detectActivePreset,
-  findPeakReturnOnCollateralPoint,
-  findPeakReturnRiskPoint,
+  findObjectivePeak,
   formatRatioDual,
   formatRatioHeadline,
   getRatioValue,
+  objectiveHighlight,
+  objectivePeakLabel,
   type FrontierPreset,
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { objectiveDefinition, returnOnCollateralPct } from '../utils/optimizerObjectives';
 import { DEFAULT_RETRO_CURVES, fetchRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
 import {
@@ -126,6 +130,15 @@ function wireObjective(kind: WorkbenchObjective, period: TailReturnPeriod): Opti
   if (period === 100) return 'MAX_RETURN_ON_TVAR_100';
   if (period === 1000) return 'MAX_RETURN_ON_TVAR_1000';
   return 'MAX_RETURN_ON_TVAR_250';
+}
+
+function objectivePeakDetail(objective: OptimizerObjective, metrics: PortfolioMetricsSnapshot): string {
+  if (objective === 'MAX_RETURN_ON_COLLATERAL') return fmtPct(collateralReturnPct(metrics), 2);
+  if (objective === 'MAX_RETURN_ON_TVAR_100') return formatRatioHeadline(getRatioValue(metrics, 'returnToTvar100'));
+  if (objective === 'MAX_RETURN_ON_TVAR_250') return formatRatioHeadline(getRatioValue(metrics, 'returnToTvar250'));
+  if (objective === 'MAX_RETURN_ON_TVAR_1000') return formatRatioHeadline(getRatioValue(metrics, 'returnToTvar1000'));
+  if (objective === 'MIN_TVAR_250') return fmtMoneyM(metrics.tvar250M, 1);
+  return fmtMoneyM(metrics.expectedProfitM, 2);
 }
 
 const EMPTY_PORTFOLIO_POLICY: PortfolioPolicyState = {
@@ -317,8 +330,14 @@ export function PortfolioOptimizer({
   // Frontier Explorer interactive selection & axis selectors
   const [selectedIdx, setSelectedIdx] = useState<number>(0);
   const [xKey, setXKey] = useState<XAxisKey>('tvar250M');
-  const [yKey, setYKey] = useState<YAxisKey>('returnToTvar250');
+  const [yKey, setYKey] = useState<YAxisKey>('expectedProfitM');
   const [showTangent, setShowTangent] = useState<boolean>(true);
+  const [presetBusy, setPresetBusy] = useState(false);
+  const [presetError, setPresetError] = useState<string | null>(null);
+  const [shareSort, setShareSort] = useState<TableSort | null>(null);
+  const [summarySort, setSummarySort] = useState<TableSort | null>(null);
+  const [constraintSort, setConstraintSort] = useState<TableSort | null>(null);
+  const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const [forkedBranchMsg, setForkedBranchMsg] = useState<string | null>(null);
   const [lastSolvedConstraintSig, setLastSolvedConstraintSig] = useState<string | null>(null);
 
@@ -347,6 +366,13 @@ export function PortfolioOptimizer({
     placeholderData: keepPreviousData,
   });
   const candidates = candidatesQ.data;
+  const inForceLayerKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const layer of [...(candidates?.inForceHedgeLayers ?? []), ...(candidates?.layers ?? [])]) {
+      if (isInForceHedgeLayer(layer)) keys.add(layer.layerKey);
+    }
+    return keys;
+  }, [candidates]);
 
   const defaultStatuses =
     candidates && candidates.mode === mode ? candidates.defaultStatuses : defaultStatusesForMode(mode);
@@ -413,21 +439,20 @@ export function PortfolioOptimizer({
     const activeCedCapM =
       cedCaps.length > 0 ? Math.min(...cedCaps.map((c) => c.maxLimitM).filter((v) => Number.isFinite(v) && v > 0)) : null;
 
-    const boundsList = Object.entries(layerBounds).map(([layerKey, raw]) => {
+    const boundsList = Object.entries(layerBounds).flatMap(([layerKey, raw]) => {
+      if (keepInForceHedges && inForceLayerKeys.has(layerKey)) return [];
       const b = raw.excluded ? raw : raw.locked ? raw : normalizeLayerBound(raw);
       const minShare = b.excluded ? 0 : Number((clampSharePct(b.minPct) / 100).toFixed(4));
       const maxShare = b.excluded ? 0 : Number((clampSharePct(b.maxPct) / 100).toFixed(4));
-      return {
-        layerKey,
-        minShare,
-        maxShare,
-        locked: b.locked && !b.excluded,
-        excluded: Boolean(b.excluded),
-        minLimitM: optionalPositive(b.minLimitM ?? null),
-        maxLimitM: optionalPositive(b.maxLimitM ?? null),
-        minPremiumM: optionalPositive(b.minPremiumM ?? null),
-        maxPremiumM: optionalPositive(b.maxPremiumM ?? null),
-      };
+      return [
+        {
+          layerKey,
+          minShare,
+          maxShare,
+          locked: b.locked && !b.excluded,
+          excluded: Boolean(b.excluded),
+        },
+      ];
     });
 
     const pol = portfolioPolicy;
@@ -504,6 +529,7 @@ export function PortfolioOptimizer({
       layerBounds,
       portfolioPolicy,
       keepInForceHedges,
+      inForceLayerKeys,
       suggestRetro,
       buyAggXl,
       buyCatXl,
@@ -580,24 +606,18 @@ export function PortfolioOptimizer({
     onSuccess: ({ res, sig }) => {
       setLastSolvedConstraintSig(sig);
       setForkedBranchMsg(null);
-      if (objective === 'MAX_RETURN_ON_COLLATERAL') {
-        const peak = findPeakReturnOnCollateralPoint(res.frontier);
-        setSelectedIdx(peak ? peak.pointIndex : res.recommendedIndex);
-      } else {
-        setSelectedIdx(res.recommendedIndex);
-      }
-      if (objective === 'MAX_RETURN_ON_TVAR_250') {
-        setYKey('returnToTvar250');
-        setXKey('tvar250M');
-      } else if (objective === 'MAX_RETURN_ON_TVAR_100') {
-        setYKey('returnToTvar100');
-        setXKey('tvar100M');
-      } else if (objective === 'MAX_RETURN_ON_TVAR_1000') {
-        setYKey('returnToTvar1000');
-        setXKey('tvar1000M');
-      }
+      const peak = findObjectivePeak(res.frontier, objective);
+      setSelectedIdx(peak ? peak.pointIndex : res.recommendedIndex);
+      applyObjectiveAxes(objective);
     },
   });
+
+  const applyObjectiveAxes = (next: OptimizerObjective) => {
+    const axes = axesForObjective(next);
+    setXKey(axes.xKey);
+    setYKey(axes.yKey);
+    setShowTangent(canShowTangent(axes.xKey, axes.yKey));
+  };
 
   const applyRetroMut = useMutation({
     mutationFn: ({ layers, status }: { layers: RetroPackageLayer[]; status: 'QUOTED' | 'BOUND' }) =>
@@ -631,30 +651,24 @@ export function PortfolioOptimizer({
   });
 
   const data = exploreMut.data?.res;
+
+  // A collateral objective must not keep the fund-capital ROC axis. Mean ROC stays a manual choice.
+  useEffect(() => {
+    applyObjectiveAxes(objective);
+    if (!data) return;
+    const peak = findObjectivePeak(data.frontier, objective);
+    if (peak) setSelectedIdx(peak.pointIndex);
+  }, [objective, data]);
   const activePoint: FrontierExplorerPoint | null =
     data && data.frontier.length ? data.frontier[Math.min(selectedIdx, data.frontier.length - 1)] : null;
 
-  const horizon = useMemo(() => activeRiskHorizon(xKey, yKey), [xKey, yKey]);
   const activePreset = useMemo(() => detectActivePreset(xKey, yKey), [xKey, yKey]);
-  const collateralObjective = objective === 'MAX_RETURN_ON_COLLATERAL';
-  const collateralPeak = useMemo(
-    () => (data ? findPeakReturnOnCollateralPoint(data.frontier) : null),
-    [data],
+  const highlight = objectiveHighlight(objective);
+  const collateralObjective = highlight === 'collateral';
+  const peakPoint = useMemo(
+    () => (data ? findObjectivePeak(data.frontier, objective) : null),
+    [data, objective],
   );
-  const ratioPeak = useMemo(
-    () => (data ? findPeakReturnRiskPoint(data.frontier, horizon.ratioKey) : null),
-    [data, horizon.ratioKey],
-  );
-  const peakPoint = collateralObjective ? collateralPeak : ratioPeak;
-  const peakByRatio = useMemo(() => {
-    if (!data) return null;
-    return {
-      returnToTvar100: findPeakReturnRiskPoint(data.frontier, 'returnToTvar100')?.pointIndex ?? -1,
-      returnToTvar250: findPeakReturnRiskPoint(data.frontier, 'returnToTvar250')?.pointIndex ?? -1,
-      returnToTvar1000: findPeakReturnRiskPoint(data.frontier, 'returnToTvar1000')?.pointIndex ?? -1,
-      returnToStdDev: findPeakReturnRiskPoint(data.frontier, 'returnToStdDev')?.pointIndex ?? -1,
-    };
-  }, [data]);
   const isAtPeak = !!activePoint && !!peakPoint && activePoint.pointIndex === peakPoint.pointIndex;
 
   const applyPreset = (preset: FrontierPreset) => {
@@ -702,6 +716,41 @@ export function PortfolioOptimizer({
     return [...activePoint.layers].sort((a, b) => a.deltaShare - b.deltaShare);
   }, [activePoint]);
 
+  const shareValue = (row: (typeof sortedShareRows)[number], column: string) => {
+    switch (column) {
+      case 'layer':
+        return `${row.cedentName} ${row.layerName}`;
+      case 'status':
+        return row.status;
+      case 'share':
+        return row.optimalShare;
+      case 'delta':
+        return row.deltaShare;
+      case 'limit':
+        return row.optimalLimitM;
+      case 'prem':
+        return row.optimalPremiumM;
+      case 'el':
+        return row.optimalElM;
+      case 'cotvar':
+        return row.coTvar250M;
+      case 'tvarpct':
+        return row.coTvar250Pct;
+      case 'varpct':
+        return row.coVar250Pct;
+      default:
+        return null;
+    }
+  };
+  const shareTableRows = useMemo(
+    () => sortBy(sortedShareRows, shareSort, shareValue),
+    [sortedShareRows, shareSort],
+  );
+  const layerTableRows = useMemo(
+    () => sortBy(sortedShareRows, layerSort, shareValue),
+    [sortedShareRows, layerSort],
+  );
+
   const maxAbsDelta = useMemo(() => {
     return sortedShareRows.reduce((m, r) => Math.max(m, Math.abs(r.deltaShare)), 0.1);
   }, [sortedShareRows]);
@@ -721,20 +770,39 @@ export function PortfolioOptimizer({
     }
   };
 
-  const applyLayerPreset = (preset: 'band10' | 'band' | 'lockAll') => {
-    const listed = listedLayers(candidates);
-    const width = preset === 'band10' ? 10 : bandPct;
-    setLayerBounds((prev) => {
-      const next = { ...prev };
-      for (const l of listed) {
-        const cur = clampSharePct(l.currentShare * 100);
-        next[l.layerKey] =
-          preset === 'lockAll'
-            ? { minPct: cur, maxPct: cur, locked: true }
-            : computeAutoBandBound(l, width);
+  const applyLayerPreset = async (preset: 'band10' | 'band' | 'lockAll') => {
+    setPresetBusy(true);
+    setPresetError(null);
+    try {
+      const catalog = await fetchJson<OptimizerLayerCatalogItem[]>(
+        layersUrl({ view, mode, includedStatuses: customStatuses }),
+      );
+      const retro = !searchTerm && candidates?.retroCandidate ? [candidates.retroCandidate] : [];
+      const seen = new Set<string>();
+      const targets: OptimizerLayerCatalogItem[] = [];
+      for (const layer of [...catalog, ...retro]) {
+        if (seen.has(layer.layerKey)) continue;
+        seen.add(layer.layerKey);
+        if (keepInForceHedges && isInForceHedgeLayer(layer)) continue;
+        targets.push(layer);
       }
-      return next;
-    });
+      const width = preset === 'band10' ? 10 : bandPct;
+      setLayerBounds((prev) => {
+        const next = { ...prev };
+        for (const layer of targets) {
+          const cur = clampSharePct(layer.currentShare * 100);
+          next[layer.layerKey] =
+            preset === 'lockAll'
+              ? { minPct: cur, maxPct: cur, locked: true, excluded: false }
+              : { ...computeAutoBandBound(layer, width), excluded: false };
+        }
+        return next;
+      });
+    } catch (err) {
+      setPresetError(err instanceof Error ? err.message : 'Could not apply bounds to every layer');
+    } finally {
+      setPresetBusy(false);
+    }
   };
 
   const morePagesThanListed = !!candidates && candidates.matchedProgrammes > candidates.programmeIds.length;
@@ -812,11 +880,14 @@ export function PortfolioOptimizer({
     for (const l of candidates?.layers ?? []) {
       byKey.set(l.layerKey, l);
     }
+    for (const l of candidates?.inForceHedgeLayers ?? []) {
+      byKey.set(l.layerKey, l);
+    }
     if (candidates?.retroCandidate) {
       byKey.set(candidates.retroCandidate.layerKey, candidates.retroCandidate);
     }
     return [...byKey.values()];
-  }, [candidates?.layers, candidates?.retroCandidate, data, resultIsStale]);
+  }, [candidates?.layers, candidates?.inForceHedgeLayers, candidates?.retroCandidate, data, resultIsStale]);
 
   const serverConflictsMatchCurrent =
     !resultIsStale && lastSolvedConstraintSig !== null && lastSolvedConstraintSig === currentConstraintSig;
@@ -1725,8 +1796,9 @@ export function PortfolioOptimizer({
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                   <button
                     className="btn btn-ghost"
-                    onClick={() => applyLayerPreset('band10')}
-                    title="Relative ±10% around the current line (a 10% line becomes 9–11%). A 0% line stays 0–100%."
+                    onClick={() => void applyLayerPreset('band10')}
+                    disabled={presetBusy}
+                    title="Relative ±10% around the current line of every layer in the book (a 10% line becomes 9–11%). A 0% line stays 0–100%."
                   >
                     ±10%
                   </button>
@@ -1748,21 +1820,26 @@ export function PortfolioOptimizer({
                     />
                     <button
                       className="btn btn-ghost"
-                      onClick={() => applyLayerPreset('band')}
-                      title="Relative ±% around current line for held layers (e.g. 10% ± 25% → 7.5%–12.5%); 0–100% for 0%-line layers; max capped at 100%"
+                      onClick={() => void applyLayerPreset('band')}
+                      disabled={presetBusy}
+                      title="Relative ±% around the current line of every layer in the book (e.g. 10% ± 25% → 7.5%–12.5%); 0–100% for 0%-line layers; max capped at 100%"
                     >
                       ±{bandPct}% Band
                     </button>
                   </span>
-                  <button className="btn btn-ghost" onClick={() => applyLayerPreset('lockAll')}>
+                  <button className="btn btn-ghost" onClick={() => void applyLayerPreset('lockAll')} disabled={presetBusy}>
                     Lock All
                   </button>
                 </div>
               </div>
-              {morePagesThanListed && (
-                <div className="deal-sub" style={{ marginBottom: 8 }}>
-                  ±10%, ±{bandPct}% Band (relative to the current line, max 100%) and Lock All apply to the layers
-                  listed on this page. Layers you have not changed stay open up to 100%.
+              <div className="deal-sub" style={{ marginBottom: 8 }}>
+                ±10%, ±{bandPct}% Band and Lock All set the minimum, maximum, and lock on every layer in the book.
+                Layers you have not changed stay open up to 100%.
+                {presetBusy ? ' Applying…' : ''}
+              </div>
+              {presetError && (
+                <div className="error-banner" style={{ marginBottom: 8 }}>
+                  {presetError}
                 </div>
               )}
               <OptimizerCandidatesTable
@@ -1779,6 +1856,7 @@ export function PortfolioOptimizer({
                 bounds={layerBounds}
                 onBoundChange={(layerKey, next) => setLayerBounds((prev) => ({ ...prev, [layerKey]: next }))}
                 rowConflicts={conflictAnalysis.rowConflictsByLayerKey}
+                keepInForceHedges={keepInForceHedges}
               />
             </div>
           </div>
@@ -1833,24 +1911,11 @@ export function PortfolioOptimizer({
                         type="button"
                         className={`btn btn-peak ${isAtPeak ? 'at-peak' : ''}`}
                         onClick={() => setSelectedIdx(peakPoint.pointIndex)}
-                        title={
-                          collateralObjective
-                            ? 'Jump to the frontier point with the highest expected return on trust collateral'
-                            : `Jump to the constrained frontier point maximizing ${horizon.label}`
-                        }
+                        title={`Jump to the frontier point that wins ${objectivePeakLabel(objective)}`}
                       >
-                        {isAtPeak ? '★ At Peak' : '★ Jump to Peak'}{' '}
-                        {collateralObjective ? (
-                          <>
-                            On collateral (#{peakPoint.pointIndex + 1} ·{' '}
-                            {fmtPct(collateralReturnPct(peakPoint.metrics), 2)})
-                          </>
-                        ) : (
-                          <>
-                            {horizon.shortLabel} (#{peakPoint.pointIndex + 1} ·{' '}
-                            {formatRatioHeadline(getRatioValue(peakPoint.metrics, horizon.ratioKey), horizon.isMultiple)})
-                          </>
-                        )}
+                        {`${isAtPeak ? '★ At Peak' : '★ Jump to Peak'} ${objectivePeakLabel(objective)} (#${
+                          peakPoint.pointIndex + 1
+                        } · ${objectivePeakDetail(objective, peakPoint.metrics)})`}
                       </button>
                     )}
                     <button
@@ -1900,12 +1965,12 @@ export function PortfolioOptimizer({
                 {/* Top KPI Strip (compact single row on desktop) */}
                 <div className="grid-kpi">
                   <div
-                    className={`kpi${collateralObjective ? ' kpi-highlight' : ''}`}
+                    className={`kpi${highlight === 'profit' || highlight === 'collateral' ? ' kpi-highlight' : ''}`}
                     data-testid="expected-return-kpi"
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Expected Return</span>
-                      {collateralObjective && collateralPeak?.pointIndex === activePoint.pointIndex && (
+                      {(highlight === 'profit' || highlight === 'collateral') && isAtPeak && (
                         <span className="kpi-peak-tag">Peak</span>
                       )}
                     </div>
@@ -1923,8 +1988,11 @@ export function PortfolioOptimizer({
                       On fund {fmtPct(activePoint.metrics.meanRocPct, 2)}
                     </div>
                   </div>
-                  <div className="kpi">
-                    <div className="kpi-label">1-in-250 TVaR</div>
+                  <div className={`kpi${highlight === 'tvar' ? ' kpi-highlight' : ''}`}>
+                    <div className="kpi-label-row">
+                      <span className="kpi-label">1-in-250 TVaR</span>
+                      {highlight === 'tvar' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
+                    </div>
                     <div className="kpi-val" style={{ color: 'var(--accent)' }}>
                       {fmtMoneyM(activePoint.metrics.tvar250M, 1)}
                     </div>
@@ -1933,14 +2001,12 @@ export function PortfolioOptimizer({
                     </div>
                   </div>
                   <div
-                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToTvar100' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${highlight === 'returnToTvar100' ? 'kpi-highlight' : ''}`}
                     title={`Return / TVaR 1-in-100: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar100'))}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / TVaR 100</span>
-                      {!collateralObjective && peakByRatio?.returnToTvar100 === activePoint.pointIndex && (
-                        <span className="kpi-peak-tag">Peak</span>
-                      )}
+                      {highlight === 'returnToTvar100' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar100'))}
@@ -1948,14 +2014,12 @@ export function PortfolioOptimizer({
                     <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}×</div>
                   </div>
                   <div
-                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToTvar250' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${highlight === 'returnToTvar250' ? 'kpi-highlight' : ''}`}
                     title={`Return / TVaR 1-in-250: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar250'))}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / TVaR 250</span>
-                      {!collateralObjective && peakByRatio?.returnToTvar250 === activePoint.pointIndex && (
-                        <span className="kpi-peak-tag">Peak</span>
-                      )}
+                      {highlight === 'returnToTvar250' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val" style={collateralObjective ? undefined : { color: 'var(--positive)' }}>
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar250'))}
@@ -1963,14 +2027,12 @@ export function PortfolioOptimizer({
                     <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}×</div>
                   </div>
                   <div
-                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToTvar1000' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${highlight === 'returnToTvar1000' ? 'kpi-highlight' : ''}`}
                     title={`Return / TVaR 1-in-1000: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / TVaR 1000</span>
-                      {!collateralObjective && peakByRatio?.returnToTvar1000 === activePoint.pointIndex && (
-                        <span className="kpi-peak-tag">Peak</span>
-                      )}
+                      {highlight === 'returnToTvar1000' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}
@@ -1978,14 +2040,11 @@ export function PortfolioOptimizer({
                     <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}×</div>
                   </div>
                   <div
-                    className={`kpi ${!collateralObjective && horizon.ratioKey === 'returnToStdDev' ? 'kpi-highlight' : ''}`}
+                    className="kpi"
                     title={`Return / Loss Std Dev · EL / Capital ${fmtRatioPct(activePoint.metrics.elCapitalRatio, 1)}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / Std Dev</span>
-                      {!collateralObjective && peakByRatio?.returnToStdDev === activePoint.pointIndex && (
-                        <span className="kpi-peak-tag">Peak</span>
-                      )}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToStdDev'), true)}
@@ -2080,8 +2139,8 @@ export function PortfolioOptimizer({
                       yKey={yKey}
                       showTangent={showTangent}
                       onSelectPoint={setSelectedIdx}
-                      markedPeak={collateralObjective ? collateralPeak : undefined}
-                      markedPeakLabel={collateralObjective ? 'On collateral' : undefined}
+                      markedPeak={peakPoint}
+                      markedPeakLabel={objectivePeakLabel(objective)}
                     />
                   </div>
 
@@ -2093,13 +2152,19 @@ export function PortfolioOptimizer({
                     <div className="table-wrap"><table className="compact-table">
                       <thead>
                         <tr>
-                          <th>Layer</th>
-                          <th className="num">Share</th>
-                          <th>Δ Share</th>
+                          <SortableTh column="layer" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))}>
+                            Layer
+                          </SortableTh>
+                          <SortableTh column="share" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num">
+                            Share
+                          </SortableTh>
+                          <SortableTh column="delta" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))}>
+                            Δ Share
+                          </SortableTh>
                         </tr>
                       </thead>
                       <tbody>
-                        {sortedShareRows.map((r) => (
+                        {shareTableRows.map((r) => (
                           <tr key={r.layerKey} className={isOffRiskStatus(r.status) ? 'row-off-risk' : undefined}>
                             <td style={{ whiteSpace: 'normal', minWidth: 125 }}>
                               <div className="deal-name">
@@ -2130,15 +2195,25 @@ export function PortfolioOptimizer({
                     <div className="table-wrap"><table className="compact-table">
                       <thead>
                         <tr>
-                          <th>Metric</th>
-                          <th className="num">Initial</th>
-                          <th className="num">Proposed</th>
-                          <th className="num">Change (Δ)</th>
-                          <th className="num">% Δ</th>
+                          <SortableTh column="metric" sort={summarySort} onSort={(column) => setSummarySort((current) => toggleSort(current, column))}>
+                            Metric
+                          </SortableTh>
+                          <SortableTh column="initial" sort={summarySort} onSort={(column) => setSummarySort((current) => toggleSort(current, column))} className="num">
+                            Initial
+                          </SortableTh>
+                          <SortableTh column="proposed" sort={summarySort} onSort={(column) => setSummarySort((current) => toggleSort(current, column))} className="num">
+                            Proposed
+                          </SortableTh>
+                          <SortableTh column="delta" sort={summarySort} onSort={(column) => setSummarySort((current) => toggleSort(current, column))} className="num">
+                            Change (Δ)
+                          </SortableTh>
+                          <SortableTh column="pct" sort={summarySort} onSort={(column) => setSummarySort((current) => toggleSort(current, column))} className="num">
+                            % Δ
+                          </SortableTh>
                         </tr>
                       </thead>
                       <tbody>
-                        {[
+                        {sortBy([
                           { label: 'Expected Return ($M)', a: data.initialPortfolio.expectedProfitM, b: activePoint.metrics.expectedProfitM, goodUp: true, fmt: 'money' as const },
                           { label: 'Return on fund capital (%)', a: data.initialPortfolio.meanRocPct, b: activePoint.metrics.meanRocPct, goodUp: true, fmt: 'pct' as const },
                           {
@@ -2211,7 +2286,16 @@ export function PortfolioOptimizer({
                             goodUp: false,
                             fmt: 'pct' as const,
                           },
-                        ].map((row) => {
+                        ], summarySort, (row, column) => {
+                          const diff = row.b - row.a;
+                          const pct = Math.abs(row.a) > 1e-6 ? (diff / Math.abs(row.a)) * 100 : 0;
+                          if (column === 'metric') return row.label;
+                          if (column === 'initial') return row.a;
+                          if (column === 'proposed') return row.b;
+                          if (column === 'delta') return diff;
+                          if (column === 'pct') return pct;
+                          return null;
+                        }).map((row) => {
                           const diff = row.b - row.a;
                           const pct = Math.abs(row.a) > 1e-6 ? (diff / Math.abs(row.a)) * 100 : 0;
                           const improved = row.goodUp ? diff >= -1e-4 : diff <= 1e-4;
@@ -2268,16 +2352,36 @@ export function PortfolioOptimizer({
                   <div className="table-wrap"><table>
                     <thead>
                       <tr>
-                        <th>Constraint</th>
-                        <th className="num">Limit</th>
-                        <th className="num">Actual</th>
-                        <th className="num">Slack</th>
-                        <th className="num">Shadow Price</th>
-                        <th className="num">Status</th>
+                        <SortableTh column="name" sort={constraintSort} onSort={(column) => setConstraintSort((current) => toggleSort(current, column))}>
+                          Constraint
+                        </SortableTh>
+                        <SortableTh column="limit" sort={constraintSort} onSort={(column) => setConstraintSort((current) => toggleSort(current, column))} className="num">
+                          Limit
+                        </SortableTh>
+                        <SortableTh column="actual" sort={constraintSort} onSort={(column) => setConstraintSort((current) => toggleSort(current, column))} className="num">
+                          Actual
+                        </SortableTh>
+                        <SortableTh column="slack" sort={constraintSort} onSort={(column) => setConstraintSort((current) => toggleSort(current, column))} className="num">
+                          Slack
+                        </SortableTh>
+                        <SortableTh column="shadow" sort={constraintSort} onSort={(column) => setConstraintSort((current) => toggleSort(current, column))} className="num">
+                          Shadow Price
+                        </SortableTh>
+                        <SortableTh column="status" sort={constraintSort} onSort={(column) => setConstraintSort((current) => toggleSort(current, column))} className="num">
+                          Status
+                        </SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      {activePoint.constraints.map((c) => (
+                      {sortBy(activePoint.constraints, constraintSort, (c, column) => {
+                        if (column === 'name') return c.name;
+                        if (column === 'limit') return c.limitValue;
+                        if (column === 'actual') return c.actualValue;
+                        if (column === 'slack') return c.slack;
+                        if (column === 'shadow') return c.shadowPrice;
+                        if (column === 'status') return c.binding;
+                        return null;
+                      }).map((c) => (
                         <tr key={c.name}>
                           <td>{c.name}</td>
                           <td className="num">{c.limitValue.toFixed(2)}</td>
@@ -2310,20 +2414,40 @@ export function PortfolioOptimizer({
               <div className="table-wrap"><table className="dense-table">
                 <thead>
                   <tr>
-                    <th>Layer</th>
-                    <th title="Deal status">Status</th>
-                    <th className="num" title="Share">Share</th>
-                    <th title="Share change versus the initial portfolio">Δ</th>
-                    <th className="num" title="Limit, $M">Lim</th>
-                    <th className="num" title="Premium, $M">Prem</th>
-                    <th className="num" title="Expected loss, $M">EL</th>
-                    <th className="num" title="Co-TVaR at 1-in-250">CoTVaR</th>
-                    <th className="num" title="Share of TVaR">TVaR %</th>
-                    <th className="num" title="Share of VaR">VaR %</th>
+                    <SortableTh column="layer" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))}>
+                      Layer
+                    </SortableTh>
+                    <SortableTh column="status" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} title="Deal status">
+                      Status
+                    </SortableTh>
+                    <SortableTh column="share" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Share">
+                      Share
+                    </SortableTh>
+                    <SortableTh column="delta" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} title="Share change versus the initial portfolio">
+                      Δ
+                    </SortableTh>
+                    <SortableTh column="limit" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Limit, $M">
+                      Lim
+                    </SortableTh>
+                    <SortableTh column="prem" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Premium, $M">
+                      Prem
+                    </SortableTh>
+                    <SortableTh column="el" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Expected loss, $M">
+                      EL
+                    </SortableTh>
+                    <SortableTh column="cotvar" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Co-TVaR at 1-in-250">
+                      CoTVaR
+                    </SortableTh>
+                    <SortableTh column="tvarpct" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Share of TVaR">
+                      TVaR %
+                    </SortableTh>
+                    <SortableTh column="varpct" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Share of VaR">
+                      VaR %
+                    </SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {sortedShareRows.map((r) => (
+                  {layerTableRows.map((r) => (
                     <tr key={r.layerKey} className={isOffRiskStatus(r.status) ? 'row-off-risk' : undefined}>
                       <td>
                         <div style={{ fontWeight: 600, fontSize: 12 }}>{r.cedentName}</div>

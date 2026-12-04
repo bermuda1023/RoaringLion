@@ -13,8 +13,10 @@ export function DealStatusBadge({ status }: { status: string }) {
   );
 }
 
-/** Status cell for an optimizer row: the deal's status, or a marker for the candidate retro hedge. */
+/** Status cell for an optimizer row: the deal's status, or a marker for the unplaced retro candidate. */
 export function LayerStatusBadge({ status, direction }: { status: string; direction: string }) {
-  if (direction === 'EXTERNAL_RETRO') return <span className="badge">HEDGE CANDIDATE</span>;
+  if (status === 'PLANNED' && (direction === 'EXTERNAL_RETRO' || direction === 'INTERNAL_CEDED')) {
+    return <span className="badge">HEDGE CANDIDATE</span>;
+  }
   return <DealStatusBadge status={status} />;
 }

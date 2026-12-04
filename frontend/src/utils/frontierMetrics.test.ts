@@ -6,6 +6,8 @@ import {
   collateralReturnPct,
   computeTangentRay,
   detectActivePreset,
+  axesForObjective,
+  findObjectivePeak,
   findPeakReturnOnCollateralPoint,
   findPeakReturnRiskPoint,
   formatAxisTick,
@@ -108,6 +110,14 @@ describe('frontierMetrics helpers', () => {
     expect(collateralReturnPct(frontier[0].metrics)).toBeCloseTo(25, 4);
     expect(collateralReturnPct(frontier[1].metrics)).toBeCloseTo(15, 4);
     expect(findPeakReturnOnCollateralPoint(frontier)?.pointIndex).toBe(0);
+    expect(findObjectivePeak(frontier, 'MAX_RETURN_ON_COLLATERAL')?.pointIndex).toBe(0);
+    expect(findObjectivePeak(frontier, 'MAX_EXPECTED_PROFIT')?.pointIndex).toBe(1);
+    expect(axesForObjective('MAX_RETURN_ON_COLLATERAL')).toEqual({
+      xKey: 'deployedCollateralM',
+      yKey: 'returnOnCollateralPct',
+    });
+    expect(axesForObjective('MAX_EXPECTED_PROFIT').yKey).toBe('expectedProfitM');
+    expect(getAxisPlotValue(frontier[0].metrics, 'returnOnCollateralPct')).toBeCloseTo(25, 4);
   });
 
   it('builds an origin iso-ratio tangent ray through the peak point', () => {

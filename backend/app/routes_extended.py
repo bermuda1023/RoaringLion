@@ -287,6 +287,60 @@ def create_extended_router(
                     lookup[deal.programme_id] = deal
         return deals, lookup, total
 
+    def _catalog_in_force_hedges(
+        mode: OptimizerMode,
+        included_statuses: list[ProgrammeStatus] | None,
+        view: ViewOfRisk,
+        *,
+        search: str | None = None,
+    ) -> list[OptimizerLayerCatalogItem]:
+        """In-force retro (UNL and ILW) for the selected statuses. Not a second solver item."""
+        statuses = [
+            s
+            for s in resolve_optimizer_statuses(mode, included_statuses)
+            if s in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)
+        ]
+        if not statuses:
+            return []
+        bound, _ = contract_store.query_contracts(statuses=statuses, search=search or None, order_by="NAME")
+        hedges = [c for c in select_in_force_hedges(bound) if is_hedge_direction(c.direction)]
+        if not hedges:
+            return []
+        deals = [contract_to_programme_deal(c) for c in hedges]
+        lookup = {d.programme_id: d for d in deals}
+        hedge_ids = set(lookup)
+        linked_ids = {
+            str(n.params.get("contractId") or "").strip()
+            for d in deals
+            for n in d.graph.nodes
+            if n.node_type == NodeType.PRICING_OUTPUT
+        } - set(lookup) - {""}
+        if linked_ids:
+            targets, _ = contract_store.query_contracts(programme_ids=linked_ids)
+            lookup.update({c.programme_id: contract_to_programme_deal(c) for c in targets})
+        try:
+            layers = list_optimizable_layers(
+                programmes=deals,
+                yelt=sim_store.get_yelt(base_sim_id),
+                ind_yelt=sim_store.get_yelt(ind_sim_id),
+                view=view,
+                mode=mode,
+                included_statuses=statuses,
+                all_programmes=lookup,
+                portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+            )
+        except ValueError:
+            return []
+        return [
+            layer
+            for layer in layers
+            if layer.programme_id in hedge_ids
+            and layer.layer_key != "cand-retro-ilw-fl"
+            and is_hedge_direction(layer.direction)
+            and layer.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value)
+            and layer.current_share > 1e-9
+        ]
+
     def _in_force_hedge_recovery(
         as_of_date: str | None,
         view: ViewOfRisk,
@@ -599,9 +653,13 @@ def create_extended_router(
         mode: str = Query(default="FORWARD_PLANNING"),
         included_statuses: list[ProgrammeStatus] | None = Query(default=None, alias="includedStatuses"),
     ) -> list[OptimizerLayerCatalogItem]:
-        """Every layer of every deal in the selected statuses, unpaged. Prefer `/api/optimizer/candidates`."""
+        """Every layer of every deal in the selected statuses, unpaged, plus bound ILW hedges.
+
+        Prefer `/api/optimizer/candidates` for a page. This catalog is what book-wide participation
+        presets apply to, so an in-force ILW hedge is visible from any page.
+        """
         safe_mode: OptimizerMode = "CURRENT" if mode == "CURRENT" else "FORWARD_PLANNING"
-        deals, lookup, _ = _optimizer_universe(safe_mode, included_statuses or None)
+        deals, lookup, _ = _optimizer_universe(safe_mode, included_statuses or None, with_ilw_hedges=True)
         try:
             return list_optimizable_layers(
                 programmes=deals,
@@ -679,6 +737,7 @@ def create_extended_router(
             offset=offset,
             programme_ids=[d.programme_id for d in deals],
             layers=[l for l in layers if l.layer_key != "cand-retro-ilw-fl" and l.direction == "ASSUMED"],
+            in_force_hedge_layers=_catalog_in_force_hedges(mode, chosen, view, search=search.strip() or None),
             retro_candidate=next((l for l in layers if l.layer_key == "cand-retro-ilw-fl"), None),
             universe_deployed_capital_m=float(summary["deployed_capital_m"]),
             universe_max_layer_limit_1x_m=float(summary["max_layer_limit_1x_m"]),

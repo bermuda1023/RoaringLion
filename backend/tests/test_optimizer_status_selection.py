@@ -139,8 +139,17 @@ def test_default_selection_gives_what_the_previous_rule_gave(deals):
             all_programmes=all_deals,
         )
         got = client.get(f"/api/optimizer/layers?view=ADJUSTED&mode={mode}").json()
-        assert {l["layerKey"]: l for l in got} == {l.layer_key: l.model_dump(by_alias=True, mode="json") for l in expected}
-        assert len(got) == len(expected) > 1
+        got_by = {l["layerKey"]: l for l in got}
+        expected_by = {l.layer_key: l.model_dump(by_alias=True, mode="json") for l in expected}
+        assert set(expected_by) <= set(got_by)
+        for key, layer in expected_by.items():
+            assert got_by[key] == layer
+        for key in set(got_by) - set(expected_by):
+            extra = got_by[key]
+            assert extra["direction"] in ("EXTERNAL_RETRO", "INTERNAL_CEDED")
+            assert extra["status"] in ("BOUND", "BOUND_FOR_OPS")
+            assert extra["currentShare"] > 0
+        assert len(expected_by) > 1
 
 
 def test_manifest_records_the_statuses_asked_for_and_the_ones_used(deals):
@@ -477,6 +486,12 @@ def test_candidates_report_defaults_counts_and_each_deals_status(deals):
     assert deals["declined"] not in page["programmeIds"]
     assert all(l["direction"] == "ASSUMED" for l in page["layers"])
     assert page["retroCandidate"] is None
+    pinned = {l["programmeId"]: l for l in page["inForceHedgeLayers"]}
+    assert pinned["prog-syn-036"]["direction"] == "EXTERNAL_RETRO"
+    assert pinned["prog-syn-036"]["status"] == "BOUND"
+    assert pinned["prog-syn-037"]["status"] == "BOUND"
+    assert "prog-syn-038" not in pinned
+    assert all(l["programmeId"] not in pinned for l in page["layers"])
 
     with_declined = _candidates(mode="FORWARD_PLANNING", includedStatuses=["DECLINED", "BOUND"], limit=100)
     assert with_declined["usesDefaultStatuses"] is False
