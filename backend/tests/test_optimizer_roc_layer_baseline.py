@@ -171,10 +171,15 @@ def test_layer_level_bounds_exclude_limit_premium_and_cat_portfolio_constraints(
     assumed = [l for l in layers if l["direction"] == "ASSUMED" and l["limit1xM"] > 5.0 and l["premium1xM"] > 0.5]
     assert len(assumed) >= 4
 
-    excluded_layer = assumed[0]
-    locked_layer = assumed[1]
-    limit_bounded_layer = assumed[2]
-    prem_bounded_layer = assumed[3]
+    single_layer_cap_m = 28.0
+    # A locked line is a set row too. Pick one whose current limit already fits the single-layer cap.
+    locked_layer = next(
+        l for l in assumed if l["currentShare"] * l["limit1xM"] <= single_layer_cap_m + 1e-6
+    )
+    remaining = [l for l in assumed if l["layerKey"] != locked_layer["layerKey"]]
+    excluded_layer = remaining[0]
+    limit_bounded_layer = remaining[1]
+    prem_bounded_layer = remaining[2]
 
     max_lim_target = round(limit_bounded_layer["limit1xM"] * 0.25, 4)
     min_lim_target = round(limit_bounded_layer["limit1xM"] * 0.10, 4)
@@ -190,7 +195,7 @@ def test_layer_level_bounds_exclude_limit_premium_and_cat_portfolio_constraints(
             "totalCapital": 500.0,
             "maxTvar100M": 350.0,
             "maxTvar250M": 420.0,
-            "maxSingleLayerLimitM": 28.0,
+            "maxSingleLayerLimitM": single_layer_cap_m,
             "maxSingleLayerCapitalPct": 18.0,
             "includeRetroIlwCandidate": False,
             "layerBounds": [

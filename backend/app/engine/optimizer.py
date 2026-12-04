@@ -257,6 +257,26 @@ class RetroHedgeIdeasResponse(CamelModel):
     ideas: list[RetroHedgeIdea] = []
 
 
+# A removed Tail VaR row used to be sent as this dollar cap. It is not a limit.
+_TVAR_CAP_SENTINEL = 999_999.0
+# Catalogue noise on a tail in $m. Not a percentage allowance over the cap.
+_TVAR_ABS_EPS = 0.05
+
+
+def _active_tvar_cap(value: float | None) -> float | None:
+    """A set Tail VaR max, or None when the row is empty, removed, or the old sentinel."""
+    if value is None:
+        return None
+    cap = float(value)
+    if not math.isfinite(cap) or cap >= _TVAR_CAP_SENTINEL:
+        return None
+    return cap
+
+
+def _unbounded_tvar_bound() -> float:
+    return float(highspy.kHighsInf)
+
+
 class RocConstraint(CamelModel):
     metric: RocMetricType = "VAR"
     return_period: float | None = Field(default=10.0, ge=2.0, le=1000.0, allow_inf_nan=False)
@@ -286,8 +306,9 @@ class OptimizerRequest(CamelModel):
     total_capital: float = Field(default=160.0, gt=0, le=1_000_000, allow_inf_nan=False)
     max_deployed_collateral: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     min_deployed_collateral: float = Field(default=0.0, ge=0, le=1_000_000, allow_inf_nan=False)
-    max_tvar_100_m: float = Field(default=110.0, gt=0, le=1_000_000, allow_inf_nan=False)
-    max_tvar_250_m: float = Field(default=135.0, gt=0, le=1_000_000, allow_inf_nan=False)
+    # None means that Tail VaR row is not set. The old 1_000_000 figure is the same as None.
+    max_tvar_100_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
+    max_tvar_250_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
     max_el_capital_ratio: float | None = Field(default=None, gt=0, le=5, allow_inf_nan=False)
     max_single_cedent_limit_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
     max_single_layer_limit_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
@@ -369,6 +390,11 @@ class OptimizerRequest(CamelModel):
             if not self.included_statuses:
                 raise ValueError("includedStatuses must name at least one status (omit it to use the mode's defaults)")
             self.included_statuses = resolve_optimizer_statuses(self.mode, self.included_statuses)
+        # A removed row used to send 1_000_000 so the old default would not re-cap the book.
+        # That figure is not a limit, on the dedicated rows or on an extra Tail VaR row.
+        self.max_tvar_100_m = _active_tvar_cap(self.max_tvar_100_m)
+        self.max_tvar_250_m = _active_tvar_cap(self.max_tvar_250_m)
+        self.tvar_caps = [tc for tc in self.tvar_caps if _active_tvar_cap(tc.max_tvar_m) is not None]
         return self
 
 
@@ -2119,6 +2145,8 @@ class _HighsModelHandle:
     z1000_start: int | None = None
     inv_1000: float | None = None
     roc_constraints: list[RocConstraint] | None = None
+    user_tvar_100_m: float | None = None
+    user_tvar_250_m: float | None = None
 
 
 def _request_uses_integers(req: OptimizerRequest) -> bool:
@@ -2328,21 +2356,23 @@ def _build_highs_model(
                 h.addRow(-highspy.kHighsInf, 1.0, len(ys), ys, [1.0] * len(ys))
                 row_cursor += 1
 
-    # 2. 1-in-100 TVaR (Rockafellar-Uryasev)
+    # 2. 1-in-100 TVaR (Rockafellar-Uryasev). An empty row is unbounded, not a sentinel cap.
+    user_tvar_100 = _active_tvar_cap(req.max_tvar_100_m)
     tvar_100_row = add_named_row(
         "Max 1-in-100 AEP TVaR ($M)",
         -highspy.kHighsInf,
-        float(req.max_tvar_100_m),
+        user_tvar_100 if user_tvar_100 is not None else _unbounded_tvar_bound(),
         [alpha100_idx] + list(range(z100_start, z100_start + s_count)),
         [1.0] + [inv_100] * s_count,
         tag="tvar_100",
     )
 
-    # 3. 1-in-250 TVaR (Rockafellar-Uryasev)
+    # 3. 1-in-250 TVaR (Rockafellar-Uryasev). An empty row is unbounded, not a sentinel cap.
+    user_tvar_250 = _active_tvar_cap(req.max_tvar_250_m)
     tvar_250_row = add_named_row(
         "Max 1-in-250 AEP TVaR ($M)",
         -highspy.kHighsInf,
-        float(req.max_tvar_250_m),
+        user_tvar_250 if user_tvar_250 is not None else _unbounded_tvar_bound(),
         [alpha250_idx] + list(range(z250_start, z250_start + s_count)),
         [1.0] + [inv_250] * s_count,
         tag="tvar_250",
@@ -2521,6 +2551,8 @@ def _build_highs_model(
         z1000_start=z1000_start,
         inv_1000=inv_1000,
         roc_constraints=list(req.roc_constraints),
+        user_tvar_100_m=user_tvar_100,
+        user_tvar_250_m=user_tvar_250,
     )
 
 
@@ -2576,6 +2608,8 @@ def _extract_diagnostics(
                     shadow_price=shadow,
                 )
             )
+            continue
+        if tag in ("tvar_100", "tvar_250") and _active_tvar_cap(limit_disp) is None:
             continue
         slack = limit_disp - act
         shadow: float | None = None
@@ -2712,12 +2746,22 @@ def _solve_handle(
     h = handle.highs
     m = handle.m
     ub_overrides: dict[int, float] = {}
-    if max_tvar_100_m is not None:
-        h.changeRowBounds(handle.tvar_100_row, -highspy.kHighsInf, float(max_tvar_100_m))
-        ub_overrides[handle.tvar_100_row] = float(max_tvar_100_m)
-    if max_tvar_250_m is not None:
-        h.changeRowBounds(handle.tvar_250_row, -highspy.kHighsInf, float(max_tvar_250_m))
-        ub_overrides[handle.tvar_250_row] = float(max_tvar_250_m)
+
+    def _apply_tail_bound(row: int, requested: float | None, user_cap: float | None) -> None:
+        if requested is None:
+            return
+        bound = float(requested)
+        cap = _active_tvar_cap(user_cap)
+        if cap is not None:
+            bound = min(bound, cap)
+        if _active_tvar_cap(bound) is None:
+            h.changeRowBounds(row, -highspy.kHighsInf, highspy.kHighsInf)
+            return
+        h.changeRowBounds(row, -highspy.kHighsInf, bound)
+        ub_overrides[row] = bound
+
+    _apply_tail_bound(handle.tvar_100_row, max_tvar_100_m, handle.user_tvar_100_m)
+    _apply_tail_bound(handle.tvar_250_row, max_tvar_250_m, handle.user_tvar_250_m)
 
     h.run()
     status_str = h.modelStatusToString(h.getModelStatus())
@@ -2863,6 +2907,188 @@ def _solve_max_return_on_collateral(
     return solver_name, best_status, best_w, diags
 
 
+def _tail_row_bounds(req: OptimizerRequest, budget_250: float | None = None) -> tuple[float, float]:
+    """HiGHS bounds for one solve.
+
+    A set 1-in-100 row stays at that max. It is not replaced by the 1-in-250 budget.
+    A set 1-in-250 row is a ceiling: a frontier budget may be tighter, never looser.
+    An empty row is unbounded.
+    """
+    cap_100 = _active_tvar_cap(req.max_tvar_100_m)
+    bound_100 = cap_100 if cap_100 is not None else _unbounded_tvar_bound()
+    cap_250 = _active_tvar_cap(req.max_tvar_250_m)
+    if budget_250 is None:
+        bound_250 = cap_250 if cap_250 is not None else _unbounded_tvar_bound()
+    else:
+        bound_250 = float(budget_250)
+        if cap_250 is not None:
+            bound_250 = min(bound_250, cap_250)
+    return bound_100, bound_250
+
+
+def _portfolio_constraint_breaches(
+    req: OptimizerRequest,
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    weights: np.ndarray,
+    *,
+    tvar_100_limit: float | None = None,
+    tvar_250_limit: float | None = None,
+) -> list[str]:
+    """Names of set constraints this book breaks, using the same definitions as the baseline readout.
+
+    Pass the limits that were actually enforced. None means that tail row is not set.
+    A breach is over the cap, not within a percentage slack.
+    """
+    breaches: list[str] = []
+    m, n_trials = mat.shape
+    w = np.asarray(weights, dtype=np.float64)
+    port_loss = _portfolio_loss_vec(mat, w)
+    cap_100 = _active_tvar_cap(tvar_100_limit)
+    cap_250 = _active_tvar_cap(tvar_250_limit)
+
+    rps: set[float] = set()
+    if cap_100 is not None:
+        rps.add(100.0)
+    if cap_250 is not None:
+        rps.add(250.0)
+    for tc in req.tvar_caps:
+        if not tc.region_peril_key:
+            rps.add(float(tc.return_period))
+    for rc in req.roc_constraints:
+        if rc.metric in ("VAR", "TVAR") and rc.return_period is not None:
+            rps.add(float(rc.return_period))
+    vt = _eval_var_tvar_at_rps(port_loss, sorted(rps)) if rps else {}
+
+    if cap_100 is not None and float(vt[100.0][1]) > cap_100 + _TVAR_ABS_EPS:
+        breaches.append("max_tvar_100")
+    if cap_250 is not None and float(vt[250.0][1]) > cap_250 + _TVAR_ABS_EPS:
+        breaches.append("max_tvar_250")
+    for tc in req.tvar_caps:
+        rp = float(tc.return_period)
+        if tc.region_peril_key:
+            sub_idxs = [i for i, it in enumerate(items) if tc.region_peril_key in it["region_perils"]]
+            if sub_idxs and n_trials > 0:
+                sub_loss = np.zeros(n_trials, dtype=np.float64)
+                for i in sub_idxs:
+                    wi = float(w[i])
+                    if abs(wi) > 1e-12:
+                        sub_loss += wi * mat[i]
+                tv = _eval_var_tvar_at_rps(sub_loss, [rp])[rp][1]
+            else:
+                tv = 0.0
+        else:
+            tv = vt[rp][1]
+        if float(tv) > float(tc.max_tvar_m) + _TVAR_ABS_EPS:
+            scope = tc.region_peril_key or ""
+            breaches.append(f"tvar:{int(round(rp))}:{scope}")
+
+    deployed = float(sum(float(w[i]) * _item_capital_1x(items[i]) for i in range(m)))
+    if deployed > req.effective_max_deployed_capital() + _TVAR_ABS_EPS:
+        breaches.append("fund_capital")
+    if deployed + 1e-3 < float(req.min_deployed_collateral):
+        breaches.append("min_deployed")
+
+    total_cap = float(req.total_capital)
+    if req.max_el_capital_ratio is not None and total_cap > 1e-9:
+        expected_loss = float(np.mean(port_loss)) if n_trials > 0 else 0.0
+        if max(0.0, expected_loss) / total_cap > float(req.max_el_capital_ratio) + 1e-4:
+            breaches.append("el_cap")
+
+    limit_by_rp: dict[str, float] = {}
+    cedent_limits: dict[str, float] = {}
+    total_assumed_limit = 0.0
+    agg_limit = 0.0
+    occ_limit = 0.0
+    max_layer_lim = 0.0
+    max_layer_cap = 0.0
+    for i, it in enumerate(items):
+        if is_hedge_direction(it["direction"]):
+            continue
+        held_lim = float(w[i]) * float(it["limit_1x"])
+        held_cap = float(w[i]) * _item_capital_1x(it)
+        total_assumed_limit += held_lim
+        struct = str(it.get("layer_structure") or "OCCURRENCE")
+        if struct == "AGGREGATE":
+            agg_limit += held_lim
+        elif struct == "OCCURRENCE":
+            occ_limit += held_lim
+        for rpk in it["region_perils"]:
+            limit_by_rp[rpk] = limit_by_rp.get(rpk, 0.0) + held_lim
+        ced = str(it["cedent_name"])
+        cedent_limits[ced] = cedent_limits.get(ced, 0.0) + held_lim
+        if held_lim > max_layer_lim:
+            max_layer_lim = held_lim
+        if held_cap > max_layer_cap:
+            max_layer_cap = held_cap
+        if float(w[i]) > 1e-6:
+            reason = _item_filter_reason(req, it)
+            if reason is not None:
+                breaches.append(f"filter:{it['layer_key']}")
+
+    for cap in req.region_peril_caps:
+        if limit_by_rp.get(cap.region_peril_key, 0.0) > float(cap.max_limit_m) + _TVAR_ABS_EPS:
+            breaches.append(f"rp_cap:{cap.region_peril_key}")
+    if req.max_single_cedent_limit_m is not None and cedent_limits:
+        if max(cedent_limits.values()) > float(req.max_single_cedent_limit_m) + _TVAR_ABS_EPS:
+            breaches.append("single_cedent")
+    if req.max_single_layer_limit_m is not None and max_layer_lim > float(req.max_single_layer_limit_m) + _TVAR_ABS_EPS:
+        breaches.append("single_layer_limit")
+    if req.max_single_layer_capital_pct is not None and total_cap > 1e-9:
+        if (max_layer_cap / total_cap) * 100.0 > float(req.max_single_layer_capital_pct) + 0.05:
+            breaches.append("single_layer_capital_pct")
+    if req.max_aggregate_share_pct is not None and total_assumed_limit > 1e-9:
+        if (agg_limit / total_assumed_limit) * 100.0 > float(req.max_aggregate_share_pct) + 0.05:
+            breaches.append("max_agg_share")
+    if req.max_occurrence_share_pct is not None and total_assumed_limit > 1e-9:
+        if (occ_limit / total_assumed_limit) * 100.0 > float(req.max_occurrence_share_pct) + 0.05:
+            breaches.append("max_occ_share")
+
+    yield_m = total_cap * 0.03
+    net_income = float(sum(float(w[i]) * _item_net_income_1x(items[i]) for i in range(m)))
+    expected_profit = float(sum(float(w[i]) * float(items[i]["profit_1x"]) for i in range(m)))
+    for rc in req.roc_constraints:
+        if rc.metric == "EXPECTED":
+            mean_roc = ((expected_profit + yield_m) / total_cap) * 100.0 if total_cap > 1e-9 else 0.0
+            if mean_roc + 0.05 < float(rc.min_roc_pct):
+                breaches.append("roc:EXPECTED")
+        else:
+            rp = float(rc.return_period or 10.0)
+            loss_rp = vt[rp][0] if rc.metric == "VAR" else vt[rp][1]
+            act_roc = ((net_income + yield_m - loss_rp) / total_cap) * 100.0 if total_cap > 1e-9 else 0.0
+            if act_roc + 0.05 < float(rc.min_roc_pct):
+                breaches.append(f"roc:{rc.metric}:{int(round(rp))}")
+    return breaches
+
+
+def _tail_caps_exceeded(
+    req: OptimizerRequest,
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    weights: np.ndarray,
+    *,
+    tvar_100_limit: float | None = None,
+    tvar_250_limit: float | None = None,
+) -> bool:
+    return any(
+        name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:")
+        for name in _portfolio_constraint_breaches(
+            req,
+            items,
+            mat,
+            weights,
+            tvar_100_limit=tvar_100_limit,
+            tvar_250_limit=tvar_250_limit,
+        )
+    )
+
+
+def _demote_if_illegal(status: str, breaches: list[str]) -> str:
+    if breaches and status in ("Optimal", "Feasible"):
+        return "Infeasible"
+    return status
+
+
 def _solve_max_return_on_collateral_enriched(
     *,
     req: OptimizerRequest,
@@ -2878,11 +3104,13 @@ def _solve_max_return_on_collateral_enriched(
     )
     if status_str in ("Optimal", "Feasible"):
         for _ in range(2):
-            w_mat = _weighted_mat(mat, opt_w, w_mat_buf)
-            multi = rle.euler_cotvar_multi(w_mat, [100.0, 250.0])
-            if (
-                float(multi[0][1]) <= req.max_tvar_100_m * 1.015 + 0.25
-                and float(multi[1][1]) <= req.max_tvar_250_m * 1.015 + 0.25
+            if not _tail_caps_exceeded(
+                req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=req.max_tvar_100_m,
+                tvar_250_limit=req.max_tvar_250_m,
             ):
                 break
             missing = _missing_tail_trials(mat, cur_idx, opt_w, top_k=1200)
@@ -2894,6 +3122,18 @@ def _solve_max_return_on_collateral_enriched(
             )
             if status_str not in ("Optimal", "Feasible"):
                 break
+    if status_str in ("Optimal", "Feasible"):
+        status_str = _demote_if_illegal(
+            status_str,
+            _portfolio_constraint_breaches(
+                req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=req.max_tvar_100_m,
+                tvar_250_limit=req.max_tvar_250_m,
+            ),
+        )
     return solver_name, status_str, opt_w, diags, cur_idx
 
 
@@ -3091,13 +3331,13 @@ def _solve_max_return_on_tvar_enriched(
     for _ in range(max_rounds):
         if status_str not in ("Optimal", "Feasible"):
             break
-        w_mat = _weighted_mat(mat, opt_w, w_mat_buf)
-        multi = rle.euler_cotvar_multi(w_mat, [100.0, 250.0])
-        act_100 = float(multi[0][1])
-        act_250 = float(multi[1][1])
-        violated = (
-            act_100 > req.max_tvar_100_m * 1.015 + 0.25
-            or act_250 > req.max_tvar_250_m * 1.015 + 0.25
+        violated = _tail_caps_exceeded(
+            req,
+            items,
+            mat,
+            opt_w,
+            tvar_100_limit=req.max_tvar_100_m,
+            tvar_250_limit=req.max_tvar_250_m,
         )
         missing_parts: list[np.ndarray] = []
         if probe_w is not None:
@@ -3121,6 +3361,18 @@ def _solve_max_return_on_tvar_enriched(
         cur_idx = np.unique(np.concatenate([cur_idx, extra]))
         solver_name, status_str, opt_w, diags, probe_w = _solve_max_return_on_tvar(
             req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx], horizon_rp=horizon_rp, w_mat_buf=w_mat_buf
+        )
+    if status_str in ("Optimal", "Feasible"):
+        status_str = _demote_if_illegal(
+            status_str,
+            _portfolio_constraint_breaches(
+                req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=req.max_tvar_100_m,
+                tvar_250_limit=req.max_tvar_250_m,
+            ),
         )
     return solver_name, status_str, opt_w, diags, cur_idx
 
@@ -3163,11 +3415,13 @@ def _solve_core(
     solver_name, status_str, opt_w, diags = _solve_handle(handle, mat=mat, w_mat_buf=w_mat_buf)
     if cur_idx is not None and status_str in ("Optimal", "Feasible"):
         for _ in range(2):
-            w_mat = _weighted_mat(mat, opt_w, w_mat_buf)
-            multi = rle.euler_cotvar_multi(w_mat, [100.0, 250.0])
-            if (
-                float(multi[0][1]) <= req.max_tvar_100_m * 1.015 + 0.25
-                and float(multi[1][1]) <= req.max_tvar_250_m * 1.015 + 0.25
+            if not _tail_caps_exceeded(
+                req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=req.max_tvar_100_m,
+                tvar_250_limit=req.max_tvar_250_m,
             ):
                 break
             missing = _missing_tail_trials(mat, cur_idx, opt_w, top_k=1200)
@@ -3177,6 +3431,18 @@ def _solve_core(
             del handle
             handle = _build_highs_model(req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx])
             solver_name, status_str, opt_w, diags = _solve_handle(handle, mat=mat, w_mat_buf=w_mat_buf)
+    if status_str in ("Optimal", "Feasible"):
+        status_str = _demote_if_illegal(
+            status_str,
+            _portfolio_constraint_breaches(
+                req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=req.max_tvar_100_m,
+                tvar_250_limit=req.max_tvar_250_m,
+            ),
+        )
     del handle
     return solver_name, status_str, opt_w, diags
 
@@ -3240,6 +3506,22 @@ def solve_portfolio_optimization(
                 req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
             )
             del tail_mat
+        if status_str in ("Optimal", "Feasible"):
+            illegal = _portfolio_constraint_breaches(
+                req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=req.max_tvar_100_m,
+                tvar_250_limit=req.max_tvar_250_m,
+            )
+            if illegal:
+                status_str = "Infeasible"
+                opt_w = cur_w
+                diags = []
+    if status_str not in ("Optimal", "Feasible"):
+        opt_w = cur_w
+        diags = []
 
     opt_multi = rle.euler_cotvar_multi(_weighted_mat(mat, opt_w, w_mat_buf), [100.0, 250.0, 1000.0])
     opt_tvar_100 = float(opt_multi[0][1])
@@ -3378,17 +3660,55 @@ def compute_efficient_frontier(
     w_mat_buf = np.empty(mat.shape, dtype=np.float64)
     yield_m = req.total_capital * 0.03
 
-    tvar_grid = np.linspace(max(40.0, req.max_tvar_250_m * 0.45), req.max_tvar_250_m * 1.25, num_points)
-    points: list[FrontierPoint] = []
-    for cap in tvar_grid:
-        _, status_str, opt_w, _ = _solve_handle(
+    user_250 = _active_tvar_cap(req.max_tvar_250_m)
+    if user_250 is None:
+        b100, b250 = _tail_row_bounds(req)
+        _, probe_status, probe_w, _ = _solve_handle(
             handle,
             mat=mat,
-            max_tvar_100_m=float(cap),
-            max_tvar_250_m=float(cap),
+            max_tvar_100_m=b100,
+            max_tvar_250_m=b250,
             w_mat_buf=w_mat_buf,
             restore_var_cuts=True,
         )
+        top = 40.0
+        if probe_status in ("Optimal", "Feasible"):
+            _, probe_tv, _ = rle.euler_cotvar(_weighted_mat(mat, probe_w, w_mat_buf), 250.0)
+            if float(probe_tv) > 5.0:
+                top = float(probe_tv)
+    else:
+        top = user_250
+    lo = max(40.0, top * 0.45)
+    if top <= lo + 1.0:
+        lo = max(5.0, top * 0.35)
+        top = max(lo + 5.0, top)
+    tvar_grid = np.linspace(lo, top, num_points)
+    if user_250 is not None:
+        tvar_grid = np.minimum(tvar_grid, user_250)
+        tvar_grid[-1] = user_250
+    points: list[FrontierPoint] = []
+    for cap in tvar_grid:
+        b100, b250 = _tail_row_bounds(req, budget_250=float(cap))
+        _, status_str, opt_w, _ = _solve_handle(
+            handle,
+            mat=mat,
+            max_tvar_100_m=b100,
+            max_tvar_250_m=b250,
+            w_mat_buf=w_mat_buf,
+            restore_var_cuts=True,
+        )
+        if status_str in ("Optimal", "Feasible"):
+            status_str = _demote_if_illegal(
+                status_str,
+                _portfolio_constraint_breaches(
+                    req,
+                    items,
+                    mat,
+                    opt_w,
+                    tvar_100_limit=req.max_tvar_100_m,
+                    tvar_250_limit=req.max_tvar_250_m,
+                ),
+            )
         _, opt_tvar_250, _ = rle.euler_cotvar(_weighted_mat(mat, opt_w, w_mat_buf), 250.0)
         opt_profit = float(sum(opt_w[i] * items[i]["profit_1x"] for i in range(m)))
         opt_roc = ((opt_profit + yield_m) / req.total_capital) * 100.0
@@ -3805,7 +4125,10 @@ def explore_efficient_frontier(
         infeasible_pts = [
             FrontierExplorerPoint(
                 point_index=idx,
-                target_tvar_250_m=round(float(req.max_tvar_250_m), 2),
+                target_tvar_250_m=round(
+                    float(req.max_tvar_250_m) if req.max_tvar_250_m is not None else float(init_snap.tvar_250_m),
+                    2,
+                ),
                 status="Infeasible",
                 solver=solver_name,
                 metrics=init_snap,
@@ -3888,36 +4211,48 @@ def explore_efficient_frontier(
     )
     handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
 
-    # Probe the maximum achievable TVaR-250 under all non-TVaR constraints (collateral, RP caps, layer bounds)
-    # so the grid spans the active frontier cleanly instead of piling duplicate points on a flat plateau.
-    hi_cap = max(req.max_tvar_250_m * 1.35, init_snap.tvar_250_m * 1.45)
+    # Probe the highest 1-in-250 TVaR still inside every set constraint, so the grid does not
+    # climb past a cap or stack duplicate points on a flat plateau. An empty 1-in-250 row is unbounded.
+    user_250 = _active_tvar_cap(req.max_tvar_250_m)
+    probe_100, probe_250 = _tail_row_bounds(layer_req)
     _, probe_status, probe_w, _ = _solve_handle(
-        handle, mat=mat, max_tvar_100_m=hi_cap, max_tvar_250_m=hi_cap, w_mat_buf=w_mat_buf, restore_var_cuts=True
+        handle,
+        mat=mat,
+        max_tvar_100_m=probe_100,
+        max_tvar_250_m=probe_250,
+        w_mat_buf=w_mat_buf,
+        restore_var_cuts=True,
     )
     probe_tvar_250 = 0.0
     if probe_status in ("Optimal", "Feasible"):
         _, probe_tvar_250, _ = rle.euler_cotvar(_weighted_mat(mat, probe_w, w_mat_buf), 250.0)
         probe_tvar_250 = float(probe_tvar_250)
 
-    eff_hi = min(hi_cap, probe_tvar_250) if probe_tvar_250 > 5.0 else hi_cap
-    lo_cap = max(15.0, min(req.max_tvar_250_m, init_snap.tvar_250_m, eff_hi) * 0.35)
+    if user_250 is not None:
+        eff_hi = min(user_250, probe_tvar_250) if probe_tvar_250 > 5.0 else user_250
+    else:
+        eff_hi = probe_tvar_250 if probe_tvar_250 > 5.0 else max(float(init_snap.tvar_250_m) * 1.45, 40.0)
+    anchor_250 = user_250 if user_250 is not None else eff_hi
+    lo_cap = max(15.0, min(anchor_250, init_snap.tvar_250_m, eff_hi) * 0.35)
     if eff_hi <= lo_cap + 1.0:
         lo_cap = max(5.0, eff_hi * 0.35)
         eff_hi = max(lo_cap + 5.0, eff_hi)
 
     tvar_grid = np.linspace(lo_cap, eff_hi, num_points)
-    # Anchor the user's configured budget cap on the frontier (or at the top point when slack)
-    if req.max_tvar_250_m <= eff_hi:
-        budget_idx = int(np.argmin(np.abs(tvar_grid - req.max_tvar_250_m)))
-        tvar_grid[budget_idx] = req.max_tvar_250_m
+    # Anchor a set 1-in-250 cap on the frontier. Never place a budget above it.
+    if user_250 is not None:
+        if user_250 <= eff_hi + 1e-9:
+            budget_idx = int(np.argmin(np.abs(tvar_grid - user_250)))
+            tvar_grid[budget_idx] = user_250
+        else:
+            budget_idx = num_points - 1
+            tvar_grid[budget_idx] = user_250
+        tvar_grid = np.minimum(tvar_grid, user_250)
     else:
         budget_idx = num_points - 1
-        tvar_grid[budget_idx] = req.max_tvar_250_m
 
-    # Solve exact peak Return/TVaR portfolio:
-    # - For a MAX_RETURN_ON_TVAR_* objective, enforce ALL configured constraints (including max_tvar_100_m
-    #   and max_tvar_250_m) and include that exact fractional LP/MILP portfolio directly on the frontier.
-    # - Otherwise, probe the sweep's TVaR-250 knee so the peak Return/TVaR-250 point is represented on the curve.
+    # The exact ratio or collateral portfolio is solved under the same caps as the sweep.
+    # It is not placed on the curve when that solve breaks a set constraint.
     is_collateral_obj = req.objective == "MAX_RETURN_ON_COLLATERAL"
     is_ratio_obj = req.objective in RATIO_OBJECTIVE_RP
     preserve_exact = is_ratio_obj or is_collateral_obj
@@ -3925,13 +4260,7 @@ def explore_efficient_frontier(
     if is_ratio_obj or is_collateral_obj:
         peak_req = layer_req
     else:
-        peak_req = layer_req.model_copy(
-            update={
-                "objective": "MAX_RETURN_ON_TVAR_250",
-                "max_tvar_100_m": max(hi_cap, req.max_tvar_100_m),
-                "max_tvar_250_m": max(hi_cap, req.max_tvar_250_m),
-            }
-        )
+        peak_req = layer_req.model_copy(update={"objective": "MAX_RETURN_ON_TVAR_250"})
     # Release the sweep handle before building the next HiGHS model so only one model sits in RAM at once
     del handle
     if is_collateral_obj:
@@ -3965,9 +4294,10 @@ def explore_efficient_frontier(
                 # Preserve the exact fractional LP/MILP portfolio (critical for TVaR-100 / TVaR-1000
                 # and tight TVaR caps where the optimal portfolio may differ from a TVaR-250-only sweep).
                 exact_ratio_slot = pk_slot
+                exact_target = pk_tvar_250 if user_250 is None else min(user_250, pk_tvar_250)
                 exact_ratio_point = FrontierExplorerPoint(
                     point_index=pk_slot,
-                    target_tvar_250_m=round(min(req.max_tvar_250_m, pk_tvar_250), 2),
+                    target_tvar_250_m=round(exact_target, 2),
                     status=pk_status,
                     solver=pk_solver,
                     metrics=pk_snap,
@@ -3975,7 +4305,7 @@ def explore_efficient_frontier(
                     constraints=pk_diags,
                     return_period_contributions=pk_rp_stack,
                 )
-            elif pk_tvar_250 <= eff_hi:
+            elif pk_tvar_250 <= eff_hi and (user_250 is None or pk_tvar_250 <= user_250 + 1e-9):
                 tvar_grid[pk_slot] = pk_tvar_250
                 order = np.argsort(tvar_grid)
                 budget_idx = int(np.where(order == budget_idx)[0][0])
@@ -3989,16 +4319,38 @@ def explore_efficient_frontier(
             frontier_pts.append(exact_ratio_point)
             point_weights.append(pk_w.copy())
             continue
-        # Let the 1-in-250 sweep trace a strictly monotonic Pareto frontier without
-        # an artificial 1-in-100 kink; explicit user tvar_caps still apply verbatim.
+        # The 1-in-250 budget is this point's tail. A set 1-in-100 row stays at its own max.
+        # Every other set row stays in the model. A book that breaks one is not optimal.
+        b100, b250 = _tail_row_bounds(layer_req, budget_250=float(cap))
         solver_name, status_str, opt_w, diags = _solve_handle(
-            handle, mat=mat, max_tvar_100_m=float(cap), max_tvar_250_m=float(cap), w_mat_buf=w_mat_buf, restore_var_cuts=True
+            handle,
+            mat=mat,
+            max_tvar_100_m=b100,
+            max_tvar_250_m=b250,
+            w_mat_buf=w_mat_buf,
+            restore_var_cuts=True,
         )
         snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
             items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
         )
-        if status_str in ("Optimal", "Feasible") and snap.tvar_250_m > float(cap) * 1.02 + 0.35:
-            violated_slots.append((idx, float(cap), opt_w))
+        if status_str in ("Optimal", "Feasible"):
+            # Legality is every set row. The 1-in-250 budget is only where this point sits on the curve.
+            breaches = _portfolio_constraint_breaches(
+                layer_req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=layer_req.max_tvar_100_m,
+                tvar_250_limit=layer_req.max_tvar_250_m,
+            )
+            over_budget = float(snap.tvar_250_m) > float(cap) + _TVAR_ABS_EPS
+            tail_miss = over_budget or any(
+                name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:") for name in breaches
+            )
+            if tail_miss:
+                violated_slots.append((idx, float(cap), opt_w))
+            elif breaches:
+                status_str = "Infeasible"
         frontier_pts.append(
             FrontierExplorerPoint(
                 point_index=idx,
@@ -4013,33 +4365,71 @@ def explore_efficient_frontier(
         )
         point_weights.append(opt_w.copy())
 
-    # Batch-enrich tail scenarios once if any swept point materially exceeded its TVaR-250 target
-    if violated_slots:
+    # Add the heavy years the reduced tail missed, then drop any book that still breaks a set row.
+    for _ in range(2):
+        if not violated_slots:
+            break
         missing_batches = [_missing_tail_trials(mat, tail_idx, w, top_k=600) for _, _, w in violated_slots]
         extra = np.unique(np.concatenate(missing_batches)) if missing_batches else np.arange(0, dtype=np.int64)
-        if len(extra) > 0:
-            tail_idx = np.unique(np.concatenate([tail_idx, extra]))
-            tail_mat = mat[:, tail_idx]
-            del handle
-            handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
-            for idx, cap, _ in violated_slots:
-                solver_name, status_str, opt_w, diags = _solve_handle(
-                    handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
+        if len(extra) == 0:
+            break
+        tail_idx = np.unique(np.concatenate([tail_idx, extra]))
+        tail_mat = mat[:, tail_idx]
+        del handle
+        handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
+        still_open: list[tuple[int, float, np.ndarray]] = []
+        for idx, cap, _ in violated_slots:
+            b100, b250 = _tail_row_bounds(layer_req, budget_250=float(cap))
+            solver_name, status_str, opt_w, diags = _solve_handle(
+                handle,
+                mat=mat,
+                max_tvar_100_m=b100,
+                max_tvar_250_m=b250,
+                w_mat_buf=w_mat_buf,
+                restore_var_cuts=True,
+            )
+            snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
+                items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
+            )
+            breaches: list[str] = []
+            if status_str in ("Optimal", "Feasible"):
+                breaches = _portfolio_constraint_breaches(
+                    layer_req,
+                    items,
+                    mat,
+                    opt_w,
+                    tvar_100_limit=layer_req.max_tvar_100_m,
+                    tvar_250_limit=layer_req.max_tvar_250_m,
                 )
-                snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                    items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
-                )
-                frontier_pts[idx] = FrontierExplorerPoint(
-                    point_index=idx,
-                    target_tvar_250_m=round(cap, 2),
-                    status=status_str,
-                    solver=solver_name,
-                    metrics=snap,
-                    layers=layer_rows,
-                    constraints=diags,
-                    return_period_contributions=rp_stack,
-                )
-                point_weights[idx] = opt_w.copy()
+                over_budget = float(snap.tvar_250_m) > float(cap) + _TVAR_ABS_EPS
+                if breaches or over_budget:
+                    still_open.append((idx, float(cap), opt_w))
+            frontier_pts[idx] = FrontierExplorerPoint(
+                point_index=idx,
+                target_tvar_250_m=round(cap, 2),
+                status=status_str,
+                solver=solver_name,
+                metrics=snap,
+                layers=layer_rows,
+                constraints=diags,
+                return_period_contributions=rp_stack,
+            )
+            point_weights[idx] = opt_w.copy()
+        violated_slots = still_open
+    for idx, _, _ in violated_slots:
+        pt = frontier_pts[idx]
+        if pt.status not in ("Optimal", "Feasible"):
+            continue
+        breaches = _portfolio_constraint_breaches(
+            layer_req,
+            items,
+            mat,
+            point_weights[idx],
+            tvar_100_limit=layer_req.max_tvar_100_m,
+            tvar_250_limit=layer_req.max_tvar_250_m,
+        )
+        if breaches:
+            frontier_pts[idx] = pt.model_copy(update={"status": "Infeasible"})
 
     if req.suggest_retro_from_market and frontier_pts:
         retro_market_idxs = [i for i, it in enumerate(items) if it.get("retro_market")]
@@ -4077,9 +4467,22 @@ def explore_efficient_frontier(
                 )
                 handle = _build_highs_model(req=resolve_req, items=items, mat=mat, tail_mat=tail_mat)
                 cap = float(pt.target_tvar_250_m)
+                b100, b250 = _tail_row_bounds(layer_req, budget_250=cap)
                 solver_name, status_str, opt_w, diags = _solve_handle(
-                    handle, mat=mat, max_tvar_100_m=cap, max_tvar_250_m=cap, w_mat_buf=w_mat_buf
+                    handle, mat=mat, max_tvar_100_m=b100, max_tvar_250_m=b250, w_mat_buf=w_mat_buf
                 )
+                if status_str in ("Optimal", "Feasible"):
+                    status_str = _demote_if_illegal(
+                        status_str,
+                        _portfolio_constraint_breaches(
+                            layer_req,
+                            items,
+                            mat,
+                            opt_w,
+                            tvar_100_limit=layer_req.max_tvar_100_m,
+                            tvar_250_limit=layer_req.max_tvar_250_m,
+                        ),
+                    )
                 if status_str in ("Optimal", "Feasible"):
                     pt_w = opt_w.copy()
                     point_weights[idx] = pt_w
@@ -4152,38 +4555,36 @@ def explore_efficient_frontier(
     peak_1000_idx = _pick_peak_index(frontier_pts, "return_to_tvar_1000")
     peak_sd_idx = _pick_peak_index(frontier_pts, "return_to_std_dev")
 
-    feasible = [p for p in frontier_pts if p.status in ("Optimal", "Feasible")]
-    within_caps = [
-        p
-        for p in feasible
-        if p.metrics.tvar_250_m <= req.max_tvar_250_m * 1.02 + 0.5
-        and p.metrics.tvar_100_m <= req.max_tvar_100_m * 1.02 + 0.5
-    ]
-    rec_pool = within_caps if within_caps else feasible
+    # Only a point that met every set constraint is eligible. There is no fallback onto a breach.
+    legal = [p for p in frontier_pts if p.status in ("Optimal", "Feasible")]
+    exact_ok = (
+        exact_ratio_final_idx is not None
+        and frontier_pts[exact_ratio_final_idx].status in ("Optimal", "Feasible")
+    )
 
     if req.objective == "MAX_RETURN_ON_COLLATERAL":
         rec_idx = (
             exact_ratio_final_idx
-            if exact_ratio_final_idx is not None
-            else (_pick_peak_index(rec_pool, "return_on_collateral_pct") if rec_pool else 0)
+            if exact_ok
+            else (_pick_peak_index(legal, "return_on_collateral_pct") if legal else 0)
         )
     elif req.objective == "MAX_RETURN_ON_TVAR_250":
-        rec_idx = _pick_peak_index(rec_pool, "return_to_tvar_250") if rec_pool else (exact_ratio_final_idx or peak_250_idx)
+        rec_idx = _pick_peak_index(legal, "return_to_tvar_250") if legal else 0
     elif req.objective == "MAX_RETURN_ON_TVAR_100":
-        rec_idx = _pick_peak_index(rec_pool, "return_to_tvar_100") if rec_pool else (exact_ratio_final_idx or peak_100_idx)
+        rec_idx = _pick_peak_index(legal, "return_to_tvar_100") if legal else 0
     elif req.objective == "MAX_RETURN_ON_TVAR_1000":
-        rec_idx = _pick_peak_index(rec_pool, "return_to_tvar_1000") if rec_pool else (exact_ratio_final_idx or peak_1000_idx)
-    elif req.objective == "MIN_TVAR_250" and rec_pool:
-        rec_idx = min(rec_pool, key=lambda p: p.metrics.tvar_250_m).point_index
-    elif req.objective == "MAX_RISK_ADJUSTED_RETURN" and rec_pool:
+        rec_idx = _pick_peak_index(legal, "return_to_tvar_1000") if legal else 0
+    elif req.objective == "MIN_TVAR_250" and legal:
+        rec_idx = min(legal, key=lambda p: p.metrics.tvar_250_m).point_index
+    elif req.objective == "MAX_RISK_ADJUSTED_RETURN" and legal:
         rec_idx = max(
-            rec_pool,
+            legal,
             key=lambda p: p.metrics.expected_profit_m - req.risk_aversion_lambda * p.metrics.tvar_250_m,
         ).point_index
     elif frontier_pts[budget_idx].status in ("Optimal", "Feasible"):
         rec_idx = budget_idx
-    elif rec_pool:
-        rec_idx = _pick_peak_index(rec_pool, "return_to_tvar_250")
+    elif legal:
+        rec_idx = max(legal, key=lambda p: p.metrics.expected_profit_m).point_index
     else:
         rec_idx = 0
 
@@ -4447,8 +4848,10 @@ def compute_optimizer_baseline(
 
     eff_cap = req.effective_max_deployed_capital()
     _add_le("fund_capital", "Deployed Capital <= Fund Capital", deployed_capital_m_val, eff_cap, "$M")
-    _add_le("max_tvar_100", "Max 1-in-100 TVaR", tvar_by_rp.get("100", 0.0), float(req.max_tvar_100_m), "$M")
-    _add_le("max_tvar_250", "Max 1-in-250 TVaR", tvar_by_rp.get("250", 0.0), float(req.max_tvar_250_m), "$M")
+    if req.max_tvar_100_m is not None:
+        _add_le("max_tvar_100", "Max 1-in-100 TVaR", tvar_by_rp.get("100", 0.0), float(req.max_tvar_100_m), "$M")
+    if req.max_tvar_250_m is not None:
+        _add_le("max_tvar_250", "Max 1-in-250 TVaR", tvar_by_rp.get("250", 0.0), float(req.max_tvar_250_m), "$M")
 
     for idx, rc in enumerate(req.roc_constraints):
         if rc.metric == "EXPECTED":

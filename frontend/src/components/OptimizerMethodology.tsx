@@ -186,9 +186,9 @@ export function OptimizerMethodology() {
         </p>
         <p>
           The point is the portfolio that maximizes expected underwriting profit at one tail budget.
-          The budget is a cap on 1-in-250 TVaR. For that solve the same number is also the cap on
-          1-in-100 TVaR, so the curve is not bent by the shorter tail. The point keeps the budget,
-          the HiGHS status, the solver name, the portfolio metrics, the layer lines, the constraint
+          The budget is a cap on 1-in-250 TVaR for that point. A 1-in-100 row the user set stays at
+          that row’s own max. Every other set row stays as written. The point keeps the budget, the
+          HiGHS status, the solver name, the portfolio metrics, the layer lines, the constraint
           diagnostics, and, when joint retro is on, the retro stack.
         </p>
         <p>
@@ -215,60 +215,62 @@ export function OptimizerMethodology() {
             Market retro covers, if requested, are added to that same matrix.
           </li>
           <li>
-            A probe maximizes profit with the 1-in-100 and 1-in-250 caps relaxed to the larger of
-            1.35 times the 1-in-250 cap on the screen and 1.45 times the current book’s 1-in-250
-            TVaR. When that portfolio’s 1-in-250 TVaR is above $5m, the top of the curve is the
-            lower of that TVaR and the relaxed cap. Otherwise the relaxed cap is the top. The grid
-            then does not stack duplicate points on a flat plateau. If the probe does not solve,
-            the relaxed cap is the top as well.
+            A probe maximizes profit under the rows that are set. It does not raise a cap. When a
+            1-in-250 row is set and that portfolio’s 1-in-250 TVaR is above $5m, the top of the
+            curve is the lower of that TVaR and the row. Otherwise the row itself is the top. When
+            the 1-in-250 row is empty, the probe is unbounded on that tail, and the top is the
+            probed TVaR when it is above $5m, or 1.45 times the current book’s 1-in-250 TVaR
+            otherwise. An empty row is not a cap, and the old 1,000,000 figure is not sent.
           </li>
           <li>
             The slider sets how many budgets are placed, from 6 to 18. The screen opens at 12. They
             are spaced evenly from a low budget up to that top. The low budget is 35% of the smaller
-            of the screen’s 1-in-250 cap, the current book’s 1-in-250 TVaR, and the probed top, and
-            it is not set below $15m. If that low budget is within $1m of the top, it is reset to
-            35% of the top and not below $5m, and the top is kept at least $5m above it. The
-            screen’s own 1-in-250 cap is then pinned onto the nearest budget. If that cap sits above
-            the probed top, it replaces the top budget.
+            of the anchor, the current book’s 1-in-250 TVaR, and the probed top, and it is not set
+            below $15m. The anchor is the 1-in-250 row when that row is set, and the probed top when
+            it is not. If that low budget is within $1m of the top, it is reset to 35% of the top
+            and not below $5m, and the top is kept at least $5m above it. A set 1-in-250 row is
+            pinned onto the nearest budget, and no budget is placed above it.
           </li>
           <li>
             One further solve follows the dropdown. For max expected return, the engine also solves
-            profit divided by 1-in-250 TVaR with the tail caps relaxed to the probe. If that
-            portfolio’s 1-in-250 TVaR is at or below the top of the curve, the nearest budget other
-            than the pinned cap is moved onto that TVaR, and the curve is solved again there. The
-            exact lines from that ratio solve are not copied onto the curve. For best return per unit of tail, and for
-            return on trust collateral, the fractional programme is solved under the caps on the
-            screen, including a layer-count cap if one is set, and that exact portfolio replaces the
-            nearest budget other than the pinned cap.
+            profit divided by 1-in-250 TVaR under the same rows. If that portfolio’s 1-in-250 TVaR
+            is at or below the top of the curve, and at or below a set 1-in-250 row, the nearest
+            budget other than the pinned cap is moved onto that TVaR, and the curve is solved again
+            there. The exact lines from that ratio solve are not copied onto the curve. For best
+            return per unit of tail, and for return on trust collateral, the fractional programme
+            is solved under the same rows, including a layer-count cap if one is set. That exact
+            portfolio replaces the nearest budget other than the pinned cap only when the book meets
+            every set row.
           </li>
           <li>
-            Every other budget is a fresh maximization of expected underwriting profit. Both the
-            1-in-100 cap and the 1-in-250 cap are set to that budget. A tail cap the user added for
-            a region, or for a return period other than 100 and 250, stays as written. So do fund
-            capital, layer bounds, and the other rows in Dynamic Portfolio Constraints.
+            Every other budget is a fresh maximization of expected underwriting profit. The 1-in-250
+            cap for that solve is the budget, and it is never looser than a set 1-in-250 row. A set
+            1-in-100 row stays at that row’s max. A tail cap the user added for a region, or for
+            another return period, stays as written. So do fund capital, EL/capital, return on
+            capital, region-peril, single cedent, single deal, mix, and the other rows in Dynamic
+            Portfolio Constraints. A removed or empty row adds nothing.
           </li>
           <li>
             The TVaR printed on the point is the full-catalogue TVaR, not the reduced tail the
             solver used internally. It is the mean of the heaviest years, taking round(N ÷ return
-            period) of them and at least one. If a profit-sweep point’s full-catalogue 1-in-250
-            TVaR is above its budget by more than 2% plus $0.35m, the missing heavy years are added
-            and those points are solved once more.
+            period) of them and at least one. If a profit-sweep point’s full-catalogue tail is over
+            its budget or over a set tail row, the missing heavy years are added and those points
+            are solved again, up to two further rounds. A book that still breaks any set row is
+            marked infeasible. It is not optimal.
           </li>
         </ol>
         <p>
-          The recommended point depends on the dropdown. A point counts as inside the caps when its
-          full-catalogue 1-in-100 TVaR and 1-in-250 TVaR are each at or under 1.02 times that cap
-          plus $0.5m. Points far below the cap stay inside. If no feasible point is inside, the
-          choice uses every feasible point. Max expected return uses the point on the pinned
-          1-in-250 budget when that solve is optimal or feasible. Otherwise it uses the highest
-          profit per unit of 1-in-250 TVaR in that set. Best return per unit of tail uses the
-          highest profit per unit of the tail the menu has selected, 1-in-100, 1-in-250, or
-          1-in-1000, in that same set. A tie within 0.001 keeps the larger profit. Return on trust
-          collateral points at the slot from step 4, even when its tail is outside the caps. Joint
-          retro can reprice that slot and solve it again as a profit maximization at the same
-          budget. The recommendation still points at the slot, now holding the replaced portfolio.
-          If the slot was not placed, the recommendation is the highest collateral return in the
-          set, with the same tie rule.
+          The recommended point is a point whose status is optimal or feasible, so it met every set
+          row. If none did, the run is infeasible and the index is 0. Max expected return uses the
+          point on the pinned 1-in-250 budget when that solve is legal. Otherwise it uses the legal
+          point with the highest expected profit. Best return per unit of tail uses the legal point
+          with the highest profit per unit of the tail the menu has selected, 1-in-100, 1-in-250, or
+          1-in-1000. A tie within 0.001 keeps the larger profit. Return on trust collateral uses the
+          exact slot from step 4 when that slot is legal. Joint retro can reprice that slot and
+          solve it again as a profit maximization at the same budget, still under the set rows. The
+          recommendation stays on that slot when the re-solved book is legal. If the slot was not
+          placed, or the book breaks a set row, the recommendation is the highest legal collateral
+          return, with the same tie rule.
         </p>
         <p>
           If a hard conflict makes the model infeasible before any solve, every point is marked
@@ -299,12 +301,11 @@ export function OptimizerMethodology() {
           N is the full catalogue length. A year left out of the reduced set contributes nothing to
           that sum. p is 0.01 for 1-in-100, 0.004 for 1-in-250, and 0.001 for 1-in-1000. The
           1-in-1000 variables are built when the dropdown is best return per unit of the 1-in-1000
-          tail. After the solve, the TVaR on the point is recomputed on every year. The ratio solve
-          and the collateral solve, not the profit sweep, rebuild that reduced set when the
-          full-catalogue 1-in-100 or 1-in-250 TVaR exceeds its cap by more than 1.5% plus $0.25m.
-          They do this for up to two further rounds. A ratio solve can also add years when the tail
-          it is dividing by is missing from the reduced set, even if those two caps hold. The profit
-          sweep uses the separate 2% plus $0.35m check above, and it rebuilds once.
+          tail. After the solve, the TVaR on the point is recomputed on every year. The ratio solve,
+          the collateral solve, and a single-point solve rebuild that reduced set when the
+          full-catalogue tail is over a set Tail VaR row. They do this for up to two further rounds.
+          A ratio solve can also add years when the tail it is dividing by is missing from the
+          reduced set, even if those rows hold. A book that still breaks a set row is infeasible.
         </p>
         <p>
           The programme stays linear while every decision is a line between two bounds. A bought
@@ -339,9 +340,9 @@ export function OptimizerMethodology() {
             portfolio is solved with the integers on. After a point is repriced, the caps are put
             back and the point is solved again, still maximizing expected underwriting profit at
             that point’s budget, including the slot that held the exact ratio or collateral
-            portfolio. The collateral recommendation still points at that slot. A re-solved point is
-            named HiGHS MILP. If that second solve is not optimal or feasible, the point keeps the
-            lines from the sweep.
+            portfolio. The collateral recommendation stays on that slot when the re-solved book
+            meets every set row. A re-solved point is named HiGHS MILP. If that second solve is not
+            optimal or feasible, the point keeps the lines from the sweep.
           </li>
           <li>
             <strong>Non-overlapping tower.</strong> Stack retro in a non-overlapping tower is off
