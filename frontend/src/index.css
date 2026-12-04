@@ -1950,9 +1950,12 @@ tr.row-selected .row-chevron {
 }
 
 /* Participation bounds: Min and Max stay wide enough for 100, and a long
-   layer list scrolls under a sticky header instead of growing the page. */
+   layer list scrolls under a sticky header instead of growing the page.
+   The fixed columns are 63% plus 15rem, so they fit once this wrap is
+   about 41rem wide. Below that the table keeps that width and the wrap
+   scrolls sideways, so Min, Max, Excl, and Lock stay reachable. */
 .card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) {
-  overflow-x: hidden;
+  overflow-x: auto;
   overflow-y: auto;
   max-width: 100%;
   max-height: min(32rem, 58vh);
@@ -1960,7 +1963,7 @@ tr.row-selected .row-chevron {
 .card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) > table.layer-bounds {
   table-layout: fixed;
   width: 100%;
-  min-width: 0;
+  min-width: 41rem;
 }
 .card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(1) { width: 24% !important; }
 .card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(2),
