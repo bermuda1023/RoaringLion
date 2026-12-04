@@ -261,6 +261,53 @@ def test_removed_or_sentinel_tail_row_does_not_invent_a_cap():
         assert all(float(e["targetValue"]) < 999_999 for e in r_base.json()["constraintEvaluations"])
 
 
+def test_null_tail_caps_let_explore_and_frontier_run_without_a_default_cap():
+    """An empty 1-in-100 and 1-in-250 row is not a number error and not the old 110 / 135 cap."""
+    from app.engine.optimizer import OptimizerRequest, _tail_row_bounds
+
+    payload = {
+        "mode": "FORWARD_PLANNING",
+        "granularity": "LAYER",
+        "objective": "MAX_RETURN_ON_COLLATERAL",
+        "view": "ADJUSTED",
+        "totalCapital": 160.0,
+        "maxDeployedCollateral": 160.0,
+        "maxTvar100M": None,
+        "maxTvar250M": None,
+        "tvarCaps": [],
+        "layerBounds": [],
+        "minLineSizeShare": 0.0,
+        "includeRetroIlwCandidate": False,
+    }
+    bound_100, bound_250 = _tail_row_bounds(OptimizerRequest.model_validate(payload))
+    assert bound_100 > 1_000_000
+    assert bound_250 > 1_000_000
+
+    explore = client.post("/api/optimizer/explore?num_points=4", json=payload)
+    assert explore.status_code == 200, explore.text
+    frontier = client.post("/api/optimizer/frontier?num_points=4", json=payload)
+    assert frontier.status_code == 200, frontier.text
+
+    body = explore.json()
+    points = body["frontier"]
+    assert len(points) == 4
+    recommended = points[body["recommendedIndex"]]
+    assert recommended["status"] in ("Optimal", "Feasible")
+    recommended_names = [c["name"] for c in recommended["constraints"]]
+    assert not any("1-in-100" in name for name in recommended_names)
+    assert not any("1-in-250" in name for name in recommended_names)
+    for point in points:
+        for constraint in point["constraints"]:
+            assert "1-in-100" not in constraint["name"]
+            assert constraint["limitValue"] not in (110.0, 135.0)
+
+    budgets = [float(p["maxTvar250M"]) for p in frontier.json()]
+    assert len(budgets) == 4
+    assert 110.0 not in budgets
+    assert 135.0 not in budgets
+    assert max(budgets) < 999_999
+
+
 def test_impossible_tail_cap_is_infeasible_not_optimal():
     r = client.post(
         "/api/optimizer/solve",

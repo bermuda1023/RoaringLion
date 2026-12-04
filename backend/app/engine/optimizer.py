@@ -8,7 +8,7 @@ import logging
 import math
 import os
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import highspy
 import numpy as np
@@ -262,6 +262,8 @@ class RetroHedgeIdeasResponse(CamelModel):
 
 # A removed Tail VaR row used to be sent as this dollar cap. It is not a limit.
 _TVAR_CAP_SENTINEL = 999_999.0
+# Constraints sit on the number only. None is its own choice, so an empty row is not rejected as "not a number".
+TailCapM = Annotated[float, Field(gt=0, le=1_000_000, allow_inf_nan=False)]
 # Catalogue noise on a tail in $m. Not a percentage allowance over the cap.
 _TVAR_ABS_EPS = 0.05
 
@@ -310,8 +312,9 @@ class OptimizerRequest(CamelModel):
     max_deployed_collateral: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     min_deployed_collateral: float = Field(default=0.0, ge=0, le=1_000_000, allow_inf_nan=False)
     # None means that Tail VaR row is not set. The old 1_000_000 figure is the same as None.
-    max_tvar_100_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
-    max_tvar_250_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
+    # There is no default 1-in-100 or 1-in-250 cap.
+    max_tvar_100_m: TailCapM | None = None
+    max_tvar_250_m: TailCapM | None = None
     max_el_capital_ratio: float | None = Field(default=None, gt=0, le=5, allow_inf_nan=False)
     max_single_cedent_limit_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
     max_single_layer_limit_m: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)

@@ -562,6 +562,93 @@ def test_stale_modal_retro_worker_is_replaced_by_the_local_engine(monkeypatch: p
         od._retro_worker_stale_until = 0.0
 
 
+def test_a_worker_that_rejects_a_null_tail_cap_is_resolved_locally(monkeypatch: pytest.MonkeyPatch):
+    """The deployed worker still requires a number. Null is an empty row, solved here with no default cap."""
+    od._retro_worker_stale_until = 0.0
+    monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "id")
+    monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "secret")
+    local_reqs: list[OptimizerRequest] = []
+
+    def invoke(payload: dict[str, Any], env: Any = None) -> dict[str, Any]:
+        raise ValueError(
+            "2 validation errors for OptimizerRequest\n"
+            "max_tvar_100_m\n  Input should be a valid number [type=float_type, input_value=None, input_type=NoneType]\n"
+            "max_tvar_250_m\n  Input should be a valid number [type=float_type, input_value=None, input_type=NoneType]"
+        )
+
+    def local(**kwargs: Any) -> Any:
+        local_reqs.append(kwargs["req"])
+        return type("E", (), {"frontier": [], "recommended_index": 0, "manifest": None})()
+
+    monkeypatch.setattr(od, "build_optimizer_payload", lambda **kwargs: {"operation": kwargs["operation"]})
+    monkeypatch.setattr(od, "_invoke_modal_function", invoke)
+    monkeypatch.setattr(od, "_run_optimizer_locally", local)
+    req = OptimizerRequest(objective="MAX_RETURN_ON_COLLATERAL", max_tvar_100_m=None, max_tvar_250_m=None)
+    try:
+        od.dispatch_optimizer_run(
+            operation="explore",
+            req=req,
+            programmes=[],
+            yelt=None,  # type: ignore[arg-type]
+            ind_yelt=None,  # type: ignore[arg-type]
+            lineage=None,  # type: ignore[arg-type]
+        )
+        assert len(local_reqs) == 1
+        assert local_reqs[0].max_tvar_100_m is None
+        assert local_reqs[0].max_tvar_250_m is None
+        assert local_reqs[0].objective == "MAX_RETURN_ON_COLLATERAL"
+    finally:
+        od._retro_worker_stale_until = 0.0
+
+
+def test_a_worker_that_rejects_one_null_tail_cap_keeps_the_set_one(monkeypatch: pytest.MonkeyPatch):
+    """One empty row and one set row: the error names only the empty field, and the set cap stays."""
+    od._retro_worker_stale_until = 0.0
+    monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "id")
+    monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "secret")
+    local_reqs: list[OptimizerRequest] = []
+
+    def invoke(payload: dict[str, Any], env: Any = None) -> dict[str, Any]:
+        sent = payload["req"]
+        empty = "max_tvar_100_m" if sent.max_tvar_100_m is None else "max_tvar_250_m"
+        raise ValueError(
+            "1 validation error for OptimizerRequest\n"
+            f"{empty}\n  Input should be a valid number [type=float_type, input_value=None, input_type=NoneType]"
+        )
+
+    def local(**kwargs: Any) -> Any:
+        local_reqs.append(kwargs["req"])
+        return type("E", (), {"frontier": [], "recommended_index": 0, "manifest": None})()
+
+    monkeypatch.setattr(
+        od, "build_optimizer_payload", lambda **kwargs: {"operation": kwargs["operation"], "req": kwargs["req"]}
+    )
+    monkeypatch.setattr(od, "_invoke_modal_function", invoke)
+    monkeypatch.setattr(od, "_run_optimizer_locally", local)
+    cases = (
+        OptimizerRequest(objective="MAX_RETURN_ON_COLLATERAL", max_tvar_100_m=None, max_tvar_250_m=70.0),
+        OptimizerRequest(objective="MAX_RETURN_ON_COLLATERAL", max_tvar_100_m=50.0, max_tvar_250_m=None),
+    )
+    try:
+        for req in cases:
+            od._retro_worker_stale_until = 0.0
+            od.dispatch_optimizer_run(
+                operation="explore",
+                req=req,
+                programmes=[],
+                yelt=None,  # type: ignore[arg-type]
+                ind_yelt=None,  # type: ignore[arg-type]
+                lineage=None,  # type: ignore[arg-type]
+            )
+        assert len(local_reqs) == 2
+        assert local_reqs[0].max_tvar_100_m is None
+        assert local_reqs[0].max_tvar_250_m == pytest.approx(70.0)
+        assert local_reqs[1].max_tvar_100_m == pytest.approx(50.0)
+        assert local_reqs[1].max_tvar_250_m is None
+    finally:
+        od._retro_worker_stale_until = 0.0
+
+
 def test_a_worker_without_the_solver_revision_is_resolved_locally_for_every_run(
     monkeypatch: pytest.MonkeyPatch,
 ):
