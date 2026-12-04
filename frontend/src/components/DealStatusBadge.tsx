@@ -17,10 +17,22 @@ function isHedgeDirection(direction: string): boolean {
   return direction === 'EXTERNAL_RETRO' || direction === 'INTERNAL_CEDED';
 }
 
-/** Status cell for an optimizer row: the deal's status, or a marker for the unplaced retro candidate. */
-export function LayerStatusBadge({ status, direction }: { status: string; direction: string }) {
+/**
+ * Status cell for an optimizer row.
+ * `proposed` is only the results label for a synthetic cover this point buys.
+ * The stored status stays PLANNED, and a bound hedge keeps its HEDGE + status pair.
+ */
+export function LayerStatusBadge({
+  status,
+  direction,
+  proposed = false,
+}: {
+  status: string;
+  direction: string;
+  proposed?: boolean;
+}) {
   if (status === 'PLANNED' && isHedgeDirection(direction)) {
-    return <span className="badge">HEDGE CANDIDATE</span>;
+    return <span className="badge">{proposed ? 'Proposed hedge' : 'HEDGE CANDIDATE'}</span>;
   }
   if (isHedgeDirection(direction)) {
     return (

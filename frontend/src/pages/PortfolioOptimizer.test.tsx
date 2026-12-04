@@ -713,6 +713,177 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(header('Reinst.').getAttribute('aria-sort')).toBe('ascending');
   });
 
+  it('lists book lines and the hedges this point buys, not every synthetic candidate', async () => {
+    const sharedName = 'Retro Cat XL 25 xs 30.0';
+    const economics = {
+      optimalLimitM: 0,
+      optimalPremiumM: 1,
+      optimalElM: 0.2,
+      optimalExpectedProfitM: -0.8,
+      coTvar100M: 0,
+      coTvar250M: 0,
+      coTvar250Pct: 0,
+      coVar250M: 0,
+      coVar250Pct: 0,
+      premium1xM: 2,
+      limit1xM: 0,
+    };
+    const layer = (
+      layerKey: string,
+      cedentName: string,
+      layerName: string,
+      direction: string,
+      status: string,
+      currentShare: number,
+      optimalShare: number,
+    ) =>
+      frontierLayer(
+        { programmeId: layerKey, cedentName, status },
+        {
+          layerKey,
+          programmeId: layerKey,
+          layerName,
+          direction,
+          currentShare,
+          optimalShare,
+          deltaShare: Number((optimalShare - currentShare).toFixed(4)),
+          ...economics,
+        },
+      );
+    const originals = [
+      layer('prog-farmers::lyr', 'Farmers Group', '1st Cat XL', 'ASSUMED', 'BOUND', 0.5, 0.75),
+      layer('prog-unwind::lyr', 'Unwind Mutual', 'Cat XL', 'ASSUMED', 'BOUND', 0.4, 0),
+      layer('prog-dormant::lyr', 'Dormant Mutual', 'Cat XL', 'ASSUMED', 'BOUND', 0, 0),
+      layer('prog-held-retro::lyr', 'Held Retro', 'In-force UNL Retro', 'EXTERNAL_RETRO', 'BOUND', 1, 0),
+      layer('prog-planned-hedge::lyr', 'Planned Book Hedge', 'Open retro', 'EXTERNAL_RETRO', 'PLANNED', 0.2, 0.4),
+    ];
+    const menu = (
+      bought25: number,
+      ilw: number,
+      extra: ReturnType<typeof layer>[] = [],
+    ) => [
+      layer('retro-mkt-occurrence-25-xs-30.0', 'Retro Market', sharedName, 'EXTERNAL_RETRO', 'PLANNED', 0, bought25),
+      layer('retro-mkt-aggregate-25-xs-30.0', 'Retro Market', sharedName, 'EXTERNAL_RETRO', 'PLANNED', 0, 0),
+      layer('retro-mkt-occurrence-10-xs-20.0', 'Retro Market', 'Retro Cat XL 10 xs 20.0', 'EXTERNAL_RETRO', 'PLANNED', 0, 0),
+      layer('retro-mkt-occurrence-5-xs-5.0', 'Retro Market', 'Retro Cat XL 5 xs 5.0', 'EXTERNAL_RETRO', 'PLANNED', 0, 0.0004),
+      layer('cand-retro-ilw-fl', 'ILW Market Hedge', 'Retro FL ILW', 'EXTERNAL_RETRO', 'PLANNED', 0, ilw),
+      ...extra,
+    ];
+    const point0Layers = [...originals, ...menu(0.5, 0)];
+    const point1Layers = [
+      ...originals,
+      ...menu(0, 0.2, [
+        layer('retro-mkt-aggregate-15-xs-40.0', 'Retro Market', 'Retro Agg XL 15 xs 40.0', 'EXTERNAL_RETRO', 'PLANNED', 0, 0.8),
+      ]),
+    ];
+    const point = (pointIndex: number, layers: ReturnType<typeof layer>[], ret: number) => ({
+      pointIndex,
+      targetTvar250M: 100 + pointIndex,
+      status: 'Optimal',
+      solver: 'HiGHS LP',
+      metrics: { ...METRICS, returnToTvar250: ret, riskRewardRatio: ret, expectedProfitM: 30 - pointIndex },
+      layers,
+      constraints: [],
+      returnPeriodContributions: [],
+      retroStack: null,
+    });
+    const response = {
+      mode: 'FORWARD_PLANNING',
+      granularity: 'LAYER',
+      view: 'ADJUSTED',
+      includedStatuses: defaultStatusesForMode('FORWARD_PLANNING'),
+      computeMs: 18,
+      initialPortfolio: METRICS,
+      initialLayers: point0Layers,
+      recommendedIndex: 0,
+      frontier: [point(0, point0Layers, 0.4), point(1, point1Layers, 0.1)],
+    };
+    postMock.mockImplementation(async (url: string, body?: unknown) => {
+      const target = String(url);
+      if (target.startsWith('/api/optimizer/explore')) return response as never;
+      if (target.startsWith('/api/branches')) return { branchId: 'br-1', name: 'Frontier branch' } as never;
+      return routeOptimizerPost(target, body) as never;
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    const summary = await waitFor(() => {
+      const panel = screen.getByText(/Share Summary/).closest('.panel') as HTMLElement;
+      expect(panel.textContent).toContain('Unwind Mutual');
+      return panel;
+    });
+    const shareText = () => screen.getByTestId('share-summary-scroll').textContent ?? '';
+    expect(shareText()).toContain('Dormant Mutual');
+    expect(shareText()).toContain('Held Retro');
+    expect(shareText()).toContain('50.0%');
+    expect(shareText().split(sharedName).length - 1).toBe(1);
+    expect(shareText()).not.toContain('10 xs 20.0');
+    expect(shareText()).not.toContain('5 xs 5.0');
+    expect(shareText()).not.toContain('ILW Market Hedge');
+    expect(within(summary).getAllByText('Proposed hedge')).toHaveLength(1);
+    expect(within(summary).getAllByText('HEDGE CANDIDATE')).toHaveLength(1);
+    const bought = within(summary).getByText('50.0%').closest('tr') as HTMLElement;
+    expect(within(bought).getByText('Proposed hedge')).toBeTruthy();
+    expect(within(bought).queryByText('HEDGE CANDIDATE')).toBeNull();
+    expect(within(bought).queryByText('BOUND')).toBeNull();
+    const plannedBook = within(summary).getByText('Planned Book Hedge').closest('tr') as HTMLElement;
+    expect(within(plannedBook).getByText('HEDGE CANDIDATE')).toBeTruthy();
+    expect(within(plannedBook).queryByText('Proposed hedge')).toBeNull();
+    const unwind = within(summary).getByText('Unwind Mutual').closest('tr') as HTMLElement;
+    expect(within(unwind).getByText('0.0%')).toBeTruthy();
+    const held = within(summary).getByText('Held Retro').closest('tr') as HTMLElement;
+    expect(within(held).getByText('0.0%')).toBeTruthy();
+    expect(within(held).getByText('HEDGE')).toBeTruthy();
+    expect(within(held).getByText('BOUND')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '3. Portfolio Dashboard' }));
+    const layerHeading = await screen.findByText(/Layer Summary/);
+    expect(layerHeading.closest('.panel')?.textContent).not.toContain('10 xs 20.0');
+    expect(layerHeading.closest('.panel')?.textContent).toContain('Held Retro');
+    expect(layerHeading.closest('.panel')?.textContent).toContain('Proposed hedge');
+    fireEvent.change(screen.getByLabelText('Saved run name'), { target: { value: 'Peak book' } });
+    fireEvent.submit(screen.getByLabelText('Saved run name').closest('form') as HTMLFormElement);
+    await waitFor(() =>
+      expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/runs'))).toBe(true),
+    );
+    const saved = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/runs')).at(-1)?.[1] as {
+      layers: { layerKey: string; status: string; optimalShare: number }[];
+    };
+    expect(saved.layers.map((item) => item.layerKey)).toEqual(point0Layers.map((item) => String(item.layerKey)));
+    expect(saved.layers.find((item) => item.layerKey === 'retro-mkt-occurrence-25-xs-30.0')).toMatchObject({
+      status: 'PLANNED',
+      optimalShare: 0.5,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
+    fireEvent.change(screen.getByRole('slider', { name: 'Frontier point scrubber' }), { target: { value: '1' } });
+    await screen.findByText(/Point #2 \/ 2/);
+    const next = screen.getByTestId('share-summary-scroll').textContent ?? '';
+    expect(next).toContain('Unwind Mutual');
+    expect(next).toContain('Held Retro');
+    expect(next).toContain('Dormant Mutual');
+    expect(next).toContain('15 xs 40.0');
+    expect(next).toContain('80.0%');
+    expect(next).toContain('ILW Market Hedge');
+    expect(next).toContain('20.0%');
+    expect(next).not.toContain(sharedName);
+    expect(next).not.toContain('10 xs 20.0');
+    expect(next.split('Proposed hedge').length - 1).toBe(2);
+    expect(next.split('HEDGE CANDIDATE').length - 1).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Fork Point → Portfolio Branch' }));
+    await waitFor(() =>
+      expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/branches'))).toBe(true),
+    );
+    const fork = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/branches')).at(-1)?.[1] as {
+      signedLineOverrides: Record<string, number>;
+    };
+    expect(fork.signedLineOverrides['prog-unwind::lyr']).toBe(0);
+    expect(fork.signedLineOverrides['prog-dormant::lyr']).toBe(0);
+    expect(fork.signedLineOverrides['prog-farmers::lyr']).toBe(0.75);
+    expect(fork.signedLineOverrides['retro-mkt-aggregate-15-xs-40.0']).toBeUndefined();
+    expect(fork.signedLineOverrides['cand-retro-ilw-fl']).toBeUndefined();
+  });
+
   it('shows treaty limit and retention when the layer label has no xs', async () => {
     frontierExtraLayers = [
       frontierLayer(
