@@ -57,7 +57,8 @@ export function normalizeLayerBound(
   } else if (minPct > maxPct) {
     maxPct = minPct;
   }
-  return { minPct, maxPct, locked: bound.locked };
+  // Keep sized. Leaving min or max rebuilds the bound, and an unlocked hedge is still a sized decision.
+  return { ...bound, minPct, maxPct, locked: bound.locked };
 }
 
 /**

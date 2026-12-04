@@ -83,6 +83,18 @@ describe('optimizerConstraints — relative auto banding & 100% hard cap', () =>
       maxPct: 50,
       locked: false,
     });
+    expect(normalizeLayerBound({ minPct: 40, maxPct: 70, locked: false, sized: true }, 'min')).toEqual({
+      minPct: 40,
+      maxPct: 70,
+      locked: false,
+      sized: true,
+    });
+    expect(normalizeLayerBound({ minPct: 40, maxPct: 70, locked: false, sized: true }, 'max')).toEqual({
+      minPct: 40,
+      maxPct: 70,
+      locked: false,
+      sized: true,
+    });
   });
 });
 

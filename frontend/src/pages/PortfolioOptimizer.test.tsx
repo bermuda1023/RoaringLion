@@ -854,6 +854,39 @@ describe('PortfolioOptimizer deal status selection', () => {
     });
   });
 
+  it('keeps an unlocked in-force hedge sized after leaving the min or max field', async () => {
+    await openConfig();
+    const lock = (await screen.findByRole('checkbox', {
+      name: /Lock RoaringLion UNL Retro/,
+    })) as HTMLInputElement;
+    fireEvent.click(lock);
+    const min = screen.getByRole('spinbutton', {
+      name: /Minimum share % for RoaringLion UNL Retro/,
+    }) as HTMLInputElement;
+    const max = screen.getByRole('spinbutton', {
+      name: /Maximum share % for RoaringLion UNL Retro/,
+    }) as HTMLInputElement;
+    fireEvent.change(min, { target: { value: '40' } });
+    fireEvent.blur(min);
+    fireEvent.change(max, { target: { value: '70' } });
+    fireEvent.blur(max);
+
+    const lockAfter = screen.getByRole('checkbox', { name: /Lock RoaringLion UNL Retro/ }) as HTMLInputElement;
+    expect(lockAfter.checked).toBe(false);
+    expect(min.disabled).toBe(false);
+    expect(min.value).toBe('40');
+    expect(max.value).toBe('70');
+
+    const payload = await runAndGetPayload();
+    expect(payload.lockInForceHedges).toBe(true);
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
+      minShare: 0.4,
+      maxShare: 0.7,
+      locked: false,
+      excluded: false,
+    });
+  });
+
   it('lists every quoted retro row from the share summary, with its limit, until you unlock one', async () => {
     includeQuotedHedges = true;
     cleanup();
