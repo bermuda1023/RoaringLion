@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { API_BASE, api, fetchJson } from './api/client';
 import { NavIcon } from './components/NavIcon';
+import { SortableTh } from './components/SortableTh';
 import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
@@ -15,6 +16,7 @@ import { SubmissionsInbox } from './pages/SubmissionsInbox';
 import type { HealthStatus, ViewOfRisk } from './types/contracts';
 import { openProgrammeId } from './utils/browserSelection';
 import { fmtOptimizerCompute } from './utils/format';
+import { sortBy, toggleSort, type TableSort } from './utils/tableSort';
 import { useContentOverflowsY } from './utils/sidebarOverflow';
 
 type TabKey =
@@ -90,6 +92,8 @@ export function App() {
     return resolved;
   });
   const [lastMainTab, setLastMainTab] = useState<TabKey>(() => (tab === 'exposure' ? 'dag' : tab));
+  const [manifestSort, setManifestSort] = useState<TableSort | null>(null);
+  const onManifestSort = (column: string) => setManifestSort((current) => toggleSort(current, column));
   const setTab = (next: TabKey) => {
     if (tab !== 'exposure') setLastMainTab(tab);
     setTabState(next);
@@ -401,15 +405,31 @@ export function App() {
               <div className="table-wrap"><table>
                 <thead>
                   <tr>
-                    <th>Manifest ID</th>
-                    <th>Run Type</th>
-                    <th>Freshness</th>
-                    <th>Output Hash</th>
-                    <th>Breadcrumb Chain</th>
+                    <SortableTh column="id" sort={manifestSort} onSort={onManifestSort}>Manifest ID</SortableTh>
+                    <SortableTh column="run" sort={manifestSort} onSort={onManifestSort}>Run Type</SortableTh>
+                    <SortableTh column="fresh" sort={manifestSort} onSort={onManifestSort}>Freshness</SortableTh>
+                    <SortableTh column="hash" sort={manifestSort} onSort={onManifestSort}>Output Hash</SortableTh>
+                    <SortableTh column="chain" sort={manifestSort} onSort={onManifestSort}>Breadcrumb Chain</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {manifestsQ.data?.map((m) => {
+                  {sortBy(manifestsQ.data ?? [], manifestSort, (m, column) => {
+                    const st = staleMap[m.manifestId];
+                    switch (column) {
+                      case 'id':
+                        return m.manifestId;
+                      case 'run':
+                        return m.runType;
+                      case 'fresh':
+                        return st?.isStale ? 'Stale' : 'Fresh';
+                      case 'hash':
+                        return `#${m.outputHash}`;
+                      case 'chain':
+                        return m.breadcrumb.map((b) => `${b.entityType}:${b.entityId}`).join(' › ');
+                      default:
+                        return null;
+                    }
+                  }).map((m) => {
                     const st = staleMap[m.manifestId];
                     return (
                       <tr key={m.manifestId}>

@@ -2,7 +2,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
+import { SortableTh } from '../components/SortableTh';
 import { fmtMoneyM, fmtPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   RETRO_BOOK_ID,
   fetchRetroCurves,
@@ -18,6 +20,8 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
   const [farmersShare, setFarmersShare] = useState(0.5);
   const [targetRoc, setTargetRoc] = useState(0.0);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [allocSort, setAllocSort] = useState<TableSort | null>(null);
+  const onAllocSort = (column: string) => setAllocSort((current) => toggleSort(current, column));
   const curvesKey = ['retro-market-curves', RETRO_BOOK_ID] as const;
   const curvesQ = useQuery({
     queryKey: curvesKey,
@@ -195,19 +199,42 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
             <div className="table-wrap"><table className="dense-table">
               <thead>
                 <tr>
-                  <th>Cedent</th>
-                  <th>Layer</th>
-                  <th className="num" title="Gross co-TVaR">Gross</th>
-                  <th className="num" title="Gross marginal return on capital">GmROC</th>
-                  <th className="num" title="Allocated retro cost">Cost</th>
-                  <th className="num" title="Allocated retro recovery">Rec</th>
-                  <th className="num" title="TVaR relief">Relief</th>
-                  <th className="num" title="Net co-TVaR">Net</th>
-                  <th className="num" title="Net marginal return on capital">NmROC</th>
+                  <SortableTh column="cedent" sort={allocSort} onSort={onAllocSort}>Cedent</SortableTh>
+                  <SortableTh column="layer" sort={allocSort} onSort={onAllocSort}>Layer</SortableTh>
+                  <SortableTh column="gross" sort={allocSort} onSort={onAllocSort} className="num" title="Gross co-TVaR">Gross</SortableTh>
+                  <SortableTh column="gmroc" sort={allocSort} onSort={onAllocSort} className="num" title="Gross marginal return on capital">GmROC</SortableTh>
+                  <SortableTh column="cost" sort={allocSort} onSort={onAllocSort} className="num" title="Allocated retro cost">Cost</SortableTh>
+                  <SortableTh column="rec" sort={allocSort} onSort={onAllocSort} className="num" title="Allocated retro recovery">Rec</SortableTh>
+                  <SortableTh column="relief" sort={allocSort} onSort={onAllocSort} className="num" title="TVaR relief">Relief</SortableTh>
+                  <SortableTh column="net" sort={allocSort} onSort={onAllocSort} className="num" title="Net co-TVaR">Net</SortableTh>
+                  <SortableTh column="nmroc" sort={allocSort} onSort={onAllocSort} className="num" title="Net marginal return on capital">NmROC</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {alloc.layers.map((l: any) => (
+                {sortBy(alloc.layers, allocSort, (l: any, column) => {
+                  switch (column) {
+                    case 'cedent':
+                      return l.cedentName;
+                    case 'layer':
+                      return l.layerName;
+                    case 'gross':
+                      return l.grossCotvar250;
+                    case 'gmroc':
+                      return l.grossMrocPct;
+                    case 'cost':
+                      return l.allocatedRetroCost;
+                    case 'rec':
+                      return l.allocatedRetroRecovery;
+                    case 'relief':
+                      return l.retroTvarRelief;
+                    case 'net':
+                      return l.netCotvar250;
+                    case 'nmroc':
+                      return l.netMrocPct;
+                    default:
+                      return null;
+                  }
+                }).map((l: any) => (
                   <tr key={`${l.programmeId}-${l.layerId}`}>
                     <td>{l.cedentName}</td>
                     <td>{l.layerName}</td>

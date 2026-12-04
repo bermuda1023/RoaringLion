@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { LayerStatusBadge } from './DealStatusBadge';
+import { SortableTh } from './SortableTh';
 import type {
   DealStabilityBucket,
   DealStabilityRow,
@@ -8,6 +9,7 @@ import type {
   StabilityThemeItem,
 } from '../types/contracts';
 import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { isOffRiskStatus } from '../utils/optimizerStatuses';
 
 type BucketFilter = 'ALL' | DealStabilityBucket;
@@ -182,12 +184,46 @@ function RangeBar({ row }: { row: DealStabilityRow }) {
 
 export function OptimizerStabilityPanel({ stability }: { stability?: DealStabilitySummary | null }) {
   const [filter, setFilter] = useState<BucketFilter>('ALL');
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column));
 
   const visibleDeals = useMemo(() => {
     if (!stability) return [];
     if (filter === 'ALL') return stability.deals;
     return stability.deals.filter((d) => d.classification === filter);
   }, [stability, filter]);
+
+  const sortedDeals = useMemo(
+    () =>
+      sortBy(visibleDeals, sort, (r, column) => {
+        const meta = BUCKET_META[r.classification];
+        const supportPct =
+          r.classification === 'CONSISTENT_GROW'
+            ? r.growSupport * 100
+            : r.classification === 'CONSISTENT_SHRINK'
+              ? r.shrinkSupport * 100
+              : Math.max(r.growSupport, r.shrinkSupport) * 100;
+        switch (column) {
+          case 'deal':
+            return `${r.cedentName} ${r.layerName}`;
+          case 'bucket':
+            return r.locked ? 'Locked' : meta.label;
+          case 'current':
+            return r.currentShare;
+          case 'median':
+            return r.medianShare;
+          case 'range':
+            return r.minShare;
+          case 'consensus':
+            return r.locked ? 'Fixed' : supportPct;
+          case 'stability':
+            return r.stabilityScore;
+          default:
+            return null;
+        }
+      }),
+    [visibleDeals, sort],
+  );
 
   if (!stability) return null;
 
@@ -271,17 +307,17 @@ export function OptimizerStabilityPanel({ stability }: { stability?: DealStabili
             <table className="compact-table">
               <thead>
                 <tr>
-                  <th>Deal / Layer</th>
-                  <th>Bucket</th>
-                  <th className="num">Current</th>
-                  <th className="num">Median (Δ)</th>
-                  <th>Min – Max Across Frontier</th>
-                  <th className="num">Consensus / IQR</th>
-                  <th className="num">Stability</th>
+                  <SortableTh column="deal" sort={sort} onSort={onSort}>Deal / Layer</SortableTh>
+                  <SortableTh column="bucket" sort={sort} onSort={onSort}>Bucket</SortableTh>
+                  <SortableTh column="current" sort={sort} onSort={onSort} className="num">Current</SortableTh>
+                  <SortableTh column="median" sort={sort} onSort={onSort} className="num">Median (Δ)</SortableTh>
+                  <SortableTh column="range" sort={sort} onSort={onSort}>Min – Max Across Frontier</SortableTh>
+                  <SortableTh column="consensus" sort={sort} onSort={onSort} className="num">Consensus / IQR</SortableTh>
+                  <SortableTh column="stability" sort={sort} onSort={onSort} className="num">Stability</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {visibleDeals.map((r) => {
+                {sortedDeals.map((r) => {
                   const meta = BUCKET_META[r.classification];
                   const deltaPct = r.medianDeltaShare * 100;
                   const supportPct =

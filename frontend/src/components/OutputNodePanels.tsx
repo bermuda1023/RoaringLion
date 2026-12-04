@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { apiUrl, fetchJson, postJson } from '../api/client';
+import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
 import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ViewOfRisk } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtRatioPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 type Params = Record<string, unknown>;
 
@@ -44,6 +46,8 @@ export function YeltOutputPanel({
   const qc = useQueryClient();
   const view: ViewOfRisk = node.params.view === 'UNADJUSTED' ? 'UNADJUSTED' : 'ADJUSTED';
   const [name, setName] = useState('');
+  const [eventSort, setEventSort] = useState<TableSort | null>(null);
+  const onEventSort = (column: string) => setEventSort((current) => toggleSort(current, column));
   const base = `/api/programmes/${programmeId}/nodes/${encodeURIComponent(node.nodeId)}/yelt`;
 
   const summaryQ = useQuery({
@@ -91,14 +95,27 @@ export function YeltOutputPanel({
               <table className="compact-table">
                 <thead>
                   <tr>
-                    <th>Year</th>
-                    <th>Zone-peril</th>
-                    <th className="num">Day</th>
-                    <th className="num">Loss</th>
+                    <SortableTh column="year" sort={eventSort} onSort={onEventSort}>Year</SortableTh>
+                    <SortableTh column="zone" sort={eventSort} onSort={onEventSort}>Zone-peril</SortableTh>
+                    <SortableTh column="day" sort={eventSort} onSort={onEventSort} className="num">Day</SortableTh>
+                    <SortableTh column="loss" sort={eventSort} onSort={onEventSort} className="num">Loss</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {s.topEvents.slice(0, 5).map((e) => (
+                  {sortBy(s.topEvents.slice(0, 5), eventSort, (e, column) => {
+                    switch (column) {
+                      case 'year':
+                        return e.trialId;
+                      case 'zone':
+                        return e.regionPeril;
+                      case 'day':
+                        return e.dayOfYear;
+                      case 'loss':
+                        return e.loss;
+                      default:
+                        return null;
+                    }
+                  }).map((e) => (
                     <tr key={`${e.trialId}-${e.eventId}`}>
                       <td>{fmtInt(e.trialId)}</td>
                       <td>{e.regionPeril}</td>

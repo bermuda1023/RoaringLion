@@ -1,9 +1,48 @@
+import { useState } from 'react';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+
 /**
  * Sign-off note for the Frontier Explorer. The text describes the solver,
  * the sweep, and the retro pricing that already run. It does not compute
  * a price, a line, or a metric, and it does not store anything.
  */
+
+const OBJECTIVE_ROWS = [
+  {
+    dropdown: 'Max expected return',
+    maximized: 'Expected underwriting profit, in $m.',
+    divided: 'Nothing. It is not divided by trust collateral or by a tail.',
+  },
+  {
+    dropdown: 'Best return per unit of tail',
+    maximized: 'The same expected underwriting profit.',
+    divided:
+      'Full-catalogue TVaR at the tail return period next to the menu: 1-in-100 (the worst 1% of years), 1-in-250 (the worst 0.4%, and the period the screen opens on), or 1-in-1000 (the worst 0.1%).',
+  },
+  {
+    dropdown: 'Return on trust collateral',
+    maximized: 'The same expected underwriting profit.',
+    divided:
+      'Trust collateral. For an assumed deal that is max(0, limit − premium) × line. For a hedge it is premium × line. On a market Cat XL the collateral is the original deposit. The expected reinstatement premium is a cost in the profit, and it is not added to the collateral.',
+  },
+];
+
 export function OptimizerMethodology() {
+  const [objectiveSort, setObjectiveSort] = useState<TableSort | null>(null);
+  const onObjectiveSort = (column: string) => setObjectiveSort((current) => toggleSort(current, column));
+  const objectiveRows = sortBy(OBJECTIVE_ROWS, objectiveSort, (row, column) => {
+    switch (column) {
+      case 'dropdown':
+        return row.dropdown;
+      case 'maximized':
+        return row.maximized;
+      case 'divided':
+        return row.divided;
+      default:
+        return null;
+    }
+  });
   return (
     <div className="method-note" data-testid="optimizer-methodology">
       <section className="panel">
@@ -384,36 +423,19 @@ export function OptimizerMethodology() {
           <table className="method-table">
             <thead>
               <tr>
-                <th>Dropdown</th>
-                <th>What is maximized</th>
-                <th>What it is divided by</th>
+                <SortableTh column="dropdown" sort={objectiveSort} onSort={onObjectiveSort}>Dropdown</SortableTh>
+                <SortableTh column="maximized" sort={objectiveSort} onSort={onObjectiveSort}>What is maximized</SortableTh>
+                <SortableTh column="divided" sort={objectiveSort} onSort={onObjectiveSort}>What it is divided by</SortableTh>
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <td>Max expected return</td>
-                <td>Expected underwriting profit, in $m.</td>
-                <td>Nothing. It is not divided by trust collateral or by a tail.</td>
-              </tr>
-              <tr>
-                <td>Best return per unit of tail</td>
-                <td>The same expected underwriting profit.</td>
-                <td>
-                  Full-catalogue TVaR at the tail return period next to the menu: 1-in-100 (the
-                  worst 1% of years), 1-in-250 (the worst 0.4%, and the period the screen opens
-                  on), or 1-in-1000 (the worst 0.1%).
-                </td>
-              </tr>
-              <tr>
-                <td>Return on trust collateral</td>
-                <td>The same expected underwriting profit.</td>
-                <td>
-                  Trust collateral. For an assumed deal that is max(0, limit − premium) × line. For
-                  a hedge it is premium × line. On a market Cat XL the collateral is the original
-                  deposit. The expected reinstatement premium is a cost in the profit, and it is not
-                  added to the collateral.
-                </td>
-              </tr>
+              {objectiveRows.map((row) => (
+                <tr key={row.dropdown}>
+                  <td>{row.dropdown}</td>
+                  <td>{row.maximized}</td>
+                  <td>{row.divided}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

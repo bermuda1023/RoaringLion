@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import { SortableTh } from './SortableTh';
 import { fmtMoneyM, fmtPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export interface RetroAppliedContract {
   programmeId: string;
@@ -114,21 +116,86 @@ const RISK_ROWS: { key: keyof RetroRiskSummary; label: string }[] = [
   { key: 'tvar250M', label: '1-in-250 TVaR' },
 ];
 
+function InForceHedgeTable({ hedges, style }: { hedges: RetroInForceHedge[]; style?: React.CSSProperties }) {
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column));
+  const rows = sortBy(hedges, sort, (h, column) => {
+    switch (column) {
+      case 'hedge':
+        return h.name;
+      case 'type':
+        return h.structure.replace('_', ' ');
+      case 'line':
+        return h.linePct;
+      case 'premium':
+        return h.premiumM;
+      case 'recovery':
+        return h.expectedRecoveryM;
+      default:
+        return null;
+    }
+  });
+  return (
+    <div className="table-wrap" style={style}>
+      <table className="compact-table" aria-label="In-force hedges">
+        <thead>
+          <tr>
+            <SortableTh column="hedge" sort={sort} onSort={onSort}>Hedge</SortableTh>
+            <SortableTh column="type" sort={sort} onSort={onSort}>Type</SortableTh>
+            <SortableTh column="line" sort={sort} onSort={onSort} className="num">Line</SortableTh>
+            <SortableTh column="premium" sort={sort} onSort={onSort} className="num">Premium</SortableTh>
+            <SortableTh column="recovery" sort={sort} onSort={onSort} className="num">Expected recovery</SortableTh>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((h) => (
+            <tr key={h.programmeId}>
+              <td>{h.name}</td>
+              <td>{h.structure.replace('_', ' ')}</td>
+              <td className="num">{fmtPct(h.linePct, 0)}</td>
+              <td className="num">{fmtMoneyM(h.premiumM, 2)}</td>
+              <td className="num">{fmtMoneyM(h.expectedRecoveryM, 2)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function ImpactTable({ pkg, hasInForce }: { pkg: RetroHedgePackage; hasInForce: boolean }) {
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column));
+  const rows = sortBy(RISK_ROWS, sort, ({ key, label }, column) => {
+    switch (column) {
+      case 'book':
+        return label;
+      case 'gross':
+        return pkg.gross[key];
+      case 'current':
+        return pkg.current[key];
+      case 'after':
+        return pkg.after[key];
+      case 'change':
+        return pkg.after[key] - pkg.current[key];
+      default:
+        return null;
+    }
+  });
   return (
     <div className="table-wrap">
       <table className="compact-table" aria-label="Retro purchase impact">
         <thead>
           <tr>
-            <th>UNL book</th>
-            <th className="num">Gross</th>
-            {hasInForce && <th className="num">After in-force hedges</th>}
-            <th className="num">After this purchase</th>
-            <th className="num">Change</th>
+            <SortableTh column="book" sort={sort} onSort={onSort}>UNL book</SortableTh>
+            <SortableTh column="gross" sort={sort} onSort={onSort} className="num">Gross</SortableTh>
+            {hasInForce && <SortableTh column="current" sort={sort} onSort={onSort} className="num">After in-force hedges</SortableTh>}
+            <SortableTh column="after" sort={sort} onSort={onSort} className="num">After this purchase</SortableTh>
+            <SortableTh column="change" sort={sort} onSort={onSort} className="num">Change</SortableTh>
           </tr>
         </thead>
         <tbody>
-          {RISK_ROWS.map(({ key, label }) => (
+          {rows.map(({ key, label }) => (
             <tr key={key}>
               <td>{label}</td>
               <td className="num">{fmtMoneyM(pkg.gross[key], 1)}</td>
@@ -162,24 +229,54 @@ export function layerPlacement(layers: RetroPackageLayer[], index: number): stri
 }
 
 function LayerStack({ layers }: { layers: RetroPackageLayer[] }) {
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column));
+  const rows = sortBy(
+    layers.map((layer, index) => ({ layer, index })),
+    sort,
+    ({ layer: l }, column) => {
+      switch (column) {
+        case 'layer':
+          return `${retroKind(l.structure)} ${l.limitM} xs ${l.attachmentM}`;
+        case 'line':
+          return l.linePct;
+        case 'limit':
+          return l.lineLimitM;
+        case 'rol':
+          return l.rolPct;
+        case 'premium':
+          return l.premiumM;
+        case 'recovery':
+          return l.expectedRecoveryM;
+        case 'cost':
+          return l.netCostM;
+        case 'relief':
+          return l.tvar250ReliefM;
+        case 'attach':
+          return l.attachProbabilityPct;
+        default:
+          return null;
+      }
+    },
+  );
   return (
     <div className="table-wrap">
       <table className="compact-table" aria-label="Retro layer stack">
         <thead>
           <tr>
-            <th>Layer</th>
-            <th className="num">Line</th>
-            <th className="num">Limit bought</th>
-            <th className="num">ROL</th>
-            <th className="num">Premium</th>
-            <th className="num">Expected recovery</th>
-            <th className="num">Net cost</th>
-            <th className="num">1-in-250 relief</th>
-            <th className="num">Attach / exhaust</th>
+            <SortableTh column="layer" sort={sort} onSort={onSort}>Layer</SortableTh>
+            <SortableTh column="line" sort={sort} onSort={onSort} className="num">Line</SortableTh>
+            <SortableTh column="limit" sort={sort} onSort={onSort} className="num">Limit bought</SortableTh>
+            <SortableTh column="rol" sort={sort} onSort={onSort} className="num">ROL</SortableTh>
+            <SortableTh column="premium" sort={sort} onSort={onSort} className="num">Premium</SortableTh>
+            <SortableTh column="recovery" sort={sort} onSort={onSort} className="num">Expected recovery</SortableTh>
+            <SortableTh column="cost" sort={sort} onSort={onSort} className="num">Net cost</SortableTh>
+            <SortableTh column="relief" sort={sort} onSort={onSort} className="num">1-in-250 relief</SortableTh>
+            <SortableTh column="attach" sort={sort} onSort={onSort} className="num">Attach / exhaust</SortableTh>
           </tr>
         </thead>
         <tbody>
-          {layers.map((l, index) => (
+          {rows.map(({ layer: l, index }) => (
             <tr key={`${l.structure}-${l.attachmentM}-${l.limitM}`}>
               <td>
                 {retroKind(l.structure)} {fmtMoneyM(l.limitM, 0)} xs {fmtMoneyM(l.attachmentM, 1)}
@@ -213,6 +310,26 @@ export function RetroPackageSummary({ data }: { data: RetroHedgeIdeasResponse })
   const pkg = data.package ?? null;
   const inForce = data.inForceHedges ?? [];
   const hasInForce = inForce.length > 0;
+  const [ideaSort, setIdeaSort] = useState<TableSort | null>(null);
+  const onIdeaSort = (column: string) => setIdeaSort((current) => toggleSort(current, column));
+  const ideas = sortBy(data.ideas, ideaSort, (idea, column) => {
+    switch (column) {
+      case 'idea':
+        return `${retroKind(idea.structure)} ${idea.limitM} xs ${idea.attachmentM}`;
+      case 'premium':
+        return idea.premiumM;
+      case 'recovery':
+        return idea.expectedRecoveryM;
+      case 'profit':
+        return idea.expectedProfitM;
+      case 'relief':
+        return idea.tvar250ReliefM;
+      case 'read':
+        return idea.verdict === 'WORTH_TRYING' ? 'Worth trying' : 'Tail hedge';
+      default:
+        return null;
+    }
+  });
   return (
     <div style={{ marginTop: 10, display: 'grid', gap: 12 }} data-testid="retro-hedge-ideas">
       <div className="deal-sub">
@@ -229,30 +346,7 @@ export function RetroPackageSummary({ data }: { data: RetroHedgeIdeasResponse })
               {fmtMoneyM(data.inForceExpectedRecoveryM ?? 0, 2)} expected recovery. They recover first, so the suggestion
               below is sized on what they leave.
             </div>
-            <div className="table-wrap">
-              <table className="compact-table" aria-label="In-force hedges">
-                <thead>
-                  <tr>
-                    <th>Hedge</th>
-                    <th>Type</th>
-                    <th className="num">Line</th>
-                    <th className="num">Premium</th>
-                    <th className="num">Expected recovery</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {inForce.map((h) => (
-                    <tr key={h.programmeId}>
-                      <td>{h.name}</td>
-                      <td>{h.structure.replace('_', ' ')}</td>
-                      <td className="num">{fmtPct(h.linePct, 0)}</td>
-                      <td className="num">{fmtMoneyM(h.premiumM, 2)}</td>
-                      <td className="num">{fmtMoneyM(h.expectedRecoveryM, 2)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <InForceHedgeTable hedges={inForce} />
           </>
         ) : (
           <div className="deal-sub">No in-force hedges are counted.</div>
@@ -321,16 +415,16 @@ export function RetroPackageSummary({ data }: { data: RetroHedgeIdeasResponse })
             <table className="compact-table">
               <thead>
                 <tr>
-                  <th>Idea</th>
-                  <th className="num">Premium</th>
-                  <th className="num">Recovery</th>
-                  <th className="num">Profit</th>
-                  <th className="num">1-in-250 relief</th>
-                  <th>Read</th>
+                  <SortableTh column="idea" sort={ideaSort} onSort={onIdeaSort}>Idea</SortableTh>
+                  <SortableTh column="premium" sort={ideaSort} onSort={onIdeaSort} className="num">Premium</SortableTh>
+                  <SortableTh column="recovery" sort={ideaSort} onSort={onIdeaSort} className="num">Recovery</SortableTh>
+                  <SortableTh column="profit" sort={ideaSort} onSort={onIdeaSort} className="num">Profit</SortableTh>
+                  <SortableTh column="relief" sort={ideaSort} onSort={onIdeaSort} className="num">1-in-250 relief</SortableTh>
+                  <SortableTh column="read" sort={ideaSort} onSort={onIdeaSort}>Read</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {data.ideas.map((idea) => (
+                {ideas.map((idea) => (
                   <tr key={`${idea.structure}-${idea.limitM}-${idea.attachmentM}`}>
                     <td>
                       {retroKind(idea.structure)} {fmtMoneyM(idea.limitM, 0)} xs {fmtMoneyM(idea.attachmentM, 0)}
@@ -375,6 +469,24 @@ export function FrontierRetroStackPanel({
 }) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [targetStatus, setTargetStatus] = useState<'QUOTED' | 'BOUND'>('QUOTED');
+  const [confirmSort, setConfirmSort] = useState<TableSort | null>(null);
+  const onConfirmSort = (column: string) => setConfirmSort((current) => toggleSort(current, column));
+  const confirmLayers = sortBy(pkg.layers, confirmSort, (l, column) => {
+    switch (column) {
+      case 'contract':
+        return `${retroKind(l.structure)} ${l.limitM} xs ${l.attachmentM}`;
+      case 'line':
+        return l.linePct;
+      case 'rol':
+        return l.rolPct;
+      case 'premium':
+        return l.premiumM;
+      case 'recovery':
+        return l.expectedRecoveryM;
+      default:
+        return null;
+    }
+  });
   const hasInForce = inForceHedges.length > 0;
   const inForcePrem = inForceHedges.reduce((acc, h) => acc + h.premiumM, 0);
   const inForceRec = inForceHedges.reduce((acc, h) => acc + h.expectedRecoveryM, 0);
@@ -477,30 +589,7 @@ export function FrontierRetroStackPanel({
           <summary style={{ fontSize: 12, cursor: 'pointer', color: 'var(--text-muted)' }}>
             In-force hedges held in book ({inForceHedges.length} · {fmtMoneyM(inForcePrem, 2)} prem · {fmtMoneyM(inForceRec, 2)} exp. recovery)
           </summary>
-          <div className="table-wrap" style={{ marginTop: 6 }}>
-            <table className="compact-table" aria-label="In-force hedges">
-              <thead>
-                <tr>
-                  <th>Hedge</th>
-                  <th>Type</th>
-                  <th className="num">Line</th>
-                  <th className="num">Premium</th>
-                  <th className="num">Expected recovery</th>
-                </tr>
-              </thead>
-              <tbody>
-                {inForceHedges.map((h) => (
-                  <tr key={h.programmeId}>
-                    <td>{h.name}</td>
-                    <td>{h.structure.replace('_', ' ')}</td>
-                    <td className="num">{fmtPct(h.linePct, 0)}</td>
-                    <td className="num">{fmtMoneyM(h.premiumM, 2)}</td>
-                    <td className="num">{fmtMoneyM(h.expectedRecoveryM, 2)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <InForceHedgeTable hedges={inForceHedges} style={{ marginTop: 6 }} />
         </details>
       )}
 
@@ -586,15 +675,15 @@ export function FrontierRetroStackPanel({
               <table className="compact-table" aria-label="Retro contracts to create">
                 <thead>
                   <tr>
-                    <th>Contract</th>
-                    <th className="num">Line</th>
-                    <th className="num">ROL</th>
-                    <th className="num">Premium</th>
-                    <th className="num">Exp. Recovery</th>
+                    <SortableTh column="contract" sort={confirmSort} onSort={onConfirmSort}>Contract</SortableTh>
+                    <SortableTh column="line" sort={confirmSort} onSort={onConfirmSort} className="num">Line</SortableTh>
+                    <SortableTh column="rol" sort={confirmSort} onSort={onConfirmSort} className="num">ROL</SortableTh>
+                    <SortableTh column="premium" sort={confirmSort} onSort={onConfirmSort} className="num">Premium</SortableTh>
+                    <SortableTh column="recovery" sort={confirmSort} onSort={onConfirmSort} className="num">Exp. Recovery</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {pkg.layers.map((l) => (
+                  {confirmLayers.map((l) => (
                     <tr key={`confirm-${l.structure}-${l.attachmentM}-${l.limitM}`}>
                       <td>
                         Retro {retroKind(l.structure)} {fmtMoneyM(l.limitM, 0)} xs {fmtMoneyM(l.attachmentM, 1)}

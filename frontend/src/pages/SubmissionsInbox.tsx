@@ -6,8 +6,10 @@ import {
   type SubmissionConfirmResponse,
   type SubmissionDraftOut,
 } from '../api/intake';
+import { SortableTh } from '../components/SortableTh';
 import { SubmissionDropZone } from '../components/SubmissionDropZone';
 import { SubmissionReviewCard } from '../components/SubmissionReviewCard';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 const DOOR_BADGE: Record<string, string> = {
   DROP_IN: 'Drop-in',
@@ -25,6 +27,8 @@ export function SubmissionsInbox({
   const [selectedDraftId, setSelectedDraftId] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [busyFolder, setBusyFolder] = useState(false);
+  const [draftSort, setDraftSort] = useState<TableSort | null>(null);
+  const onDraftSort = (column: string) => setDraftSort((current) => toggleSort(current, column));
 
   const statusQ = useQuery({
     queryKey: ['intakeStatus'],
@@ -36,7 +40,28 @@ export function SubmissionsInbox({
     queryFn: () => intakeApi.listDrafts(statusFilter === 'ALL' ? undefined : { status: statusFilter }),
   });
 
-  const drafts = draftsQ.data ?? [];
+  const drafts = sortBy(draftsQ.data ?? [], draftSort, (d, column) => {
+    switch (column) {
+      case 'file':
+        return d.sourceFilename;
+      case 'door':
+        return DOOR_BADGE[d.door] ?? d.door;
+      case 'type':
+        return d.sourceFileType;
+      case 'cedent':
+        return `${d.extracted.cedentName || ''} ${d.extracted.programmeName || d.targetProgrammeLabel || 'New draft programme'}`;
+      case 'layers':
+        return d.extracted.layers.length;
+      case 'confidence':
+        return Math.round(d.overallConfidence * 100);
+      case 'status':
+        return d.status;
+      case 'action':
+        return d.confirmedProgrammeId && onOpenProgramme ? 'Open in Studio' : 'Review';
+      default:
+        return null;
+    }
+  });
   const selectedDraft: SubmissionDraftOut | null =
     drafts.find((d) => d.draftId === selectedDraftId) ?? drafts[0] ?? null;
 
@@ -216,14 +241,14 @@ export function SubmissionsInbox({
             <table>
               <thead>
                 <tr>
-                  <th>Source File</th>
-                  <th>Door</th>
-                  <th>Type</th>
-                  <th>Cedent / Programme</th>
-                  <th className="num">Layers</th>
-                  <th className="num">Confidence</th>
-                  <th>Status</th>
-                  <th>Action</th>
+                  <SortableTh column="file" sort={draftSort} onSort={onDraftSort}>Source File</SortableTh>
+                  <SortableTh column="door" sort={draftSort} onSort={onDraftSort}>Door</SortableTh>
+                  <SortableTh column="type" sort={draftSort} onSort={onDraftSort}>Type</SortableTh>
+                  <SortableTh column="cedent" sort={draftSort} onSort={onDraftSort}>Cedent / Programme</SortableTh>
+                  <SortableTh column="layers" sort={draftSort} onSort={onDraftSort} className="num">Layers</SortableTh>
+                  <SortableTh column="confidence" sort={draftSort} onSort={onDraftSort} className="num">Confidence</SortableTh>
+                  <SortableTh column="status" sort={draftSort} onSort={onDraftSort}>Status</SortableTh>
+                  <SortableTh column="action" sort={draftSort} onSort={onDraftSort}>Action</SortableTh>
                 </tr>
               </thead>
               <tbody>

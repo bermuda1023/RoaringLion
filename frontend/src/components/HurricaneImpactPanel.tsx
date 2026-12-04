@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import { SortableTh } from './SortableTh';
 import { fmtMoneyB, fmtMoneyM } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   DEFAULT_SSHWS,
   SSHWS_KEYS,
@@ -147,6 +149,8 @@ export function HurricaneImpactPanel({
 }) {
   const [showAssumptions, setShowAssumptions] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  const [countySort, setCountySort] = useState<TableSort | null>(null);
+  const onCountySort = (column: string) => setCountySort((current) => toggleSort(current, column));
   // Expansion follows the map focus. Storm changes clear focusedCounty, which
   // collapses any leftover row so the next click focuses that county again.
   const expandedGeoid = selectedCountyGeoid ?? null;
@@ -323,13 +327,26 @@ export function HurricaneImpactPanel({
       <table className="ee-table" style={{ fontSize: 11 }} data-testid="ee-impact-county-table">
         <thead>
           <tr>
-            <th>County</th>
-            <th className="num">Wind</th>
-            <th className="num">TIV / Loss</th>
+            <SortableTh column="county" sort={countySort} onSort={onCountySort}>County</SortableTh>
+            <SortableTh column="wind" sort={countySort} onSort={onCountySort} className="num">Wind</SortableTh>
+            <SortableTh column="tiv" sort={countySort} onSort={onCountySort} className="num">TIV / Loss</SortableTh>
           </tr>
         </thead>
         <tbody>
-          {visible.map((c) => {
+          {sortBy(visible, countySort, (c, column) => {
+            const main = representativeBand(c.windBands);
+            const chipKt = main?.maxWindKt || c.maxWindKt;
+            switch (column) {
+              case 'county':
+                return `${c.name} ${c.state}`;
+              case 'wind':
+                return chipKt;
+              case 'tiv':
+                return c.hasTiv ? c.tivM : null;
+              default:
+                return null;
+            }
+          }).map((c) => {
             const main = representativeBand(c.windBands);
             const chipCat = main?.category ?? c.maxCategory;
             const chipKt = main?.maxWindKt || c.maxWindKt;

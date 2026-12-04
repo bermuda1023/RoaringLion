@@ -3,7 +3,9 @@ import 'mapbox-gl/dist/mapbox-gl.css';
 import MapboxWorker from 'mapbox-gl/dist/mapbox-gl-csp-worker.js?worker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { colorForValue, divergingStops, NO_DATA_COLOR, quantileStops } from '../utils/exposureColorRamp';
+import { SortableTh } from './SortableTh';
 import { fmtMoneyB, fmtMoneyM, fmtNum } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   COUNTY_BAR_HEIGHT_STOPS,
   STATE_BAR_HEIGHT_STOPS,
@@ -428,6 +430,8 @@ export function ExposureMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
+  const [fallbackSort, setFallbackSort] = useState<TableSort | null>(null);
+  const onFallbackSort = (column: string) => setFallbackSort((current) => toggleSort(current, column));
   const [zoomGrain, setZoomGrain] = useState<Grain>('state');
   const [hover, setHover] = useState<HoverInfo | null>(null);
   const [hoveredTrack, setHoveredTrack] = useState<{
@@ -1777,13 +1781,24 @@ export function ExposureMap({
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
               <thead>
                 <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-                  <th style={{ padding: '4px 8px' }}>Geography</th>
-                  <th style={{ padding: '4px 8px', textAlign: 'right' }}>TIV</th>
-                  <th style={{ padding: '4px 8px', textAlign: 'right' }}>Locations</th>
+                  <SortableTh column="geo" sort={fallbackSort} onSort={onFallbackSort}>Geography</SortableTh>
+                  <SortableTh column="tiv" sort={fallbackSort} onSort={onFallbackSort} className="num">TIV</SortableTh>
+                  <SortableTh column="locations" sort={fallbackSort} onSort={onFallbackSort} className="num">Locations</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {mergedPoints.slice(0, 60).map((p) => (
+                {sortBy(mergedPoints.slice(0, 60), fallbackSort, (p, column) => {
+                  switch (column) {
+                    case 'geo':
+                      return p.name;
+                    case 'tiv':
+                      return p.tivM;
+                    case 'locations':
+                      return p.locationCount ?? 0;
+                    default:
+                      return null;
+                  }
+                }).map((p) => (
                   <tr
                     key={p.geographyId}
                     onClick={() => onSelectRef.current?.(p)}

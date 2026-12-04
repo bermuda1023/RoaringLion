@@ -12,6 +12,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
+import { SortableTh } from '../components/SortableTh';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
@@ -20,6 +21,7 @@ import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge, unlinkedLayersForBind } from '../utils/pricingBind';
 import { filterChoices } from '../utils/filterOptions';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { cleanGraphForSave } from '../utils/graphSerialize';
 import { CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
 import {
@@ -92,6 +94,8 @@ export function StructuringStudio({
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
   const [graphSavePending, setGraphSavePending] = useState(0);
   const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
+  const [statSort, setStatSort] = useState<TableSort | null>(null);
+  const onStatSort = (column: string) => setStatSort((current) => toggleSort(current, column));
   const draftRef = useRef(draftGraph);
   const dirtyRef = useRef(dirty);
   const seenProgrammeId = useRef(selectedProg.programmeId);
@@ -452,6 +456,43 @@ export function StructuringStudio({
     // Persist immediately. A refresh reloads the saved graph, so a local-only delete comes back.
     persistGraph(next);
   };
+
+  const statRows = unadjNodes.flatMap((u, idx) => {
+    const a = adjById[u.nodeId] ?? adjNodes[idx];
+    if (!a) return [];
+    const deltaPct = u.el > 0 ? ((a.el - u.el) / u.el) * 100 : 0;
+    const tvar250 = a.epPoints.find((p) => Math.abs(p.returnPeriod - 250) < 0.1)?.tvar ?? 0;
+    const graphNode = draftGraph.nodes.find((n) => n.nodeId === u.nodeId);
+    const layerCode =
+      graphNode && LAYER_NODE_TYPES.includes(graphNode.nodeType) && typeof graphNode.params.layerCode === 'string'
+        ? graphNode.params.layerCode.trim()
+        : '';
+    return [{ u, a, deltaPct, tvar250, layerCode }];
+  });
+  const sortedStatRows = sortBy(statRows, statSort, (row, column) => {
+    switch (column) {
+      case 'node':
+        return `${row.layerCode} ${row.u.nodeLabel}`.trim();
+      case 'type':
+        return row.u.nodeType;
+      case 'elU':
+        return row.u.el;
+      case 'elA':
+        return row.a.el;
+      case 'delta':
+        return row.deltaPct;
+      case 'sd':
+        return row.a.sd;
+      case 'rip':
+        return row.a.expectedRip;
+      case 'tvar':
+        return row.tvar250;
+      case 'elr':
+        return row.a.elr;
+      default:
+        return null;
+    }
+  });
 
   return (
     <>
@@ -1213,28 +1254,19 @@ export function StructuringStudio({
         <div className="table-wrap"><table className="dense-table">
           <thead>
             <tr>
-              <th>Node</th>
-              <th>Type</th>
-              <th className="num" title="Unadjusted expected loss">EL U</th>
-              <th className="num" title="Adjusted expected loss">EL A</th>
-              <th className="num" title="Uplift from unadjusted to adjusted">Δ</th>
-              <th className="num" title="Adjusted standard deviation">SD</th>
-              <th className="num" title="Adjusted expected reinstatement premium">RIP</th>
-              <th className="num" title="Adjusted 1-in-250 tail value at risk">TVaR</th>
-              <th className="num" title="Adjusted expected loss ratio">ELR</th>
+              <SortableTh column="node" sort={statSort} onSort={onStatSort}>Node</SortableTh>
+              <SortableTh column="type" sort={statSort} onSort={onStatSort}>Type</SortableTh>
+              <SortableTh column="elU" sort={statSort} onSort={onStatSort} className="num" title="Unadjusted expected loss">EL U</SortableTh>
+              <SortableTh column="elA" sort={statSort} onSort={onStatSort} className="num" title="Adjusted expected loss">EL A</SortableTh>
+              <SortableTh column="delta" sort={statSort} onSort={onStatSort} className="num" title="Uplift from unadjusted to adjusted">Δ</SortableTh>
+              <SortableTh column="sd" sort={statSort} onSort={onStatSort} className="num" title="Adjusted standard deviation">SD</SortableTh>
+              <SortableTh column="rip" sort={statSort} onSort={onStatSort} className="num" title="Adjusted expected reinstatement premium">RIP</SortableTh>
+              <SortableTh column="tvar" sort={statSort} onSort={onStatSort} className="num" title="Adjusted 1-in-250 tail value at risk">TVaR</SortableTh>
+              <SortableTh column="elr" sort={statSort} onSort={onStatSort} className="num" title="Adjusted expected loss ratio">ELR</SortableTh>
             </tr>
           </thead>
           <tbody>
-            {unadjNodes.map((u, idx) => {
-              const a = adjById[u.nodeId] ?? adjNodes[idx];
-              if (!a) return null;
-              const deltaPct = u.el > 0 ? ((a.el - u.el) / u.el) * 100 : 0;
-              const tvar250 = a.epPoints.find((p) => Math.abs(p.returnPeriod - 250) < 0.1)?.tvar ?? 0;
-              const graphNode = draftGraph.nodes.find((n) => n.nodeId === u.nodeId);
-              const layerCode =
-                graphNode && LAYER_NODE_TYPES.includes(graphNode.nodeType) && typeof graphNode.params.layerCode === 'string'
-                  ? graphNode.params.layerCode.trim()
-                  : '';
+            {sortedStatRows.map(({ u, a, deltaPct, tvar250, layerCode }) => {
               return (
                 <tr key={u.nodeId} onClick={() => setSelectedNodeId(u.nodeId)} style={{ cursor: 'pointer' }}>
                   <td style={{ fontWeight: u.nodeId === selectedNodeId ? 700 : 400 }}>
