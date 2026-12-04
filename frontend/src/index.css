@@ -883,7 +883,7 @@ label { color: var(--text-muted); }
   border: 1px solid var(--border);
   white-space: nowrap;
 }
-.badge.status-bound, .badge.status-quoted, .badge.status-firm_order, .badge.status-authorized, .badge.status-indicative {
+.badge.status-bound, .badge.status-quoted, .badge.status-firm_order, .badge.status-authorized, .badge.status-indicative, .badge.status-planned, .badge.status-submission {
   background: transparent;
   color: var(--text);
   border-color: transparent;
@@ -1234,7 +1234,7 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
 @media (max-width: 1024px) {
   .grid-2 { grid-template-columns: 1fr; }
   .studio-layout.has-inspector { grid-template-columns: minmax(0, 1fr) minmax(160px, 200px); }
-  .studio-panel { grid-column: 1 / -1; height: auto; max-height: 220px; }
+  .studio-layout.has-inspector .studio-panel { order: -1; grid-column: 1 / -1; height: auto; max-height: 220px; }
 }
 
 @media (max-width: 900px) {
@@ -1275,6 +1275,7 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
   .kpi { padding: 7px 9px 7px 11px; }
   .kpi-val { font-size: 14.5px; }
   .studio-layout, .studio-layout.has-inspector { grid-template-columns: 1fr; }
+  .studio-layout.has-inspector .studio-panel { order: 1; }
   .studio-canvas { order: -1; height: min(320px, 52dvh); }
   .chart-box { height: 260px; }
   table { white-space: nowrap; }
