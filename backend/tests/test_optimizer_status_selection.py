@@ -490,8 +490,21 @@ def test_candidates_report_defaults_counts_and_each_deals_status(deals):
     assert pinned["prog-syn-036"]["direction"] == "EXTERNAL_RETRO"
     assert pinned["prog-syn-036"]["status"] == "BOUND"
     assert pinned["prog-syn-037"]["status"] == "BOUND"
+    assert pinned["prog-syn-037"]["limit1xM"] == 30
+    assert pinned["prog-syn-037"]["attachment1xM"] == 80
     assert "prog-syn-038" not in pinned
     assert all(l["programmeId"] not in pinned for l in page["layers"])
+    open_hedges = {l["programmeId"]: l for l in page["openHedgeLayers"]}
+    quoted = open_hedges["prog-syn-038"]
+    assert quoted["direction"] == "EXTERNAL_RETRO"
+    assert quoted["status"] == "QUOTED"
+    assert quoted["cedentName"] == "RoaringLion UNL Retro"
+    assert quoted["limit1xM"] == 25
+    assert quoted["attachment1xM"] == 55
+    assert quoted["currentShare"] == 1
+    assert all(l["programmeId"] != "prog-syn-038" for l in page["layers"])
+    assert all(l["direction"] == "EXTERNAL_RETRO" or l["direction"] == "INTERNAL_CEDED" for l in page["openHedgeLayers"])
+    assert all(l["status"] not in ("BOUND", "BOUND_FOR_OPS") or l["currentShare"] <= 1e-9 for l in page["openHedgeLayers"])
 
     with_declined = _candidates(mode="FORWARD_PLANNING", includedStatuses=["DECLINED", "BOUND"], limit=100)
     assert with_declined["usesDefaultStatuses"] is False

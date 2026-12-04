@@ -657,6 +657,8 @@ export interface OptimizerCandidatesPage {
   layers: OptimizerLayerCatalogItem[];
   /** In-force retro already on the book, including ILW hedges the assumed page leaves out. */
   inForceHedgeLayers?: OptimizerLayerCatalogItem[];
+  /** Quoted and other selected hedges that are not in force. Pinned beside the in-force hedges. */
+  openHedgeLayers?: OptimizerLayerCatalogItem[];
   retroCandidate: OptimizerLayerCatalogItem | null;
   universeDeployedCapitalM?: number;
   universeMaxLayerLimit1xM?: number;

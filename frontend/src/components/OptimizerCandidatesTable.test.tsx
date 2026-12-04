@@ -145,11 +145,23 @@ describe('OptimizerCandidatesTable', () => {
             currentShare: 1,
           }),
         ],
+        openHedgeLayers: [
+          layer({
+            layerKey: 'quoted::l',
+            programmeId: 'quoted',
+            cedentName: 'Quoted Retro',
+            direction: 'EXTERNAL_RETRO',
+            status: 'QUOTED',
+            currentShare: 1,
+            limit1xM: 25,
+          }),
+        ],
       }),
       offset: 50,
     });
     expect(screen.getByText(/past the last programme/)).toBeTruthy();
     expect(screen.queryByText('In Force Retro')).toBeNull();
+    expect(screen.queryByText('Quoted Retro')).toBeNull();
     expect(screen.queryByText('ILW Market Hedge')).toBeNull();
   });
 
@@ -204,11 +216,12 @@ describe('OptimizerCandidatesTable', () => {
       }),
     });
     const hedge = rowOf('In Force Retro');
+    expect(within(hedge).getByText('HEDGE')).toBeTruthy();
     expect(within(hedge).getByText('BOUND')).toBeTruthy();
     expect(within(hedge).queryByText('HEDGE CANDIDATE')).toBeNull();
     const lock = within(hedge).getByRole('checkbox', { name: /Lock In Force Retro/ }) as HTMLInputElement;
     expect(lock.checked).toBe(true);
-    expect(lock.disabled).toBe(true);
+    expect(lock.disabled).toBe(false);
     expect(screen.queryByRole('columnheader', { name: 'Max lim' })).toBeNull();
     expect(within(hedge).getByText('$30m')).toBeTruthy();
 
@@ -223,6 +236,60 @@ describe('OptimizerCandidatesTable', () => {
     ]);
     fireEvent.click(screen.getByRole('button', { name: 'Lim' }));
     expect(cedents()[0]).toBe('In Force Retro · US Wind UNL Retro');
+  });
+
+  it('shows a quoted hedge at its contract limit and lets you unlock it', () => {
+    const props = renderTable({
+      page: page({
+        openHedgeLayers: [
+          layer({
+            layerKey: 'prog-syn-038::L1',
+            programmeId: 'prog-syn-038',
+            cedentName: 'RoaringLion UNL Retro',
+            layerName: 'Whole-Acct Agg Retro',
+            direction: 'EXTERNAL_RETRO',
+            status: 'QUOTED',
+            currentShare: 1,
+            limit1xM: 25,
+            attachment1xM: 55,
+          }),
+          layer({
+            layerKey: 'prog-unl-book::L1',
+            programmeId: 'prog-unl-book',
+            cedentName: 'RoaringLion UNL Book',
+            layerName: 'Whole-Account UNL Retro',
+            direction: 'EXTERNAL_RETRO',
+            status: 'QUOTED',
+            currentShare: 1,
+            limit1xM: 35,
+            attachment1xM: 45,
+          }),
+        ],
+      }),
+    });
+    const agg = rowOf('RoaringLion UNL Retro');
+    expect(within(agg).getByText('HEDGE')).toBeTruthy();
+    expect(within(agg).getByText('QUOTED')).toBeTruthy();
+    expect(within(agg).getByText('$25m')).toBeTruthy();
+    expect(within(agg).getByText('$55m')).toBeTruthy();
+    const book = rowOf('RoaringLion UNL Book');
+    expect(within(book).getByText('HEDGE')).toBeTruthy();
+    expect(within(book).getByText('$35m')).toBeTruthy();
+    expect(within(book).getByText('$45m')).toBeTruthy();
+    const lock = within(agg).getByRole('checkbox', {
+      name: /Lock RoaringLion UNL Retro Whole-Acct Agg Retro/,
+    }) as HTMLInputElement;
+    expect(lock.checked).toBe(true);
+    expect(lock.disabled).toBe(false);
+    expect(
+      (within(agg).getByRole('spinbutton', { name: /Minimum share % for RoaringLion UNL Retro/ }) as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.click(lock);
+    expect(props.onBoundChange).toHaveBeenCalledWith(
+      'prog-syn-038::L1',
+      expect.objectContaining({ locked: false, sized: true, minPct: 100, maxPct: 100 }),
+    );
   });
 
   it('locks a layer at its current share and shows an API error', () => {

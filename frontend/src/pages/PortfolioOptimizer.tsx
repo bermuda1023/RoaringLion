@@ -371,6 +371,10 @@ export function PortfolioOptimizer({
   // shows up no longer in force is removed, so its stored bound is sent again.
   const inForceKeysRef = useRef(new Set<string>());
   const [inForceKeyGeneration, setInForceKeyGeneration] = useState(0);
+  // Current line of every hedge with a share, so a quoted hedge stays locked even when search hides it.
+  const hedgeLinesRef = useRef(new Map<string, { currentShare: number; inForce: boolean }>());
+  const [hedgeLineGeneration, setHedgeLineGeneration] = useState(0);
+  const hedgeCatalogPending = useRef<Promise<void>>(Promise.resolve());
   const syncInForceKeys = useCallback(
     (
       layers: readonly { layerKey: string; direction: string; status: string; currentShare: number }[],
@@ -395,13 +399,59 @@ export function PortfolioOptimizer({
     },
     [],
   );
+  const rememberHedgeLines = useCallback((layers: readonly OptimizerLayerCatalogItem[]) => {
+    const next = new Map<string, { currentShare: number; inForce: boolean }>();
+    for (const layer of layers) {
+      if (layer.layerKey === 'cand-retro-ilw-fl' || !isHedgeDirection(layer.direction) || layer.currentShare <= 1e-9) {
+        continue;
+      }
+      next.set(layer.layerKey, {
+        currentShare: layer.currentShare,
+        inForce: isInForceHedgeLayer(layer),
+      });
+    }
+    const prev = hedgeLinesRef.current;
+    if (
+      prev.size === next.size &&
+      [...next].every(([key, line]) => {
+        const old = prev.get(key);
+        return old != null && old.currentShare === line.currentShare && old.inForce === line.inForce;
+      })
+    ) {
+      return;
+    }
+    hedgeLinesRef.current = next;
+    setHedgeLineGeneration((n) => n + 1);
+  }, []);
   useEffect(() => {
     if (!candidates) return;
-    syncInForceKeys(
-      [...(candidates.inForceHedgeLayers ?? []), ...(candidates.layers ?? [])],
-      candidates.search ? 'merge' : 'replace',
-    );
-  }, [candidates, syncInForceKeys]);
+    const visible = [
+      ...(candidates.inForceHedgeLayers ?? []),
+      ...(candidates.openHedgeLayers ?? []),
+      ...(candidates.layers ?? []),
+    ];
+    syncInForceKeys(visible, candidates.search ? 'merge' : 'replace');
+    if (!candidates.search) {
+      rememberHedgeLines(visible);
+      hedgeCatalogPending.current = Promise.resolve();
+      return;
+    }
+    // A search hides quoted hedges from this page. The unpaged catalog still has their lines.
+    let cancelled = false;
+    const pending = fetchJson<OptimizerLayerCatalogItem[]>(
+      layersUrl({ view, mode, includedStatuses: customStatuses }),
+    )
+      .then((catalog) => {
+        if (!cancelled) rememberHedgeLines(catalog);
+      })
+      .catch(() => {
+        /* keep the lines already remembered */
+      });
+    hedgeCatalogPending.current = pending;
+    return () => {
+      cancelled = true;
+    };
+  }, [candidates, customStatuses, mode, rememberHedgeLines, syncInForceKeys, view]);
 
   const defaultStatuses =
     candidates && candidates.mode === mode ? candidates.defaultStatuses : defaultStatusesForMode(mode);
@@ -469,9 +519,10 @@ export function PortfolioOptimizer({
       cedCaps.length > 0 ? Math.min(...cedCaps.map((c) => c.maxLimitM).filter((v) => Number.isFinite(v) && v > 0)) : null;
 
     const boundsList = Object.entries(layerBounds).flatMap(([layerKey, raw]) => {
-      // An explicit bound wins over the solver's keep-in-force lock. Omit it only while the layer
-      // is still in force, including when search hides that hedge. Once it leaves, send the bound.
-      if (keepInForceHedges && inForceKeysRef.current.has(layerKey)) return [];
+      // An explicit bound wins over the solver's keep-in-force lock. Omit a leftover band while
+      // the layer is still in force, including when search hides that hedge. A row the user
+      // unlocked is a sized decision and is sent. Once the hedge leaves, send the stored bound.
+      if (keepInForceHedges && inForceKeysRef.current.has(layerKey) && !raw.sized) return [];
       const b = raw.excluded ? raw : raw.locked ? raw : normalizeLayerBound(raw);
       const minShare = b.excluded ? 0 : Number((clampSharePct(b.minPct) / 100).toFixed(4));
       const maxShare = b.excluded ? 0 : Number((clampSharePct(b.maxPct) / 100).toFixed(4));
@@ -485,6 +536,20 @@ export function PortfolioOptimizer({
         },
       ];
     });
+    const sent = new Set(boundsList.map((bound) => bound.layerKey));
+    for (const [layerKey, line] of hedgeLinesRef.current) {
+      if (sent.has(layerKey) || Object.prototype.hasOwnProperty.call(layerBounds, layerKey)) continue;
+      // In-force hedges stay with the solver lock, or free when Keep in-force hedges is off.
+      if (line.inForce) continue;
+      const share = Number(Math.min(1, Math.max(0, line.currentShare)).toFixed(4));
+      boundsList.push({
+        layerKey,
+        minShare: share,
+        maxShare: share,
+        locked: true,
+        excluded: false,
+      });
+    }
 
     const pol = portfolioPolicy;
     const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
@@ -561,6 +626,7 @@ export function PortfolioOptimizer({
       portfolioPolicy,
       keepInForceHedges,
       inForceKeyGeneration,
+      hedgeLineGeneration,
       suggestRetro,
       buyAggXl,
       buyCatXl,
@@ -626,6 +692,12 @@ export function PortfolioOptimizer({
       const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
       const curves = useRetro ? await fetchRetroCurves() : undefined;
       if (curves) setRetroCurves(curves);
+      let hedgeCatalog = hedgeCatalogPending.current;
+      for (;;) {
+        await hedgeCatalog;
+        if (hedgeCatalogPending.current === hedgeCatalog) break;
+        hedgeCatalog = hedgeCatalogPending.current;
+      }
       const payload = buildPayload({
         suggestRetroOverride: opts?.suggestRetroOverride,
         curvesOverride: curves,
@@ -915,11 +987,14 @@ export function PortfolioOptimizer({
     for (const l of candidates?.inForceHedgeLayers ?? []) {
       byKey.set(l.layerKey, l);
     }
+    for (const l of candidates?.openHedgeLayers ?? []) {
+      byKey.set(l.layerKey, l);
+    }
     if (candidates?.retroCandidate) {
       byKey.set(candidates.retroCandidate.layerKey, candidates.retroCandidate);
     }
     return [...byKey.values()];
-  }, [candidates?.layers, candidates?.inForceHedgeLayers, candidates?.retroCandidate, data, resultIsStale]);
+  }, [candidates?.layers, candidates?.inForceHedgeLayers, candidates?.openHedgeLayers, candidates?.retroCandidate, data, resultIsStale]);
 
   const serverConflictsMatchCurrent =
     !resultIsStale && lastSolvedConstraintSig !== null && lastSolvedConstraintSig === currentConstraintSig;

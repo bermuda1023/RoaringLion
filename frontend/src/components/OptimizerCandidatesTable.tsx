@@ -5,6 +5,7 @@ import { LABEL_SEP } from '../utils/nodeLabels';
 import {
   clampSharePct,
   computeLayerCapital1xM,
+  isHedgeDirection,
   isInForceHedgeLayer,
   normalizeLayerBound,
   type RowConflictHighlight,
@@ -19,6 +20,8 @@ export interface LayerBoundState {
   maxPct: number;
   locked: boolean;
   excluded?: boolean;
+  /** The user unlocked this hedge or edited its size. Book-wide presets do not set this. */
+  sized?: boolean;
   minLimitM?: number | null;
   maxLimitM?: number | null;
   minPremiumM?: number | null;
@@ -56,17 +59,17 @@ function glanceMoney(value: number | null | undefined, digits: number): string {
 }
 
 /**
- * Rows the table lists. In-force hedges are pinned on every page. The retro hedge candidate is a
- * decision variable, not a deal, so a deal search leaves it out.
+ * Rows the table lists. In-force and quoted hedges are pinned on every page. The retro hedge
+ * candidate is a decision variable, not a deal, so a deal search leaves it out.
  */
 export function listedLayers(page: OptimizerCandidatesPage | undefined): OptimizerLayerCatalogItem[] {
   if (!page) return [];
-  // In-force hedges are pinned and not paged. On a page past the last programme they would
+  // Pinned hedges are not paged. On a page past the last programme they would
   // look like that page's rows and hide the go-back message.
   if (page.matchedProgrammes > 0 && page.programmeIds.length === 0) return [];
   const seen = new Set<string>();
   const rows: OptimizerLayerCatalogItem[] = [];
-  for (const layer of [...(page.inForceHedgeLayers ?? []), ...page.layers]) {
+  for (const layer of [...(page.inForceHedgeLayers ?? []), ...(page.openHedgeLayers ?? []), ...page.layers]) {
     if (seen.has(layer.layerKey) || layer.layerKey === 'cand-retro-ilw-fl') continue;
     seen.add(layer.layerKey);
     rows.push(layer);
@@ -106,14 +109,36 @@ interface OptimizerCandidatesTableProps {
   bounds: Record<string, LayerBoundState>;
   onBoundChange: (layerKey: string, next: LayerBoundState) => void;
   rowConflicts?: Record<string, RowConflictHighlight>;
-  /** When on, in-force hedges display locked at their current line and the inputs stay disabled. */
+  /** When on, an in-force hedge the user has not unlocked displays locked at its current line. */
   keepInForceHedges?: boolean;
+}
+
+function openHedgeWithLine(layer: OptimizerLayerCatalogItem): boolean {
+  return (
+    layer.layerKey !== 'cand-retro-ilw-fl' &&
+    isHedgeDirection(layer.direction) &&
+    !isInForceHedgeLayer(layer) &&
+    layer.currentShare > 1e-9
+  );
+}
+
+/** Locked at the current line until the user sets a bound. A forced in-force row ignores a leftover band. */
+function displayedBound(
+  layer: OptimizerLayerCatalogItem,
+  stored: LayerBoundState | undefined,
+  keepInForceHedges: boolean,
+): LayerBoundState {
+  const cur = clampSharePct(layer.currentShare * 100);
+  const forced = keepInForceHedges && isInForceHedgeLayer(layer) && !stored?.sized;
+  if (forced || (!stored && openHedgeWithLine(layer))) {
+    return { minPct: cur, maxPct: cur, locked: true, excluded: false };
+  }
+  return stored ?? defaultLayerBound(layer);
 }
 
 interface ListedRow {
   layer: OptimizerLayerCatalogItem;
   bound: LayerBoundState;
-  held: boolean;
   cap1x: number;
 }
 
@@ -138,12 +163,8 @@ export function OptimizerCandidatesTable({
   const listed = listedLayers(page);
   const viewRows = useMemo<ListedRow[]>(() => {
     return listed.map((layer) => {
-      const held = keepInForceHedges && isInForceHedgeLayer(layer);
-      const cur = clampSharePct(layer.currentShare * 100);
-      const bound = held
-        ? { minPct: cur, maxPct: cur, locked: true, excluded: false }
-        : (bounds[layer.layerKey] ?? defaultLayerBound(layer));
-      return { layer, bound, held, cap1x: computeLayerCapital1xM(layer) };
+      const bound = displayedBound(layer, bounds[layer.layerKey], keepInForceHedges);
+      return { layer, bound, cap1x: computeLayerCapital1xM(layer) };
     });
   }, [listed, bounds, keepInForceHedges]);
   const rows = useMemo(
@@ -289,7 +310,7 @@ export function OptimizerCandidatesTable({
                 </td>
               </tr>
             )}
-            {rows.map(({ layer: l, bound: b, held, cap1x }) => {
+            {rows.map(({ layer: l, bound: b, cap1x }) => {
               const cur = clampSharePct(l.currentShare * 100);
               const conflict = rowConflicts[l.layerKey];
               const rowClasses = [
@@ -299,13 +320,15 @@ export function OptimizerCandidatesTable({
                 .filter(Boolean)
                 .join(' ');
               const label = shortLayerLabel(l);
-              const heldTitle = held ? 'Held at its current line by Keep in-force hedges.' : undefined;
+              const heldTitle = b.locked
+                ? 'Locked at its current line. Unlock it to change the size.'
+                : undefined;
               return (
                 <tr
                   key={l.layerKey}
                   className={rowClasses || undefined}
                   data-conflict={conflict ? conflict.severity : undefined}
-                  data-in-force-hedge={held ? 'true' : undefined}
+                  data-in-force-hedge={isInForceHedgeLayer(l) ? 'true' : undefined}
                   title={conflict ? conflict.reasons.join(' ') : heldTitle}
                 >
                   <td className="deal-cell">
@@ -334,11 +357,14 @@ export function OptimizerCandidatesTable({
                       min={0}
                       max={100}
                       step="any"
-                      disabled={held || b.locked || b.excluded}
+                      disabled={b.locked || b.excluded}
                       value={b.minPct}
                       title={heldTitle}
                       onChange={(e) =>
-                        onBoundChange(l.layerKey, { ...b, minPct: clampSharePct(Number(e.target.value)) })
+                        onBoundChange(l.layerKey, {
+                          ...b,
+                          minPct: clampSharePct(Number(e.target.value)),
+                        })
                       }
                       onBlur={() => onBoundChange(l.layerKey, normalizeLayerBound(b, 'min'))}
                       className={`bound-input${b.minPct > 0 ? ' raised' : ''}`}
@@ -351,11 +377,14 @@ export function OptimizerCandidatesTable({
                       min={0}
                       max={100}
                       step="any"
-                      disabled={held || b.locked || b.excluded}
+                      disabled={b.locked || b.excluded}
                       value={b.maxPct}
                       title={heldTitle}
                       onChange={(e) =>
-                        onBoundChange(l.layerKey, { ...b, maxPct: clampSharePct(Number(e.target.value)) })
+                        onBoundChange(l.layerKey, {
+                          ...b,
+                          maxPct: clampSharePct(Number(e.target.value)),
+                        })
                       }
                       onBlur={() => onBoundChange(l.layerKey, normalizeLayerBound(b, 'max'))}
                       className="bound-input"
@@ -366,7 +395,7 @@ export function OptimizerCandidatesTable({
                       type="checkbox"
                       aria-label={`Exclude ${l.cedentName} ${l.layerName} from optimization`}
                       checked={Boolean(b.excluded)}
-                      disabled={held || b.locked}
+                      disabled={b.locked}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, {
                           ...b,
@@ -383,7 +412,7 @@ export function OptimizerCandidatesTable({
                       type="checkbox"
                       aria-label={`Lock ${l.cedentName} ${l.layerName} at its current share`}
                       checked={b.locked}
-                      disabled={held || b.excluded}
+                      disabled={b.excluded}
                       title={heldTitle}
                       onChange={(e) =>
                         onBoundChange(l.layerKey, {
@@ -391,6 +420,7 @@ export function OptimizerCandidatesTable({
                           minPct: e.target.checked ? cur : b.minPct,
                           maxPct: e.target.checked ? cur : b.maxPct,
                           locked: e.target.checked,
+                          sized: !e.target.checked,
                         })
                       }
                     />

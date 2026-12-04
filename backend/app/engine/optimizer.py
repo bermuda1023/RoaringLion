@@ -453,6 +453,7 @@ class OptimizerCandidatesPage(CamelModel):
     programme_ids: list[str]
     layers: list[OptimizerLayerCatalogItem]
     in_force_hedge_layers: list[OptimizerLayerCatalogItem] = Field(default_factory=list)
+    open_hedge_layers: list[OptimizerLayerCatalogItem] = Field(default_factory=list)
     retro_candidate: OptimizerLayerCatalogItem | None = None
     universe_deployed_capital_m: float = 0.0
     universe_max_layer_limit_1x_m: float = 0.0
@@ -1070,7 +1071,10 @@ def _build_vectors(
             rip_1x = entry.expected_rip_1x
             el_1x = float(np.mean(loss_1x))
             lkey = f"{entry.programme_id}::{entry.layer_id}"
-            lim_1x = 0.0 if entry.is_hedge else entry.limit_1x
+            # Hedge capital and the HiGHS item use limit 0. contract_limit_1x is the
+            # treaty limit for the participation list only.
+            contract_lim = float(entry.limit_1x)
+            lim_1x = 0.0 if entry.is_hedge else contract_lim
             cap_1x = deployed_capital_m(entry.limit_1x, entry.prem_1x, is_hedge=entry.is_hedge)
             net_inc_1x = (-entry.prem_1x - rip_1x) if entry.is_hedge else (entry.prem_1x + rip_1x)
             prof_1x = (el_1x - entry.prem_1x - rip_1x) if entry.is_hedge else (entry.prem_1x + rip_1x - el_1x)
@@ -1088,6 +1092,7 @@ def _build_vectors(
                 "status": entry.status,
                 "current_share": entry.signed_line,
                 "limit_1x": lim_1x,
+                "contract_limit_1x": contract_lim,
                 "prem_1x": entry.prem_1x,
                 "net_income_1x": net_inc_1x,
                 "capital_1x": cap_1x,
@@ -1144,7 +1149,8 @@ def _build_vectors(
             el_1x = float(np.mean(loss_1x))
             p_dir = p.direction.value if hasattr(p.direction, "value") else str(p.direction)
             p_is_hedge = bool(getattr(p, "is_hedge", False))
-            eff_lim_1x = 0.0 if p_is_hedge else lim_1x
+            contract_lim = float(lim_1x)
+            eff_lim_1x = 0.0 if p_is_hedge else contract_lim
             net_inc_1x = (-prem_1x - rip_1x) if p_is_hedge else (prem_1x + rip_1x)
             prof_1x = (el_1x - prem_1x - rip_1x) if p_is_hedge else (prem_1x + rip_1x - el_1x)
             rol_pct = (prem_1x / eff_lim_1x) * 100.0 if eff_lim_1x > 1e-9 else 0.0
@@ -1164,6 +1170,7 @@ def _build_vectors(
                 "status": p.status.value,
                 "current_share": 0.0 if no_line_held else p.signed_line,
                 "limit_1x": eff_lim_1x,
+                "contract_limit_1x": contract_lim,
                 "prem_1x": prem_1x,
                 "net_income_1x": net_inc_1x,
                 "capital_1x": cap_1x,
@@ -1270,6 +1277,7 @@ def list_optimizable_layers(
     )
     out: list[OptimizerLayerCatalogItem] = []
     for it in items:
+        display_lim = float(it.get("contract_limit_1x", it["limit_1x"]))
         rol_pct = (it["prem_1x"] / it["limit_1x"]) * 100.0 if it["limit_1x"] > 0 else (req.retro_ilw_rol * 100.0)
         cap_1x = _item_capital_1x(it)
         adeq = it.get("adequacy_multiple")
@@ -1289,7 +1297,7 @@ def list_optimizable_layers(
                 status=it["status"],
                 region_perils=it["region_perils"],
                 current_share=round(it["current_share"], 4),
-                limit_1x_m=round(it["limit_1x"], 4),
+                limit_1x_m=round(display_lim, 4),
                 premium_1x_m=round(it["prem_1x"], 4),
                 capital_1x_m=round(cap_1x, 4),
                 el_1x_m=round(it["el_1x"], 4),
