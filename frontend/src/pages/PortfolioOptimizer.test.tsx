@@ -322,6 +322,24 @@ function solverPosts() {
   );
 }
 
+/** Add a Tail VaR row and set its return period and max. A new row starts at 1-in-500. */
+function addTvarConstraint(period: number, maxTvarM: number) {
+  fireEvent.click(screen.getByRole('button', { name: '+ TVaR Cap' }));
+  const periodSelects = screen.getAllByLabelText(/TVaR return period /);
+  fireEvent.change(periodSelects[periodSelects.length - 1], { target: { value: String(period) } });
+  const maxInputs = screen.getAllByLabelText(`Max 1-in-${period} TVaR $M`);
+  fireEvent.change(maxInputs[maxInputs.length - 1], { target: { value: String(maxTvarM) } });
+}
+
+function browserStorageSnapshot(): string {
+  const read = (store: Storage) =>
+    Object.keys(store)
+      .sort()
+      .map((key) => `${key}=${store.getItem(key)}`)
+      .join('\n');
+  return `local\n${read(localStorage)}\nsession\n${read(sessionStorage)}`;
+}
+
 /** Run the explorer from the config tab and return the request it sent. */
 async function runAndGetPayload(): Promise<ExplorePayload> {
   const beforeExplore = postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length;
@@ -758,19 +776,31 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.queryByRole('option', { name: /λ × 1-in-250 TVaR/ })).toBeNull();
     expect(screen.queryByText(/Target 1-in-250 TVaR/)).toBeNull();
     expect(screen.queryByText(/Max 1-in-100 TVaR/)).toBeNull();
+    expect(screen.getByText(/Dynamic Portfolio Constraints \(0\)/)).toBeTruthy();
+    expect(screen.getByText(/No extra constraints/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Remove' })).toBeNull();
+    expect(screen.queryByLabelText('Max 1-in-100 TVaR $M')).toBeNull();
+    expect(screen.queryByLabelText('Max 1-in-250 TVaR $M')).toBeNull();
 
+    const storedBefore = browserStorageSnapshot();
     const seeded = (await runAndGetPayload()) as ExplorePayload & {
-      maxTvar100M?: number;
-      maxTvar250M?: number;
-      tvarCaps?: { returnPeriod: number; regionPerilKey: string | null }[];
+      maxTvar100M?: number | null;
+      maxTvar250M?: number | null;
+      maxElCapitalRatio?: number | null;
+      maxSingleCedentLimitM?: number | null;
+      regionPerilCaps?: unknown[];
+      tvarCaps?: { returnPeriod: number; regionPerilKey: string | null; maxTvarM?: number }[];
       rocConstraints?: unknown[];
     };
     expect(seeded.objective).toBe('MAX_EXPECTED_PROFIT');
-    expect(seeded.maxTvar100M).toBe(95);
-    expect(seeded.maxTvar250M).toBe(115);
-    expect(seeded.tvarCaps ?? []).toEqual([]);
-    expect(screen.getByLabelText('Max 1-in-100 TVaR $M')).toBeTruthy();
-    expect(screen.getByLabelText('Max 1-in-250 TVaR $M')).toBeTruthy();
+    expect(seeded.maxTvar100M).toBeNull();
+    expect(seeded.maxTvar250M).toBeNull();
+    expect(seeded.maxElCapitalRatio).toBeNull();
+    expect(seeded.maxSingleCedentLimitM).toBeNull();
+    expect(seeded.regionPerilCaps).toEqual([]);
+    expect(seeded.tvarCaps).toEqual([]);
+    expect(seeded.rocConstraints).toEqual([]);
+    expect(browserStorageSnapshot()).toBe(storedBefore);
 
     fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'TAIL' } });
     fireEvent.change(screen.getByLabelText('Tail return period'), { target: { value: '100' } });
@@ -781,13 +811,27 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(at1000.objective).toBe('MAX_RETURN_ON_TVAR_1000');
 
     fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'RETURN' } });
+    addTvarConstraint(100, 95);
+    addTvarConstraint(250, 115);
+    const withRows = (await runAndGetPayload()) as ExplorePayload & {
+      maxTvar100M?: number | null;
+      maxTvar250M?: number | null;
+      tvarCaps?: unknown[];
+    };
+    expect(withRows.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(withRows.maxTvar100M).toBe(95);
+    expect(withRows.maxTvar250M).toBe(115);
+    expect(withRows.tvarCaps).toEqual([]);
+    expect(browserStorageSnapshot()).toBe(storedBefore);
+
     const periodSelect = screen.getByLabelText('TVaR return period 2') as HTMLSelectElement;
     expect(periodSelect.value).toBe('250');
     fireEvent.click(within(periodSelect.closest('div') as HTMLElement).getByRole('button', { name: 'Remove' }));
-    const freed = (await runAndGetPayload()) as ExplorePayload & { maxTvar250M?: number; maxTvar100M?: number };
+    const freed = (await runAndGetPayload()) as ExplorePayload & { maxTvar250M?: number | null; maxTvar100M?: number | null };
     expect(freed.objective).toBe('MAX_EXPECTED_PROFIT');
     expect(freed.maxTvar250M).toBeNull();
     expect(freed.maxTvar100M).toBe(95);
+    expect(browserStorageSnapshot()).toBe(storedBefore);
 
     fireEvent.click(screen.getByRole('button', { name: '+ Return on Capital' }));
     const withFloor = (await runAndGetPayload()) as ExplorePayload & {
@@ -795,6 +839,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     };
     expect(withFloor.objective).toBe('MAX_EXPECTED_PROFIT');
     expect(withFloor.rocConstraints).toEqual([{ metric: 'VAR', returnPeriod: 10, minRocPct: 0 }]);
+    expect(browserStorageSnapshot()).toBe(storedBefore);
   });
 
   it('matches each Tail VaR chip to the cap that is sent', async () => {
@@ -842,6 +887,8 @@ describe('PortfolioOptimizer deal status selection', () => {
     });
     await openConfig();
     fireEvent.change(screen.getByLabelText(/Fund Capital/), { target: { value: '451' } });
+    addTvarConstraint(100, 95);
+    addTvarConstraint(250, 115);
 
     const row100 = screen.getByLabelText('Max 1-in-100 TVaR $M').closest('div') as HTMLElement;
     const row250 = screen.getByLabelText('Max 1-in-250 TVaR $M').closest('div') as HTMLElement;

@@ -209,21 +209,55 @@ def test_every_set_constraint_binds_and_a_breach_is_not_optimal():
 
 
 def test_removed_or_sentinel_tail_row_does_not_invent_a_cap():
-    for cap in (None, 1_000_000):
+    """Omitted fields, null, and the old 1_000_000 sentinel are not caps."""
+    from app.engine.optimizer import OptimizerRequest, TvarCapConstraint
+
+    bare = OptimizerRequest()
+    assert bare.max_tvar_100_m is None
+    assert bare.max_tvar_250_m is None
+    assert bare.tvar_caps == []
+    assert bare.region_peril_caps == []
+    assert bare.roc_constraints == []
+    assert bare.max_el_capital_ratio is None
+    assert bare.max_single_cedent_limit_m is None
+
+    for raw in (None, 1_000_000):
+        parsed = OptimizerRequest(
+            max_tvar_100_m=raw,
+            max_tvar_250_m=raw,
+            tvar_caps=[TvarCapConstraint(return_period=500, max_tvar_m=1_000_000)],
+        )
+        assert parsed.max_tvar_100_m is None
+        assert parsed.max_tvar_250_m is None
+        assert parsed.tvar_caps == []
+
+    kept = OptimizerRequest(max_tvar_100_m=150.0, max_tvar_250_m=115.0)
+    assert kept.max_tvar_100_m == pytest.approx(150.0)
+    assert kept.max_tvar_250_m == pytest.approx(115.0)
+
+    cases = [
+        ({"maxTvar100M": 150.0, "maxTvar250M": None}, True),
+        ({"maxTvar100M": 150.0, "maxTvar250M": 1_000_000}, True),
+        ({"maxTvar100M": None, "maxTvar250M": None}, False),
+        ({"maxTvar100M": 1_000_000, "maxTvar250M": 1_000_000}, False),
+        ({}, False),
+    ]
+    for extra, expect100 in cases:
         payload = {
             "mode": "CURRENT",
             "granularity": "LAYER",
             "objective": "MAX_EXPECTED_PROFIT",
             "totalCapital": 250.0,
-            "maxTvar100M": 150.0,
-            "maxTvar250M": cap,
             "includeRetroIlwCandidate": False,
+            "tvarCaps": [],
+            **extra,
         }
         r_base = client.post("/api/optimizer/baseline", json=payload)
         assert r_base.status_code == 200, r_base.text
         keys = {e["key"] for e in r_base.json()["constraintEvaluations"]}
-        assert "max_tvar_100" in keys
+        assert ("max_tvar_100" in keys) is expect100
         assert "max_tvar_250" not in keys
+        assert all(not str(e["key"]).startswith("tvar:") for e in r_base.json()["constraintEvaluations"])
         assert all(float(e["targetValue"]) < 999_999 for e in r_base.json()["constraintEvaluations"])
 
 
