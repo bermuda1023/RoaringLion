@@ -883,7 +883,7 @@ label { color: var(--text-muted); }
   border: 1px solid var(--border);
   white-space: nowrap;
 }
-.badge.status-bound, .badge.status-quoted, .badge.status-firm_order, .badge.status-authorized, .badge.status-indicative, .badge.status-planned, .badge.status-submission {
+.badge.deal-status.status-bound, .badge.deal-status.status-quoted, .badge.deal-status.status-firm_order, .badge.deal-status.status-authorized, .badge.deal-status.status-indicative, .badge.deal-status.status-planned, .badge.deal-status.status-submission {
   background: transparent;
   color: var(--text);
   border-color: transparent;
