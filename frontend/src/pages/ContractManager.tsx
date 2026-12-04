@@ -914,7 +914,7 @@ export function ContractManager({
                       {c.underwriter} ({c.office})
                     </td>
                     <td>
-                      <span className={`badge status-${String(c.status).toLowerCase()}`}>{c.status}</span>
+                      <span className={`badge deal-status status-${String(c.status).toLowerCase()}`}>{c.status}</span>
                     </td>
                     <td className="num">{fmtRatioPct(c.writtenLine, 1)}</td>
                     <td className="num">{fmtRatioPct(c.signedLine, 1)}</td>
@@ -974,7 +974,7 @@ export function ContractManager({
               <span className={`badge ${contractTypeLabel(d.contract) === 'ILW' ? 'badge-ilw' : ''}`}>
                 {contractTypeLabel(d.contract)}
               </span>
-              <span className={`badge status-${String(d.contract.status).toLowerCase()}`}>{d.contract.status}</span>
+              <span className={`badge deal-status status-${String(d.contract.status).toLowerCase()}`}>{d.contract.status}</span>
               <span className="badge mono" data-testid="dossier-term-dates" title="Inception to Expiry (ISO YYYY-MM-DD)">
                 {d.contract.inceptionDate || '—'} → {d.contract.expiryDate || '—'}
               </span>
@@ -1535,7 +1535,7 @@ export function ContractManager({
                         <td style={{ fontWeight: 700 }}>{row.treatyYear} ({row.renewalPeriod})</td>
                         <td style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--accent-soft)' }}>{row.uniqueCode}</td>
                         <td>{row.programmeName}</td>
-                        <td><span className={`badge status-${String(row.status).toLowerCase()}`}>{row.status}</span></td>
+                        <td><span className={`badge deal-status status-${String(row.status).toLowerCase()}`}>{row.status}</span></td>
                         <td className="num">{fmtMoneyM(row.limit, 1)}</td>
                         <td className="num" style={{ color: row.yoyLimitDeltaM == null ? 'var(--text-faint)' : row.yoyLimitDeltaM >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
                           {fmtMoneyM(row.yoyLimitDeltaM, 1, { signed: true })}
