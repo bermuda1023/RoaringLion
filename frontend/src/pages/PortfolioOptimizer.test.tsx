@@ -2678,6 +2678,23 @@ describe('saved optimization runs on the portfolio dashboard', () => {
         stored.splice(0, stored.length, run);
         return run as never;
       }
+      if (String(url).startsWith('/api/optimizer/explore')) {
+        const solved = routeOptimizerPost(url, body) as {
+          frontier: {
+            pointIndex: number;
+            metrics: Record<string, number>;
+            layers: { deltaShare: number; optimalShare: number }[];
+          }[];
+        };
+        const profitPeak = solved.frontier[0];
+        const tailPeak = {
+          ...profitPeak,
+          pointIndex: 1,
+          metrics: { ...profitPeak.metrics, expectedProfitM: 4, riskRewardRatio: 0.9 },
+          layers: profitPeak.layers.map((layer) => ({ ...layer, deltaShare: -0.4, optimalShare: 0.1 })),
+        };
+        return { ...solved, frontier: [profitPeak, tailPeak] } as never;
+      }
       return routeOptimizerPost(url, body) as never;
     });
     renderOptimizer();
@@ -2716,8 +2733,12 @@ describe('saved optimization runs on the portfolio dashboard', () => {
       layers: { deltaShare: number }[];
       metrics: { expectedProfitM: number; returnToStdDev: number; tvar100M: number; tvar250M: number; meanRocPct: number };
       selectedPointIndex: number;
+      clientRequestId: string;
     };
     expect(body.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(body.selectedPointIndex).toBe(0);
+    expect(body.metrics.expectedProfitM).toBe(10);
+    expect(body.clientRequestId.length).toBeGreaterThanOrEqual(8);
     expect(body.horizon).toBe('FORWARD_PLANNING');
     expect(body.view).toBe('ADJUSTED');
     expect(body.fundCapitalM).toBe(450);

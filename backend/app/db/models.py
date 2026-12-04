@@ -197,6 +197,7 @@ class OptimizerSavedRunRecord(Base):
     label: Mapped[str] = mapped_column(String(120), default="")
     objective: Mapped[str] = mapped_column(String(40), index=True)
     horizon: Mapped[str] = mapped_column(String(32), default="")
+    client_request_id: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True)
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
