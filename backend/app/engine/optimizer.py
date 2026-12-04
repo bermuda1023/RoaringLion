@@ -220,6 +220,10 @@ class RetroHedgePackage(CamelModel):
     considered: int
     cost_of_capital_pct: float
     notes: list[str] = []
+    # What this solve was asked to do. The frontier panel repeats them so a clipped input
+    # cannot be mistaken for the rule the programme used.
+    tower: bool = False
+    min_bought_line_pct: float = 0.0
 
 
 class RetroHedgeIdea(CamelModel):

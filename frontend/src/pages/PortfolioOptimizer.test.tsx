@@ -628,6 +628,10 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(on.includeRetroCatXl).toBe(true);
     expect(on.retroStackLayers).toBe(false);
     expect(on.minRetroLineShare).toBe(0.5);
+
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Min line on a bought cover' }), { target: { value: '100' } });
+    const whole = (await runAndGetPayload()) as { minRetroLineShare?: number };
+    expect(whole.minRetroLineShare).toBe(1);
     expect(on.lockInForceHedges).toBe(true);
     expect(on.retroCostOfCapitalPct).toBe(10);
     expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);

@@ -1142,7 +1142,7 @@ export function PortfolioOptimizer({
                       </label>
                       <label
                         style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
-                        title="Off: covers that share a band can both be bought, as long as their lines add to at most 100%. On: two covers of the same type cannot share a band, and the menu adds a layer that starts where a $5m-grid cover would run out, so the next layer can sit on top. A layer that is bought is at least a 5% line."
+                        title="Off: covers that share a band can both be bought, as long as their lines add to at most 100%. On: two covers of the same type cannot share a band. The next layer attaches where the one below exhausts. A cover that is bought is at least the minimum line next to this box, or it is not bought."
                       >
                         <input
                           type="checkbox"
@@ -1169,7 +1169,8 @@ export function PortfolioOptimizer({
                             const pct = Number.isFinite(next) ? Math.min(100, Math.max(0, next)) : 50;
                             setMinRetroLineShare(pct / 100);
                           }}
-                          style={{ width: 52, marginLeft: 4 }}
+                          title={`${Number((minRetroLineShare * 100).toFixed(1))}% of the layer`}
+                          style={{ width: 88, marginLeft: 4, boxSizing: 'border-box' }}
                         />
                       </label>
                       {buyCatXl && (
