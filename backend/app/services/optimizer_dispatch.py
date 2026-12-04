@@ -420,10 +420,13 @@ def _retro_worker_known_stale() -> bool:
 def _worker_rejected_empty_tail_cap(exc: BaseException) -> bool:
     """An older worker still requires a number, so an empty tail row sent as null is rejected.
 
-    That image would otherwise fail the run. It must not be left to fill in 110 and 135.
+    Either field alone is enough. A book with one cap set and the other empty must still
+    be solved here, with the empty row left uncapped. That image must not fill in 110 or 135.
     """
     text = str(exc)
-    return "max_tvar_100_m" in text and "max_tvar_250_m" in text and "None" in text
+    if "None" not in text:
+        return False
+    return "max_tvar_100_m" in text or "max_tvar_250_m" in text
 
 
 def _run_optimizer_locally(
