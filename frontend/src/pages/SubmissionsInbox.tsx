@@ -97,89 +97,7 @@ export function SubmissionsInbox({
   const folder = statusQ.data?.folder;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* Three Intake Doors Overview */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
-        {/* Door 1: Drop-in */}
-        <div className="card" style={{ margin: 0 }}>
-          <div className="card-title">
-            <span>1. Drop-in Submissions</span>
-            <span className="pill">Shared Inbox</span>
-          </div>
-          <SubmissionDropZone
-            compact
-            onDraftCreated={(draft) => {
-              setStatusFilter('PENDING_REVIEW');
-              setSelectedDraftId(draft.draftId);
-              setActionMsg(`Queued draft from ${draft.sourceFilename} (${draft.sourceFileType}) — review below before confirming.`);
-              refreshAll();
-            }}
-          />
-        </div>
-
-        {/* Door 2: Email */}
-        <div className="card" style={{ margin: 0 }} data-testid="email-door-card">
-          <div className="card-title">
-            <span>2. Submissions Email</span>
-            <span
-              className="pill"
-              data-testid="email-door-status"
-              style={{
-                background: email?.connected ? 'var(--positive-bg)' : 'var(--warning-bg)',
-                color: email?.connected ? 'var(--positive)' : 'var(--warning)',
-                borderColor: 'transparent',
-              }}
-            >
-              {email?.connected ? 'Connected' : 'Not connected'}
-            </span>
-          </div>
-          <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)', marginBottom: 10 }}>
-            {email?.message ?? 'Checking submissions email inbox status…'}
-          </div>
-          {email?.inboxAddress && (
-            <div style={{ fontSize: 'var(--fs-xs)', marginBottom: 10 }}>
-              Configured address: <code>{email.inboxAddress}</code>
-            </div>
-          )}
-          <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-            Inbound mail is polled server-side by an operator or scheduled job; new drafts appear in the queue below.
-          </div>
-        </div>
-
-        {/* Door 3: Watched Folders */}
-        <div className="card" style={{ margin: 0 }} data-testid="folder-door-card">
-          <div className="card-title">
-            <span>3. Watched Programme Folders</span>
-            <span className="pill">{folder?.watchedProgrammes.length ?? 0} watched</span>
-          </div>
-          <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
-            Root: <code>{folder?.rootDir ?? '…'}</code>
-          </div>
-          {folder && folder.watchedProgrammes.length > 0 ? (
-            <div style={{ fontSize: 'var(--fs-xs)', marginBottom: 10 }}>
-              {folder.watchedProgrammes.slice(0, 4).map((wp) => (
-                <div key={wp.programmeId} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0' }}>
-                  <span>{wp.programmeName}</span>
-                  <code>{wp.watchedFolder} ({wp.pendingFiles} new)</code>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 10 }}>
-              Configure a watched folder on any programme under Contracts → Intake.
-            </div>
-          )}
-          <button
-            type="button"
-            className="btn secondary"
-            disabled={busyFolder}
-            onClick={() => void handleScanFolders()}
-          >
-            {busyFolder ? 'Scanning…' : 'Scan All Folders'}
-          </button>
-        </div>
-      </div>
-
+    <div className="inbox-stack" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {actionMsg && (
         <div
           role="status"
@@ -234,7 +152,7 @@ export function SubmissionsInbox({
         </div>
         {drafts.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', fontSize: 'var(--fs-sm)', padding: '12px 0' }}>
-            No submission drafts in this view. Drop a PDF, Excel, or YELT/ELT file above to create one.
+            No submission drafts in this view. Use an intake door below to create one.
           </div>
         ) : (
           <div className="table-wrap">
@@ -308,6 +226,88 @@ export function SubmissionsInbox({
           </div>
         )}
       </div>
+      {/* Three Intake Doors Overview */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
+        {/* Door 1: Drop-in */}
+        <div className="card" style={{ margin: 0 }}>
+          <div className="card-title">
+            <span>1. Drop-in Submissions</span>
+            <span className="pill">Shared Inbox</span>
+          </div>
+          <SubmissionDropZone
+            compact
+            onDraftCreated={(draft) => {
+              setStatusFilter('PENDING_REVIEW');
+              setSelectedDraftId(draft.draftId);
+              setActionMsg(`Queued draft from ${draft.sourceFilename} (${draft.sourceFileType}) — review it above before confirming.`);
+              refreshAll();
+            }}
+          />
+        </div>
+
+        {/* Door 2: Email */}
+        <div className="card" style={{ margin: 0 }} data-testid="email-door-card">
+          <div className="card-title">
+            <span>2. Submissions Email</span>
+            <span
+              className="pill"
+              data-testid="email-door-status"
+              style={{
+                background: email?.connected ? 'var(--positive-bg)' : 'var(--warning-bg)',
+                color: email?.connected ? 'var(--positive)' : 'var(--warning)',
+                borderColor: 'transparent',
+              }}
+            >
+              {email?.connected ? 'Connected' : 'Not connected'}
+            </span>
+          </div>
+          <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)', marginBottom: 10 }}>
+            {email?.message ?? 'Checking submissions email inbox status…'}
+          </div>
+          {email?.inboxAddress && (
+            <div style={{ fontSize: 'var(--fs-xs)', marginBottom: 10 }}>
+              Configured address: <code>{email.inboxAddress}</code>
+            </div>
+          )}
+          <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+            Inbound mail is polled server-side by an operator or scheduled job; new drafts appear in the queue below.
+          </div>
+        </div>
+
+        {/* Door 3: Watched Folders */}
+        <div className="card" style={{ margin: 0 }} data-testid="folder-door-card">
+          <div className="card-title">
+            <span>3. Watched Programme Folders</span>
+            <span className="pill">{folder?.watchedProgrammes.length ?? 0} watched</span>
+          </div>
+          <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
+            Root: <code>{folder?.rootDir ?? '…'}</code>
+          </div>
+          {folder && folder.watchedProgrammes.length > 0 ? (
+            <div style={{ fontSize: 'var(--fs-xs)', marginBottom: 10 }}>
+              {folder.watchedProgrammes.slice(0, 4).map((wp) => (
+                <div key={wp.programmeId} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0' }}>
+                  <span>{wp.programmeName}</span>
+                  <code>{wp.watchedFolder} ({wp.pendingFiles} new)</code>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 10 }}>
+              Configure a watched folder on any programme under Contracts → Intake.
+            </div>
+          )}
+          <button
+            type="button"
+            className="btn secondary"
+            disabled={busyFolder}
+            onClick={() => void handleScanFolders()}
+          >
+            {busyFolder ? 'Scanning…' : 'Scan All Folders'}
+          </button>
+        </div>
+      </div>
+
     </div>
   );
 }

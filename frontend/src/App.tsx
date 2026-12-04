@@ -170,6 +170,7 @@ export function App() {
   const staleMap = Object.fromEntries((stalenessQ.data ?? []).map((s) => [s.manifestId, s]));
 
   const page = PAGE_INFO[tab];
+  const navGroup = NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Desk';
   const apiUp = healthQ.isSuccess;
   const compute = healthQ.data?.optimizerCompute;
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
@@ -262,6 +263,11 @@ export function App() {
           <div className="page-heading">
             <h1 className="page-title">{page.title}</h1>
             <p className="page-subtitle">{page.subtitle}</p>
+            <nav className="crumb" aria-label="Breadcrumb">
+              <span>{navGroup}</span>
+              <span className="crumb-sep" aria-hidden="true">/</span>
+              <span aria-current="page">{page.title}</span>
+            </nav>
           </div>
           <div className="page-meta">
             {selectedProg && ['dag', 'exposure'].includes(tab) && (
@@ -271,10 +277,6 @@ export function App() {
             )}
             <span className="meta-chip">
               Programmes <strong>{programmesQ.data?.length ?? '—'}</strong>
-            </span>
-            <span className="meta-chip">
-              <span className={`status-dot ${apiUp ? 'ok' : healthQ.isPending ? 'pending' : 'down'}`} style={{ marginRight: 0 }} />
-              {apiUp ? 'Connected' : healthQ.isPending ? 'Connecting' : 'Offline'}
             </span>
           </div>
         </header>
