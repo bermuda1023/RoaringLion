@@ -5,6 +5,7 @@ import {
   frontierResultByLayer,
   frontierResultLayers,
   includeInFrontierResults,
+  isProposedSyntheticHedge,
   isSyntheticHedgeCandidate,
 } from './optimizerResultLayers';
 
@@ -132,6 +133,23 @@ describe('frontier result membership', () => {
     });
     expect(includeInFrontierResults(held)).toBe(true);
     expect(includeInFrontierResults({ ...held, currentShare: RECOMMENDED_HEDGE_SHARE })).toBe(false);
+  });
+
+  it('marks only a strictly positive synthetic as a proposal', () => {
+    expect(isProposedSyntheticHedge(menu[0])).toBe(true);
+    expect(isProposedSyntheticHedge(menu[1])).toBe(false);
+    expect(isProposedSyntheticHedge(menu[3])).toBe(false);
+    expect(isProposedSyntheticHedge(menu[4])).toBe(false);
+    expect(
+      isProposedSyntheticHedge(row({ layerKey: 'retro-mkt-occurrence-8-xs-12.0', optimalShare: RECOMMENDED_HEDGE_SHARE })),
+    ).toBe(false);
+    expect(
+      isProposedSyntheticHedge(
+        row({ layerKey: 'retro-mkt-occurrence-50-xs-10.0', currentShare: 0.8, optimalShare: 0 }),
+      ),
+    ).toBe(false);
+    expect(isProposedSyntheticHedge(book[0])).toBe(false);
+    expect(isProposedSyntheticHedge(book[3])).toBe(false);
   });
 
   it('uses the solver purchase cutoff and leaves the source vector untouched', () => {

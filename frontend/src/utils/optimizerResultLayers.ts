@@ -30,6 +30,14 @@ export function isSyntheticHedgeCandidate(layer: { layerKey: string }): boolean 
 }
 
 /**
+ * A synthetic cover this point actually buys. The stored status stays PLANNED.
+ * A zero or dust line is not a proposal, and a book hedge is not one of these.
+ */
+export function isProposedSyntheticHedge(layer: { layerKey: string; optimalShare: number }): boolean {
+  return isSyntheticHedgeCandidate(layer) && layer.optimalShare > RECOMMENDED_HEDGE_SHARE;
+}
+
+/**
  * Keep an original book line even when its line goes to zero.
  * Keep a synthetic hedge when this point buys it, or when the row already
  * carries a held line (an unwind of that line stays visible).

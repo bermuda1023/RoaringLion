@@ -755,6 +755,7 @@ describe('PortfolioOptimizer deal status selection', () => {
       layer('prog-unwind::lyr', 'Unwind Mutual', 'Cat XL', 'ASSUMED', 'BOUND', 0.4, 0),
       layer('prog-dormant::lyr', 'Dormant Mutual', 'Cat XL', 'ASSUMED', 'BOUND', 0, 0),
       layer('prog-held-retro::lyr', 'Held Retro', 'In-force UNL Retro', 'EXTERNAL_RETRO', 'BOUND', 1, 0),
+      layer('prog-planned-hedge::lyr', 'Planned Book Hedge', 'Open retro', 'EXTERNAL_RETRO', 'PLANNED', 0.2, 0.4),
     ];
     const menu = (
       bought25: number,
@@ -818,7 +819,15 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(shareText()).not.toContain('10 xs 20.0');
     expect(shareText()).not.toContain('5 xs 5.0');
     expect(shareText()).not.toContain('ILW Market Hedge');
+    expect(within(summary).getAllByText('Proposed hedge')).toHaveLength(1);
     expect(within(summary).getAllByText('HEDGE CANDIDATE')).toHaveLength(1);
+    const bought = within(summary).getByText('50.0%').closest('tr') as HTMLElement;
+    expect(within(bought).getByText('Proposed hedge')).toBeTruthy();
+    expect(within(bought).queryByText('HEDGE CANDIDATE')).toBeNull();
+    expect(within(bought).queryByText('BOUND')).toBeNull();
+    const plannedBook = within(summary).getByText('Planned Book Hedge').closest('tr') as HTMLElement;
+    expect(within(plannedBook).getByText('HEDGE CANDIDATE')).toBeTruthy();
+    expect(within(plannedBook).queryByText('Proposed hedge')).toBeNull();
     const unwind = within(summary).getByText('Unwind Mutual').closest('tr') as HTMLElement;
     expect(within(unwind).getByText('0.0%')).toBeTruthy();
     const held = within(summary).getByText('Held Retro').closest('tr') as HTMLElement;
@@ -830,15 +839,20 @@ describe('PortfolioOptimizer deal status selection', () => {
     const layerHeading = await screen.findByText(/Layer Summary/);
     expect(layerHeading.closest('.panel')?.textContent).not.toContain('10 xs 20.0');
     expect(layerHeading.closest('.panel')?.textContent).toContain('Held Retro');
+    expect(layerHeading.closest('.panel')?.textContent).toContain('Proposed hedge');
     fireEvent.change(screen.getByLabelText('Saved run name'), { target: { value: 'Peak book' } });
     fireEvent.submit(screen.getByLabelText('Saved run name').closest('form') as HTMLFormElement);
     await waitFor(() =>
       expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/runs'))).toBe(true),
     );
     const saved = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/runs')).at(-1)?.[1] as {
-      layers: { layerKey: string }[];
+      layers: { layerKey: string; status: string; optimalShare: number }[];
     };
     expect(saved.layers.map((item) => item.layerKey)).toEqual(point0Layers.map((item) => String(item.layerKey)));
+    expect(saved.layers.find((item) => item.layerKey === 'retro-mkt-occurrence-25-xs-30.0')).toMatchObject({
+      status: 'PLANNED',
+      optimalShare: 0.5,
+    });
 
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     fireEvent.change(screen.getByRole('slider', { name: 'Frontier point scrubber' }), { target: { value: '1' } });
@@ -853,7 +867,8 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(next).toContain('20.0%');
     expect(next).not.toContain(sharedName);
     expect(next).not.toContain('10 xs 20.0');
-    expect(next.split('HEDGE CANDIDATE').length - 1).toBe(2);
+    expect(next.split('Proposed hedge').length - 1).toBe(2);
+    expect(next.split('HEDGE CANDIDATE').length - 1).toBe(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'Fork Point → Portfolio Branch' }));
     await waitFor(() =>

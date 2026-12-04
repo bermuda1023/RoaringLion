@@ -36,7 +36,11 @@ import {
   isInForceHedgeLayer,
   normalizeLayerBound,
 } from '../utils/optimizerConstraints';
-import { frontierResultByLayer, frontierResultLayers } from '../utils/optimizerResultLayers';
+import {
+  frontierResultByLayer,
+  frontierResultLayers,
+  isProposedSyntheticHedge,
+} from '../utils/optimizerResultLayers';
 import {
   candidatesUrl,
   countProgrammesByStatus,
@@ -2529,7 +2533,11 @@ export function PortfolioOptimizer({
                                 </div>
                               </td>
                               <td style={{ whiteSpace: 'nowrap' }}>
-                                <LayerStatusBadge status={r.status} direction={r.direction} />
+                                <LayerStatusBadge
+                                  status={r.status}
+                                  direction={r.direction}
+                                  proposed={isProposedSyntheticHedge(r)}
+                                />
                               </td>
                               <td className="num" style={{ fontWeight: 700, color: 'var(--accent)', whiteSpace: 'nowrap' }}>
                                 {(r.optimalShare * 100).toFixed(1)}%
@@ -2839,7 +2847,11 @@ export function PortfolioOptimizer({
                         <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{r.layerName}</div>
                       </td>
                       <td>
-                        <LayerStatusBadge status={r.status} direction={r.direction} />
+                        <LayerStatusBadge
+                          status={r.status}
+                          direction={r.direction}
+                          proposed={isProposedSyntheticHedge(r)}
+                        />
                       </td>
                       <td className="num" style={{ fontWeight: 700, color: 'var(--accent)' }}>
                         {fmtRatioPct(r.optimalShare, 1)}
