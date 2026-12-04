@@ -289,6 +289,11 @@ a { color: var(--accent-soft); }
   max-width: 1840px;
   width: 100%;
   margin: 0 auto;
+  /* The sidebar sits outside this column. Optimizer pairs query this width,
+     not the viewport, so a 14-inch window with the menu open stacks when
+     two columns would clip the tables. */
+  container-type: inline-size;
+  container-name: desk;
 }
 
 /* Legacy (kept for back-compat if referenced) */
@@ -1815,3 +1820,199 @@ tr.row-selected .row-chevron {
 .theme-pill.destructive { color: var(--negative); }
 .theme-pill.mixed { color: var(--warning); }
 .theme-pill.uneven { color: var(--text-muted); }
+
+/* ───────────────────────── Optimizer on a laptop desk ─────────────────────────
+   Viewport breakpoints ignore the 236px menu. These rules follow the width
+   .main actually has, and only the Frontier Explorer card. Side-by-side
+   returns when the narrower column can hold the share table or a Min/Max
+   of 100 without clipping. */
+
+.card:has(.tab-rail) .grid-2:has(.share-summary-scroll),
+.card:has(.tab-rail) .grid-2:has(.band-control-group) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.card:has(.tab-rail) .grid-2:has(.share-summary-scroll) > .panel + .panel {
+  border-left: 0;
+  padding-left: 0;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+
+/* Chart beside the share table once the desk can give that table ~40rem. */
+@container desk (min-width: 66rem) {
+  .card:has(.tab-rail) .grid-2:has(.share-summary-scroll) {
+    grid-template-columns: minmax(22rem, 1.05fr) minmax(40rem, 0.95fr);
+  }
+  .card:has(.tab-rail) .grid-2:has(.share-summary-scroll) > .panel + .panel {
+    border-left: 1px solid var(--border);
+    border-top: 0;
+    padding-left: 14px;
+    padding-top: 0;
+  }
+}
+
+/* Objectives beside the participation table once Min/Max 100 fit beside the forms. */
+@container desk (min-width: 68rem) {
+  .card:has(.tab-rail) .grid-2:has(.band-control-group) {
+    grid-template-columns: minmax(20rem, 0.72fr) minmax(42rem, 1.28fr);
+  }
+}
+
+.card:has(.tab-rail) .frontier-toolbar {
+  align-items: flex-start;
+}
+.card:has(.tab-rail) .frontier-toolbar > div {
+  min-width: 0;
+  max-width: 100%;
+}
+.card:has(.tab-rail) .frontier-toolbar .seg {
+  flex-wrap: wrap;
+  overflow: visible;
+  max-width: 100%;
+}
+.card:has(.tab-rail) .frontier-select {
+  max-width: 100%;
+}
+
+/* Pretuned line: the band stays one control, and the row wraps as whole buttons. */
+.card:has(.tab-rail) .band-control-group {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+}
+.card:has(.tab-rail) .panel:has(.band-control-group) > div:has(.band-control-group) {
+  align-items: center;
+  row-gap: 8px;
+}
+.card:has(.tab-rail) .panel:has(.band-control-group) > div:has(.band-control-group) > span {
+  flex: 1 1 16rem;
+  min-width: min(100%, 16rem);
+  line-height: 1.35;
+}
+.card:has(.tab-rail) .panel:has(.band-control-group) > div:has(.band-control-group) > div {
+  flex: 0 0 auto;
+  /* The control row is an inline flex-wrap. Keep ±10%, the band, and Lock All on one line. */
+  flex-wrap: nowrap !important;
+  justify-content: flex-end;
+  max-width: 100%;
+}
+
+/* Share summary: columns keep the status chip in its own cell. The list
+   still scrolls inside the panel, and the header stays put. */
+.card:has(.tab-rail) .table-wrap.share-summary-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.card:has(.tab-rail) .share-summary-scroll > table.layer-bounds {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 0;
+}
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(1) { width: 15% !important; }
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(2) { width: 22% !important; }
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(3) { width: 11% !important; }
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(4) { width: 14% !important; }
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(5) { width: 10% !important; }
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(6) { width: 10% !important; }
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(7) { width: 10% !important; }
+.card:has(.tab-rail) .share-summary-scroll col:nth-child(8) { width: 8% !important; }
+.card:has(.tab-rail) .share-summary-scroll th,
+.card:has(.tab-rail) .share-summary-scroll td {
+  overflow: hidden;
+}
+.card:has(.tab-rail) .share-summary-scroll td:nth-child(2) {
+  white-space: normal !important;
+}
+.card:has(.tab-rail) .share-summary-scroll .badge {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  white-space: normal;
+  height: auto;
+  max-width: 100%;
+  line-height: 1.25;
+  padding: 2px 6px;
+  font-size: 11px;
+  box-sizing: border-box;
+}
+.card:has(.tab-rail) .share-summary-scroll .layer-name-text {
+  display: block;
+  max-width: 100%;
+}
+.card:has(.tab-rail) .share-summary-scroll .delta-bar {
+  width: 100%;
+}
+.card:has(.tab-rail) .share-summary-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface-2);
+}
+
+/* Participation bounds: Min and Max stay wide enough for 100, and a long
+   layer list scrolls under a sticky header instead of growing the page. */
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) {
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-width: 100%;
+  max-height: min(32rem, 58vh);
+}
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) > table.layer-bounds {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 0;
+}
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(1) { width: 24% !important; }
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(2),
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(3),
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(4),
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(5) { width: 8% !important; }
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(6) { width: 7% !important; }
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(7),
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(8) { width: 4.75rem !important; }
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(9),
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) col:nth-child(10) { width: 2.75rem !important; }
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) .bound-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding-left: 2px;
+  padding-right: 0;
+}
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) .layer-name-text {
+  display: block;
+  flex: 1 1 100%;
+  max-width: 100%;
+}
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) .deal-name {
+  align-items: flex-start;
+}
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) .badge {
+  white-space: nowrap;
+  height: auto;
+  max-width: 100%;
+  line-height: 1.25;
+  padding: 1px 6px;
+  font-size: 11px;
+}
+.card:has(.tab-rail) .table-wrap:has(> table.layer-bounds .bound-input) thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface-2);
+}
+
+/* Other optimizer dense tables (layer summary) keep a long status in its cell. */
+.card:has(.tab-rail) .table-wrap:has(> table.dense-table):not(:has(.bound-input)) {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.card:has(.tab-rail) .table-wrap:has(> table.dense-table):not(.share-summary-scroll):not(:has(.bound-input)) > table.dense-table {
+  table-layout: auto;
+  width: max-content;
+  min-width: 100%;
+}
+.card:has(.tab-rail) .table-wrap:not(.share-summary-scroll) td:has(.badge) {
+  white-space: nowrap;
+}
