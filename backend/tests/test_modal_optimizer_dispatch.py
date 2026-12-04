@@ -560,3 +560,113 @@ def test_stale_modal_retro_worker_is_replaced_by_the_local_engine(monkeypatch: p
         assert second.frontier[0].retro_stack.retro_engine_rev == RETRO_ENGINE_REV
     finally:
         od._retro_worker_stale_until = 0.0
+
+
+def test_a_worker_without_the_solver_revision_is_resolved_locally_for_every_run(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Solve, frontier, and explore all drop a worker that predates hard portfolio constraints."""
+    od._retro_worker_stale_until = 0.0
+    monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "id")
+    monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "secret")
+    modal_ops: list[str] = []
+    local_ops: list[str] = []
+
+    def invoke(payload: dict[str, Any], env: Any = None) -> dict[str, Any]:
+        modal_ops.append(payload["operation"])
+        return {"operation": payload["operation"], "result": {}}
+
+    def local(**kwargs: Any) -> Any:
+        local_ops.append(kwargs["operation"])
+        operation = kwargs["operation"]
+        if operation == "solve":
+            return type("S", (), {"status": "Optimal", "deals": [], "after_tvar_100_m": 10.0, "after_tvar_250_m": 20.0, "manifest": None})()
+        if operation == "frontier":
+            return [type("F", (), {"status": "Optimal", "actual_tvar_250_m": 20.0, "max_tvar_250_m": 70.0})()]
+        return type("E", (), {"frontier": [], "recommended_index": 0, "manifest": None})()
+
+    monkeypatch.setattr(od, "build_optimizer_payload", lambda **kwargs: {"operation": kwargs["operation"]})
+    monkeypatch.setattr(od, "_invoke_modal_function", invoke)
+    monkeypatch.setattr(od, "_run_optimizer_locally", local)
+    req = OptimizerRequest(max_tvar_100_m=50.0, max_tvar_250_m=70.0)
+    try:
+        for operation in ("solve", "frontier", "explore"):
+            od._retro_worker_stale_until = 0.0
+            od.dispatch_optimizer_run(
+                operation=operation,  # type: ignore[arg-type]
+                req=req,
+                programmes=[],
+                yelt=None,  # type: ignore[arg-type]
+                ind_yelt=None,  # type: ignore[arg-type]
+                lineage=None,  # type: ignore[arg-type]
+            )
+        assert modal_ops == ["solve", "frontier", "explore"]
+        assert local_ops == ["solve", "frontier", "explore"]
+        od.dispatch_optimizer_run(
+            operation="solve",
+            req=req,
+            programmes=[],
+            yelt=None,  # type: ignore[arg-type]
+            ind_yelt=None,  # type: ignore[arg-type]
+            lineage=None,  # type: ignore[arg-type]
+        )
+        assert modal_ops == ["solve", "frontier", "explore"]
+        assert local_ops[-1] == "solve"
+    finally:
+        od._retro_worker_stale_until = 0.0
+
+
+def test_a_current_worker_point_over_a_set_tail_row_is_not_optimal(monkeypatch: pytest.MonkeyPatch):
+    """The API does not keep an Optimal label on a book the response itself shows over the cap."""
+    od._retro_worker_stale_until = 0.0
+    monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "id")
+    monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "secret")
+
+    class _Metrics:
+        tvar_50_m = 1.0
+        tvar_100_m = 89.6
+        tvar_250_m = 106.5
+        tvar_500_m = 120.0
+        tvar_1000_m = 140.0
+        el_capital_ratio = 0.1
+        deployed_collateral_m = 40.0
+        expected_profit_m = 5.0
+        return_to_tvar_100 = 0.0
+        return_to_tvar_250 = 0.0
+        return_to_tvar_1000 = 0.0
+        return_to_std_dev = 0.0
+
+    class _Point:
+        status = "Optimal"
+        metrics = _Metrics()
+        layers = []
+        point_index = 10
+
+    class _Result:
+        frontier = [_Point()]
+        recommended_index = 0
+        manifest = None
+
+    def invoke(payload: dict[str, Any], env: Any = None) -> dict[str, Any]:
+        return {"operation": "explore", "result": {}, "solver_engine_rev": od.SOLVER_ENGINE_REV}
+
+    def local(**kwargs: Any) -> Any:
+        raise AssertionError("a current worker is not solved a second time")
+
+    monkeypatch.setattr(od, "build_optimizer_payload", lambda **kwargs: {"operation": "explore"})
+    monkeypatch.setattr(od, "_invoke_modal_function", invoke)
+    monkeypatch.setattr(od, "deserialize_optimizer_result", lambda operation, envelope: _Result())
+    monkeypatch.setattr(od, "_run_optimizer_locally", local)
+    try:
+        result = od.dispatch_optimizer_run(
+            operation="explore",
+            req=OptimizerRequest(max_tvar_100_m=50.0, max_tvar_250_m=70.0, objective="MAX_RETURN_ON_COLLATERAL"),
+            programmes=[],
+            yelt=None,  # type: ignore[arg-type]
+            ind_yelt=None,  # type: ignore[arg-type]
+            lineage=None,  # type: ignore[arg-type]
+        )
+    finally:
+        od._retro_worker_stale_until = 0.0
+    assert result.frontier[0].status == "Infeasible"
+    assert result.recommended_index == 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import logging
 import math
 import os
 import time
@@ -12,6 +13,8 @@ from typing import Any, Literal
 import highspy
 import numpy as np
 import roaring_lion_engine as rle
+
+_log = logging.getLogger(__name__)
 from pydantic import Field, model_validator
 
 from app.engine.ilw import evaluate_ilw_trial_payouts
@@ -3089,6 +3092,168 @@ def _demote_if_illegal(status: str, breaches: list[str]) -> str:
     return status
 
 
+_SNAPSHOT_TVAR_FIELDS: dict[float, str] = {
+    50.0: "tvar_50_m",
+    100.0: "tvar_100_m",
+    250.0: "tvar_250_m",
+    500.0: "tvar_500_m",
+    1000.0: "tvar_1000_m",
+}
+
+
+def _published_tail_over_cap(req: OptimizerRequest, tvar_100: float | None, tvar_250: float | None) -> bool:
+    """True when a number the client will display already sits above a set tail row."""
+    cap_100 = _active_tvar_cap(req.max_tvar_100_m)
+    cap_250 = _active_tvar_cap(req.max_tvar_250_m)
+    if cap_100 is not None and tvar_100 is not None and float(tvar_100) > cap_100 + _TVAR_ABS_EPS:
+        return True
+    if cap_250 is not None and tvar_250 is not None and float(tvar_250) > cap_250 + _TVAR_ABS_EPS:
+        return True
+    return False
+
+
+def _published_snapshot_over_set_rows(req: OptimizerRequest, metrics: Any) -> bool:
+    """Tail, portfolio-wide TVaR, EL/capital, and collateral rows that the snapshot already carries."""
+    if metrics is None:
+        return False
+    tvar_100 = getattr(metrics, "tvar_100_m", None)
+    tvar_250 = getattr(metrics, "tvar_250_m", None)
+    if _published_tail_over_cap(
+        req,
+        None if tvar_100 is None else float(tvar_100),
+        None if tvar_250 is None else float(tvar_250),
+    ):
+        return True
+    for tc in req.tvar_caps:
+        if tc.region_peril_key or _active_tvar_cap(tc.max_tvar_m) is None:
+            continue
+        field = _SNAPSHOT_TVAR_FIELDS.get(float(tc.return_period))
+        if field is None or not hasattr(metrics, field):
+            continue
+        if float(getattr(metrics, field)) > float(tc.max_tvar_m) + _TVAR_ABS_EPS:
+            return True
+    if req.max_el_capital_ratio is not None and hasattr(metrics, "el_capital_ratio"):
+        if float(metrics.el_capital_ratio) > float(req.max_el_capital_ratio) + 1e-4:
+            return True
+    if hasattr(metrics, "deployed_collateral_m"):
+        deployed = float(metrics.deployed_collateral_m)
+        if deployed > req.effective_max_deployed_capital() + _TVAR_ABS_EPS:
+            return True
+        if deployed + 1e-3 < float(req.min_deployed_collateral):
+            return True
+    return False
+
+
+def _with_result_status(obj: Any, status: str) -> Any:
+    if hasattr(obj, "model_copy"):
+        return obj.model_copy(update={"status": status})
+    obj.status = status
+    return obj
+
+
+def _fallback_recommended_index(req: OptimizerRequest, points: list[Any]) -> int:
+    legal = [p for p in points if getattr(p, "status", "") in ("Optimal", "Feasible")]
+    if not legal:
+        return 0
+    objective = req.objective
+    if objective == "MAX_RETURN_ON_COLLATERAL":
+        return _pick_peak_index(points, "return_on_collateral_pct")
+    if objective == "MAX_RETURN_ON_TVAR_250":
+        return _pick_peak_index(points, "return_to_tvar_250")
+    if objective == "MAX_RETURN_ON_TVAR_100":
+        return _pick_peak_index(points, "return_to_tvar_100")
+    if objective == "MAX_RETURN_ON_TVAR_1000":
+        return _pick_peak_index(points, "return_to_tvar_1000")
+    if objective == "MIN_TVAR_250":
+        return min(legal, key=lambda p: p.metrics.tvar_250_m).point_index
+    if objective == "MAX_RISK_ADJUSTED_RETURN":
+        return max(
+            legal,
+            key=lambda p: p.metrics.expected_profit_m - req.risk_aversion_lambda * p.metrics.tvar_250_m,
+        ).point_index
+    return max(legal, key=lambda p: p.metrics.expected_profit_m).point_index
+
+
+def guard_returned_optimizer_result(
+    operation: str,
+    result: Any,
+    *,
+    req: OptimizerRequest,
+    programmes: list[ProgrammeDeal] | None = None,
+    yelt: YeltTable | None = None,
+    ind_yelt: YeltTable | None = None,
+    all_programmes: dict[str, ProgrammeDeal] | None = None,
+    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+) -> Any:
+    """A point over a set row is not Optimal, including a book a stale worker returned.
+
+    The check uses the figures already on the response, which are the ones the screen shows.
+    It does not invent a cap for an empty row. Shares are not re-priced here: a second build
+    would judge a retro point on the menu's opening rates rather than the book that was solved.
+    """
+    del programmes, yelt, ind_yelt, all_programmes, portfolio_unl_resolver
+
+    if operation == "solve":
+        if getattr(result, "status", "") not in ("Optimal", "Feasible"):
+            return result
+        if _published_tail_over_cap(
+            req,
+            getattr(result, "after_tvar_100_m", None),
+            getattr(result, "after_tvar_250_m", None),
+        ):
+            _log.warning("Returned solve breaks a set tail row. Status is Infeasible.")
+            return _with_result_status(result, "Infeasible")
+        return result
+
+    if operation == "frontier":
+        guarded: list[Any] = []
+        for pt in result:
+            over = False
+            if getattr(pt, "status", "") in ("Optimal", "Feasible"):
+                actual = getattr(pt, "actual_tvar_250_m", None)
+                budget = getattr(pt, "max_tvar_250_m", None)
+                over = actual is not None and budget is not None and float(actual) > float(budget) + _TVAR_ABS_EPS
+                over = over or _published_tail_over_cap(req, None, None if actual is None else float(actual))
+            guarded.append(_with_result_status(pt, "Infeasible") if over else pt)
+        return guarded
+
+    if operation != "explore" or not hasattr(result, "frontier"):
+        return result
+
+    points: list[Any] = []
+    changed = False
+    for pt in result.frontier:
+        over = False
+        if getattr(pt, "status", "") in ("Optimal", "Feasible"):
+            over = _published_snapshot_over_set_rows(req, getattr(pt, "metrics", None))
+        if over:
+            changed = True
+            points.append(_with_result_status(pt, "Infeasible"))
+        else:
+            points.append(pt)
+    if not changed:
+        return result
+    _log.warning("A returned frontier point breaks a set portfolio row. It is not Optimal.")
+    rec = int(getattr(result, "recommended_index", 0) or 0)
+    if rec >= len(points) or getattr(points[rec], "status", "") not in ("Optimal", "Feasible"):
+        rec = _fallback_recommended_index(req, points)
+    updates = {
+        "frontier": points,
+        "recommended_index": rec,
+        "peak_return_to_tvar_100_index": _pick_peak_index(points, "return_to_tvar_100"),
+        "peak_return_to_tvar_250_index": _pick_peak_index(points, "return_to_tvar_250"),
+        "peak_return_to_tvar_1000_index": _pick_peak_index(points, "return_to_tvar_1000"),
+        "peak_return_to_std_dev_index": _pick_peak_index(points, "return_to_std_dev"),
+    }
+    if hasattr(result, "model_copy"):
+        return result.model_copy(update=updates)
+    result.frontier = points
+    for key, value in updates.items():
+        if key != "frontier":
+            setattr(result, key, value)
+    return result
+
+
 def _solve_max_return_on_collateral_enriched(
     *,
     req: OptimizerRequest,
@@ -3711,6 +3876,10 @@ def compute_efficient_frontier(
     def _tail_names(breaches: list[str]) -> bool:
         return any(name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:") for name in breaches)
 
+    def _over_own_budget(cap: float, actual_tvar_250: float) -> bool:
+        # The frontier budget is this point's 1-in-250 cap, whether or not a row is set.
+        return float(actual_tvar_250) > float(cap) + _TVAR_ABS_EPS
+
     slots: list[dict[str, float | str]] = []
     slot_w: list[np.ndarray] = []
     violated: list[tuple[int, float, np.ndarray]] = []
@@ -3724,8 +3893,11 @@ def compute_efficient_frontier(
             w_mat_buf=w_mat_buf,
             restore_var_cuts=True,
         )
-        # A full-catalogue tail miss is rebuilt below, the same way /solve and /explore do.
-        # Any other broken row is already illegal; extra heavy years will not fix it.
+        # A full-catalogue tail miss is rebuilt below, the same way /explore does.
+        # That miss is a set tail row, or 1-in-250 above this point's own budget.
+        # The budget is a cap even when the 1-in-250 row is empty. Any other broken
+        # row is already illegal; extra heavy years will not fix it.
+        slot = _slot_fields(float(cap), status_str, opt_w)
         if status_str in ("Optimal", "Feasible"):
             breaches = _portfolio_constraint_breaches(
                 req,
@@ -3735,11 +3907,12 @@ def compute_efficient_frontier(
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
             )
-            if _tail_names(breaches):
+            over_budget = _over_own_budget(float(cap), float(slot["actual_tvar_250_m"]))
+            if _tail_names(breaches) or over_budget:
                 violated.append((len(slots), float(cap), opt_w.copy()))
             elif breaches:
-                status_str = "Infeasible"
-        slots.append(_slot_fields(float(cap), status_str, opt_w))
+                slot["status"] = "Infeasible"
+        slots.append(slot)
         slot_w.append(opt_w.copy())
 
     for _ in range(2):
@@ -3763,6 +3936,7 @@ def compute_efficient_frontier(
                 w_mat_buf=w_mat_buf,
                 restore_var_cuts=True,
             )
+            slot = _slot_fields(float(cap), status_str, opt_w)
             if status_str in ("Optimal", "Feasible"):
                 breaches = _portfolio_constraint_breaches(
                     req,
@@ -3772,14 +3946,16 @@ def compute_efficient_frontier(
                     tvar_100_limit=req.max_tvar_100_m,
                     tvar_250_limit=req.max_tvar_250_m,
                 )
-                if _tail_names(breaches):
+                over_budget = _over_own_budget(float(cap), float(slot["actual_tvar_250_m"]))
+                if _tail_names(breaches) or over_budget:
                     still_open.append((idx, float(cap), opt_w.copy()))
                 elif breaches:
-                    status_str = "Infeasible"
-            slots[idx] = _slot_fields(float(cap), status_str, opt_w)
+                    slot["status"] = "Infeasible"
+            slots[idx] = slot
             slot_w[idx] = opt_w.copy()
         violated = still_open
-    for idx, _, _ in violated:
+    # Two rebuilds. Still over this point's budget, or still breaking a set row, is not optimal.
+    for idx, cap, _ in violated:
         if slots[idx]["status"] not in ("Optimal", "Feasible"):
             continue
         breaches = _portfolio_constraint_breaches(
@@ -3790,7 +3966,8 @@ def compute_efficient_frontier(
             tvar_100_limit=req.max_tvar_100_m,
             tvar_250_limit=req.max_tvar_250_m,
         )
-        if breaches:
+        over_budget = _over_own_budget(float(cap), float(slots[idx]["actual_tvar_250_m"]))
+        if breaches or over_budget:
             slots[idx]["status"] = "Infeasible"
     points = [FrontierPoint(**slot) for slot in slots]
     del w_mat_buf, mat, handle
