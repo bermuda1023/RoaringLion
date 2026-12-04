@@ -30,6 +30,7 @@ from app.engine.optimizer import (
     OptimizerResponse,
     compute_efficient_frontier,
     explore_efficient_frontier,
+    guard_returned_optimizer_result,
     solve_portfolio_optimization,
 )
 from app.engine.retro_market import RETRO_ENGINE_REV
@@ -47,8 +48,12 @@ MODAL_ENVIRONMENT_ENV = "MODAL_ENVIRONMENT"
 
 DEFAULT_MODAL_APP_NAME = "roaring-lion-optimizer"
 MODAL_FUNCTION_NAME = "run_optimizer_job"
-# After a stale worker is seen, skip it for this long so the next retro run does not
-# pay for the old solve and then the real one. A later deploy is tried again after that.
+# A worker that omits this, or sends another number, predates hard portfolio constraints.
+# The production image from before those constraints still stamps retro_engine_rev 1, so
+# that older field cannot tell the two images apart. Absence of this one can.
+SOLVER_ENGINE_REV = 1
+# After a stale worker is seen, skip it for this long so the next run does not pay for
+# the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0
 _retro_worker_stale_until = 0.0
 _log = logging.getLogger(__name__)
@@ -311,7 +316,7 @@ def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
             all_programmes=all_programmes,
             portfolio_unl_resolver=resolver,
         )
-        return {"operation": operation, "result": res.model_dump(mode="json")}
+        return _result_envelope(operation, res.model_dump(mode="json"))
 
     if operation == "frontier":
         kwargs: dict[str, Any] = {}
@@ -327,7 +332,7 @@ def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
             portfolio_unl_resolver=resolver,
             **kwargs,
         )
-        return {"operation": operation, "result": [pt.model_dump(mode="json") for pt in pts]}
+        return _result_envelope(operation, [pt.model_dump(mode="json") for pt in pts])
 
     if operation == "explore":
         kwargs = {}
@@ -343,9 +348,21 @@ def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
             portfolio_unl_resolver=resolver,
             **kwargs,
         )
-        return {"operation": operation, "result": res.model_dump(mode="json")}
+        return _result_envelope(operation, res.model_dump(mode="json"))
 
     raise ValueError(f"Unknown optimizer operation: {operation!r}")
+
+
+def _result_envelope(operation: OptimizerOperation, result: Any) -> dict[str, Any]:
+    """Stamp the solver revision on every solve, frontier, and explore result."""
+    return {"operation": operation, "result": result, "solver_engine_rev": SOLVER_ENGINE_REV}
+
+
+def solver_worker_is_current(envelope: Mapping[str, Any] | Any) -> bool:
+    """True only when this process and the worker agree on the hard-constraint revision."""
+    if not isinstance(envelope, Mapping):
+        return False
+    return envelope.get("solver_engine_rev") == SOLVER_ENGINE_REV
 
 
 def deserialize_optimizer_result(operation: OptimizerOperation, envelope: dict[str, Any]) -> Any:
@@ -466,10 +483,10 @@ def dispatch_optimizer_run(
 ) -> Any:
     """Run an optimizer/frontier job on Modal when configured, otherwise locally in-process.
 
-    A joint retro explore whose worker omits the current retro revision is solved again
-    in this process. That worker still quotes $1.6m and $7.9m and ignores the tower and
-    the minimum line, and this process would otherwise describe that result as if the
-    tower had been off.
+    A worker that omits ``solver_engine_rev`` predates hard portfolio constraints. Its
+    result is discarded and the job is solved again in this process, for solve, frontier,
+    and explore alike. A joint retro explore whose packages omit the retro revision is
+    treated the same way.
     """
     local_kwargs = dict(
         operation=operation,
@@ -482,11 +499,26 @@ def dispatch_optimizer_run(
         portfolio_unl_resolver=portfolio_unl_resolver,
         num_points=num_points,
     )
+
+    def _return_local() -> Any:
+        return guard_returned_optimizer_result(
+            operation,
+            _run_optimizer_locally(**local_kwargs),
+            req=req,
+            programmes=programmes,
+            yelt=yelt,
+            ind_yelt=ind_yelt,
+            all_programmes=all_programmes,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+        )
+
     retro_explore = operation == "explore" and bool(req.suggest_retro_from_market)
-    if not is_modal_configured(env) or (retro_explore and _retro_worker_known_stale()):
-        if retro_explore and is_modal_configured(env):
-            _log.warning("Joint retro explore is running locally because the Modal worker is an older build")
-        return _run_optimizer_locally(**local_kwargs)
+    if not is_modal_configured(env) or _retro_worker_known_stale():
+        if is_modal_configured(env):
+            _log.warning(
+                "Optimizer is running locally because the Modal worker predates hard portfolio constraints"
+            )
+        return _return_local()
 
     unl_deals = None
     unl_linked = None
@@ -505,6 +537,14 @@ def dispatch_optimizer_run(
         unl_linked_deals=unl_linked,
     )
     envelope = _invoke_modal_function(payload, env=env)
+    if not solver_worker_is_current(envelope):
+        _mark_retro_worker_stale()
+        _log.warning(
+            "Modal optimizer worker omitted solver engine rev %s. "
+            "Re-solving locally so a set portfolio row stays a hard cap.",
+            SOLVER_ENGINE_REV,
+        )
+        return _return_local()
     result = deserialize_optimizer_result(operation, envelope)
     if retro_explore and not explore_retro_worker_is_current(result):
         _mark_retro_worker_stale()
@@ -513,8 +553,17 @@ def dispatch_optimizer_run(
             "Re-solving the joint retro frontier locally so the tower and the bought-cover minimum apply.",
             RETRO_ENGINE_REV,
         )
-        return _run_optimizer_locally(**local_kwargs)
+        return _return_local()
     manifest = getattr(result, "manifest", None)
     if manifest is not None:
         lineage.save_manifest(manifest)
-    return result
+    return guard_returned_optimizer_result(
+        operation,
+        result,
+        req=req,
+        programmes=programmes,
+        yelt=yelt,
+        ind_yelt=ind_yelt,
+        all_programmes=all_programmes,
+        portfolio_unl_resolver=portfolio_unl_resolver,
+    )

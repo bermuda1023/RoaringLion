@@ -468,3 +468,46 @@ def test_efficient_frontier_endpoint_exposes_return_to_tvar_250():
         if p["actualTvar250M"] > 0:
             expected = p["expectedProfitM"] / p["actualTvar250M"]
             assert abs(p["returnToTvar250"] - expected) < 1e-3
+
+
+def test_explore_with_james_tail_caps_does_not_call_a_breach_optimal():
+    """Return on collateral, Cat XL tower, 50% bought line, 1-in-100 $50m and 1-in-250 $70m.
+
+    A legal point stays inside both caps. A point over either cap is not Optimal.
+    """
+    payload = {
+        "mode": "FORWARD_PLANNING",
+        "granularity": "LAYER",
+        "objective": "MAX_RETURN_ON_COLLATERAL",
+        "view": "ADJUSTED",
+        "totalCapital": 160.0,
+        "maxDeployedCollateral": 160.0,
+        "maxTvar100M": 50.0,
+        "maxTvar250M": 70.0,
+        "suggestRetroFromMarket": True,
+        "includeRetroAggXl": False,
+        "includeRetroCatXl": True,
+        "retroStackLayers": True,
+        "minRetroLineShare": 0.5,
+        "catXlReinstatements": 1.0,
+        "catXlReinstatementPct": 100.0,
+        "includeRetroIlwCandidate": False,
+        "tvarCaps": [],
+        "regionPerilCaps": [],
+        "layerBounds": [],
+    }
+    r = client.post("/api/optimizer/explore?num_points=12", json=payload)
+    assert r.status_code == 200, r.text
+    frontier = r.json()["frontier"]
+    assert len(frontier) == 12
+    legal = [p for p in frontier if p["status"] in ("Optimal", "Feasible")]
+    for p in frontier:
+        over_100 = p["metrics"]["tvar100M"] > 50.05
+        over_250 = p["metrics"]["tvar250M"] > 70.05
+        if over_100 or over_250:
+            assert p["status"] not in ("Optimal", "Feasible")
+    for p in legal:
+        assert p["metrics"]["tvar100M"] <= 50.05
+        assert p["metrics"]["tvar250M"] <= 70.05
+    if not legal:
+        assert all(p["status"] == "Infeasible" for p in frontier)
