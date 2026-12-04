@@ -119,7 +119,6 @@ type PortfolioPolicyState = {
 type WorkbenchObjective = 'RETURN' | 'TAIL' | 'COLLATERAL';
 const TAIL_RETURN_PERIODS = [100, 250, 1000] as const;
 type TailReturnPeriod = (typeof TAIL_RETURN_PERIODS)[number];
-const UNCONSTRAINED_TVAR_M = 1_000_000;
 
 function wireObjective(kind: WorkbenchObjective, period: TailReturnPeriod): OptimizerObjective {
   if (kind === 'RETURN') return 'MAX_EXPECTED_PROFIT';
@@ -381,17 +380,23 @@ export function PortfolioOptimizer({
       .map((c) => ({ regionPerilKey: c.regionPerilKey, maxLimitM: c.maxLimitM }));
 
     const tvarRows = constraints.filter((c): c is Extract<DynamicConstraint, { kind: 'TVAR' }> => c.kind === 'TVAR');
-    const portfolioTvarCap = (period: number) => {
+    const portfolioTvarCap = (period: number): number | null => {
       const caps = tvarRows
         .filter((c) => c.returnPeriod === period && !c.regionPerilKey && Number.isFinite(c.maxTvarM) && c.maxTvarM > 0)
         .map((c) => c.maxTvarM);
-      return caps.length > 0 ? Math.min(...caps) : UNCONSTRAINED_TVAR_M;
+      return caps.length > 0 ? Math.min(...caps) : null;
     };
     const maxTvar100 = portfolioTvarCap(100);
     const maxTvar250 = portfolioTvarCap(250);
     // Portfolio-wide 1-in-100 and 1-in-250 rows are the dedicated caps. Region rows and other return periods stay extra caps.
+    // An empty or removed row is null, not a stand-in cap.
     const tvarCaps = tvarRows
-      .filter((c) => Boolean(c.regionPerilKey) || (c.returnPeriod !== 100 && c.returnPeriod !== 250))
+      .filter(
+        (c) =>
+          Number.isFinite(c.maxTvarM) &&
+          c.maxTvarM > 0 &&
+          (Boolean(c.regionPerilKey) || (c.returnPeriod !== 100 && c.returnPeriod !== 250)),
+      )
       .map((c) => ({
         returnPeriod: c.returnPeriod,
         maxTvarM: c.maxTvarM,

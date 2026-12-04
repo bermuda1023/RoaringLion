@@ -786,7 +786,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     fireEvent.click(within(periodSelect.closest('div') as HTMLElement).getByRole('button', { name: 'Remove' }));
     const freed = (await runAndGetPayload()) as ExplorePayload & { maxTvar250M?: number; maxTvar100M?: number };
     expect(freed.objective).toBe('MAX_EXPECTED_PROFIT');
-    expect(freed.maxTvar250M).toBe(1_000_000);
+    expect(freed.maxTvar250M).toBeNull();
     expect(freed.maxTvar100M).toBe(95);
 
     fireEvent.click(screen.getByRole('button', { name: '+ Return on Capital' }));
