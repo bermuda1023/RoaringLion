@@ -1187,6 +1187,50 @@ def test_a_wider_limit_is_priced_from_its_own_loss_on_line():
     assert by_limit[10.0]["rol_pct"] != pytest.approx(by_limit[50.0]["rol_pct"])
 
 
+def test_integer_retro_stops_within_half_a_percent_of_the_best_profit():
+    import highspy
+
+    from app.engine.optimizer import OptimizerRequest, _build_highs_model
+
+    item = {
+        "layer_key": "cover",
+        "programme_id": "cover",
+        "direction": "EXTERNAL_RETRO",
+        "status": "PLANNED",
+        "current_share": 0.0,
+        "limit_1x": 10.0,
+        "prem_1x": 1.0,
+        "net_income_1x": -1.0,
+        "capital_1x": 1.0,
+        "el_1x": 2.0,
+        "profit_1x": 1.0,
+        "region_perils": [],
+        "retro_market": True,
+        "retro_blocked": False,
+        "retro_structure": "OCCURRENCE",
+        "layer_structure": "OCCURRENCE",
+        "attachment_m": 10.0,
+        "attachment_1x_m": 10.0,
+        "cover_limit_m": 10.0,
+        "cedent_name": "Retro Market",
+    }
+    mat = np.zeros((1, 4), dtype=np.float64)
+    req = OptimizerRequest(
+        total_capital=100.0,
+        max_tvar_100_m=1_000.0,
+        max_tvar_250_m=1_000.0,
+        min_retro_line_share=0.5,
+        lock_in_force_hedges=False,
+    )
+    handle = _build_highs_model(req=req, items=[item], mat=mat, tail_mat=mat[:, :2])
+    status, gap = handle.highs.getOptionValue("mip_rel_gap")
+    assert int(status) == int(highspy.HighsStatus.kOk)
+    assert float(gap) == pytest.approx(0.005)
+    status, limit = handle.highs.getOptionValue("time_limit")
+    assert int(status) == int(highspy.HighsStatus.kOk)
+    assert float(limit) == pytest.approx(120.0)
+
+
 def test_retro_tower_rejects_two_covers_on_one_band_and_allows_a_stack():
     from app.engine.optimizer import LayerParticipationBound, OptimizerRequest, _build_highs_model
 

@@ -12,5 +12,6 @@ describe('OptimizerMethodology', () => {
     expect(text).toMatch(/HiGHS/);
     expect(text).toMatch(/YELT/);
     expect(text).toMatch(/max\(0, limit − premium\) × line/);
+    expect(text).toMatch(/within 0\.5% of the best portfolio found/);
   });
 });

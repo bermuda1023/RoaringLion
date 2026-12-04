@@ -2157,9 +2157,10 @@ def _build_highs_model(
     n_retro_bin = len(retro_idxs) if retro_binary else 0
     use_milp = line_milp or retro_binary
     if use_milp:
-        # Prove the joint inwards and outwards choice. A feasible stop is still kept, and named Feasible.
+        # Stop once any profit still on the table is within 0.5% of the best portfolio found.
+        # A feasible stop on the clock is still kept, and named Feasible.
         h.setOptionValue("time_limit", 120.0)
-        h.setOptionValue("mip_rel_gap", 0.0001)
+        h.setOptionValue("mip_rel_gap", 0.005)
     _configure_highs_for_reserved_cores(h, use_milp=use_milp)
 
     # Decision variables w_0..w_{m-1} (strictly capped in [0, 1])
