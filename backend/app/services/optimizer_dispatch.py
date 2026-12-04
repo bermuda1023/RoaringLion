@@ -417,6 +417,15 @@ def _retro_worker_known_stale() -> bool:
     return time.monotonic() < _retro_worker_stale_until
 
 
+def _worker_rejected_empty_tail_cap(exc: BaseException) -> bool:
+    """An older worker still requires a number, so an empty tail row sent as null is rejected.
+
+    That image would otherwise fail the run. It must not be left to fill in 110 and 135.
+    """
+    text = str(exc)
+    return "max_tvar_100_m" in text and "max_tvar_250_m" in text and "None" in text
+
+
 def _run_optimizer_locally(
     *,
     operation: OptimizerOperation,
@@ -536,7 +545,17 @@ def dispatch_optimizer_run(
         unl_snapshot_deals=unl_deals,
         unl_linked_deals=unl_linked,
     )
-    envelope = _invoke_modal_function(payload, env=env)
+    try:
+        envelope = _invoke_modal_function(payload, env=env)
+    except Exception as exc:
+        if not _worker_rejected_empty_tail_cap(exc):
+            raise
+        _mark_retro_worker_stale()
+        _log.warning(
+            "Modal optimizer worker rejected an empty tail cap. "
+            "Re-solving locally so an omitted 1-in-100 or 1-in-250 row stays uncapped."
+        )
+        return _return_local()
     if not solver_worker_is_current(envelope):
         _mark_retro_worker_stale()
         _log.warning(
