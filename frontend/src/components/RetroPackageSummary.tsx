@@ -142,11 +142,14 @@ function ImpactTable({ pkg, hasInForce }: { pkg: RetroHedgePackage; hasInForce: 
   );
 }
 
-function layerPlacement(layers: RetroPackageLayer[], index: number): string {
+export function layerPlacement(layers: RetroPackageLayer[], index: number): string {
   const layer = layers[index];
-  const overlapped = layers.slice(0, index).find(
-    (prev) => prev.structure === layer.structure && layer.attachmentM < prev.exhaustM - 0.05,
-  );
+  // The stack sits above the cover that reaches furthest, not the first one this attachment enters.
+  const overlapped = layers.slice(0, index).reduce<RetroPackageLayer | null>((highest, prev) => {
+    if (prev.structure !== layer.structure || layer.attachmentM >= prev.exhaustM - 0.05) return highest;
+    if (highest == null || prev.exhaustM > highest.exhaustM) return prev;
+    return highest;
+  }, null);
   if (overlapped) {
     return `Overlaps the ${retroKind(overlapped.structure)} ${fmtMoneyM(overlapped.limitM, 0)} xs ${fmtMoneyM(overlapped.attachmentM, 1)} below. A stack attaches at ${fmtMoneyM(overlapped.exhaustM, 1)}.`;
   }
