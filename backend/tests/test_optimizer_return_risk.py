@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -246,6 +248,111 @@ def test_impossible_tail_cap_is_infeasible_not_optimal():
     body = r.json()
     assert body["status"] == "Infeasible"
     assert body["status"] not in ("Optimal", "Feasible")
+
+
+def test_infeasible_reprice_keeps_current_lines_on_the_original_retro_book(monkeypatch):
+    """A failed reprice must not price the current lines on the repriced retro book."""
+    import app.engine.optimizer as optimizer
+
+    calls = {"n": 0}
+    mutated: dict[str, float | str] = {}
+    orig_core = optimizer._solve_core
+    orig_build = optimizer._build_vectors
+
+    def wrapped_build(*args, **kwargs):
+        items, mat = orig_build(*args, **kwargs)
+        for it in items:
+            if it.get("retro_market"):
+                it["current_share"] = 1.0
+                break
+        return items, mat
+
+    def wrapped_core(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return orig_core(**kwargs)
+        return "HiGHS LP", "Infeasible", np.zeros(len(kwargs["items"])), []
+
+    def wrapped_reprice(items, mat, weights, req, yelt):
+        for it in items:
+            if it.get("retro_market") and float(it["current_share"]) > 0.5:
+                mutated["key"] = it["layer_key"]
+                mutated["prem"] = float(it["prem_1x"])
+                it["prem_1x"] = 999.0
+                it["profit_1x"] = -999.0
+                return True
+        return False
+
+    monkeypatch.setattr(optimizer, "_build_vectors", wrapped_build)
+    monkeypatch.setattr(optimizer, "_solve_core", wrapped_core)
+    monkeypatch.setattr(optimizer, "reprice_market_retro", wrapped_reprice)
+
+    r = client.post(
+        "/api/optimizer/solve",
+        json={
+            **BASE_PAYLOAD,
+            "includeRetroIlwCandidate": False,
+            "suggestRetroFromMarket": True,
+            "includeRetroCatXl": False,
+            "retroMarketCurves": [
+                {"structure": "AGGREGATE", "points": [{"lolPct": lol, "rolPct": 1.0} for lol in (5, 15, 30, 50)]},
+                {"structure": "OCCURRENCE", "points": [{"lolPct": lol, "rolPct": 1.0} for lol in (5, 15, 30, 50)]},
+            ],
+            "maxRetroPremiumM": 3.0,
+            "maxRetroLayers": 1,
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert calls["n"] == 2
+    assert mutated["key"]
+    assert body["status"] == "Infeasible"
+    row = next(d for d in body["deals"] if d["layerKey"] == mutated["key"])
+    assert row["optimalShare"] == pytest.approx(row["currentShare"], abs=1e-3)
+    assert row["optimalShare"] > 0.5
+    assert row["optimalPremiumM"] / row["optimalShare"] == pytest.approx(float(mutated["prem"]), abs=0.05)
+    assert row["optimalPremiumM"] < 100.0
+
+
+def test_frontier_rebuilds_a_tail_miss_before_marking_it_infeasible(monkeypatch):
+    """A full-catalogue tail miss on /frontier is rebuilt, not demoted on the first check."""
+    import app.engine.optimizer as optimizer
+
+    state = {"solves": 0, "breaches": 0, "missing": 0, "injected_solve": 0}
+    orig_solve = optimizer._solve_handle
+    orig_missing = optimizer._missing_tail_trials
+
+    def wrapped_solve(handle, **kwargs):
+        state["solves"] += 1
+        return orig_solve(handle, **kwargs)
+
+    def wrapped_breach(*args, **kwargs):
+        state["breaches"] += 1
+        if state["breaches"] == 1:
+            state["injected_solve"] = state["solves"]
+            return ["max_tvar_250"]
+        return []
+
+    def wrapped_missing(mat, tail_idx, opt_w, top_k=1200):
+        state["missing"] += 1
+        if mat.shape[1] > len(tail_idx):
+            extra = np.setdiff1d(np.arange(mat.shape[1]), tail_idx)[:1]
+            if len(extra):
+                return extra.astype(np.int64)
+        return orig_missing(mat, tail_idx, opt_w, top_k=top_k)
+
+    monkeypatch.setattr(optimizer, "_solve_handle", wrapped_solve)
+    monkeypatch.setattr(optimizer, "_portfolio_constraint_breaches", wrapped_breach)
+    monkeypatch.setattr(optimizer, "_missing_tail_trials", wrapped_missing)
+
+    r = client.post("/api/optimizer/frontier?num_points=6", json=BASE_PAYLOAD)
+    assert r.status_code == 200, r.text
+    pts = r.json()
+    assert state["missing"] >= 1
+    assert state["solves"] > 6
+    idx = state["injected_solve"] - 1
+    assert 0 <= idx < len(pts)
+    assert pts[idx]["status"] in ("Optimal", "Feasible")
 
 
 def test_efficient_frontier_endpoint_exposes_return_to_tvar_250():

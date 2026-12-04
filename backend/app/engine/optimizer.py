@@ -3486,6 +3486,9 @@ def solve_portfolio_optimization(
 
     conflicts = detect_constraint_conflicts(req, items)
     has_blocking_conflict = any(c.severity == "ERROR" for c in conflicts)
+    # Market retro reprice mutates items and mat. An infeasible follow-up must not
+    # report the current lines against that other book's prices and recoveries.
+    pre_retro: list[dict[str, Any]] | None = None
 
     if has_blocking_conflict:
         solver_name = "HiGHS MILP" if _request_uses_integers(req) else "HiGHS LP"
@@ -3493,6 +3496,7 @@ def solve_portfolio_optimization(
         opt_w = cur_w
         diags = []
     else:
+        pre_retro = _retro_market_snapshot(items, mat)
         tail_idx = _select_tail_scenarios(mat)
         tail_mat = mat[:, tail_idx]
         solver_name, status_str, opt_w, diags = _solve_core(
@@ -3520,6 +3524,8 @@ def solve_portfolio_optimization(
                 opt_w = cur_w
                 diags = []
     if status_str not in ("Optimal", "Feasible"):
+        if pre_retro is not None:
+            _restore_retro_market_snapshot(items, mat, pre_retro)
         opt_w = cur_w
         diags = []
 
@@ -3686,7 +3692,28 @@ def compute_efficient_frontier(
     if user_250 is not None:
         tvar_grid = np.minimum(tvar_grid, user_250)
         tvar_grid[-1] = user_250
-    points: list[FrontierPoint] = []
+    def _slot_fields(cap: float, status_str: str, opt_w: np.ndarray) -> dict[str, float | str]:
+        _, opt_tvar_250, _ = rle.euler_cotvar(_weighted_mat(mat, opt_w, w_mat_buf), 250.0)
+        opt_profit = float(sum(opt_w[i] * items[i]["profit_1x"] for i in range(m)))
+        opt_roc = ((opt_profit + yield_m) / req.total_capital) * 100.0
+        dep = float(sum(opt_w[i] * _item_capital_1x(items[i]) for i in range(m)))
+        ret_tv250 = (opt_profit / float(opt_tvar_250)) if float(opt_tvar_250) > 1e-6 else 0.0
+        return {
+            "max_tvar_250_m": round(float(cap), 2),
+            "status": status_str,
+            "expected_profit_m": round(opt_profit, 4),
+            "mean_roc_pct": round(opt_roc, 2),
+            "actual_tvar_250_m": round(float(opt_tvar_250), 4),
+            "deployed_collateral_m": round(dep, 2),
+            "return_to_tvar_250": round(ret_tv250, 4),
+        }
+
+    def _tail_names(breaches: list[str]) -> bool:
+        return any(name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:") for name in breaches)
+
+    slots: list[dict[str, float | str]] = []
+    slot_w: list[np.ndarray] = []
+    violated: list[tuple[int, float, np.ndarray]] = []
     for cap in tvar_grid:
         b100, b250 = _tail_row_bounds(req, budget_250=float(cap))
         _, status_str, opt_w, _ = _solve_handle(
@@ -3697,35 +3724,76 @@ def compute_efficient_frontier(
             w_mat_buf=w_mat_buf,
             restore_var_cuts=True,
         )
+        # A full-catalogue tail miss is rebuilt below, the same way /solve and /explore do.
+        # Any other broken row is already illegal; extra heavy years will not fix it.
         if status_str in ("Optimal", "Feasible"):
-            status_str = _demote_if_illegal(
-                status_str,
-                _portfolio_constraint_breaches(
+            breaches = _portfolio_constraint_breaches(
+                req,
+                items,
+                mat,
+                opt_w,
+                tvar_100_limit=req.max_tvar_100_m,
+                tvar_250_limit=req.max_tvar_250_m,
+            )
+            if _tail_names(breaches):
+                violated.append((len(slots), float(cap), opt_w.copy()))
+            elif breaches:
+                status_str = "Infeasible"
+        slots.append(_slot_fields(float(cap), status_str, opt_w))
+        slot_w.append(opt_w.copy())
+
+    for _ in range(2):
+        if not violated:
+            break
+        missing_batches = [_missing_tail_trials(mat, tail_idx, w, top_k=600) for _, _, w in violated]
+        extra = np.unique(np.concatenate(missing_batches)) if missing_batches else np.arange(0, dtype=np.int64)
+        if len(extra) == 0:
+            break
+        tail_idx = np.unique(np.concatenate([tail_idx, extra]))
+        del handle
+        handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=mat[:, tail_idx])
+        still_open: list[tuple[int, float, np.ndarray]] = []
+        for idx, cap, _ in violated:
+            b100, b250 = _tail_row_bounds(req, budget_250=float(cap))
+            _, status_str, opt_w, _ = _solve_handle(
+                handle,
+                mat=mat,
+                max_tvar_100_m=b100,
+                max_tvar_250_m=b250,
+                w_mat_buf=w_mat_buf,
+                restore_var_cuts=True,
+            )
+            if status_str in ("Optimal", "Feasible"):
+                breaches = _portfolio_constraint_breaches(
                     req,
                     items,
                     mat,
                     opt_w,
                     tvar_100_limit=req.max_tvar_100_m,
                     tvar_250_limit=req.max_tvar_250_m,
-                ),
-            )
-        _, opt_tvar_250, _ = rle.euler_cotvar(_weighted_mat(mat, opt_w, w_mat_buf), 250.0)
-        opt_profit = float(sum(opt_w[i] * items[i]["profit_1x"] for i in range(m)))
-        opt_roc = ((opt_profit + yield_m) / req.total_capital) * 100.0
-        dep = float(sum(opt_w[i] * _item_capital_1x(items[i]) for i in range(m)))
-        ret_tv250 = (opt_profit / float(opt_tvar_250)) if float(opt_tvar_250) > 1e-6 else 0.0
-        points.append(
-            FrontierPoint(
-                max_tvar_250_m=round(float(cap), 2),
-                status=status_str,
-                expected_profit_m=round(opt_profit, 4),
-                mean_roc_pct=round(opt_roc, 2),
-                actual_tvar_250_m=round(float(opt_tvar_250), 4),
-                deployed_collateral_m=round(dep, 2),
-                return_to_tvar_250=round(ret_tv250, 4),
-            )
+                )
+                if _tail_names(breaches):
+                    still_open.append((idx, float(cap), opt_w.copy()))
+                elif breaches:
+                    status_str = "Infeasible"
+            slots[idx] = _slot_fields(float(cap), status_str, opt_w)
+            slot_w[idx] = opt_w.copy()
+        violated = still_open
+    for idx, _, _ in violated:
+        if slots[idx]["status"] not in ("Optimal", "Feasible"):
+            continue
+        breaches = _portfolio_constraint_breaches(
+            req,
+            items,
+            mat,
+            slot_w[idx],
+            tvar_100_limit=req.max_tvar_100_m,
+            tvar_250_limit=req.max_tvar_250_m,
         )
-    del w_mat_buf, mat, tail_mat, handle
+        if breaches:
+            slots[idx]["status"] = "Infeasible"
+    points = [FrontierPoint(**slot) for slot in slots]
+    del w_mat_buf, mat, handle
     _trim_memory()
     return points
 
