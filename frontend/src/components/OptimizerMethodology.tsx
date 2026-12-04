@@ -358,7 +358,8 @@ export function OptimizerMethodology() {
           the extra cores do not change the portfolio. A linear solve reports a shadow price on each
           linear row. A return-period minimum-return row has no shadow price on any solve. A
           mixed-integer solve reports none. A linear solve stops at 15 seconds. An integer solve
-          stops at a 0.01% relative gap, or at 120 seconds. A solve that stops feasible, short of
+          stops once the profit still available is within 0.5% of the best portfolio found, or at
+          120 seconds. A solve that stops feasible, short of
           proven optimal, is still kept, and the point says Feasible. When the Modal tokens are
           set, the solve, the frontier, and this explore run on a worker with 8 cores and 16 GB.
           That job is allowed two hours. The integer search uses those cores. Without the tokens,
