@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout';
 import { DealStatusBadge, LayerStatusBadge } from '../components/DealStatusBadge';
@@ -366,24 +366,42 @@ export function PortfolioOptimizer({
     placeholderData: keepPreviousData,
   });
   const candidates = candidatesQ.data;
-  // Search filters inForceHedgeLayers, so the current page is not the whole book. Remember every
-  // in-force hedge we have seen, including ones a later search hides, and ones the unpaged catalog
-  // returns when a preset runs.
+  // Keys whose stored bounds are omitted while Keep in-force hedges is on. Search hides hedges, so
+  // a filtered page must not drop them. An unfiltered snapshot replaces the set, and a layer that
+  // shows up no longer in force is removed, so its stored bound is sent again.
   const inForceKeysRef = useRef(new Set<string>());
-  const [inForceKeyCount, setInForceKeyCount] = useState(0);
-  const rememberInForce = (layers: readonly { layerKey: string; direction: string; status: string; currentShare: number }[]) => {
-    let grew = false;
-    for (const layer of layers) {
-      if (isInForceHedgeLayer(layer) && !inForceKeysRef.current.has(layer.layerKey)) {
-        inForceKeysRef.current.add(layer.layerKey);
-        grew = true;
+  const [inForceKeyGeneration, setInForceKeyGeneration] = useState(0);
+  const syncInForceKeys = useCallback(
+    (
+      layers: readonly { layerKey: string; direction: string; status: string; currentShare: number }[],
+      mode: 'replace' | 'merge',
+    ) => {
+      const inForce = new Set<string>();
+      const seen = new Set<string>();
+      for (const layer of layers) {
+        seen.add(layer.layerKey);
+        if (isInForceHedgeLayer(layer)) inForce.add(layer.layerKey);
       }
-    }
-    if (grew) setInForceKeyCount(inForceKeysRef.current.size);
-  };
+      const next = mode === 'replace' ? inForce : new Set(inForceKeysRef.current);
+      if (mode === 'merge') {
+        for (const key of inForce) next.add(key);
+        for (const key of seen) {
+          if (!inForce.has(key)) next.delete(key);
+        }
+      }
+      if (next.size === inForceKeysRef.current.size && [...next].every((key) => inForceKeysRef.current.has(key))) return;
+      inForceKeysRef.current = next;
+      setInForceKeyGeneration((n) => n + 1);
+    },
+    [],
+  );
   useEffect(() => {
-    rememberInForce([...(candidates?.inForceHedgeLayers ?? []), ...(candidates?.layers ?? [])]);
-  }, [candidates]);
+    if (!candidates) return;
+    syncInForceKeys(
+      [...(candidates.inForceHedgeLayers ?? []), ...(candidates.layers ?? [])],
+      candidates.search ? 'merge' : 'replace',
+    );
+  }, [candidates, syncInForceKeys]);
 
   const defaultStatuses =
     candidates && candidates.mode === mode ? candidates.defaultStatuses : defaultStatusesForMode(mode);
@@ -451,8 +469,8 @@ export function PortfolioOptimizer({
       cedCaps.length > 0 ? Math.min(...cedCaps.map((c) => c.maxLimitM).filter((v) => Number.isFinite(v) && v > 0)) : null;
 
     const boundsList = Object.entries(layerBounds).flatMap(([layerKey, raw]) => {
-      // An explicit bound wins over the solver's keep-in-force lock. Drop every remembered hedge,
-      // not only the ones the current search still lists.
+      // An explicit bound wins over the solver's keep-in-force lock. Omit it only while the layer
+      // is still in force, including when search hides that hedge. Once it leaves, send the bound.
       if (keepInForceHedges && inForceKeysRef.current.has(layerKey)) return [];
       const b = raw.excluded ? raw : raw.locked ? raw : normalizeLayerBound(raw);
       const minShare = b.excluded ? 0 : Number((clampSharePct(b.minPct) / 100).toFixed(4));
@@ -542,7 +560,7 @@ export function PortfolioOptimizer({
       layerBounds,
       portfolioPolicy,
       keepInForceHedges,
-      inForceKeyCount,
+      inForceKeyGeneration,
       suggestRetro,
       buyAggXl,
       buyCatXl,
@@ -791,7 +809,7 @@ export function PortfolioOptimizer({
         layersUrl({ view, mode, includedStatuses: customStatuses }),
       );
       const retro = !searchTerm && candidates?.retroCandidate ? [candidates.retroCandidate] : [];
-      rememberInForce(catalog);
+      syncInForceKeys(catalog, 'replace');
       const seen = new Set<string>();
       const targets: OptimizerLayerCatalogItem[] = [];
       for (const layer of [...catalog, ...retro]) {
