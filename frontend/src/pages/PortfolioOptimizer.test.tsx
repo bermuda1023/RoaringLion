@@ -968,6 +968,105 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(min.value).toBe('45');
   });
 
+  /** The preset catalog drops the in-force hedge, so applying it queues that refresh before setState. */
+  async function runDuringPresetThatRefreshesInForce(): Promise<ExplorePayload> {
+    await openConfig();
+    await screen.findByText('Farmers Group');
+
+    const gates: { release: () => void }[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      const target = String(url);
+      if (target.includes('/api/optimizer/layers')) {
+        const catalog = bookCatalog(target).filter((layer) => layer.layerKey !== IN_FORCE_HEDGE.layerKey);
+        return new Promise((resolve) => {
+          gates.push({ release: () => resolve(catalog as never) });
+        }) as never;
+      }
+      return Promise.resolve(candidatesPage(target) as never);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => expect(gates).toHaveLength(1));
+    const before = postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length;
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    // jsdom leaves window.event as the click. React then flushes the preset's
+    // setState before the run continues, which hides a ref written only in that updater.
+    // A real fetch callback has no current event, so clear it before the catalog returns.
+    const previousEvent = Object.getOwnPropertyDescriptor(window, 'event');
+    Object.defineProperty(window, 'event', { configurable: true, get: () => undefined });
+    try {
+      gates[0].release();
+      await waitFor(() =>
+        expect(postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore'))).toHaveLength(before + 1),
+      );
+      return lastExplorePayload();
+    } finally {
+      if (previousEvent) Object.defineProperty(window, 'event', previousEvent);
+    }
+  }
+
+  it('sends the preset band when applying it also refreshes the in-force set', async () => {
+    const payload = await runDuringPresetThatRefreshesInForce();
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-farmers::lyr')).toMatchObject({
+      minShare: 0.45,
+      maxShare: 0.55,
+      locked: false,
+    });
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-offpage::lyr')).toMatchObject({
+      minShare: 0.18,
+      maxShare: 0.22,
+      locked: false,
+    });
+  });
+
+  it('keeps a server conflict for an off-page layer on the run that sent the preset bounds', async () => {
+    postMock.mockImplementation(async (url: string, body?: unknown) => {
+      if (String(url).startsWith('/api/optimizer/explore')) {
+        return {
+          ...exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null }),
+          conflicts: [
+            {
+              kind: 'SINGLE_CEDENT_MIN_EXCEEDS_CAP',
+              severity: 'ERROR',
+              cedentName: 'Offpage Mutual',
+              capLimitM: 4,
+              requiredMinLimitM: 5.4,
+              maxPossibleLimitM: 6.6,
+              excessM: 1.4,
+              message: 'Server conflict for Offpage Mutual',
+              offendingLayers: [
+                {
+                  layerKey: 'prog-offpage::lyr',
+                  programmeId: 'prog-offpage',
+                  layerId: 'lyr',
+                  cedentName: 'Offpage Mutual',
+                  layerName: 'SCS Occ XL — 30m xs 35m',
+                  minShare: 0.18,
+                  maxShare: 0.22,
+                  locked: false,
+                  limit1xM: 30,
+                  minLimitM: 5.4,
+                  maxLimitM: 6.6,
+                },
+              ],
+            },
+          ],
+        } as never;
+      }
+      return routeOptimizerPost(url, body) as never;
+    });
+
+    const payload = await runDuringPresetThatRefreshesInForce();
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-offpage::lyr')).toMatchObject({
+      minShare: 0.18,
+      maxShare: 0.22,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    const banner = await screen.findByTestId('optimizer-conflict-banner');
+    expect(banner.textContent).toContain('Server conflict for Offpage Mutual');
+  });
+
   it('does not let an older preset replace a newer one', async () => {
     await openConfig();
     await screen.findByText('Farmers Group');

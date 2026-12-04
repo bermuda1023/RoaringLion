@@ -321,9 +321,17 @@ export function PortfolioOptimizer({
   // Per-layer participation bounds the user has set; any other layer keeps the solver's defaults
   const [layerBounds, setLayerBounds] = useState<Record<string, LayerBoundState>>({});
   // A run can be waiting while a preset writes the next bounds. The state value in that closure
-  // is the one from the click. This ref is the bounds the preset just applied.
+  // is the one from the click. This ref is the bounds the preset just applied. A render that is
+  // already queued, such as the in-force refresh, still has the previous state, so it must not
+  // put that previous record back over the bounds the click computed.
   const layerBoundsRef = useRef(layerBounds);
-  layerBoundsRef.current = layerBounds;
+  const layerBoundsAheadRef = useRef<Record<string, LayerBoundState> | null>(null);
+  if (layerBoundsAheadRef.current !== null && layerBoundsAheadRef.current !== layerBounds) {
+    layerBoundsRef.current = layerBoundsAheadRef.current;
+  } else {
+    layerBoundsAheadRef.current = null;
+    layerBoundsRef.current = layerBounds;
+  }
 
   // Deal statuses in the portfolio. null follows the horizon mode's defaults.
   const [customStatuses, setCustomStatuses] = useState<ProgrammeStatus[] | null>(null);
@@ -676,22 +684,25 @@ export function PortfolioOptimizer({
     return vals.length > 0 ? Math.min(...vals) : null;
   }, [constraints]);
 
-  const currentConstraintSig = useMemo(
-    () =>
+  const constraintSignature = useCallback(
+    (bounds: Record<string, LayerBoundState>) =>
       JSON.stringify({
         mode,
         statuses: selectedStatuses,
         totalCapital,
         activeSingleCedentCapM,
         minLine,
-        layerBounds,
+        layerBounds: bounds,
       }),
-    [mode, selectedStatuses, totalCapital, activeSingleCedentCapM, minLine, layerBounds],
+    [mode, selectedStatuses, totalCapital, activeSingleCedentCapM, minLine],
+  );
+  const currentConstraintSig = useMemo(
+    () => constraintSignature(layerBounds),
+    [constraintSignature, layerBounds],
   );
 
   const exploreMut = useMutation({
     mutationFn: async (opts?: { suggestRetroOverride?: boolean }) => {
-      const sig = currentConstraintSig;
       const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
       const curves = useRetro ? await fetchRetroCurves() : undefined;
       if (curves) setRetroCurves(curves);
@@ -701,6 +712,9 @@ export function PortfolioOptimizer({
         suggestRetroOverride: opts?.suggestRetroOverride,
         curvesOverride: curves,
       });
+      // The preset can replace the bounds during the wait. Sign the record buildPayload just read,
+      // which is the one the form will show, so server conflicts for layers off the page stay.
+      const sig = constraintSignature(layerBoundsRef.current);
       return postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, payload).then(
         (res) => ({ res, sig }),
       );
@@ -902,18 +916,19 @@ export function PortfolioOptimizer({
         targets.push(layer);
       }
       const width = preset === 'band10' ? 10 : bandPct;
-      setLayerBounds((prev) => {
-        const next = { ...prev };
-        for (const layer of targets) {
-          const cur = clampSharePct(layer.currentShare * 100);
-          next[layer.layerKey] =
-            preset === 'lockAll'
-              ? { minPct: cur, maxPct: cur, locked: true, excluded: false }
-              : { ...computeAutoBandBound(layer, width), excluded: false };
-        }
-        layerBoundsRef.current = next;
-        return next;
-      });
+      // publishCatalog may already have queued a render. React then skips the eager setState
+      // updater, so the ref has to be written here, before presetPending resolves.
+      const next = { ...layerBoundsRef.current };
+      for (const layer of targets) {
+        const cur = clampSharePct(layer.currentShare * 100);
+        next[layer.layerKey] =
+          preset === 'lockAll'
+            ? { minPct: cur, maxPct: cur, locked: true, excluded: false }
+            : { ...computeAutoBandBound(layer, width), excluded: false };
+      }
+      layerBoundsAheadRef.current = next;
+      layerBoundsRef.current = next;
+      setLayerBounds(next);
     } catch (err) {
       if (presetGen === presetGeneration.current) {
         setPresetError(err instanceof Error ? err.message : 'Could not apply bounds to every layer');
