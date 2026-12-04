@@ -248,6 +248,8 @@ export function findObjectivePeak(
   switch (objective) {
     case 'MAX_EXPECTED_PROFIT':
       return findPeakByScore(frontier, (m) => m.expectedProfitM);
+    case 'MAX_RETURN_ON_STD_DEV':
+      return findPeakReturnRiskPoint(frontier, 'returnToStdDev');
     case 'MAX_RETURN_ON_COLLATERAL':
       return findPeakReturnOnCollateralPoint(frontier);
     case 'MAX_RETURN_ON_TVAR_100':
@@ -268,6 +270,8 @@ export function axesForObjective(objective: OptimizerObjective): { xKey: XAxisKe
   switch (objective) {
     case 'MAX_EXPECTED_PROFIT':
       return { xKey: 'tvar250M', yKey: 'expectedProfitM' };
+    case 'MAX_RETURN_ON_STD_DEV':
+      return { xKey: 'stdDevM', yKey: 'returnToStdDev' };
     case 'MAX_RETURN_ON_COLLATERAL':
       // Trust collateral, not mean ROC. Mean ROC is return on fund capital.
       return { xKey: 'deployedCollateralM', yKey: 'returnOnCollateralPct' };
@@ -288,6 +292,8 @@ export function objectivePeakLabel(objective: OptimizerObjective): string {
   switch (objective) {
     case 'MAX_EXPECTED_PROFIT':
       return 'Expected return';
+    case 'MAX_RETURN_ON_STD_DEV':
+      return 'Sharpe';
     case 'MAX_RETURN_ON_COLLATERAL':
       return 'On collateral';
     case 'MAX_RETURN_ON_TVAR_100':
@@ -305,6 +311,7 @@ export function objectivePeakLabel(objective: OptimizerObjective): string {
 
 export type ObjectiveHighlight =
   | 'profit'
+  | 'returnToStdDev'
   | 'collateral'
   | 'returnToTvar100'
   | 'returnToTvar250'
@@ -317,6 +324,8 @@ export function objectiveHighlight(objective: OptimizerObjective): ObjectiveHigh
     case 'MAX_EXPECTED_PROFIT':
     case 'MAX_RISK_ADJUSTED_RETURN':
       return 'profit';
+    case 'MAX_RETURN_ON_STD_DEV':
+      return 'returnToStdDev';
     case 'MAX_RETURN_ON_COLLATERAL':
       return 'collateral';
     case 'MAX_RETURN_ON_TVAR_100':

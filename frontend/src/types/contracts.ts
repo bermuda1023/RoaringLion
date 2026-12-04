@@ -570,7 +570,8 @@ export type OptimizerObjective =
   | 'MAX_RETURN_ON_TVAR_100'
   | 'MAX_RETURN_ON_TVAR_1000'
   | 'MIN_TVAR_250'
-  | 'MAX_RISK_ADJUSTED_RETURN';
+  | 'MAX_RISK_ADJUSTED_RETURN'
+  | 'MAX_RETURN_ON_STD_DEV';
 
 /** One layer-level decision variable of the optimizer, at 100% share. `status` is the deal's status. */
 export interface OptimizerLayerCatalogItem {

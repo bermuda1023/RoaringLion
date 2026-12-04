@@ -122,19 +122,21 @@ type PortfolioPolicyState = {
   maxAttachmentM: number | null;
 };
 
-type WorkbenchObjective = 'RETURN' | 'TAIL' | 'COLLATERAL';
+type WorkbenchObjective = 'RETURN' | 'TAIL' | 'COLLATERAL' | 'SHARPE';
 const TAIL_RETURN_PERIODS = [100, 250, 1000] as const;
 type TailReturnPeriod = (typeof TAIL_RETURN_PERIODS)[number];
 
 function wireObjective(kind: WorkbenchObjective, period: TailReturnPeriod): OptimizerObjective {
   if (kind === 'RETURN') return 'MAX_EXPECTED_PROFIT';
   if (kind === 'COLLATERAL') return 'MAX_RETURN_ON_COLLATERAL';
+  if (kind === 'SHARPE') return 'MAX_RETURN_ON_STD_DEV';
   if (period === 100) return 'MAX_RETURN_ON_TVAR_100';
   if (period === 1000) return 'MAX_RETURN_ON_TVAR_1000';
   return 'MAX_RETURN_ON_TVAR_250';
 }
 
 function objectivePeakDetail(objective: OptimizerObjective, metrics: PortfolioMetricsSnapshot): string {
+  if (objective === 'MAX_RETURN_ON_STD_DEV') return formatRatioHeadline(getRatioValue(metrics, 'returnToStdDev'), true);
   if (objective === 'MAX_RETURN_ON_COLLATERAL') return fmtPct(collateralReturnPct(metrics), 2);
   if (objective === 'MAX_RETURN_ON_TVAR_100') return formatRatioHeadline(getRatioValue(metrics, 'returnToTvar100'));
   if (objective === 'MAX_RETURN_ON_TVAR_250') return formatRatioHeadline(getRatioValue(metrics, 'returnToTvar250'));
@@ -907,6 +909,8 @@ export function PortfolioOptimizer({
         return row.optimalShare;
       case 'delta':
         return row.deltaShare;
+      case 'sharpe':
+        return activePoint ? getRatioValue(activePoint.metrics, 'returnToStdDev') : null;
       case 'limit':
         return row.optimalLimitM;
       case 'prem':
@@ -1219,6 +1223,7 @@ export function PortfolioOptimizer({
                       <option value="RETURN">Max expected return</option>
                       <option value="TAIL">Best return per unit of tail</option>
                       <option value="COLLATERAL">Return on trust collateral</option>
+                      <option value="SHARPE">Sharpe ratio</option>
                     </select>
                     <span className="objective-definition" data-testid="objective-definition">
                       {objectiveDefinition(objective)}
@@ -2249,11 +2254,12 @@ export function PortfolioOptimizer({
                     <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}×</div>
                   </div>
                   <div
-                    className="kpi"
-                    title={`Return / Loss Std Dev · EL / Capital ${fmtRatioPct(activePoint.metrics.elCapitalRatio, 1)}`}
+                    className={`kpi ${highlight === 'returnToStdDev' ? 'kpi-highlight' : ''}`}
+                    title={`Sharpe: expected underwriting profit ÷ std dev of annual profit · EL / Capital ${fmtRatioPct(activePoint.metrics.elCapitalRatio, 1)}`}
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">Ret / Std Dev</span>
+                      {highlight === 'returnToStdDev' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToStdDev'), true)}
@@ -2365,13 +2371,14 @@ export function PortfolioOptimizer({
                     >
                       <table className="dense-table layer-bounds">
                       <colgroup>
-                        <col style={{ width: '26%' }} />
+                        <col style={{ width: '22%' }} />
+                        <col style={{ width: '13%' }} />
+                        <col style={{ width: '9%' }} />
                         <col style={{ width: '14%' }} />
                         <col style={{ width: '10%' }} />
-                        <col style={{ width: '16%' }} />
-                        <col style={{ width: '12%' }} />
-                        <col style={{ width: '12%' }} />
                         <col style={{ width: '10%' }} />
+                        <col style={{ width: '9%' }} />
+                        <col style={{ width: '13%' }} />
                       </colgroup>
                       <thead>
                         <tr>
@@ -2395,6 +2402,15 @@ export function PortfolioOptimizer({
                           </SortableTh>
                           <SortableTh column="reinst" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Reinstatements">
                             Reinst.
+                          </SortableTh>
+                          <SortableTh
+                            column="sharpe"
+                            sort={shareSort}
+                            onSort={(column) => setShareSort((current) => toggleSort(current, column))}
+                            className="num"
+                            title="Sharpe: expected underwriting profit ÷ standard deviation of annual profit"
+                          >
+                            Sharpe
                           </SortableTh>
                         </tr>
                       </thead>
@@ -2426,6 +2442,11 @@ export function PortfolioOptimizer({
                               <td className="num">{structureMoney(structureLimitM(r))}</td>
                               <td className="num">{structureMoney(attachmentM)}</td>
                               <td className="num" style={{ whiteSpace: 'nowrap' }}>{reinst ?? '—'}</td>
+                              <td className="num" style={{ whiteSpace: 'nowrap' }}>
+                                {activePoint
+                                  ? formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToStdDev'), true)
+                                  : '—'}
+                              </td>
                             </tr>
                           );
                         })}
