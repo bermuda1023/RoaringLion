@@ -4,6 +4,7 @@ import { api, apiUrl } from '../api/client';
 import { type EpDimension, type EpMetricKey, PortfolioEpChart } from '../components/PortfolioEpChart';
 import { PortfolioTimelineCompare } from '../components/PortfolioTimelineCompare';
 import { RocCdfChart } from '../components/RocCdfChart';
+import { SortableTh } from '../components/SortableTh';
 import type {
   PortfolioEpPoint,
   PortfolioEpSlice,
@@ -12,6 +13,7 @@ import type {
   ViewOfRisk,
 } from '../types/contracts';
 import { fmtCents, fmtMoneyM, fmtPct, fmtPts } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export type HedgeDisplayMode = 'with' | 'without' | 'compare';
 export type PortfolioSubTab = 'live' | 'compare';
@@ -51,6 +53,16 @@ export function PortfolioReturnsView({
   const [epDim, setEpDim] = useState<EpDimension>('TOTAL');
   const [epMetric, setEpMetric] = useState<EpMetricKey>('aep');
   const [selectedSliceKey, setSelectedSliceKey] = useState<string | null>(null);
+  const [comparisonSort, setComparisonSort] = useState<TableSort | null>(null);
+  const [epSort, setEpSort] = useState<TableSort | null>(null);
+  const [sliceSort, setSliceSort] = useState<TableSort | null>(null);
+  const [rocSort, setRocSort] = useState<TableSort | null>(null);
+  const [allocSort, setAllocSort] = useState<TableSort | null>(null);
+  const onComparisonSort = (column: string) => setComparisonSort((current) => toggleSort(current, column));
+  const onEpSort = (column: string) => setEpSort((current) => toggleSort(current, column));
+  const onSliceSort = (column: string) => setSliceSort((current) => toggleSort(current, column));
+  const onRocSort = (column: string) => setRocSort((current) => toggleSort(current, column));
+  const onAllocSort = (column: string) => setAllocSort((current) => toggleSort(current, column));
 
   const { withHedges, withoutHedges, accretion } = data;
   const active: PortfolioRollupResponse = mode === 'without' ? withoutHedges : withHedges;
@@ -85,6 +97,9 @@ export function PortfolioReturnsView({
     gross: string;
     net: string;
     delta: string;
+    grossN: number;
+    netN: number;
+    deltaN: number;
     good: boolean | null;
   }[] = [
     {
@@ -92,6 +107,9 @@ export function PortfolioReturnsView({
       gross: fmtMoneyM(withoutHedges.deployedCollateral, 2),
       net: fmtMoneyM(withHedges.deployedCollateral, 2),
       delta: fmtMoneyM(withHedges.deployedCollateral - withoutHedges.deployedCollateral, 2, { signed: true }),
+      grossN: withoutHedges.deployedCollateral,
+      netN: withHedges.deployedCollateral,
+      deltaN: withHedges.deployedCollateral - withoutHedges.deployedCollateral,
       good: withHedges.deployedCollateral <= withoutHedges.deployedCollateral,
     },
     {
@@ -99,6 +117,9 @@ export function PortfolioReturnsView({
       gross: fmtMoneyM(withoutHedges.grossPremium, 2),
       net: fmtMoneyM(withHedges.netPremium ?? withHedges.grossPremium, 2),
       delta: fmtMoneyM(-accretion.hedgePremiumM, 2, { signed: true }),
+      grossN: withoutHedges.grossPremium,
+      netN: withHedges.netPremium ?? withHedges.grossPremium,
+      deltaN: -accretion.hedgePremiumM,
       good: null,
     },
     {
@@ -106,6 +127,9 @@ export function PortfolioReturnsView({
       gross: fmtMoneyM(withoutHedges.expectedLoss, 2),
       net: fmtMoneyM(withHedges.expectedLoss, 2),
       delta: fmtMoneyM(withHedges.expectedLoss - withoutHedges.expectedLoss, 2, { signed: true }),
+      grossN: withoutHedges.expectedLoss,
+      netN: withHedges.expectedLoss,
+      deltaN: withHedges.expectedLoss - withoutHedges.expectedLoss,
       good: withHedges.expectedLoss <= withoutHedges.expectedLoss,
     },
     {
@@ -113,6 +137,9 @@ export function PortfolioReturnsView({
       gross: fmtMoneyM(withoutHedges.expectedProfit, 2),
       net: fmtMoneyM(withHedges.expectedProfit, 2),
       delta: fmtMoneyM(accretion.deltaExpectedProfitM, 2, { signed: true }),
+      grossN: withoutHedges.expectedProfit,
+      netN: withHedges.expectedProfit,
+      deltaN: accretion.deltaExpectedProfitM,
       good: accretion.deltaExpectedProfitM >= 0,
     },
     {
@@ -120,6 +147,9 @@ export function PortfolioReturnsView({
       gross: fmtPct(withoutHedges.meanRocPct, 2),
       net: fmtPct(withHedges.meanRocPct, 2),
       delta: fmtPts(accretion.deltaMeanRocPct, 2),
+      grossN: withoutHedges.meanRocPct,
+      netN: withHedges.meanRocPct,
+      deltaN: accretion.deltaMeanRocPct,
       good: accretion.deltaMeanRocPct >= 0,
     },
     {
@@ -127,6 +157,9 @@ export function PortfolioReturnsView({
       gross: fmtPct(withoutHedges.noEventRocPct, 2),
       net: fmtPct(withHedges.noEventRocPct, 2),
       delta: fmtPts(accretion.deltaNoEventRocPct, 2),
+      grossN: withoutHedges.noEventRocPct,
+      netN: withHedges.noEventRocPct,
+      deltaN: accretion.deltaNoEventRocPct,
       good: accretion.deltaNoEventRocPct >= 0,
     },
     {
@@ -134,6 +167,9 @@ export function PortfolioReturnsView({
       gross: fmtPct(withoutHedges.breakEvenProbPct, 1),
       net: fmtPct(withHedges.breakEvenProbPct, 1),
       delta: fmtPts(accretion.deltaBreakEvenProbPct, 2),
+      grossN: withoutHedges.breakEvenProbPct,
+      netN: withHedges.breakEvenProbPct,
+      deltaN: accretion.deltaBreakEvenProbPct,
       good: accretion.deltaBreakEvenProbPct >= 0,
     },
     {
@@ -141,6 +177,9 @@ export function PortfolioReturnsView({
       gross: fmtMoneyM(withoutHedges.portfolioVar250, 2),
       net: fmtMoneyM(withHedges.portfolioVar250, 2),
       delta: fmtMoneyM(accretion.deltaVar250M, 2, { signed: true }),
+      grossN: withoutHedges.portfolioVar250,
+      netN: withHedges.portfolioVar250,
+      deltaN: accretion.deltaVar250M,
       good: accretion.deltaVar250M <= 0,
     },
     {
@@ -148,6 +187,9 @@ export function PortfolioReturnsView({
       gross: fmtMoneyM(withoutHedges.portfolioTvar250, 2),
       net: fmtMoneyM(withHedges.portfolioTvar250, 2),
       delta: fmtMoneyM(accretion.deltaTvar250M, 2, { signed: true }),
+      grossN: withoutHedges.portfolioTvar250,
+      netN: withHedges.portfolioTvar250,
+      deltaN: accretion.deltaTvar250M,
       good: accretion.deltaTvar250M <= 0,
     },
     {
@@ -155,6 +197,9 @@ export function PortfolioReturnsView({
       gross: fmtPct(accretion.grossReturnOnTvarPct, 2),
       net: fmtPct(accretion.netReturnOnTvarPct, 2),
       delta: fmtPts(accretion.deltaReturnOnTvarPct, 2),
+      grossN: accretion.grossReturnOnTvarPct,
+      netN: accretion.netReturnOnTvarPct,
+      deltaN: accretion.deltaReturnOnTvarPct,
       good: accretion.deltaReturnOnTvarPct >= 0,
     },
   ];
@@ -385,14 +430,27 @@ export function PortfolioReturnsView({
                   <table className="dense-table">
                     <thead>
                       <tr>
-                        <th>Portfolio Metric</th>
-                        <th className="num">Without Hedges (Long Only)</th>
-                        <th className="num">With Hedges (Net)</th>
-                        <th className="num">Hedge Impact (Δ)</th>
+                        <SortableTh column="metric" sort={comparisonSort} onSort={onComparisonSort}>Portfolio Metric</SortableTh>
+                        <SortableTh column="gross" sort={comparisonSort} onSort={onComparisonSort} className="num">Without Hedges (Long Only)</SortableTh>
+                        <SortableTh column="net" sort={comparisonSort} onSort={onComparisonSort} className="num">With Hedges (Net)</SortableTh>
+                        <SortableTh column="delta" sort={comparisonSort} onSort={onComparisonSort} className="num">Hedge Impact (Δ)</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      {comparisonRows.map((r) => (
+                      {sortBy(comparisonRows, comparisonSort, (r, column) => {
+                        switch (column) {
+                          case 'metric':
+                            return r.label;
+                          case 'gross':
+                            return r.grossN;
+                          case 'net':
+                            return r.netN;
+                          case 'delta':
+                            return r.deltaN;
+                          default:
+                            return null;
+                        }
+                      }).map((r) => (
                         <tr key={r.label}>
                           <td style={{ fontWeight: r.label.includes('TVaR') || r.label === 'Mean ROC' ? 600 : 400 }}>
                             {r.label}
@@ -543,19 +601,39 @@ export function PortfolioReturnsView({
                     <table className="dense-table">
                       <thead>
                         <tr>
-                          <th>Return Period</th>
-                          <th className="num">Prob</th>
-                          <th className="num">OEP</th>
-                          <th className="num">OEP TVaR</th>
-                          <th className="num">AEP</th>
-                          <th className="num">AEP TVaR</th>
+                          <SortableTh column="rp" sort={epSort} onSort={onEpSort}>Return Period</SortableTh>
+                          <SortableTh column="prob" sort={epSort} onSort={onEpSort} className="num">Prob</SortableTh>
+                          <SortableTh column="oep" sort={epSort} onSort={onEpSort} className="num">OEP</SortableTh>
+                          <SortableTh column="oepTvar" sort={epSort} onSort={onEpSort} className="num">OEP TVaR</SortableTh>
+                          <SortableTh column="aep" sort={epSort} onSort={onEpSort} className="num">AEP</SortableTh>
+                          <SortableTh column="aepTvar" sort={epSort} onSort={onEpSort} className="num">AEP TVaR</SortableTh>
                           {epDim === 'TOTAL' && mode === 'compare' && accretion.hasHedges && (
-                            <th className="num">AEP TVaR Δ</th>
+                            <SortableTh column="delta" sort={epSort} onSort={onEpSort} className="num">AEP TVaR Δ</SortableTh>
                           )}
                         </tr>
                       </thead>
                       <tbody>
-                        {(inspectedSlice ? inspectedSlice.epPoints : activeEpCurve).map((pt) => {
+                        {sortBy(inspectedSlice ? inspectedSlice.epPoints : activeEpCurve, epSort, (pt, column) => {
+                          const grossPt = epDim === 'TOTAL' ? epPointAt(grossEpCurve, pt.returnPeriod) : undefined;
+                          switch (column) {
+                            case 'rp':
+                              return pt.returnPeriod;
+                            case 'prob':
+                              return pt.probability;
+                            case 'oep':
+                              return pt.oep;
+                            case 'oepTvar':
+                              return pt.oepTvar;
+                            case 'aep':
+                              return pt.aep;
+                            case 'aepTvar':
+                              return pt.aepTvar;
+                            case 'delta':
+                              return grossPt ? pt.aepTvar - grossPt.aepTvar : null;
+                            default:
+                              return null;
+                          }
+                        }).map((pt) => {
                           const grossPt = epDim === 'TOTAL' ? epPointAt(grossEpCurve, pt.returnPeriod) : undefined;
                           const deltaTvar = grossPt ? pt.aepTvar - grossPt.aepTvar : 0;
                           return (
@@ -605,13 +683,15 @@ export function PortfolioReturnsView({
                   <table className="dense-table">
                     <thead>
                       <tr>
-                        <th>{epDim === 'REGION' ? 'Region' : epDim === 'PERIL' ? 'Peril' : 'Region-Peril'}</th>
-                        <th className="num">AAL</th>
-                        <th className="num">SD</th>
+                        <SortableTh column="label" sort={sliceSort} onSort={onSliceSort}>
+                          {epDim === 'REGION' ? 'Region' : epDim === 'PERIL' ? 'Peril' : 'Region-Peril'}
+                        </SortableTh>
+                        <SortableTh column="aal" sort={sliceSort} onSort={onSliceSort} className="num">AAL</SortableTh>
+                        <SortableTh column="sd" sort={sliceSort} onSort={onSliceSort} className="num">SD</SortableTh>
                         {RETURN_PERIOD_ORDER.map((rp) => (
-                          <th key={rp} className="num">
+                          <SortableTh key={rp} column={`rp-${rp}`} sort={sliceSort} onSort={onSliceSort} className="num">
                             1-in-{rp}
-                          </th>
+                          </SortableTh>
                         ))}
                       </tr>
                     </thead>
@@ -623,7 +703,17 @@ export function PortfolioReturnsView({
                           </td>
                         </tr>
                       )}
-                      {activeSlices.map((slice) => {
+                      {sortBy(activeSlices, sliceSort, (slice, column) => {
+                        if (column === 'label') return slice.label;
+                        if (column === 'aal') return slice.aal;
+                        if (column === 'sd') return slice.sd;
+                        if (column.startsWith('rp-')) {
+                          const rp = Number(column.slice(3));
+                          const pt = epPointAt(slice.epPoints, rp);
+                          return pt ? pt[epMetric] : 0;
+                        }
+                        return null;
+                      }).map((slice) => {
                         const isSelected = selectedSliceKey === slice.key;
                         return (
                           <tr
@@ -682,20 +772,34 @@ export function PortfolioReturnsView({
                   <table className="dense-table">
                     <thead>
                       <tr>
-                        <th>Percentile / Return Period</th>
+                        <SortableTh column="label" sort={rocSort} onSort={onRocSort}>Percentile / Return Period</SortableTh>
                         {mode === 'compare' ? (
                           <>
-                            <th className="num">Without Hedges</th>
-                            <th className="num">With Hedges</th>
-                            <th className="num">Hedge Δ</th>
+                            <SortableTh column="gross" sort={rocSort} onSort={onRocSort} className="num">Without Hedges</SortableTh>
+                            <SortableTh column="net" sort={rocSort} onSort={onRocSort} className="num">With Hedges</SortableTh>
+                            <SortableTh column="delta" sort={rocSort} onSort={onRocSort} className="num">Hedge Δ</SortableTh>
                           </>
                         ) : (
-                          <th className="num">Computed ROC</th>
+                          <SortableTh column="net" sort={rocSort} onSort={onRocSort} className="num">Computed ROC</SortableTh>
                         )}
                       </tr>
                     </thead>
                     <tbody>
-                      {rocQuantileRows.map((row) => {
+                      {sortBy(rocQuantileRows, rocSort, (row, column) => {
+                        const delta = row.net != null && row.gross != null ? row.net - row.gross : null;
+                        switch (column) {
+                          case 'label':
+                            return row.label;
+                          case 'gross':
+                            return row.gross;
+                          case 'net':
+                            return row.net;
+                          case 'delta':
+                            return delta;
+                          default:
+                            return null;
+                        }
+                      }).map((row) => {
                         const delta =
                           row.net != null && row.gross != null ? row.net - row.gross : null;
                         return (
@@ -744,33 +848,33 @@ export function PortfolioReturnsView({
               <table className="dense-table">
                 <thead>
                   <tr>
-                    <th>Cedent</th>
-                    <th>Layer</th>
-                    <th>Dir</th>
-                    <th className="num" title="Limit ($M)">
+                    <SortableTh column="cedent" sort={allocSort} onSort={onAllocSort}>Cedent</SortableTh>
+                    <SortableTh column="layer" sort={allocSort} onSort={onAllocSort}>Layer</SortableTh>
+                    <SortableTh column="dir" sort={allocSort} onSort={onAllocSort}>Dir</SortableTh>
+                    <SortableTh column="limit" sort={allocSort} onSort={onAllocSort} className="num" title="Limit ($M)">
                       Lim
-                    </th>
-                    <th className="num" title="Signed Premium (+ received / − hedge cost)">
+                    </SortableTh>
+                    <SortableTh column="prem" sort={allocSort} onSort={onAllocSort} className="num" title="Signed Premium (+ received / − hedge cost)">
                       Prem
-                    </th>
-                    <th className="num" title="Expected loss (+ assumed / − hedge recovery)">
+                    </SortableTh>
+                    <SortableTh column="el" sort={allocSort} onSort={onAllocSort} className="num" title="Expected loss (+ assumed / − hedge recovery)">
                       EL
-                    </th>
-                    <th className="num" title="Expected reinstatement premium">
+                    </SortableTh>
+                    <SortableTh column="rip" sort={allocSort} onSort={onAllocSort} className="num" title="Expected reinstatement premium">
                       RIP
-                    </th>
-                    <th className="num" title="Standalone 1-in-250 TVaR">
+                    </SortableTh>
+                    <SortableTh column="tvar" sort={allocSort} onSort={onAllocSort} className="num" title="Standalone 1-in-250 TVaR">
                       TVaR
-                    </th>
-                    <th className="num" title="Euler co-TVaR at 1-in-250 (negative = hedge tail relief)">
+                    </SortableTh>
+                    <SortableTh column="euler" sort={allocSort} onSort={onAllocSort} className="num" title="Euler co-TVaR at 1-in-250 (negative = hedge tail relief)">
                       Euler
-                    </th>
-                    <th className="num" title="Diversification credit / residual basis">
+                    </SortableTh>
+                    <SortableTh column="div" sort={allocSort} onSort={onAllocSort} className="num" title="Diversification credit / residual basis">
                       Div
-                    </th>
-                    <th className="num" title="Marginal return on capital (or hedge cost % of TVaR saved)">
+                    </SortableTh>
+                    <SortableTh column="mroc" sort={allocSort} onSort={onAllocSort} className="num" title="Marginal return on capital (or hedge cost % of TVaR saved)">
                       mROC
-                    </th>
+                    </SortableTh>
                   </tr>
                 </thead>
                 <tbody>
@@ -781,7 +885,34 @@ export function PortfolioReturnsView({
                       </td>
                     </tr>
                   )}
-                  {active.layerAllocations.map((row) => (
+                  {sortBy(active.layerAllocations, allocSort, (row, column) => {
+                    switch (column) {
+                      case 'cedent':
+                        return row.cedentName;
+                      case 'layer':
+                        return row.layerName;
+                      case 'dir':
+                        return row.isHedge ? 'Hedge' : 'Long';
+                      case 'limit':
+                        return row.limit;
+                      case 'prem':
+                        return row.premium;
+                      case 'el':
+                        return row.el;
+                      case 'rip':
+                        return row.expectedRip;
+                      case 'tvar':
+                        return row.standaloneTvar250;
+                      case 'euler':
+                        return row.eulerCotvar250;
+                      case 'div':
+                        return row.diversificationCreditPct;
+                      case 'mroc':
+                        return row.marginalRocPct;
+                      default:
+                        return null;
+                    }
+                  }).map((row) => (
                     <tr key={`${row.programmeId}-${row.layerId}`}>
                       <td>{row.cedentName}</td>
                       <td>{row.layerName}</td>

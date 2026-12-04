@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { api } from '../api/client';
+import { SortableTh } from '../components/SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export function SimSetCatalog() {
   const qc = useQueryClient();
@@ -12,6 +14,32 @@ export function SimSetCatalog() {
   const [rpCol, setRpCol] = useState('region_peril_key');
   const [numTrials, setNumTrials] = useState(10000);
   const [file, setFile] = useState<File | null>(null);
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column));
+  const simSets = sortBy(simSetsQ.data ?? [], sort, (s, column) => {
+    switch (column) {
+      case 'id':
+        return s.simSetId;
+      case 'name':
+        return s.name;
+      case 'kind':
+        return s.isIndustryCatalog ? 'INDUSTRY ($B)' : s.sourceFormat;
+      case 'catalogue':
+        return s.eventCatalogId;
+      case 'trials':
+        return s.numTrials;
+      case 'events':
+        return s.totalEvents;
+      case 'aal':
+        return s.expectedAnnualLoss;
+      case 'perils':
+        return s.regionPerils.join(', ');
+      case 'hash':
+        return `#${s.contentHash.slice(0, 8)}`;
+      default:
+        return null;
+    }
+  });
 
   const uploadMut = useMutation({
     mutationFn: () => {
@@ -58,19 +86,19 @@ export function SimSetCatalog() {
         <div className="table-wrap"><table>
           <thead>
             <tr>
-              <th>Sim Set ID</th>
-              <th>Name</th>
-              <th>Kind</th>
-              <th>Catalogue</th>
-              <th className="num">Trials</th>
-              <th className="num">Events</th>
-              <th className="num">AAL</th>
-              <th>Granular Region-Perils</th>
-              <th>Hash</th>
+              <SortableTh column="id" sort={sort} onSort={onSort}>Sim Set ID</SortableTh>
+              <SortableTh column="name" sort={sort} onSort={onSort}>Name</SortableTh>
+              <SortableTh column="kind" sort={sort} onSort={onSort}>Kind</SortableTh>
+              <SortableTh column="catalogue" sort={sort} onSort={onSort}>Catalogue</SortableTh>
+              <SortableTh column="trials" sort={sort} onSort={onSort} className="num">Trials</SortableTh>
+              <SortableTh column="events" sort={sort} onSort={onSort} className="num">Events</SortableTh>
+              <SortableTh column="aal" sort={sort} onSort={onSort} className="num">AAL</SortableTh>
+              <SortableTh column="perils" sort={sort} onSort={onSort}>Granular Region-Perils</SortableTh>
+              <SortableTh column="hash" sort={sort} onSort={onSort}>Hash</SortableTh>
             </tr>
           </thead>
           <tbody>
-            {simSetsQ.data?.map((s) => (
+            {simSets.map((s) => (
               <tr key={s.simSetId}>
                 <td style={{ fontFamily: 'var(--mono)', color: 'var(--teal)' }}>{s.simSetId}</td>
                 <td style={{ fontWeight: 600 }}>{s.name}</td>

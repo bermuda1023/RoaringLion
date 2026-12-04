@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PortfolioTimelineCompareView } from '../components/PortfolioTimelineCompare';
 import type {
@@ -272,7 +272,7 @@ describe('PortfolioReturnsView live rollup EPs, splits, hedge comparison, and Li
     expect(screen.getByText('Long')).toBeTruthy();
 
     // Switch to Without Hedges -> hides comparison table and hedge layer row, shows Gross TVaR ($91.37m)
-    fireEvent.click(screen.getByRole('button', { name: 'Without Hedges' }));
+    fireEvent.click(within(screen.getByRole('group', { name: 'Hedge view mode' })).getByRole('button', { name: 'Without Hedges' }));
     expect(screen.queryByTestId('hedge-comparison-table')).toBeNull();
     expect(screen.queryByText('ILW Market Protection')).toBeNull();
     expect(screen.getByText('$91.37m')).toBeTruthy();
@@ -282,7 +282,7 @@ describe('PortfolioReturnsView live rollup EPs, splits, hedge comparison, and Li
     expect(csvLink.getAttribute('href')).toContain('includeHedges=false');
 
     // Switch to With Hedges -> brings back Hedge layer row and Net TVaR ($75.71m)
-    fireEvent.click(screen.getByRole('button', { name: /With Hedges/ }));
+    fireEvent.click(within(screen.getByRole('group', { name: 'Hedge view mode' })).getByRole('button', { name: /With Hedges/ }));
     expect(screen.getByText('ILW Market Protection')).toBeTruthy();
     expect(screen.getAllByText('$75.71m').length).toBeGreaterThan(0);
     expect(csvLink.getAttribute('href')).toContain('includeHedges=true');

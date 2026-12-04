@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { SortableTh } from '../components/SortableTh';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 const CANONICAL_EDM_BY_PROGRAMME: Record<string, string> = {
   'prog-farmers-us-27': 'EDM_FARMERS_2027_Q1',
@@ -41,11 +43,63 @@ export function CatModelsAndOps({
   const [slipText, setSlipText] = useState(
     'Cedent: Beacon Property Mutual. Layer: 30m xs 85m Florida Windstorm Cat XL, 21.5% ROL, 72 hours clause.',
   );
+  const [jobSort, setJobSort] = useState<TableSort | null>(null);
+  const [eeSort, setEeSort] = useState<TableSort | null>(null);
+  const [invSort, setInvSort] = useState<TableSort | null>(null);
+  const onJobSort = (column: string) => setJobSort((current) => toggleSort(current, column));
+  const onEeSort = (column: string) => setEeSort((current) => toggleSort(current, column));
+  const onInvSort = (column: string) => setInvSort((current) => toggleSort(current, column));
 
   const jobsQ = useQuery({ queryKey: ['modelRuns'], queryFn: () => fetchJson<any[]>('/api/model-runs') });
   const eeQ = useQuery({ queryKey: ['eeProgs'], queryFn: () => fetchJson<any[]>('/api/integrations/exposure-eclipse/programmes') });
   const invQ = useQuery({ queryKey: ['investors'], queryFn: () => fetchJson<any[]>('/api/fund-ops/investors') });
   const marksQ = useQuery({ queryKey: ['marks'], queryFn: () => fetchJson<any[]>('/api/market-marks') });
+  const jobs = sortBy(jobsQ.data ?? [], jobSort, (j, column) => {
+    switch (column) {
+      case 'job':
+        return j.jobId;
+      case 'vendor':
+        return `${j.vendor} ${j.modelVersion}`;
+      case 'edm':
+        return j.edmDatabaseName;
+      case 'status':
+        return `${j.status} (${j.mode})`;
+      case 'simset':
+        return j.simSetId;
+      default:
+        return null;
+    }
+  });
+  const exposures = sortBy(eeQ.data ?? [], eeSort, (p, column) => {
+    switch (column) {
+      case 'cedent':
+        return p.cedentName;
+      case 'edm':
+        return p.edmDatabaseName;
+      case 'tiv':
+        return p.totalTivM;
+      case 'breakdown':
+        return Object.entries(p.granularTivM).map(([k, v]) => `${k}: ${fmtMoneyM(Number(v), 0)}`).join(' · ');
+      default:
+        return null;
+    }
+  });
+  const investors = sortBy(invQ.data ?? [], invSort, (inv, column) => {
+    switch (column) {
+      case 'series':
+        return inv.seriesId;
+      case 'investor':
+        return inv.investorName;
+      case 'class':
+        return inv.shareClass;
+      case 'nav':
+        return inv.navM;
+      case 'pocket':
+        return inv.trappedSidePocketM;
+      default:
+        return null;
+    }
+  });
 
   const resolvedEdmName = resolveEdmDatabaseName(selectedProgId, eeQ.data, jobsQ.data);
 
@@ -134,11 +188,11 @@ export function CatModelsAndOps({
           <div className="table-wrap"><table>
             <thead>
               <tr>
-                <th>Job ID</th>
-                <th>Vendor</th>
-                <th>EDM</th>
-                <th>Status</th>
-                <th>Output SimSet</th>
+                <SortableTh column="job" sort={jobSort} onSort={onJobSort}>Job ID</SortableTh>
+                <SortableTh column="vendor" sort={jobSort} onSort={onJobSort}>Vendor</SortableTh>
+                <SortableTh column="edm" sort={jobSort} onSort={onJobSort}>EDM</SortableTh>
+                <SortableTh column="status" sort={jobSort} onSort={onJobSort}>Status</SortableTh>
+                <SortableTh column="simset" sort={jobSort} onSort={onJobSort}>Output SimSet</SortableTh>
               </tr>
             </thead>
             <tbody>
@@ -149,7 +203,7 @@ export function CatModelsAndOps({
                   </td>
                 </tr>
               )}
-              {jobsQ.data?.map((j) => (
+              {jobs.map((j) => (
                 <tr key={j.jobId}>
                   <td style={{ fontFamily: 'var(--mono)' }}>{j.jobId}</td>
                   <td>{j.vendor} {j.modelVersion}</td>
@@ -169,14 +223,14 @@ export function CatModelsAndOps({
           <div className="table-wrap"><table>
             <thead>
               <tr>
-                <th>Cedent</th>
-                <th>EDM Database</th>
-                <th className="num">Total TIV ($M)</th>
-                <th>Granular TIV Breakdown</th>
+                <SortableTh column="cedent" sort={eeSort} onSort={onEeSort}>Cedent</SortableTh>
+                <SortableTh column="edm" sort={eeSort} onSort={onEeSort}>EDM Database</SortableTh>
+                <SortableTh column="tiv" sort={eeSort} onSort={onEeSort} className="num">Total TIV ($M)</SortableTh>
+                <SortableTh column="breakdown" sort={eeSort} onSort={onEeSort}>Granular TIV Breakdown</SortableTh>
               </tr>
             </thead>
             <tbody>
-              {eeQ.data?.map((p) => (
+              {exposures.map((p) => (
                 <tr key={p.programmeId}>
                   <td style={{ fontWeight: 600 }}>{p.cedentName}</td>
                   <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{p.edmDatabaseName}</td>
@@ -199,15 +253,15 @@ export function CatModelsAndOps({
           <div className="table-wrap"><table>
             <thead>
               <tr>
-                <th>Series</th>
-                <th>Investor</th>
-                <th>Class</th>
-                <th className="num">NAV ($M)</th>
-                <th className="num">Side Pocket</th>
+                <SortableTh column="series" sort={invSort} onSort={onInvSort}>Series</SortableTh>
+                <SortableTh column="investor" sort={invSort} onSort={onInvSort}>Investor</SortableTh>
+                <SortableTh column="class" sort={invSort} onSort={onInvSort}>Class</SortableTh>
+                <SortableTh column="nav" sort={invSort} onSort={onInvSort} className="num">NAV ($M)</SortableTh>
+                <SortableTh column="pocket" sort={invSort} onSort={onInvSort} className="num">Side Pocket</SortableTh>
               </tr>
             </thead>
             <tbody>
-              {invQ.data?.map((inv) => (
+              {investors.map((inv) => (
                 <tr key={inv.seriesId}>
                   <td style={{ fontFamily: 'var(--mono)' }}>{inv.seriesId}</td>
                   <td>{inv.investorName}</td>

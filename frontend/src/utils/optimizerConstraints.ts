@@ -15,6 +15,21 @@ export function isHedgeDirection(direction: string | undefined): boolean {
   return direction === 'EXTERNAL_RETRO' || direction === 'INTERNAL_CEDED';
 }
 
+/** Bound retro already on the book. The synthetic Florida ILW candidate is not one of these. */
+export function isInForceHedgeLayer(layer: {
+  layerKey: string;
+  direction: string;
+  status: string;
+  currentShare: number;
+}): boolean {
+  return (
+    layer.layerKey !== 'cand-retro-ilw-fl' &&
+    isHedgeDirection(layer.direction) &&
+    (layer.status === 'BOUND' || layer.status === 'BOUND_FOR_OPS') &&
+    layer.currentShare > 1e-9
+  );
+}
+
 /** Clamp a participation percentage strictly into [0, 100]. */
 export function clampSharePct(pct: number): number {
   if (!Number.isFinite(pct)) return 0;

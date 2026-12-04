@@ -159,6 +159,46 @@ describe('OptimizerCandidatesTable', () => {
     expect(props.onRetry).toHaveBeenCalled();
   });
 
+  it('shows an in-force hedge as bound and sorts the limit column', () => {
+    renderTable({
+      page: page({
+        inForceHedgeLayers: [
+          layer({
+            layerKey: 'hedge::l',
+            programmeId: 'hedge',
+            cedentName: 'In Force Retro',
+            layerName: 'US Wind UNL Retro — 30m xs 80m',
+            direction: 'EXTERNAL_RETRO',
+            status: 'BOUND',
+            currentShare: 1,
+            limit1xM: 30,
+            attachment1xM: 80,
+          }),
+        ],
+      }),
+    });
+    const hedge = rowOf('In Force Retro');
+    expect(within(hedge).getByText('BOUND')).toBeTruthy();
+    expect(within(hedge).queryByText('HEDGE CANDIDATE')).toBeNull();
+    const lock = within(hedge).getByRole('checkbox', { name: /Lock In Force Retro/ }) as HTMLInputElement;
+    expect(lock.checked).toBe(true);
+    expect(lock.disabled).toBe(true);
+    expect(screen.queryByRole('columnheader', { name: 'Max lim' })).toBeNull();
+    expect(within(hedge).getByText('$30m')).toBeTruthy();
+
+    const cedents = () =>
+      [...document.querySelectorAll('tbody tr .layer-name-text')].map((node) => node.textContent ?? '');
+    fireEvent.click(screen.getByRole('button', { name: 'Lim' }));
+    expect(cedents()).toEqual([
+      'Alpha Mutual · 1st Cat XL',
+      'Beta Declined Re · 1st Cat XL',
+      'ILW Market Hedge · 1st Cat XL',
+      'In Force Retro · US Wind UNL Retro',
+    ]);
+    fireEvent.click(screen.getByRole('button', { name: 'Lim' }));
+    expect(cedents()[0]).toBe('In Force Retro · US Wind UNL Retro');
+  });
+
   it('locks a layer at its current share and shows an API error', () => {
     const props = renderTable({ error: new Error('Backend unreachable') });
     expect(screen.getByText('Backend unreachable')).toBeTruthy();

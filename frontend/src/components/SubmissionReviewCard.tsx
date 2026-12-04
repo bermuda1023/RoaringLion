@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   intakeApi,
   type IntakeExtractedData,
@@ -34,6 +36,46 @@ export function SubmissionReviewCard({
   );
   const [busy, setBusy] = useState<'confirm' | 'discard' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [layerSort, setLayerSort] = useState<TableSort | null>(null);
+  const [lossSort, setLossSort] = useState<TableSort | null>(null);
+  const onLayerSort = (column: string) => setLayerSort((current) => toggleSort(current, column));
+  const onLossSort = (column: string) => setLossSort((current) => toggleSort(current, column));
+  const sortedLayers = sortBy(
+    extracted.layers.map((lyr, idx) => ({ lyr, idx })),
+    layerSort,
+    ({ lyr }, column) => {
+      switch (column) {
+        case 'code':
+          return lyr.layerCode;
+        case 'type':
+          return lyr.layerType;
+        case 'limit':
+          return lyr.limit;
+        case 'attachment':
+          return lyr.attachment;
+        case 'premium':
+          return lyr.depositPremium;
+        case 'line':
+          return Math.round(lyr.signedLine * 100);
+        default:
+          return null;
+      }
+    },
+  );
+  const sortedLosses = sortBy(extracted.lossHistory, lossSort, (row, column) => {
+    switch (column) {
+      case 'year':
+        return row.year;
+      case 'event':
+        return row.eventName;
+      case 'loss':
+        return row.groundUpLossM;
+      case 'peril':
+        return row.regionPerilKey;
+      default:
+        return null;
+    }
+  });
 
   useEffect(() => {
     setExtracted(draft.extracted);
@@ -280,16 +322,16 @@ export function SubmissionReviewCard({
             <table>
               <thead>
                 <tr>
-                  <th>Code</th>
-                  <th>Type</th>
-                  <th className="num">Limit ($M)</th>
-                  <th className="num">Attachment ($M)</th>
-                  <th className="num">Premium ($M)</th>
-                  <th className="num">Line (%)</th>
+                  <SortableTh column="code" sort={layerSort} onSort={onLayerSort}>Code</SortableTh>
+                  <SortableTh column="type" sort={layerSort} onSort={onLayerSort}>Type</SortableTh>
+                  <SortableTh column="limit" sort={layerSort} onSort={onLayerSort} className="num">Limit ($M)</SortableTh>
+                  <SortableTh column="attachment" sort={layerSort} onSort={onLayerSort} className="num">Attachment ($M)</SortableTh>
+                  <SortableTh column="premium" sort={layerSort} onSort={onLayerSort} className="num">Premium ($M)</SortableTh>
+                  <SortableTh column="line" sort={layerSort} onSort={onLayerSort} className="num">Line (%)</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {extracted.layers.map((lyr, idx) => (
+                {sortedLayers.map(({ lyr, idx }) => (
                   <tr key={`${lyr.layerCode}-${idx}`}>
                     <td>{lyr.layerCode}</td>
                     <td>{lyr.layerType}</td>
@@ -355,14 +397,14 @@ export function SubmissionReviewCard({
             <table>
               <thead>
                 <tr>
-                  <th>Year</th>
-                  <th>Event</th>
-                  <th className="num">Ground-Up Loss ($M)</th>
-                  <th>Region / Peril</th>
+                  <SortableTh column="year" sort={lossSort} onSort={onLossSort}>Year</SortableTh>
+                  <SortableTh column="event" sort={lossSort} onSort={onLossSort}>Event</SortableTh>
+                  <SortableTh column="loss" sort={lossSort} onSort={onLossSort} className="num">Ground-Up Loss ($M)</SortableTh>
+                  <SortableTh column="peril" sort={lossSort} onSort={onLossSort}>Region / Peril</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {extracted.lossHistory.map((row, idx) => (
+                {sortedLosses.map((row, idx) => (
                   <tr key={idx}>
                     <td>{row.year ?? '—'}</td>
                     <td>{row.eventName}</td>

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { SortableTh } from '../components/SortableTh';
 import {
   intakeApi,
   type ExposureTrendBasis,
@@ -11,6 +12,7 @@ import {
   type YearlyExposureFactor,
 } from '../api/intake';
 import { fmtMoneyM, fmtPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export interface BurnAndClaimsProgramme {
   programmeId: string;
@@ -158,6 +160,14 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [extractSort, setExtractSort] = useState<TableSort | null>(null);
+  const [exposureSort, setExposureSort] = useState<TableSort | null>(null);
+  const [burnSort, setBurnSort] = useState<TableSort | null>(null);
+  const [claimSort, setClaimSort] = useState<TableSort | null>(null);
+  const onExtractSort = (column: string) => setExtractSort((current) => toggleSort(current, column));
+  const onExposureSort = (column: string) => setExposureSort((current) => toggleSort(current, column));
+  const onBurnSort = (column: string) => setBurnSort((current) => toggleSort(current, column));
+  const onClaimSort = (column: string) => setClaimSort((current) => toggleSort(current, column));
 
   const defaultRp = programme.regionPerils[0] ?? 'US-FL-WS';
 
@@ -733,17 +743,37 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                   <table className="compact-table">
                     <thead>
                       <tr>
-                        <th>Date / Year</th>
-                        <th>Description</th>
-                        <th>PCS Event Match</th>
-                        <th>Peril / Cause</th>
-                        <th className="num">Reported Loss ($M)</th>
-                        <th className="num">Override Loss ($M)</th>
-                        <th>Source</th>
+                        <SortableTh column="date" sort={extractSort} onSort={onExtractSort}>Date / Year</SortableTh>
+                        <SortableTh column="description" sort={extractSort} onSort={onExtractSort}>Description</SortableTh>
+                        <SortableTh column="pcs" sort={extractSort} onSort={onExtractSort}>PCS Event Match</SortableTh>
+                        <SortableTh column="peril" sort={extractSort} onSort={onExtractSort}>Peril / Cause</SortableTh>
+                        <SortableTh column="reported" sort={extractSort} onSort={onExtractSort} className="num">Reported Loss ($M)</SortableTh>
+                        <SortableTh column="override" sort={extractSort} onSort={onExtractSort} className="num">Override Loss ($M)</SortableTh>
+                        <SortableTh column="source" sort={extractSort} onSort={onExtractSort}>Source</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      {extractedClaims.map((row, idx) => {
+                      {sortBy(extractedClaims.map((row, idx) => ({ row, idx })), extractSort, ({ row, idx }, column) => {
+                        const pcs = getActivePcsMatch(idx, row);
+                        switch (column) {
+                          case 'date':
+                            return row.occurrenceDate || row.year || null;
+                          case 'description':
+                            return row.description;
+                          case 'pcs':
+                            return pcs ? pcs.pcsSerial : 'Unmapped';
+                          case 'peril':
+                            return row.perilCause || row.regionPerilKey || null;
+                          case 'reported':
+                            return row.amountM;
+                          case 'override':
+                            return parseOverrideInput(overrideLosses[idx] ?? '');
+                          case 'source':
+                            return row.sourceFilename;
+                          default:
+                            return null;
+                        }
+                      }).map(({ row, idx }) => {
                         const pcs = getActivePcsMatch(idx, row);
                         const rawOverride = overrideLosses[idx] ?? '';
                         const parsedOverride = parseOverrideInput(rawOverride);
@@ -927,17 +957,37 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             <table className="compact-table">
               <thead>
                 <tr>
-                  <th>Year</th>
-                  <th className="num">Policy Count</th>
-                  <th className="num">Premium ($M)</th>
-                  <th className="num">TIV ($M)</th>
-                  <th className="num">Custom Factor</th>
-                  <th className="num">Derived Factor</th>
-                  <th />
+                  <SortableTh column="year" sort={exposureSort} onSort={onExposureSort}>Year</SortableTh>
+                  <SortableTh column="policies" sort={exposureSort} onSort={onExposureSort} className="num">Policy Count</SortableTh>
+                  <SortableTh column="premium" sort={exposureSort} onSort={onExposureSort} className="num">Premium ($M)</SortableTh>
+                  <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">TIV ($M)</SortableTh>
+                  <SortableTh column="custom" sort={exposureSort} onSort={onExposureSort} className="num">Custom Factor</SortableTh>
+                  <SortableTh column="derived" sort={exposureSort} onSort={onExposureSort} className="num">Derived Factor</SortableTh>
+                  <SortableTh column="remove" sort={exposureSort} onSort={onExposureSort}>{''}</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {exposureRows.map((row, idx) => {
+                {sortBy(exposureRows.map((row, idx) => ({ row, idx })), exposureSort, ({ row }, column) => {
+                  const factor = derivedFactors[row.year];
+                  switch (column) {
+                    case 'year':
+                      return row.year;
+                    case 'policies':
+                      return row.policyCount;
+                    case 'premium':
+                      return row.premiumM;
+                    case 'tiv':
+                      return row.tivM;
+                    case 'custom':
+                      return row.customFactor;
+                    case 'derived':
+                      return factor ?? 1;
+                    case 'remove':
+                      return null;
+                    default:
+                      return null;
+                  }
+                }).map(({ row, idx }) => {
                   const factor = derivedFactors[row.year];
                   return (
                     <tr key={`${row.year}-${idx}`}>
@@ -1139,17 +1189,36 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 <table className="compact-table">
                   <thead>
                     <tr>
-                      <th>Year</th>
-                      <th className="num">Events</th>
-                      <th className="num">Exp Factor</th>
-                      <th className="num">Raw GU ($M)</th>
-                      <th className="num">Trended GU ($M)</th>
-                      <th className="num">Ceded ($M)</th>
-                      <th className="num">Burn Rate</th>
+                      <SortableTh column="year" sort={burnSort} onSort={onBurnSort}>Year</SortableTh>
+                      <SortableTh column="events" sort={burnSort} onSort={onBurnSort} className="num">Events</SortableTh>
+                      <SortableTh column="factor" sort={burnSort} onSort={onBurnSort} className="num">Exp Factor</SortableTh>
+                      <SortableTh column="raw" sort={burnSort} onSort={onBurnSort} className="num">Raw GU ($M)</SortableTh>
+                      <SortableTh column="trended" sort={burnSort} onSort={onBurnSort} className="num">Trended GU ($M)</SortableTh>
+                      <SortableTh column="ceded" sort={burnSort} onSort={onBurnSort} className="num">Ceded ($M)</SortableTh>
+                      <SortableTh column="rate" sort={burnSort} onSort={onBurnSort} className="num">Burn Rate</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
-                    {bc.yearlyRows.map((yr: any) => (
+                    {sortBy(bc.yearlyRows as any[], burnSort, (yr: any, column) => {
+                      switch (column) {
+                        case 'year':
+                          return yr.year;
+                        case 'events':
+                          return yr.eventsCount;
+                        case 'factor':
+                          return Number(yr.exposureFactor ?? 1);
+                        case 'raw':
+                          return yr.rawGroundUp;
+                        case 'trended':
+                          return yr.trendedGroundUp;
+                        case 'ceded':
+                          return yr.cededLoss;
+                        case 'rate':
+                          return yr.burningCostRatePct;
+                        default:
+                          return null;
+                      }
+                    }).map((yr: any) => (
                       <tr key={yr.year}>
                         <td className="mono">{yr.year}</td>
                         <td className="num">{yr.eventsCount}</td>
@@ -1216,12 +1285,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           <table>
             <thead>
               <tr>
-                <th>Claim No</th>
-                <th>Event</th>
-                <th>Region-Peril</th>
-                <th>Version</th>
-                <th>Status</th>
-                <th className="num">Ground-Up ($M)</th>
+                <SortableTh column="claim" sort={claimSort} onSort={onClaimSort}>Claim No</SortableTh>
+                <SortableTh column="event" sort={claimSort} onSort={onClaimSort}>Event</SortableTh>
+                <SortableTh column="peril" sort={claimSort} onSort={onClaimSort}>Region-Peril</SortableTh>
+                <SortableTh column="version" sort={claimSort} onSort={onClaimSort}>Version</SortableTh>
+                <SortableTh column="status" sort={claimSort} onSort={onClaimSort}>Status</SortableTh>
+                <SortableTh column="loss" sort={claimSort} onSort={onClaimSort} className="num">Ground-Up ($M)</SortableTh>
               </tr>
             </thead>
             <tbody>
@@ -1232,7 +1301,24 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                   </td>
                 </tr>
               ) : (
-                claimsQ.data?.map((c) => (
+                sortBy(claimsQ.data ?? [], claimSort, (c, column) => {
+                  switch (column) {
+                    case 'claim':
+                      return c.claimNo;
+                    case 'event':
+                      return c.eventName;
+                    case 'peril':
+                      return c.regionPerilKey;
+                    case 'version':
+                      return c.currentVersion;
+                    case 'status':
+                      return c.latestStatus;
+                    case 'loss':
+                      return c.latestGroundUpLoss;
+                    default:
+                      return null;
+                  }
+                }).map((c) => (
                   <tr key={c.claimId}>
                     <td style={{ fontFamily: 'var(--mono)' }}>{c.claimNo}</td>
                     <td>{c.eventName}</td>

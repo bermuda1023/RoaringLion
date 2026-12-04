@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { fetchJson } from '../api/client';
+import { SortableTh } from './SortableTh';
 import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import {
   LAYER_COLUMN_BY_ID,
@@ -21,6 +22,7 @@ import {
   type LayerLossRatioInput,
 } from '../utils/layerRollup';
 import { composeLabel, nextLayerCode, nodeTerms } from '../utils/nodeLabels';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export interface ContractLayer {
   nodeId: string;
@@ -162,6 +164,8 @@ export function ContractLayersEditor({
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [newLayer, setNewLayer] = useState<NewLayerDraft | null>(null);
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
+  const [layerSort, setLayerSort] = useState<TableSort | null>(null);
+  const onLayerSort = (column: string) => setLayerSort((current) => toggleSort(current, column));
   const [colPrefs, setColPrefs] = useState<LayerColumnPrefs>(() => loadLayerColumnPrefs());
   const [dragColId, setDragColId] = useState<LayerColumnId | null>(null);
   const [dragOverColId, setDragOverColId] = useState<LayerColumnId | null>(null);
@@ -329,6 +333,36 @@ export function ContractLayersEditor({
   }
 
   const liveLayers = layers.map((layer) => ({ layer, live: live(layer) }));
+  const sortedLiveLayers = sortBy(liveLayers, layerSort, ({ layer, live: l }, column) => {
+    switch (column) {
+      case 'detail':
+        return Boolean(openRows[layer.nodeId]);
+      case 'layerCode':
+        return (draft[layer.nodeId]?.layerCode ?? layer.layerCode ?? '').trim();
+      case 'label':
+        return draft[layer.nodeId]?.label ?? layer.label;
+      case 'type':
+        return TYPE_SHORT[layer.nodeType] ?? layer.nodeType;
+      case 'xs':
+        return l.limit;
+      case 'price':
+        return l.premium;
+      case 'lines':
+        return l.written;
+      case 'rarc':
+        return l.rarcPct;
+      case 'lr':
+        return l.lossRatio;
+      case 'el':
+        return l.expectedLoss;
+      case 'ours':
+        return l.ourLimit;
+      case 'actions':
+        return null;
+      default:
+        return null;
+    }
+  });
   // Match backend selective rollup: when explicit Pricing Output links exist, only linked layers roll up.
   const hasLinkedLayers = liveLayers.some(({ layer }) => Boolean(layer.linkedPricingNodeId));
   const rollupLayers = hasLinkedLayers
@@ -583,7 +617,7 @@ export function ContractLayersEditor({
             </colgroup>
             <thead>
               <tr>
-                <th aria-label="Row detail" />
+                <SortableTh column="detail" sort={layerSort} onSort={onLayerSort}>{''}</SortableTh>
                 {colPrefs.order.map((colId, idx) => {
                   const def = LAYER_COLUMN_BY_ID[colId];
                   const isDragOver = dragOverColId === colId && dragColId !== colId;
@@ -594,6 +628,7 @@ export function ContractLayersEditor({
                       draggable
                       className={`${def.numeric ? 'num ' : ''}layer-col-th${isDragOver ? ' th-drag-over' : ''}`}
                       title={`${def.title} (drag to reorder, drag right edge to resize)`}
+                      aria-sort={layerSort?.column === colId ? (layerSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
                       onDragStart={(e) => {
                         setDragColId(colId);
                         e.dataTransfer.effectAllowed = 'move';
@@ -628,7 +663,22 @@ export function ContractLayersEditor({
                       }}
                     >
                       <div className="layer-th-inner">
-                        <span className="layer-th-label">{def.label}</span>
+                        <button
+                          type="button"
+                          className={`th-sort${def.numeric ? ' num' : ''}`}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onLayerSort(colId);
+                          }}
+                        >
+                          <span className="layer-th-label">{def.label}</span>
+                          {layerSort?.column === colId && (
+                            <span className="th-sort-mark" aria-hidden="true">
+                              {layerSort.dir === 'asc' ? '▲' : '▼'}
+                            </span>
+                          )}
+                        </button>
                         <span className="col-move-controls">
                           <button
                             type="button"
@@ -687,11 +737,11 @@ export function ContractLayersEditor({
                     </th>
                   );
                 })}
-                <th aria-label="Actions" />
+                <SortableTh column="actions" sort={layerSort} onSort={onLayerSort}>{''}</SortableTh>
               </tr>
             </thead>
             <tbody>
-              {liveLayers.map(({ layer, live: l }) => {
+              {sortedLiveLayers.map(({ layer, live: l }) => {
                 const open = Boolean(openRows[layer.nodeId]);
                 const fullLabel = l.terms ? composeLabel(text(layer, 'label'), l.terms) : layer.label;
                 const linkTitle = layer.linkedPricingLabel

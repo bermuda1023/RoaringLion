@@ -452,6 +452,7 @@ class OptimizerCandidatesPage(CamelModel):
     offset: int
     programme_ids: list[str]
     layers: list[OptimizerLayerCatalogItem]
+    in_force_hedge_layers: list[OptimizerLayerCatalogItem] = Field(default_factory=list)
     retro_candidate: OptimizerLayerCatalogItem | None = None
     universe_deployed_capital_m: float = 0.0
     universe_max_layer_limit_1x_m: float = 0.0

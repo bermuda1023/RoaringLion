@@ -35,6 +35,7 @@ import type {
   WindModelGrid,
 } from '../components/exposureMap/weatherTypes';
 import { HurricaneControls } from '../components/HurricaneControls';
+import { SortableTh } from '../components/SortableTh';
 import {
   HurricaneImpactPanel,
   type HurricaneImpactResponse,
@@ -53,6 +54,7 @@ import {
 import '../styles/exposure-eclipse.css';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 interface ExposureGeoRow extends ExposureMapPoint {
   buildingM: number;
@@ -763,6 +765,22 @@ export function ExposureEclipseWorkbench({
   const [stressStatusFilter, setStressStatusFilter] = useState<'ALL' | 'IMPACTED' | 'EXHAUSTED' | 'FILTERED_OUT' | 'NO_OVERLAP'>('ALL');
   const [stressStormId, setStressStormId] = useState<string>('AL092022');
   const [stressResult, setStressResult] = useState<PortfolioStressTestResponse | null>(null);
+  const [layerImpactSort, setLayerImpactSort] = useState<TableSort | null>(null);
+  const [stressProgSort, setStressProgSort] = useState<TableSort | null>(null);
+  const [stressCountySort, setStressCountySort] = useState<TableSort | null>(null);
+  const [stressStateSort, setStressStateSort] = useState<TableSort | null>(null);
+  const [stressGroupSort, setStressGroupSort] = useState<TableSort | null>(null);
+  const [pivotGeoSort, setPivotGeoSort] = useState<TableSort | null>(null);
+  const [pivotBucketSort, setPivotBucketSort] = useState<TableSort | null>(null);
+  const [ledgerSort, setLedgerSort] = useState<TableSort | null>(null);
+  const onLayerImpactSort = (column: string) => setLayerImpactSort((current) => toggleSort(current, column));
+  const onStressProgSort = (column: string) => setStressProgSort((current) => toggleSort(current, column));
+  const onStressCountySort = (column: string) => setStressCountySort((current) => toggleSort(current, column));
+  const onStressStateSort = (column: string) => setStressStateSort((current) => toggleSort(current, column));
+  const onStressGroupSort = (column: string) => setStressGroupSort((current) => toggleSort(current, column));
+  const onPivotGeoSort = (column: string) => setPivotGeoSort((current) => toggleSort(current, column));
+  const onPivotBucketSort = (column: string) => setPivotBucketSort((current) => toggleSort(current, column));
+  const onLedgerSort = (column: string) => setLedgerSort((current) => toggleSort(current, column));
 
   // Map toolbar controls (PerilVista feature set)
   const [activePerils, setActivePerils] = useState<string[]>([]);
@@ -3258,18 +3276,39 @@ export function ExposureEclipseWorkbench({
                         <table className="ee-table" data-testid="ee-layer-impact-table">
                           <thead>
                             <tr>
-                              <th>Layer</th>
-                              <th>Type</th>
-                              <th className="num">Attach</th>
-                              <th className="num">Limit</th>
-                              <th className="num">Line</th>
-                              <th className="num">Loss to Layer</th>
-                              <th className="num">Ceded</th>
-                              <th className="num">Status</th>
+                              <SortableTh column="layer" sort={layerImpactSort} onSort={onLayerImpactSort}>Layer</SortableTh>
+                              <SortableTh column="type" sort={layerImpactSort} onSort={onLayerImpactSort}>Type</SortableTh>
+                              <SortableTh column="attach" sort={layerImpactSort} onSort={onLayerImpactSort} className="num">Attach</SortableTh>
+                              <SortableTh column="limit" sort={layerImpactSort} onSort={onLayerImpactSort} className="num">Limit</SortableTh>
+                              <SortableTh column="line" sort={layerImpactSort} onSort={onLayerImpactSort} className="num">Line</SortableTh>
+                              <SortableTh column="loss" sort={layerImpactSort} onSort={onLayerImpactSort} className="num">Loss to Layer</SortableTh>
+                              <SortableTh column="ceded" sort={layerImpactSort} onSort={onLayerImpactSort} className="num">Ceded</SortableTh>
+                              <SortableTh column="status" sort={layerImpactSort} onSort={onLayerImpactSort} className="num">Status</SortableTh>
                             </tr>
                           </thead>
                           <tbody>
-                            {primaryScenario.layers.map((l, i) => (
+                            {sortBy(primaryScenario.layers, layerImpactSort, (l, column) => {
+                              switch (column) {
+                                case 'layer':
+                                  return l.name ?? l.layerCode;
+                                case 'type':
+                                  return l.layerType;
+                                case 'attach':
+                                  return l.deductibleM;
+                                case 'limit':
+                                  return l.limitM;
+                                case 'line':
+                                  return l.share;
+                                case 'loss':
+                                  return l.lossToLayerM;
+                                case 'ceded':
+                                  return l.cededLossM;
+                                case 'status':
+                                  return l.filteredOut ? 'Filtered Out' : l.exhausted ? 'Exhausted' : l.lossToLayerM > 0 ? 'Attached' : 'Clean';
+                                default:
+                                  return null;
+                              }
+                            }).map((l, i) => (
                               <tr
                                 key={l.layerId ?? i}
                                 style={l.filteredOut ? { opacity: 0.62, background: '#f8fafc' } : undefined}
@@ -3538,26 +3577,53 @@ export function ExposureEclipseWorkbench({
                           <table className="ee-table" data-testid="ee-stress-programmes-table">
                             <thead>
                               <tr>
-                                <th>Cedent / Programme</th>
-                                <th>Office</th>
-                                <th>Status</th>
-                                <th>Top County</th>
-                                <th className="num">Peak Wind</th>
-                                <th className="num">Exposed TIV</th>
-                                <th className="num">Ground-Up</th>
-                                <th className="num">Ceded (Ours)</th>
-                                <th className="num">Impact</th>
-                                <th />
+                                <SortableTh column="cedent" sort={stressProgSort} onSort={onStressProgSort}>Cedent / Programme</SortableTh>
+                                <SortableTh column="office" sort={stressProgSort} onSort={onStressProgSort}>Office</SortableTh>
+                                <SortableTh column="status" sort={stressProgSort} onSort={onStressProgSort}>Status</SortableTh>
+                                <SortableTh column="county" sort={stressProgSort} onSort={onStressProgSort}>Top County</SortableTh>
+                                <SortableTh column="wind" sort={stressProgSort} onSort={onStressProgSort} className="num">Peak Wind</SortableTh>
+                                <SortableTh column="tiv" sort={stressProgSort} onSort={onStressProgSort} className="num">Exposed TIV</SortableTh>
+                                <SortableTh column="gu" sort={stressProgSort} onSort={onStressProgSort} className="num">Ground-Up</SortableTh>
+                                <SortableTh column="ceded" sort={stressProgSort} onSort={onStressProgSort} className="num">Ceded (Ours)</SortableTh>
+                                <SortableTh column="impact" sort={stressProgSort} onSort={onStressProgSort} className="num">Impact</SortableTh>
+                                <SortableTh column="action" sort={stressProgSort} onSort={onStressProgSort}>{''}</SortableTh>
                               </tr>
                             </thead>
                             <tbody>
-                              {stressResult.programmes
-                                .filter((p) => {
+                              {sortBy(
+                                stressResult.programmes.filter((p) => {
                                   if (stressStatusFilter === 'ALL') return true;
                                   if (stressStatusFilter === 'IMPACTED') return p.impactStatus === 'ATTACHED' || p.impactStatus === 'EXHAUSTED';
                                   return p.impactStatus === stressStatusFilter;
-                                })
-                                .map((p) => (
+                                }),
+                                stressProgSort,
+                                (p, column) => {
+                                  switch (column) {
+                                    case 'cedent':
+                                      return `${p.cedentName} ${p.programmeName}`;
+                                    case 'office':
+                                      return p.office;
+                                    case 'status':
+                                      return p.status;
+                                    case 'county':
+                                      return p.topCounty;
+                                    case 'wind':
+                                      return p.peakWindMph > 0 ? p.peakWindMph : null;
+                                    case 'tiv':
+                                      return p.exposedTivM;
+                                    case 'gu':
+                                      return p.groundUpLossM;
+                                    case 'ceded':
+                                      return p.cededLossM;
+                                    case 'impact':
+                                      return p.impactStatus.replace('_', ' ');
+                                    case 'action':
+                                      return onOpenStructure ? 'Deal Studio' : 'Deal';
+                                    default:
+                                      return null;
+                                  }
+                                },
+                              ).map((p) => (
                                   <tr key={p.programmeId} style={p.impactStatus === 'FILTERED_OUT' || p.impactStatus === 'NO_OVERLAP' ? { opacity: 0.65 } : undefined}>
                                     <td>
                                       <div style={{ fontWeight: 600 }}>{p.cedentName}</div>
@@ -3623,18 +3689,39 @@ export function ExposureEclipseWorkbench({
                           <table className="ee-table" data-testid="ee-stress-counties-table">
                             <thead>
                               <tr>
-                                <th>County / Geography</th>
-                                <th>State</th>
-                                <th className="num">Peak Wind</th>
-                                <th className="num">Exposed TIV</th>
-                                <th className="num">Ground-Up Loss</th>
-                                <th className="num">Attributed Ceded</th>
-                                <th className="num">Share of Loss</th>
-                                <th className="num">Programmes</th>
+                                <SortableTh column="county" sort={stressCountySort} onSort={onStressCountySort}>County / Geography</SortableTh>
+                                <SortableTh column="state" sort={stressCountySort} onSort={onStressCountySort}>State</SortableTh>
+                                <SortableTh column="wind" sort={stressCountySort} onSort={onStressCountySort} className="num">Peak Wind</SortableTh>
+                                <SortableTh column="tiv" sort={stressCountySort} onSort={onStressCountySort} className="num">Exposed TIV</SortableTh>
+                                <SortableTh column="gu" sort={stressCountySort} onSort={onStressCountySort} className="num">Ground-Up Loss</SortableTh>
+                                <SortableTh column="ceded" sort={stressCountySort} onSort={onStressCountySort} className="num">Attributed Ceded</SortableTh>
+                                <SortableTh column="share" sort={stressCountySort} onSort={onStressCountySort} className="num">Share of Loss</SortableTh>
+                                <SortableTh column="programmes" sort={stressCountySort} onSort={onStressCountySort} className="num">Programmes</SortableTh>
                               </tr>
                             </thead>
                             <tbody>
-                              {stressResult.byCounty.map((c) => (
+                              {sortBy(stressResult.byCounty, stressCountySort, (c, column) => {
+                                switch (column) {
+                                  case 'county':
+                                    return c.name;
+                                  case 'state':
+                                    return c.state;
+                                  case 'wind':
+                                    return c.peakWindMph > 0 ? c.peakWindMph : null;
+                                  case 'tiv':
+                                    return c.exposedTivM;
+                                  case 'gu':
+                                    return c.groundUpLossM;
+                                  case 'ceded':
+                                    return c.attributedCededLossM;
+                                  case 'share':
+                                    return c.shareOfLossPct;
+                                  case 'programmes':
+                                    return c.programmeCount;
+                                  default:
+                                    return null;
+                                }
+                              }).map((c) => (
                                 <tr key={c.geographyId}>
                                   <td style={{ fontWeight: 600 }}>{c.name}</td>
                                   <td>{c.state}</td>
@@ -3655,18 +3742,39 @@ export function ExposureEclipseWorkbench({
                           <table className="ee-table" data-testid="ee-stress-states-table">
                             <thead>
                               <tr>
-                                <th>State / Region</th>
-                                <th className="num">Peak Wind</th>
-                                <th className="num">Counties</th>
-                                <th className="num">Programmes</th>
-                                <th className="num">Exposed TIV</th>
-                                <th className="num">Ground-Up Loss</th>
-                                <th className="num">Attributed Ceded</th>
-                                <th className="num">Share of Loss</th>
+                                <SortableTh column="state" sort={stressStateSort} onSort={onStressStateSort}>State / Region</SortableTh>
+                                <SortableTh column="wind" sort={stressStateSort} onSort={onStressStateSort} className="num">Peak Wind</SortableTh>
+                                <SortableTh column="counties" sort={stressStateSort} onSort={onStressStateSort} className="num">Counties</SortableTh>
+                                <SortableTh column="programmes" sort={stressStateSort} onSort={onStressStateSort} className="num">Programmes</SortableTh>
+                                <SortableTh column="tiv" sort={stressStateSort} onSort={onStressStateSort} className="num">Exposed TIV</SortableTh>
+                                <SortableTh column="gu" sort={stressStateSort} onSort={onStressStateSort} className="num">Ground-Up Loss</SortableTh>
+                                <SortableTh column="ceded" sort={stressStateSort} onSort={onStressStateSort} className="num">Attributed Ceded</SortableTh>
+                                <SortableTh column="share" sort={stressStateSort} onSort={onStressStateSort} className="num">Share of Loss</SortableTh>
                               </tr>
                             </thead>
                             <tbody>
-                              {stressResult.byState.map((s) => (
+                              {sortBy(stressResult.byState, stressStateSort, (s, column) => {
+                                switch (column) {
+                                  case 'state':
+                                    return `${s.state} (${s.region})`;
+                                  case 'wind':
+                                    return s.peakWindMph > 0 ? s.peakWindMph : null;
+                                  case 'counties':
+                                    return s.countyCount;
+                                  case 'programmes':
+                                    return s.programmeCount;
+                                  case 'tiv':
+                                    return s.exposedTivM;
+                                  case 'gu':
+                                    return s.groundUpLossM;
+                                  case 'ceded':
+                                    return s.attributedCededLossM;
+                                  case 'share':
+                                    return s.shareOfLossPct;
+                                  default:
+                                    return null;
+                                }
+                              }).map((s) => (
                                 <tr key={s.state}>
                                   <td style={{ fontWeight: 700 }}>{s.state} <span style={{ fontWeight: 400, color: 'var(--ee-ink-500)', fontSize: 11 }}>({s.region})</span></td>
                                   <td className="num">{s.peakWindMph > 0 ? `${s.peakWindMph.toFixed(1)} mph` : '—'}</td>
@@ -3687,24 +3795,50 @@ export function ExposureEclipseWorkbench({
                           <table className="ee-table" data-testid={`ee-stress-${stressSlice}-table`}>
                             <thead>
                               <tr>
-                                <th>{stressSlice === 'cedents' ? 'Cedent' : stressSlice === 'offices' ? 'Office' : stressSlice === 'statuses' ? 'Status' : 'Structure'}</th>
-                                <th className="num">Programmes</th>
-                                <th className="num">Impacted</th>
-                                <th className="num">Exposed TIV</th>
-                                <th className="num">Ground-Up Loss</th>
-                                <th className="num">Gross Assumed</th>
-                                <th className="num">Retro Recovery</th>
-                                <th className="num">Net Book Loss</th>
+                                <SortableTh column="key" sort={stressGroupSort} onSort={onStressGroupSort}>
+                                  {stressSlice === 'cedents' ? 'Cedent' : stressSlice === 'offices' ? 'Office' : stressSlice === 'statuses' ? 'Status' : 'Structure'}
+                                </SortableTh>
+                                <SortableTh column="programmes" sort={stressGroupSort} onSort={onStressGroupSort} className="num">Programmes</SortableTh>
+                                <SortableTh column="impacted" sort={stressGroupSort} onSort={onStressGroupSort} className="num">Impacted</SortableTh>
+                                <SortableTh column="tiv" sort={stressGroupSort} onSort={onStressGroupSort} className="num">Exposed TIV</SortableTh>
+                                <SortableTh column="gu" sort={stressGroupSort} onSort={onStressGroupSort} className="num">Ground-Up Loss</SortableTh>
+                                <SortableTh column="gross" sort={stressGroupSort} onSort={onStressGroupSort} className="num">Gross Assumed</SortableTh>
+                                <SortableTh column="retro" sort={stressGroupSort} onSort={onStressGroupSort} className="num">Retro Recovery</SortableTh>
+                                <SortableTh column="net" sort={stressGroupSort} onSort={onStressGroupSort} className="num">Net Book Loss</SortableTh>
                               </tr>
                             </thead>
                             <tbody>
-                              {(stressSlice === 'cedents'
-                                ? stressResult.byCedent
-                                : stressSlice === 'offices'
-                                  ? stressResult.byOffice
-                                  : stressSlice === 'statuses'
-                                    ? stressResult.byStatus
-                                    : stressResult.byStructure
+                              {sortBy(
+                                stressSlice === 'cedents'
+                                  ? stressResult.byCedent
+                                  : stressSlice === 'offices'
+                                    ? stressResult.byOffice
+                                    : stressSlice === 'statuses'
+                                      ? stressResult.byStatus
+                                      : stressResult.byStructure,
+                                stressGroupSort,
+                                (row, column) => {
+                                  switch (column) {
+                                    case 'key':
+                                      return row.key;
+                                    case 'programmes':
+                                      return row.programmeCount;
+                                    case 'impacted':
+                                      return row.impactedCount;
+                                    case 'tiv':
+                                      return row.exposedTivM;
+                                    case 'gu':
+                                      return row.groundUpLossM;
+                                    case 'gross':
+                                      return row.grossCededLossM;
+                                    case 'retro':
+                                      return row.retroRecoveryM;
+                                    case 'net':
+                                      return row.netBookLossM;
+                                    default:
+                                      return null;
+                                  }
+                                },
                               ).map((row) => (
                                 <tr key={row.key}>
                                   <td style={{ fontWeight: 600 }}>{row.key}</td>
@@ -3761,16 +3895,33 @@ export function ExposureEclipseWorkbench({
                       <table className="ee-table">
                         <thead>
                           <tr>
-                            <th>Geography</th>
-                            <th>Region</th>
-                            <th>Perils</th>
-                            <th className="num">TIV ($M)</th>
-                            <th className="num">Locations</th>
-                            <th className="num">Client Mkt Share</th>
+                            <SortableTh column="geo" sort={pivotGeoSort} onSort={onPivotGeoSort}>Geography</SortableTh>
+                            <SortableTh column="region" sort={pivotGeoSort} onSort={onPivotGeoSort}>Region</SortableTh>
+                            <SortableTh column="perils" sort={pivotGeoSort} onSort={onPivotGeoSort}>Perils</SortableTh>
+                            <SortableTh column="tiv" sort={pivotGeoSort} onSort={onPivotGeoSort} className="num">TIV ($M)</SortableTh>
+                            <SortableTh column="locations" sort={pivotGeoSort} onSort={onPivotGeoSort} className="num">Locations</SortableTh>
+                            <SortableTh column="share" sort={pivotGeoSort} onSort={onPivotGeoSort} className="num">Client Mkt Share</SortableTh>
                           </tr>
                         </thead>
                         <tbody>
-                          {mapPoints.slice(0, 50).map((p) => (
+                          {sortBy(mapPoints.slice(0, 50), pivotGeoSort, (p, column) => {
+                            switch (column) {
+                              case 'geo':
+                                return p.name;
+                              case 'region':
+                                return p.region;
+                              case 'perils':
+                                return (p.perils ?? (p.peril ? [p.peril] : [])).join(', ');
+                              case 'tiv':
+                                return p.tivM;
+                              case 'locations':
+                                return p.locationCount ?? 0;
+                              case 'share':
+                                return p.clientMarketSharePct;
+                              default:
+                                return null;
+                            }
+                          }).map((p) => (
                             <tr
                               key={p.geographyId}
                               style={{ cursor: 'pointer' }}
@@ -3795,10 +3946,10 @@ export function ExposureEclipseWorkbench({
                       <table className="ee-table" data-testid="ee-visual-pivot-table">
                         <thead>
                           <tr>
-                            <th>Bucket</th>
-                            <th style={{ width: '40%' }}>Visual Share</th>
-                            <th className="num">TIV ($M)</th>
-                            <th className="num">%</th>
+                            <SortableTh column="bucket" sort={pivotBucketSort} onSort={onPivotBucketSort}>Bucket</SortableTh>
+                            <SortableTh column="visual" sort={pivotBucketSort} onSort={onPivotBucketSort}>Visual Share</SortableTh>
+                            <SortableTh column="tiv" sort={pivotBucketSort} onSort={onPivotBucketSort} className="num">TIV ($M)</SortableTh>
+                            <SortableTh column="pct" sort={pivotBucketSort} onSort={onPivotBucketSort} className="num">%</SortableTh>
                           </tr>
                         </thead>
                         <tbody>
@@ -3818,7 +3969,20 @@ export function ExposureEclipseWorkbench({
                             );
                             const sumVal = entries.reduce((acc, [, v]) => acc + v, 0) || 1;
                             const maxVal = Math.max(1e-6, ...entries.map(([, v]) => v));
-                            return entries.map(([k, v]) => {
+                            return sortBy(entries, pivotBucketSort, ([k, v], column) => {
+                              switch (column) {
+                                case 'bucket':
+                                  return k;
+                                case 'visual':
+                                  return v;
+                                case 'tiv':
+                                  return v;
+                                case 'pct':
+                                  return (v / sumVal) * 100;
+                                default:
+                                  return null;
+                              }
+                            }).map(([k, v]) => {
                               const pct = (v / sumVal) * 100;
                               const isFilterable =
                                 subView === 'portfolio' &&
@@ -3860,19 +4024,42 @@ export function ExposureEclipseWorkbench({
                   <table className="ee-table">
                     <thead>
                       <tr>
-                        <th>Cedent</th>
-                        <th>Programme</th>
-                        <th>Status</th>
-                        <th>Office</th>
-                        <th>EDM Database</th>
-                        <th className="num">Total TIV ($M)</th>
-                        <th className="num">Limit</th>
-                        <th className="num">Signed</th>
-                        <th />
+                        <SortableTh column="cedent" sort={ledgerSort} onSort={onLedgerSort}>Cedent</SortableTh>
+                        <SortableTh column="programme" sort={ledgerSort} onSort={onLedgerSort}>Programme</SortableTh>
+                        <SortableTh column="status" sort={ledgerSort} onSort={onLedgerSort}>Status</SortableTh>
+                        <SortableTh column="office" sort={ledgerSort} onSort={onLedgerSort}>Office</SortableTh>
+                        <SortableTh column="edm" sort={ledgerSort} onSort={onLedgerSort}>EDM Database</SortableTh>
+                        <SortableTh column="tiv" sort={ledgerSort} onSort={onLedgerSort} className="num">Total TIV ($M)</SortableTh>
+                        <SortableTh column="limit" sort={ledgerSort} onSort={onLedgerSort} className="num">Limit</SortableTh>
+                        <SortableTh column="signed" sort={ledgerSort} onSort={onLedgerSort} className="num">Signed</SortableTh>
+                        <SortableTh column="action" sort={ledgerSort} onSort={onLedgerSort}>{''}</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      {portfolioQ.data.clients.map((c) => (
+                      {sortBy(portfolioQ.data.clients, ledgerSort, (c, column) => {
+                        switch (column) {
+                          case 'cedent':
+                            return c.cedentName;
+                          case 'programme':
+                            return c.programmeName;
+                          case 'status':
+                            return c.status;
+                          case 'office':
+                            return c.office;
+                          case 'edm':
+                            return c.edmDatabaseName;
+                          case 'tiv':
+                            return c.totalTivM;
+                          case 'limit':
+                            return c.limitM;
+                          case 'signed':
+                            return c.signedLine;
+                          case 'action':
+                            return onOpenStructure ? 'Open Deal Structure' : 'Open Deal';
+                          default:
+                            return null;
+                        }
+                      }).map((c) => (
                         <tr key={c.programmeId}>
                           <td style={{ fontWeight: 600 }}>{c.cedentName}</td>
                           <td>{c.programmeName}</td>

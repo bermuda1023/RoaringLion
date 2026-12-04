@@ -10,7 +10,9 @@ import type {
   PortfolioSliceSpec,
   ViewOfRisk,
 } from '../types/contracts';
+import { SortableTh } from './SortableTh';
 import { fmtMoneyM, fmtPct, fmtPts } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { type CompareCurveMode, PortfolioCompareEpChart } from './PortfolioEpChart';
 
 type SplitDeltaDim = 'REGION' | 'PERIL' | 'REGION_PERIL';
@@ -301,6 +303,12 @@ export function PortfolioTimelineCompareView({
   );
   const [curveMode, setCurveMode] = useState<CompareCurveMode>('oep_aep');
   const [splitDim, setSplitDim] = useState<SplitDeltaDim>('REGION');
+  const [kpiSort, setKpiSort] = useState<TableSort | null>(null);
+  const [epSort, setEpSort] = useState<TableSort | null>(null);
+  const [splitSort, setSplitSort] = useState<TableSort | null>(null);
+  const onKpiSort = (column: string) => setKpiSort((current) => toggleSort(current, column));
+  const onEpSort = (column: string) => setEpSort((current) => toggleSort(current, column));
+  const onSplitSort = (column: string) => setSplitSort((current) => toggleSort(current, column));
 
   const countA = useMemo(() => countMatchingContracts(sliceA, options.contracts), [sliceA, options.contracts]);
   const countB = useMemo(() => countMatchingContracts(sliceB, options.contracts), [sliceB, options.contracts]);
@@ -353,6 +361,9 @@ export function PortfolioTimelineCompareView({
         a: `${result.programmeCountA} / ${d.layerCountA}`,
         b: `${result.programmeCountB} / ${d.layerCountB}`,
         delta: `${result.programmeCountA - result.programmeCountB >= 0 ? '+' : ''}${result.programmeCountA - result.programmeCountB} progs`,
+        aNum: result.programmeCountA,
+        bNum: result.programmeCountB,
+        dNum: result.programmeCountA - result.programmeCountB,
         good: null as boolean | null,
       },
       {
@@ -360,6 +371,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(a.netPremium ?? a.grossPremium, 2),
         b: fmtMoneyM(b.netPremium ?? b.grossPremium, 2),
         delta: fmtMoneyM(d.deltaNetPremiumM, 2, { signed: true }),
+        aNum: a.netPremium ?? a.grossPremium,
+        bNum: b.netPremium ?? b.grossPremium,
+        dNum: d.deltaNetPremiumM,
         good: d.deltaNetPremiumM >= 0,
       },
       {
@@ -367,6 +381,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(a.expectedLoss, 2),
         b: fmtMoneyM(b.expectedLoss, 2),
         delta: fmtMoneyM(d.deltaExpectedLossM, 2, { signed: true }),
+        aNum: a.expectedLoss,
+        bNum: b.expectedLoss,
+        dNum: d.deltaExpectedLossM,
         good: d.deltaExpectedLossM <= 0,
       },
       {
@@ -374,6 +391,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(a.expectedProfit, 2),
         b: fmtMoneyM(b.expectedProfit, 2),
         delta: fmtMoneyM(d.deltaExpectedProfitM, 2, { signed: true }),
+        aNum: a.expectedProfit,
+        bNum: b.expectedProfit,
+        dNum: d.deltaExpectedProfitM,
         good: d.deltaExpectedProfitM >= 0,
       },
       {
@@ -381,6 +401,9 @@ export function PortfolioTimelineCompareView({
         a: fmtPct(a.meanRocPct, 2),
         b: fmtPct(b.meanRocPct, 2),
         delta: fmtPts(d.deltaMeanRocPct, 2),
+        aNum: a.meanRocPct,
+        bNum: b.meanRocPct,
+        dNum: d.deltaMeanRocPct,
         good: d.deltaMeanRocPct >= 0,
       },
       {
@@ -388,6 +411,9 @@ export function PortfolioTimelineCompareView({
         a: fmtPct(a.returnOnTvarPct ?? 0, 2),
         b: fmtPct(b.returnOnTvarPct ?? 0, 2),
         delta: fmtPts(d.deltaReturnOnTvarPct, 2),
+        aNum: a.returnOnTvarPct ?? 0,
+        bNum: b.returnOnTvarPct ?? 0,
+        dNum: d.deltaReturnOnTvarPct,
         good: d.deltaReturnOnTvarPct >= 0,
       },
       {
@@ -395,6 +421,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(ep100?.oepA ?? 0, 2),
         b: fmtMoneyM(ep100?.oepB ?? 0, 2),
         delta: fmtMoneyM(d.deltaOep100M, 2, { signed: true }),
+        aNum: ep100?.oepA ?? 0,
+        bNum: ep100?.oepB ?? 0,
+        dNum: d.deltaOep100M,
         good: d.deltaOep100M <= 0,
       },
       {
@@ -402,6 +431,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(ep100?.aepA ?? 0, 2),
         b: fmtMoneyM(ep100?.aepB ?? 0, 2),
         delta: fmtMoneyM(d.deltaAep100M, 2, { signed: true }),
+        aNum: ep100?.aepA ?? 0,
+        bNum: ep100?.aepB ?? 0,
+        dNum: d.deltaAep100M,
         good: d.deltaAep100M <= 0,
       },
       {
@@ -409,6 +441,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(ep250?.oepA ?? 0, 2),
         b: fmtMoneyM(ep250?.oepB ?? 0, 2),
         delta: fmtMoneyM(d.deltaOep250M, 2, { signed: true }),
+        aNum: ep250?.oepA ?? 0,
+        bNum: ep250?.oepB ?? 0,
+        dNum: d.deltaOep250M,
         good: d.deltaOep250M <= 0,
       },
       {
@@ -416,6 +451,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(a.portfolioVar250, 2),
         b: fmtMoneyM(b.portfolioVar250, 2),
         delta: fmtMoneyM(d.deltaVar250M, 2, { signed: true }),
+        aNum: a.portfolioVar250,
+        bNum: b.portfolioVar250,
+        dNum: d.deltaVar250M,
         good: d.deltaVar250M <= 0,
       },
       {
@@ -423,6 +461,9 @@ export function PortfolioTimelineCompareView({
         a: fmtMoneyM(a.portfolioTvar250, 2),
         b: fmtMoneyM(b.portfolioTvar250, 2),
         delta: fmtMoneyM(d.deltaTvar250M, 2, { signed: true }),
+        aNum: a.portfolioTvar250,
+        bNum: b.portfolioTvar250,
+        dNum: d.deltaTvar250M,
         good: d.deltaTvar250M <= 0,
       },
     ];
@@ -527,18 +568,31 @@ export function PortfolioTimelineCompareView({
               <table className="dense-table">
                 <thead>
                   <tr>
-                    <th>Portfolio Metric</th>
-                    <th className="num" style={{ color: 'var(--accent-soft)' }}>
-                      A · {result.portfolioA.portfolioName}
-                    </th>
-                    <th className="num" style={{ color: 'var(--info-soft)' }}>
-                      B · {result.portfolioB.portfolioName}
-                    </th>
-                    <th className="num">Δ (A − B)</th>
+                    <SortableTh column="metric" sort={kpiSort} onSort={onKpiSort}>Portfolio Metric</SortableTh>
+                    <SortableTh column="a" sort={kpiSort} onSort={onKpiSort} className="num">
+                      <span style={{ color: 'var(--accent-soft)' }}>A · {result.portfolioA.portfolioName}</span>
+                    </SortableTh>
+                    <SortableTh column="b" sort={kpiSort} onSort={onKpiSort} className="num">
+                      <span style={{ color: 'var(--info-soft)' }}>B · {result.portfolioB.portfolioName}</span>
+                    </SortableTh>
+                    <SortableTh column="delta" sort={kpiSort} onSort={onKpiSort} className="num">Δ (A − B)</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {kpiRows.map((row) => (
+                  {sortBy(kpiRows, kpiSort, (row, column) => {
+                    switch (column) {
+                      case 'metric':
+                        return row.label;
+                      case 'a':
+                        return row.aNum;
+                      case 'b':
+                        return row.bNum;
+                      case 'delta':
+                        return row.dNum;
+                      default:
+                        return null;
+                    }
+                  }).map((row) => (
                     <tr key={row.label}>
                       <td style={{ fontWeight: row.label.includes('TVaR') || row.label === 'Expected Net Profit' ? 600 : 400 }}>
                         {row.label}
@@ -603,20 +657,45 @@ export function PortfolioTimelineCompareView({
               <table className="dense-table">
                 <thead>
                   <tr>
-                    <th>Return Period</th>
-                    <th className="num">OEP A</th>
-                    <th className="num">OEP B</th>
-                    <th className="num">OEP Δ</th>
-                    <th className="num">AEP A</th>
-                    <th className="num">AEP B</th>
-                    <th className="num">AEP Δ</th>
-                    <th className="num">TVaR A</th>
-                    <th className="num">TVaR B</th>
-                    <th className="num">TVaR Δ</th>
+                    <SortableTh column="rp" sort={epSort} onSort={onEpSort}>Return Period</SortableTh>
+                    <SortableTh column="oepA" sort={epSort} onSort={onEpSort} className="num">OEP A</SortableTh>
+                    <SortableTh column="oepB" sort={epSort} onSort={onEpSort} className="num">OEP B</SortableTh>
+                    <SortableTh column="oepD" sort={epSort} onSort={onEpSort} className="num">OEP Δ</SortableTh>
+                    <SortableTh column="aepA" sort={epSort} onSort={onEpSort} className="num">AEP A</SortableTh>
+                    <SortableTh column="aepB" sort={epSort} onSort={onEpSort} className="num">AEP B</SortableTh>
+                    <SortableTh column="aepD" sort={epSort} onSort={onEpSort} className="num">AEP Δ</SortableTh>
+                    <SortableTh column="tvarA" sort={epSort} onSort={onEpSort} className="num">TVaR A</SortableTh>
+                    <SortableTh column="tvarB" sort={epSort} onSort={onEpSort} className="num">TVaR B</SortableTh>
+                    <SortableTh column="tvarD" sort={epSort} onSort={onEpSort} className="num">TVaR Δ</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {result.epDeltas.map((pt) => (
+                  {sortBy(result.epDeltas, epSort, (pt, column) => {
+                    switch (column) {
+                      case 'rp':
+                        return pt.returnPeriod;
+                      case 'oepA':
+                        return pt.oepA;
+                      case 'oepB':
+                        return pt.oepB;
+                      case 'oepD':
+                        return pt.deltaOep;
+                      case 'aepA':
+                        return pt.aepA;
+                      case 'aepB':
+                        return pt.aepB;
+                      case 'aepD':
+                        return pt.deltaAep;
+                      case 'tvarA':
+                        return pt.aepTvarA;
+                      case 'tvarB':
+                        return pt.aepTvarB;
+                      case 'tvarD':
+                        return pt.deltaAepTvar;
+                      default:
+                        return null;
+                    }
+                  }).map((pt) => (
                     <tr key={pt.returnPeriod}>
                       <td style={{ fontWeight: pt.returnPeriod === 100 || pt.returnPeriod === 250 ? 600 : 400 }}>
                         1-in-{Math.round(pt.returnPeriod)}
@@ -679,21 +758,50 @@ export function PortfolioTimelineCompareView({
               <table className="dense-table">
                 <thead>
                   <tr>
-                    <th>{splitDim === 'REGION' ? 'Region' : splitDim === 'PERIL' ? 'Peril' : 'Region-Peril'}</th>
-                    <th className="num">AAL A</th>
-                    <th className="num">AAL B</th>
-                    <th className="num">AAL Δ</th>
-                    <th className="num">1-in-100 OEP Δ</th>
-                    <th className="num">1-in-100 AEP Δ</th>
-                    <th className="num">1-in-250 AEP A</th>
-                    <th className="num">1-in-250 AEP B</th>
-                    <th className="num">1-in-250 TVaR A</th>
-                    <th className="num">1-in-250 TVaR B</th>
-                    <th className="num">TVaR 250 Δ</th>
+                    <SortableTh column="label" sort={splitSort} onSort={onSplitSort}>
+                      {splitDim === 'REGION' ? 'Region' : splitDim === 'PERIL' ? 'Peril' : 'Region-Peril'}
+                    </SortableTh>
+                    <SortableTh column="aalA" sort={splitSort} onSort={onSplitSort} className="num">AAL A</SortableTh>
+                    <SortableTh column="aalB" sort={splitSort} onSort={onSplitSort} className="num">AAL B</SortableTh>
+                    <SortableTh column="aalD" sort={splitSort} onSort={onSplitSort} className="num">AAL Δ</SortableTh>
+                    <SortableTh column="oep100" sort={splitSort} onSort={onSplitSort} className="num">1-in-100 OEP Δ</SortableTh>
+                    <SortableTh column="aep100" sort={splitSort} onSort={onSplitSort} className="num">1-in-100 AEP Δ</SortableTh>
+                    <SortableTh column="aepA" sort={splitSort} onSort={onSplitSort} className="num">1-in-250 AEP A</SortableTh>
+                    <SortableTh column="aepB" sort={splitSort} onSort={onSplitSort} className="num">1-in-250 AEP B</SortableTh>
+                    <SortableTh column="tvarA" sort={splitSort} onSort={onSplitSort} className="num">1-in-250 TVaR A</SortableTh>
+                    <SortableTh column="tvarB" sort={splitSort} onSort={onSplitSort} className="num">1-in-250 TVaR B</SortableTh>
+                    <SortableTh column="tvarD" sort={splitSort} onSort={onSplitSort} className="num">TVaR 250 Δ</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {splitRows.map((r) => (
+                  {sortBy(splitRows, splitSort, (r, column) => {
+                    switch (column) {
+                      case 'label':
+                        return r.label;
+                      case 'aalA':
+                        return r.aalA;
+                      case 'aalB':
+                        return r.aalB;
+                      case 'aalD':
+                        return r.deltaAal;
+                      case 'oep100':
+                        return r.deltaOep100;
+                      case 'aep100':
+                        return r.deltaAep100;
+                      case 'aepA':
+                        return r.aep250A;
+                      case 'aepB':
+                        return r.aep250B;
+                      case 'tvarA':
+                        return r.tvar250A;
+                      case 'tvarB':
+                        return r.tvar250B;
+                      case 'tvarD':
+                        return r.deltaTvar250;
+                      default:
+                        return null;
+                    }
+                  }).map((r) => (
                     <tr key={r.key}>
                       <td style={{ fontWeight: 600 }}>{r.label}</td>
                       <td className="num">{fmtMoneyM(r.aalA, 2)}</td>

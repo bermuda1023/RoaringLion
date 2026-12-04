@@ -655,6 +655,8 @@ export interface OptimizerCandidatesPage {
   offset: number;
   programmeIds: string[];
   layers: OptimizerLayerCatalogItem[];
+  /** In-force retro already on the book, including ILW hedges the assumed page leaves out. */
+  inForceHedgeLayers?: OptimizerLayerCatalogItem[];
   retroCandidate: OptimizerLayerCatalogItem | null;
   universeDeployedCapitalM?: number;
   universeMaxLayerLimit1xM?: number;

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
+import { SortableTh } from '../components/SortableTh';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
 import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { BurnAndClaims } from './BurnAndClaims';
@@ -9,6 +10,7 @@ import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../ut
 import { nextLayerCode } from '../utils/nodeLabels';
 import { unlinkedLayersForBind } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 
@@ -179,7 +181,20 @@ export function ContractManager({
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
   const [colFilters, setColFilters] = useState<Record<string, string>>({});
-  const [sort, setSort] = useState<{ key: string; dir: 'asc' | 'desc' }>({ key: 'code', dir: 'asc' });
+  const [sort, setSort] = useState<TableSort | null>({ column: 'code', dir: 'asc' });
+  const onLedgerSort = (column: string) => setSort((current) => toggleSort(current, column));
+  const [uySort, setUySort] = useState<TableSort | null>(null);
+  const [renewalSort, setRenewalSort] = useState<TableSort | null>(null);
+  const [pricingSort, setPricingSort] = useState<TableSort | null>(null);
+  const [modelSort, setModelSort] = useState<TableSort | null>(null);
+  const [exposureSort, setExposureSort] = useState<TableSort | null>(null);
+  const [manifestSort, setManifestSort] = useState<TableSort | null>(null);
+  const onUySort = (column: string) => setUySort((current) => toggleSort(current, column));
+  const onRenewalSort = (column: string) => setRenewalSort((current) => toggleSort(current, column));
+  const onPricingSort = (column: string) => setPricingSort((current) => toggleSort(current, column));
+  const onModelSort = (column: string) => setModelSort((current) => toggleSort(current, column));
+  const onExposureSort = (column: string) => setExposureSort((current) => toggleSort(current, column));
+  const onManifestSort = (column: string) => setManifestSort((current) => toggleSort(current, column));
   const [showNew, setShowNew] = useState(false);
   const [cedentName, setCedentName] = useState('Coastal Shield Ins');
   const [programmeName, setProgrammeName] = useState('FL Peak Cat XL 2027');
@@ -270,17 +285,12 @@ export function ContractManager({
         return matchesTextFilter(String(v ?? ''), f);
       });
     });
-    const col = LEDGER_COLUMNS.find((x) => x.key === sort.key);
-    if (col) {
-      const mul = sort.dir === 'asc' ? 1 : -1;
-      rows.sort((a, b) => {
-        const va = col.get(a);
-        const vb = col.get(b);
-        if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * mul;
-        return String(va ?? '').localeCompare(String(vb ?? ''), undefined, { numeric: true }) * mul;
-      });
-    }
-    return rows;
+    return sortBy(rows, sort, (c, column) => {
+      if (column === 'actions') return c.status !== 'BOUND' ? 'Bind' : 'Open DAG';
+      const col = LEDGER_COLUMNS.find((x) => x.key === column);
+      const value = col?.get(c);
+      return value === '' ? null : value;
+    });
   })();
 
   const dossierQ = useQuery({
@@ -802,21 +812,20 @@ export function ContractManager({
             <thead>
               <tr>
                 {LEDGER_COLUMNS.map((col) => (
-                  <th
+                  <SortableTh
                     key={col.key}
-                    className={`sortable ${col.kind === 'num' ? 'num' : ''}`}
+                    column={col.key}
+                    sort={sort}
+                    onSort={onLedgerSort}
+                    className={col.kind === 'num' ? 'num' : undefined}
                     title={col.title}
-                    onClick={() =>
-                      setSort((s) =>
-                        s.key === col.key ? { key: col.key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key: col.key, dir: 'asc' },
-                      )
-                    }
                   >
                     {col.label}
-                    <span className="sort-ind">{sort.key === col.key ? (sort.dir === 'asc' ? '▲' : '▼') : ''}</span>
-                  </th>
+                  </SortableTh>
                 ))}
-                <th className="num">Actions</th>
+                <SortableTh column="actions" sort={sort} onSort={onLedgerSort} className="num">
+                  Actions
+                </SortableTh>
               </tr>
               <tr className="filter-row">
                 {LEDGER_COLUMNS.map((col) => (
@@ -1330,36 +1339,77 @@ export function ContractManager({
                   <div className="table-wrap"><table>
                     <thead>
                       <tr>
-                        <th>Underwriting Year</th>
-                        <th className="num">Limit</th>
-                        <th className="num">GWP</th>
-                        <th className="num">ROL</th>
-                        <th className="num">Signed</th>
+                        <SortableTh column="year" sort={uySort} onSort={onUySort}>Underwriting Year</SortableTh>
+                        <SortableTh column="limit" sort={uySort} onSort={onUySort} className="num">Limit</SortableTh>
+                        <SortableTh column="gwp" sort={uySort} onSort={onUySort} className="num">GWP</SortableTh>
+                        <SortableTh column="rol" sort={uySort} onSort={onUySort} className="num">ROL</SortableTh>
+                        <SortableTh column="signed" sort={uySort} onSort={onUySort} className="num">Signed</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      <tr>
-                        <td style={{ color: 'var(--text-muted)' }}>Previous UY ({d.contract.treatyYear - 1})</td>
-                        <td className="num">
-                          {draftProfile.priorYearLimitM != null ? `$${draftProfile.priorYearLimitM.toFixed(1)}m` : '—'}
-                        </td>
-                        <td className="num">
-                          {draftProfile.priorYearPremiumM != null ? `$${draftProfile.priorYearPremiumM.toFixed(2)}m` : '—'}
-                        </td>
-                        <td className="num">
-                          {draftProfile.priorYearRolPct != null ? `${draftProfile.priorYearRolPct.toFixed(2)}%` : '—'}
-                        </td>
-                        <td className="num">
-                          {draftProfile.priorYearSignedLine != null ? `${(draftProfile.priorYearSignedLine * 100).toFixed(0)}%` : '—'}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td style={{ fontWeight: 600 }}>Current UY ({d.contract.treatyYear})</td>
-                        <td className="num" style={{ fontWeight: 600 }}>${d.contract.limit.toFixed(1)}m</td>
-                        <td className="num" style={{ fontWeight: 600 }}>${d.contract.depositPremium.toFixed(2)}m</td>
-                        <td className="num" style={{ fontWeight: 600 }}>{(d.contract.rol * 100).toFixed(2)}%</td>
-                        <td className="num" style={{ fontWeight: 600 }}>{(d.contract.signedLine * 100).toFixed(0)}%</td>
-                      </tr>
+                      {sortBy(
+                        [
+                          {
+                            current: false,
+                            label: `Previous UY (${d.contract.treatyYear - 1})`,
+                            limit: draftProfile.priorYearLimitM,
+                            gwp: draftProfile.priorYearPremiumM,
+                            rol: draftProfile.priorYearRolPct,
+                            signed: draftProfile.priorYearSignedLine == null ? null : draftProfile.priorYearSignedLine * 100,
+                          },
+                          {
+                            current: true,
+                            label: `Current UY (${d.contract.treatyYear})`,
+                            limit: d.contract.limit,
+                            gwp: d.contract.depositPremium,
+                            rol: d.contract.rol * 100,
+                            signed: d.contract.signedLine * 100,
+                          },
+                        ],
+                        uySort,
+                        (row, column) => {
+                          switch (column) {
+                            case 'year':
+                              return row.label;
+                            case 'limit':
+                              return row.limit;
+                            case 'gwp':
+                              return row.gwp;
+                            case 'rol':
+                              return row.rol;
+                            case 'signed':
+                              return row.signed;
+                            default:
+                              return null;
+                          }
+                        },
+                      ).map((row) =>
+                        row.current ? (
+                          <tr key="current">
+                            <td style={{ fontWeight: 600 }}>{row.label}</td>
+                            <td className="num" style={{ fontWeight: 600 }}>${d.contract.limit.toFixed(1)}m</td>
+                            <td className="num" style={{ fontWeight: 600 }}>${d.contract.depositPremium.toFixed(2)}m</td>
+                            <td className="num" style={{ fontWeight: 600 }}>{(d.contract.rol * 100).toFixed(2)}%</td>
+                            <td className="num" style={{ fontWeight: 600 }}>{(d.contract.signedLine * 100).toFixed(0)}%</td>
+                          </tr>
+                        ) : (
+                          <tr key="prior">
+                            <td style={{ color: 'var(--text-muted)' }}>{row.label}</td>
+                            <td className="num">
+                              {draftProfile.priorYearLimitM != null ? `$${draftProfile.priorYearLimitM.toFixed(1)}m` : '—'}
+                            </td>
+                            <td className="num">
+                              {draftProfile.priorYearPremiumM != null ? `$${draftProfile.priorYearPremiumM.toFixed(2)}m` : '—'}
+                            </td>
+                            <td className="num">
+                              {draftProfile.priorYearRolPct != null ? `${draftProfile.priorYearRolPct.toFixed(2)}%` : '—'}
+                            </td>
+                            <td className="num">
+                              {draftProfile.priorYearSignedLine != null ? `${(draftProfile.priorYearSignedLine * 100).toFixed(0)}%` : '—'}
+                            </td>
+                          </tr>
+                        ),
+                      )}
                     </tbody>
                   </table></div>
 
@@ -1434,21 +1484,48 @@ export function ContractManager({
                 <div className="table-wrap"><table className="dense-table">
                   <thead>
                     <tr>
-                      <th title="Underwriting year">UY</th>
-                      <th title="Unique code">Code</th>
-                      <th>Programme</th>
-                      <th>Status</th>
-                      <th className="num" title="Limit, $M">Lim</th>
-                      <th className="num" title="Year on year limit change, $M">Δ Lim</th>
-                      <th className="num" title="Gross written premium, $M">GWP</th>
-                      <th className="num" title="Rate on line">ROL</th>
-                      <th className="num" title="Year on year ROL change, points">Δ ROL</th>
-                      <th className="num" title="Signed line">Sign</th>
-                      <th className="num" title="Risk-adjusted rate change">RARC</th>
+                      <SortableTh column="uy" sort={renewalSort} onSort={onRenewalSort} title="Underwriting year">UY</SortableTh>
+                      <SortableTh column="code" sort={renewalSort} onSort={onRenewalSort} title="Unique code">Code</SortableTh>
+                      <SortableTh column="programme" sort={renewalSort} onSort={onRenewalSort}>Programme</SortableTh>
+                      <SortableTh column="status" sort={renewalSort} onSort={onRenewalSort}>Status</SortableTh>
+                      <SortableTh column="limit" sort={renewalSort} onSort={onRenewalSort} className="num" title="Limit, $M">Lim</SortableTh>
+                      <SortableTh column="dlim" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year limit change, $M">Δ Lim</SortableTh>
+                      <SortableTh column="gwp" sort={renewalSort} onSort={onRenewalSort} className="num" title="Gross written premium, $M">GWP</SortableTh>
+                      <SortableTh column="rol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Rate on line">ROL</SortableTh>
+                      <SortableTh column="drol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year ROL change, points">Δ ROL</SortableTh>
+                      <SortableTh column="sign" sort={renewalSort} onSort={onRenewalSort} className="num" title="Signed line">Sign</SortableTh>
+                      <SortableTh column="rarc" sort={renewalSort} onSort={onRenewalSort} className="num" title="Risk-adjusted rate change">RARC</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
-                    {(d.renewalChain ?? []).map((row) => (
+                    {sortBy(d.renewalChain ?? [], renewalSort, (row, column) => {
+                      switch (column) {
+                        case 'uy':
+                          return row.treatyYear;
+                        case 'code':
+                          return row.uniqueCode;
+                        case 'programme':
+                          return row.programmeName;
+                        case 'status':
+                          return String(row.status);
+                        case 'limit':
+                          return row.limit;
+                        case 'dlim':
+                          return row.yoyLimitDeltaM;
+                        case 'gwp':
+                          return row.depositPremium;
+                        case 'rol':
+                          return row.rolPct;
+                        case 'drol':
+                          return row.yoyRolDeltaPts;
+                        case 'sign':
+                          return row.signedLine;
+                        case 'rarc':
+                          return row.rarcTotalPct;
+                        default:
+                          return null;
+                      }
+                    }).map((row) => (
                       <tr
                         key={row.programmeId}
                         onClick={() => setActiveId(row.programmeId)}
@@ -1607,16 +1684,35 @@ export function ContractManager({
                 <div className="table-wrap"><table className="dense-table">
                   <thead>
                     <tr>
-                      <th>Layer</th>
-                      <th className="num" title="Unadjusted expected loss">EL U</th>
-                      <th className="num" title="Adjusted expected loss">EL A</th>
-                      <th className="num" title="Expected reinstatement premium">RIP</th>
-                      <th className="num" title="1-in-250 tail value at risk">TVaR</th>
-                      <th className="num" title="Adjusted expected loss ratio">ELR</th>
+                      <SortableTh column="layer" sort={pricingSort} onSort={onPricingSort}>Layer</SortableTh>
+                      <SortableTh column="elu" sort={pricingSort} onSort={onPricingSort} className="num" title="Unadjusted expected loss">EL U</SortableTh>
+                      <SortableTh column="ela" sort={pricingSort} onSort={onPricingSort} className="num" title="Adjusted expected loss">EL A</SortableTh>
+                      <SortableTh column="rip" sort={pricingSort} onSort={onPricingSort} className="num" title="Expected reinstatement premium">RIP</SortableTh>
+                      <SortableTh column="tvar" sort={pricingSort} onSort={onPricingSort} className="num" title="1-in-250 tail value at risk">TVaR</SortableTh>
+                      <SortableTh column="elr" sort={pricingSort} onSort={onPricingSort} className="num" title="Adjusted expected loss ratio">ELR</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
-                    {termAdjNodes.map((a) => {
+                    {sortBy(termAdjNodes, pricingSort, (a, column) => {
+                      const u = unadjById[a.nodeId];
+                      const tvar250 = a.epPoints?.find((p: { returnPeriod: number; tvar?: number }) => Math.abs(p.returnPeriod - 250) < 1e-6)?.tvar ?? 0;
+                      switch (column) {
+                        case 'layer':
+                          return a.nodeLabel;
+                        case 'elu':
+                          return u?.el ?? 0;
+                        case 'ela':
+                          return a.el;
+                        case 'rip':
+                          return a.expectedRip;
+                        case 'tvar':
+                          return tvar250;
+                        case 'elr':
+                          return a.elr;
+                        default:
+                          return null;
+                      }
+                    }).map((a) => {
                       const u = unadjById[a.nodeId];
                       const tvar250 = a.epPoints?.find((p: any) => Math.abs(p.returnPeriod - 250) < 1e-6)?.tvar ?? 0;
                       return (
@@ -1705,15 +1801,30 @@ export function ContractManager({
                   <div className="table-wrap"><table>
                     <thead>
                       <tr>
-                        <th>Job</th>
-                        <th>Vendor</th>
-                        <th>EDM</th>
-                        <th>Status</th>
-                        <th>SimSet</th>
+                        <SortableTh column="job" sort={modelSort} onSort={onModelSort}>Job</SortableTh>
+                        <SortableTh column="vendor" sort={modelSort} onSort={onModelSort}>Vendor</SortableTh>
+                        <SortableTh column="edm" sort={modelSort} onSort={onModelSort}>EDM</SortableTh>
+                        <SortableTh column="status" sort={modelSort} onSort={onModelSort}>Status</SortableTh>
+                        <SortableTh column="simset" sort={modelSort} onSort={onModelSort}>SimSet</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      {d.modelingLink.modelRuns.map((j) => (
+                      {sortBy(d.modelingLink.modelRuns, modelSort, (j, column) => {
+                        switch (column) {
+                          case 'job':
+                            return j.jobId;
+                          case 'vendor':
+                            return `${j.vendor} ${j.modelVersion}`;
+                          case 'edm':
+                            return j.edmDatabaseName;
+                          case 'status':
+                            return j.status;
+                          case 'simset':
+                            return j.simSetId;
+                          default:
+                            return null;
+                        }
+                      }).map((j) => (
                         <tr key={j.jobId}>
                           <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{j.jobId}</td>
                           <td>
@@ -1792,13 +1903,24 @@ export function ContractManager({
                     <div className="table-wrap"><table>
                       <thead>
                         <tr>
-                          <th>Region-Peril</th>
-                          <th className="num">Exposed TIV ($M)</th>
-                          <th className="num">Share of TIV</th>
+                          <SortableTh column="rp" sort={exposureSort} onSort={onExposureSort}>Region-Peril</SortableTh>
+                          <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">Exposed TIV ($M)</SortableTh>
+                          <SortableTh column="share" sort={exposureSort} onSort={onExposureSort} className="num">Share of TIV</SortableTh>
                         </tr>
                       </thead>
                       <tbody>
-                        {Object.entries(d.exposureLink.granularTivM ?? {}).map(([rp, tiv]) => (
+                        {sortBy(Object.entries(d.exposureLink.granularTivM ?? {}), exposureSort, ([rp, tiv], column) => {
+                          switch (column) {
+                            case 'rp':
+                              return rp;
+                            case 'tiv':
+                              return Number(tiv);
+                            case 'share':
+                              return (Number(tiv) / Math.max(d.exposureLink!.totalTivM, 1)) * 100;
+                            default:
+                              return null;
+                          }
+                        }).map(([rp, tiv]) => (
                           <tr key={rp}>
                             <td style={{ color: 'var(--accent-soft)', fontWeight: 600 }}>{rp}</td>
                             <td className="num">{fmtMoneyM(Number(tiv), 0)}</td>
@@ -1829,14 +1951,27 @@ export function ContractManager({
                   <div className="table-wrap"><table>
                     <thead>
                       <tr>
-                        <th>Manifest ID</th>
-                        <th>Run Type</th>
-                        <th>Output Hash</th>
-                        <th className="num">Freshness</th>
+                        <SortableTh column="id" sort={manifestSort} onSort={onManifestSort}>Manifest ID</SortableTh>
+                        <SortableTh column="run" sort={manifestSort} onSort={onManifestSort}>Run Type</SortableTh>
+                        <SortableTh column="hash" sort={manifestSort} onSort={onManifestSort}>Output Hash</SortableTh>
+                        <SortableTh column="fresh" sort={manifestSort} onSort={onManifestSort} className="num">Freshness</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      {d.recentManifests.map((m) => (
+                      {sortBy(d.recentManifests, manifestSort, (m, column) => {
+                        switch (column) {
+                          case 'id':
+                            return m.manifestId;
+                          case 'run':
+                            return m.runType;
+                          case 'hash':
+                            return `#${m.outputHash.slice(0, 10)}`;
+                          case 'fresh':
+                            return m.isStale ? 'STALE' : 'FRESH';
+                          default:
+                            return null;
+                        }
+                      }).map((m) => (
                         <tr key={m.manifestId}>
                           <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{m.manifestId}</td>
                           <td>{m.runType}</td>
