@@ -306,43 +306,17 @@ function DeltaBar({ deltaShare, maxAbsDelta }: { deltaShare: number; maxAbsDelta
 
   const isPos = pct > 0;
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 104 }}>
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', height: 14 }}>
-        <div style={{ flex: 1, display: 'flex', justifyContent: 'flex-end', paddingRight: 2 }}>
-          {!isPos && (
-            <div
-              style={{
-                width: `${widthPct}%`,
-                height: 11,
-                borderRadius: '3px 0 0 3px',
-                background: 'linear-gradient(90deg, var(--negative), var(--negative))',
-              }}
-            />
-          )}
+    <div className={`delta-bar${isPos ? ' pos' : ' neg'}`}>
+      <div className="delta-bar-track" aria-hidden="true">
+        <div className="delta-bar-side neg">
+          {!isPos && <div className="delta-bar-fill" style={{ width: `${widthPct}%` }} />}
         </div>
-        <div style={{ width: 1, height: 16, background: 'var(--text-faint)' }} />
-        <div style={{ flex: 1, display: 'flex', justifyContent: 'flex-start', paddingLeft: 2 }}>
-          {isPos && (
-            <div
-              style={{
-                width: `${widthPct}%`,
-                height: 11,
-                borderRadius: '0 3px 3px 0',
-                background: 'linear-gradient(90deg, var(--positive), var(--positive))',
-              }}
-            />
-          )}
+        <div className="delta-bar-axis" />
+        <div className="delta-bar-side pos">
+          {isPos && <div className="delta-bar-fill" style={{ width: `${widthPct}%` }} />}
         </div>
       </div>
-      <span
-        style={{
-          width: 46,
-          textAlign: 'right',
-          fontSize: 11,
-          fontWeight: 600,
-          color: isPos ? 'var(--positive)' : 'var(--negative)',
-        }}
-      >
+      <span className="delta-bar-pct">
         {isPos ? '+' : ''}
         {pct.toFixed(1)}%
       </span>
@@ -2478,13 +2452,13 @@ export function PortfolioOptimizer({
                     >
                       <table className="dense-table layer-bounds">
                       <colgroup>
-                        <col style={{ width: '22%' }} />
+                        <col style={{ width: '15%' }} />
                         <col style={{ width: '13%' }} />
-                        <col style={{ width: '9%' }} />
+                        <col style={{ width: '11%' }} />
                         <col style={{ width: '14%' }} />
+                        <col style={{ width: '12%' }} />
                         <col style={{ width: '10%' }} />
-                        <col style={{ width: '10%' }} />
-                        <col style={{ width: '9%' }} />
+                        <col style={{ width: '12%' }} />
                         <col style={{ width: '13%' }} />
                       </colgroup>
                       <thead>

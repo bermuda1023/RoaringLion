@@ -644,6 +644,40 @@ select { min-width: 0; text-overflow: ellipsis; }
 .table-wrap:has(> .dense-table) { overflow-x: hidden; }
 /* Share summary stays a short panel; rows scroll inside it the way a long layer list does. */
 .table-wrap.share-summary-scroll { max-height: 240px; overflow-y: auto; }
+/* The share bar shrinks. The signed percent stays in its own cell, including −18.5% and +62.0%. */
+.delta-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+.delta-bar-track {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  height: 12px;
+}
+.delta-bar-side { flex: 1 1 0; min-width: 0; display: flex; align-items: center; height: 11px; }
+.delta-bar-side.neg { justify-content: flex-end; }
+.delta-bar-side.pos { justify-content: flex-start; }
+.delta-bar-fill { height: 11px; max-width: 100%; }
+.delta-bar.neg .delta-bar-fill { background: var(--negative); border-radius: 3px 0 0 3px; }
+.delta-bar.pos .delta-bar-fill { background: var(--positive); border-radius: 0 3px 3px 0; }
+.delta-bar-axis { width: 1px; flex: none; height: 12px; background: var(--text-faint); }
+.delta-bar-pct {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+.delta-bar.pos .delta-bar-pct { color: var(--positive); }
+.delta-bar.neg .delta-bar-pct { color: var(--negative); }
+.share-summary-scroll td:has(.delta-bar) { overflow: hidden; }
 .table-wrap .dense-table th, .table-wrap .dense-table td {
   white-space: normal;
   overflow-wrap: anywhere;
