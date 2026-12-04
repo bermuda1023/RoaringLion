@@ -321,10 +321,18 @@ def test_frontier_rebuilds_a_tail_miss_before_marking_it_infeasible(monkeypatch)
     state = {"solves": 0, "breaches": 0, "missing": 0, "injected_solve": 0}
     orig_solve = optimizer._solve_handle
     orig_missing = optimizer._missing_tail_trials
+    orig_euler = optimizer.rle.euler_cotvar
 
     def wrapped_solve(handle, **kwargs):
         state["solves"] += 1
         return orig_solve(handle, **kwargs)
+
+    def wrapped_euler(loss, rp):
+        var, tv, co = orig_euler(loss, rp)
+        # Keep the catalogue tail under every frontier budget so this case is only the set row.
+        if float(rp) == 250.0:
+            return var, 1.0, co
+        return var, tv, co
 
     def wrapped_breach(*args, **kwargs):
         state["breaches"] += 1
@@ -342,6 +350,7 @@ def test_frontier_rebuilds_a_tail_miss_before_marking_it_infeasible(monkeypatch)
         return orig_missing(mat, tail_idx, opt_w, top_k=top_k)
 
     monkeypatch.setattr(optimizer, "_solve_handle", wrapped_solve)
+    monkeypatch.setattr(optimizer.rle, "euler_cotvar", wrapped_euler)
     monkeypatch.setattr(optimizer, "_portfolio_constraint_breaches", wrapped_breach)
     monkeypatch.setattr(optimizer, "_missing_tail_trials", wrapped_missing)
 
@@ -353,6 +362,101 @@ def test_frontier_rebuilds_a_tail_miss_before_marking_it_infeasible(monkeypatch)
     idx = state["injected_solve"] - 1
     assert 0 <= idx < len(pts)
     assert pts[idx]["status"] in ("Optimal", "Feasible")
+
+
+def test_frontier_rebuilds_a_point_over_its_own_budget_without_a_set_tail_row(monkeypatch):
+    """An empty 1-in-250 row still rebuilds a point whose catalogue tail exceeds its budget.
+
+    The only cap is that point's frontier budget. After two rebuilds the point is not Optimal.
+    """
+    import app.engine.optimizer as optimizer
+
+    state = {"solves": 0, "missing": 0, "euler": 0, "missing_at_solve": []}
+    orig_solve = optimizer._solve_handle
+    orig_euler = optimizer.rle.euler_cotvar
+
+    def wrapped_solve(handle, **kwargs):
+        state["solves"] += 1
+        return orig_solve(handle, **kwargs)
+
+    def wrapped_euler(loss, rp):
+        var, tv, co = orig_euler(loss, rp)
+        if float(rp) == 250.0:
+            state["euler"] += 1
+            # The first reading is the unbounded probe that sets the grid. Later readings
+            # are the catalogue tail of a frontier point, forced above every budget.
+            if state["euler"] > 1:
+                return var, float(tv) + 10_000.0, co
+        return var, tv, co
+
+    def wrapped_missing(mat, tail_idx, opt_w, top_k=600):
+        state["missing"] += 1
+        state["missing_at_solve"].append(state["solves"])
+        if mat.shape[1] > len(tail_idx):
+            extra = np.setdiff1d(np.arange(mat.shape[1]), tail_idx)[:1]
+            if len(extra):
+                return extra.astype(np.int64)
+        return np.arange(0, dtype=np.int64)
+
+    monkeypatch.setattr(optimizer, "_solve_handle", wrapped_solve)
+    monkeypatch.setattr(optimizer.rle, "euler_cotvar", wrapped_euler)
+    monkeypatch.setattr(optimizer, "_missing_tail_trials", wrapped_missing)
+
+    payload = {**BASE_PAYLOAD, "maxTvar100M": None, "maxTvar250M": None, "tvarCaps": []}
+    r = client.post("/api/optimizer/frontier?num_points=4", json=payload)
+    assert r.status_code == 200, r.text
+    pts = r.json()
+    assert len(pts) == 4
+    # The second rebuild round looks for heavy years only after the first round has solved again.
+    assert len(set(state["missing_at_solve"])) >= 2
+    over = [p for p in pts if p["actualTvar250M"] > p["maxTvar250M"] + 0.05]
+    assert over
+    assert all(p["status"] not in ("Optimal", "Feasible") for p in over)
+
+
+def test_frontier_rebuilds_an_interior_budget_under_a_looser_tail_cap(monkeypatch):
+    """A grid budget tighter than the set 1-in-250 row is still that point's cap."""
+    import app.engine.optimizer as optimizer
+
+    state = {"solves": 0, "euler": 0, "missing_at_solve": []}
+    orig_solve = optimizer._solve_handle
+    orig_euler = optimizer.rle.euler_cotvar
+
+    def wrapped_solve(handle, **kwargs):
+        state["solves"] += 1
+        return orig_solve(handle, **kwargs)
+
+    def wrapped_euler(loss, rp):
+        var, tv, co = orig_euler(loss, rp)
+        if float(rp) == 250.0:
+            state["euler"] += 1
+            return var, float(tv) + 10_000.0, co
+        return var, tv, co
+
+    def wrapped_breach(*args, **kwargs):
+        return []
+
+    def wrapped_missing(mat, tail_idx, opt_w, top_k=600):
+        state["missing_at_solve"].append(state["solves"])
+        if mat.shape[1] > len(tail_idx):
+            extra = np.setdiff1d(np.arange(mat.shape[1]), tail_idx)[:1]
+            if len(extra):
+                return extra.astype(np.int64)
+        return np.arange(0, dtype=np.int64)
+
+    monkeypatch.setattr(optimizer, "_solve_handle", wrapped_solve)
+    monkeypatch.setattr(optimizer.rle, "euler_cotvar", wrapped_euler)
+    monkeypatch.setattr(optimizer, "_portfolio_constraint_breaches", wrapped_breach)
+    monkeypatch.setattr(optimizer, "_missing_tail_trials", wrapped_missing)
+
+    r = client.post("/api/optimizer/frontier?num_points=3", json=BASE_PAYLOAD)
+    assert r.status_code == 200, r.text
+    pts = r.json()
+    assert len(set(state["missing_at_solve"])) >= 2
+    interior = [p for p in pts if p["maxTvar250M"] < BASE_PAYLOAD["maxTvar250M"] - 1.0]
+    assert interior
+    assert all(p["actualTvar250M"] > p["maxTvar250M"] + 0.05 for p in interior)
+    assert all(p["status"] not in ("Optimal", "Feasible") for p in interior)
 
 
 def test_efficient_frontier_endpoint_exposes_return_to_tvar_250():

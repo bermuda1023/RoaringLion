@@ -3711,6 +3711,10 @@ def compute_efficient_frontier(
     def _tail_names(breaches: list[str]) -> bool:
         return any(name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:") for name in breaches)
 
+    def _over_own_budget(cap: float, actual_tvar_250: float) -> bool:
+        # The frontier budget is this point's 1-in-250 cap, whether or not a row is set.
+        return float(actual_tvar_250) > float(cap) + _TVAR_ABS_EPS
+
     slots: list[dict[str, float | str]] = []
     slot_w: list[np.ndarray] = []
     violated: list[tuple[int, float, np.ndarray]] = []
@@ -3724,8 +3728,11 @@ def compute_efficient_frontier(
             w_mat_buf=w_mat_buf,
             restore_var_cuts=True,
         )
-        # A full-catalogue tail miss is rebuilt below, the same way /solve and /explore do.
-        # Any other broken row is already illegal; extra heavy years will not fix it.
+        # A full-catalogue tail miss is rebuilt below, the same way /explore does.
+        # That miss is a set tail row, or 1-in-250 above this point's own budget.
+        # The budget is a cap even when the 1-in-250 row is empty. Any other broken
+        # row is already illegal; extra heavy years will not fix it.
+        slot = _slot_fields(float(cap), status_str, opt_w)
         if status_str in ("Optimal", "Feasible"):
             breaches = _portfolio_constraint_breaches(
                 req,
@@ -3735,11 +3742,12 @@ def compute_efficient_frontier(
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
             )
-            if _tail_names(breaches):
+            over_budget = _over_own_budget(float(cap), float(slot["actual_tvar_250_m"]))
+            if _tail_names(breaches) or over_budget:
                 violated.append((len(slots), float(cap), opt_w.copy()))
             elif breaches:
-                status_str = "Infeasible"
-        slots.append(_slot_fields(float(cap), status_str, opt_w))
+                slot["status"] = "Infeasible"
+        slots.append(slot)
         slot_w.append(opt_w.copy())
 
     for _ in range(2):
@@ -3763,6 +3771,7 @@ def compute_efficient_frontier(
                 w_mat_buf=w_mat_buf,
                 restore_var_cuts=True,
             )
+            slot = _slot_fields(float(cap), status_str, opt_w)
             if status_str in ("Optimal", "Feasible"):
                 breaches = _portfolio_constraint_breaches(
                     req,
@@ -3772,14 +3781,16 @@ def compute_efficient_frontier(
                     tvar_100_limit=req.max_tvar_100_m,
                     tvar_250_limit=req.max_tvar_250_m,
                 )
-                if _tail_names(breaches):
+                over_budget = _over_own_budget(float(cap), float(slot["actual_tvar_250_m"]))
+                if _tail_names(breaches) or over_budget:
                     still_open.append((idx, float(cap), opt_w.copy()))
                 elif breaches:
-                    status_str = "Infeasible"
-            slots[idx] = _slot_fields(float(cap), status_str, opt_w)
+                    slot["status"] = "Infeasible"
+            slots[idx] = slot
             slot_w[idx] = opt_w.copy()
         violated = still_open
-    for idx, _, _ in violated:
+    # Two rebuilds. Still over this point's budget, or still breaking a set row, is not optimal.
+    for idx, cap, _ in violated:
         if slots[idx]["status"] not in ("Optimal", "Feasible"):
             continue
         breaches = _portfolio_constraint_breaches(
@@ -3790,7 +3801,8 @@ def compute_efficient_frontier(
             tvar_100_limit=req.max_tvar_100_m,
             tvar_250_limit=req.max_tvar_250_m,
         )
-        if breaches:
+        over_budget = _over_own_budget(float(cap), float(slots[idx]["actual_tvar_250_m"]))
+        if breaches or over_budget:
             slots[idx]["status"] = "Infeasible"
     points = [FrontierPoint(**slot) for slot in slots]
     del w_mat_buf, mat, handle
