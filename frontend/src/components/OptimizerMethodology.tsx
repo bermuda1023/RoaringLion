@@ -82,7 +82,9 @@ export function OptimizerMethodology() {
           There is one variable for each inwards line and one variable for each retro line. The
           variable is the line w, a share of the 100% loss, premium, and limit already stored on
           that vector. The line sits between a lower bound and an upper bound, and both bounds sit
-          inside 0 to 1. A locked hedge has the two bounds equal to the line already held.
+          inside 0 to 1. A locked hedge has the two bounds equal to the line already held. A retro
+          cover’s attachment and its limit are not variables. They are fixed when the cover is
+          priced, and the line only scales that priced cover.
         </p>
         <p>
           The portfolio loss in trial t is L<sub>t</sub>(w) = Σ<sub>i</sub> w<sub>i</sub> X<sub>i,t</sub>.
@@ -160,9 +162,13 @@ export function OptimizerMethodology() {
           The programme becomes a mixed-integer linear programme, and the point is named HiGHS
           MILP, when a decision has to be on or off. A minimum line above zero adds a 0/1 variable
           on each eligible inwards layer. A minimum or a maximum number of retro layers adds a 0/1
-          variable on each market cover. So does Stack retro in a non-overlapping tower: two market
-          covers of the same structure whose bands overlap cannot both be bought. An integer model
-          stays on one-thread dual simplex. The parallel option is not turned on.
+          variable on each market cover. So does a bought retro cover: it is off, or at least the
+          minimum line on a bought cover, which opens at 50%. So does Stack retro in a
+          non-overlapping tower: two market covers of the same structure whose bands overlap cannot
+          both be bought. Inwards lines and those retro covers are one programme. Each node of an
+          integer model is serial dual simplex. When cores are reserved, the search across those
+          nodes uses that many threads. The parallel simplex option stays off, so the pivot rule
+          does not change.
         </p>
         <p>
           This optimizes the existing YELT vectors. It does not rerun a catastrophe model, and it
@@ -301,11 +307,19 @@ export function OptimizerMethodology() {
           sweep uses the separate 2% plus $0.35m check above, and it rebuilds once.
         </p>
         <p>
-          The programme stays linear while every decision is a line between two bounds. Three integer
-          paths turn it into a mixed-integer programme. The solver name on the point then says
-          HiGHS MILP.
+          The programme stays linear while every decision is a line between two bounds. A bought
+          retro cover is off or at least a minimum line, and the other integer paths below do the
+          same. The solver name on the point then says HiGHS MILP. Inwards lines and retro covers
+          are decided together.
         </p>
         <ul>
+          <li>
+            <strong>Bought retro cover.</strong> Min line on a bought cover opens at 50%. Each
+            market cover gets a 0/1 variable. Its line is 0, or at least that share and at most
+            100%. The profit sweep keeps this floor, so every frontier point uses it. Set the field
+            to 0 and the line may be any share. If a minimum number of layers is also set and this
+            field is 0, a cover that is counted is still at least a 5% line.
+          </li>
           <li>
             <strong>Minimum line.</strong> The field Min Line Share % (MILP &gt; 0) does this when
             it is above zero. Each inwards layer that is not locked, is allowed to be zero, and
@@ -318,9 +332,10 @@ export function OptimizerMethodology() {
             <strong>Layer-count cap.</strong> If joint retro is on and a minimum or a maximum number
             of retro layers is filled in, each market cover gets a 0/1 variable. The line cannot
             exceed that variable. When the minimum is at least one, a cover that is counted must
-            also take at least a 5% line. The sum of the variables has to lie between the minimum
-            and the maximum. The profit sweep leaves these layer-count integers off, so that part of
-            the curve stays linear unless a minimum line is also set. The exact ratio or collateral
+            also take at least the bought-cover minimum, or 5% when that minimum is 0. The sum of
+            the variables has to lie between the minimum and the maximum. The profit sweep leaves
+            these layer-count integers off. The bought-cover minimum stays on, so the sweep is an
+            integer programme while that minimum is above zero. The exact ratio or collateral
             portfolio is solved with the integers on. After a point is repriced, the caps are put
             back and the point is solved again, still maximizing expected underwriting profit at
             that point’s budget, including the slot that held the exact ratio or collateral
@@ -332,19 +347,22 @@ export function OptimizerMethodology() {
             <strong>Non-overlapping tower.</strong> Stack retro in a non-overlapping tower is off
             until it is ticked. When it is on, each market cover gets a 0/1 variable, and at most
             one of those variables can be on inside any band that two covers of the same structure
-            share. A cover that is on takes at least a 5% line. These integers stay on for the
+            share. A cover that is on takes at least the bought-cover minimum above. These integers stay on for the
             profit sweep, because that is what keeps two covers off the same band.
           </li>
         </ul>
         <p>
-          An integer model stays on one-thread dual simplex. A linear model may use more than one
+          An integer model solves each node by serial dual simplex. When cores are reserved, the
+          search across those nodes uses that many threads. A linear model may use more than one
           core, but only in a mode that keeps the same pivot sequence as the one-thread solve, so
           the extra cores do not change the portfolio. A linear solve reports a shadow price on each
           linear row. A return-period minimum-return row has no shadow price on any solve. A
-          mixed-integer solve reports none. The time limit is 15 seconds. When the only integers are
-          the retro layer-count variables, or the non-overlapping tower, the limit is 4 seconds and
-          HiGHS may stop within a 0.5% relative gap. A solve that stops feasible, short of proven
-          optimal, is still kept, and the point says Feasible.
+          mixed-integer solve reports none. A linear solve stops at 15 seconds. An integer solve
+          stops at a 0.01% relative gap, or at 120 seconds. A solve that stops feasible, short of
+          proven optimal, is still kept, and the point says Feasible. When the Modal tokens are
+          set, the solve, the frontier, and this explore run on a worker with 8 cores and 16 GB.
+          That job is allowed two hours. The integer search uses those cores. Without the tokens,
+          the same programme runs in this process on one core.
         </p>
         <p>
           A ratio solve is named HiGHS LP (Fractional) or HiGHS MILP (Fractional). A collateral
@@ -458,20 +476,19 @@ export function OptimizerMethodology() {
         </p>
         <p>
           The menu is built once, on the current book. It has Aggregate XL and Catastrophe XL, when
-          each box is ticked, two attachments, and limits of $10m, $25m and $50m. Those three
-          limits are the only widths offered. $25m is on the menu on every run. A stack that shows
-          only $10m and $50m has left $25m at a zero line. While loss on line sits between two
-          saved points on the rate curve, rate on line is the straight line between those points, so
-          a wider layer is quoted at a lower rate because its average burning cost is lower. The
-          linear programme can then buy a small line of the narrow layer and a small line of the
-          wide layer at the same attachment. That puts more participation on the bottom of the band
-          than above it. It is that curve and that programme. It is not a rule that deletes $25m.
-          An attachment is the loss at about 1-in-5 and 1-in-10. For Cat XL that loss is the
-          largest event in the year. For Agg XL it is the annual loss. An attachment below $0.5m is
-          lifted to $0.5m, and a second attachment is kept only when it is more than $1m above the
-          first. The subject is the assumed book’s annual loss, net of in-force hedges that are
-          kept. Along the curve, those same attachments and limits are priced again on each point’s
-          own subject. The curve does not invent a new attachment as the lines change.
+          each box is ticked. Attachment and limit are both multiples of $5m. The limit runs from
+          $5m to $50m in steps of $5m. A wider limit is not a scaled copy of a narrower one.
+          Expected recovery changes with the limit, because years that exhaust the narrow cover
+          still pay inside the wide one, so loss on line changes, and the rate is the curve at that
+          loss on line. Each width is priced before the solve. The linear programme then chooses
+          the line on each of those priced covers. It does not move the limit.
+          An attachment is the loss at about 1-in-5 and at about 1-in-10, moved to the nearest
+          multiple of $5m. A figure below $5m is quoted at $5m. Two return periods that land on the
+          same multiple are kept once. For Cat XL that loss is the largest event in the year. For
+          Agg XL it is the annual loss. The subject is the assumed book’s annual loss, net of
+          in-force hedges that are kept. Along the curve, those same attachments and limits are
+          priced again on each point’s own subject. The curve does not invent a new attachment as
+          the lines change.
         </p>
         <h3>Cat XL occurrence limit and reinstatements</h3>
         <p>
@@ -496,20 +513,21 @@ export function OptimizerMethodology() {
         </p>
         <p>
           Covers of the same structure whose bands overlap cannot add to more than a 100% line on
-          the overlap. Partial lines are allowed, so a 5% line of $10m xs $7.9m and a 10% line of
-          $50m xs $7.9m can both be bought. The results list calls them a tower, in attachment
+          the overlap. A cover that is bought is at least the minimum line on a bought cover, which
+          opens at 50% and can be changed. At that opening value, two covers that fully share a band
+          can both be bought only at 50% each. The results list calls them a tower, in attachment
           order. They are not stacked: both attach at the same loss, and the wider cover also pays
           inside the narrower one. Stack retro in a non-overlapping tower changes that. The menu
-          then also starts a cover where a $10m, $25m or $50m layer at those attachments would
+          then also starts a cover where a layer on the $5m grid, from $5m wide to $50m wide, would
           exhaust. That step is not repeated, so the menu can place a second layer on the first and
           does not add a third attachment above that exhaust. Two covers of the same structure whose
           bands overlap cannot both be bought.
-          Touching at the exhaust point is allowed, so $10m xs $7.9m can sit under a cover that
-          attaches at $17.9m. A cover that is bought under the toggle is at least a 5% line. The
-          programme is a mixed-integer programme on every frontier point while the toggle is on.
-          With the toggle off, the overlap rule is linear. A minimum or maximum premium spend is
-          also linear. A minimum or maximum number of layers is the mixed-integer layer-count path
-          above. Hedge
+          Touching at the exhaust point is allowed, so $10m xs $10m can sit under a cover that
+          attaches at $20m. The bought-cover minimum is on with the toggle off as well, so the
+          programme is a mixed-integer programme on every frontier point while that minimum is above
+          zero. The overlap rule itself, the sum of lines on a shared band, stays linear. A minimum
+          or maximum premium spend is also linear. A minimum or maximum number of layers is the
+          mixed-integer layer-count path above. Hedge
           premium the solver is still free to choose is also capped at 25% of gross assumed premium.
           Premium on a hedge whose line is locked does not count toward that 25%, because it is
           already bought.

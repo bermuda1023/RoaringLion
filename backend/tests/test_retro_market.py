@@ -1087,14 +1087,18 @@ def test_confirm_writes_cat_xl_reinstatement_terms_and_leaves_in_force_hedges_al
 
 
 def test_stack_attachments_add_the_exhaust_of_each_menu_limit_once():
-    from app.engine.retro_market import stack_attachments
+    from app.engine.retro_market import RETRO_LIMITS_M, snap_quote_m, stack_attachments
 
+    assert snap_quote_m(7.9) == 10.0
+    assert snap_quote_m(7.5) == 10.0
+    assert snap_quote_m(2.4) == 5.0
+    assert list(RETRO_LIMITS_M) == [5.0 * i for i in range(1, 11)]
     found = stack_attachments([7.9, 20.0])
-    assert found == [7.9, 17.9, 20.0, 30.0, 32.9, 45.0, 57.9, 70.0]
-    # 17.9 + 10 is not added: exhaust points are not stepped up again.
-    assert 27.9 not in found
-    # A point within $1m of one already kept is dropped.
-    assert stack_attachments([10.0, 10.4]) == [10.0, 10.4, 20.0, 35.0, 60.0]
+    assert found == [10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0]
+    # 15 + 5 is not added from an exhaust seed: exhaust points are not stepped up again.
+    assert 75.0 not in found
+    # 10.4 snaps onto 10, so it is not a second seed.
+    assert stack_attachments([10.0, 10.4]) == [10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0]
 
 
 def test_stack_flag_puts_exhaust_attachments_on_the_joint_menu():
@@ -1131,11 +1135,56 @@ def test_stack_flag_puts_exhaust_attachments_on_the_joint_menu():
     plain = build_market_retro_items(annual, yelt, req)
     req.retro_stack_layers = True
     stacked = build_market_retro_items(annual, yelt, req)
+    from app.engine.retro_market import RETRO_LIMITS_M
+
     plain_atts = {round(it["attachment_m"], 1) for it in plain}
     stack_atts = {round(it["attachment_m"], 1) for it in stacked}
-    assert {10.0, 25.0, 50.0} == {it["cover_limit_m"] for it in plain}
+    assert set(RETRO_LIMITS_M) == {it["cover_limit_m"] for it in plain}
+    assert all(att % 5 == 0 for att in plain_atts)
     assert plain_atts < stack_atts
-    assert any(any(abs((a + lim) - b) <= 0.11 for a in plain_atts for lim in (10.0, 25.0, 50.0)) for b in stack_atts)
+    assert any(any(abs((a + lim) - b) <= 0.11 for a in plain_atts for lim in RETRO_LIMITS_M) for b in stack_atts)
+
+
+def test_a_wider_limit_is_priced_from_its_own_loss_on_line():
+    from types import SimpleNamespace
+
+    from app.engine.retro_market import _priced_candidates, interpolate_rol_pct
+    from app.engine.retro_market import DEFAULT_CURVES
+    from app.engine.sim_generator import YeltTable
+
+    n = 100
+    annual = np.zeros(n, dtype=np.float64)
+    annual[:30] = 20.0
+    annual[:10] = 80.0
+    yelt = YeltTable(
+        sim_set_id="t",
+        name="t",
+        event_catalog_id="t",
+        num_trials=n,
+        currency="USD",
+        trial_ids=np.arange(1, n + 1, dtype=np.uint32),
+        event_ids=np.arange(n, dtype=np.uint64),
+        day_of_year=np.ones(n, dtype=np.uint16),
+        rp_ids=np.zeros(n, dtype=np.int32),
+        losses=annual,
+        content_hash="t",
+    )
+    req = SimpleNamespace(retro_market_curves=[], cat_xl_reinstatements=0, cat_xl_reinstatement_pct=0)
+    rows = [
+        row
+        for row in _priced_candidates(
+            annual, yelt, req, only=[("AGGREGATE", 10.0, 10.0), ("AGGREGATE", 10.0, 50.0)]
+        )
+        if not row.get("blocked")
+    ]
+    by_limit = {row["cover_limit_m"]: row for row in rows}
+    narrow_lol = by_limit[10.0]["el_1x"] / 10.0 * 100.0
+    wide_lol = by_limit[50.0]["el_1x"] / 50.0 * 100.0
+    assert wide_lol < narrow_lol
+    curve = DEFAULT_CURVES["AGGREGATE"]
+    assert by_limit[10.0]["rol_pct"] == pytest.approx(interpolate_rol_pct(curve, narrow_lol))
+    assert by_limit[50.0]["rol_pct"] == pytest.approx(interpolate_rol_pct(curve, wide_lol))
+    assert by_limit[10.0]["rol_pct"] != pytest.approx(by_limit[50.0]["rol_pct"])
 
 
 def test_retro_tower_rejects_two_covers_on_one_band_and_allows_a_stack():
@@ -1170,12 +1219,13 @@ def test_retro_tower_rejects_two_covers_on_one_band_and_allows_a_stack():
     mat = np.zeros((3, 8), dtype=np.float64)
     tail = mat[:, :2]
 
-    def solve(stack: bool, keys: list[str], share: float = 0.5) -> str:
+    def solve(stack: bool, keys: list[str], share: float = 0.5, floor: float = 0.5) -> str:
         req = OptimizerRequest(
             total_capital=100.0,
             max_tvar_100_m=1_000.0,
             max_tvar_250_m=1_000.0,
             retro_stack_layers=stack,
+            min_retro_line_share=floor,
             lock_in_force_hedges=False,
             layer_bounds=[LayerParticipationBound(layer_key=key, min_share=share, max_share=share) for key in keys],
         )
@@ -1188,3 +1238,6 @@ def test_retro_tower_rejects_two_covers_on_one_band_and_allows_a_stack():
     assert solve(True, ["narrow", "above"]) == "Optimal"
     # With the toggle off, two covers on one band still cannot add to more than a 100% line.
     assert solve(False, ["narrow", "wide"], share=0.6) == "Infeasible"
+    # The opening rule is that a bought cover is at least half the layer.
+    assert solve(False, ["narrow"], share=0.2) == "Infeasible"
+    assert solve(False, ["narrow"], share=0.2, floor=0.0) == "Optimal"
