@@ -913,6 +913,61 @@ describe('PortfolioOptimizer deal status selection', () => {
     });
   });
 
+  it('sends the preset bounds that land after Run is clicked', async () => {
+    await openConfig();
+    await screen.findByText('Farmers Group');
+
+    const gates: { release: () => void }[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      const target = String(url);
+      if (target.includes('/api/optimizer/layers')) {
+        const catalog = bookCatalog(target);
+        return new Promise((resolve) => {
+          gates.push({ release: () => resolve(catalog as never) });
+        }) as never;
+      }
+      return Promise.resolve(candidatesPage(target) as never);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => expect(gates).toHaveLength(1));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
+    await waitFor(() => expect(gates.length).toBeGreaterThan(1));
+
+    const before = postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length;
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+
+    await act(async () => {
+      gates[1].release();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore'))).toHaveLength(before);
+
+    await act(async () => {
+      gates[0].release();
+    });
+    await waitFor(() =>
+      expect(postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore'))).toHaveLength(before + 1),
+    );
+    const payload = lastExplorePayload();
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-farmers::lyr')).toMatchObject({
+      minShare: 0.45,
+      maxShare: 0.55,
+      locked: false,
+    });
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-offpage::lyr')).toMatchObject({
+      minShare: 0.18,
+      maxShare: 0.22,
+      locked: false,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    const min = screen.getByRole('spinbutton', { name: /Minimum share % for Farmers Group/ }) as HTMLInputElement;
+    expect(min.value).toBe('45');
+  });
+
   it('does not let an older preset replace a newer one', async () => {
     await openConfig();
     await screen.findByText('Farmers Group');

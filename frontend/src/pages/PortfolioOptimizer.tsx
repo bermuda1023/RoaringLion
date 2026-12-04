@@ -320,6 +320,10 @@ export function PortfolioOptimizer({
 
   // Per-layer participation bounds the user has set; any other layer keeps the solver's defaults
   const [layerBounds, setLayerBounds] = useState<Record<string, LayerBoundState>>({});
+  // A run can be waiting while a preset writes the next bounds. The state value in that closure
+  // is the one from the click. This ref is the bounds the preset just applied.
+  const layerBoundsRef = useRef(layerBounds);
+  layerBoundsRef.current = layerBounds;
 
   // Deal statuses in the portfolio. null follows the horizon mode's defaults.
   const [customStatuses, setCustomStatuses] = useState<ProgrammeStatus[] | null>(null);
@@ -379,6 +383,9 @@ export function PortfolioOptimizer({
   // replace a newer one.
   const catalogGeneration = useRef(0);
   const presetGeneration = useRef(0);
+  // The preset's own fetch. A later catalog read takes catalogPending, so a run that only waits
+  // for that read can build before this click writes its bounds.
+  const presetPending = useRef<Promise<void>>(Promise.resolve());
   const catalogPending = useRef<{ generation: number; promise: Promise<void>; resolve: () => void } | null>(null);
   const replaceInForceKeys = useCallback(
     (layers: readonly { layerKey: string; direction: string; status: string; currentShare: number }[]) => {
@@ -432,6 +439,13 @@ export function PortfolioOptimizer({
       if (!pending) return;
       await pending.promise;
       if (catalogPending.current === pending) return;
+    }
+  }, []);
+  const waitForPresetBounds = useCallback(async () => {
+    for (;;) {
+      const pending = presetPending.current;
+      await pending;
+      if (presetPending.current === pending) return;
     }
   }, []);
   useEffect(() => {
@@ -523,7 +537,7 @@ export function PortfolioOptimizer({
     const activeCedCapM =
       cedCaps.length > 0 ? Math.min(...cedCaps.map((c) => c.maxLimitM).filter((v) => Number.isFinite(v) && v > 0)) : null;
 
-    const boundsList = Object.entries(layerBounds).flatMap(([layerKey, raw]) => {
+    const boundsList = Object.entries(layerBoundsRef.current).flatMap(([layerKey, raw]) => {
       // An explicit bound wins over the solver's keep-in-force lock. Omit it only while the layer
       // is still in force, including when search hides that hedge. Once it leaves, send the bound.
       if (keepInForceHedges && inForceKeysRef.current.has(layerKey)) return [];
@@ -682,6 +696,7 @@ export function PortfolioOptimizer({
       const curves = useRetro ? await fetchRetroCurves() : undefined;
       if (curves) setRetroCurves(curves);
       await waitForInForceCatalog();
+      await waitForPresetBounds();
       const payload = buildPayload({
         suggestRetroOverride: opts?.suggestRetroOverride,
         curvesOverride: curves,
@@ -862,6 +877,11 @@ export function PortfolioOptimizer({
     setPresetError(null);
     const catalogGen = claimCatalogGeneration();
     const presetGen = ++presetGeneration.current;
+    let resolvePreset = () => {};
+    const pending = new Promise<void>((done) => {
+      resolvePreset = done;
+    });
+    presetPending.current = pending;
     try {
       const catalog = await fetchJson<OptimizerLayerCatalogItem[]>(
         layersUrl({ view, mode, includedStatuses: customStatuses }),
@@ -891,6 +911,7 @@ export function PortfolioOptimizer({
               ? { minPct: cur, maxPct: cur, locked: true, excluded: false }
               : { ...computeAutoBandBound(layer, width), excluded: false };
         }
+        layerBoundsRef.current = next;
         return next;
       });
     } catch (err) {
@@ -899,6 +920,7 @@ export function PortfolioOptimizer({
       }
       abandonCatalog(catalogGen);
     } finally {
+      resolvePreset();
       if (presetGen === presetGeneration.current) setPresetBusy(false);
     }
   };
