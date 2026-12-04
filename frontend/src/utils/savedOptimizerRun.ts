@@ -145,6 +145,7 @@ const OBJECTIVE_SHORT: Record<string, string> = {
   MAX_RETURN_ON_TVAR_1000: 'Profit ÷ 1-in-1000 TVaR',
   MIN_TVAR_250: 'Min 1-in-250 TVaR',
   MAX_RISK_ADJUSTED_RETURN: 'Profit − λ × TVaR',
+  MAX_RETURN_ON_STD_DEV: 'Sharpe',
 };
 
 const THEME_RANK: Record<RunTheme, number> = {

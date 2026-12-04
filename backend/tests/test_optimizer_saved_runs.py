@@ -225,6 +225,13 @@ def test_removing_a_saved_run_does_not_change_the_book():
     assert _book() == before
 
 
+def test_a_sharpe_objective_is_stored_as_the_objective_that_was_solved():
+    saved = client.post("/api/optimizer/runs", json=_body(objective="MAX_RETURN_ON_STD_DEV", label=""))
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["objective"] == "MAX_RETURN_ON_STD_DEV"
+    assert saved.json()["label"].startswith("Sharpe")
+
+
 def test_a_run_without_layers_or_an_unknown_objective_is_rejected():
     empty = client.post("/api/optimizer/runs", json=_body(layers=[]))
     assert empty.status_code == 422

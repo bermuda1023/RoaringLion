@@ -27,6 +27,7 @@ OptimizerObjective = Literal[
     "MAX_RETURN_ON_TVAR_1000",
     "MIN_TVAR_250",
     "MAX_RISK_ADJUSTED_RETURN",
+    "MAX_RETURN_ON_STD_DEV",
 ]
 
 _OBJECTIVE_LABELS: dict[str, str] = {
@@ -37,6 +38,7 @@ _OBJECTIVE_LABELS: dict[str, str] = {
     "MAX_RETURN_ON_TVAR_1000": "Profit / 1-in-1000 TVaR",
     "MIN_TVAR_250": "Min 1-in-250 TVaR",
     "MAX_RISK_ADJUSTED_RETURN": "Profit − λ × TVaR",
+    "MAX_RETURN_ON_STD_DEV": "Sharpe",
 }
 
 

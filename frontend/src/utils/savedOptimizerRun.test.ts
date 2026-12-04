@@ -7,6 +7,7 @@ import {
   constraintRowsFromWorkbench,
   median,
   metricsFromPoint,
+  objectiveShortLabel,
   type SavedOptimizerRun,
   type SavedRunLayer,
   type WorkbenchPolicy,
@@ -107,6 +108,10 @@ function run(
 }
 
 describe('compareSavedRuns', () => {
+  it('names the Sharpe objective by the ratio the solve already returns', () => {
+    expect(objectiveShortLabel('MAX_RETURN_ON_STD_DEV')).toBe('Sharpe');
+  });
+
   const sharpe = 'MAX_RISK_ADJUSTED_RETURN' as const;
   const tail = 'MAX_RETURN_ON_TVAR_100' as const;
   const runs = [
