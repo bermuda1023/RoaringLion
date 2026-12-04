@@ -1731,7 +1731,9 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
     const summary = screen.getByText(/Share Summary/).closest('.panel') as HTMLElement;
     expect(within(summary).getAllByText('4.50×')).toHaveLength(2);
-    const header = within(summary).getByRole('columnheader', { name: 'Sharpe', exact: true });
+    const header = within(summary).getByRole('columnheader', {
+      name: (accessibleName: string) => accessibleName === 'Sharpe',
+    });
     fireEvent.click(within(header).getByRole('button'));
     expect(header.getAttribute('aria-sort')).toBe('ascending');
   });
