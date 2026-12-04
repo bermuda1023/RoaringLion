@@ -679,7 +679,8 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(scroller.style.overflowY).toBe('auto');
     expect(scroller.querySelector('thead')).toBeTruthy();
 
-    const header = (name: string) => within(scroller).getByRole('columnheader', { name, exact: true });
+    const header = (name: string) =>
+      within(scroller).getByRole('columnheader', { name: (accessibleName) => accessibleName === name });
     for (const name of ['Cedent', 'Status', 'Share', 'Δ Share', 'Lim', 'xs', 'Reinst.']) {
       expect(header(name)).toBeTruthy();
     }
