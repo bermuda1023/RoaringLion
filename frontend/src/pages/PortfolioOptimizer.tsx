@@ -36,6 +36,7 @@ import {
   isInForceHedgeLayer,
   normalizeLayerBound,
 } from '../utils/optimizerConstraints';
+import { frontierResultByLayer, frontierResultLayers } from '../utils/optimizerResultLayers';
 import {
   candidatesUrl,
   countProgrammesByStatus,
@@ -916,10 +917,25 @@ export function PortfolioOptimizer({
     },
   });
 
+  // Book lines, including cuts to zero and hedges already held, plus synthetic
+  // hedges this point actually buys. The solver vector, the saved snapshot, and
+  // fork stay on activePoint.layers.
+  const resultLayers = useMemo(
+    () => (activePoint ? frontierResultLayers(activePoint.layers) : []),
+    [activePoint],
+  );
+
   // Sort layers by deltaShare ascending (biggest cuts on top, biggest upsizes at bottom — matching Analyze Re!)
   const sortedShareRows = useMemo(() => {
+    return [...resultLayers].sort((a, b) => a.deltaShare - b.deltaShare);
+  }, [resultLayers]);
+
+  const resultContributions = useMemo(() => {
     if (!activePoint) return [];
-    return [...activePoint.layers].sort((a, b) => a.deltaShare - b.deltaShare);
+    return activePoint.returnPeriodContributions.map((row) => ({
+      ...row,
+      byLayer: frontierResultByLayer(activePoint.layers, row.byLayer),
+    }));
   }, [activePoint]);
 
   const shareValue = (row: (typeof sortedShareRows)[number], column: string) => {
@@ -2849,7 +2865,7 @@ export function PortfolioOptimizer({
                 <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 6 }}>
                   Top Layers: Euler Contribution to Return Period (1-in-2 → 1-in-1000)
                 </div>
-                <ReturnPeriodStackChart rows={activePoint.returnPeriodContributions} />
+                <ReturnPeriodStackChart rows={resultContributions} />
               </div>
 
               <div className="panel">
@@ -2857,10 +2873,10 @@ export function PortfolioOptimizer({
                   Top Layers by Expected Loss ($M)
                 </div>
                 <LayerContributionBarChart
-                  labels={[...activePoint.layers]
+                  labels={[...resultLayers]
                     .sort((a, b) => b.optimalElM - a.optimalElM)
                     .map((l) => l.layerName)}
-                  values={[...activePoint.layers]
+                  values={[...resultLayers]
                     .sort((a, b) => b.optimalElM - a.optimalElM)
                     .map((l) => Number(l.optimalElM.toFixed(3)))}
                   unit="$M"
@@ -2875,10 +2891,10 @@ export function PortfolioOptimizer({
                   Top Contributing Layers: 1-in-250 TVaR (%)
                 </div>
                 <LayerContributionBarChart
-                  labels={[...activePoint.layers]
+                  labels={[...resultLayers]
                     .sort((a, b) => b.coTvar250Pct - a.coTvar250Pct)
                     .map((l) => l.layerName)}
-                  values={[...activePoint.layers]
+                  values={[...resultLayers]
                     .sort((a, b) => b.coTvar250Pct - a.coTvar250Pct)
                     .map((l) => l.coTvar250Pct)}
                   unit="%"
@@ -2891,10 +2907,10 @@ export function PortfolioOptimizer({
                   Top Contributing Layers: 1-in-250 VaR (%)
                 </div>
                 <LayerContributionBarChart
-                  labels={[...activePoint.layers]
+                  labels={[...resultLayers]
                     .sort((a, b) => b.coVar250Pct - a.coVar250Pct)
                     .map((l) => l.layerName)}
-                  values={[...activePoint.layers]
+                  values={[...resultLayers]
                     .sort((a, b) => b.coVar250Pct - a.coVar250Pct)
                     .map((l) => l.coVar250Pct)}
                   unit="%"
