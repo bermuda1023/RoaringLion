@@ -635,6 +635,8 @@ select { min-width: 0; text-overflow: ellipsis; }
 
 .dense-table { table-layout: fixed; width: 100%; min-width: 0; }
 .table-wrap:has(> .dense-table) { overflow-x: hidden; }
+/* Share summary stays a short panel; rows scroll inside it the way a long layer list does. */
+.table-wrap.share-summary-scroll { max-height: 240px; overflow-y: auto; }
 .table-wrap .dense-table th, .table-wrap .dense-table td {
   white-space: normal;
   overflow-wrap: anywhere;

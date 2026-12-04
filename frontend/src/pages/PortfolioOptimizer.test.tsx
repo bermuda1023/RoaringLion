@@ -49,6 +49,11 @@ function dealsIn(statuses: readonly string[]) {
   return DEALS.filter((d) => statuses.includes(d.status));
 }
 
+/** Per-programme fields merged onto the frontier rows the share summary renders. */
+let frontierOverrides: Record<string, Record<string, unknown>> = {};
+/** Extra frontier rows appended after the catalogue deals. */
+let frontierExtraLayers: Record<string, unknown>[] = [];
+
 const HEDGE: OptimizerLayerCatalogItem = {
   layerKey: 'cand-retro-ilw-fl',
   programmeId: 'cand-retro-ilw-fl',
@@ -288,9 +293,11 @@ function routeOptimizerPost(url: string, body?: unknown) {
   return exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean });
 }
 
-function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean }) {
-  const statuses = payload.includedStatuses ?? defaultStatusesForMode('FORWARD_PLANNING');
-  const layers = [...dealsIn(statuses).map((d) => ({
+function frontierLayer(
+  d: { programmeId: string; cedentName: string; status: string },
+  extra: Record<string, unknown> = {},
+) {
+  return {
     layerKey: `${d.programmeId}::lyr`,
     programmeId: d.programmeId,
     layerId: 'lyr',
@@ -312,7 +319,14 @@ function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; 
     coTvar250Pct: 30,
     coVar250M: 7,
     coVar250Pct: 30,
-  })),
+    ...extra,
+  };
+}
+
+function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean }) {
+  const statuses = payload.includedStatuses ?? defaultStatusesForMode('FORWARD_PLANNING');
+  const layers = [...dealsIn(statuses).map((d) => frontierLayer(d, frontierOverrides[d.programmeId])),
+    ...frontierExtraLayers,
   ...(includeQuotedHedges
     ? QUOTED_HEDGES.map((hedge) => ({
         layerKey: hedge.layerKey,
@@ -327,6 +341,8 @@ function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; 
         currentShare: hedge.currentShare,
         optimalShare: 0.9,
         deltaShare: -0.1,
+        limit1xM: hedge.limit1xM,
+        attachment1xM: hedge.attachment1xM,
         optimalLimitM: 0,
         optimalPremiumM: hedge.premium1xM * 0.9,
         optimalElM: hedge.el1xM * 0.9,
@@ -510,6 +526,8 @@ async function openConfig() {
 describe('PortfolioOptimizer deal status selection', () => {
   beforeEach(() => {
     hedgeInForce = true;
+    frontierOverrides = {};
+    frontierExtraLayers = [];
     includeQuotedHedges = false;
     fetchMock.mockImplementation(async (url: string) =>
       (String(url).includes('/api/optimizer/layers') ? bookCatalog(url) : candidatesPage(url)) as never,
@@ -606,6 +624,87 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.getByRole('columnheader', { name: 'Status' })).toBeTruthy();
     expect(within(rowFor('Zed Declined Re')).getByText('DECLINED')).toBeTruthy();
     expect(within(rowFor('Farmers Group')).getByText('BOUND')).toBeTruthy();
+  });
+
+  it('keeps the share summary to one scrolling line and sorts every column', async () => {
+    frontierOverrides = {
+      'prog-farmers': { deltaShare: -0.1, optimalShare: 0.4, currentShare: 0.5 },
+      'prog-pacific': {
+        layerName: 'Whole-Acct Agg Retro — 25m xs 55m · 25m event cap',
+        status: 'AUTHORIZED',
+        deltaShare: 0.05,
+        optimalShare: 0.55,
+        currentShare: 0.5,
+      },
+    };
+    frontierExtraLayers = [
+      frontierLayer(
+        { programmeId: 'prog-retro-unl', cedentName: 'RoaringLion UNL Book', status: 'QUOTED' },
+        {
+          layerName: 'Whole-Account UNL Retro XL — 35m xs 45m (1@100%)',
+          direction: 'EXTERNAL_RETRO',
+          status: 'QUOTED',
+          currentShare: 1,
+          optimalShare: 0.9,
+          deltaShare: 0.2,
+        },
+      ),
+    ];
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    const hedge = await waitFor(() => rowFor('RoaringLion UNL Book'));
+    const hedgeText = hedge.textContent ?? '';
+    expect(hedgeText).toMatch(/RoaringLion UNL Book · Whole-Account UNL Retro XL/);
+    expect(hedgeText).not.toMatch(/35m xs 45m/);
+    expect(within(hedge).getByText('QUOTED')).toBeTruthy();
+    expect(within(hedge).getByText('90.0%')).toBeTruthy();
+    expect(within(hedge).getByText('$35m')).toBeTruthy();
+    expect(within(hedge).getByText('$45m')).toBeTruthy();
+    expect(within(hedge).getByText('1@100%')).toBeTruthy();
+    expect(hedge.querySelectorAll('.layer-name-text')).toHaveLength(1);
+
+    const pacific = rowFor('Pacific Mutual');
+    expect(pacific.textContent).toMatch(/Pacific Mutual · Whole-Acct Agg Retro/);
+    expect(within(pacific).getByText('AUTHORIZED')).toBeTruthy();
+    expect(within(pacific).getByText('$25m')).toBeTruthy();
+    expect(within(pacific).getByText('$55m')).toBeTruthy();
+    expect(within(pacific).getByText('—')).toBeTruthy();
+
+    const farmers = rowFor('Farmers Group');
+    expect(within(farmers).getByText('BOUND')).toBeTruthy();
+    expect(farmers.textContent).not.toMatch(/1st Cat XL —/);
+
+    const scroller = screen.getByTestId('share-summary-scroll');
+    expect(scroller.style.maxHeight).toBe('240px');
+    expect(scroller.style.overflowY).toBe('auto');
+    expect(scroller.querySelector('thead')).toBeTruthy();
+
+    const header = (name: string) => within(scroller).getByRole('columnheader', { name, exact: true });
+    for (const name of ['Cedent', 'Status', 'Share', 'Δ Share', 'Lim', 'xs', 'Reinst.']) {
+      expect(header(name)).toBeTruthy();
+    }
+
+    const names = () =>
+      [...scroller.querySelectorAll('tbody tr')].map((row) => row.textContent ?? '');
+    expect(names()[0]).toMatch(/Farmers Group/);
+
+    fireEvent.click(within(header('Lim')).getByRole('button'));
+    expect(names().map((text) => text.match(/Farmers Group|Pacific Mutual|RoaringLion UNL Book/)?.[0])).toEqual([
+      'Pacific Mutual',
+      'RoaringLion UNL Book',
+      'Farmers Group',
+    ]);
+
+    fireEvent.click(within(header('xs')).getByRole('button'));
+    expect(names()[0]).toMatch(/RoaringLion UNL Book/);
+    expect(names()[1]).toMatch(/Pacific Mutual/);
+
+    fireEvent.click(within(header('Status')).getByRole('button'));
+    expect(names().map((text) => text.match(/AUTHORIZED|BOUND|QUOTED/)?.[0])).toEqual(['AUTHORIZED', 'BOUND', 'QUOTED']);
+
+    fireEvent.click(within(header('Reinst.')).getByRole('button'));
+    expect(names()[0]).toMatch(/RoaringLion UNL Book/);
+    expect(header('Reinst.').getAttribute('aria-sort')).toBe('ascending');
   });
 
   it('goes back to the defaults on reset', async () => {

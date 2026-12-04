@@ -24,6 +24,7 @@ import {
   type RocMetricType,
 } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import { formatReinstatements, structureFromLabel, structureNameFromLabel } from '../utils/nodeLabels';
 import {
   clampSharePct,
   computeAutoBandBound,
@@ -211,6 +212,30 @@ function PortfolioStatusSummary({ layers, stale }: { layers: OptimizedLayerRow[]
       )}
     </div>
   );
+}
+
+function structureMoney(value: number | null): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return fmtMoneyM(value, Math.abs(value) >= 10 ? 0 : 1);
+}
+
+/** Cedent plus the structure name. The terms sentence becomes its own columns. */
+function shareRowLabel(row: { cedentName: string; layerName: string }): { cedent: string; structure: string } {
+  const structure = structureNameFromLabel(row.layerName);
+  if (!structure || structure === row.cedentName) return { cedent: row.cedentName, structure: '' };
+  return { cedent: row.cedentName, structure };
+}
+
+function structureLimitM(row: { layerName: string; limit1xM?: number }): number | null {
+  const parsed = structureFromLabel(row.layerName).limitM;
+  if (parsed != null) return parsed;
+  return row.limit1xM != null && row.limit1xM > 1e-9 ? row.limit1xM : null;
+}
+
+function structureAttachmentM(row: { layerName: string; attachment1xM?: number | null }): number | null {
+  const parsed = structureFromLabel(row.layerName).attachmentM;
+  if (parsed != null) return parsed;
+  return row.attachment1xM != null && Number.isFinite(row.attachment1xM) ? row.attachment1xM : null;
 }
 
 function DeltaBar({ deltaShare, maxAbsDelta }: { deltaShare: number; maxAbsDelta: number }) {
@@ -884,6 +909,19 @@ export function PortfolioOptimizer({
         return row.coTvar250Pct;
       case 'varpct':
         return row.coVar250Pct;
+      case 'cedent': {
+        const label = shareRowLabel(row);
+        return label.structure ? `${label.cedent} ${label.structure}` : label.cedent;
+      }
+      case 'structLimit':
+        return structureLimitM(row);
+      case 'xs':
+        return structureAttachmentM(row);
+      case 'reinst': {
+        const terms = structureFromLabel(row.layerName);
+        if (terms.reinstatements == null) return null;
+        return terms.reinstatements + (terms.reinstatementPct ?? 0) / 1e6;
+      }
       default:
         return null;
     }
@@ -2310,11 +2348,28 @@ export function PortfolioOptimizer({
                     <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 8 }}>
                       Share Summary — Proposed vs Initial (Δ)
                     </div>
-                    <div className="table-wrap"><table className="compact-table">
+                    <div
+                      className="table-wrap share-summary-scroll"
+                      data-testid="share-summary-scroll"
+                      style={{ maxHeight: 240, overflowY: 'auto' }}
+                    >
+                      <table className="dense-table layer-bounds">
+                      <colgroup>
+                        <col style={{ width: '26%' }} />
+                        <col style={{ width: '14%' }} />
+                        <col style={{ width: '10%' }} />
+                        <col style={{ width: '16%' }} />
+                        <col style={{ width: '12%' }} />
+                        <col style={{ width: '12%' }} />
+                        <col style={{ width: '10%' }} />
+                      </colgroup>
                       <thead>
                         <tr>
-                          <SortableTh column="layer" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))}>
-                            Layer
+                          <SortableTh column="cedent" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))}>
+                            Cedent
+                          </SortableTh>
+                          <SortableTh column="status" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} title="Deal status">
+                            Status
                           </SortableTh>
                           <SortableTh column="share" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num">
                             Share
@@ -2322,26 +2377,48 @@ export function PortfolioOptimizer({
                           <SortableTh column="delta" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))}>
                             Δ Share
                           </SortableTh>
+                          <SortableTh column="structLimit" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Limit">
+                            Lim
+                          </SortableTh>
+                          <SortableTh column="xs" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Retention (attachment)">
+                            xs
+                          </SortableTh>
+                          <SortableTh column="reinst" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Reinstatements">
+                            Reinst.
+                          </SortableTh>
                         </tr>
                       </thead>
                       <tbody>
-                        {shareTableRows.map((r) => (
-                          <tr key={r.layerKey} className={isOffRiskStatus(r.status) ? 'row-off-risk' : undefined}>
-                            <td style={{ whiteSpace: 'normal', minWidth: 125 }}>
-                              <div className="deal-name">
-                                {r.cedentName}
+                        {shareTableRows.map((r) => {
+                          const terms = structureFromLabel(r.layerName);
+                          const reinst = formatReinstatements(terms);
+                          const attachmentM = structureAttachmentM(r);
+                          const label = shareRowLabel(r);
+                          return (
+                            <tr key={r.layerKey} className={isOffRiskStatus(r.status) ? 'row-off-risk' : undefined} title={r.layerName}>
+                              <td className="deal-cell">
+                                <div className="deal-name">
+                                  <span className="layer-name-text">
+                                    <span>{label.cedent}</span>
+                                    {label.structure ? <span> · {label.structure}</span> : null}
+                                  </span>
+                                </div>
+                              </td>
+                              <td style={{ whiteSpace: 'nowrap' }}>
                                 <LayerStatusBadge status={r.status} direction={r.direction} />
-                              </div>
-                              <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{r.layerName}</div>
-                            </td>
-                            <td className="num" style={{ fontWeight: 700, color: 'var(--accent)' }}>
-                              {(r.optimalShare * 100).toFixed(1)}%
-                            </td>
-                            <td>
-                              <DeltaBar deltaShare={r.deltaShare} maxAbsDelta={maxAbsDelta} />
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                              <td className="num" style={{ fontWeight: 700, color: 'var(--accent)', whiteSpace: 'nowrap' }}>
+                                {(r.optimalShare * 100).toFixed(1)}%
+                              </td>
+                              <td style={{ whiteSpace: 'nowrap' }}>
+                                <DeltaBar deltaShare={r.deltaShare} maxAbsDelta={maxAbsDelta} />
+                              </td>
+                              <td className="num">{structureMoney(structureLimitM(r))}</td>
+                              <td className="num">{structureMoney(attachmentM)}</td>
+                              <td className="num" style={{ whiteSpace: 'nowrap' }}>{reinst ?? '—'}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table></div>
                   </div>

@@ -66,6 +66,8 @@ export interface OptimizedLayerRow {
   optimalShare: number;
   deltaShare: number;
   limit1xM?: number;
+  /** Retention at 100% when the layer label does not spell it out. */
+  attachment1xM?: number | null;
   premium1xM?: number;
   optimalLimitM: number;
   optimalPremiumM: number;
