@@ -224,6 +224,9 @@ class RetroHedgePackage(CamelModel):
     # cannot be mistaken for the rule the programme used.
     tower: bool = False
     min_bought_line_pct: float = 0.0
+    # None means the worker that built the package predates the $5m grid and these rules.
+    # The response model would otherwise fill tower and the minimum with their defaults.
+    retro_engine_rev: int | None = None
 
 
 class RetroHedgeIdea(CamelModel):

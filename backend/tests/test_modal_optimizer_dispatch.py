@@ -26,6 +26,9 @@ from fastapi.testclient import TestClient
 
 from app.engine.sim_generator import YeltTable
 from app.main import LINEAGE, app
+from app.engine.optimizer import OptimizerRequest
+from app.engine.retro_market import RETRO_ENGINE_REV
+from app.services import optimizer_dispatch as od
 from app.services.optimizer_dispatch import (
     DEFAULT_MODAL_APP_NAME,
     MODAL_APP_NAME_ENV,
@@ -38,6 +41,7 @@ from app.services.optimizer_dispatch import (
     decode_yelt,
     encode_yelt,
     execute_optimizer_payload,
+    explore_retro_worker_is_current,
     is_modal_configured,
 )
 
@@ -451,3 +455,108 @@ def test_modal_image_pins_sqlalchemy_that_exposes_sql_base(monkeypatch: pytest.M
     from sqlalchemy.sql.base import CompileState
 
     assert CompileState is sql_base.CompileState
+
+
+def _retro_request() -> OptimizerRequest:
+    return OptimizerRequest(
+        suggest_retro_from_market=True,
+        retro_stack_layers=True,
+        min_retro_line_share=1.0,
+    )
+
+
+def test_a_worker_without_the_retro_revision_is_not_current():
+    class _Stack:
+        retro_engine_rev = None
+
+    class _Point:
+        retro_stack = _Stack()
+
+    class _Result:
+        frontier = [_Point()]
+
+    assert explore_retro_worker_is_current(_Result()) is False
+
+    class _Current:
+        retro_engine_rev = RETRO_ENGINE_REV
+
+    class _CurrentPoint:
+        retro_stack = _Current()
+
+    class _CurrentResult:
+        frontier = [_CurrentPoint()]
+
+    assert explore_retro_worker_is_current(_CurrentResult()) is True
+
+    class _Empty:
+        frontier = []
+
+    assert explore_retro_worker_is_current(_Empty()) is True
+
+
+def test_stale_modal_retro_worker_is_replaced_by_the_local_engine(monkeypatch: pytest.MonkeyPatch):
+    """The live worker still returns $50m xs $1.6m at a partial line and omits the revision.
+
+    Validating that package reports the tower as off and the minimum as zero. The API has
+    the current engine, so the joint frontier is solved again here with the request intact.
+    """
+    od._retro_worker_stale_until = 0.0
+    monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "id")
+    monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "secret")
+    modal_calls: list[int] = []
+    local_calls: list[OptimizerRequest] = []
+
+    def invoke(payload: dict[str, Any], env: Any = None) -> dict[str, Any]:
+        modal_calls.append(1)
+        return {"operation": "explore", "result": {}}
+
+    class _Stale:
+        retro_engine_rev = None
+
+    class _Point:
+        retro_stack = _Stale()
+
+    class _Remote:
+        frontier = [_Point()]
+        manifest = None
+
+    def local(**kwargs: Any) -> _Remote:
+        local_calls.append(kwargs["req"])
+        fresh = _Remote()
+        fresh.frontier = [type("P", (), {"retro_stack": type("S", (), {"retro_engine_rev": RETRO_ENGINE_REV})()})()]
+        return fresh
+
+    monkeypatch.setattr(od, "build_optimizer_payload", lambda **kwargs: {"operation": "explore"})
+    monkeypatch.setattr(od, "_invoke_modal_function", invoke)
+    monkeypatch.setattr(od, "deserialize_optimizer_result", lambda operation, envelope: _Remote())
+    monkeypatch.setattr(od, "explore_efficient_frontier", local)
+
+    req = _retro_request()
+    try:
+        first = od.dispatch_optimizer_run(
+            operation="explore",
+            req=req,
+            programmes=[],
+            yelt=None,  # type: ignore[arg-type]
+            ind_yelt=None,  # type: ignore[arg-type]
+            lineage=None,  # type: ignore[arg-type]
+        )
+        assert modal_calls == [1]
+        assert len(local_calls) == 1
+        assert local_calls[0].retro_stack_layers is True
+        assert local_calls[0].min_retro_line_share == 1.0
+        assert first.frontier[0].retro_stack.retro_engine_rev == RETRO_ENGINE_REV
+
+        second = od.dispatch_optimizer_run(
+            operation="explore",
+            req=req,
+            programmes=[],
+            yelt=None,  # type: ignore[arg-type]
+            ind_yelt=None,  # type: ignore[arg-type]
+            lineage=None,  # type: ignore[arg-type]
+        )
+        assert modal_calls == [1]
+        assert len(local_calls) == 2
+        assert second.frontier[0].retro_stack.retro_engine_rev == RETRO_ENGINE_REV
+    finally:
+        od._retro_worker_stale_until = 0.0

@@ -13,7 +13,9 @@ Design invariants:
 from __future__ import annotations
 
 import io
+import logging
 import os
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -30,6 +32,7 @@ from app.engine.optimizer import (
     explore_efficient_frontier,
     solve_portfolio_optimization,
 )
+from app.engine.retro_market import RETRO_ENGINE_REV
 from app.engine.sim_generator import YeltTable, generate_synthetic_sim_set
 from app.models.domain import ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk
@@ -44,6 +47,11 @@ MODAL_ENVIRONMENT_ENV = "MODAL_ENVIRONMENT"
 
 DEFAULT_MODAL_APP_NAME = "roaring-lion-optimizer"
 MODAL_FUNCTION_NAME = "run_optimizer_job"
+# After a stale worker is seen, skip it for this long so the next retro run does not
+# pay for the old solve and then the real one. A later deploy is tried again after that.
+_RETRO_WORKER_STALE_FOR_S = 600.0
+_retro_worker_stale_until = 0.0
+_log = logging.getLogger(__name__)
 
 # Capacity /api/health reports for the optimizer. These match the machines the
 # job actually runs on. They are not a live probe and this module never imports
@@ -368,6 +376,80 @@ def _invoke_modal_function(
     return fn.remote(payload)
 
 
+def explore_retro_worker_is_current(result: Any) -> bool:
+    """True when every retro package on the frontier was built by the current engine.
+
+    An older Modal image omits ``retro_engine_rev``. Validating that package fills
+    ``tower`` with false and the bought-cover minimum with zero, which is how a run
+    that asked for a tower and a 100% line comes back as overlapping partial lines
+    at the raw 1-in-5 and 1-in-10 attachments.
+    """
+    frontier = getattr(result, "frontier", None) or []
+    stacks = [pt.retro_stack for pt in frontier if getattr(pt, "retro_stack", None) is not None]
+    if not stacks:
+        return True
+    return all(getattr(stack, "retro_engine_rev", None) == RETRO_ENGINE_REV for stack in stacks)
+
+
+def _mark_retro_worker_stale() -> None:
+    global _retro_worker_stale_until
+    _retro_worker_stale_until = time.monotonic() + _RETRO_WORKER_STALE_FOR_S
+
+
+def _retro_worker_known_stale() -> bool:
+    return time.monotonic() < _retro_worker_stale_until
+
+
+def _run_optimizer_locally(
+    *,
+    operation: OptimizerOperation,
+    req: OptimizerRequest,
+    programmes: list[ProgrammeDeal],
+    yelt: YeltTable,
+    ind_yelt: YeltTable,
+    lineage: LineageRegistry,
+    all_programmes: dict[str, ProgrammeDeal] | None,
+    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None,
+    num_points: int | None,
+) -> Any:
+    kwargs: dict[str, Any] = {}
+    if num_points is not None:
+        kwargs["num_points"] = num_points
+    if operation == "solve":
+        return solve_portfolio_optimization(
+            req=req,
+            programmes=programmes,
+            yelt=yelt,
+            ind_yelt=ind_yelt,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+        )
+    if operation == "frontier":
+        return compute_efficient_frontier(
+            req=req,
+            programmes=programmes,
+            yelt=yelt,
+            ind_yelt=ind_yelt,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            **kwargs,
+        )
+    if operation == "explore":
+        return explore_efficient_frontier(
+            req=req,
+            programmes=programmes,
+            yelt=yelt,
+            ind_yelt=ind_yelt,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            **kwargs,
+        )
+    raise ValueError(f"Unknown optimizer operation: {operation!r}")
+
+
 def dispatch_optimizer_run(
     *,
     operation: OptimizerOperation,
@@ -382,44 +464,29 @@ def dispatch_optimizer_run(
     num_points: int | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Any:
-    """Run an optimizer/frontier job on Modal when configured, otherwise locally in-process."""
-    if not is_modal_configured(env):
-        kwargs: dict[str, Any] = {}
-        if num_points is not None:
-            kwargs["num_points"] = num_points
-        if operation == "solve":
-            return solve_portfolio_optimization(
-                req=req,
-                programmes=programmes,
-                yelt=yelt,
-                ind_yelt=ind_yelt,
-                lineage=lineage,
-                all_programmes=all_programmes,
-                portfolio_unl_resolver=portfolio_unl_resolver,
-            )
-        if operation == "frontier":
-            return compute_efficient_frontier(
-                req=req,
-                programmes=programmes,
-                yelt=yelt,
-                ind_yelt=ind_yelt,
-                lineage=lineage,
-                all_programmes=all_programmes,
-                portfolio_unl_resolver=portfolio_unl_resolver,
-                **kwargs,
-            )
-        if operation == "explore":
-            return explore_efficient_frontier(
-                req=req,
-                programmes=programmes,
-                yelt=yelt,
-                ind_yelt=ind_yelt,
-                lineage=lineage,
-                all_programmes=all_programmes,
-                portfolio_unl_resolver=portfolio_unl_resolver,
-                **kwargs,
-            )
-        raise ValueError(f"Unknown optimizer operation: {operation!r}")
+    """Run an optimizer/frontier job on Modal when configured, otherwise locally in-process.
+
+    A joint retro explore whose worker omits the current retro revision is solved again
+    in this process. That worker still quotes $1.6m and $7.9m and ignores the tower and
+    the minimum line, and this process would otherwise describe that result as if the
+    tower had been off.
+    """
+    local_kwargs = dict(
+        operation=operation,
+        req=req,
+        programmes=programmes,
+        yelt=yelt,
+        ind_yelt=ind_yelt,
+        lineage=lineage,
+        all_programmes=all_programmes,
+        portfolio_unl_resolver=portfolio_unl_resolver,
+        num_points=num_points,
+    )
+    retro_explore = operation == "explore" and bool(req.suggest_retro_from_market)
+    if not is_modal_configured(env) or (retro_explore and _retro_worker_known_stale()):
+        if retro_explore and is_modal_configured(env):
+            _log.warning("Joint retro explore is running locally because the Modal worker is an older build")
+        return _run_optimizer_locally(**local_kwargs)
 
     unl_deals = None
     unl_linked = None
@@ -439,6 +506,14 @@ def dispatch_optimizer_run(
     )
     envelope = _invoke_modal_function(payload, env=env)
     result = deserialize_optimizer_result(operation, envelope)
+    if retro_explore and not explore_retro_worker_is_current(result):
+        _mark_retro_worker_stale()
+        _log.warning(
+            "Modal optimizer worker omitted retro engine rev %s. "
+            "Re-solving the joint retro frontier locally so the tower and the bought-cover minimum apply.",
+            RETRO_ENGINE_REV,
+        )
+        return _run_optimizer_locally(**local_kwargs)
     manifest = getattr(result, "manifest", None)
     if manifest is not None:
         lineage.save_manifest(manifest)
