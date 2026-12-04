@@ -188,6 +188,59 @@ export function nameFromLabel(label: string): string {
   return l.replace(/\s*\([^()]*\)\s*$/, '').trim() || l;
 }
 
+export interface StructureTerms {
+  limitM: number | null;
+  attachmentM: number | null;
+  reinstatements: number | null;
+  reinstatementPct: number | null;
+}
+
+const STRUCTURE_AMOUNT = String.raw`(\d+(?:\.\d+)?)(m|bn)`;
+const STRUCTURE_XS = new RegExp(`${STRUCTURE_AMOUNT}\\s+xs\\s+${STRUCTURE_AMOUNT}`, 'i');
+const STRUCTURE_REINSTATEMENTS = /\((\d+(?:\.\d+)?)@(\d+(?:\.\d+)?)%\)/;
+
+function amountToMillions(amount: string, unit: string): number {
+  const value = Number(amount);
+  return unit.toLowerCase() === 'bn' ? value * 1000 : value;
+}
+
+/** Limit, retention, and reinstatements written into a layer label by `nodeTerms`. */
+export function structureFromLabel(label: string): StructureTerms {
+  const raw = (label ?? '').trim();
+  const sep = raw.indexOf(LABEL_SEP);
+  const terms = sep >= 0 ? raw.slice(sep + LABEL_SEP.length) : raw;
+  const xs = STRUCTURE_XS.exec(terms);
+  const reinst = STRUCTURE_REINSTATEMENTS.exec(terms);
+  return {
+    limitM: xs ? amountToMillions(xs[1], xs[2]) : null,
+    attachmentM: xs ? amountToMillions(xs[3], xs[4]) : null,
+    reinstatements: reinst ? Number(reinst[1]) : null,
+    reinstatementPct: reinst ? Number(reinst[2]) : null,
+  };
+}
+
+/** Structure name with the limit / retention / reinstatement sentence removed. */
+export function structureNameFromLabel(label: string): string {
+  const raw = (label ?? '').trim();
+  const sep = raw.indexOf(LABEL_SEP);
+  if (sep >= 0) return raw.slice(0, sep).trim();
+  return raw
+    .replace(STRUCTURE_XS, ' ')
+    .replace(STRUCTURE_REINSTATEMENTS, ' ')
+    .replace(/·/g, ' ')
+    .replace(/\d+(?:\.\d+)?(?:m|bn)\s+event cap/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** "1@100%" when the label carries a reinstatement, otherwise nothing. */
+export function formatReinstatements(terms: StructureTerms): string | null {
+  if (terms.reinstatements == null) return null;
+  const count = trim(terms.reinstatements);
+  const pct = trim(terms.reinstatementPct ?? 100);
+  return `${count}@${pct}%`;
+}
+
 export function labelName(params: Params | undefined, label: string): string {
   const stored = params?.labelName;
   return typeof stored === 'string' ? stored.trim() : nameFromLabel(label);

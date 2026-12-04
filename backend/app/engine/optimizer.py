@@ -661,7 +661,11 @@ class OptimizedLayerRow(CamelModel):
     current_share: float
     optimal_share: float
     delta_share: float
+    # Solver limit. A hedge stays 0 here; the treaty limit is contract_limit_1x_m.
     limit_1x_m: float = 0.0
+    # Treaty limit and retention for display. Neither is an input to the loss model.
+    contract_limit_1x_m: float | None = None
+    attachment_1x_m: float | None = None
     premium_1x_m: float = 0.0
     optimal_limit_m: float
     optimal_premium_m: float
@@ -1220,6 +1224,8 @@ def _build_vectors(
             "status": "PLANNED",
             "current_share": 0.0,
             "limit_1x": 0.0,
+            # Display only. limit_1x stays 0, so this hedge is still priced at a zero solver limit.
+            "contract_limit_1x": float(req.retro_ilw_limit_m),
             "prem_1x": prem_ilw,
             "net_income_1x": -prem_ilw,
             "capital_1x": cap_ilw,
@@ -1699,6 +1705,26 @@ def detect_constraint_conflicts(req: OptimizerRequest, items: list[dict[str, Any
     return conflicts
 
 
+def _treaty_limit_1x(it: dict[str, Any]) -> float | None:
+    """Treaty limit for a frontier row. A hedge's solver limit_1x of 0 is not this figure."""
+    raw = it.get("contract_limit_1x")
+    if raw is None:
+        raw = it.get("limit_1x")
+    if raw is None:
+        return None
+    value = float(raw)
+    if value <= 1e-9:
+        return None
+    return round(value, 4)
+
+
+def _treaty_attachment_1x(it: dict[str, Any]) -> float | None:
+    raw = it.get("attachment_1x_m")
+    if raw is None:
+        return None
+    return round(float(raw), 4)
+
+
 def _gross_positive_sum(mat: np.ndarray) -> np.ndarray:
     """Sum positive entries across layers row-by-row without allocating a full-size copy of `mat`."""
     m, n_trials = mat.shape
@@ -1838,6 +1864,8 @@ def _compute_portfolio_snapshot(
                 optimal_share=round(w, 4),
                 delta_share=round(w - it["current_share"], 4),
                 limit_1x_m=round(it["limit_1x"], 4),
+                contract_limit_1x_m=_treaty_limit_1x(it),
+                attachment_1x_m=_treaty_attachment_1x(it),
                 premium_1x_m=round(it["prem_1x"], 4),
                 optimal_limit_m=round(w * it["limit_1x"], 4),
                 optimal_premium_m=round(w * it["prem_1x"], 4),
