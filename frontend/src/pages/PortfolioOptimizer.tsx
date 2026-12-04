@@ -300,13 +300,8 @@ export function PortfolioOptimizer({
   const [appliedRetroResult, setAppliedRetroResult] = useState<RetroApplyResponse | null>(null);
   const [numPoints, setNumPoints] = useState(12);
 
-  // Dynamic constraints builder (Analyze Re-style Add/Remove Constraints)
-  const [constraints, setConstraints] = useState<DynamicConstraint[]>([
-    { id: 'c-tvar-100', kind: 'TVAR', returnPeriod: 100, maxTvarM: 95, regionPerilKey: '' },
-    { id: 'c-tvar-250', kind: 'TVAR', returnPeriod: 250, maxTvarM: 115, regionPerilKey: '' },
-    { id: 'c-fl', kind: 'RP_CAP', regionPerilKey: 'US-FL-WS', maxLimitM: 75 },
-    { id: 'c-el', kind: 'EL_CAP', maxRatio: 0.35 },
-  ]);
+  // Nothing is seeded and nothing is written to browser storage. A refresh starts empty.
+  const [constraints, setConstraints] = useState<DynamicConstraint[]>([]);
   const [portfolioPolicy, setPortfolioPolicy] = useState<PortfolioPolicyState>(EMPTY_PORTFOLIO_POLICY);
   const [portfolioPolicyOpen, setPortfolioPolicyOpen] = useState(false);
 
