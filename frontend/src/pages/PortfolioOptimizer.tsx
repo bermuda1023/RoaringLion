@@ -28,6 +28,7 @@ import {
   clampSharePct,
   computeAutoBandBound,
   computeLayerDeployedCapitalM,
+  boundsPinnedForSolve,
   detectOptimizerConflicts,
   isHedgeDirection,
   isInForceHedgeLayer,
@@ -1047,11 +1048,16 @@ export function PortfolioOptimizer({
   const serverConflictsMatchCurrent =
     !resultIsStale && lastSolvedConstraintSig !== null && lastSolvedConstraintSig === currentConstraintSig;
 
+  const boundsForConflicts = useMemo(
+    () => boundsPinnedForSolve(conflictUniverseLayers, layerBounds, keepInForceHedges),
+    [conflictUniverseLayers, layerBounds, keepInForceHedges],
+  );
+
   const conflictAnalysis = useMemo(
     () =>
       detectOptimizerConflicts({
         layers: conflictUniverseLayers,
-        bounds: layerBounds,
+        bounds: boundsForConflicts,
         maxSingleCedentLimitM: activeSingleCedentCapM,
         fundCapitalM: totalCapital,
         minLineSizeShare: minLine,
@@ -1066,7 +1072,7 @@ export function PortfolioOptimizer({
       }),
     [
       conflictUniverseLayers,
-      layerBounds,
+      boundsForConflicts,
       activeSingleCedentCapM,
       totalCapital,
       minLine,

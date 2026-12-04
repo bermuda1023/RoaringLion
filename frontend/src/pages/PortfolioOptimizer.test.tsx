@@ -887,6 +887,33 @@ describe('PortfolioOptimizer deal status selection', () => {
     });
   });
 
+  it('counts locked quoted hedge premium in the fund-capital minimum before a run', async () => {
+    includeQuotedHedges = true;
+    cleanup();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PortfolioOptimizer />
+      </QueryClientProvider>,
+    );
+    await openConfig();
+    await screen.findByRole('checkbox', { name: /Lock RoaringLion UNL Book/ });
+    expect(screen.queryByTestId('optimizer-conflict-banner')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/Fund Capital \(\$M\)/), { target: { value: '9' } });
+    const banner = await screen.findByTestId('optimizer-conflict-banner');
+    expect(banner.textContent).toContain('$10.8m');
+    expect(rowFor('RoaringLion UNL Book').className).toContain('row-conflict-error');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Lock RoaringLion UNL Book/ }));
+    const min = screen.getByRole('spinbutton', {
+      name: /Minimum share % for RoaringLion UNL Book/,
+    });
+    fireEvent.change(min, { target: { value: '0' } });
+    fireEvent.blur(min);
+    await waitFor(() => expect(screen.queryByTestId('optimizer-conflict-banner')).toBeNull());
+  });
+
   it('lists every quoted retro row from the share summary, with its limit, until you unlock one', async () => {
     includeQuotedHedges = true;
     cleanup();
