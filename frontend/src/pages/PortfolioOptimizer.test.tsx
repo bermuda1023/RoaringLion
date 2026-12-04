@@ -823,6 +823,75 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(ilwAt).toBeGreaterThan(retentionAt);
   });
 
+  it('does not let a billions figure in the layer name replace retention', async () => {
+    frontierExtraLayers = [
+      frontierLayer(
+        { programmeId: 'prog-xl-dollar', cedentName: 'Dollar Name Cedent', status: 'BOUND' },
+        {
+          layerName: 'ILW desk $90B — 35m xs 45m',
+          contractLimit1xM: 35,
+          attachment1xM: 45,
+          deltaShare: -0.1,
+        },
+      ),
+      frontierLayer(
+        { programmeId: 'prog-xl-bn', cedentName: 'Billions Terms Cedent', status: 'BOUND' },
+        {
+          layerName: 'Cat XL — 50m xs 80m · 40bn industry',
+          contractLimit1xM: 50,
+          attachment1xM: 80,
+          deltaShare: 0.05,
+        },
+      ),
+      frontierLayer(
+        { programmeId: 'prog-ilw-saved', cedentName: 'Saved Trigger Cedent', status: 'QUOTED' },
+        {
+          layerName: '90bn industry FL Wind ILW — 25m @ 12bn industry',
+          direction: 'EXTERNAL_RETRO',
+          layerStructure: 'ILW',
+          limit1xM: 0,
+          contractLimit1xM: 25,
+          attachment1xM: 12,
+          industryTriggerBn: 40,
+          deltaShare: 0.2,
+        },
+      ),
+      frontierLayer(
+        { programmeId: 'prog-ilw-terms', cedentName: 'Terms Trigger Cedent', status: 'QUOTED' },
+        {
+          layerName: '90bn industry FL Wind ILW — 25m @ 40bn industry',
+          direction: 'EXTERNAL_RETRO',
+          layerStructure: 'ILW',
+          limit1xM: 0,
+          contractLimit1xM: 25,
+          attachment1xM: 40,
+          deltaShare: 0.15,
+        },
+      ),
+    ];
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    const dollarName = await waitFor(() => rowFor('Dollar Name Cedent'));
+    expect(within(dollarName).getByText('$45m')).toBeTruthy();
+    expect(dollarName.textContent).not.toMatch(/\$90bn/);
+
+    const billionsTerms = rowFor('Billions Terms Cedent');
+    expect(within(billionsTerms).getByText('$80m')).toBeTruthy();
+    expect(within(billionsTerms).getByText('$50m')).toBeTruthy();
+    expect(billionsTerms.textContent).not.toMatch(/\$40bn/);
+
+    const saved = rowFor('Saved Trigger Cedent');
+    expect(within(saved).getByText('$40bn')).toBeTruthy();
+    expect(saved.textContent).not.toMatch(/\$90bn/);
+    expect(saved.textContent).not.toMatch(/\$12bn/);
+    expect(saved.textContent).not.toMatch(/\$12(?:\.0)?m/);
+
+    const terms = rowFor('Terms Trigger Cedent');
+    expect(within(terms).getByText('$40bn')).toBeTruthy();
+    expect(terms.textContent).not.toMatch(/\$90bn/);
+    expect(terms.textContent).not.toMatch(/\$40(?:\.0)?m/);
+  });
+
   it('goes back to the defaults on reset', async () => {
     fireEvent.click(await openConfig());
     await waitFor(() => expect(candidateUrls().at(-1)?.getAll('includedStatuses')).toContain('DECLINED'));

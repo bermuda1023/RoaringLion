@@ -250,20 +250,23 @@ function formatIndustryTriggerBn(value: number): string {
   return `${value < 0 ? '-' : ''}$${text}bn`;
 }
 
-/** Industry trigger in billions. An ILW's attachment figure is this trigger, not retention. */
+function finiteAmount(value: number | null | undefined): number | null {
+  return value != null && Number.isFinite(value) ? value : null;
+}
+
+/** Industry trigger in billions. The saved field wins. The label is only a fallback, and only for an ILW. */
 function structureIndustryTriggerBn(row: {
   layerName: string;
   layerStructure?: string;
   industryTriggerBn?: number | null;
   attachment1xM?: number | null;
 }): number | null {
+  const saved = finiteAmount(row.industryTriggerBn);
+  if (saved != null) return saved;
+  if (row.layerStructure !== 'ILW') return null;
   const fromLabel = industryTriggerBnFromLabel(row.layerName);
   if (fromLabel != null) return fromLabel;
-  if (row.industryTriggerBn != null && Number.isFinite(row.industryTriggerBn)) return row.industryTriggerBn;
-  if (row.layerStructure === 'ILW' && row.attachment1xM != null && Number.isFinite(row.attachment1xM)) {
-    return row.attachment1xM;
-  }
-  return null;
+  return finiteAmount(row.attachment1xM);
 }
 
 function structureAttachmentM(row: {
