@@ -864,6 +864,116 @@ describe('PortfolioOptimizer deal status selection', () => {
     });
   });
 
+  it('applies a clicked preset after a newer catalog read claims the generation', async () => {
+    await openConfig();
+    await screen.findByText('Farmers Group');
+
+    const gates: { release: () => void }[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      const target = String(url);
+      if (target.includes('/api/optimizer/layers')) {
+        const catalog = bookCatalog(target);
+        return new Promise((resolve) => {
+          gates.push({ release: () => resolve(catalog as never) });
+        }) as never;
+      }
+      return Promise.resolve(candidatesPage(target) as never);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => expect(gates).toHaveLength(1));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
+    await waitFor(() => expect(gates.length).toBeGreaterThan(1));
+
+    await act(async () => {
+      gates[0].release();
+    });
+    await waitFor(() => {
+      const min = screen.getByRole('spinbutton', { name: /Minimum share % for Farmers Group/ }) as HTMLInputElement;
+      expect(min.value).toBe('45');
+    });
+    expect(screen.queryByText(/Could not apply bounds/)).toBeNull();
+
+    await act(async () => {
+      gates[1].release();
+    });
+    const min = screen.getByRole('spinbutton', { name: /Minimum share % for Farmers Group/ }) as HTMLInputElement;
+    expect(min.value).toBe('45');
+
+    const payload = await runAndGetPayload();
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-farmers::lyr')).toMatchObject({
+      minShare: 0.45,
+      maxShare: 0.55,
+      locked: false,
+    });
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-offpage::lyr')).toMatchObject({
+      minShare: 0.18,
+      maxShare: 0.22,
+      locked: false,
+    });
+  });
+
+  it('does not let an older preset replace a newer one', async () => {
+    await openConfig();
+    await screen.findByText('Farmers Group');
+
+    const gates: { release: () => void }[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      const target = String(url);
+      if (target.includes('/api/optimizer/layers')) {
+        const catalog = bookCatalog(target);
+        return new Promise((resolve) => {
+          gates.push({ release: () => resolve(catalog as never) });
+        }) as never;
+      }
+      return Promise.resolve(candidatesPage(target) as never);
+    });
+
+    const bandBtn = screen.getByRole('button', { name: '±10%' });
+    const lockBtn = screen.getByRole('button', { name: 'Lock All' });
+    // The first click disables the buttons on the next paint. Start Lock All in the capture
+    // phase, before that paint, so both catalog reads are in flight. Lock All is the older one.
+    bandBtn.addEventListener(
+      'click',
+      () => {
+        lockBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      },
+      { capture: true, once: true },
+    );
+    fireEvent.click(bandBtn);
+    await waitFor(() => expect(gates.length).toBeGreaterThan(1));
+    const older = gates[0];
+    const newer = gates[gates.length - 1];
+
+    await act(async () => {
+      newer.release();
+    });
+    await waitFor(() => {
+      const applied = screen.getByRole('spinbutton', { name: /Minimum share % for Farmers Group/ }) as HTMLInputElement;
+      expect(applied.value).toBe('45');
+    });
+
+    await act(async () => {
+      older.release();
+    });
+    const min = screen.getByRole('spinbutton', { name: /Minimum share % for Farmers Group/ }) as HTMLInputElement;
+    const max = screen.getByRole('spinbutton', { name: /Maximum share % for Farmers Group/ }) as HTMLInputElement;
+    expect(min.value).toBe('45');
+    expect(max.value).toBe('55');
+
+    const payload = await runAndGetPayload();
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-farmers::lyr')).toMatchObject({
+      minShare: 0.45,
+      maxShare: 0.55,
+      locked: false,
+    });
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-offpage::lyr')).toMatchObject({
+      minShare: 0.18,
+      maxShare: 0.22,
+      locked: false,
+    });
+  });
+
   it('optimizes retro hedges jointly inside the frontier explorer and confirms adding the stack to the book', async () => {
     localStorage.setItem(
       'roaringlion.retroMarketCurves',

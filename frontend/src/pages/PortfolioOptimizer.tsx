@@ -373,9 +373,12 @@ export function PortfolioOptimizer({
   const inForceKeysRef = useRef(new Set<string>());
   const [inForceKeyGeneration, setInForceKeyGeneration] = useState(0);
   // Catalog reads overlap: the search effect and a preset each fetch /layers. Only the newest
-  // read may replace the set, and a solve waits for that read so it does not omit a bound from
-  // a key the latest catalog has already dropped.
+  // read may replace the in-force set, and a solve waits for that read so it does not omit a
+  // bound from a key the latest catalog has already dropped. Preset clicks keep a separate
+  // generation: a later catalog read must not cancel the bounds, and an older preset must not
+  // replace a newer one.
   const catalogGeneration = useRef(0);
+  const presetGeneration = useRef(0);
   const catalogPending = useRef<{ generation: number; promise: Promise<void>; resolve: () => void } | null>(null);
   const replaceInForceKeys = useCallback(
     (layers: readonly { layerKey: string; direction: string; status: string; currentShare: number }[]) => {
@@ -857,14 +860,19 @@ export function PortfolioOptimizer({
   const applyLayerPreset = async (preset: 'band10' | 'band' | 'lockAll') => {
     setPresetBusy(true);
     setPresetError(null);
-    const generation = claimCatalogGeneration();
+    const catalogGen = claimCatalogGeneration();
+    const presetGen = ++presetGeneration.current;
     try {
       const catalog = await fetchJson<OptimizerLayerCatalogItem[]>(
         layersUrl({ view, mode, includedStatuses: customStatuses }),
       );
-      if (generation !== catalogGeneration.current) return;
+      // A newer click owns the bounds. Leave the in-force set to whichever catalog read is current.
+      if (presetGen !== presetGeneration.current) {
+        abandonCatalog(catalogGen);
+        return;
+      }
       const retro = !searchTerm && candidates?.retroCandidate ? [candidates.retroCandidate] : [];
-      publishCatalog(generation, catalog);
+      publishCatalog(catalogGen, catalog);
       const seen = new Set<string>();
       const targets: OptimizerLayerCatalogItem[] = [];
       for (const layer of [...catalog, ...retro]) {
@@ -886,12 +894,12 @@ export function PortfolioOptimizer({
         return next;
       });
     } catch (err) {
-      if (generation === catalogGeneration.current) {
-        abandonCatalog(generation);
+      if (presetGen === presetGeneration.current) {
         setPresetError(err instanceof Error ? err.message : 'Could not apply bounds to every layer');
       }
+      abandonCatalog(catalogGen);
     } finally {
-      setPresetBusy(false);
+      if (presetGen === presetGeneration.current) setPresetBusy(false);
     }
   };
 
