@@ -10,6 +10,7 @@ The default is one reinstatement at 100% of the original premium.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -18,7 +19,16 @@ from app.engine.pricing_link import deployed_capital_m
 from app.engine.sim_generator import YeltTable
 from app.models.enums import is_hedge_direction
 
-RETRO_LIMITS_M = (10.0, 25.0, 50.0)
+# Quoted covers sit on a $5m grid. The limit is not a variable inside the linear programme:
+# each width is priced on its own expected recovery, so its loss on line, and the rate read
+# off the curve, are its own. $5m steps keep that menu finite. The widest cover stays $50m.
+RETRO_QUOTE_STEP_M = 5.0
+RETRO_MIN_LIMIT_M = 5.0
+RETRO_MAX_LIMIT_M = 50.0
+RETRO_LIMITS_M = tuple(
+    float(RETRO_MIN_LIMIT_M + i * RETRO_QUOTE_STEP_M)
+    for i in range(int(round((RETRO_MAX_LIMIT_M - RETRO_MIN_LIMIT_M) / RETRO_QUOTE_STEP_M)) + 1)
+)
 RETRO_ATTACH_RETURN_PERIODS = (5.0, 10.0)
 # One reinstatement pays the occurrence limit once more. The rate is a percent of the original premium.
 DEFAULT_CAT_XL_REINSTATEMENTS = 1.0
@@ -163,28 +173,40 @@ def _curve_points(req: Any) -> dict[str, list[tuple[float, float]]]:
     return curves
 
 
+def snap_quote_m(value: float) -> float:
+    """Nearest multiple of $5m, and never below $5m.
+
+    A tie, such as $7.5m, goes up. The linear programme never sees an attachment of $7.9m.
+    """
+    step = float(RETRO_QUOTE_STEP_M)
+    units = math.floor((float(value) + step / 2.0) / step)
+    return float(max(1, units) * step)
+
+
 def _attachments(subject: np.ndarray) -> list[float]:
     found: list[float] = []
     for rp in RETRO_ATTACH_RETURN_PERIODS:
-        att = max(0.5, loss_at_return_period(subject, rp))
-        if not found or att > found[-1] + 1.0:
+        att = snap_quote_m(max(0.5, loss_at_return_period(subject, rp)))
+        if att not in found:
             found.append(att)
-    return found or [1.0]
+    found.sort()
+    return found or [RETRO_QUOTE_STEP_M]
 
 
 def stack_attachments(attachments: list[float]) -> list[float]:
     """Base attachments plus one step up, so a second layer can start where a first layer exhausts.
 
-    For each attachment already kept, the exhaust of a $10m, $25m and $50m cover is added.
-    A point within $1m of one already kept is dropped, the same spacing as the two return-period
-    attachments. Exhaust points are not themselves stepped up, so the menu stays one tower deep.
+    Seeds are moved onto the $5m grid. For each seed, the exhaust of every menu limit is added.
+    That exhaust is itself a multiple of $5m. Exhaust points are not stepped up again, so the
+    menu stays one tower deep.
     """
-    found = [round(float(a), 1) for a in attachments]
+    found = [snap_quote_m(a) for a in attachments]
+    found = list(dict.fromkeys(found))
     seeds = list(found)
     for att in seeds:
         for lim in RETRO_LIMITS_M:
-            nxt = round(float(att) + float(lim), 1)
-            if all(abs(nxt - prev) > 1.0 for prev in found):
+            nxt = snap_quote_m(float(att) + float(lim))
+            if nxt not in found:
                 found.append(nxt)
     found.sort()
     return found
@@ -539,10 +561,11 @@ def risk_summary(annual: np.ndarray) -> dict[str, float]:
 def _package_attachments(values: np.ndarray) -> list[float]:
     found: list[float] = []
     for rp in PACKAGE_ATTACH_RETURN_PERIODS:
-        att = max(0.5, loss_at_return_period(values, rp))
-        if not found or att > found[-1] + 1.0:
-            found.append(round(att, 1))
-    return found
+        att = snap_quote_m(max(0.5, loss_at_return_period(values, rp)))
+        if att not in found:
+            found.append(att)
+    found.sort()
+    return found or [RETRO_QUOTE_STEP_M]
 
 
 def _overlaps(a0: float, a1: float, b0: float, b1: float) -> bool:
@@ -644,7 +667,7 @@ def build_hedge_package(
         out: list[tuple[str, float, float, float]] = []
         for structure in structures:
             mine = [(a, a + lim) for s, a, lim, _ in chosen if s == structure]
-            atts = set(base_atts[structure]) | {round(a1, 1) for _, a1 in mine}
+            atts = set(base_atts[structure]) | {snap_quote_m(a1) for _, a1 in mine}
             for att in sorted(atts):
                 for lim in RETRO_LIMITS_M:
                     if any(_overlaps(att, att + lim, a0, a1) for a0, a1 in mine):
@@ -743,9 +766,10 @@ def build_hedge_package(
 def build_market_retro_items(subject: np.ndarray, yelt: YeltTable, req: Any) -> list[dict[str, Any]]:
     """Market covers priced off the curves.
 
-    The ordinary menu is two structures, two attachments and the three limits $10m, $25m and $50m.
-    With retro_stack_layers, each of those limits also contributes the attachment where it would
-    exhaust, so a second layer can sit on top of a first.
+    The ordinary menu is two structures, the $5m-grid attachments near 1-in-5 and 1-in-10, and
+    every limit from $5m to $50m in steps of $5m. Each width is priced from its own expected
+    recovery. With retro_stack_layers, each of those limits also contributes the attachment where
+    it would exhaust, so a second layer can sit on top of a first.
     """
     if subject.size == 0 or float(np.max(subject)) <= 1e-6:
         return []

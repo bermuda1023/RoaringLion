@@ -294,6 +294,7 @@ export function PortfolioOptimizer({
   const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
   const [minRetroLayers, setMinRetroLayers] = useState<number | null>(null);
   const [stackRetroLayers, setStackRetroLayers] = useState(false);
+  const [minRetroLineShare, setMinRetroLineShare] = useState(0.5);
   const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(null);
   const [minRetroRol, setMinRetroRol] = useState<number | null>(null);
   const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
@@ -482,6 +483,7 @@ export function PortfolioOptimizer({
       minRetroLayers: useRetro ? minRetroLayers : null,
       maxRetroLayers: useRetro ? maxRetroLayers : null,
       retroStackLayers: useRetro ? stackRetroLayers : false,
+      minRetroLineShare: useRetro ? minRetroLineShare : 0,
       minRetroRolPct: useRetro ? minRetroRol : null,
       maxRetroRolPct: useRetro ? maxRetroRol : null,
       retroCostOfCapitalPct: retroCostOfCapital,
@@ -513,6 +515,7 @@ export function PortfolioOptimizer({
       minRetroLayers,
       maxRetroLayers,
       stackRetroLayers,
+      minRetroLineShare,
       minRetroRol,
       maxRetroRol,
       retroCostOfCapital,
@@ -1139,7 +1142,7 @@ export function PortfolioOptimizer({
                       </label>
                       <label
                         style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
-                        title="Off: covers that share a band can both be bought, as long as their lines add to at most 100%. On: two covers of the same type cannot share a band, and the menu adds a layer that starts where a $10m, $25m or $50m cover would run out, so the next layer can sit on top. A layer that is bought is at least a 5% line."
+                        title="Off: covers that share a band can both be bought, as long as their lines add to at most 100%. On: two covers of the same type cannot share a band, and the menu adds a layer that starts where a $5m-grid cover would run out, so the next layer can sit on top. A layer that is bought is at least a 5% line."
                       >
                         <input
                           type="checkbox"
@@ -1148,6 +1151,26 @@ export function PortfolioOptimizer({
                           onChange={(e) => setStackRetroLayers(e.target.checked)}
                         />
                         Stack retro in a non-overlapping tower
+                      </label>
+                      <label
+                        style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                        title="A retro cover is not bought, or it is at least this share of the layer. Inwards lines and these covers are chosen in one solve. 0 allows any share."
+                      >
+                        Min line on a bought cover %
+                        <input
+                          type="number"
+                          aria-label="Min line on a bought cover"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={Number((minRetroLineShare * 100).toFixed(1))}
+                          onChange={(e) => {
+                            const next = e.target.value === '' ? 0 : Number(e.target.value);
+                            const pct = Number.isFinite(next) ? Math.min(100, Math.max(0, next)) : 50;
+                            setMinRetroLineShare(pct / 100);
+                          }}
+                          style={{ width: 52, marginLeft: 4 }}
+                        />
                       </label>
                       {buyCatXl && (
                         <>

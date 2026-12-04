@@ -319,8 +319,10 @@ class OptimizerRequest(CamelModel):
     min_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
     max_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
     # When on, same-structure market covers whose bands overlap cannot both be bought, and the
-    # menu includes the attachment where a $10m, $25m or $50m cover would exhaust.
+    # menu includes the attachment where a $5m-grid cover would exhaust.
     retro_stack_layers: bool = False
+    # A market cover is not bought, or its line is at least this share. Opens at half the layer.
+    min_retro_line_share: float = Field(default=0.5, ge=0, le=1.0, allow_inf_nan=False)
     retro_cost_of_capital_pct: float = Field(default=10.0, ge=0, le=100, allow_inf_nan=False)
     max_retro_spend_pct_gross_prem: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
 
@@ -2013,10 +2015,10 @@ _HIGHS_DUAL_SIP = 2
 
 
 def configured_optimizer_cores(env: Mapping[str, str] | None = None) -> int:
-    """Cores an LP solve may use.
+    """Cores a solve may use.
 
-    Unset, blank, unparseable, or values below 2 mean one core: the existing
-    serial dual simplex.
+    Unset, blank, unparseable, or values below 2 mean one core. The API host
+    leaves the variable unset. The Modal worker sets it to the cores it reserved.
     """
     source = os.environ if env is None else env
     raw = (source.get(OPTIMIZER_CORES_ENV) or "").strip()
@@ -2049,14 +2051,27 @@ def optimizer_thread_count(env: Mapping[str, str] | None = None) -> int:
 
 
 def _configure_highs_for_reserved_cores(h: highspy.Highs, *, use_milp: bool) -> None:
-    """Point an LP at the reserved cores without changing the simplex pivot sequence.
+    """Use reserved cores without changing the simplex pivot rule.
 
-    Integer layer-cap models stay on serial dual simplex. One core leaves HiGHS
-    at its default, which is the API host's current solver.
+    A linear model uses dual SIP, which shares each pivot and keeps the serial
+    pivot sequence. An integer model keeps serial dual simplex at every node
+    and uses the cores to search the tree. One core leaves HiGHS at its default,
+    which is the API host's current solver.
     """
-    if use_milp:
-        return
     workers = optimizer_thread_count()
+    if use_milp:
+        if workers <= 1:
+            return
+        options = (
+            ("parallel", "off"),
+            ("threads", workers),
+            ("simplex_strategy", 1),
+        )
+        for name, value in options:
+            status = h.setOptionValue(name, value)
+            if int(status) != int(highspy.HighsStatus.kOk):
+                raise RuntimeError(f"HiGHS option {name}={value} was rejected: {status}")
+        return
     if workers <= 1:
         return
     # `parallel` defaults to "choose", and HiGHS then keeps one-thread dual simplex.
@@ -2099,6 +2114,17 @@ class _HighsModelHandle:
     roc_constraints: list[RocConstraint] | None = None
 
 
+def _request_uses_integers(req: OptimizerRequest) -> bool:
+    """True when the programme has a 0/1 decision, before the retro menu is built."""
+    return bool(
+        req.min_line_size_share > 1e-6
+        or req.min_retro_line_share > 1e-6
+        or req.retro_stack_layers
+        or req.min_retro_layers is not None
+        or req.max_retro_layers is not None
+    )
+
+
 def _build_highs_model(
     *,
     req: OptimizerRequest,
@@ -2121,14 +2147,19 @@ def _build_highs_model(
     retro_idxs = [i for i, it in enumerate(items) if it.get("retro_market") and not it.get("retro_blocked")]
     line_milp = req.min_line_size_share > 1e-6
     stack_retro = bool(req.retro_stack_layers) and bool(retro_idxs)
+    retro_line_floor = float(req.min_retro_line_share) > 1e-6
     retro_binary = bool(retro_idxs) and (
-        stack_retro or req.min_retro_layers is not None or req.max_retro_layers is not None
+        stack_retro
+        or retro_line_floor
+        or req.min_retro_layers is not None
+        or req.max_retro_layers is not None
     )
     n_retro_bin = len(retro_idxs) if retro_binary else 0
     use_milp = line_milp or retro_binary
-    if retro_binary and not line_milp:
-        h.setOptionValue("mip_rel_gap", 0.005)
-        h.setOptionValue("time_limit", 4.0)
+    if use_milp:
+        # Prove the joint inwards and outwards choice. A feasible stop is still kept, and named Feasible.
+        h.setOptionValue("time_limit", 120.0)
+        h.setOptionValue("mip_rel_gap", 0.0001)
     _configure_highs_for_reserved_cores(h, use_milp=use_milp)
 
     # Decision variables w_0..w_{m-1} (strictly capped in [0, 1])
@@ -2262,8 +2293,10 @@ def _build_highs_model(
             tag="retro_spend",
         )
     if n_retro_bin:
-        # A tower layer that is on is at least a 5% line, so a dust share cannot block the band.
-        min_active_line = 0.05 if stack_retro or (req.min_retro_layers is not None and req.min_retro_layers > 0) else 0.0
+        # A bought cover is at least the stated line. A layer-count minimum still refuses a dust share.
+        min_active_line = float(req.min_retro_line_share)
+        if min_active_line <= 1e-6 and req.min_retro_layers is not None and req.min_retro_layers > 0:
+            min_active_line = 0.05
         binary_of = {item_i: retro_y_start + j for j, item_i in enumerate(retro_idxs)}
         for j, i in enumerate(retro_idxs):
             h.addRow(-highspy.kHighsInf, 0.0, 2, [i, retro_y_start + j], [1.0, -1.0])
@@ -3181,7 +3214,7 @@ def solve_portfolio_optimization(
     has_blocking_conflict = any(c.severity == "ERROR" for c in conflicts)
 
     if has_blocking_conflict:
-        solver_name = "HiGHS MILP" if req.min_line_size_share > 1e-6 else "HiGHS LP"
+        solver_name = "HiGHS MILP" if _request_uses_integers(req) else "HiGHS LP"
         status_str = "Infeasible"
         opt_w = cur_w
         diags = []
@@ -3760,7 +3793,7 @@ def explore_efficient_frontier(
     if any(c.severity == "ERROR" for c in conflicts):
         del w_mat_buf, mat
         _trim_memory()
-        solver_name = "HiGHS MILP" if req.min_line_size_share > 1e-6 else "HiGHS LP"
+        solver_name = "HiGHS MILP" if _request_uses_integers(req) else "HiGHS LP"
         infeasible_pts = [
             FrontierExplorerPoint(
                 point_index=idx,
@@ -3841,7 +3874,7 @@ def explore_efficient_frontier(
     # is genuinely Pareto-efficient, regardless of which primary objective selects the recommended point.
     # Layer-count caps are on/off integers. Keep them off the frontier sweep so those solves stay linear.
     # A later re-solve puts the caps back, and still maximises expected profit at that point's cap.
-    # retro_stack_layers is not cleared: a tower has to stay non-overlapping on every point.
+    # retro_stack_layers and min_retro_line_share are not cleared: every point keeps the same bought-cover rule.
     sweep_req = layer_req.model_copy(
         update={"objective": "MAX_EXPECTED_PROFIT", "min_retro_layers": None, "max_retro_layers": None}
     )

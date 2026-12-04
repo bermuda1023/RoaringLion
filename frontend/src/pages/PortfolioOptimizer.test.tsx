@@ -618,6 +618,7 @@ describe('PortfolioOptimizer deal status selection', () => {
       includeRetroAggXl?: boolean;
       includeRetroCatXl?: boolean;
       retroStackLayers?: boolean;
+      minRetroLineShare?: number;
       lockInForceHedges?: boolean;
       retroCostOfCapitalPct?: number;
       retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
@@ -626,10 +627,15 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(on.includeRetroAggXl).toBe(true);
     expect(on.includeRetroCatXl).toBe(true);
     expect(on.retroStackLayers).toBe(false);
+    expect(on.minRetroLineShare).toBe(0.5);
     expect(on.lockInForceHedges).toBe(true);
     expect(on.retroCostOfCapitalPct).toBe(10);
     expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
     expect(localStorage.getItem('roaringlion.retroMarketCurves')).toContain('"rolPct":1');
+
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Min line on a bought cover' }), { target: { value: '25' } });
+    const sized = (await runAndGetPayload()) as { minRetroLineShare?: number };
+    expect(sized.minRetroLineShare).toBe(0.25);
 
     fireEvent.click(screen.getByRole('checkbox', { name: /Stack retro in a non-overlapping tower/ }));
     const stacked = (await runAndGetPayload()) as { retroStackLayers?: boolean };

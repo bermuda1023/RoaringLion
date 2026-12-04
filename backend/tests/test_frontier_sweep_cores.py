@@ -4,7 +4,7 @@ No Modal process and no tokens. Unset ``ROARINGLION_OPTIMIZER_CORES`` keeps
 one-thread dual simplex, which is what the 1 CPU API host runs. When the env
 var is set, each LP uses HiGHS dual SIP across that many cores (capped by the
 CPUs this process can run on) and the published frontier matches the serial run.
-Integer layer-cap models stay serial.
+An integer model keeps serial dual simplex at each node and, when cores are reserved, uses those cores to search the tree.
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ def test_lp_solve_sets_sip_across_the_core_count(monkeypatch: pytest.MonkeyPatch
     }
 
 
-def test_one_core_and_layer_cap_milp_leave_the_serial_solver(monkeypatch: pytest.MonkeyPatch):
+def test_one_core_stays_serial_and_a_milp_searches_on_reserved_cores(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(OPTIMIZER_CORES_ENV, raising=False)
     serial = highspy.Highs()
     before = _highs_options(serial)
@@ -104,7 +104,13 @@ def test_one_core_and_layer_cap_milp_leave_the_serial_solver(monkeypatch: pytest
     monkeypatch.setattr("app.engine.optimizer._available_cpus", lambda: 8)
     milp = highspy.Highs()
     _configure_highs_for_reserved_cores(milp, use_milp=True)
-    assert _highs_options(milp) == before
+    assert _highs_options(milp) == {
+        "parallel": "off",
+        "threads": 8,
+        "simplex_strategy": 1,
+        "simplex_min_concurrency": before["simplex_min_concurrency"],
+        "simplex_max_concurrency": before["simplex_max_concurrency"],
+    }
 
 
 def test_frontier_sweep_uses_configured_cores_and_matches_serial(monkeypatch: pytest.MonkeyPatch):

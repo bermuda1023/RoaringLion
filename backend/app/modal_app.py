@@ -43,7 +43,9 @@ BACKEND_APP_DIR = REPO_ROOT / "backend" / "app"
 APP_NAME = "roaring-lion-optimizer"
 CPU_CORES = 8.0
 MEMORY_MIB = 16384
-TIMEOUT_SECONDS = 600
+# A joint frontier prices every $5m cover and may solve an integer programme at
+# each point. Each solve stops at 120 seconds. The worker allows two hours for the job.
+TIMEOUT_SECONDS = 7200
 
 # Exact pin, same as backend/pyproject.toml. The worker imports the ORM
 # (optimizer_dispatch -> lineage -> app.db). sqlalchemy.orm.context then
@@ -67,8 +69,9 @@ optimizer_image = (
             "PATH": "/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "PYTHONPATH": "/app/backend",
             "RAYON_NUM_THREADS": str(int(CPU_CORES)),
-            # LP solves read this and run dual simplex across that many cores.
-            # The API host does not set it, so the 1-CPU process stays serial.
+            # Linear solves run dual SIP across these cores. Integer solves search
+            # the tree across them, and each node stays serial dual simplex.
+            # The API host does not set it, so that process stays on one core.
             "ROARINGLION_OPTIMIZER_CORES": str(int(CPU_CORES)),
             "MALLOC_ARENA_MAX": "2",
         }
