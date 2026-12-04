@@ -755,6 +755,43 @@ describe('PortfolioOptimizer deal status selection', () => {
     });
   });
 
+  it('sends a stored bound when a hedge leaves the in-force set during a search', async () => {
+    await openConfig();
+    await screen.findByText('RoaringLion UNL Retro');
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => {
+      const min = screen.getByRole('spinbutton', {
+        name: /Minimum share % for RoaringLion UNL Retro/,
+      }) as HTMLInputElement;
+      expect(min.value).toBe('90');
+    });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
+    await waitFor(() => expect(screen.queryByText('RoaringLion UNL Retro')).toBeNull());
+    const hidden = await runAndGetPayload();
+    expect(hidden.lockInForceHedges).toBe(true);
+    expect(hidden.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
+
+    hedgeInForce = false;
+    const layersBefore = fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/optimizer/layers')).length;
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'pacific' } });
+    await waitFor(() => {
+      const layersAfter = fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/optimizer/layers')).length;
+      expect(layersAfter).toBeGreaterThan(layersBefore);
+      expect(candidateUrls().at(-1)?.get('search')).toBe('pacific');
+      expect(screen.queryByText('RoaringLion UNL Retro')).toBeNull();
+    });
+    const released = await runAndGetPayload();
+    expect(released.lockInForceHedges).toBe(true);
+    expect(released.layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
+      minShare: 0.9,
+      maxShare: 1,
+      locked: false,
+      excluded: false,
+    });
+  });
+
   it('optimizes retro hedges jointly inside the frontier explorer and confirms adding the stack to the book', async () => {
     localStorage.setItem(
       'roaringlion.retroMarketCurves',
