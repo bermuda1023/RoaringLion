@@ -24,7 +24,7 @@ import {
   type RocMetricType,
 } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
-import { formatReinstatements, structureFromLabel, structureNameFromLabel } from '../utils/nodeLabels';
+import { formatReinstatements, industryTriggerBnFromLabel, structureFromLabel, structureNameFromLabel } from '../utils/nodeLabels';
 import {
   clampSharePct,
   computeAutoBandBound,
@@ -241,7 +241,36 @@ function structureLimitM(row: {
   return treatyAmount(row.contractLimit1xM) ?? treatyAmount(row.limit1xM);
 }
 
-function structureAttachmentM(row: { layerName: string; attachment1xM?: number | null }): number | null {
+function formatIndustryTriggerBn(value: number): string {
+  const abs = Math.abs(value);
+  const digits = abs >= 10 || Number.isInteger(abs) ? 0 : 1;
+  const text = abs.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${value < 0 ? '-' : ''}$${text}bn`;
+}
+
+/** Industry trigger in billions. An ILW's attachment figure is this trigger, not retention. */
+function structureIndustryTriggerBn(row: {
+  layerName: string;
+  layerStructure?: string;
+  industryTriggerBn?: number | null;
+  attachment1xM?: number | null;
+}): number | null {
+  const fromLabel = industryTriggerBnFromLabel(row.layerName);
+  if (fromLabel != null) return fromLabel;
+  if (row.industryTriggerBn != null && Number.isFinite(row.industryTriggerBn)) return row.industryTriggerBn;
+  if (row.layerStructure === 'ILW' && row.attachment1xM != null && Number.isFinite(row.attachment1xM)) {
+    return row.attachment1xM;
+  }
+  return null;
+}
+
+function structureAttachmentM(row: {
+  layerName: string;
+  layerStructure?: string;
+  industryTriggerBn?: number | null;
+  attachment1xM?: number | null;
+}): number | null {
+  if (structureIndustryTriggerBn(row) != null) return null;
   const parsed = structureFromLabel(row.layerName).attachmentM;
   if (parsed != null) return parsed;
   const value = row.attachment1xM;
@@ -925,8 +954,11 @@ export function PortfolioOptimizer({
       }
       case 'structLimit':
         return structureLimitM(row);
-      case 'xs':
+      case 'xs': {
+        const triggerBn = structureIndustryTriggerBn(row);
+        if (triggerBn != null) return triggerBn * 1000;
         return structureAttachmentM(row);
+      }
       case 'reinst': {
         const terms = structureFromLabel(row.layerName);
         if (terms.reinstatements == null) return null;
@@ -2390,7 +2422,7 @@ export function PortfolioOptimizer({
                           <SortableTh column="structLimit" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Limit">
                             Lim
                           </SortableTh>
-                          <SortableTh column="xs" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Retention (attachment)">
+                          <SortableTh column="xs" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Retention (attachment). An ILW shows its industry trigger in billions.">
                             xs
                           </SortableTh>
                           <SortableTh column="reinst" sort={shareSort} onSort={(column) => setShareSort((current) => toggleSort(current, column))} className="num" title="Reinstatements">
@@ -2402,7 +2434,8 @@ export function PortfolioOptimizer({
                         {shareTableRows.map((r) => {
                           const terms = structureFromLabel(r.layerName);
                           const reinst = formatReinstatements(terms);
-                          const attachmentM = structureAttachmentM(r);
+                          const triggerBn = structureIndustryTriggerBn(r);
+                          const attachmentM = triggerBn == null ? structureAttachmentM(r) : null;
                           const label = shareRowLabel(r);
                           return (
                             <tr key={r.layerKey} className={isOffRiskStatus(r.status) ? 'row-off-risk' : undefined} title={r.layerName}>
@@ -2424,7 +2457,9 @@ export function PortfolioOptimizer({
                                 <DeltaBar deltaShare={r.deltaShare} maxAbsDelta={maxAbsDelta} />
                               </td>
                               <td className="num">{structureMoney(structureLimitM(r))}</td>
-                              <td className="num">{structureMoney(attachmentM)}</td>
+                              <td className="num" title={triggerBn != null ? 'Industry trigger' : undefined}>
+                                {triggerBn != null ? formatIndustryTriggerBn(triggerBn) : structureMoney(attachmentM)}
+                              </td>
                               <td className="num" style={{ whiteSpace: 'nowrap' }}>{reinst ?? '—'}</td>
                             </tr>
                           );

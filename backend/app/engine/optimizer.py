@@ -666,6 +666,9 @@ class OptimizedLayerRow(CamelModel):
     # Treaty limit and retention for display. Neither is an input to the loss model.
     contract_limit_1x_m: float | None = None
     attachment_1x_m: float | None = None
+    layer_structure: str = ""
+    # Industry-index trigger in billions. Not retention, and not client or portfolio TIV.
+    industry_trigger_bn: float | None = None
     premium_1x_m: float = 0.0
     optimal_limit_m: float
     optimal_premium_m: float
@@ -1236,6 +1239,8 @@ def _build_vectors(
             "standalone_roc_pct": (prof_ilw / cap_ilw) * 100.0 if cap_ilw > 1e-9 else 0.0,
             "layer_structure": "ILW",
             "attachment_1x_m": None,
+            # Display only. Billions of industry loss, not retention and not client or portfolio TIV.
+            "industry_trigger_bn": float(req.retro_ilw_trigger_bn),
             "region_perils": ["US-FL-WS"],
         })
         if build_matrix:
@@ -1718,11 +1723,40 @@ def _treaty_limit_1x(it: dict[str, Any]) -> float | None:
     return round(value, 4)
 
 
-def _treaty_attachment_1x(it: dict[str, Any]) -> float | None:
-    raw = it.get("attachment_1x_m")
+def _is_ilw_item(it: dict[str, Any]) -> bool:
+    return str(it.get("layer_structure") or "") == "ILW"
+
+
+def _finite_amount(raw: Any) -> float | None:
     if raw is None:
         return None
-    return round(float(raw), 4)
+    value = float(raw)
+    if value != value:
+        return None
+    return value
+
+
+def _treaty_attachment_1x(it: dict[str, Any]) -> float | None:
+    """Retention in millions. An ILW stores its industry trigger in this field, in billions."""
+    if _is_ilw_item(it):
+        return None
+    value = _finite_amount(it.get("attachment_1x_m"))
+    if value is None:
+        return None
+    return round(value, 4)
+
+
+def _industry_trigger_bn(it: dict[str, Any]) -> float | None:
+    """Industry-index trigger in billions. Not retention, and not client or portfolio TIV."""
+    if not _is_ilw_item(it):
+        return None
+    raw = it.get("industry_trigger_bn")
+    if raw is None:
+        raw = it.get("attachment_1x_m")
+    value = _finite_amount(raw)
+    if value is None:
+        return None
+    return round(value, 4)
 
 
 def _gross_positive_sum(mat: np.ndarray) -> np.ndarray:
@@ -1866,6 +1900,8 @@ def _compute_portfolio_snapshot(
                 limit_1x_m=round(it["limit_1x"], 4),
                 contract_limit_1x_m=_treaty_limit_1x(it),
                 attachment_1x_m=_treaty_attachment_1x(it),
+                layer_structure=str(it.get("layer_structure") or ""),
+                industry_trigger_bn=_industry_trigger_bn(it),
                 premium_1x_m=round(it["prem_1x"], 4),
                 optimal_limit_m=round(w * it["limit_1x"], 4),
                 optimal_premium_m=round(w * it["prem_1x"], 4),

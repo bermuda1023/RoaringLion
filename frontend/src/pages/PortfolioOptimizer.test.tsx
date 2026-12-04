@@ -758,6 +758,71 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(hedgeAt).toBeGreaterThan(assumedAt);
   });
 
+  it('shows an ILW industry trigger in billions, not as millions of retention', async () => {
+    frontierExtraLayers = [
+      frontierLayer(
+        { programmeId: 'prog-ilw-bare', cedentName: 'Bare ILW Cedent', status: 'BOUND' },
+        {
+          layerName: 'FL Wind ILW',
+          direction: 'EXTERNAL_RETRO',
+          layerStructure: 'ILW',
+          limit1xM: 0,
+          contractLimit1xM: 25,
+          attachment1xM: 40,
+          industryTriggerBn: 40,
+          deltaShare: -0.2,
+        },
+      ),
+      frontierLayer(
+        { programmeId: 'prog-ilw-labeled', cedentName: 'Labeled ILW Cedent', status: 'QUOTED' },
+        {
+          layerName: 'FL Wind ILW — 25m @ 40bn industry',
+          direction: 'EXTERNAL_RETRO',
+          layerStructure: 'ILW',
+          limit1xM: 0,
+          contractLimit1xM: 25,
+          attachment1xM: 40,
+          deltaShare: 0.1,
+        },
+      ),
+      frontierLayer(
+        { programmeId: 'prog-xl-retention', cedentName: 'Retention Cedent', status: 'BOUND' },
+        {
+          layerName: 'Occ XL',
+          limit1xM: 0,
+          contractLimit1xM: 50,
+          attachment1xM: 55,
+          deltaShare: 0.05,
+        },
+      ),
+    ];
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    const bare = await waitFor(() => rowFor('Bare ILW Cedent'));
+    expect(within(bare).getByText('$40bn')).toBeTruthy();
+    expect(within(bare).getByText('$25m')).toBeTruthy();
+    expect(bare.textContent).not.toMatch(/\$40(?:\.0)?m/);
+
+    const labeled = rowFor('Labeled ILW Cedent');
+    expect(within(labeled).getByText('$40bn')).toBeTruthy();
+    expect(labeled.textContent).not.toMatch(/\$40(?:\.0)?m/);
+
+    const retention = rowFor('Retention Cedent');
+    expect(within(retention).getByText('$55m')).toBeTruthy();
+    expect(retention.textContent).not.toMatch(/bn/);
+
+    const scroller = screen.getByTestId('share-summary-scroll');
+    const xs = within(scroller).getByRole('columnheader', {
+      name: (accessibleName: string) => accessibleName === 'xs',
+    });
+    fireEvent.click(within(xs).getByRole('button'));
+    const order = [...scroller.querySelectorAll('tbody tr')].map((row) => row.textContent ?? '');
+    const retentionAt = order.findIndex((text) => text.includes('Retention Cedent'));
+    const ilwAt = order.findIndex((text) => text.includes('Bare ILW Cedent'));
+    expect(retentionAt).toBeGreaterThanOrEqual(0);
+    expect(ilwAt).toBeGreaterThan(retentionAt);
+  });
+
   it('goes back to the defaults on reset', async () => {
     fireEvent.click(await openConfig());
     await waitFor(() => expect(candidateUrls().at(-1)?.getAll('includedStatuses')).toContain('DECLINED'));
