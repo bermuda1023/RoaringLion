@@ -103,8 +103,8 @@ describe('frontierMetrics helpers', () => {
 
   it('peaks on return on trust collateral, not the 1-in-250 TVaR ratio', () => {
     const frontier = [
-      makePoint(0, { expectedProfitM: 20, deployedCollateralM: 80, returnToTvar250: 0.2 }),
-      makePoint(1, { expectedProfitM: 30, deployedCollateralM: 200, returnToTvar250: 0.784 }),
+      makePoint(0, { expectedProfitM: 20, deployedCollateralM: 80, returnToTvar250: 0.2, returnToStdDev: 4.5, stdDevM: 2 }),
+      makePoint(1, { expectedProfitM: 30, deployedCollateralM: 200, returnToTvar250: 0.784, returnToStdDev: 1.2, stdDevM: 20 }),
       makePoint(2, { expectedProfitM: 40, deployedCollateralM: 400, returnToTvar250: 0.3 }, 'Infeasible'),
     ];
     expect(collateralReturnPct(frontier[0].metrics)).toBeCloseTo(25, 4);
@@ -117,6 +117,8 @@ describe('frontierMetrics helpers', () => {
       yKey: 'returnOnCollateralPct',
     });
     expect(axesForObjective('MAX_EXPECTED_PROFIT').yKey).toBe('expectedProfitM');
+    expect(findObjectivePeak(frontier, 'MAX_RETURN_ON_STD_DEV')?.pointIndex).toBe(0);
+    expect(axesForObjective('MAX_RETURN_ON_STD_DEV')).toEqual({ xKey: 'stdDevM', yKey: 'returnToStdDev' });
     expect(getAxisPlotValue(frontier[0].metrics, 'returnOnCollateralPct')).toBeCloseTo(25, 4);
   });
 

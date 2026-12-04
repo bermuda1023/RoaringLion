@@ -21,6 +21,12 @@ const OBJECTIVE_ROWS = [
       'Full-catalogue TVaR at the tail return period next to the menu: 1-in-100 (the worst 1% of years), 1-in-250 (the worst 0.4%, and the period the screen opens on), or 1-in-1000 (the worst 0.1%).',
   },
   {
+    dropdown: 'Sharpe ratio',
+    maximized: 'The same expected underwriting profit.',
+    divided:
+      'The standard deviation of annual profit. This is the Ret/Std Dev figure already on the results. It does not subtract a risk-free rate, and it does not change the loss model. The curve is still the profit sweep. The star is the legal point with the highest of those ratios.',
+  },
+  {
     dropdown: 'Return on trust collateral',
     maximized: 'The same expected underwriting profit.',
     divided:
@@ -309,7 +315,9 @@ export function OptimizerMethodology() {
           solve it again as a profit maximization at the same budget, still under the set rows. The
           recommendation stays on that slot when the re-solved book is legal. If the slot was not
           placed, or the book breaks a set row, the recommendation is the highest legal collateral
-          return, with the same tie rule.
+          return, with the same tie rule. Sharpe uses the legal point with the highest Ret/Std Dev
+          already computed on that curve. It does not add a fractional solve, a risk-free rate, or
+          a new loss model.
         </p>
         <p>
           If a hard conflict makes the model infeasible before any solve, every point is marked

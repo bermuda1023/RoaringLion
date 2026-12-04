@@ -23,6 +23,12 @@ export const OPTIMIZER_OBJECTIVES: OptimizerObjectiveOption[] = [
       'Largest expected underwriting profit (premium + reinstatement − expected loss), in $M. This does not divide by the trust collateral that profit uses.',
   },
   {
+    value: 'MAX_RETURN_ON_STD_DEV',
+    label: 'Sharpe ratio',
+    definition:
+      'Sharpe ratio: expected underwriting profit ÷ the standard deviation of annual profit. This is the Ret/Std Dev figure already on the results dashboard. It does not subtract a risk-free rate.',
+  },
+  {
     value: 'MAX_RETURN_ON_COLLATERAL',
     label: 'Maximize return on trust collateral',
     definition:

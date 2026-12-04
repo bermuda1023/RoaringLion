@@ -1291,6 +1291,7 @@ describe('PortfolioOptimizer deal status selection', () => {
       'Max expected return',
       'Best return per unit of tail',
       'Return on trust collateral',
+      'Sharpe ratio',
     ]);
     expect(screen.queryByRole('option', { name: 'Min 1-in-250 TVaR' })).toBeNull();
     expect(screen.queryByRole('option', { name: /λ × 1-in-250 TVaR/ })).toBeNull();
@@ -1671,11 +1672,68 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
     const objectiveSelect = screen.getByLabelText(/Primary objective/) as HTMLSelectElement;
-    expect(Array.from(objectiveSelect.options).map((o) => o.value)).toEqual(['RETURN', 'TAIL', 'COLLATERAL']);
+    expect(Array.from(objectiveSelect.options).map((o) => o.value)).toEqual(['RETURN', 'TAIL', 'COLLATERAL', 'SHARPE']);
     fireEvent.change(objectiveSelect, { target: { value: 'COLLATERAL' } });
     expect(screen.getByTestId('objective-definition').textContent).toMatch(/trust collateral/);
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_COLLATERAL'));
+  });
+
+  it('stars the Sharpe point, charts Ret/Std Dev, and lists that ratio on the share summary', async () => {
+    fetchMock.mockImplementation(async (url: string) => candidatesPage(url) as never);
+    postMock.mockImplementation(async (url: string, body?: unknown) => {
+      if (String(url).startsWith('/api/optimizer/baseline')) return baselineResponse() as never;
+      const res = exploreResponse(body as { includedStatuses: ProgrammeStatus[] | null }) as {
+        recommendedIndex: number;
+        frontier: { pointIndex: number; metrics: Record<string, number> }[];
+      };
+      const base = res.frontier[0];
+      res.recommendedIndex = 1;
+      res.frontier = [
+        {
+          ...base,
+          pointIndex: 0,
+          metrics: { ...base.metrics, expectedProfitM: 10, stdDevM: 2, returnToStdDev: 4.5 },
+        },
+        {
+          ...base,
+          pointIndex: 1,
+          metrics: { ...base.metrics, expectedProfitM: 28, stdDevM: 20, returnToStdDev: 1.2 },
+        },
+      ];
+      return res as never;
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PortfolioOptimizer />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'SHARPE' } });
+    expect(screen.getByTestId('objective-definition').textContent).toMatch(/Sharpe ratio/);
+    expect(screen.getByTestId('objective-definition').textContent).toMatch(/does not subtract a risk-free rate/);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_STD_DEV'));
+    await screen.findByText(/Point #1 \/ 2/);
+
+    expect((screen.getByLabelText('Y-axis metric') as HTMLSelectElement).value).toBe('returnToStdDev');
+    expect((screen.getByLabelText('X-axis metric') as HTMLSelectElement).value).toBe('stdDevM');
+    expect(screen.getByRole('button', { name: /At Peak Sharpe \(#1 · 4\.50×\)/ })).toBeTruthy();
+
+    const sharpeCard = within(document.querySelector('.grid-kpi') as HTMLElement)
+      .getByText('Ret / Std Dev')
+      .closest('.kpi') as HTMLElement;
+    expect(within(sharpeCard).getByText('Peak')).toBeTruthy();
+    expect(within(sharpeCard).getByText('4.50×')).toBeTruthy();
+
+    const summary = screen.getByText(/Share Summary/).closest('.panel') as HTMLElement;
+    expect(within(summary).getAllByText('4.50×')).toHaveLength(2);
+    const header = within(summary).getByRole('columnheader', { name: 'Sharpe', exact: true });
+    fireEvent.click(within(header).getByRole('button'));
+    expect(header.getAttribute('aria-sort')).toBe('ascending');
   });
 
   it('peaks on return on trust collateral and highlights that percent, not Ret/TVaR 250', async () => {

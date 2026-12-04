@@ -56,6 +56,8 @@ OptimizerObjective = Literal[
     "MAX_RETURN_ON_TVAR_1000",
     "MIN_TVAR_250",
     "MAX_RISK_ADJUSTED_RETURN",
+    # Sharpe: expected underwriting profit ÷ std dev of annual profit. Same figure as return_to_std_dev.
+    "MAX_RETURN_ON_STD_DEV",
 ]
 
 RATIO_OBJECTIVE_RP: dict[str, float] = {
@@ -3183,6 +3185,8 @@ def _fallback_recommended_index(req: OptimizerRequest, points: list[Any]) -> int
             legal,
             key=lambda p: p.metrics.expected_profit_m - req.risk_aversion_lambda * p.metrics.tvar_250_m,
         ).point_index
+    if objective == "MAX_RETURN_ON_STD_DEV":
+        return _pick_peak_index(points, "return_to_std_dev")
     return max(legal, key=lambda p: p.metrics.expected_profit_m).point_index
 
 
@@ -4853,6 +4857,8 @@ def explore_efficient_frontier(
             legal,
             key=lambda p: p.metrics.expected_profit_m - req.risk_aversion_lambda * p.metrics.tvar_250_m,
         ).point_index
+    elif req.objective == "MAX_RETURN_ON_STD_DEV":
+        rec_idx = _pick_peak_index(legal, "return_to_std_dev") if legal else 0
     elif frontier_pts[budget_idx].status in ("Optimal", "Feasible"):
         rec_idx = budget_idx
     elif legal:
