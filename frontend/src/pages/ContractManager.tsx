@@ -894,9 +894,7 @@ export function ContractManager({
                     <td style={{ fontWeight: 600 }}>{c.cedentName}</td>
                     <td>{c.programmeName}</td>
                     <td>
-                      <span className={`badge ${hedge ? 'badge-hedge' : 'badge-long'}`}>
-                        {hedge ? 'Hedge' : 'Long'}
-                      </span>
+                      <span className="dir-text">{hedge ? 'Hedge' : 'Long'}</span>
                     </td>
                     <td>
                       <span className={`badge ${typeLbl === 'ILW' ? 'badge-ilw' : ''}`}>

@@ -553,8 +553,7 @@ export function StructuringStudio({
                   : null;
               return (
                 <button
-                  className="btn"
-                  style={{ background: 'var(--teal-strong)' }}
+                  className="btn btn-ghost"
                   onClick={() => {
                     if (blockedMsg) {
                       setConnectNotice(blockedMsg);
@@ -608,8 +607,8 @@ export function StructuringStudio({
         <div className={`studio-layout${selectedNode || selectedEdge ? ' has-inspector' : ''}`}>
           {(selectedNode || selectedEdge) && (
           <div className="studio-panel panel" data-testid="node-inspector" style={{ padding: 10 }}>
-            <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8, color: 'var(--accent-soft)' }}>
-              Node / Edge Properties
+            <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8, color: 'var(--text-muted)' }}>
+              Properties
             </div>
             {selectedNode ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

@@ -58,7 +58,7 @@
 .ee-rail-brand {
   margin: -12px -13px 0;
   padding: 12px 13px 11px;
-  background: linear-gradient(180deg, #0a1f3a 0%, #102a4c 100%);
+  background: #0a1f3a;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -73,7 +73,7 @@
   font-weight: 800;
   font-size: 14px;
   color: #0a1f3a;
-  background: linear-gradient(135deg, #f5b301 0%, #d97706 100%);
+  background: #f5b301;
   flex-shrink: 0;
 }
 .ee-rail-icon-btn {
@@ -101,7 +101,7 @@
 .ee-rail-back:hover { background: var(--ee-brand-100); }
 .ee-collapsed-rail.ee-rail-navy {
   width: 34px;
-  background: linear-gradient(180deg, #0a1f3a 0%, #102a4c 100%);
+  background: #0a1f3a;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -150,7 +150,7 @@
 
 .ee-header {
   min-height: 54px;
-  background: linear-gradient(180deg, var(--ee-brand-900) 0%, var(--ee-brand-800) 100%);
+  background: var(--ee-brand-900);
   color: #ffffff;
   display: flex;
   align-items: center;

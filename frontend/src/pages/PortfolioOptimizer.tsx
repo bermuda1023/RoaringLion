@@ -306,43 +306,17 @@ function DeltaBar({ deltaShare, maxAbsDelta }: { deltaShare: number; maxAbsDelta
 
   const isPos = pct > 0;
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 104 }}>
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', height: 14 }}>
-        <div style={{ flex: 1, display: 'flex', justifyContent: 'flex-end', paddingRight: 2 }}>
-          {!isPos && (
-            <div
-              style={{
-                width: `${widthPct}%`,
-                height: 11,
-                borderRadius: '3px 0 0 3px',
-                background: 'linear-gradient(90deg, var(--negative), var(--negative))',
-              }}
-            />
-          )}
+    <div className={`delta-bar${isPos ? ' pos' : ' neg'}`}>
+      <div className="delta-bar-track" aria-hidden="true">
+        <div className="delta-bar-side neg">
+          {!isPos && <div className="delta-bar-fill" style={{ width: `${widthPct}%` }} />}
         </div>
-        <div style={{ width: 1, height: 16, background: 'var(--text-faint)' }} />
-        <div style={{ flex: 1, display: 'flex', justifyContent: 'flex-start', paddingLeft: 2 }}>
-          {isPos && (
-            <div
-              style={{
-                width: `${widthPct}%`,
-                height: 11,
-                borderRadius: '0 3px 3px 0',
-                background: 'linear-gradient(90deg, var(--positive), var(--positive))',
-              }}
-            />
-          )}
+        <div className="delta-bar-axis" />
+        <div className="delta-bar-side pos">
+          {isPos && <div className="delta-bar-fill" style={{ width: `${widthPct}%` }} />}
         </div>
       </div>
-      <span
-        style={{
-          width: 46,
-          textAlign: 'right',
-          fontSize: 11,
-          fontWeight: 600,
-          color: isPos ? 'var(--positive)' : 'var(--negative)',
-        }}
-      >
+      <span className="delta-bar-pct">
         {isPos ? '+' : ''}
         {pct.toFixed(1)}%
       </span>
@@ -1234,32 +1208,41 @@ export function PortfolioOptimizer({
             <span>Frontier Explorer</span>
             <span className="badge">HiGHS LP / MILP</span>
           </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="tab-rail" aria-label="Optimizer sections" style={{ display: 'flex', gap: 0, flexWrap: 'wrap', alignItems: 'center' }}>
             <button
+              type="button"
+              aria-label="1. Optimization Config"
               className={`tab ${subTab === 'config' ? 'active' : ''}`}
               onClick={() => setSubTab('config')}
             >
-              1. Optimization Config
-            </button>
-            <button
-              className={`tab ${subTab === 'results' ? 'active' : ''}`}
-              onClick={() => setSubTab('results')}
-            >
-              2. Results Dashboard
-            </button>
-            <button
-              className={`tab ${subTab === 'portfolio' ? 'active' : ''}`}
-              onClick={() => setSubTab('portfolio')}
-            >
-              3. Portfolio Dashboard
+              Config
             </button>
             <button
               type="button"
+              aria-label="2. Results Dashboard"
+              className={`tab ${subTab === 'results' ? 'active' : ''}`}
+              onClick={() => setSubTab('results')}
+            >
+              Results
+            </button>
+            <button
+              type="button"
+              aria-label="3. Portfolio Dashboard"
+              className={`tab ${subTab === 'portfolio' ? 'active' : ''}`}
+              onClick={() => setSubTab('portfolio')}
+            >
+              Portfolio
+            </button>
+            <button
+              type="button"
+              aria-label="4. Methodology"
               className={`tab ${subTab === 'method' ? 'active' : ''}`}
               onClick={() => setSubTab('method')}
             >
-              4. Methodology
+              Method
             </button>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             <button
               className="btn"
               onClick={() => {
@@ -2177,6 +2160,14 @@ export function PortfolioOptimizer({
 
             {data && activePoint && (
               <>
+                <div className="decision-lead">
+                  <h2 className="decision-title">{objectivePeakLabel(objective)}</h2>
+                  <p className="decision-rec">
+                    {peakPoint
+                      ? `Recommendation is point ${peakPoint.pointIndex + 1} of ${data.frontier.length}, ${objectivePeakDetail(objective, peakPoint.metrics)}.`
+                      : 'Run the frontier to see a recommendation.'}
+                  </p>
+                </div>
                 {/* Interactive Frontier Scrubber + Quick Actions */}
                 <div
                   style={{
@@ -2223,8 +2214,8 @@ export function PortfolioOptimizer({
                       </button>
                     )}
                     <button
-                      className="btn"
-                      style={{ background: 'var(--teal-strong)', height: 30, fontSize: 12 }}
+                      className="btn btn-ghost"
+                      style={{ height: 30, fontSize: 12 }}
                       onClick={() => forkBranchMut.mutate()}
                       disabled={forkBranchMut.isPending}
                     >
@@ -2269,11 +2260,11 @@ export function PortfolioOptimizer({
                 {/* Top KPI Strip (compact single row on desktop) */}
                 <div className="grid-kpi">
                   <div
-                    className={`kpi${highlight === 'profit' || highlight === 'collateral' ? ' kpi-highlight' : ''}`}
+                    className={`kpi${highlight === 'profit' || highlight === 'collateral' ? ' kpi-highlight kpi-lead' : ''}`}
                     data-testid="expected-return-kpi"
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">Expected Return</span>
+                      <span className="kpi-label">Expected return ($M)</span>
                       {(highlight === 'profit' || highlight === 'collateral') && isAtPeak && (
                         <span className="kpi-peak-tag">Peak</span>
                       )}
@@ -2292,9 +2283,9 @@ export function PortfolioOptimizer({
                       On fund {fmtPct(activePoint.metrics.meanRocPct, 2)}
                     </div>
                   </div>
-                  <div className={`kpi${highlight === 'tvar' ? ' kpi-highlight' : ''}`}>
+                  <div className={`kpi${highlight === 'tvar' ? ' kpi-highlight kpi-lead' : ''}`}>
                     <div className="kpi-label-row">
-                      <span className="kpi-label">1-in-250 TVaR</span>
+                      <span className="kpi-label">1-in-250 TVaR ($M)</span>
                       {highlight === 'tvar' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val" style={{ color: 'var(--accent)' }}>
@@ -2305,7 +2296,7 @@ export function PortfolioOptimizer({
                     </div>
                   </div>
                   <div
-                    className={`kpi ${highlight === 'returnToTvar100' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${highlight === 'returnToTvar100' ? 'kpi-highlight kpi-lead' : ''}`}
                     title={`Return / TVaR 1-in-100: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar100'))}`}
                   >
                     <div className="kpi-label-row">
@@ -2315,10 +2306,10 @@ export function PortfolioOptimizer({
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar100'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}×</div>
+                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}× per $ of 1-in-100 TVaR</div>
                   </div>
                   <div
-                    className={`kpi ${highlight === 'returnToTvar250' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${highlight === 'returnToTvar250' ? 'kpi-highlight kpi-lead' : ''}`}
                     title={`Return / TVaR 1-in-250: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar250'))}`}
                   >
                     <div className="kpi-label-row">
@@ -2328,10 +2319,10 @@ export function PortfolioOptimizer({
                     <div className="kpi-val" style={collateralObjective ? undefined : { color: 'var(--positive)' }}>
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar250'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}×</div>
+                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}× per $ of 1-in-250 TVaR</div>
                   </div>
                   <div
-                    className={`kpi ${highlight === 'returnToTvar1000' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${highlight === 'returnToTvar1000' ? 'kpi-highlight kpi-lead' : ''}`}
                     title={`Return / TVaR 1-in-1000: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}`}
                   >
                     <div className="kpi-label-row">
@@ -2341,10 +2332,10 @@ export function PortfolioOptimizer({
                     <div className="kpi-val">
                       {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}×</div>
+                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}× per $ of 1-in-1000 TVaR</div>
                   </div>
                   <div
-                    className={`kpi ${highlight === 'returnToStdDev' ? 'kpi-highlight' : ''}`}
+                    className={`kpi ${highlight === 'returnToStdDev' ? 'kpi-highlight kpi-lead' : ''}`}
                     title={`Sharpe: expected underwriting profit ÷ std dev of annual profit · EL / Capital ${fmtRatioPct(activePoint.metrics.elCapitalRatio, 1)}`}
                   >
                     <div className="kpi-label-row">
@@ -2461,13 +2452,13 @@ export function PortfolioOptimizer({
                     >
                       <table className="dense-table layer-bounds">
                       <colgroup>
-                        <col style={{ width: '22%' }} />
+                        <col style={{ width: '15%' }} />
                         <col style={{ width: '13%' }} />
-                        <col style={{ width: '9%' }} />
+                        <col style={{ width: '11%' }} />
                         <col style={{ width: '14%' }} />
+                        <col style={{ width: '12%' }} />
                         <col style={{ width: '10%' }} />
-                        <col style={{ width: '10%' }} />
-                        <col style={{ width: '9%' }} />
+                        <col style={{ width: '12%' }} />
                         <col style={{ width: '13%' }} />
                       </colgroup>
                       <thead>
