@@ -670,3 +670,111 @@ def test_a_current_worker_point_over_a_set_tail_row_is_not_optimal(monkeypatch: 
         od._retro_worker_stale_until = 0.0
     assert result.frontier[0].status == "Infeasible"
     assert result.recommended_index == 0
+
+
+def test_demoting_a_frontier_point_rebuilds_stability_without_that_book():
+    """A book marked Infeasible must leave the stability counts and the recommended share."""
+    from app.engine.optimizer import (
+        FrontierExplorerPoint,
+        FrontierExplorerResponse,
+        OptimizedLayerRow,
+        PortfolioMetricsSnapshot,
+        compute_deal_stability,
+        guard_returned_optimizer_result,
+    )
+
+    def layer(share: float) -> OptimizedLayerRow:
+        return OptimizedLayerRow(
+            layer_key="lyr-1",
+            programme_id="p1",
+            layer_id="l1",
+            cedent_name="Cedent",
+            programme_name="Prog",
+            layer_name="Layer",
+            direction="ASSUMED",
+            region_perils=["US-FL-WS"],
+            current_share=0.4,
+            optimal_share=share,
+            delta_share=share - 0.4,
+            optimal_limit_m=share * 10,
+            optimal_premium_m=1.0,
+            optimal_el_m=0.5,
+            optimal_expected_profit_m=share,
+            optimal_capital_m=share * 5,
+            co_tvar_100_m=1.0,
+            co_tvar_250_m=1.0,
+            co_tvar_250_pct=10.0,
+            co_var_250_m=1.0,
+            co_var_250_pct=10.0,
+        )
+
+    def metrics(tvar_100: float, tvar_250: float) -> PortfolioMetricsSnapshot:
+        return PortfolioMetricsSnapshot(
+            expected_profit_m=1.0,
+            mean_roc_pct=1.0,
+            deployed_collateral_m=10.0,
+            gross_premium_m=1.0,
+            expected_loss_m=1.0,
+            el_capital_ratio=0.1,
+            risk_reward_ratio=0.1,
+            return_on_collateral_pct=5.0,
+            tvar_50_m=1.0,
+            tvar_100_m=tvar_100,
+            tvar_250_m=tvar_250,
+            tvar_500_m=tvar_250,
+            tvar_1000_m=tvar_250,
+            var_100_m=1.0,
+            var_250_m=1.0,
+        )
+
+    legal = FrontierExplorerPoint(
+        point_index=0,
+        target_tvar_250_m=40.0,
+        status="Optimal",
+        solver="HiGHS MILP",
+        metrics=metrics(20.0, 40.0),
+        layers=[layer(0.2)],
+        constraints=[],
+        return_period_contributions=[],
+    )
+    illegal = FrontierExplorerPoint(
+        point_index=1,
+        target_tvar_250_m=70.0,
+        status="Optimal",
+        solver="HiGHS MILP",
+        metrics=metrics(89.6, 106.5),
+        layers=[layer(0.9)],
+        constraints=[],
+        return_period_contributions=[],
+    )
+    initial = layer(0.4)
+    bounds = {"lyr-1": (0.0, 1.0, False)}
+    stale = compute_deal_stability(
+        initial_layers=[initial],
+        frontier_pts=[legal, illegal],
+        resolved_bounds_by_key=bounds,
+        recommended_index=1,
+    )
+    assert stale.feasible_point_count == 2
+    assert stale.deals[0].recommended_share == pytest.approx(0.9)
+    assert stale.deals[0].max_share == pytest.approx(0.9)
+
+    result = FrontierExplorerResponse.model_construct(
+        recommended_index=1,
+        frontier=[legal, illegal],
+        initial_layers=[initial],
+        deal_stability=stale,
+    )
+    guarded = guard_returned_optimizer_result(
+        "explore",
+        result,
+        req=OptimizerRequest(max_tvar_100_m=50.0, max_tvar_250_m=70.0, objective="MAX_RETURN_ON_COLLATERAL"),
+    )
+    assert guarded.frontier[1].status == "Infeasible"
+    assert guarded.frontier[0].status == "Optimal"
+    assert guarded.recommended_index == 0
+    assert guarded.deal_stability.feasible_point_count == 1
+    assert guarded.deal_stability.total_point_count == 2
+    assert guarded.deal_stability.deals[0].recommended_share == pytest.approx(0.2)
+    assert guarded.deal_stability.deals[0].min_share == pytest.approx(0.2)
+    assert guarded.deal_stability.deals[0].max_share == pytest.approx(0.2)

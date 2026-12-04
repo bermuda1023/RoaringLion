@@ -3237,7 +3237,7 @@ def guard_returned_optimizer_result(
     rec = int(getattr(result, "recommended_index", 0) or 0)
     if rec >= len(points) or getattr(points[rec], "status", "") not in ("Optimal", "Feasible"):
         rec = _fallback_recommended_index(req, points)
-    updates = {
+    updates: dict[str, Any] = {
         "frontier": points,
         "recommended_index": rec,
         "peak_return_to_tvar_100_index": _pick_peak_index(points, "return_to_tvar_100"),
@@ -3245,6 +3245,21 @@ def guard_returned_optimizer_result(
         "peak_return_to_tvar_1000_index": _pick_peak_index(points, "return_to_tvar_1000"),
         "peak_return_to_std_dev_index": _pick_peak_index(points, "return_to_std_dev"),
     }
+    # Stability was counted while the demoted books were still Optimal. Rebuild it from the
+    # legal points and the new recommendation, using the bounds already on that summary.
+    stability = getattr(result, "deal_stability", None)
+    if stability is not None:
+        bounds = {
+            row.layer_key: (float(row.bound_min_share), float(row.bound_max_share), bool(row.locked))
+            for row in getattr(stability, "deals", []) or []
+        }
+        updates["deal_stability"] = compute_deal_stability(
+            initial_layers=list(getattr(result, "initial_layers", []) or []),
+            frontier_pts=points,
+            resolved_bounds_by_key=bounds,
+            recommended_index=rec,
+            thresholds=getattr(stability, "thresholds", None),
+        )
     if hasattr(result, "model_copy"):
         return result.model_copy(update=updates)
     result.frontier = points
