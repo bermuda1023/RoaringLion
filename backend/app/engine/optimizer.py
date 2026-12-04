@@ -318,6 +318,9 @@ class OptimizerRequest(CamelModel):
     max_retro_layers: int | None = Field(default=None, ge=0, le=12)
     min_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
     max_retro_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
+    # When on, same-structure market covers whose bands overlap cannot both be bought, and the
+    # menu includes the attachment where a $10m, $25m or $50m cover would exhaust.
+    retro_stack_layers: bool = False
     retro_cost_of_capital_pct: float = Field(default=10.0, ge=0, le=100, allow_inf_nan=False)
     max_retro_spend_pct_gross_prem: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
 
@@ -2117,7 +2120,10 @@ def _build_highs_model(
 
     retro_idxs = [i for i, it in enumerate(items) if it.get("retro_market") and not it.get("retro_blocked")]
     line_milp = req.min_line_size_share > 1e-6
-    retro_binary = bool(retro_idxs) and (req.min_retro_layers is not None or req.max_retro_layers is not None)
+    stack_retro = bool(req.retro_stack_layers) and bool(retro_idxs)
+    retro_binary = bool(retro_idxs) and (
+        stack_retro or req.min_retro_layers is not None or req.max_retro_layers is not None
+    )
     n_retro_bin = len(retro_idxs) if retro_binary else 0
     use_milp = line_milp or retro_binary
     if retro_binary and not line_milp:
@@ -2241,8 +2247,8 @@ def _build_highs_model(
             tag="deployed_capital",
         )
 
-    if retro_idxs:
-        # Linear non-overlapping constraints: at every loss level within a structure, total line <= 100%.
+    if retro_idxs and not stack_retro:
+        # Bands may overlap. At every loss level within a structure, the lines on that band sum to at most 100%.
         for clique in non_overlapping_cliques(items, retro_idxs):
             h.addRow(-highspy.kHighsInf, 1.0, len(clique), clique, [1.0] * len(clique))
             row_cursor += 1
@@ -2256,21 +2262,30 @@ def _build_highs_model(
             tag="retro_spend",
         )
     if n_retro_bin:
-        min_active_line = 0.05 if (req.min_retro_layers is not None and req.min_retro_layers > 0) else 0.0
+        # A tower layer that is on is at least a 5% line, so a dust share cannot block the band.
+        min_active_line = 0.05 if stack_retro or (req.min_retro_layers is not None and req.min_retro_layers > 0) else 0.0
+        binary_of = {item_i: retro_y_start + j for j, item_i in enumerate(retro_idxs)}
         for j, i in enumerate(retro_idxs):
             h.addRow(-highspy.kHighsInf, 0.0, 2, [i, retro_y_start + j], [1.0, -1.0])
             row_cursor += 1
             if min_active_line > 0.0:
                 h.addRow(-highspy.kHighsInf, 0.0, 2, [i, retro_y_start + j], [-1.0, min_active_line])
                 row_cursor += 1
-        add_named_row(
-            "Retro covers bought",
-            float(req.min_retro_layers or 0),
-            float(req.max_retro_layers if req.max_retro_layers is not None else n_retro_bin),
-            list(range(retro_y_start, retro_y_start + n_retro_bin)),
-            [1.0] * n_retro_bin,
-            tag="retro_count",
-        )
+        if req.min_retro_layers is not None or req.max_retro_layers is not None:
+            add_named_row(
+                "Retro covers bought",
+                float(req.min_retro_layers or 0),
+                float(req.max_retro_layers if req.max_retro_layers is not None else n_retro_bin),
+                list(range(retro_y_start, retro_y_start + n_retro_bin)),
+                [1.0] * n_retro_bin,
+                tag="retro_count",
+            )
+        if stack_retro:
+            # At most one bought cover on any shared band. Covers that only touch at an exhaust point are not a clique.
+            for clique in non_overlapping_cliques(items, retro_idxs):
+                ys = [binary_of[i] for i in clique]
+                h.addRow(-highspy.kHighsInf, 1.0, len(ys), ys, [1.0] * len(ys))
+                row_cursor += 1
 
     # 2. 1-in-100 TVaR (Rockafellar-Uryasev)
     tvar_100_row = add_named_row(
@@ -3826,6 +3841,7 @@ def explore_efficient_frontier(
     # is genuinely Pareto-efficient, regardless of which primary objective selects the recommended point.
     # Layer-count caps are on/off integers. Keep them off the frontier sweep so those solves stay linear.
     # A later re-solve puts the caps back, and still maximises expected profit at that point's cap.
+    # retro_stack_layers is not cleared: a tower has to stay non-overlapping on every point.
     sweep_req = layer_req.model_copy(
         update={"objective": "MAX_EXPECTED_PROFIT", "min_retro_layers": None, "max_retro_layers": None}
     )
