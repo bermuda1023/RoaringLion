@@ -226,16 +226,26 @@ function shareRowLabel(row: { cedentName: string; layerName: string }): { cedent
   return { cedent: row.cedentName, structure };
 }
 
-function structureLimitM(row: { layerName: string; limit1xM?: number }): number | null {
+function treatyAmount(value: number | null | undefined): number | null {
+  return value != null && Number.isFinite(value) && value > 1e-9 ? value : null;
+}
+
+function structureLimitM(row: {
+  layerName: string;
+  limit1xM?: number;
+  contractLimit1xM?: number | null;
+}): number | null {
   const parsed = structureFromLabel(row.layerName).limitM;
   if (parsed != null) return parsed;
-  return row.limit1xM != null && row.limit1xM > 1e-9 ? row.limit1xM : null;
+  // contractLimit1xM is the treaty limit. limit1xM is the solver limit, which is 0 on a hedge.
+  return treatyAmount(row.contractLimit1xM) ?? treatyAmount(row.limit1xM);
 }
 
 function structureAttachmentM(row: { layerName: string; attachment1xM?: number | null }): number | null {
   const parsed = structureFromLabel(row.layerName).attachmentM;
   if (parsed != null) return parsed;
-  return row.attachment1xM != null && Number.isFinite(row.attachment1xM) ? row.attachment1xM : null;
+  const value = row.attachment1xM;
+  return value != null && Number.isFinite(value) ? value : null;
 }
 
 function DeltaBar({ deltaShare, maxAbsDelta }: { deltaShare: number; maxAbsDelta: number }) {

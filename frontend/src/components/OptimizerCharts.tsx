@@ -65,7 +65,10 @@ export interface OptimizedLayerRow {
   currentShare: number;
   optimalShare: number;
   deltaShare: number;
+  /** Solver limit. A hedge stays 0; the treaty limit is `contractLimit1xM`. */
   limit1xM?: number;
+  /** Treaty limit. The share summary uses this when the layer label has no xs. */
+  contractLimit1xM?: number | null;
   /** Retention at 100% when the layer label does not spell it out. */
   attachment1xM?: number | null;
   premium1xM?: number;

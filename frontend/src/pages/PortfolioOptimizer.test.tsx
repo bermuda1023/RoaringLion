@@ -708,6 +708,56 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(header('Reinst.').getAttribute('aria-sort')).toBe('ascending');
   });
 
+  it('shows treaty limit and retention when the layer label has no xs', async () => {
+    frontierExtraLayers = [
+      frontierLayer(
+        { programmeId: 'prog-hedge-bare', cedentName: 'Bare Hedge Cedent', status: 'QUOTED' },
+        {
+          layerName: 'Whole-Account UNL Retro XL',
+          direction: 'EXTERNAL_RETRO',
+          status: 'QUOTED',
+          currentShare: 1,
+          optimalShare: 0.5,
+          deltaShare: -0.5,
+          limit1xM: 0,
+          contractLimit1xM: 40,
+          attachment1xM: 70,
+        },
+      ),
+      frontierLayer(
+        { programmeId: 'prog-assumed-bare', cedentName: 'Bare Assumed Cedent', status: 'BOUND' },
+        {
+          layerName: 'Cat XL',
+          limit1xM: 0,
+          contractLimit1xM: 18,
+          attachment1xM: 22,
+          deltaShare: 0.1,
+        },
+      ),
+    ];
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    const hedge = await waitFor(() => rowFor('Bare Hedge Cedent'));
+    expect(hedge.textContent).not.toMatch(/\$0/);
+    expect(within(hedge).getByText('$40m')).toBeTruthy();
+    expect(within(hedge).getByText('$70m')).toBeTruthy();
+
+    const assumed = rowFor('Bare Assumed Cedent');
+    expect(within(assumed).getByText('$18m')).toBeTruthy();
+    expect(within(assumed).getByText('$22m')).toBeTruthy();
+
+    const scroller = screen.getByTestId('share-summary-scroll');
+    const lim = within(scroller).getByRole('columnheader', {
+      name: (accessibleName: string) => accessibleName === 'Lim',
+    });
+    fireEvent.click(within(lim).getByRole('button'));
+    const order = [...scroller.querySelectorAll('tbody tr')].map((row) => row.textContent ?? '');
+    const hedgeAt = order.findIndex((text) => text.includes('Bare Hedge Cedent'));
+    const assumedAt = order.findIndex((text) => text.includes('Bare Assumed Cedent'));
+    expect(assumedAt).toBeGreaterThanOrEqual(0);
+    expect(hedgeAt).toBeGreaterThan(assumedAt);
+  });
+
   it('goes back to the defaults on reset', async () => {
     fireEvent.click(await openConfig());
     await waitFor(() => expect(candidateUrls().at(-1)?.getAll('includedStatuses')).toContain('DECLINED'));
