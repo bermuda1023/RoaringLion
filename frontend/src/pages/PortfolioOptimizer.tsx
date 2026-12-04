@@ -8,6 +8,7 @@ import {
   type LayerBoundState,
 } from '../components/OptimizerCandidatesTable';
 import { OptimizerStatusFilter } from '../components/OptimizerStatusFilter';
+import { SavedRunComparison } from '../components/SavedRunComparison';
 import { SortableTh } from '../components/SortableTh';
 import { OptimizerMethodology } from '../components/OptimizerMethodology';
 import { OptimizerStabilityPanel } from '../components/OptimizerStabilityPanel';
@@ -74,6 +75,12 @@ import {
 import { indexByKey } from '../utils/optimizerBaseline';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { objectiveDefinition, returnOnCollateralPct } from '../utils/optimizerObjectives';
+import {
+  buildSavedRunBody,
+  sameSolvedInputs,
+  solvedInputsFromCall,
+  type SavedOptimizerRun,
+} from '../utils/savedOptimizerRun';
 import { DEFAULT_RETRO_CURVES, fetchRetroCurves, type RetroMarketCurves } from '../utils/retroMarketCurve';
 import {
   FrontierRetroStackPanel,
@@ -811,9 +818,9 @@ export function PortfolioOptimizer({
         suggestRetroOverride: opts?.suggestRetroOverride,
         curvesOverride: curves,
       });
-      return postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, payload).then(
-        (res) => ({ res, sig }),
-      );
+      const saveInputs = solvedInputsFromCall(payload, constraints, portfolioPolicy);
+      const res = await postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, payload);
+      return { res, sig, saveInputs };
     },
     onSuccess: ({ res, sig }) => {
       setLastSolvedConstraintSig(sig);
@@ -1167,6 +1174,43 @@ export function PortfolioOptimizer({
       morePagesThanListed,
     ],
   );
+
+  const savedRunsQ = useQuery({
+    queryKey: ['optimizerSavedRuns'],
+    queryFn: () => fetchJson<SavedOptimizerRun[]>('/api/optimizer/runs'),
+    staleTime: 15_000,
+  });
+  const savedRuns = Array.isArray(savedRunsQ.data) ? savedRunsQ.data : [];
+  const liveInputs = useMemo(
+    () => solvedInputsFromCall(optimizerPayload, constraints, portfolioPolicy),
+    [optimizerPayload, constraints, portfolioPolicy],
+  );
+  const solvedInputs = exploreMut.data?.saveInputs ?? null;
+  const saveDrifted = solvedInputs != null && !sameSolvedInputs(solvedInputs, liveInputs);
+
+  const saveRunMut = useMutation({
+    mutationFn: (label: string) => {
+      if (!activePoint || !solvedInputs) throw new Error('Run Frontier Explorer before saving a point');
+      return postJson<SavedOptimizerRun>(
+        '/api/optimizer/runs',
+        buildSavedRunBody({
+          label,
+          ...solvedInputs,
+          point: activePoint,
+        }),
+      );
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['optimizerSavedRuns'] });
+    },
+  });
+
+  const deleteRunMut = useMutation({
+    mutationFn: (runId: string) => fetchJson<SavedOptimizerRun>(`/api/optimizer/runs/${runId}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['optimizerSavedRuns'] });
+    },
+  });
 
   return (
     <>
@@ -2706,7 +2750,23 @@ export function PortfolioOptimizer({
         )}
 
         {/* ══════════════════ TAB 3: PORTFOLIO DASHBOARD (LAYER CONTRIBUTION DEEP-DIVE) ══════════════════ */}
-        {subTab === 'portfolio' && data && activePoint && (
+        {subTab === 'portfolio' && (
+          <>
+            <SavedRunComparison
+              runs={savedRuns}
+              loadFailed={savedRunsQ.isError}
+              canSave={Boolean(activePoint && solvedInputs)}
+              saving={saveRunMut.isPending}
+              saveError={saveRunMut.isError ? String((saveRunMut.error as Error).message) : null}
+              solveNote={
+                saveDrifted
+                  ? 'This saves the last solve. Changes on the screen since that run are not included.'
+                  : null
+              }
+              onSave={(name) => saveRunMut.mutate(name)}
+              onRemove={(runId) => deleteRunMut.mutate(runId)}
+            />
+            {data && activePoint && (
           <>
             <PortfolioStatusSummary layers={activePoint.layers} stale={resultIsStale} />
             <div className="panel" style={{ marginBottom: 14 }}>
@@ -2837,6 +2897,8 @@ export function PortfolioOptimizer({
                 />
               </div>
             </div>
+            </>
+            )}
           </>
         )}
 

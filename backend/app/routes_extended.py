@@ -53,6 +53,7 @@ from app.engine.optimizer import (
     optimizer_link_target_statuses,
     resolve_optimizer_statuses,
 )
+from app.services.optimizer_runs import register_saved_run_routes
 from app.engine.pricing_periods_fx import (
     DEFAULT_FX_TABLES,
     FxRateTable,
@@ -812,6 +813,8 @@ def create_extended_router(
         num_points: int = Query(default=12, ge=4, le=20),
     ) -> FrontierExplorerResponse:
         return _run_optimizer("explore", req, num_points=num_points)
+
+    register_saved_run_routes(router)
 
     @router.post("/api/optimizer/baseline", response_model=OptimizerBaselineResponse)
     def get_optimizer_baseline(req: OptimizerRequest) -> OptimizerBaselineResponse:

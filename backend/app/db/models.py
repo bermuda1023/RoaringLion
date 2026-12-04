@@ -184,6 +184,22 @@ class PortfolioBranchRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
+class OptimizerSavedRunRecord(Base):
+    """One solved frontier point kept for later comparison.
+
+    This is not a contract, not a bind, and not a change to a signed line.
+    """
+
+    __tablename__ = "optimizer_saved_runs"
+
+    run_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    label: Mapped[str] = mapped_column(String(120), default="")
+    objective: Mapped[str] = mapped_column(String(40), index=True)
+    horizon: Mapped[str] = mapped_column(String(32), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
 class BookRetroCurveRecord(Base):
     """Rate-on-line vs loss-on-line chart for one book. Not a contract and not a bind."""
 

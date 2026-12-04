@@ -272,6 +272,9 @@ function baselineResponse() {
 }
 
 function routeOptimizerPost(url: string, body?: unknown) {
+  if (url.startsWith('/api/optimizer/runs')) {
+    return { runId: 'opt-posted', savedAt: '2026-12-04T15:00:00Z', ...(body as object) };
+  }
   if (url.startsWith('/api/optimizer/baseline')) {
     return baselineResponse();
   }
@@ -529,9 +532,11 @@ describe('PortfolioOptimizer deal status selection', () => {
     frontierOverrides = {};
     frontierExtraLayers = [];
     includeQuotedHedges = false;
-    fetchMock.mockImplementation(async (url: string) =>
-      (String(url).includes('/api/optimizer/layers') ? bookCatalog(url) : candidatesPage(url)) as never,
-    );
+    fetchMock.mockImplementation(async (url: string) => {
+      const target = String(url);
+      if (target.startsWith('/api/optimizer/runs')) return [] as never;
+      return (target.includes('/api/optimizer/layers') ? bookCatalog(target) : candidatesPage(target)) as never;
+    });
     postMock.mockImplementation(async (url: string, body?: unknown) => routeOptimizerPost(url, body) as never);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -2365,5 +2370,304 @@ describe('PortfolioOptimizer capital, relative banding, 100% cap & single-cedent
     fireEvent.click(removeButtons[removeButtons.length - 1]);
     expect(screen.queryByTestId('optimizer-conflict-banner')).toBeNull();
     expect(rowFor('NinetyPct Re').className).not.toContain('row-conflict-error');
+  });
+});
+
+describe('saved optimization runs on the portfolio dashboard', () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  function renderOptimizer() {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PortfolioOptimizer />
+      </QueryClientProvider>,
+    );
+  }
+
+  it('compares saved runs with different objectives without solving or binding', async () => {
+    const stored = [
+      {
+        runId: 'opt-tail',
+        savedAt: '2026-12-04T12:00:00Z',
+        label: 'Tail run',
+        objective: 'MAX_RETURN_ON_TVAR_100',
+        horizon: 'FORWARD_PLANNING',
+        view: 'ADJUSTED',
+        fundCapitalM: 450,
+        minLineShare: 0,
+        lockInForceHedges: true,
+        retro: {
+          enabled: false,
+          includeAggXl: true,
+          includeCatXl: true,
+          costOfCapitalPct: 10,
+          minPremiumM: null,
+          maxPremiumM: null,
+          minLayers: null,
+          maxLayers: null,
+          stackLayers: false,
+          minLineShare: 0,
+          minRolPct: null,
+          maxRolPct: null,
+        },
+        constraints: [{ kind: 'TVAR', label: '1-in-100 TVaR · all perils', detail: '≤ $95.0m' }],
+        selectedPointIndex: 1,
+        selectedPointStatus: 'Optimal',
+        selectedTargetTvar250M: 90,
+        metrics: {
+          expectedProfitM: 9,
+          meanRocPct: 6,
+          returnOnCollateralPct: 11,
+          returnToStdDev: 1.2,
+          stdDevM: 4,
+          tvar100M: 50,
+          tvar250M: 80,
+          returnToTvar100: 0.18,
+          returnToTvar250: 0.11,
+          returnToTvar500: 0.08,
+          returnToTvar1000: 0.06,
+          tvar50M: 30,
+          tvar500M: 100,
+          tvar1000M: 120,
+          var100M: 40,
+          var250M: 60,
+          deployedCollateralM: 90,
+          fundCapitalM: 450,
+          capitalUtilizationPct: 20,
+          capitalHeadroomM: 360,
+          grossPremiumM: 18,
+          netPremiumM: 16,
+          expectedLossM: 7,
+          elCapitalRatio: 0.04,
+          riskRewardRatio: 0.11,
+          retroPremiumM: 0,
+          retroExpectedRecoveryM: 0,
+        },
+        layers: [
+          {
+            layerKey: 'fl',
+            programmeId: 'fl',
+            layerId: 'L1',
+            cedentName: 'Florida Wind',
+            programmeName: 'Cat',
+            layerName: '1st',
+            direction: 'ASSUMED',
+            status: 'BOUND',
+            currentShare: 0.4,
+            optimalShare: 0.55,
+            deltaShare: 0.15,
+          },
+          {
+            layerKey: 'gulf',
+            programmeId: 'gulf',
+            layerId: 'L1',
+            cedentName: 'Gulf Coast',
+            programmeName: 'Cat',
+            layerName: '1st',
+            direction: 'ASSUMED',
+            status: 'QUOTED',
+            currentShare: 0.5,
+            optimalShare: 0.3,
+            deltaShare: -0.2,
+          },
+        ],
+      },
+      {
+        runId: 'opt-sharpe',
+        savedAt: '2026-12-04T15:00:00Z',
+        label: 'Sharpe run',
+        objective: 'MAX_RISK_ADJUSTED_RETURN',
+        horizon: 'CURRENT',
+        view: 'UNADJUSTED',
+        fundCapitalM: 320,
+        minLineShare: 0.1,
+        lockInForceHedges: false,
+        retro: {
+          enabled: true,
+          includeAggXl: false,
+          includeCatXl: true,
+          costOfCapitalPct: 12,
+          minPremiumM: 1,
+          maxPremiumM: 3,
+          minLayers: null,
+          maxLayers: 2,
+          stackLayers: false,
+          minLineShare: 0.5,
+          minRolPct: null,
+          maxRolPct: null,
+        },
+        constraints: [{ kind: 'CEDENT_CAP', label: 'Single cedent', detail: '≤ $40.0m' }],
+        selectedPointIndex: 4,
+        selectedPointStatus: 'Optimal',
+        selectedTargetTvar250M: 70,
+        metrics: {
+          expectedProfitM: 7,
+          meanRocPct: 5,
+          returnOnCollateralPct: 9,
+          returnToStdDev: 2.5,
+          stdDevM: 3,
+          tvar100M: 40,
+          tvar250M: 66,
+          returnToTvar100: 0.17,
+          returnToTvar250: 0.1,
+          returnToTvar500: 0.07,
+          returnToTvar1000: 0.05,
+          tvar50M: 20,
+          tvar500M: 90,
+          tvar1000M: 110,
+          var100M: 30,
+          var250M: 50,
+          deployedCollateralM: 70,
+          fundCapitalM: 320,
+          capitalUtilizationPct: 22,
+          capitalHeadroomM: 250,
+          grossPremiumM: 12,
+          netPremiumM: 11,
+          expectedLossM: 5,
+          elCapitalRatio: 0.03,
+          riskRewardRatio: 0.1,
+          retroPremiumM: 1,
+          retroExpectedRecoveryM: 0.2,
+        },
+        layers: [
+          {
+            layerKey: 'fl',
+            programmeId: 'fl',
+            layerId: 'L1',
+            cedentName: 'Florida Wind',
+            programmeName: 'Cat',
+            layerName: '1st',
+            direction: 'ASSUMED',
+            status: 'BOUND',
+            currentShare: 0.4,
+            optimalShare: 0.5,
+            deltaShare: 0.1,
+          },
+          {
+            layerKey: 'gulf',
+            programmeId: 'gulf',
+            layerId: 'L1',
+            cedentName: 'Gulf Coast',
+            programmeName: 'Cat',
+            layerName: '1st',
+            direction: 'ASSUMED',
+            status: 'QUOTED',
+            currentShare: 0.5,
+            optimalShare: 0.2,
+            deltaShare: -0.3,
+          },
+        ],
+      },
+    ];
+    fetchMock.mockImplementation(async (url: string) => {
+      const target = String(url);
+      if (target.startsWith('/api/optimizer/runs')) return stored as never;
+      if (target.includes('/api/optimizer/layers')) return bookCatalog(target) as never;
+      return candidatesPage(target) as never;
+    });
+    postMock.mockImplementation(async (url: string, body?: unknown) => routeOptimizerPost(url, body) as never);
+    renderOptimizer();
+
+    fireEvent.click(screen.getByRole('button', { name: '3. Portfolio Dashboard' }));
+    expect(await screen.findByText('Tail run')).toBeTruthy();
+    expect(screen.getByText('Sharpe run')).toBeTruthy();
+    expect(screen.getByText(/does not change the live book/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Tail run' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Sharpe run' }));
+
+    const florida = await screen.findByTestId('theme-row-fl');
+    expect(within(florida).getByText('Beneficial')).toBeTruthy();
+    expect(florida.textContent).toContain('Profit ÷ 1-in-100 TVaR');
+    expect(florida.textContent).toContain('Profit − λ × TVaR');
+    const gulf = screen.getByTestId('theme-row-gulf');
+    expect(within(gulf).getByText('Destructive')).toBeTruthy();
+    expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/explore'))).toBe(false);
+    expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/retro-apply'))).toBe(false);
+  });
+
+  it('saves the solved point, not controls changed after the run, and does not buy retro', async () => {
+    const stored: unknown[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      const target = String(url);
+      if (target.startsWith('/api/optimizer/runs')) return [...stored] as never;
+      if (target.includes('/api/optimizer/layers')) return bookCatalog(target) as never;
+      return candidatesPage(target) as never;
+    });
+    postMock.mockImplementation(async (url: string, body?: unknown) => {
+      if (String(url).startsWith('/api/optimizer/runs')) {
+        const posted = body as { label?: string };
+        const run = {
+          runId: 'opt-saved',
+          savedAt: '2026-12-04T16:00:00Z',
+          ...(posted as object),
+          label: posted.label || 'Expected return · point 1 · Forward',
+        };
+        stored.splice(0, stored.length, run);
+        return run as never;
+      }
+      return routeOptimizerPost(url, body) as never;
+    });
+    renderOptimizer();
+
+    fireEvent.click(await screen.findByRole('button', { name: '+ Single Cedent' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() =>
+      expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/explore'))).toBe(true),
+    );
+    const explores = postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length;
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    fireEvent.change(screen.getByLabelText(/Primary objective/), { target: { value: 'TAIL' } });
+    fireEvent.click(screen.getByRole('button', { name: '3. Portfolio Dashboard' }));
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: 'Save this point' }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(screen.getByTestId('saved-run-solve-note').textContent).toMatch(/last solve/);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Saved run name' }), { target: { value: 'December book' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save this point' }));
+
+    await screen.findByText('December book');
+    const saveCall = postMock.mock.calls.find(([url]) => String(url).startsWith('/api/optimizer/runs'));
+    expect(saveCall).toBeTruthy();
+    const body = saveCall?.[1] as {
+      objective: string;
+      horizon: string;
+      view: string;
+      fundCapitalM: number;
+      minLineShare: number;
+      lockInForceHedges: boolean;
+      includedStatuses: string[] | null;
+      layerBounds: unknown[];
+      retro: { enabled: boolean; catXlReinstatements: number; catXlReinstatementPct: number };
+      constraints: { kind: string; label: string }[];
+      layers: { deltaShare: number }[];
+      metrics: { expectedProfitM: number; returnToStdDev: number; tvar100M: number; tvar250M: number; meanRocPct: number };
+      selectedPointIndex: number;
+    };
+    expect(body.objective).toBe('MAX_EXPECTED_PROFIT');
+    expect(body.horizon).toBe('FORWARD_PLANNING');
+    expect(body.view).toBe('ADJUSTED');
+    expect(body.fundCapitalM).toBe(450);
+    expect(body.minLineShare).toBe(0);
+    expect(body.lockInForceHedges).toBe(true);
+    expect(body.retro.enabled).toBe(false);
+    expect(body.retro.catXlReinstatements).toBe(1);
+    expect(body.retro.catXlReinstatementPct).toBe(100);
+    expect(body.includedStatuses).toBeNull();
+    expect(body.layerBounds).toEqual([]);
+    expect(body.constraints.some((row) => row.kind === 'CEDENT_CAP' && row.label === 'Single cedent')).toBe(true);
+    expect(body.layers.some((row) => row.deltaShare === 0.25)).toBe(true);
+    expect(body.metrics.expectedProfitM).toBe(10);
+    expect(body.metrics.meanRocPct).toBe(9);
+    expect(body.metrics.tvar100M).toBe(60);
+    expect(body.metrics.tvar250M).toBe(90);
+    expect(body.metrics.returnToStdDev).toBe(0);
+    expect(body.selectedPointIndex).toBe(0);
+    expect(postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length).toBe(explores);
+    expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/retro-apply'))).toBe(false);
   });
 });
