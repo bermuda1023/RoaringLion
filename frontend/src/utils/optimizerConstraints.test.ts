@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { OptimizerLayerCatalogItem } from '../types/contracts';
 import {
   clampSharePct,
+  boundsPinnedForSolve,
   computeAutoBandBound,
   computeLayerDeployedCapitalM,
   detectOptimizerConflicts,
@@ -82,6 +83,18 @@ describe('optimizerConstraints — relative auto banding & 100% hard cap', () =>
       minPct: 50,
       maxPct: 50,
       locked: false,
+    });
+    expect(normalizeLayerBound({ minPct: 40, maxPct: 70, locked: false, sized: true }, 'min')).toEqual({
+      minPct: 40,
+      maxPct: 70,
+      locked: false,
+      sized: true,
+    });
+    expect(normalizeLayerBound({ minPct: 40, maxPct: 70, locked: false, sized: true }, 'max')).toEqual({
+      minPct: 40,
+      maxPct: 70,
+      locked: false,
+      sized: true,
     });
   });
 });
@@ -194,5 +207,47 @@ describe('optimizerConstraints — Single Cedent Max & Fund Capital conflict det
     expect(err?.excessM).toBe(3);
     expect(res.rowConflictsByLayerKey['a::1']?.severity).toBe('ERROR');
     expect(res.rowConflictsByLayerKey['h::1']?.severity).toBe('ERROR');
+  });
+
+  it('counts a quoted hedge the solve locks at its line, not the default 0–100% range', () => {
+    const assumed = makeLayer({
+      layerKey: 'a::1',
+      currentShare: 0.5,
+      limit1xM: 20,
+      premium1xM: 3,
+      capital1xM: 17,
+    });
+    const quoted = makeLayer({
+      layerKey: 'q::1',
+      direction: 'EXTERNAL_RETRO',
+      status: 'QUOTED',
+      currentShare: 1,
+      limit1xM: 25,
+      premium1xM: 8,
+      capital1xM: 8,
+    });
+    const layers = [assumed, quoted];
+    const open = detectOptimizerConflicts({
+      layers,
+      bounds: {},
+      maxSingleCedentLimitM: null,
+      fundCapitalM: 6,
+      hasAllUniverseLayers: true,
+    });
+    expect(open.conflicts.find((c) => c.kind === 'FUND_CAPITAL_MIN_EXCEEDS_CAP')).toBeUndefined();
+    expect(open.minRequiredCapitalM).toBe(0);
+
+    const pinned = boundsPinnedForSolve(layers, {}, true);
+    const res = detectOptimizerConflicts({
+      layers,
+      bounds: pinned,
+      maxSingleCedentLimitM: null,
+      fundCapitalM: 6,
+      hasAllUniverseLayers: true,
+    });
+    expect(res.minRequiredCapitalM).toBe(8);
+    expect(res.conflicts.find((c) => c.kind === 'FUND_CAPITAL_MIN_EXCEEDS_CAP')?.requiredMinLimitM).toBe(8);
+    expect(res.rowConflictsByLayerKey['q::1']?.severity).toBe('ERROR');
+    expect(res.rowConflictsByLayerKey['a::1']).toBeUndefined();
   });
 });

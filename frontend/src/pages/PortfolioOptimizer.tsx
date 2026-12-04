@@ -28,6 +28,7 @@ import {
   clampSharePct,
   computeAutoBandBound,
   computeLayerDeployedCapitalM,
+  boundsPinnedForSolve,
   detectOptimizerConflicts,
   isHedgeDirection,
   isInForceHedgeLayer,
@@ -372,9 +373,12 @@ export function PortfolioOptimizer({
   // in force. The unpaged catalog is the full book, so it replaces the set either way.
   const inForceKeysRef = useRef(new Set<string>());
   const [inForceKeyGeneration, setInForceKeyGeneration] = useState(0);
+  // Current line of every hedge with a share, so a quoted hedge stays locked even when search hides it.
+  const hedgeLinesRef = useRef(new Map<string, { currentShare: number; inForce: boolean }>());
+  const [hedgeLineGeneration, setHedgeLineGeneration] = useState(0);
   // Catalog reads overlap: the search effect and a preset each fetch /layers. Only the newest
-  // read may replace the set, and a solve waits for that read so it does not omit a bound from
-  // a key the latest catalog has already dropped.
+  // read may replace the in-force set, and a solve waits for that read so it does not omit a bound
+  // from a key the latest catalog has already dropped. The same read remembers quoted hedge lines.
   const catalogGeneration = useRef(0);
   const catalogPending = useRef<{ generation: number; promise: Promise<void>; resolve: () => void } | null>(null);
   const replaceInForceKeys = useCallback(
@@ -389,6 +393,30 @@ export function PortfolioOptimizer({
     },
     [],
   );
+  const rememberHedgeLines = useCallback((layers: readonly OptimizerLayerCatalogItem[]) => {
+    const next = new Map<string, { currentShare: number; inForce: boolean }>();
+    for (const layer of layers) {
+      if (layer.layerKey === 'cand-retro-ilw-fl' || !isHedgeDirection(layer.direction) || layer.currentShare <= 1e-9) {
+        continue;
+      }
+      next.set(layer.layerKey, {
+        currentShare: layer.currentShare,
+        inForce: isInForceHedgeLayer(layer),
+      });
+    }
+    const prev = hedgeLinesRef.current;
+    if (
+      prev.size === next.size &&
+      [...next].every(([key, line]) => {
+        const old = prev.get(key);
+        return old != null && old.currentShare === line.currentShare && old.inForce === line.inForce;
+      })
+    ) {
+      return;
+    }
+    hedgeLinesRef.current = next;
+    setHedgeLineGeneration((n) => n + 1);
+  }, []);
   const claimCatalogGeneration = useCallback(() => {
     const generation = ++catalogGeneration.current;
     const previous = catalogPending.current;
@@ -434,14 +462,23 @@ export function PortfolioOptimizer({
   useEffect(() => {
     if (!candidates) return;
     const generation = claimCatalogGeneration();
+    const visible = [
+      ...(candidates.inForceHedgeLayers ?? []),
+      ...(candidates.openHedgeLayers ?? []),
+      ...(candidates.layers ?? []),
+    ];
     if (!candidates.search) {
-      publishCatalog(generation, [...(candidates.inForceHedgeLayers ?? []), ...(candidates.layers ?? [])]);
+      publishCatalog(generation, visible);
+      rememberHedgeLines(visible);
       return;
     }
+    // A search hides hedges from this page. The unpaged catalog still has their lines.
     let stale = false;
     fetchJson<OptimizerLayerCatalogItem[]>(layersUrl({ view, mode, includedStatuses: customStatuses }))
       .then((catalog) => {
-        if (!stale) publishCatalog(generation, catalog);
+        if (stale || generation !== catalogGeneration.current) return;
+        publishCatalog(generation, catalog);
+        rememberHedgeLines(catalog);
       })
       .catch(() => {
         // Keep the remembered set. A failed catalog read must not start sending bounds for hedges
@@ -453,7 +490,16 @@ export function PortfolioOptimizer({
       // Drop this read if it is still the latest. A newer claim has already taken the slot.
       abandonCatalog(generation);
     };
-  }, [abandonCatalog, candidates, claimCatalogGeneration, customStatuses, mode, publishCatalog, view]);
+  }, [
+    abandonCatalog,
+    candidates,
+    claimCatalogGeneration,
+    customStatuses,
+    mode,
+    publishCatalog,
+    rememberHedgeLines,
+    view,
+  ]);
 
   const defaultStatuses =
     candidates && candidates.mode === mode ? candidates.defaultStatuses : defaultStatusesForMode(mode);
@@ -521,9 +567,10 @@ export function PortfolioOptimizer({
       cedCaps.length > 0 ? Math.min(...cedCaps.map((c) => c.maxLimitM).filter((v) => Number.isFinite(v) && v > 0)) : null;
 
     const boundsList = Object.entries(layerBounds).flatMap(([layerKey, raw]) => {
-      // An explicit bound wins over the solver's keep-in-force lock. Omit it only while the layer
-      // is still in force, including when search hides that hedge. Once it leaves, send the bound.
-      if (keepInForceHedges && inForceKeysRef.current.has(layerKey)) return [];
+      // An explicit bound wins over the solver's keep-in-force lock. Omit a leftover band while
+      // the layer is still in force, including when search hides that hedge. A row the user
+      // unlocked is a sized decision and is sent. Once the hedge leaves, send the stored bound.
+      if (keepInForceHedges && inForceKeysRef.current.has(layerKey) && !raw.sized) return [];
       const b = raw.excluded ? raw : raw.locked ? raw : normalizeLayerBound(raw);
       const minShare = b.excluded ? 0 : Number((clampSharePct(b.minPct) / 100).toFixed(4));
       const maxShare = b.excluded ? 0 : Number((clampSharePct(b.maxPct) / 100).toFixed(4));
@@ -537,6 +584,20 @@ export function PortfolioOptimizer({
         },
       ];
     });
+    const sent = new Set(boundsList.map((bound) => bound.layerKey));
+    for (const [layerKey, line] of hedgeLinesRef.current) {
+      if (sent.has(layerKey) || Object.prototype.hasOwnProperty.call(layerBounds, layerKey)) continue;
+      // In-force hedges stay with the solver lock, or free when Keep in-force hedges is off.
+      if (line.inForce) continue;
+      const share = Number(Math.min(1, Math.max(0, line.currentShare)).toFixed(4));
+      boundsList.push({
+        layerKey,
+        minShare: share,
+        maxShare: share,
+        locked: true,
+        excluded: false,
+      });
+    }
 
     const pol = portfolioPolicy;
     const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
@@ -613,6 +674,7 @@ export function PortfolioOptimizer({
       portfolioPolicy,
       keepInForceHedges,
       inForceKeyGeneration,
+      hedgeLineGeneration,
       suggestRetro,
       buyAggXl,
       buyCatXl,
@@ -865,6 +927,7 @@ export function PortfolioOptimizer({
       if (generation !== catalogGeneration.current) return;
       const retro = !searchTerm && candidates?.retroCandidate ? [candidates.retroCandidate] : [];
       publishCatalog(generation, catalog);
+      rememberHedgeLines(catalog);
       const seen = new Set<string>();
       const targets: OptimizerLayerCatalogItem[] = [];
       for (const layer of [...catalog, ...retro]) {
@@ -973,20 +1036,28 @@ export function PortfolioOptimizer({
     for (const l of candidates?.inForceHedgeLayers ?? []) {
       byKey.set(l.layerKey, l);
     }
+    for (const l of candidates?.openHedgeLayers ?? []) {
+      byKey.set(l.layerKey, l);
+    }
     if (candidates?.retroCandidate) {
       byKey.set(candidates.retroCandidate.layerKey, candidates.retroCandidate);
     }
     return [...byKey.values()];
-  }, [candidates?.layers, candidates?.inForceHedgeLayers, candidates?.retroCandidate, data, resultIsStale]);
+  }, [candidates?.layers, candidates?.inForceHedgeLayers, candidates?.openHedgeLayers, candidates?.retroCandidate, data, resultIsStale]);
 
   const serverConflictsMatchCurrent =
     !resultIsStale && lastSolvedConstraintSig !== null && lastSolvedConstraintSig === currentConstraintSig;
+
+  const boundsForConflicts = useMemo(
+    () => boundsPinnedForSolve(conflictUniverseLayers, layerBounds, keepInForceHedges),
+    [conflictUniverseLayers, layerBounds, keepInForceHedges],
+  );
 
   const conflictAnalysis = useMemo(
     () =>
       detectOptimizerConflicts({
         layers: conflictUniverseLayers,
-        bounds: layerBounds,
+        bounds: boundsForConflicts,
         maxSingleCedentLimitM: activeSingleCedentCapM,
         fundCapitalM: totalCapital,
         minLineSizeShare: minLine,
@@ -1001,7 +1072,7 @@ export function PortfolioOptimizer({
       }),
     [
       conflictUniverseLayers,
-      layerBounds,
+      boundsForConflicts,
       activeSingleCedentCapM,
       totalCapital,
       minLine,

@@ -341,6 +341,65 @@ def create_extended_router(
             and layer.current_share > 1e-9
         ]
 
+    def _catalog_open_hedges(
+        mode: OptimizerMode,
+        included_statuses: list[ProgrammeStatus] | None,
+        view: ViewOfRisk,
+        *,
+        search: str | None = None,
+    ) -> list[OptimizerLayerCatalogItem]:
+        """Quoted and other selected hedges that are not already in force.
+
+        The assumed page and the in-force pin both leave these out, so a quoted retro
+        the solver can resize never appears in the participation list. ILW structures
+        stay out: only a bound in-force ILW is a hedge the book already holds.
+        """
+        statuses = resolve_optimizer_statuses(mode, included_statuses)
+        if not statuses:
+            return []
+        contracts, _ = contract_store.query_contracts(statuses=statuses, search=search or None, order_by="NAME")
+        hedges = [
+            c
+            for c in contracts
+            if is_hedge_direction(c.direction) and not is_ilw_programme(c.structure, c.instrument)
+        ]
+        if not hedges:
+            return []
+        deals = [contract_to_programme_deal(c) for c in hedges]
+        lookup = {d.programme_id: d for d in deals}
+        hedge_ids = set(lookup)
+        linked_ids = {
+            str(n.params.get("contractId") or "").strip()
+            for d in deals
+            for n in d.graph.nodes
+            if n.node_type == NodeType.PRICING_OUTPUT
+        } - set(lookup) - {""}
+        if linked_ids:
+            targets, _ = contract_store.query_contracts(programme_ids=linked_ids)
+            lookup.update({c.programme_id: contract_to_programme_deal(c) for c in targets})
+        try:
+            layers = list_optimizable_layers(
+                programmes=deals,
+                yelt=sim_store.get_yelt(base_sim_id),
+                ind_yelt=sim_store.get_yelt(ind_sim_id),
+                view=view,
+                mode=mode,
+                included_statuses=statuses,
+                all_programmes=lookup,
+                portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+            )
+        except ValueError:
+            return []
+        held = (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value)
+        return [
+            layer
+            for layer in layers
+            if layer.programme_id in hedge_ids
+            and layer.layer_key != "cand-retro-ilw-fl"
+            and is_hedge_direction(layer.direction)
+            and not (layer.status in held and layer.current_share > 1e-9)
+        ]
+
     def _in_force_hedge_recovery(
         as_of_date: str | None,
         view: ViewOfRisk,
@@ -738,6 +797,7 @@ def create_extended_router(
             programme_ids=[d.programme_id for d in deals],
             layers=[l for l in layers if l.layer_key != "cand-retro-ilw-fl" and l.direction == "ASSUMED"],
             in_force_hedge_layers=_catalog_in_force_hedges(mode, chosen, view, search=search.strip() or None),
+            open_hedge_layers=_catalog_open_hedges(mode, chosen, view, search=search.strip() or None),
             retro_candidate=next((l for l in layers if l.layer_key == "cand-retro-ilw-fl"), None),
             universe_deployed_capital_m=float(summary["deployed_capital_m"]),
             universe_max_layer_limit_1x_m=float(summary["max_layer_limit_1x_m"]),

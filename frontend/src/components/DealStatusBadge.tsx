@@ -13,10 +13,22 @@ export function DealStatusBadge({ status }: { status: string }) {
   );
 }
 
+function isHedgeDirection(direction: string): boolean {
+  return direction === 'EXTERNAL_RETRO' || direction === 'INTERNAL_CEDED';
+}
+
 /** Status cell for an optimizer row: the deal's status, or a marker for the unplaced retro candidate. */
 export function LayerStatusBadge({ status, direction }: { status: string; direction: string }) {
-  if (status === 'PLANNED' && (direction === 'EXTERNAL_RETRO' || direction === 'INTERNAL_CEDED')) {
+  if (status === 'PLANNED' && isHedgeDirection(direction)) {
     return <span className="badge">HEDGE CANDIDATE</span>;
+  }
+  if (isHedgeDirection(direction)) {
+    return (
+      <>
+        <span className="badge">HEDGE</span>
+        <DealStatusBadge status={status} />
+      </>
+    );
   }
   return <DealStatusBadge status={status} />;
 }

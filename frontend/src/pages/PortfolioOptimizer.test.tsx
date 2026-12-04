@@ -71,6 +71,8 @@ const HEDGE: OptimizerLayerCatalogItem = {
 
 /** When false, the bound retro is quoted and no longer in force on the next candidates response. */
 let hedgeInForce = true;
+/** When true, the candidates page also pins the quoted retro structures James sees in the share summary. */
+let includeQuotedHedges = false;
 
 function candidatesPage(url: string): OptimizerCandidatesPage {
   const qs = new URL(url, 'http://x').searchParams;
@@ -126,6 +128,9 @@ function candidatesPage(url: string): OptimizerCandidatesPage {
     inForceHedgeLayers: hedgeInForce
       ? [IN_FORCE_HEDGE].filter((layer) => hedgeMatchesSearch(layer, qs.get('search') ?? ''))
       : [],
+    openHedgeLayers: includeQuotedHedges
+      ? QUOTED_HEDGES.filter((layer) => hedgeMatchesSearch(layer, qs.get('search') ?? ''))
+      : [],
   };
 }
 
@@ -157,6 +162,49 @@ const OFFPAGE: OptimizerLayerCatalogItem = {
   defaultMaxShare: 1,
 };
 
+const QUOTED_HEDGES: OptimizerLayerCatalogItem[] = [
+  {
+    layerKey: 'prog-unl-book::L1',
+    programmeId: 'prog-unl-book',
+    layerId: 'L1',
+    cedentName: 'RoaringLion UNL Book',
+    programmeName: 'Whole-Account UNL Retro XL',
+    layerName: 'Whole-Account UNL Retro XL 35m xs 45m',
+    direction: 'EXTERNAL_RETRO',
+    status: 'QUOTED',
+    regionPerils: [],
+    currentShare: 1,
+    limit1xM: 35,
+    premium1xM: 4,
+    attachment1xM: 45,
+    el1xM: 0.5,
+    expectedProfit1xM: -1,
+    rolPct: 11,
+    defaultMinShare: 0,
+    defaultMaxShare: 1,
+  },
+  {
+    layerKey: 'prog-syn-038::L1',
+    programmeId: 'prog-syn-038',
+    layerId: 'L1',
+    cedentName: 'RoaringLion UNL Retro',
+    programmeName: 'Whole-Account Aggregate UNL Retro XL',
+    layerName: 'Whole-Acct Agg Retro',
+    direction: 'EXTERNAL_RETRO',
+    status: 'QUOTED',
+    regionPerils: [],
+    currentShare: 1,
+    limit1xM: 25,
+    premium1xM: 3.5,
+    attachment1xM: 55,
+    el1xM: 0.4,
+    expectedProfit1xM: -1,
+    rolPct: 14,
+    defaultMinShare: 0,
+    defaultMaxShare: 1,
+  },
+];
+
 const IN_FORCE_HEDGE: OptimizerLayerCatalogItem = {
   layerKey: 'prog-syn-037::L1',
   programmeId: 'prog-syn-037',
@@ -180,7 +228,8 @@ const IN_FORCE_HEDGE: OptimizerLayerCatalogItem = {
 
 function bookCatalog(url: string): OptimizerLayerCatalogItem[] {
   const page = candidatesPage(url);
-  return hedgeInForce ? [...page.layers, OFFPAGE, IN_FORCE_HEDGE] : [...page.layers, OFFPAGE];
+  const book = hedgeInForce ? [...page.layers, OFFPAGE, IN_FORCE_HEDGE] : [...page.layers, OFFPAGE];
+  return includeQuotedHedges ? [...book, ...QUOTED_HEDGES] : book;
 }
 
 function baselineResponse() {
@@ -241,7 +290,7 @@ function routeOptimizerPost(url: string, body?: unknown) {
 
 function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; suggestRetroFromMarket?: boolean; lockInForceHedges?: boolean }) {
   const statuses = payload.includedStatuses ?? defaultStatusesForMode('FORWARD_PLANNING');
-  const layers = dealsIn(statuses).map((d) => ({
+  const layers = [...dealsIn(statuses).map((d) => ({
     layerKey: `${d.programmeId}::lyr`,
     programmeId: d.programmeId,
     layerId: 'lyr',
@@ -263,7 +312,33 @@ function exploreResponse(payload: { includedStatuses: ProgrammeStatus[] | null; 
     coTvar250Pct: 30,
     coVar250M: 7,
     coVar250Pct: 30,
-  }));
+  })),
+  ...(includeQuotedHedges
+    ? QUOTED_HEDGES.map((hedge) => ({
+        layerKey: hedge.layerKey,
+        programmeId: hedge.programmeId,
+        layerId: hedge.layerId,
+        cedentName: hedge.cedentName,
+        programmeName: hedge.programmeName,
+        layerName: hedge.layerName,
+        direction: hedge.direction,
+        status: hedge.status,
+        regionPerils: hedge.regionPerils,
+        currentShare: hedge.currentShare,
+        optimalShare: 0.9,
+        deltaShare: -0.1,
+        optimalLimitM: 0,
+        optimalPremiumM: hedge.premium1xM * 0.9,
+        optimalElM: hedge.el1xM * 0.9,
+        optimalExpectedProfitM: hedge.expectedProfit1xM * 0.9,
+        coTvar100M: 1,
+        coTvar250M: 1,
+        coTvar250Pct: 1,
+        coVar250M: 1,
+        coVar250Pct: 1,
+      }))
+    : []),
+  ];
   const retroStack = payload.suggestRetroFromMarket
     ? {
         layers: [
@@ -435,6 +510,7 @@ async function openConfig() {
 describe('PortfolioOptimizer deal status selection', () => {
   beforeEach(() => {
     hedgeInForce = true;
+    includeQuotedHedges = false;
     fetchMock.mockImplementation(async (url: string) =>
       (String(url).includes('/api/optimizer/layers') ? bookCatalog(url) : candidatesPage(url)) as never,
     );
@@ -630,7 +706,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.getByRole('columnheader', { name: 'Lim' })).toBeTruthy();
     const heldLock = screen.getByRole('checkbox', { name: /Lock RoaringLion UNL Retro/ }) as HTMLInputElement;
     expect(heldLock.checked).toBe(true);
-    expect(heldLock.disabled).toBe(true);
+    expect(heldLock.disabled).toBe(false);
 
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
     await waitFor(() => expect(screen.queryByText('ILW Market Hedge')).toBeNull());
@@ -755,6 +831,174 @@ describe('PortfolioOptimizer deal status selection', () => {
     });
   });
 
+  it('lets you unlock an in-force hedge and size it in the solve', async () => {
+    await openConfig();
+    const lock = (await screen.findByRole('checkbox', {
+      name: /Lock RoaringLion UNL Retro/,
+    })) as HTMLInputElement;
+    expect(lock.checked).toBe(true);
+    expect(lock.disabled).toBe(false);
+    fireEvent.click(lock);
+    const min = screen.getByRole('spinbutton', {
+      name: /Minimum share % for RoaringLion UNL Retro/,
+    }) as HTMLInputElement;
+    expect(min.disabled).toBe(false);
+    fireEvent.change(min, { target: { value: '40' } });
+    const payload = await runAndGetPayload();
+    expect(payload.lockInForceHedges).toBe(true);
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
+      minShare: 0.4,
+      maxShare: 1,
+      locked: false,
+      excluded: false,
+    });
+  });
+
+  it('keeps an unlocked in-force hedge sized after leaving the min or max field', async () => {
+    await openConfig();
+    const lock = (await screen.findByRole('checkbox', {
+      name: /Lock RoaringLion UNL Retro/,
+    })) as HTMLInputElement;
+    fireEvent.click(lock);
+    const min = screen.getByRole('spinbutton', {
+      name: /Minimum share % for RoaringLion UNL Retro/,
+    }) as HTMLInputElement;
+    const max = screen.getByRole('spinbutton', {
+      name: /Maximum share % for RoaringLion UNL Retro/,
+    }) as HTMLInputElement;
+    fireEvent.change(min, { target: { value: '40' } });
+    fireEvent.blur(min);
+    fireEvent.change(max, { target: { value: '70' } });
+    fireEvent.blur(max);
+
+    const lockAfter = screen.getByRole('checkbox', { name: /Lock RoaringLion UNL Retro/ }) as HTMLInputElement;
+    expect(lockAfter.checked).toBe(false);
+    expect(min.disabled).toBe(false);
+    expect(min.value).toBe('40');
+    expect(max.value).toBe('70');
+
+    const payload = await runAndGetPayload();
+    expect(payload.lockInForceHedges).toBe(true);
+    expect(payload.layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
+      minShare: 0.4,
+      maxShare: 0.7,
+      locked: false,
+      excluded: false,
+    });
+  });
+
+  it('counts locked quoted hedge premium in the fund-capital minimum before a run', async () => {
+    includeQuotedHedges = true;
+    cleanup();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PortfolioOptimizer />
+      </QueryClientProvider>,
+    );
+    await openConfig();
+    await screen.findByRole('checkbox', { name: /Lock RoaringLion UNL Book/ });
+    expect(screen.queryByTestId('optimizer-conflict-banner')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/Fund Capital \(\$M\)/), { target: { value: '9' } });
+    const banner = await screen.findByTestId('optimizer-conflict-banner');
+    expect(banner.textContent).toContain('$10.8m');
+    expect(rowFor('RoaringLion UNL Book').className).toContain('row-conflict-error');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Lock RoaringLion UNL Book/ }));
+    const min = screen.getByRole('spinbutton', {
+      name: /Minimum share % for RoaringLion UNL Book/,
+    });
+    fireEvent.change(min, { target: { value: '0' } });
+    fireEvent.blur(min);
+    await waitFor(() => expect(screen.queryByTestId('optimizer-conflict-banner')).toBeNull());
+  });
+
+  it('lists every quoted retro row from the share summary, with its limit, until you unlock one', async () => {
+    includeQuotedHedges = true;
+    cleanup();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PortfolioOptimizer />
+      </QueryClientProvider>,
+    );
+    await openConfig();
+    await screen.findByRole('checkbox', { name: /Lock RoaringLion UNL Book/ });
+    const book = rowFor('RoaringLion UNL Book');
+    expect(within(book).getByText('HEDGE')).toBeTruthy();
+    expect(within(book).getByText('QUOTED')).toBeTruthy();
+    expect(within(book).getByText('$35m')).toBeTruthy();
+    expect(within(book).getByText('$45m')).toBeTruthy();
+    const agg = screen.getByText(/Whole-Acct Agg Retro/).closest('tr') as HTMLElement;
+    expect(within(agg).getByText('HEDGE')).toBeTruthy();
+    expect(within(agg).getByText('QUOTED')).toBeTruthy();
+    expect(within(agg).getByText('$25m')).toBeTruthy();
+    expect(within(agg).getByText('$55m')).toBeTruthy();
+
+    const beforeExplore = postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length;
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    await waitFor(() =>
+      expect(postMock.mock.calls.filter(([url]) => url.startsWith('/api/optimizer/explore')).length).toBe(
+        beforeExplore + 1,
+      ),
+    );
+    const locked = lastExplorePayload();
+    expect(locked.layerBounds.find((b) => b.layerKey === 'prog-unl-book::L1')).toMatchObject({
+      minShare: 1,
+      maxShare: 1,
+      locked: true,
+      excluded: false,
+    });
+    expect(locked.layerBounds.find((b) => b.layerKey === 'prog-syn-038::L1')).toMatchObject({
+      minShare: 1,
+      maxShare: 1,
+      locked: true,
+      excluded: false,
+    });
+    expect(locked.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
+    expect(screen.getByText(/Share Summary/)).toBeTruthy();
+    expect(screen.getByText('RoaringLion UNL Book')).toBeTruthy();
+    expect(screen.getByText(/Whole-Acct Agg Retro/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '1. Optimization Config' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Lock RoaringLion UNL Book/ }));
+    fireEvent.change(screen.getByRole('spinbutton', { name: /Minimum share % for RoaringLion UNL Book/ }), {
+      target: { value: '40' },
+    });
+    const sized = await runAndGetPayload();
+    expect(sized.layerBounds.find((b) => b.layerKey === 'prog-unl-book::L1')).toMatchObject({
+      minShare: 0.4,
+      maxShare: 1,
+      locked: false,
+    });
+    expect(sized.layerBounds.find((b) => b.layerKey === 'prog-syn-038::L1')).toMatchObject({
+      minShare: 1,
+      maxShare: 1,
+      locked: true,
+    });
+
+    const beforeLayers = fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/optimizer/layers')).length;
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/optimizer/layers')).length,
+      ).toBeGreaterThan(beforeLayers),
+    );
+    await waitFor(() => expect(screen.queryByText('RoaringLion UNL Book')).toBeNull());
+    const hidden = await runAndGetPayload();
+    expect(hidden.layerBounds.find((b) => b.layerKey === 'prog-unl-book::L1')).toMatchObject({
+      minShare: 0.4,
+      maxShare: 1,
+      locked: false,
+    });
+    expect(hidden.layerBounds.find((b) => b.layerKey === 'prog-syn-038::L1')).toMatchObject({
+      minShare: 1,
+      maxShare: 1,
+      locked: true,
+    });
+  });
+
   it('sends a stored bound when a hedge leaves the in-force set during a search', async () => {
     await openConfig();
     await screen.findByText('RoaringLion UNL Retro');
@@ -863,6 +1107,7 @@ describe('PortfolioOptimizer deal status selection', () => {
       excluded: false,
     });
   });
+
 
   it('optimizes retro hedges jointly inside the frontier explorer and confirms adding the stack to the book', async () => {
     localStorage.setItem(

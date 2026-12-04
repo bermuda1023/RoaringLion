@@ -57,7 +57,8 @@ export function normalizeLayerBound(
   } else if (minPct > maxPct) {
     maxPct = minPct;
   }
-  return { minPct, maxPct, locked: bound.locked };
+  // Keep sized. Leaving min or max rebuilds the bound, and an unlocked hedge is still a sized decision.
+  return { ...bound, minPct, maxPct, locked: bound.locked };
 }
 
 /**
@@ -138,6 +139,33 @@ export interface DetectConflictsInput {
   universeMaxCedentLimit1xM?: number;
   universeMaxCedentName?: string;
   hasAllUniverseLayers?: boolean;
+}
+
+/**
+ * Bounds the pre-solve capital check should read. A quoted hedge with no saved bound, and an
+ * in-force hedge the solver still holds, are pinned at the current line in the request. The
+ * check has to use that line, not the default 0–100% range.
+ */
+export function boundsPinnedForSolve(
+  layers: readonly OptimizerLayerCatalogItem[],
+  bounds: Record<string, LayerBoundState>,
+  keepInForceHedges: boolean,
+): Record<string, LayerBoundState> {
+  const next: Record<string, LayerBoundState> = { ...bounds };
+  for (const layer of layers) {
+    const stored = bounds[layer.layerKey];
+    const pinInForce = keepInForceHedges && isInForceHedgeLayer(layer) && !stored?.sized;
+    const pinOpen =
+      !stored &&
+      layer.layerKey !== 'cand-retro-ilw-fl' &&
+      isHedgeDirection(layer.direction) &&
+      !isInForceHedgeLayer(layer) &&
+      layer.currentShare > 1e-9;
+    if (!pinInForce && !pinOpen) continue;
+    const cur = clampSharePct(layer.currentShare * 100);
+    next[layer.layerKey] = { minPct: cur, maxPct: cur, locked: true, excluded: false };
+  }
+  return next;
 }
 
 function effectiveBoundsForLayer(
