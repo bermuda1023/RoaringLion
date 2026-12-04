@@ -61,6 +61,9 @@ function glanceMoney(value: number | null | undefined, digits: number): string {
  */
 export function listedLayers(page: OptimizerCandidatesPage | undefined): OptimizerLayerCatalogItem[] {
   if (!page) return [];
+  // In-force hedges are pinned and not paged. On a page past the last programme they would
+  // look like that page's rows and hide the go-back message.
+  if (page.matchedProgrammes > 0 && page.programmeIds.length === 0) return [];
   const seen = new Set<string>();
   const rows: OptimizerLayerCatalogItem[] = [];
   for (const layer of [...(page.inForceHedgeLayers ?? []), ...page.layers]) {

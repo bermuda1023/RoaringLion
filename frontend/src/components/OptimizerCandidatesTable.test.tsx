@@ -127,6 +127,32 @@ describe('OptimizerCandidatesTable', () => {
     expect(props.onPage).toHaveBeenLastCalledWith(25);
   });
 
+  it('does not show pinned in-force hedges as the contents of a page past the last programme', () => {
+    renderTable({
+      page: page({
+        offset: 50,
+        matchedProgrammes: 20,
+        programmeIds: [],
+        layers: [],
+        retroCandidate: HEDGE,
+        inForceHedgeLayers: [
+          layer({
+            layerKey: 'hedge::l',
+            programmeId: 'hedge',
+            cedentName: 'In Force Retro',
+            direction: 'EXTERNAL_RETRO',
+            status: 'BOUND',
+            currentShare: 1,
+          }),
+        ],
+      }),
+      offset: 50,
+    });
+    expect(screen.getByText(/past the last programme/)).toBeTruthy();
+    expect(screen.queryByText('In Force Retro')).toBeNull();
+    expect(screen.queryByText('ILW Market Hedge')).toBeNull();
+  });
+
   it('caps the search at the length the server accepts', () => {
     renderTable();
     expect((screen.getByRole('searchbox', { name: 'Search deals' }) as HTMLInputElement).maxLength).toBe(120);
