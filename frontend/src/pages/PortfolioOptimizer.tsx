@@ -372,6 +372,11 @@ export function PortfolioOptimizer({
   // in force. The unpaged catalog is the full book, so it replaces the set either way.
   const inForceKeysRef = useRef(new Set<string>());
   const [inForceKeyGeneration, setInForceKeyGeneration] = useState(0);
+  // Catalog reads overlap: the search effect and a preset each fetch /layers. Only the newest
+  // read may replace the set, and a solve waits for that read so it does not omit a bound from
+  // a key the latest catalog has already dropped.
+  const catalogGeneration = useRef(0);
+  const catalogPending = useRef<{ generation: number; promise: Promise<void>; resolve: () => void } | null>(null);
   const replaceInForceKeys = useCallback(
     (layers: readonly { layerKey: string; direction: string; status: string; currentShare: number }[]) => {
       const next = new Set<string>();
@@ -384,25 +389,71 @@ export function PortfolioOptimizer({
     },
     [],
   );
+  const claimCatalogGeneration = useCallback(() => {
+    const generation = ++catalogGeneration.current;
+    const previous = catalogPending.current;
+    let resolve = () => {};
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    catalogPending.current = { generation, promise, resolve };
+    previous?.resolve();
+    return generation;
+  }, []);
+  const publishCatalog = useCallback(
+    (
+      generation: number,
+      layers: readonly { layerKey: string; direction: string; status: string; currentShare: number }[],
+    ) => {
+      if (generation !== catalogGeneration.current) return;
+      replaceInForceKeys(layers);
+      const pending = catalogPending.current;
+      if (pending?.generation === generation) {
+        catalogPending.current = null;
+        pending.resolve();
+      }
+    },
+    [replaceInForceKeys],
+  );
+  const abandonCatalog = useCallback((generation: number) => {
+    if (generation !== catalogGeneration.current) return;
+    const pending = catalogPending.current;
+    if (pending?.generation === generation) {
+      catalogPending.current = null;
+      pending.resolve();
+    }
+  }, []);
+  const waitForInForceCatalog = useCallback(async () => {
+    for (;;) {
+      const pending = catalogPending.current;
+      if (!pending) return;
+      await pending.promise;
+      if (catalogPending.current === pending) return;
+    }
+  }, []);
   useEffect(() => {
     if (!candidates) return;
+    const generation = claimCatalogGeneration();
     if (!candidates.search) {
-      replaceInForceKeys([...(candidates.inForceHedgeLayers ?? []), ...(candidates.layers ?? [])]);
+      publishCatalog(generation, [...(candidates.inForceHedgeLayers ?? []), ...(candidates.layers ?? [])]);
       return;
     }
-    let cancelled = false;
+    let stale = false;
     fetchJson<OptimizerLayerCatalogItem[]>(layersUrl({ view, mode, includedStatuses: customStatuses }))
       .then((catalog) => {
-        if (!cancelled) replaceInForceKeys(catalog);
+        if (!stale) publishCatalog(generation, catalog);
       })
       .catch(() => {
         // Keep the remembered set. A failed catalog read must not start sending bounds for hedges
         // that are still in force and only hidden by this search.
+        if (!stale) abandonCatalog(generation);
       });
     return () => {
-      cancelled = true;
+      stale = true;
+      // Drop this read if it is still the latest. A newer claim has already taken the slot.
+      abandonCatalog(generation);
     };
-  }, [candidates, customStatuses, mode, replaceInForceKeys, view]);
+  }, [abandonCatalog, candidates, claimCatalogGeneration, customStatuses, mode, publishCatalog, view]);
 
   const defaultStatuses =
     candidates && candidates.mode === mode ? candidates.defaultStatuses : defaultStatusesForMode(mode);
@@ -627,6 +678,7 @@ export function PortfolioOptimizer({
       const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
       const curves = useRetro ? await fetchRetroCurves() : undefined;
       if (curves) setRetroCurves(curves);
+      await waitForInForceCatalog();
       const payload = buildPayload({
         suggestRetroOverride: opts?.suggestRetroOverride,
         curvesOverride: curves,
@@ -805,12 +857,14 @@ export function PortfolioOptimizer({
   const applyLayerPreset = async (preset: 'band10' | 'band' | 'lockAll') => {
     setPresetBusy(true);
     setPresetError(null);
+    const generation = claimCatalogGeneration();
     try {
       const catalog = await fetchJson<OptimizerLayerCatalogItem[]>(
         layersUrl({ view, mode, includedStatuses: customStatuses }),
       );
+      if (generation !== catalogGeneration.current) return;
       const retro = !searchTerm && candidates?.retroCandidate ? [candidates.retroCandidate] : [];
-      replaceInForceKeys(catalog);
+      publishCatalog(generation, catalog);
       const seen = new Set<string>();
       const targets: OptimizerLayerCatalogItem[] = [];
       for (const layer of [...catalog, ...retro]) {
@@ -832,7 +886,10 @@ export function PortfolioOptimizer({
         return next;
       });
     } catch (err) {
-      setPresetError(err instanceof Error ? err.message : 'Could not apply bounds to every layer');
+      if (generation === catalogGeneration.current) {
+        abandonCatalog(generation);
+        setPresetError(err instanceof Error ? err.message : 'Could not apply bounds to every layer');
+      }
     } finally {
       setPresetBusy(false);
     }

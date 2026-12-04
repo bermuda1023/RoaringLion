@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchJson, postJson } from '../api/client';
 import {
@@ -785,6 +785,78 @@ describe('PortfolioOptimizer deal status selection', () => {
     const released = await runAndGetPayload();
     expect(released.lockInForceHedges).toBe(true);
     expect(released.layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
+      minShare: 0.9,
+      maxShare: 1,
+      locked: false,
+      excluded: false,
+    });
+  });
+
+  it('keeps a departed hedge bound when an older catalog read finishes after a newer one', async () => {
+    await openConfig();
+    await screen.findByText('RoaringLion UNL Retro');
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => {
+      const min = screen.getByRole('spinbutton', {
+        name: /Minimum share % for RoaringLion UNL Retro/,
+      }) as HTMLInputElement;
+      expect(min.value).toBe('90');
+    });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
+    await waitFor(() => expect(screen.queryByText('RoaringLion UNL Retro')).toBeNull());
+    const hidden = await runAndGetPayload();
+    expect(hidden.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
+
+    const gates: { catalog: OptimizerLayerCatalogItem[]; release: () => void }[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      const target = String(url);
+      if (target.includes('/api/optimizer/layers')) {
+        const catalog = bookCatalog(target);
+        return new Promise((resolve) => {
+          gates.push({ catalog, release: () => resolve(catalog) });
+        }) as never;
+      }
+      return Promise.resolve(candidatesPage(target) as never);
+    });
+
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'pacific' } });
+    await waitFor(() => expect(gates.length).toBeGreaterThan(0));
+    const staleRead = gates[0];
+    expect(staleRead.catalog.some((layer) => layer.layerKey === 'prog-syn-037::L1' && layer.status === 'BOUND')).toBe(
+      true,
+    );
+
+    hedgeInForce = false;
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => expect(gates.length).toBeGreaterThan(1));
+    const currentRead = gates[gates.length - 1];
+    expect(currentRead.catalog.some((layer) => layer.layerKey === 'prog-syn-037::L1' && layer.status === 'BOUND')).toBe(
+      false,
+    );
+
+    const exploreCount = () =>
+      postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length;
+    const beforeRun = exploreCount();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    expect(exploreCount()).toBe(beforeRun);
+
+    currentRead.release();
+    await waitFor(() => expect(exploreCount()).toBe(beforeRun + 1));
+    expect(lastExplorePayload().layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
+      minShare: 0.9,
+      maxShare: 1,
+      locked: false,
+      excluded: false,
+    });
+
+    await act(async () => {
+      staleRead.release();
+    });
+    const afterStale = await runAndGetPayload();
+    expect(afterStale.lockInForceHedges).toBe(true);
+    expect(afterStale.layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
       minShare: 0.9,
       maxShare: 1,
       locked: false,
