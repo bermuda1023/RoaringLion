@@ -114,8 +114,15 @@ function candidatesPage(url: string): OptimizerCandidatesPage {
       defaultMaxShare: 1.0,
     })),
     retroCandidate: HEDGE,
-    inForceHedgeLayers: [IN_FORCE_HEDGE],
+    inForceHedgeLayers: [IN_FORCE_HEDGE].filter((layer) => hedgeMatchesSearch(layer, qs.get('search') ?? '')),
   };
+}
+
+/** Same fields the candidates search uses: cedent, programme name, and programme id. */
+function hedgeMatchesSearch(layer: OptimizerLayerCatalogItem, search: string): boolean {
+  const term = search.trim().toLowerCase();
+  if (!term) return true;
+  return `${layer.cedentName} ${layer.programmeName} ${layer.programmeId}`.toLowerCase().includes(term);
 }
 
 const OFFPAGE: OptimizerLayerCatalogItem = {
@@ -355,7 +362,8 @@ interface ExplorePayload {
   includedStatuses: ProgrammeStatus[] | null;
   mode: string;
   objective?: string;
-  layerBounds: { layerKey: string; minShare: number; maxShare: number; locked: boolean }[];
+  lockInForceHedges?: boolean;
+  layerBounds: { layerKey: string; minShare: number; maxShare: number; locked: boolean; excluded?: boolean }[];
 }
 
 function lastExplorePayload() {
@@ -660,6 +668,45 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(offpage?.maxShare).toBe(0.22);
     expect(banded.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
     expect(screen.queryByRole('button', { name: '0–100% Open' })).toBeNull();
+  });
+
+  it('does not send a stored bound for an in-force hedge the search has hidden', async () => {
+    await openConfig();
+    await screen.findByText('RoaringLion UNL Retro');
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    fireEvent.click(screen.getByRole('button', { name: '±10%' }));
+    await waitFor(() => {
+      const min = screen.getByRole('spinbutton', {
+        name: /Minimum share % for RoaringLion UNL Retro/,
+      }) as HTMLInputElement;
+      expect(min.value).toBe('90');
+    });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
+    await waitFor(() => expect(screen.queryByText('RoaringLion UNL Retro')).toBeNull());
+
+    const resized = await runAndGetPayload();
+    expect(resized.lockInForceHedges).toBe(false);
+    expect(resized.layerBounds.find((b) => b.layerKey === 'prog-syn-037::L1')).toMatchObject({
+      minShare: 0.9,
+      maxShare: 1,
+    });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    const held = await runAndGetPayload();
+    expect(held.lockInForceHedges).toBe(true);
+    expect(held.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
+    expect(held.layerBounds.some((b) => b.layerKey === 'prog-farmers::lyr')).toBe(true);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: '' } });
+    await screen.findByText('RoaringLion UNL Retro');
+    fireEvent.click(screen.getByRole('checkbox', { name: /Exclude RoaringLion UNL Retro/ }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search deals' }), { target: { value: 'farm' } });
+    await waitFor(() => expect(screen.queryByText('RoaringLion UNL Retro')).toBeNull());
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep in-force hedges/ }));
+    const excluded = await runAndGetPayload();
+    expect(excluded.lockInForceHedges).toBe(true);
+    expect(excluded.layerBounds.some((b) => b.layerKey === 'prog-syn-037::L1')).toBe(false);
   });
 
   it('optimizes retro hedges jointly inside the frontier explorer and confirms adding the stack to the book', async () => {
