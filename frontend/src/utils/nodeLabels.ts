@@ -204,13 +204,19 @@ function amountToMillions(amount: string, unit: string): number {
   return unit.toLowerCase() === 'bn' ? value * 1000 : value;
 }
 
-/** Industry trigger in billions, from "40bn industry" or an ILW label such as "$40B". */
+/**
+ * Industry trigger in billions written in the structure terms after the label separator.
+ * A figure in the layer name is not a trigger.
+ */
 export function industryTriggerBnFromLabel(label: string): number | null {
-  const raw = label ?? '';
-  const industry = /(\d+(?:\.\d+)?)\s*bn\s+industry/i.exec(raw);
+  const raw = (label ?? '').trim();
+  const sep = raw.indexOf(LABEL_SEP);
+  if (sep < 0) return null;
+  const terms = raw.slice(sep + LABEL_SEP.length);
+  const industry = /(\d+(?:\.\d+)?)\s*bn\s+industry/i.exec(terms);
   if (industry) return Number(industry[1]);
-  if (!/\bILW\b/i.test(raw)) return null;
-  const dollar = /\$(\d+(?:\.\d+)?)\s*b\b/i.exec(raw);
+  if (!/\bILW\b/i.test(terms)) return null;
+  const dollar = /\$(\d+(?:\.\d+)?)\s*b\b/i.exec(terms);
   return dollar ? Number(dollar[1]) : null;
 }
 
