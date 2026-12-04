@@ -85,6 +85,7 @@ export interface RetroHedgePackage {
   notes: string[];
   tower?: boolean;
   minBoughtLinePct?: number;
+  retroEngineRev?: number | null;
 }
 
 export interface RetroHedgeIdeasResponse {
@@ -402,7 +403,12 @@ export function FrontierRetroStackPanel({
           <div className="deal-sub" style={{ marginTop: 2 }}>
             Optimized jointly with the inwards book on this frontier point. Scrubbing points updates both inwards lines and the outwards buy.
           </div>
-          {pkg.minBoughtLinePct != null && (
+          {pkg.retroEngineRev == null && pkg.minBoughtLinePct != null && (
+            <div className="deal-sub" data-testid="frontier-retro-rules">
+              This stack came from an older optimizer worker. It ignored the tower and the minimum line, so these layers can overlap and a bought cover can be any share.
+            </div>
+          )}
+          {pkg.retroEngineRev != null && pkg.minBoughtLinePct != null && (
             <div className="deal-sub" data-testid="frontier-retro-rules">
               {pkg.tower
                 ? 'Tower is on. The next layer attaches where the one below exhausts.'

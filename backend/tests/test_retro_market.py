@@ -653,6 +653,7 @@ def test_summarize_point_retro_stack_keeps_cat_per_event_and_agg_annual_exhaust(
     assert by_struct["AGGREGATE"]["exhaust_probability_pct"] == pytest.approx(expected_agg_exhaust, abs=0.05)
     assert by_struct["OCCURRENCE"]["premium_m"] == pytest.approx(10.0 * 12.0 / 100.0, abs=1e-4)
     assert by_struct["AGGREGATE"]["premium_m"] == pytest.approx(10.0 * 8.0 / 100.0, abs=1e-4)
+    assert stack["retro_engine_rev"] == 1
 
 
 def _sloped_curve() -> list[dict]:
