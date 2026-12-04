@@ -204,6 +204,22 @@ def test_a_snapshot_keeps_statuses_bounds_and_cat_xl_terms():
     assert payload["retro"]["catXlReinstatementPct"] == 110
 
 
+def test_a_retried_save_returns_the_run_already_stored():
+    key = "retry-save-001"
+    first = client.post("/api/optimizer/runs", json=_body(label="Once", clientRequestId=key))
+    second = client.post(
+        "/api/optimizer/runs",
+        json=_body(label="Once again", clientRequestId=key, objective="MAX_EXPECTED_PROFIT"),
+    )
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert second.json()["runId"] == first.json()["runId"]
+    assert second.json()["label"] == "Once"
+    assert second.json()["objective"] == first.json()["objective"]
+    stored = [row for row in client.get("/api/optimizer/runs").json() if row.get("clientRequestId") == key]
+    assert len(stored) == 1
+
+
 def test_a_blank_name_is_filled_and_a_second_save_is_a_separate_run():
     first = client.post("/api/optimizer/runs", json=_body(objective="MAX_EXPECTED_PROFIT", label=""))
     second = client.post("/api/optimizer/runs", json=_body(objective="MAX_EXPECTED_PROFIT", label=""))

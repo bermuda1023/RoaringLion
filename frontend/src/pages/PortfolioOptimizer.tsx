@@ -170,6 +170,11 @@ function optionalPositive(v: number | null | undefined): number | null {
   return v != null && Number.isFinite(v) && v > 0 ? v : null;
 }
 
+function newSaveRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return `save-${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`;
+}
+
 function constraintKindIndex(constraints: DynamicConstraint[], idx: number, kind: DynamicConstraint['kind']): number {
   return constraints.slice(0, idx + 1).filter((c) => c.kind === kind).length - 1;
 }
@@ -820,7 +825,12 @@ export function PortfolioOptimizer({
       });
       const saveInputs = solvedInputsFromCall(payload, constraints, portfolioPolicy);
       const res = await postJson<FrontierExplorerResponse>(`/api/optimizer/explore?num_points=${numPoints}`, payload);
-      return { res, sig, saveInputs };
+      const savePoint =
+        findObjectivePeak(res.frontier, payload.objective) ??
+        res.frontier[res.recommendedIndex] ??
+        res.frontier[0] ??
+        null;
+      return { res, sig, saveInputs, savePoint };
     },
     onSuccess: ({ res, sig }) => {
       setLastSolvedConstraintSig(sig);
@@ -1186,19 +1196,20 @@ export function PortfolioOptimizer({
     [optimizerPayload, constraints, portfolioPolicy],
   );
   const solvedInputs = exploreMut.data?.saveInputs ?? null;
+  const savePoint = exploreMut.data?.savePoint ?? null;
   const saveDrifted = solvedInputs != null && !sameSolvedInputs(solvedInputs, liveInputs);
 
   const saveRunMut = useMutation({
     mutationFn: (label: string) => {
-      if (!activePoint || !solvedInputs) throw new Error('Run Frontier Explorer before saving a point');
-      return postJson<SavedOptimizerRun>(
-        '/api/optimizer/runs',
-        buildSavedRunBody({
+      if (!savePoint || !solvedInputs) throw new Error('Run Frontier Explorer before saving a point');
+      return postJson<SavedOptimizerRun>('/api/optimizer/runs', {
+        ...buildSavedRunBody({
           label,
           ...solvedInputs,
-          point: activePoint,
+          point: savePoint,
         }),
-      );
+        clientRequestId: newSaveRequestId(),
+      });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['optimizerSavedRuns'] });
@@ -2755,7 +2766,7 @@ export function PortfolioOptimizer({
             <SavedRunComparison
               runs={savedRuns}
               loadFailed={savedRunsQ.isError}
-              canSave={Boolean(activePoint && solvedInputs)}
+              canSave={Boolean(savePoint && solvedInputs)}
               saving={saveRunMut.isPending}
               saveError={saveRunMut.isError ? String((saveRunMut.error as Error).message) : null}
               solveNote={

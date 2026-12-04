@@ -6,11 +6,13 @@ Saving writes this table only. It does not price, bind, or change a programme.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
+from sqlalchemy.exc import IntegrityError
 
 from fastapi import APIRouter, HTTPException
 
@@ -119,8 +121,12 @@ class SavedRunMetrics(CamelModel):
     retro_expected_recovery_m: float = Field(default=0.0, allow_inf_nan=False)
 
 
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+
+
 class SaveOptimizerRunRequest(CamelModel):
     label: str = Field(default="", max_length=120)
+    client_request_id: str | None = None
     objective: OptimizerObjective
     horizon: Literal["CURRENT", "FORWARD_PLANNING"]
     view: Literal["ADJUSTED", "UNADJUSTED"]
@@ -146,6 +152,19 @@ class SaveOptimizerRunRequest(CamelModel):
         if len(cleaned) > 40:
             raise ValueError("Too many statuses")
         return cleaned
+
+    @field_validator("client_request_id")
+    @classmethod
+    def _request_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if _REQUEST_ID.fullmatch(text) is None:
+            raise ValueError("Save request id is not valid")
+        return text
+
     selected_point_index: int = Field(ge=0, le=100)
     selected_point_status: str = Field(default="", max_length=40)
     selected_target_tvar_250_m: float = Field(default=0.0, allow_inf_nan=False)
@@ -185,8 +204,26 @@ def _from_row(rec: OptimizerSavedRunRecord) -> SavedOptimizerRun:
     return SavedOptimizerRun.model_validate(json.loads(rec.payload_json or "{}"))
 
 
+def _find_by_client_request(client_request_id: str) -> SavedOptimizerRun | None:
+    with get_session() as db:
+        rec = (
+            db.query(OptimizerSavedRunRecord)
+            .filter(OptimizerSavedRunRecord.client_request_id == client_request_id)
+            .one_or_none()
+        )
+        return _from_row(rec) if rec is not None else None
+
+
 def save_optimizer_run(body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
-    """Store the snapshot. The live book is not read or written."""
+    """Store the snapshot. The live book is not read or written.
+
+    The same clientRequestId is one save. A retry of that post returns the run
+    already stored instead of inserting a second copy.
+    """
+    if body.client_request_id:
+        existing = _find_by_client_request(body.client_request_id)
+        if existing is not None:
+            return existing
     run_id = "opt-" + uuid.uuid4().hex[:12]
     saved_at = datetime.now(timezone.utc)
     saved = _stored(run_id, saved_at, body)
@@ -199,10 +236,19 @@ def save_optimizer_run(body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
                 label=saved.label,
                 objective=saved.objective,
                 horizon=saved.horizon,
+                client_request_id=body.client_request_id,
                 payload_json=json.dumps(payload),
             )
         )
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if body.client_request_id:
+                raced = _find_by_client_request(body.client_request_id)
+                if raced is not None:
+                    return raced
+            raise
     return saved
 
 

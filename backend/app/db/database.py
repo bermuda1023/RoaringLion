@@ -108,6 +108,18 @@ def init_engine(db_url: str | None = None):
                     "ON contracts (lower(programme_id))"
                 )
             )
+    if "optimizer_saved_runs" in insp.get_table_names():
+        run_cols = {c["name"] for c in insp.get_columns("optimizer_saved_runs")}
+        if "client_request_id" not in run_cols:
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE optimizer_saved_runs ADD COLUMN client_request_id VARCHAR(80)"))
+        with _engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_optimizer_saved_runs_client_request "
+                    "ON optimizer_saved_runs (client_request_id) WHERE client_request_id IS NOT NULL"
+                )
+            )
     if "sim_sets" in insp.get_table_names():
         sim_cols = {c["name"] for c in insp.get_columns("sim_sets")}
         if "loss_files_json" not in sim_cols:
