@@ -69,8 +69,11 @@ export interface OptimizedLayerRow {
   limit1xM?: number;
   /** Treaty limit. The share summary uses this when the layer label has no xs. */
   contractLimit1xM?: number | null;
-  /** Retention at 100% when the layer label does not spell it out. */
+  /** Retention at 100% when the layer label does not spell it out. An ILW leaves this empty. */
   attachment1xM?: number | null;
+  layerStructure?: string;
+  /** Industry-index trigger in billions. Not retention, and not client or portfolio TIV. */
+  industryTriggerBn?: number | null;
   premium1xM?: number;
   optimalLimitM: number;
   optimalPremiumM: number;
