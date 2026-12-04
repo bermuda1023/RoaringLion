@@ -617,6 +617,7 @@ describe('PortfolioOptimizer deal status selection', () => {
       suggestRetroFromMarket?: boolean;
       includeRetroAggXl?: boolean;
       includeRetroCatXl?: boolean;
+      retroStackLayers?: boolean;
       lockInForceHedges?: boolean;
       retroCostOfCapitalPct?: number;
       retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
@@ -624,10 +625,15 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(on.suggestRetroFromMarket).toBe(true);
     expect(on.includeRetroAggXl).toBe(true);
     expect(on.includeRetroCatXl).toBe(true);
+    expect(on.retroStackLayers).toBe(false);
     expect(on.lockInForceHedges).toBe(true);
     expect(on.retroCostOfCapitalPct).toBe(10);
     expect(on.retroMarketCurves?.[0].points[0].rolPct).toBe(9);
     expect(localStorage.getItem('roaringlion.retroMarketCurves')).toContain('"rolPct":1');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Stack retro in a non-overlapping tower/ }));
+    const stacked = (await runAndGetPayload()) as { retroStackLayers?: boolean };
+    expect(stacked.retroStackLayers).toBe(true);
 
     // Switch to Frontier results tab to inspect the joint retro stack for the active point
     fireEvent.click(screen.getByRole('button', { name: /2\. Results Dashboard/ }));

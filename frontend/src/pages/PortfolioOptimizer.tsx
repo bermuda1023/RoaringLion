@@ -293,6 +293,7 @@ export function PortfolioOptimizer({
   const [minRetroPremium, setMinRetroPremium] = useState<number | null>(null);
   const [maxRetroPremium, setMaxRetroPremium] = useState<number | null>(null);
   const [minRetroLayers, setMinRetroLayers] = useState<number | null>(null);
+  const [stackRetroLayers, setStackRetroLayers] = useState(false);
   const [maxRetroLayers, setMaxRetroLayers] = useState<number | null>(null);
   const [minRetroRol, setMinRetroRol] = useState<number | null>(null);
   const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
@@ -480,6 +481,7 @@ export function PortfolioOptimizer({
       maxRetroPremiumM: useRetro ? maxRetroPremium : null,
       minRetroLayers: useRetro ? minRetroLayers : null,
       maxRetroLayers: useRetro ? maxRetroLayers : null,
+      retroStackLayers: useRetro ? stackRetroLayers : false,
       minRetroRolPct: useRetro ? minRetroRol : null,
       maxRetroRolPct: useRetro ? maxRetroRol : null,
       retroCostOfCapitalPct: retroCostOfCapital,
@@ -510,6 +512,7 @@ export function PortfolioOptimizer({
       maxRetroPremium,
       minRetroLayers,
       maxRetroLayers,
+      stackRetroLayers,
       minRetroRol,
       maxRetroRol,
       retroCostOfCapital,
@@ -1133,6 +1136,18 @@ export function PortfolioOptimizer({
                       <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                         <input type="checkbox" checked={buyCatXl} onChange={(e) => setBuyCatXl(e.target.checked)} />
                         Catastrophe XL
+                      </label>
+                      <label
+                        style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                        title="Off: covers that share a band can both be bought, as long as their lines add to at most 100%. On: two covers of the same type cannot share a band, and the menu adds a layer that starts where a $10m, $25m or $50m cover would run out, so the next layer can sit on top. A layer that is bought is at least a 5% line."
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid="retro-stack-toggle"
+                          checked={stackRetroLayers}
+                          onChange={(e) => setStackRetroLayers(e.target.checked)}
+                        />
+                        Stack retro in a non-overlapping tower
                       </label>
                       {buyCatXl && (
                         <>

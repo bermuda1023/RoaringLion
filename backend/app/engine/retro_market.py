@@ -172,6 +172,24 @@ def _attachments(subject: np.ndarray) -> list[float]:
     return found or [1.0]
 
 
+def stack_attachments(attachments: list[float]) -> list[float]:
+    """Base attachments plus one step up, so a second layer can start where a first layer exhausts.
+
+    For each attachment already kept, the exhaust of a $10m, $25m and $50m cover is added.
+    A point within $1m of one already kept is dropped, the same spacing as the two return-period
+    attachments. Exhaust points are not themselves stepped up, so the menu stays one tower deep.
+    """
+    found = [round(float(a), 1) for a in attachments]
+    seeds = list(found)
+    for att in seeds:
+        for lim in RETRO_LIMITS_M:
+            nxt = round(float(att) + float(lim), 1)
+            if all(abs(nxt - prev) > 1.0 for prev in found):
+                found.append(nxt)
+    found.sort()
+    return found
+
+
 def _within_rol(req: Any, rol_pct: float) -> bool:
     lo = getattr(req, "min_retro_rol_pct", None)
     hi = getattr(req, "max_retro_rol_pct", None)
@@ -339,9 +357,13 @@ def _priced_candidates(
             if float(np.max(max_ev)) > 1e-6:
                 occ_basis = max_ev
         menu = []
+        stack = bool(getattr(req, "retro_stack_layers", False))
         for structure in structures:
             basis = occ_basis if structure == "OCCURRENCE" else subject
-            for attachment in _attachments(basis):
+            attachments = _attachments(basis)
+            if stack:
+                attachments = stack_attachments(attachments)
+            for attachment in attachments:
                 att_r = round(float(attachment), 1)
                 for limit in RETRO_LIMITS_M:
                     menu.append((structure, att_r, float(limit)))
@@ -719,7 +741,12 @@ def build_hedge_package(
 
 
 def build_market_retro_items(subject: np.ndarray, yelt: YeltTable, req: Any) -> list[dict[str, Any]]:
-    """Up to 12 covers: two structures, two attachments, three limits, priced off the curves."""
+    """Market covers priced off the curves.
+
+    The ordinary menu is two structures, two attachments and the three limits $10m, $25m and $50m.
+    With retro_stack_layers, each of those limits also contributes the attachment where it would
+    exhaust, so a second layer can sit on top of a first.
+    """
     if subject.size == 0 or float(np.max(subject)) <= 1e-6:
         return []
     return [it for it in _priced_candidates(subject, yelt, req) if not it.get("blocked")]
