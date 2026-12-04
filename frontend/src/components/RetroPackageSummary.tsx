@@ -83,6 +83,8 @@ export interface RetroHedgePackage {
   considered: number;
   costOfCapitalPct: number;
   notes: string[];
+  tower?: boolean;
+  minBoughtLinePct?: number;
 }
 
 export interface RetroHedgeIdeasResponse {
@@ -140,6 +142,21 @@ function ImpactTable({ pkg, hasInForce }: { pkg: RetroHedgePackage; hasInForce: 
   );
 }
 
+function layerPlacement(layers: RetroPackageLayer[], index: number): string {
+  const layer = layers[index];
+  const overlapped = layers.slice(0, index).find(
+    (prev) => prev.structure === layer.structure && layer.attachmentM < prev.exhaustM - 0.05,
+  );
+  if (overlapped) {
+    return `Overlaps the ${retroKind(overlapped.structure)} ${fmtMoneyM(overlapped.limitM, 0)} xs ${fmtMoneyM(overlapped.attachmentM, 1)} below. A stack attaches at ${fmtMoneyM(overlapped.exhaustM, 1)}.`;
+  }
+  const kind = retroKind(layer.structure);
+  if (layer.stackPosition === 1) {
+    return `Bottom of the ${kind} tower, exhausts at ${fmtMoneyM(layer.exhaustM, 1)}; added at step ${layer.addedStep}`;
+  }
+  return `Layer ${layer.stackPosition} of the ${kind} tower, attaches at ${fmtMoneyM(layer.attachmentM, 1)} and exhausts at ${fmtMoneyM(layer.exhaustM, 1)}; added at step ${layer.addedStep}`;
+}
+
 function LayerStack({ layers }: { layers: RetroPackageLayer[] }) {
   return (
     <div className="table-wrap">
@@ -158,14 +175,11 @@ function LayerStack({ layers }: { layers: RetroPackageLayer[] }) {
           </tr>
         </thead>
         <tbody>
-          {layers.map((l) => (
+          {layers.map((l, index) => (
             <tr key={`${l.structure}-${l.attachmentM}-${l.limitM}`}>
               <td>
                 {retroKind(l.structure)} {fmtMoneyM(l.limitM, 0)} xs {fmtMoneyM(l.attachmentM, 1)}
-                <div className="deal-sub">
-                  {l.stackPosition === 1 ? 'Bottom' : `Layer ${l.stackPosition}`} of the {retroKind(l.structure)} tower,
-                  exhausts at {fmtMoneyM(l.exhaustM, 1)}; added at step {l.addedStep}
-                </div>
+                <div className="deal-sub">{layerPlacement(layers, index)}</div>
                 {l.structure === 'OCCURRENCE' && l.reinstatements != null && (
                   <div className="deal-sub">{catReinstatementLabel(l.reinstatements, l.reinstatementPct ?? 100)}</div>
                 )}
@@ -385,6 +399,16 @@ export function FrontierRetroStackPanel({
           <div className="deal-sub" style={{ marginTop: 2 }}>
             Optimized jointly with the inwards book on this frontier point. Scrubbing points updates both inwards lines and the outwards buy.
           </div>
+          {pkg.minBoughtLinePct != null && (
+            <div className="deal-sub" data-testid="frontier-retro-rules">
+              {pkg.tower
+                ? 'Tower is on. The next layer attaches where the one below exhausts.'
+                : 'Tower is off. Covers on one band can both be bought when their lines add to at most 100%.'}{' '}
+              {pkg.minBoughtLinePct > 0
+                ? `A bought cover is at least ${pkg.minBoughtLinePct}% of the layer, or it is not bought.`
+                : 'A bought cover can be any share of the layer.'}
+            </div>
+          )}
         </div>
         {pkg.layers.length > 0 && (
           <button

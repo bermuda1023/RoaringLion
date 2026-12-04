@@ -1012,4 +1012,6 @@ def summarize_point_retro_stack(
         "considered": len(retro_all),
         "cost_of_capital_pct": round(coc_pct, 4),
         "notes": notes,
+        "tower": bool(getattr(req, "retro_stack_layers", False)),
+        "min_bought_line_pct": round(float(getattr(req, "min_retro_line_share", 0.0) or 0.0) * 100.0, 2),
     }

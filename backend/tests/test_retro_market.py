@@ -1285,3 +1285,72 @@ def test_retro_tower_rejects_two_covers_on_one_band_and_allows_a_stack():
     # The opening rule is that a bought cover is at least half the layer.
     assert solve(False, ["narrow"], share=0.2) == "Infeasible"
     assert solve(False, ["narrow"], share=0.2, floor=0.0) == "Optimal"
+
+
+def test_full_line_tower_rejects_the_overlapping_50m_pair_and_allows_the_exhaust():
+    """The screenshot pair: $50m xs $1.6m and $50m xs $7.9m, lines 21% and 79%.
+
+    With the tower on and the bought-cover minimum at 100%, those two share a band, so they
+    cannot both be bought. The second cover has to attach at the first exhaust, $51.6m, and
+    each bought cover is the whole layer.
+    """
+    from app.engine.optimizer import LayerParticipationBound, OptimizerRequest, _build_highs_model
+
+    def cover(key: str, att: float) -> dict:
+        return {
+            "layer_key": key,
+            "programme_id": key,
+            "direction": "EXTERNAL_RETRO",
+            "status": "PLANNED",
+            "current_share": 0.0,
+            "limit_1x": 50.0,
+            "prem_1x": 1.0,
+            "net_income_1x": -1.0,
+            "capital_1x": 1.0,
+            "el_1x": 2.0,
+            "profit_1x": 1.0,
+            "region_perils": [],
+            "retro_market": True,
+            "retro_blocked": False,
+            "retro_structure": "OCCURRENCE",
+            "layer_structure": "OCCURRENCE",
+            "attachment_m": att,
+            "attachment_1x_m": att,
+            "cover_limit_m": 50.0,
+            "cedent_name": "Retro Market",
+        }
+
+    items = [cover("low", 1.6), cover("mid", 7.9), cover("above", 51.6)]
+    mat = np.zeros((3, 8), dtype=np.float64)
+    tail = mat[:, :2]
+
+    def solve(keys: list[str]) -> tuple[str, bool]:
+        req = OptimizerRequest(
+            total_capital=100.0,
+            max_tvar_100_m=1_000.0,
+            max_tvar_250_m=1_000.0,
+            retro_stack_layers=True,
+            min_retro_line_share=1.0,
+            lock_in_force_hedges=False,
+            layer_bounds=[LayerParticipationBound(layer_key=key, min_share=1.0, max_share=1.0) for key in keys],
+        )
+        handle = _build_highs_model(req=req, items=items, mat=mat, tail_mat=tail)
+        assert handle.use_milp
+        handle.highs.run()
+        return handle.highs.modelStatusToString(handle.highs.getModelStatus()), handle.use_milp
+
+    assert solve(["low", "mid"])[0] == "Infeasible"
+    assert solve(["low", "above"])[0] == "Optimal"
+    # A 21% line is not a bought cover when the minimum is the whole layer.
+    partial = OptimizerRequest(
+        total_capital=100.0,
+        max_tvar_100_m=1_000.0,
+        max_tvar_250_m=1_000.0,
+        retro_stack_layers=True,
+        min_retro_line_share=1.0,
+        lock_in_force_hedges=False,
+        layer_bounds=[LayerParticipationBound(layer_key="low", min_share=0.21, max_share=0.21)],
+    )
+    handle = _build_highs_model(req=partial, items=items, mat=mat, tail_mat=tail)
+    handle.highs.run()
+    assert handle.highs.modelStatusToString(handle.highs.getModelStatus()) == "Infeasible"
