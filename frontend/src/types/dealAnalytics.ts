@@ -21,15 +21,28 @@ export interface NodeEp {
   line: EpPack;
 }
 
+export interface RetroCoverRow {
+  layerId: string;
+  layerName: string;
+  programmeName: string;
+  costPerEl: number | null;
+  addedElFull: number;
+  addedElLine: number;
+  costFull: number | null;
+  costLine: number | null;
+}
+
 export interface LayerDragRow {
   layerId: string;
   layerName: string;
   profitFull: number;
   profitLine: number;
-  inForceRetroFull: number;
-  inForceRetroLine: number;
-  retroExceedsProfitFull: boolean;
-  retroExceedsProfitLine: boolean;
+  addedElFull: number;
+  addedElLine: number;
+  retroCostFull: number | null;
+  retroCostLine: number | null;
+  accretiveFull: boolean | null;
+  accretiveLine: boolean | null;
 }
 
 export interface MarginalCase {
@@ -40,17 +53,19 @@ export interface MarginalCase {
   hedgePremium: number;
   grossPremiumWith: number;
   netPremiumWith: number;
-  extraRetroPremium: number;
-  extraRetroIsDrag: boolean;
-  inForceRetroShare: number;
-  inForceRetroExceedsProfit: boolean;
   epDeltas: EpDeltaPoint[];
   withBook: EpPack;
   withoutBook: EpPack;
 }
 
 export interface HorizonMarginal {
-  retroPool: number;
+  outwardsCostFull: number | null;
+  outwardsCostLine: number | null;
+  addedElFull: number;
+  addedElLine: number;
+  accretiveFull: boolean | null;
+  accretiveLine: boolean | null;
+  covers: RetroCoverRow[];
   layers: LayerDragRow[];
   grossFull: MarginalCase;
   grossLine: MarginalCase;

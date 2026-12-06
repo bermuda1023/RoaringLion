@@ -12,13 +12,15 @@ optimizer runs. These views do not add a second loss model on either host.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
+import roaring_lion_engine as rle
 
-from app.engine.pricing_link import LAYER_NODE_TYPES, extract_rollup_layers
-from app.engine.sim_generator import YeltTable
+from app.engine.pricing_link import LAYER_NODE_TYPES, extract_rollup_layers, graph_uses_explicit_pricing_links
+from app.engine.sim_generator import RP_TO_ID, YeltTable
 from app.engine.slice_runner import (
     _compute_portfolio_ep_splits,
     evaluate_programme_dag,
@@ -30,6 +32,7 @@ from app.models.deal_analytics import (
     LayerDragRow,
     MarginalCase,
     NodeEp,
+    RetroCoverRow,
     TailBasisView,
     ViewAnalytics,
 )
@@ -229,13 +232,6 @@ def _pack_from_bucket(bucket: _Bucket, yelt: YeltTable) -> EpPack:
     )
 
 
-def _point_at(points: list[PortfolioEpPoint], rp: float) -> PortfolioEpPoint | None:
-    for pt in points:
-        if abs(pt.return_period - rp) < 1e-6:
-            return pt
-    return None
-
-
 def _deltas(with_pts: list[PortfolioEpPoint], without_pts: list[PortfolioEpPoint]) -> list[EpDeltaPoint]:
     without = {pt.return_period: pt for pt in without_pts}
     rows: list[EpDeltaPoint] = []
@@ -264,11 +260,6 @@ def _deltas(with_pts: list[PortfolioEpPoint], without_pts: list[PortfolioEpPoint
     return rows
 
 
-def _aep_tvar_250(pack: EpPack) -> float:
-    pt = _point_at(pack.ep_curve, 250.0)
-    return float(pt.aep_tvar) if pt else 0.0
-
-
 def _combine(left: _Bucket, right: _Bucket) -> _Bucket:
     events = np.add(left.events, right.events)
     return _Bucket(
@@ -283,23 +274,7 @@ def _combine(left: _Bucket, right: _Bucket) -> _Bucket:
     )
 
 
-def _retro_pool(covers: list[tuple[set[str], float, bool]], subject_perils: set[str]) -> float:
-    total = 0.0
-    for perils, premium, portfolio_wide in covers:
-        if portfolio_wide or (perils & subject_perils):
-            total += premium
-    return total
-
-
-def _marginal(
-    book: _Bucket,
-    deal: _Bucket,
-    yelt: YeltTable,
-    *,
-    deal_profit: float,
-    extra_retro: float,
-    retro_share: float,
-) -> MarginalCase:
+def _marginal(book: _Bucket, deal: _Bucket, yelt: YeltTable) -> MarginalCase:
     combined = _combine(book, deal)
     with_pack = _pack_from_bucket(combined, yelt)
     without_pack = _pack_from_bucket(book, yelt)
@@ -316,10 +291,6 @@ def _marginal(
             book.assumed_premium + deal.assumed_premium - book.hedge_premium - deal.hedge_premium,
             4,
         ),
-        extra_retro_premium=round(extra_retro, 4),
-        extra_retro_is_drag=extra_retro > deal_profit + 1e-6,
-        in_force_retro_share=round(retro_share, 4),
-        in_force_retro_exceeds_profit=retro_share > deal_profit + 1e-6,
         ep_deltas=_deltas(with_pack.ep_curve, without_pack.ep_curve),
         with_book=with_pack,
         without_book=without_pack,
@@ -340,8 +311,248 @@ def _eval_both(prog, yelt, industry_yelt, resolver, *, need_events: bool):
     )
 
 
-def _layer_nodes(prog: ProgrammeDeal):
-    return [n for n in prog.graph.nodes if n.node_type in LAYER_NODE_TYPES]
+
+def _direction_value(prog: ProgrammeDeal) -> str:
+    direction = prog.direction
+    return direction.value if hasattr(direction, "value") else str(direction)
+
+
+def _num(raw, default: float = 0.0) -> float:
+    if raw in (None, ""):
+        return default
+    return float(raw)
+
+
+def _num_or_none(raw) -> float | None:
+    if raw in (None, ""):
+        return None
+    return float(raw)
+
+
+def _pricing_claims(programmes: list[ProgrammeDeal]) -> dict[tuple[str, str], str]:
+    """Map (target programme, layer) to the programme whose pricing output owns it."""
+    catalog = {prog.programme_id: prog for prog in programmes}
+    claims: dict[tuple[str, str], str] = {}
+    for prog in programmes:
+        if not graph_uses_explicit_pricing_links(prog.graph):
+            continue
+        for node in prog.graph.nodes:
+            if node.node_type != NodeType.PRICING_OUTPUT:
+                continue
+            target = catalog.get(str(node.params.get("contractId") or "").strip())
+            if target is None:
+                continue
+            layers = [n for n in target.graph.nodes if n.node_type in LAYER_NODE_TYPES]
+            if not layers:
+                continue
+            wanted = str(node.params.get("layerNodeId") or node.params.get("layerId") or "").strip()
+            layer = next((n for n in layers if n.node_id == wanted), layers[0])
+            claims.setdefault((target.programme_id, layer.node_id), prog.programme_id)
+    return claims
+
+
+def _owned_entries(entries, prog: ProgrammeDeal, claims: dict[tuple[str, str], str], *, exclude_source: str | None):
+    """Keep the one rollup copy that belongs to this programme.
+
+    A layer priced from another programme is counted on that source programme,
+    under the source programme's status and direction. The subject's own rollup
+    is carried by the deal, so the book walk leaves it out.
+    """
+    kept = []
+    for entry in entries:
+        owner = claims.get((entry.programme_id, entry.layer_id))
+        source = owner if owner is not None else prog.programme_id
+        if source != prog.programme_id:
+            continue
+        if exclude_source is not None and source == exclude_source:
+            continue
+        if owner is not None:
+            entry.is_hedge = is_hedge_direction(prog.direction)
+            entry.direction = _direction_value(prog)
+            entry.status = _status(prog)
+        kept.append(entry)
+    return kept
+
+
+def _rollup_for(prog, ann, rip, all_programmes, claims, *, exclude_source: str | None):
+    entries = extract_rollup_layers(
+        [prog],
+        {prog.programme_id: ann},
+        {prog.programme_id: rip},
+        all_programmes=all_programmes,
+        include_1x=True,
+        include_placed=True,
+        include_rip_vecs=False,
+        consume_maps=True,
+    )
+    return _owned_entries(entries, prog, claims, exclude_source=exclude_source)
+
+
+def _full_events(entry, ev_map: dict[str, np.ndarray], n_events: int) -> np.ndarray | None:
+    """100% event stream. None when the placed share cannot be scaled up."""
+    node_id = getattr(entry, "event_node_id", None)
+    if not node_id or node_id not in ev_map:
+        return None
+    raw = ev_map[node_id]
+    if len(raw) != n_events:
+        return None
+    share = float(entry.signed_line)
+    scale = float(getattr(entry, "event_scale", 1.0))
+    if share <= 1e-8 or abs(scale) <= 1e-12:
+        return None
+    placed = raw if abs(scale - 1.0) < 1e-12 else raw * scale
+    if abs(share - 1.0) < 1e-12:
+        return placed
+    return placed / share
+
+
+def _entry_line_share(entry, prog: ProgrammeDeal, node) -> float:
+    basis, _ = participation_basis(_status(prog), prog.estimated_signed_line)
+    if basis == "SIGNED":
+        return float(entry.signed_line)
+    if basis == "ESTIMATED_SIGNED":
+        return float(prog.estimated_signed_line or 0.0)
+    if node is not None and any(n.node_id == node.node_id for n in prog.graph.nodes):
+        return _written_share(node, prog.written_line)
+    return float(prog.written_line)
+
+
+@dataclass
+class _LayerStream:
+    layer_id: str
+    layer_name: str
+    full: np.ndarray
+    line: np.ndarray
+    profit_full: float
+    profit_line: float
+
+
+@dataclass
+class _RetroCover:
+    layer_id: str
+    layer_name: str
+    programme_name: str
+    kind: str
+    params_json: str
+    region_ids: np.ndarray | None
+    cost_per_el: float | None
+
+
+def _region_ids(prog: ProgrammeDeal) -> np.ndarray | None:
+    ids = [RP_TO_ID[key] for key in prog.region_perils if key in RP_TO_ID]
+    if not ids:
+        return None
+    return np.asarray(ids, dtype=np.int32)
+
+
+def _cover_params(node, placed: float) -> tuple[str, str] | None:
+    if node.node_type == NodeType.OCC_XL:
+        payload = {
+            "occ_limit": _num(node.params.get("occLimit")),
+            "occ_attachment": _num(node.params.get("occAttachment")),
+            "occ_franchise": _num(node.params.get("occFranchise")),
+            "reinstatements": _num_or_none(node.params.get("reinstatements")),
+            "rip_rate": _num(node.params.get("ripRate")),
+            "deposit_premium": _num(node.params.get("depositPremium")),
+            "placed_share": placed,
+        }
+        return "OCC", json.dumps(payload)
+    if node.node_type == NodeType.AGG_XL:
+        payload = {
+            "agg_limit": _num(node.params.get("aggLimit")),
+            "agg_attachment": _num(node.params.get("aggAttachment")),
+            "per_event_franchise": _num(node.params.get("perEventFranchise")),
+            "per_event_cap": _num_or_none(node.params.get("perEventCap")),
+            "placed_share": placed,
+        }
+        return "AGG", json.dumps(payload)
+    return None
+
+
+def _find_layer_node(prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal], entry):
+    for node in prog.graph.nodes:
+        if node.node_id == entry.layer_id and node.node_type in LAYER_NODE_TYPES:
+            return node
+    target = catalog.get(entry.programme_id)
+    if target is None:
+        return None
+    for node in target.graph.nodes:
+        if node.node_id == entry.layer_id and node.node_type in LAYER_NODE_TYPES:
+            return node
+    return None
+
+
+def _retro_cover(entry, prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal]) -> _RetroCover | None:
+    node = _find_layer_node(prog, catalog, entry)
+    if node is None:
+        return None
+    built = _cover_params(node, float(entry.signed_line))
+    if built is None:
+        return None
+    kind, params_json = built
+    el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
+    premium = abs(float(entry.premium))
+    rate = (premium / el) if el > 1e-9 and premium > 1e-9 else None
+    return _RetroCover(
+        layer_id=str(entry.layer_id),
+        layer_name=str(entry.layer_name),
+        programme_name=prog.programme_name,
+        kind=kind,
+        params_json=params_json,
+        region_ids=_region_ids(prog),
+        cost_per_el=rate,
+    )
+
+
+def _recovery_mean(events: np.ndarray, cover: _RetroCover, yelt: YeltTable) -> float:
+    if cover.region_ids is not None:
+        subject = np.where(np.isin(yelt.rp_ids, cover.region_ids), events, 0.0)
+    else:
+        subject = events
+    subject = np.ascontiguousarray(subject, dtype=np.float64)
+    n = int(yelt.num_trials)
+    if cover.kind == "AGG":
+        _ev, ann, _mx = rle.eval_agg_xl_yelt(yelt.trial_ids, subject, n, cover.params_json)
+    else:
+        _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(yelt.trial_ids, subject, n, cover.params_json)
+    return float(np.mean(ann)) if len(ann) else 0.0
+
+
+def _added_el(base: np.ndarray, extra: np.ndarray, cover: _RetroCover, yelt: YeltTable, base_mean: float) -> float:
+    combined = np.add(base, extra)
+    try:
+        return _recovery_mean(combined, cover, yelt) - base_mean
+    finally:
+        del combined
+
+
+def _priced(added: list[float], covers: list[_RetroCover]) -> float | None:
+    total = 0.0
+    for delta, cover in zip(added, covers):
+        if abs(delta) <= 1e-9:
+            continue
+        if cover.cost_per_el is None:
+            return None
+        total += delta * cover.cost_per_el
+    return total
+
+
+def _accretive(profit: float, cost: float | None, *, has_covers: bool) -> bool | None:
+    if not has_covers or cost is None:
+        return None
+    return profit > cost + 1e-6
+
+
+def _money(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return round(value, 4)
+
+
+def _zero_share_note(name: str) -> str:
+    return (
+        f"{name} is placed at 0%, so its loss and premium are left out of the 100% and line views."
+    )
 
 
 def build_deal_analytics(
@@ -353,40 +564,36 @@ def build_deal_analytics(
     all_programmes: dict[str, ProgrammeDeal],
     portfolio_unl_resolver: Callable | None,
 ) -> DealAnalyticsResponse:
-    """Programme EP, with/without portfolio impact, and retro drag. One pass over the book."""
+    """Programme EP, with/without portfolio impact, and the upcoming retro purchase."""
     n_events = len(yelt.losses)
+    n_trials = yelt.num_trials
     basis, basis_label = participation_basis(_status(subject), subject.estimated_signed_line)
     limitations = [
         "Curves are read from the existing year-event trials. The location table is not loaded.",
         SOLVER_BASIS_NOTE,
-        "In-force retro deposit premium does not reprice when an assumed deal is inserted. "
-        "Extra retro premium is that change in hedge premium. "
-        "The in-force share is this deal's 1-in-250 aggregate tail as a fraction of the book, "
-        "times retro premium already bought on the same perils. It is not a new cover.",
+        "Outwards retro cost is the expected recovery this deal adds on each open occurrence or aggregate "
+        "retro layer, times that layer's premium per dollar of its own expected loss. "
+        "A layer with no premium or no expected loss shows the added loss and a blank cost. "
+        "No price is invented, and retro already in force is not allocated.",
     ]
     subject_hedge = is_hedge_direction(subject.direction)
-    subject_perils = set(subject.region_perils)
+    claims = _pricing_claims(list(all_programmes.values()) or [subject, *book])
+    subject_nodes = {node.node_id: node for node in subject.graph.nodes}
 
-    # --- subject, both views, one evaluation ---
     _, subject_vecs = _eval_both(
         subject, yelt, industry_yelt, portfolio_unl_resolver, need_events=True
     )
-    nodes_by_view: dict[str, list[NodeEp]] = {v.value: [] for v in _VIEWS}
+    nodes_by_view: dict[str, list[NodeEp]] = {view.value: [] for view in _VIEWS}
     programme_full: dict[str, EpPack] = {}
     programme_line: dict[str, EpPack] = {}
     deal_full: dict[str, _Bucket] = {}
     deal_line: dict[str, _Bucket] = {}
-    layer_profit: dict[str, dict[str, tuple[str, float, float]]] = {v.value: {} for v in _VIEWS}
+    streams: dict[str, list[_LayerStream]] = {view.value: [] for view in _VIEWS}
 
     for view in _VIEWS:
         key = view.value
         ev_map = subject_vecs["events"][key]
         rip_map = subject_vecs["rip"][key]
-        full_events = np.zeros(n_events, dtype=np.float64)
-        line_events = np.zeros(n_events, dtype=np.float64)
-        prem_full = prem_line = rip_full = rip_line = el_full = el_line = 0.0
-        sign = -1.0 if subject_hedge else 1.0
-
         for node in subject.graph.nodes:
             kind = _kind(node.node_type)
             if kind is None or node.node_id not in ev_map:
@@ -399,52 +606,37 @@ def build_deal_analytics(
                 line_share = _layer_line_share(node, subject)
                 if placed > 1e-8:
                     scale_full = 1.0 / placed
+                    prem_used = _premium_1x(node)
+                    rip_vec = rip_map.get(node.node_id)
+                    rip_at_placed = float(np.mean(rip_vec)) if rip_vec is not None and len(rip_vec) else 0.0
+                    rip_used = rip_at_placed * scale_full
                 else:
                     scale_full = 0.0
-                    limitations.append(
-                        f"{node.label} is placed at 0%, so its 100% loss cannot be scaled up from the saved stream."
-                    )
-                ev_full = ev * scale_full if scale_full != 1.0 else ev
-                ev_line = ev_full * line_share
-                rip_vec = rip_map.get(node.node_id)
-                rip_at_placed = float(np.mean(rip_vec)) if rip_vec is not None and len(rip_vec) else 0.0
-                rip_1x = rip_at_placed * scale_full
-                el_1x = float(np.sum(ev_full)) / yelt.num_trials
-                prem_1x = _premium_1x(node)
-                p_full = (el_1x - prem_1x - rip_1x) if subject_hedge else (prem_1x + rip_1x - el_1x)
-                p_line = p_full * line_share
-                el_at_line = el_1x * line_share
-                layer_profit[key][node.node_id] = (node.label, p_full, p_line)
-                if sign < 0:
-                    np.subtract(full_events, ev_full, out=full_events)
-                    np.subtract(line_events, ev_line, out=line_events)
-                else:
-                    np.add(full_events, ev_full, out=full_events)
-                    np.add(line_events, ev_line, out=line_events)
-                prem_full += prem_1x
-                prem_line += prem_1x * line_share
-                rip_full += rip_1x
-                rip_line += rip_1x * line_share
-                el_full += el_1x
-                el_line += el_at_line
-                node_note = "This layer at 100% of its limit, and at the line held on the deal."
+                    prem_used = 0.0
+                    rip_used = 0.0
+                    limitations.append(_zero_share_note(node.label))
+                ev_full = ev if abs(scale_full - 1.0) < 1e-12 else ev * scale_full
+                ev_line = ev_full if abs(line_share - 1.0) < 1e-12 else ev_full * line_share
+                el_1x = float(np.sum(ev_full)) / n_trials
+                el_line = el_1x * line_share
+                note = "This layer at 100% of its limit, and at the line held on the deal."
                 node_full = _pack_from_events(
-                    ev_full * sign, yelt, premium=prem_1x, rip=rip_1x, el=el_1x, is_hedge=subject_hedge
+                    ev_full, yelt, premium=prem_used, rip=rip_used, el=el_1x, is_hedge=subject_hedge
                 )
                 node_line = _pack_from_events(
-                    ev_line * sign,
+                    ev_line,
                     yelt,
-                    premium=prem_1x * line_share,
-                    rip=rip_1x * line_share,
-                    el=el_at_line,
+                    premium=prem_used * line_share,
+                    rip=rip_used * line_share,
+                    el=el_line,
                     is_hedge=subject_hedge,
                 )
                 del ev_full, ev_line
             else:
                 line_share = _programme_line_share(subject)
-                ev_line = ev * line_share
-                el_stream = float(np.sum(ev)) / yelt.num_trials
-                node_note = (
+                ev_line = ev if abs(line_share - 1.0) < 1e-12 else ev * line_share
+                el_stream = float(np.sum(ev)) / n_trials
+                note = (
                     "Rolled-up stream out of this source."
                     if kind == "SOURCE"
                     else "What comes out of this filter. The line multiplies that stream by the deal line."
@@ -460,22 +652,68 @@ def build_deal_analytics(
                     node_label=node.label,
                     node_type=node.node_type.value,
                     kind=kind,
-                    note=node_note,
+                    note=note,
                     full=node_full,
                     line=node_line,
                 )
             )
 
+        curve_full = np.zeros(n_events, dtype=np.float64)
+        curve_line = np.zeros(n_events, dtype=np.float64)
+        prem_full = prem_line = rip_full = rip_line = el_full = el_line = 0.0
+        entries = _rollup_for(
+            subject,
+            subject_vecs["annual"][key],
+            subject_vecs["rip"][key],
+            all_programmes,
+            claims,
+            exclude_source=None,
+        )
+        for entry in entries:
+            full_ev = _full_events(entry, ev_map, n_events)
+            if full_ev is None:
+                limitations.append(_zero_share_note(str(entry.layer_name)))
+                continue
+            node = subject_nodes.get(entry.layer_id)
+            line_share = _entry_line_share(entry, subject, node)
+            line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
+            prem_1x = float(entry.prem_1x)
+            rip_1x = float(entry.expected_rip_1x)
+            layer_el = float(np.sum(full_ev)) / n_trials
+            layer_el_line = layer_el * line_share
+            if subject_hedge:
+                profit_full = layer_el - prem_1x - rip_1x
+            else:
+                profit_full = prem_1x + rip_1x - layer_el
+            profit_line = profit_full * line_share
+            np.add(curve_full, full_ev, out=curve_full)
+            np.add(curve_line, line_ev, out=curve_line)
+            prem_full += prem_1x
+            prem_line += prem_1x * line_share
+            rip_full += rip_1x
+            rip_line += rip_1x * line_share
+            el_full += layer_el
+            el_line += layer_el_line
+            streams[key].append(
+                _LayerStream(
+                    layer_id=str(entry.layer_id),
+                    layer_name=str(entry.layer_name),
+                    full=full_ev,
+                    line=line_ev,
+                    profit_full=profit_full,
+                    profit_line=profit_line,
+                )
+            )
         programme_full[key] = _pack_from_events(
-            full_events, yelt, premium=prem_full, rip=rip_full, el=el_full, is_hedge=subject_hedge
+            curve_full, yelt, premium=prem_full, rip=rip_full, el=el_full, is_hedge=subject_hedge
         )
         programme_line[key] = _pack_from_events(
-            line_events, yelt, premium=prem_line, rip=rip_line, el=el_line, is_hedge=subject_hedge
+            curve_line, yelt, premium=prem_line, rip=rip_line, el=el_line, is_hedge=subject_hedge
         )
         full_bucket = _empty_bucket(n_events)
         line_bucket = _empty_bucket(n_events)
-        full_bucket.events = full_events
-        line_bucket.events = line_events
+        full_bucket.events = np.negative(curve_full) if subject_hedge else curve_full
+        line_bucket.events = np.negative(curve_line) if subject_hedge else curve_line
         if subject_hedge:
             full_bucket.hedge_premium = prem_full
             full_bucket.hedge_recovery = el_full
@@ -492,10 +730,10 @@ def build_deal_analytics(
             line_bucket.assumed_rip = rip_line
         deal_full[key] = full_bucket
         deal_line[key] = line_bucket
+        ev_map.clear()
 
     del subject_vecs
 
-    # --- rest of the book, one evaluation per programme, both views ---
     books: dict[str, dict[str, _Bucket]] = {
         key: {
             "current_gross": _empty_bucket(n_events),
@@ -503,8 +741,9 @@ def build_deal_analytics(
             "planned_gross": _empty_bucket(n_events),
             "planned_hedge": _empty_bucket(n_events),
         }
-        for key in (v.value for v in _VIEWS)
+        for key in (view.value for view in _VIEWS)
     }
+    retro: dict[str, list[_RetroCover]] = {view.value: [] for view in _VIEWS}
 
     for prog in book:
         if prog.programme_id == subject.programme_id:
@@ -517,37 +756,34 @@ def build_deal_analytics(
         if not bound:
             prog = _retarget(prog, lambda node, p=prog: _layer_line_share(node, p))
         _, vecs = _eval_both(prog, yelt, industry_yelt, portfolio_unl_resolver, need_events=False)
-        portfolio_wide = hedge and not is_ilw_programme(prog.structure, prog.instrument)
-        perils = set(prog.region_perils)
+        open_retro = (
+            hedge
+            and not bound
+            and prog.programme_id != subject.programme_id
+            and not is_ilw_programme(prog.structure, prog.instrument)
+        )
         for view in _VIEWS:
             key = view.value
-            ann = vecs["annual"][key]
-            rip = vecs["rip"][key]
+            entries = _rollup_for(
+                prog,
+                vecs["annual"][key],
+                vecs["rip"][key],
+                all_programmes,
+                claims,
+                exclude_source=subject.programme_id,
+            )
             ev_map = vecs["events"][key]
-            entries = extract_rollup_layers(
-                [prog],
-                {prog.programme_id: ann},
-                {prog.programme_id: rip},
-                all_programmes=all_programmes,
-                include_1x=False,
-                include_rip_vecs=False,
-                consume_maps=True,
-            )
-            slot = ("current_hedge" if bound else "planned_hedge") if hedge else (
-                "current_gross" if bound else "planned_gross"
-            )
-            bucket = books[key][slot]
-            before_premium = bucket.hedge_premium
+            bucket = books[key][
+                ("current_hedge" if bound else "planned_hedge")
+                if hedge
+                else ("current_gross" if bound else "planned_gross")
+            ]
             for entry in entries:
-                # The subject is added once, at 100% or at its line. A pricing
-                # link on another graph must not also roll that same layer in.
-                if entry.programme_id == subject.programme_id:
-                    continue
                 _accumulate_entry(bucket, entry, ev_map)
-            if hedge:
-                added = bucket.hedge_premium - before_premium
-                if abs(added) > 1e-9:
-                    bucket.covers.append((perils, added, portfolio_wide))
+                if open_retro:
+                    cover = _retro_cover(entry, prog, all_programmes)
+                    if cover is not None:
+                        retro[key].append(cover)
             ev_map.clear()
             del entries
         del vecs
@@ -560,95 +796,74 @@ def build_deal_analytics(
         current_net = _combine(current_gross, slots["current_hedge"])
         planned_gross = _combine(current_gross, slots["planned_gross"])
         planned_net = _combine(planned_gross, _combine(slots["current_hedge"], slots["planned_hedge"]))
-        pool_current = _retro_pool(slots["current_hedge"].covers, subject_perils)
-        pool_planned = _retro_pool(
-            [*slots["current_hedge"].covers, *slots["planned_hedge"].covers],
-            subject_perils,
-        )
+        covers = retro[key]
 
-        def _with_retro(case: MarginalCase, alloc: float, profit: float, extra: float) -> MarginalCase:
-            return case.model_copy(
-                update={
-                    "extra_retro_premium": round(extra, 4),
-                    "extra_retro_is_drag": extra > profit + 1e-6,
-                    "in_force_retro_share": round(alloc, 4),
-                    "in_force_retro_exceeds_profit": alloc > profit + 1e-6,
-                }
-            )
-
-        def _alloc(case: MarginalCase, prog_pack: EpPack, pool: float) -> float:
-            book_tvar = _aep_tvar_250(case.with_book)
-            prog_tvar = _aep_tvar_250(prog_pack)
-            if book_tvar <= 1e-9:
-                return 0.0
-            return min(1.0, prog_tvar / book_tvar) * pool
-
-        def _horizon(gross: _Bucket, net: _Bucket, pool: float) -> HorizonMarginal:
-            full = deal_full[key]
-            line = deal_line[key]
-            prog_full = programme_full[key]
-            prog_line = programme_line[key]
-            extra_full = full.hedge_premium
-            extra_line = line.hedge_premium
-            gross_full = _marginal(gross, full, yelt, deal_profit=prog_full.expected_profit, extra_retro=0.0, retro_share=0.0)
-            gross_line = _marginal(gross, line, yelt, deal_profit=prog_line.expected_profit, extra_retro=0.0, retro_share=0.0)
-            alloc_full = _alloc(gross_full, prog_full, pool)
-            alloc_line = _alloc(gross_line, prog_line, pool)
-            node_by_id = {n.node_id: n for n in nodes_by_view[key] if n.kind == "LAYER"}
-            weight_rows: list[tuple[str, str, float, float, float, float]] = []
-            sum_full = 0.0
-            sum_line = 0.0
-            for layer_id, (label, p_full, p_line) in layer_profit[key].items():
-                node = node_by_id.get(layer_id)
-                tv_full = _aep_tvar_250(node.full) if node else 0.0
-                tv_line = _aep_tvar_250(node.line) if node else 0.0
-                weight_rows.append((layer_id, label, p_full, p_line, tv_full, tv_line))
-                sum_full += tv_full
-                sum_line += tv_line
-            rows: list[LayerDragRow] = []
-            n_layers = max(len(weight_rows), 1)
-            for layer_id, label, p_full, p_line, tv_full, tv_line in weight_rows:
-                w_full = (tv_full / sum_full) if sum_full > 1e-12 else 1.0 / n_layers
-                w_line = (tv_line / sum_line) if sum_line > 1e-12 else 1.0 / n_layers
-                retro_full = w_full * alloc_full
-                retro_line = w_line * alloc_line
-                rows.append(
-                    LayerDragRow(
-                        layer_id=layer_id,
-                        layer_name=label,
-                        profit_full=round(p_full, 4),
-                        profit_line=round(p_line, 4),
-                        in_force_retro_full=round(retro_full, 4),
-                        in_force_retro_line=round(retro_line, 4),
-                        retro_exceeds_profit_full=retro_full > p_full + 1e-6,
-                        retro_exceeds_profit_line=retro_line > p_line + 1e-6,
+        def _against(gross_book: _Bucket, net_book: _Bucket) -> HorizonMarginal:
+            base_events = gross_book.events
+            means = [_recovery_mean(base_events, cover, yelt) for cover in covers]
+            prog_full_added = [_added_el(base_events, deal_full[key].events, cover, yelt, mean) for cover, mean in zip(covers, means)]
+            prog_line_added = [_added_el(base_events, deal_line[key].events, cover, yelt, mean) for cover, mean in zip(covers, means)]
+            cost_full = _priced(prog_full_added, covers)
+            cost_line = _priced(prog_line_added, covers)
+            cover_rows: list[RetroCoverRow] = []
+            for cover, added_full, added_line in zip(covers, prog_full_added, prog_line_added):
+                rate = cover.cost_per_el
+                cover_rows.append(
+                    RetroCoverRow(
+                        layer_id=cover.layer_id,
+                        layer_name=cover.layer_name,
+                        programme_name=cover.programme_name,
+                        cost_per_el=round(rate, 6) if rate is not None else None,
+                        added_el_full=round(added_full, 4),
+                        added_el_line=round(added_line, 4),
+                        cost_full=_money(None if rate is None else added_full * rate),
+                        cost_line=_money(None if rate is None else added_line * rate),
                     )
                 )
+            layer_rows: list[LayerDragRow] = []
+            for stream in streams[key]:
+                signed_full = np.negative(stream.full) if subject_hedge else stream.full
+                signed_line = np.negative(stream.line) if subject_hedge else stream.line
+                layer_full = [_added_el(base_events, signed_full, cover, yelt, mean) for cover, mean in zip(covers, means)]
+                layer_line = [_added_el(base_events, signed_line, cover, yelt, mean) for cover, mean in zip(covers, means)]
+                layer_cost_full = _priced(layer_full, covers)
+                layer_cost_line = _priced(layer_line, covers)
+                layer_rows.append(
+                    LayerDragRow(
+                        layer_id=stream.layer_id,
+                        layer_name=stream.layer_name,
+                        profit_full=round(stream.profit_full, 4),
+                        profit_line=round(stream.profit_line, 4),
+                        added_el_full=round(sum(layer_full), 4),
+                        added_el_line=round(sum(layer_line), 4),
+                        retro_cost_full=_money(layer_cost_full),
+                        retro_cost_line=_money(layer_cost_line),
+                        accretive_full=_accretive(stream.profit_full, layer_cost_full, has_covers=bool(covers)),
+                        accretive_line=_accretive(stream.profit_line, layer_cost_line, has_covers=bool(covers)),
+                    )
+                )
+                del signed_full, signed_line
             return HorizonMarginal(
-                retro_pool=round(pool, 4),
-                layers=rows,
-                gross_full=_with_retro(gross_full, alloc_full, prog_full.expected_profit, extra_full),
-                gross_line=_with_retro(gross_line, alloc_line, prog_line.expected_profit, extra_line),
-                net_full=_with_retro(
-                    _marginal(net, full, yelt, deal_profit=prog_full.expected_profit, extra_retro=0.0, retro_share=0.0),
-                    alloc_full,
-                    prog_full.expected_profit,
-                    extra_full,
-                ),
-                net_line=_with_retro(
-                    _marginal(net, line, yelt, deal_profit=prog_line.expected_profit, extra_retro=0.0, retro_share=0.0),
-                    alloc_line,
-                    prog_line.expected_profit,
-                    extra_line,
-                ),
+                outwards_cost_full=_money(cost_full),
+                outwards_cost_line=_money(cost_line),
+                added_el_full=round(sum(prog_full_added), 4),
+                added_el_line=round(sum(prog_line_added), 4),
+                accretive_full=_accretive(programme_full[key].expected_profit, cost_full, has_covers=bool(covers)),
+                accretive_line=_accretive(programme_line[key].expected_profit, cost_line, has_covers=bool(covers)),
+                covers=cover_rows,
+                layers=layer_rows,
+                gross_full=_marginal(gross_book, deal_full[key], yelt),
+                gross_line=_marginal(gross_book, deal_line[key], yelt),
+                net_full=_marginal(net_book, deal_full[key], yelt),
+                net_line=_marginal(net_book, deal_line[key], yelt),
             )
 
         views_out[key] = ViewAnalytics(
             programme_full=programme_full[key],
             programme_line=programme_line[key],
             nodes=nodes_by_view[key],
-            current=_horizon(current_gross, current_net, pool_current),
-            planned=_horizon(planned_gross, planned_net, pool_planned),
+            current=_against(current_gross, current_net),
+            planned=_against(planned_gross, planned_net),
         )
         del current_net, planned_gross, planned_net
 
@@ -657,9 +872,10 @@ def build_deal_analytics(
             del bucket.events
     for bucket in (*deal_full.values(), *deal_line.values()):
         del bucket.events
+    for layer_streams in streams.values():
+        for stream in layer_streams:
+            del stream.full, stream.line
 
-    # The horizon builder above recomputes book EP more than once. That is the
-    # same exceedance routine, on aggregates already in memory, not a new model.
     return DealAnalyticsResponse(
         programme_id=subject.programme_id,
         currency=subject.currency or yelt.currency,
@@ -688,6 +904,7 @@ def tail_basis_view(
 ) -> TailBasisView:
     """EP curve of one solved share vector. The solver's matrix is not rebuilt."""
     clones = {pid: prog.model_copy(deep=True) for pid, prog in programmes.items()}
+    claims = _pricing_claims(list(clones.values()))
     touched: set[str] = set()
     for (pid, lid), share in shares.items():
         prog = clones.get(pid)
@@ -701,7 +918,6 @@ def tail_basis_view(
         for prog in clones.values():
             if is_hedge_direction(prog.direction) and _status(prog) in _BOUND:
                 touched.add(prog.programme_id)
-    # Also evaluate a programme whose pricing output feeds a touched layer.
     for prog in clones.values():
         for node in prog.graph.nodes:
             if node.node_type != NodeType.PRICING_OUTPUT:
@@ -725,14 +941,13 @@ def tail_basis_view(
             need_rollup_events=True,
         )
         key = view.value
-        entries = extract_rollup_layers(
-            [prog],
-            {pid: vecs["annual"][key]},
-            {pid: vecs["rip"][key]},
-            all_programmes=clones,
-            include_1x=False,
-            include_rip_vecs=False,
-            consume_maps=True,
+        entries = _rollup_for(
+            prog,
+            vecs["annual"][key],
+            vecs["rip"][key],
+            clones,
+            claims,
+            exclude_source=None,
         )
         ev_map = vecs["events"][key]
         for entry in entries:
