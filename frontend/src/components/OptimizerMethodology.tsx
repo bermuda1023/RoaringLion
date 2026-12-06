@@ -422,6 +422,30 @@ export function OptimizerMethodology() {
       </section>
 
       <section className="panel">
+        <h2>Why the solve takes seconds or minutes</h2>
+        <p>
+          With the minimum line at 0 and Stack retro in a non-overlapping tower off, and with no
+          other on/off decision in the programme, every share is a continuous dial from 0 to 100%.
+          HiGHS solves one linear programme, by dual simplex. That finishes in seconds.
+        </p>
+        <p>
+          A minimum line, or a non-overlapping tower, makes it a mixed-integer linear programme.
+          HiGHS branch-and-bound tries combinations, and each node is another linear programme. On
+          these books that search sits near one core and can take minutes. Extra CPU cores and a
+          GPU do not remove that search.
+        </p>
+        <p>
+          Three layers, with every share continuous, are one pass. The solver sets the shares in
+          that pass, for example 40%, 30%, and 30%. The same three layers with a 50% minimum are
+          different. Each layer is out, or it is at least half, so the solver walks the eight
+          combinations from out/out/out through in/in/in. Each combination is its own linear
+          solve, and a layer that is in is still a share from that 50% up to 100%. With dozens of
+          layers the combinations explode. The solver prunes, and it still walks them one node at
+          a time.
+        </p>
+      </section>
+
+      <section className="panel">
         <h2>The objectives in the dropdown</h2>
         <p>
           The primary objective menu has three choices. Nothing else is offered there. Tail size is
