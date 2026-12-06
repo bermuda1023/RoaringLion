@@ -18,7 +18,10 @@ from app.engine.optimizer import (
     RocConstraint,
     TvarCapConstraint,
     _portfolio_constraint_breaches,
+    _restore_retro_market_snapshot,
     _restate_placed_book,
+    _retro_market_differs_from_snapshot,
+    _retro_market_snapshot,
     _solve_max_return_on_collateral_enriched,
     _solve_max_return_on_tvar_enriched,
     _stack_market_retro,
@@ -26,6 +29,7 @@ from app.engine.optimizer import (
     compute_efficient_frontier,
     explore_efficient_frontier,
 )
+from app.engine.retro_market import _priced_candidates, occurrence_basis_recovery, reprice_market_retro
 from app.engine.sim_generator import YeltTable
 from app.services.lineage import LineageRegistry
 
@@ -263,3 +267,55 @@ def test_market_retro_occurrence_row_uses_the_largest_event_recovery():
             found = True
             assert occurrence_recovery == pytest.approx(annual_recovery / 2.0, rel=1e-4)
     assert found
+
+
+def test_flat_annual_cap_still_reprices_when_the_largest_event_recovery_changes():
+    # Every year loses 30. Two events, 18 and 12, each clear a 10 xs 10 cover.
+    # With no reinstatement the year still pays one limit, so the annual row stays flat at 10.
+    # The largest event pays 8, not that whole limit.
+    n = 4
+    subject = np.full(n, 30.0)
+    trial_ids = np.repeat(np.arange(1, n + 1), 2)
+    losses = np.tile([18.0, 12.0], n)
+    yelt = _yelt(n)
+    yelt.trial_ids = trial_ids.astype(np.uint32)
+    yelt.event_ids = np.arange(len(trial_ids), dtype=np.uint64)
+    yelt.day_of_year = np.ones(len(trial_ids), dtype=np.uint16)
+    yelt.rp_ids = np.zeros(len(trial_ids), dtype=np.int32)
+    yelt.losses = losses.astype(np.float64)
+    req = _request(
+        cat_xl_reinstatements=0.0,
+        include_retro_agg_xl=False,
+        min_retro_rol_pct=0.0,
+        max_retro_rol_pct=500.0,
+    )
+    priced = next(
+        it
+        for it in _priced_candidates(subject, yelt, req, only=[("OCCURRENCE", 10.0, 10.0)])
+        if not it.get("blocked")
+    )
+    annual_recovery = np.asarray(priced["recovery"], dtype=np.float64)
+    largest = occurrence_basis_recovery(annual_recovery, subject, trial_ids, losses, 10.0, 10.0, "OCCURRENCE")
+    assert annual_recovery == pytest.approx(10.0)
+    assert largest == pytest.approx(8.0)
+
+    cover = dict(priced)
+    assumed = {"direction": "ASSUMED", "retro_market": False, "layer_key": "subject"}
+    items = [cover, assumed]
+    mat = np.vstack([-annual_recovery, subject]).astype(np.float32)
+    # The sweep priced this cover as if the year were one event, so it credited the whole limit.
+    occ = np.vstack([-np.full(n, 10.0), subject]).astype(np.float32)
+    sweep = _retro_market_snapshot(items, mat, occ)
+    weights = np.array([0.0, 1.0])
+
+    assert reprice_market_retro(items, mat, weights, req, yelt, occ_mat=occ)
+    assert np.asarray(mat[0], dtype=np.float64) == pytest.approx(-10.0)
+    assert np.asarray(occ[0], dtype=np.float64) == pytest.approx(-8.0)
+    # The annual row matches the sweep. Only the occurrence row asks for another solve.
+    assert _retro_market_differs_from_snapshot(items, mat, sweep, occ)
+
+    # A failed re-solve puts both rows back on the sweep subject.
+    _restore_retro_market_snapshot(items, mat, sweep, occ)
+    assert np.asarray(mat[0], dtype=np.float64) == pytest.approx(-10.0)
+    assert np.asarray(occ[0], dtype=np.float64) == pytest.approx(-10.0)
+    assert not _retro_market_differs_from_snapshot(items, mat, sweep, occ)

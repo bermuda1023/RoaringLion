@@ -908,7 +908,10 @@ def reprice_market_retro(
             it["net_income_1x"] = 0.0
             mat[i] = 0
             if occ_mat is not None:
+                previous_occ = np.asarray(occ_mat[i], dtype=np.float64)
                 occ_mat[i] = 0
+                if previous_occ.size and float(np.max(np.abs(previous_occ))) > 1e-3:
+                    changed = True
             continue
         premium = float(nxt["prem_1x"])
         el = float(nxt["el_1x"])
@@ -932,7 +935,7 @@ def reprice_market_retro(
         if occ_mat is not None:
             structure = str(it.get("retro_structure") or "AGGREGATE")
             basis = subject if structure == "OCCURRENCE" else agg_subject
-            occ_mat[i] = -occurrence_basis_recovery(
+            occ_row = -occurrence_basis_recovery(
                 recovery,
                 basis,
                 yelt.trial_ids,
@@ -941,6 +944,11 @@ def reprice_market_retro(
                 float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
                 structure,
             ).astype(np.float32)
+            previous_occ = np.asarray(occ_mat[i], dtype=np.float64)
+            # A flat annual cap can hide a different largest event. That is still a new subject.
+            if previous_occ.shape != occ_row.shape or float(np.max(np.abs(previous_occ - occ_row))) > 1e-3:
+                changed = True
+            occ_mat[i] = occ_row
     return changed
 
 

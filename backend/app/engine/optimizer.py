@@ -4228,7 +4228,7 @@ def solve_portfolio_optimization(
         opt_w = cur_w
         diags = []
     else:
-        pre_retro = _retro_market_snapshot(items, mat)
+        pre_retro = _retro_market_snapshot(items, mat, occ_mat)
         tail_idx = _tail_index_for(mat, occ_mat)
         tail_mat = mat[:, tail_idx]
         solver_name, status_str, opt_w, diags = _solve_core(
@@ -4258,7 +4258,7 @@ def solve_portfolio_optimization(
                 diags = []
     if status_str not in ("Optimal", "Feasible"):
         if pre_retro is not None:
-            _restore_retro_market_snapshot(items, mat, pre_retro)
+            _restore_retro_market_snapshot(items, mat, pre_retro, occ_mat)
         opt_w = cur_w
         diags = []
 
@@ -4859,30 +4859,40 @@ def compute_deal_stability(
     )
 
 
-def _retro_market_snapshot(items: list[dict[str, Any]], mat: np.ndarray) -> list[dict[str, Any]]:
+def _retro_market_snapshot(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    occ_mat: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
     """Copy the sweep's market-retro prices and recovery rows so each frontier point can start from them."""
     snap: list[dict[str, Any]] = []
     for i, it in enumerate(items):
         if not it.get("retro_market"):
             continue
-        snap.append(
-            {
-                "i": i,
-                "prem_1x": float(it.get("prem_1x") or 0.0),
-                "el_1x": float(it.get("el_1x") or 0.0),
-                "profit_1x": float(it.get("profit_1x") or 0.0),
-                "capital_1x": float(it.get("capital_1x") or 0.0),
-                "net_income_1x": float(it.get("net_income_1x") or 0.0),
-                "rol_pct": float(it.get("rol_pct") or 0.0),
-                "standalone_roc_pct": float(it.get("standalone_roc_pct") or 0.0),
-                "retro_blocked": bool(it.get("retro_blocked")),
-                "row": np.array(mat[i], copy=True),
-            }
-        )
+        entry: dict[str, Any] = {
+            "i": i,
+            "prem_1x": float(it.get("prem_1x") or 0.0),
+            "el_1x": float(it.get("el_1x") or 0.0),
+            "profit_1x": float(it.get("profit_1x") or 0.0),
+            "capital_1x": float(it.get("capital_1x") or 0.0),
+            "net_income_1x": float(it.get("net_income_1x") or 0.0),
+            "rol_pct": float(it.get("rol_pct") or 0.0),
+            "standalone_roc_pct": float(it.get("standalone_roc_pct") or 0.0),
+            "retro_blocked": bool(it.get("retro_blocked")),
+            "row": np.array(mat[i], copy=True),
+        }
+        if occ_mat is not None:
+            entry["occ_row"] = np.array(occ_mat[i], copy=True)
+        snap.append(entry)
     return snap
 
 
-def _restore_retro_market_snapshot(items: list[dict[str, Any]], mat: np.ndarray, snap: list[dict[str, Any]]) -> None:
+def _restore_retro_market_snapshot(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    snap: list[dict[str, Any]],
+    occ_mat: np.ndarray | None = None,
+) -> None:
     """Put the market-retro rows back to the sweep book. The snapshot arrays themselves are not reused."""
     for row in snap:
         it = items[row["i"]]
@@ -4895,10 +4905,17 @@ def _restore_retro_market_snapshot(items: list[dict[str, Any]], mat: np.ndarray,
         it["standalone_roc_pct"] = row["standalone_roc_pct"]
         it["retro_blocked"] = row["retro_blocked"]
         mat[row["i"]] = np.array(row["row"], copy=True)
+        if occ_mat is not None and "occ_row" in row:
+            occ_mat[row["i"]] = np.array(row["occ_row"], copy=True)
 
 
-def _retro_market_differs_from_snapshot(items: list[dict[str, Any]], mat: np.ndarray, snap: list[dict[str, Any]]) -> bool:
-    """True when a point's market-retro premium, expected recovery, or recovery vector differs from the sweep."""
+def _retro_market_differs_from_snapshot(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    snap: list[dict[str, Any]],
+    occ_mat: np.ndarray | None = None,
+) -> bool:
+    """True when premium, expected recovery, the annual row, or the largest-event row differs from the sweep."""
     for row in snap:
         it = items[row["i"]]
         if bool(it.get("retro_blocked")) != row["retro_blocked"]:
@@ -4910,6 +4927,10 @@ def _retro_market_differs_from_snapshot(items: list[dict[str, Any]], mat: np.nda
         current = np.asarray(mat[row["i"]], dtype=np.float64)
         if float(np.max(np.abs(current - row["row"]))) > 1e-3:
             return True
+        if occ_mat is not None and "occ_row" in row:
+            current_occ = np.asarray(occ_mat[row["i"]], dtype=np.float64)
+            if float(np.max(np.abs(current_occ - row["occ_row"]))) > 1e-3:
+                return True
     return False
 
 
@@ -5294,15 +5315,15 @@ def explore_efficient_frontier(
         min_rl = int(layer_req.min_retro_layers or 0)
         max_rl = layer_req.max_retro_layers
         # The sweep priced the menu once. Reprice each point from that book, not from the previous point.
-        sweep_retro = _retro_market_snapshot(items, mat)
+        sweep_retro = _retro_market_snapshot(items, mat, occ_mat)
         for idx, pt in enumerate(frontier_pts):
             if pt.status not in ("Optimal", "Feasible"):
                 continue
-            _restore_retro_market_snapshot(items, mat, sweep_retro)
+            _restore_retro_market_snapshot(items, mat, sweep_retro, occ_mat)
             pt_w = point_weights[idx]
             if retro_market_idxs:
                 reprice_market_retro(items, mat, pt_w, req, yelt, occ_mat=occ_mat)
-            differs = _retro_market_differs_from_snapshot(items, mat, sweep_retro)
+            differs = _retro_market_differs_from_snapshot(items, mat, sweep_retro, occ_mat)
             bought_cnt = sum(1 for i in retro_market_idxs if float(pt_w[i]) > 1e-3 and not items[i].get("retro_blocked"))
             violates_count = has_layer_counts and (
                 bought_cnt < min_rl or (max_rl is not None and bought_cnt > max_rl)
@@ -5364,7 +5385,7 @@ def explore_efficient_frontier(
                     )
                 else:
                     # Keep the swept point, and the stack that describes it, on the sweep book.
-                    _restore_retro_market_snapshot(items, mat, sweep_retro)
+                    _restore_retro_market_snapshot(items, mat, sweep_retro, occ_mat)
                     pt_w = point_weights[idx]
             stack = RetroHedgePackage(**summarize_point_retro_stack(items, mat, pt_w, yelt, req))
             frontier_pts[idx] = pt.model_copy(update={"retro_stack": stack})
