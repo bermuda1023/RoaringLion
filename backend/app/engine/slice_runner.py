@@ -32,6 +32,7 @@ from app.engine.pricing_link import (
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable
+from app.services.loss_files import filter_pair_universes
 from app.models.domain import (
     BreadcrumbStep,
     CdfPoint,
@@ -200,9 +201,16 @@ def _num(node: Any, key: str, default: float | None = None) -> float:
     return val
 
 
-def _allowed_rp_keys_for_filter(params: dict[str, Any]) -> set[str] | None:
+def _allowed_rp_keys_for_filter(
+    params: dict[str, Any],
+    universe: set[str] | None = None,
+) -> set[str] | None:
     """Resolve allowed region-peril keys from zones, perils, and/or explicit regionPerils.
-    Returns None when unfiltered (pass all)."""
+
+    Returns None when unfiltered (pass all). ``universe`` is the region-peril
+    pairs on the upstream loss source. When it is set, a zone or peril can only
+    keep pairs that source actually has.
+    """
     explicit = [k for k in (params.get("regionPerils") or []) if k]
     zones = [z for z in (params.get("zones") or []) if z]
     perils = [p for p in (params.get("perils") or []) if p]
@@ -212,11 +220,14 @@ def _allowed_rp_keys_for_filter(params: dict[str, Any]) -> set[str] | None:
     if not explicit and not zones and not perils:
         return None
 
-    all_keys = list(RP_TO_ID.keys())
+    all_keys = list(universe) if universe is not None else list(RP_TO_ID.keys())
     matched: set[str] = set()
 
     if explicit and "ALL" not in explicit:
-        matched.update(k for k in explicit if k in RP_TO_ID)
+        explicit_keys = [k for k in explicit if k in RP_TO_ID]
+        if universe is not None:
+            explicit_keys = [k for k in explicit_keys if k in universe]
+        matched.update(explicit_keys)
 
     if zones or perils:
         zp_set = set(all_keys)
@@ -234,7 +245,11 @@ def _allowed_rp_keys_for_filter(params: dict[str, Any]) -> set[str] | None:
     return matched
 
 
-def region_peril_reaches_layer(programme: ProgrammeDeal, region_peril_key: str) -> bool:
+def region_peril_reaches_layer(
+    programme: ProgrammeDeal,
+    region_peril_key: str,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
+) -> bool:
     """True when at least one occurrence or aggregate layer still sees this region-peril.
 
     Matches ``evaluate_deterministic_run``: a direct ``REGION_PERIL_FILTER`` parent
@@ -246,6 +261,7 @@ def region_peril_reaches_layer(programme: ProgrammeDeal, region_peril_key: str) 
     for edge in programme.graph.edges:
         if edge.target in incoming:
             incoming[edge.target].append(edge.source)
+    filter_universes = filter_pair_universes(programme.graph, programme.sim_set_id, sim_files)
 
     saw_layer = False
     for node in programme.graph.nodes:
@@ -257,7 +273,7 @@ def region_peril_reaches_layer(programme: ProgrammeDeal, region_peril_key: str) 
             src = nodes_by_id.get(src_id)
             if src is None or src.node_type != NodeType.REGION_PERIL_FILTER:
                 continue
-            allowed = _allowed_rp_keys_for_filter(src.params)
+            allowed = _allowed_rp_keys_for_filter(src.params, filter_universes.get(src.node_id))
             if allowed is not None and region_peril_key not in allowed:
                 blocked = True
                 break
@@ -449,6 +465,7 @@ def evaluate_programme_dag(
             keep_event_ids = {n.node_id for n in programme.graph.nodes if n.node_type in LAYER_NODE_TYPES}
 
     topo = validate_dag_acyclic(programme.graph)
+    filter_universe = filter_pair_universes(programme.graph, programme.sim_set_id)
     _PASS_THROUGH_TYPES = (
         NodeType.COMBINATION,
         NodeType.PRICING_OUTPUT,
@@ -576,7 +593,7 @@ def evaluate_programme_dag(
                         ev_out = combined
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.REGION_PERIL_FILTER:
-                    allowed = _allowed_rp_keys_for_filter(node.params)
+                    allowed = _allowed_rp_keys_for_filter(node.params, filter_universe.get(nid))
                     if allowed is None:
                         ev_out = combined
                     else:
@@ -1775,6 +1792,7 @@ def evaluate_deterministic_run(
     req: DeterministicRunRequest,
     programme: ProgrammeDeal,
     lineage: LineageRegistry,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
 ) -> DeterministicRunResponse:
     """Push any ordered loss list chronologically through a programme's layer structure via Rust."""
     validate_dag_acyclic(programme.graph)
@@ -1795,6 +1813,7 @@ def evaluate_deterministic_run(
     incoming_map: dict[str, list[str]] = {n.node_id: [] for n in programme.graph.nodes}
     for e in programme.graph.edges:
         incoming_map[e.target].append(e.source)
+    filter_universes = filter_pair_universes(programme.graph, programme.sim_set_id, sim_files)
 
     for node in programme.graph.nodes:
         if node.node_type not in (NodeType.OCC_XL, NodeType.AGG_XL):
@@ -1804,7 +1823,7 @@ def evaluate_deterministic_run(
         for src_id in incoming_map[node.node_id]:
             src = nodes_by_id[src_id]
             if src.node_type == NodeType.REGION_PERIL_FILTER:
-                allowed = _allowed_rp_keys_for_filter(src.params)
+                allowed = _allowed_rp_keys_for_filter(src.params, filter_universes.get(src.node_id))
                 if allowed is not None:
                     for i, row in enumerate(ordered_losses):
                         if row.region_peril_key not in allowed:

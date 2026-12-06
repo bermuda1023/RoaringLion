@@ -31,6 +31,15 @@ export interface CurvePoint {
 
 export interface UpliftRule {
   regionPerilKey: string;
+  region?: string | null;
+  peril?: string | null;
+  /** Growth or scaling, including a quota share that was not in the cat model. 1 = no change. */
+  growthFactor?: number | null;
+  /** Insurance-to-value load. 1 = no load. */
+  itvLoad?: number | null;
+  /** Loss-and-expense load. 1 = no load. */
+  leLoad?: number | null;
+  /** growthFactor × itvLoad × leLoad. This is the factor the kernel applies. */
   flatSeverityFactor: number;
   curvePoints: CurvePoint[];
   additiveLoad: number;

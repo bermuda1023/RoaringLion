@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GraphSpec } from '../types/contracts';
-import { filterChoices, type LossFileRef } from './filterOptions';
+import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, type LossFileRef } from './filterOptions';
 
 function graph(): GraphSpec {
   return {
@@ -136,5 +136,47 @@ describe('filter choices from upstream loss files', () => {
     const choices = filterChoices(spec, 'flt-retro', {}, 'sim-synth-cat-v1-100k');
     expect(choices.regionPerils).toEqual(['US-CA-EQ', 'US-FL-WS']);
     expect(choices.zones).toEqual(['US-CA', 'US-FL']);
+  });
+});
+
+describe('a filter cannot pick a pair the loss source does not have', () => {
+  const japan = {
+    zones: ['JP-KANTO', 'JP-TY'],
+    perils: [
+      { code: 'EQ', label: 'EQ (Earthquake)' },
+      { code: 'WS', label: 'WS (Windstorm)' },
+    ],
+    regionPerils: ['JP-KANTO-EQ', 'JP-TY-WS'],
+    sourceLabels: ['Japan files'],
+  };
+
+  it('hides a peril that does not pair with the selected region', () => {
+    const offered = offeredFilterChoices(japan, { zones: ['JP-TY'], perils: [], regionPerils: [] });
+    expect(offered.perils.map((peril) => peril.code)).toEqual(['WS']);
+    expect(offered.regionPerils).toEqual(['JP-KANTO-EQ', 'JP-TY-WS']);
+    expect(offered.zones).not.toContain('US-FL');
+    expect(offered.regionPerils).not.toContain('US-FL-WS');
+    expect(offered.regionPerils).not.toContain('JP-TY-EQ');
+  });
+
+  it('hides a region that does not pair with the selected peril', () => {
+    const offered = offeredFilterChoices(japan, { zones: [], perils: ['EQ'], regionPerils: [] });
+    expect(offered.zones).toEqual(['JP-KANTO']);
+  });
+
+  it('keeps only the valid pairs when an invalid zone-peril cross is removed', () => {
+    const kept = filterSelectionAfterRemove(japan, {
+      zones: ['JP-KANTO', 'JP-TY', 'US-FL'],
+      perils: ['EQ'],
+      regionPerils: ['US-CA-EQ'],
+    });
+    expect(kept).toEqual({ zones: [], perils: [], regionPerils: ['JP-KANTO-EQ'] });
+  });
+
+  it('does not offer a code that is not on the source, even if it was already selected', () => {
+    const offered = offeredFilterChoices(japan, { zones: ['US-FL'], perils: ['WF'], regionPerils: ['US-CA-EQ'] });
+    expect(offered.zones).not.toContain('US-FL');
+    expect(offered.perils.map((peril) => peril.code)).not.toContain('WF');
+    expect(offered.regionPerils).not.toContain('US-CA-EQ');
   });
 });

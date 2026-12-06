@@ -170,9 +170,17 @@ def validate_filters_match_loss_files(
         zones = [str(z) for z in (node.params.get("zones") or []) if z and z != "ALL"]
         peril_sel = [str(p) for p in (node.params.get("perils") or []) if p and p != "ALL"]
         explicit = [str(k) for k in (node.params.get("regionPerils") or []) if k and k != "ALL"]
+        # A zone and a peril selected together are the pair zone-peril. That pair
+        # has to be on the loss source; the two codes existing on different rows is not enough.
+        crossed = [
+            f"{zone}-{peril}"
+            for zone in zones
+            for peril in peril_sel
+            if f"{zone}-{peril}" not in pairs
+        ]
         missing = [z for z in zones if z not in regions] + [p for p in peril_sel if p not in perils] + [
             k for k in explicit if k not in pairs
-        ]
+        ] + crossed
         if not missing:
             continue
         available = ", ".join(sorted(pairs)) or "none"
@@ -181,3 +189,91 @@ def validate_filters_match_loss_files(
             f"on the upstream loss source. Not in those files: {', '.join(missing)}. "
             f"Available: {available}."
         )
+
+
+def programme_source_pairs(
+    graph: GraphSpec,
+    sim_files: dict[str, list[dict[str, Any]]],
+    programme_sim_set_id: str,
+) -> set[str]:
+    """Region-peril pairs on this programme's loss sources.
+
+    An explicit ``lossFiles`` list on the source wins. Otherwise the sim set
+    named on the node, then the programme sim set, supplies the pairs.
+    """
+    pairs: set[str] = set()
+    for node in graph.nodes:
+        if node.node_type not in SOURCE_NODE_TYPES:
+            continue
+        _, _, node_pairs = choices_from_files(files_for_loss_source(node.params, sim_files, programme_sim_set_id))
+        pairs.update(node_pairs)
+    return pairs
+
+
+def explicit_upstream_pairs(
+    graph: GraphSpec,
+    start_id: str,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
+    programme_sim_set_id: str = "",
+) -> set[str] | None:
+    """Pairs on the upstream loss sources, using the same files the filter chips use.
+
+    ``None`` when nothing upstream is a loss source, so an unconnected filter still
+    matches the catalogue. Otherwise every upstream source contributes
+    ``files_for_loss_source``: an explicit file list wins, and a missing or empty
+    list falls back to that source's sim set. A blank list does not wipe pairs
+    from the sim set or from a sibling source.
+    """
+    sources = _upstream_sources(graph, start_id)
+    if not sources:
+        return None
+    files: list[dict[str, Any]] = []
+    for source in sources:
+        files.extend(files_for_loss_source(source.params, sim_files or {}, programme_sim_set_id))
+    _, _, pairs = choices_from_files(files)
+    return pairs
+
+
+def _sources_need_sim_catalog(graph: GraphSpec) -> bool:
+    for node in graph.nodes:
+        if node.node_type not in SOURCE_NODE_TYPES:
+            continue
+        if not _explicit_files(node.params.get("lossFiles")):
+            return True
+    return False
+
+
+def load_sim_loss_files() -> dict[str, list[dict[str, Any]]]:
+    """Loss files stored on each sim set. Same fallback the filter chips use."""
+    from app.db.database import get_session
+    from app.db.models import SimSetRecord
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    with get_session() as db:
+        for rec in db.query(SimSetRecord).all():
+            out[rec.sim_set_id] = files_from_stored(
+                getattr(rec, "loss_files_json", "[]"),
+                json.loads(rec.region_perils_json or "[]"),
+                sim_set_id=rec.sim_set_id,
+                name=rec.name,
+            )
+    return out
+
+
+def filter_pair_universes(
+    graph: GraphSpec,
+    programme_sim_set_id: str,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, set[str] | None]:
+    """Region-peril universe for each filter node. Evaluation and the chips share this."""
+    filter_ids = [node.node_id for node in graph.nodes if node.node_type == NodeType.REGION_PERIL_FILTER]
+    if not filter_ids:
+        return {}
+    catalog = sim_files
+    if catalog is None and _sources_need_sim_catalog(graph):
+        catalog = load_sim_loss_files()
+    catalog = catalog or {}
+    return {
+        node_id: explicit_upstream_pairs(graph, node_id, catalog, programme_sim_set_id)
+        for node_id in filter_ids
+    }
