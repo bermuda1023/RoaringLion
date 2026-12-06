@@ -32,6 +32,7 @@ const REGION_LABEL: Record<string, string> = {
   'EU-DE': 'Germany',
   'AU-QLD': 'Queensland',
   'GL-CY': 'Global',
+  ALL: 'All regions',
 };
 
 const PERIL_NAME: Record<string, string> = {
@@ -44,6 +45,7 @@ const PERIL_NAME: Record<string, string> = {
   WT: 'Winter storm',
   TR: 'Terrorism',
   CY: 'Cyber',
+  ALL: 'All perils',
 };
 
 export function regionLabel(region: string): string {
@@ -104,22 +106,38 @@ export function upliftRowsFromSource(files: LossFileRef[], rules: UpliftRule[]):
     });
   }
   rows.sort((a, b) => a.region.localeCompare(b.region) || a.peril.localeCompare(b.peril));
+  const allRule = rules.find((rule) => rule.regionPerilKey === 'ALL');
+  if (allRule) {
+    rows.unshift({
+      region: 'ALL',
+      peril: 'ALL',
+      regionPerilKey: 'ALL',
+      ...factorsFromRule(allRule),
+      curvePoints: allRule.curvePoints ?? [],
+      additiveLoad: allRule.additiveLoad ?? 0,
+      minLoss: allRule.minLoss,
+      maxLoss: allRule.maxLoss,
+      note: allRule.note,
+    });
+  }
   return rows;
 }
 
 export function upliftRulesFromRows(rows: UpliftDraftRow[]): UpliftRule[] {
-  return rows.map((row) => ({
-    regionPerilKey: `${row.region}-${row.peril}`,
-    region: row.region,
-    peril: row.peril,
-    growthFactor: row.growthFactor,
-    itvLoad: row.itvLoad,
-    leLoad: row.leLoad,
-    flatSeverityFactor: appliedUpliftFactor(row.growthFactor, row.itvLoad, row.leLoad),
-    curvePoints: row.curvePoints,
-    additiveLoad: row.additiveLoad,
-    minLoss: row.minLoss,
-    maxLoss: row.maxLoss,
-    note: row.note,
-  }));
+  return rows.map((row) => {
+    const house = row.regionPerilKey === 'ALL';
+    return {
+      regionPerilKey: house ? 'ALL' : `${row.region}-${row.peril}`,
+      ...(house ? {} : { region: row.region, peril: row.peril }),
+      growthFactor: row.growthFactor,
+      itvLoad: row.itvLoad,
+      leLoad: row.leLoad,
+      flatSeverityFactor: appliedUpliftFactor(row.growthFactor, row.itvLoad, row.leLoad),
+      curvePoints: row.curvePoints,
+      additiveLoad: row.additiveLoad,
+      minLoss: row.minLoss,
+      maxLoss: row.maxLoss,
+      note: row.note,
+    };
+  });
 }

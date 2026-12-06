@@ -2513,7 +2513,12 @@ class ContractStore:
                 return None
             graph = GraphSpec(**json.loads(rec.graph_json))
             pairs = programme_source_pairs(graph, _sim_loss_files(db), rec.sim_set_id)
-            missing = [rule.region_peril_key for rule in rules if rule.region_peril_key not in pairs]
+            # ALL is the house factor saved before rows were per pair. It stays until the client leaves it out.
+            missing = [
+                rule.region_peril_key
+                for rule in rules
+                if rule.region_peril_key != "ALL" and rule.region_peril_key not in pairs
+            ]
             if missing:
                 available = ", ".join(sorted(pairs)) or "none"
                 raise ValueError(

@@ -210,26 +210,70 @@ def programme_source_pairs(
     return pairs
 
 
-def explicit_upstream_pairs(graph: GraphSpec, start_id: str) -> set[str] | None:
-    """Pairs named on upstream loss-source files.
+def explicit_upstream_pairs(
+    graph: GraphSpec,
+    start_id: str,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
+    programme_sim_set_id: str = "",
+) -> set[str] | None:
+    """Pairs on the upstream loss sources, using the same files the filter chips use.
 
-    ``None`` when no upstream source lists files, so evaluation keeps matching
-    the catalogue. An empty set means the source listed files and none name a pair.
+    ``None`` when nothing upstream is a loss source, so an unconnected filter still
+    matches the catalogue. Otherwise every upstream source contributes
+    ``files_for_loss_source``: an explicit file list wins, and a missing or empty
+    list falls back to that source's sim set. A blank list does not wipe pairs
+    from the sim set or from a sibling source.
     """
     sources = _upstream_sources(graph, start_id)
     if not sources:
         return None
     files: list[dict[str, Any]] = []
-    listed = False
     for source in sources:
-        raw = source.params.get("lossFiles")
-        explicit = _explicit_files(raw)
-        if explicit:
-            listed = True
-            files.extend(explicit)
-        elif isinstance(raw, list):
-            listed = True
-    if not listed:
-        return None
+        files.extend(files_for_loss_source(source.params, sim_files or {}, programme_sim_set_id))
     _, _, pairs = choices_from_files(files)
     return pairs
+
+
+def _sources_need_sim_catalog(graph: GraphSpec) -> bool:
+    for node in graph.nodes:
+        if node.node_type not in SOURCE_NODE_TYPES:
+            continue
+        if not _explicit_files(node.params.get("lossFiles")):
+            return True
+    return False
+
+
+def load_sim_loss_files() -> dict[str, list[dict[str, Any]]]:
+    """Loss files stored on each sim set. Same fallback the filter chips use."""
+    from app.db.database import get_session
+    from app.db.models import SimSetRecord
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    with get_session() as db:
+        for rec in db.query(SimSetRecord).all():
+            out[rec.sim_set_id] = files_from_stored(
+                getattr(rec, "loss_files_json", "[]"),
+                json.loads(rec.region_perils_json or "[]"),
+                sim_set_id=rec.sim_set_id,
+                name=rec.name,
+            )
+    return out
+
+
+def filter_pair_universes(
+    graph: GraphSpec,
+    programme_sim_set_id: str,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, set[str] | None]:
+    """Region-peril universe for each filter node. Evaluation and the chips share this."""
+    filter_ids = [node.node_id for node in graph.nodes if node.node_type == NodeType.REGION_PERIL_FILTER]
+    if not filter_ids:
+        return {}
+    catalog = sim_files
+    if catalog is None and _sources_need_sim_catalog(graph):
+        catalog = load_sim_loss_files()
+    catalog = catalog or {}
+    return {
+        node_id: explicit_upstream_pairs(graph, node_id, catalog, programme_sim_set_id)
+        for node_id in filter_ids
+    }

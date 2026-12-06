@@ -21,7 +21,7 @@ import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge, unlinkedLayersForBind } from '../utils/pricingBind';
-import { filterChoices, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
+import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -978,18 +978,13 @@ export function StructuringStudio({
                             type="button"
                             style={{ marginLeft: 6, background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
                             onClick={() => {
-                              const zones = selZones.filter((zone) => choices.zones.includes(zone));
-                              const perils = selPerils.filter(
-                                (peril) =>
-                                  choices.perils.some((item) => item.code === peril) &&
-                                  (zones.length === 0 || zones.every((zone) => choices.regionPerils.includes(`${zone}-${peril}`))),
-                              );
+                              const kept = filterSelectionAfterRemove(choices, selectedFilter);
                               updateSelectedNode((n) =>
                                 withParams(n, {
                                   ...n.params,
-                                  zones,
-                                  perils,
-                                  regionPerils: selRps.filter((pair) => choices.regionPerils.includes(pair)),
+                                  zones: kept.zones,
+                                  perils: kept.perils,
+                                  regionPerils: kept.regionPerils,
                                 }),
                               );
                             }}

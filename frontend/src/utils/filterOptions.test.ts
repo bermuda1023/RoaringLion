@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GraphSpec } from '../types/contracts';
-import { filterChoices, offeredFilterChoices, type LossFileRef } from './filterOptions';
+import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, type LossFileRef } from './filterOptions';
 
 function graph(): GraphSpec {
   return {
@@ -162,6 +162,15 @@ describe('a filter cannot pick a pair the loss source does not have', () => {
   it('hides a region that does not pair with the selected peril', () => {
     const offered = offeredFilterChoices(japan, { zones: [], perils: ['EQ'], regionPerils: [] });
     expect(offered.zones).toEqual(['JP-KANTO']);
+  });
+
+  it('keeps only the valid pairs when an invalid zone-peril cross is removed', () => {
+    const kept = filterSelectionAfterRemove(japan, {
+      zones: ['JP-KANTO', 'JP-TY', 'US-FL'],
+      perils: ['EQ'],
+      regionPerils: ['US-CA-EQ'],
+    });
+    expect(kept).toEqual({ zones: [], perils: [], regionPerils: ['JP-KANTO-EQ'] });
   });
 
   it('does not offer a code that is not on the source, even if it was already selected', () => {

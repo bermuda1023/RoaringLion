@@ -163,6 +163,29 @@ export function offeredFilterChoices(choices: FilterChoiceSet, selected: FilterS
   };
 }
 
+/**
+ * Drop selections that are not on the loss source.
+ * A zone and a peril selected together become the exact pairs that exist.
+ * Leaving the zones selected with no perils would keep every peril in those zones.
+ */
+export function filterSelectionAfterRemove(choices: FilterChoiceSet, selected: FilterSelection): FilterSelection {
+  const pairSet = new Set(choices.regionPerils);
+  const zones = selected.zones.filter((zone) => choices.zones.includes(zone));
+  const perils = selected.perils.filter((peril) => choices.perils.some((item) => item.code === peril));
+  const regionPerils = selected.regionPerils.filter((pair) => pairSet.has(pair));
+  if (zones.length > 0 && perils.length > 0) {
+    const kept = new Set(regionPerils);
+    for (const zone of zones) {
+      for (const peril of perils) {
+        const pair = pairKey(zone, peril);
+        if (pairSet.has(pair)) kept.add(pair);
+      }
+    }
+    return { zones: [], perils: [], regionPerils: [...kept].sort() };
+  }
+  return { zones, perils, regionPerils };
+}
+
 export function selectionOutsideSource(choices: FilterChoiceSet, selected: FilterSelection): string[] {
   const pairs = new Set(choices.regionPerils);
   const missing = [

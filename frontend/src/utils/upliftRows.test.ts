@@ -74,4 +74,24 @@ describe('uplift rows from the loss source', () => {
     expect(saved[0].flatSeverityFactor).toBeCloseTo(0.4 * 1.1 * 1.05);
     expect(saved[0].regionPerilKey).toBe('JP-TY-WS');
   });
+
+  it('keeps an existing ALL house factor visible and in the save', () => {
+    const rows = upliftRowsFromSource(japanFiles, [
+      { regionPerilKey: 'ALL', flatSeverityFactor: 1.08, curvePoints: [], additiveLoad: 0, note: 'House' },
+    ]);
+    expect(rows.map((row) => row.regionPerilKey)).toEqual(['ALL', 'JP-KANTO-EQ', 'JP-TY-WS']);
+    expect(rows[0].growthFactor).toBe(1.08);
+    expect(rows[0].itvLoad).toBe(1);
+    expect(rows[0].leLoad).toBe(1);
+    expect(regionLabel(rows[0].region)).toBe('All regions');
+    expect(perilLabel(rows[0].peril)).toBe('All perils');
+
+    const saved = upliftRulesFromRows(rows);
+    const house = saved.find((rule) => rule.regionPerilKey === 'ALL');
+    expect(house?.growthFactor).toBe(1.08);
+    expect(house?.flatSeverityFactor).toBeCloseTo(1.08);
+    expect(house?.region).toBeUndefined();
+    expect(house?.peril).toBeUndefined();
+    expect(saved.map((rule) => rule.regionPerilKey)).toContain('JP-TY-WS');
+  });
 });

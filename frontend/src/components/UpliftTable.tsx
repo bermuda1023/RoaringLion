@@ -92,6 +92,9 @@ export function UpliftTable({
         the cat model), the insurance-to-value load, and the loss-and-expense load are saved as separate columns. The
         applied uplift is <strong>growth × ITV × LE</strong>, and that factor is what gets multiplied into the loss. 1
         means that column adds no load.
+        {rows.some((row) => row.regionPerilKey === 'ALL')
+          ? ' The all-region row is an existing house factor. It stays, and still applies to every pair, until you remove it.'
+          : ''}
       </p>
       {rows.length === 0 ? (
         <p style={{ margin: 0, fontSize: 12, color: 'var(--text-muted)' }}>
@@ -153,6 +156,17 @@ export function UpliftTable({
                     </td>
                     <td className="num mono" data-testid={`uplift-applied-${row.regionPerilKey}`}>
                       {applied.toFixed(4)}
+                      {row.regionPerilKey === 'ALL' ? (
+                        <div>
+                          <button
+                            type="button"
+                            style={{ marginTop: 4, background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
+                            onClick={() => onChange((current) => current.filter((item) => item.regionPerilKey !== 'ALL'))}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ) : null}
                     </td>
                   </tr>
                 );

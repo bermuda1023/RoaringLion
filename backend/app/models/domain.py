@@ -133,7 +133,11 @@ class UpliftRule(CamelModel):
             region = region.strip() or None
         if isinstance(peril, str):
             peril = peril.strip() or None
-        if region and peril:
+        if region == "ALL" and peril == "ALL":
+            raw["region"] = None
+            raw["peril"] = None
+            raw["region_peril_key"] = "ALL"
+        elif region and peril:
             raw["region"] = region
             raw["peril"] = peril
             raw["region_peril_key"] = f"{region}-{peril}"

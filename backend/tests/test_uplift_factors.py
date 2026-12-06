@@ -10,7 +10,9 @@ from fastapi.testclient import TestClient
 from app.engine.sim_generator import RP_TO_ID
 from app.engine.slice_runner import _allowed_rp_keys_for_filter, _serialize_uplift_rules
 from app.main import app
-from app.models.domain import UpliftRule, UpliftSet
+from app.models.domain import GraphEdgeSpec, GraphNodeSpec, GraphSpec, UpliftRule, UpliftSet
+from app.models.enums import NodeType
+from app.services.loss_files import filter_pair_universes
 
 client = TestClient(app)
 
@@ -208,3 +210,105 @@ def test_three_factor_columns_save_separately_and_set_the_applied_factor():
     assert wind["growthFactor"] == pytest.approx(1.04)
     assert wind["itvLoad"] == pytest.approx(1.10)
     assert wind["flatSeverityFactor"] == pytest.approx(1.04 * 1.10 * 1.20)
+
+
+def _graph(nodes: list[GraphNodeSpec], edges: list[GraphEdgeSpec]) -> GraphSpec:
+    return GraphSpec(graph_id="g", name="g", nodes=nodes, edges=edges)
+
+
+def test_filter_universe_uses_the_sim_set_when_loss_files_are_blank():
+    """A blank lossFiles list, and a sibling source with no list, still contribute their sim-set pairs."""
+    sim_files = {
+        "sim-blank": [
+            {"region": "JP-TY", "peril": "WS", "regionPeril": "JP-TY-WS"},
+            {"region": "US-FL", "peril": "WS", "regionPeril": "US-FL-WS"},
+        ],
+        "sim-sibling": [
+            {"region": "JP-KANTO", "peril": "EQ", "regionPeril": "JP-KANTO-EQ"},
+        ],
+    }
+    graph = _graph(
+        [
+            GraphNodeSpec(
+                node_id="src-blank",
+                node_type=NodeType.LOSS_SOURCE,
+                label="Blank list",
+                params={"simSetId": "sim-blank", "lossFiles": []},
+            ),
+            GraphNodeSpec(
+                node_id="src-sim",
+                node_type=NodeType.LOSS_SOURCE,
+                label="Sim only",
+                params={"simSetId": "sim-sibling"},
+            ),
+            GraphNodeSpec(
+                node_id="flt",
+                node_type=NodeType.REGION_PERIL_FILTER,
+                label="Filter",
+                params={"zones": ["JP-TY"], "perils": ["WS"]},
+            ),
+        ],
+        [
+            GraphEdgeSpec(edge_id="e1", source="src-blank", target="flt"),
+            GraphEdgeSpec(edge_id="e2", source="src-sim", target="flt"),
+        ],
+    )
+    universes = filter_pair_universes(graph, "sim-blank", sim_files)
+    assert universes["flt"] == {"JP-TY-WS", "US-FL-WS", "JP-KANTO-EQ"}
+    assert _allowed_rp_keys_for_filter({"zones": ["JP-TY"], "perils": ["WS"]}, universes["flt"]) == {"JP-TY-WS"}
+    assert _allowed_rp_keys_for_filter({"regionPerils": ["JP-KANTO-EQ"]}, universes["flt"]) == {"JP-KANTO-EQ"}
+
+
+def test_existing_all_uplift_stays_until_the_save_leaves_it_out():
+    deal = _japan_programme()
+    pid = deal["programmeId"]
+    kept = client.put(
+        f"/api/programmes/{pid}/uplifts",
+        json=[
+            {"regionPerilKey": "ALL", "flatSeverityFactor": 1.08, "curvePoints": [], "additiveLoad": 0},
+            {
+                "region": "JP-TY",
+                "peril": "WS",
+                "growthFactor": 1,
+                "itvLoad": 1,
+                "leLoad": 1,
+                "curvePoints": [],
+                "additiveLoad": 0,
+            },
+            {
+                "region": "JP-KANTO",
+                "peril": "EQ",
+                "growthFactor": 1,
+                "itvLoad": 1,
+                "leLoad": 1,
+                "curvePoints": [],
+                "additiveLoad": 0,
+            },
+        ],
+    )
+    assert kept.status_code == 200, kept.text
+    by_key = {rule["regionPerilKey"]: rule for rule in kept.json()["upliftSet"]["rules"]}
+    assert by_key["ALL"]["growthFactor"] == pytest.approx(1.08)
+    assert by_key["ALL"]["itvLoad"] == pytest.approx(1.0)
+    assert by_key["ALL"]["leLoad"] == pytest.approx(1.0)
+    assert by_key["ALL"]["flatSeverityFactor"] == pytest.approx(1.08)
+    assert set(by_key) == {"ALL", "JP-TY-WS", "JP-KANTO-EQ"}
+
+    replaced = client.put(
+        f"/api/programmes/{pid}/uplifts",
+        json=[
+            {
+                "region": "JP-TY",
+                "peril": "WS",
+                "growthFactor": 1.08,
+                "itvLoad": 1,
+                "leLoad": 1,
+                "curvePoints": [],
+                "additiveLoad": 0,
+            }
+        ],
+    )
+    assert replaced.status_code == 200, replaced.text
+    keys = {rule["regionPerilKey"] for rule in replaced.json()["upliftSet"]["rules"]}
+    assert "ALL" not in keys
+    assert "JP-TY-WS" in keys

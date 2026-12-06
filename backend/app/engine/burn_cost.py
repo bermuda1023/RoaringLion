@@ -8,6 +8,7 @@ from typing import Any, Literal, Sequence
 from pydantic import Field, model_validator
 
 from app.engine.slice_runner import evaluate_deterministic_run, region_peril_reaches_layer
+from app.services.loss_files import load_sim_loss_files
 from app.engine.sim_generator import RP_TO_ID
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, DeterministicLossRow, DeterministicRunRequest, ProgrammeDeal, RunManifest
@@ -519,6 +520,7 @@ def evaluate_burning_cost(
     yearly_rows: list[YearlyBurnRow] = []
     event_rows: list[BurnEventRow] = []
     ceded_list: list[float] = []
+    sim_files = load_sim_loss_files()
 
     for yr in range(req.start_year, req.end_year + 1):
         evs = by_year[yr]
@@ -568,6 +570,7 @@ def evaluate_burning_cost(
             ),
             programme,
             LineageRegistry(persist=False),
+            sim_files,
         )
         trended_gu = sum(r.ground_up_loss for r in grouped)
         ceded_by_id: dict[str, float] = {}
@@ -590,7 +593,7 @@ def evaluate_burning_cost(
                     raw_ground_up=round(e["groundUpLoss"], 4),
                     trended_ground_up=trended_one,
                     prior_year_raw_ground_up=e.get("priorRaw") if has_prior else None,
-                    structure_included=region_peril_reaches_layer(programme, e["regionPerilKey"]),
+                    structure_included=region_peril_reaches_layer(programme, e["regionPerilKey"], sim_files),
                     ceded_loss=round(ceded_by_id.get(e["eventId"], 0.0), 4),
                 )
             )
