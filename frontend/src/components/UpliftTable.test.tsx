@@ -47,7 +47,10 @@ describe('uplift table', () => {
 
     fireEvent.change(screen.getByLabelText('Growth JP-TY-WS'), { target: { value: '1.04' } });
     fireEvent.change(screen.getByLabelText('ITV JP-TY-WS'), { target: { value: '1.10' } });
-    fireEvent.change(screen.getByLabelText('LE JP-TY-WS'), { target: { value: '1.05' } });
+    expect(screen.getByRole('columnheader', { name: 'LAE' })).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'LE' })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('LAE JP-TY-WS'), { target: { value: '1.05' } });
 
     expect(screen.getByTestId('uplift-applied-JP-TY-WS').textContent).toBe((1.04 * 1.1 * 1.05).toFixed(4));
     expect(screen.getByLabelText('Growth JP-KANTO-EQ')).toHaveProperty('value', '1');

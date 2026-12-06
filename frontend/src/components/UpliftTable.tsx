@@ -89,8 +89,8 @@ export function UpliftTable({
       </div>
       <p style={{ margin: '0 0 8px', fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.45 }}>
         Each row is a region and peril on this loss source. Growth or scaling (including a quota share that was not in
-        the cat model), the insurance-to-value load, and the loss-and-expense load are saved as separate columns. The
-        applied uplift is <strong>growth × ITV × LE</strong>, and that factor is what gets multiplied into the loss. 1
+        the cat model), the insurance-to-value load, and the loss adjustment expense (LAE) are saved as separate columns. The
+        applied uplift is <strong>growth × ITV × LAE</strong>, and that factor is what gets multiplied into the loss. 1
         means that column adds no load.
         {rows.some((row) => row.regionPerilKey === 'ALL')
           ? ' The all-region row is an existing house factor. It stays, and still applies to every pair, until you remove it.'
@@ -109,7 +109,7 @@ export function UpliftTable({
                 <th>Peril</th>
                 <th className="num">Growth / scale</th>
                 <th className="num">ITV</th>
-                <th className="num">LE</th>
+                <th className="num">LAE</th>
                 <th className="num">Applied</th>
               </tr>
             </thead>
@@ -149,7 +149,7 @@ export function UpliftTable({
                     </td>
                     <td className="num">
                       <FactorCell
-                        label={`LE ${row.regionPerilKey}`}
+                        label={`LAE ${row.regionPerilKey}`}
                         value={row.leLoad}
                         onCommit={(value) => update(row.regionPerilKey, 'leLoad', value)}
                       />
@@ -176,7 +176,7 @@ export function UpliftTable({
         </div>
       )}
       {overCap && (
-        <div className="warning-banner">Combined uplift (growth × ITV × LE) must stay between 0 and 20.</div>
+        <div className="warning-banner">Combined uplift (growth × ITV × LAE) must stay between 0 and 20.</div>
       )}
       {error && <div className="error-banner">{error}</div>}
     </div>

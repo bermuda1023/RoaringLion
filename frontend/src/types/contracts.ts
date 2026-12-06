@@ -39,7 +39,7 @@ export interface UpliftRule {
   itvLoad?: number | null;
   /** Loss-and-expense load. 1 = no load. */
   leLoad?: number | null;
-  /** growthFactor × itvLoad × leLoad. This is the factor the kernel applies. */
+  /** growth × ITV × LAE (growthFactor × itvLoad × leLoad). This is the factor the kernel applies. */
   flatSeverityFactor: number;
   curvePoints: CurvePoint[];
   additiveLoad: number;
