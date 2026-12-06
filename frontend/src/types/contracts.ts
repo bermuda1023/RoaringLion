@@ -96,6 +96,8 @@ export interface ProgrammeDeal {
   graph: GraphSpec;
   writtenLine: number;
   signedLine: number;
+  /** Share (0–1) for a written deal that is not yet signed. Null until set. */
+  estimatedSignedLine?: number | null;
   depositPremium: number;
   limit: number;
   rol: number;

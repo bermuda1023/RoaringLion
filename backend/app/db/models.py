@@ -47,6 +47,7 @@ class ContractRecord(Base):
 
     written_line: Mapped[float] = mapped_column(Float, default=1.0)
     signed_line: Mapped[float] = mapped_column(Float, default=1.0)
+    estimated_signed_line: Mapped[float | None] = mapped_column(Float, nullable=True)
     limit: Mapped[float] = mapped_column(Float, default=0.0)
     attachment: Mapped[float] = mapped_column(Float, default=0.0)
     deposit_premium: Mapped[float] = mapped_column(Float, default=0.0)

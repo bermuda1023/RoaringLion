@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.db.database import init_engine
+from app.engine.deal_analytics import build_deal_analytics, tail_basis_view
 from app.engine.ilw import evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
 from app.engine.pricing_link import extract_rollup_layers
 from app.engine.slice_runner import (
@@ -24,6 +25,7 @@ from app.engine.slice_runner import (
     evaluate_programme_dag,
     validate_dag_acyclic,
 )
+from app.models.deal_analytics import DealAnalyticsResponse, TailBasisView, TailViewRequest
 from app.models.domain import (
     BreadcrumbStep,
     DagEvalResponse,
@@ -398,6 +400,55 @@ def evaluate_programme(programme_id: str) -> DagEvalResponse:
         raise HTTPException(status_code=404, detail="Programme not found")
     resp, _, _ = _evaluate_contract(c, LINEAGE)
     return resp
+
+
+@app.get("/api/programmes/{programme_id}/deal-analytics", response_model=DealAnalyticsResponse)
+def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
+    """Programme EP and marginal impact. Aggregates and existing trials only."""
+    c = CONTRACT_STORE.get_contract(programme_id)
+    if not c:
+        raise HTTPException(status_code=404, detail="Programme not found")
+    all_contracts = CONTRACT_STORE.list_contracts()
+    all_deals = {row.programme_id: contract_to_programme_deal(row) for row in all_contracts}
+    yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
+    ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+    try:
+        return build_deal_analytics(
+            subject=all_deals[programme_id],
+            book=list(all_deals.values()),
+            yelt=yelt,
+            industry_yelt=ind_yelt,
+            all_programmes=all_deals,
+            portfolio_unl_resolver=_make_portfolio_unl_resolver(exclude_programme_id=programme_id),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/optimizer/tail-view", response_model=TailBasisView)
+def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
+    """Read a solved share vector on the occurrence and aggregate tails. Does not re-solve."""
+    try:
+        view = ViewOfRisk(req.view)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="view must be ADJUSTED or UNADJUSTED") from exc
+    all_contracts = CONTRACT_STORE.list_contracts()
+    all_deals = {row.programme_id: contract_to_programme_deal(row) for row in all_contracts}
+    shares = {(layer.programme_id, layer.layer_id): layer.share for layer in req.layers}
+    yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
+    ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+    try:
+        return tail_basis_view(
+            programmes=all_deals,
+            yelt=yelt,
+            industry_yelt=ind_yelt,
+            portfolio_unl_resolver=_make_portfolio_unl_resolver(),
+            shares=shares,
+            include_in_force_hedges=req.include_in_force_hedges,
+            view=view,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _make_portfolio_unl_resolver(*, exclude_programme_id: str | None = None):

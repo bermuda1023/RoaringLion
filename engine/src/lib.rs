@@ -6,7 +6,9 @@ mod py_bindings {
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
     use pyo3::prelude::*;
 
-    use crate::metrics::{compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi};
+    use crate::metrics::{
+        compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi, compute_portfolio_ep_splits,
+    };
     use crate::terms::{
         apply_uplifts_parallel, eval_agg_xl_parallel, eval_cascading_parallel,
         eval_event_order_filter_parallel, eval_occ_xl_parallel, eval_quota_share_parallel,
@@ -109,6 +111,35 @@ mod py_bindings {
         let v_slice = values.as_slice()?;
         let stats = py.allow_threads(|| compute_ep_stats(v_slice, &return_periods));
         serde_json::to_string(&stats)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
+    }
+
+    #[pyfunction]
+    fn portfolio_ep_splits<'py>(
+        py: Python<'py>,
+        events: PyReadonlyArray1<'py, f64>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        num_trials: usize,
+        return_periods: Vec<f64>,
+        region_peril_keys: Vec<String>,
+    ) -> PyResult<String> {
+        let events_slice = events.as_slice()?;
+        let trial_slice = trial_ids.as_slice()?;
+        let rp_slice = rp_ids.as_slice()?;
+        let splits = py
+            .allow_threads(|| {
+                compute_portfolio_ep_splits(
+                    events_slice,
+                    trial_slice,
+                    rp_slice,
+                    num_trials,
+                    &return_periods,
+                    &region_peril_keys,
+                )
+            })
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
+        serde_json::to_string(&splits)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
     }
 
@@ -253,6 +284,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(trace_occ_xl, m)?)?;
         m.add_function(wrap_pyfunction!(trace_agg_xl, m)?)?;
         m.add_function(wrap_pyfunction!(ep_stats, m)?)?;
+        m.add_function(wrap_pyfunction!(portfolio_ep_splits, m)?)?;
         m.add_function(wrap_pyfunction!(euler_cotvar, m)?)?;
         m.add_function(wrap_pyfunction!(euler_cotvar_multi, m)?)?;
         Ok(())

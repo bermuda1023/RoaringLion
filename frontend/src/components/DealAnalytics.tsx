@@ -1,0 +1,356 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { api } from '../api/client';
+import type { EpPack, HorizonMarginal, MarginalCase, NodeEp } from '../types/dealAnalytics';
+import type { PortfolioEpSlice } from '../types/contracts';
+import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { PortfolioCompareEpChart, PortfolioEpChart, type EpDimension, type EpMetricKey } from './PortfolioEpChart';
+
+type RiskView = 'ADJUSTED' | 'UNADJUSTED';
+type ShareBasis = 'full' | 'line';
+type BookHorizon = 'current' | 'planned';
+type Netting = 'gross' | 'net';
+type TailBasis = 'AEP' | 'OEP';
+
+function slicesFor(pack: EpPack, dimension: EpDimension): PortfolioEpSlice[] {
+  if (dimension === 'REGION') return pack.epByRegion;
+  if (dimension === 'PERIL') return pack.epByPeril;
+  if (dimension === 'REGION_PERIL') return pack.epByRegionPeril;
+  return [];
+}
+
+function metricFor(basis: TailBasis): EpMetricKey {
+  return basis === 'OEP' ? 'oep' : 'aep';
+}
+
+function caseOf(horizon: HorizonMarginal, netting: Netting, share: ShareBasis): MarginalCase {
+  if (netting === 'net' && share === 'line') return horizon.netLine;
+  if (netting === 'net') return horizon.netFull;
+  if (share === 'line') return horizon.grossLine;
+  return horizon.grossFull;
+}
+
+function packOf(node: NodeEp | undefined, programme: EpPack, share: ShareBasis): { pack: EpPack; label: string; note: string } {
+  if (node && (node.kind === 'SOURCE' || node.kind === 'FILTER')) {
+    return {
+      pack: share === 'line' ? node.line : node.full,
+      label: node.nodeLabel,
+      note: node.note,
+    };
+  }
+  return {
+    pack: programme,
+    label: 'Programme',
+    note: 'Sum of the layers on this programme. A loss source on its own is the rolled-up stream; a filter is what leaves that filter.',
+  };
+}
+
+export function DealAnalytics({
+  programmeId,
+  selectedNodeId,
+}: {
+  programmeId: string;
+  selectedNodeId: string | null;
+}) {
+  const qc = useQueryClient();
+  const analyticsQ = useQuery({
+    queryKey: ['deal-analytics', programmeId],
+    queryFn: () => api.getDealAnalytics(programmeId),
+  });
+  const [view, setView] = useState<RiskView>('ADJUSTED');
+  const [share, setShare] = useState<ShareBasis>('line');
+  const [horizon, setHorizon] = useState<BookHorizon>('current');
+  const [netting, setNetting] = useState<Netting>('net');
+  const [basis, setBasis] = useState<TailBasis>('AEP');
+  const [dimension, setDimension] = useState<EpDimension>('TOTAL');
+  const [lineDraft, setLineDraft] = useState('');
+
+  const data = analyticsQ.data;
+  useEffect(() => {
+    if (!data) return;
+    setLineDraft(data.estimatedSignedLine == null ? '' : String(Math.round(data.estimatedSignedLine * 1000) / 10));
+  }, [data?.programmeId, data?.estimatedSignedLine]);
+
+  const saveLine = useMutation({
+    mutationFn: async () => {
+      const trimmed = lineDraft.trim();
+      const shareValue = trimmed === '' ? null : Number(trimmed) / 100;
+      if (shareValue != null && (!Number.isFinite(shareValue) || shareValue < 0 || shareValue > 1)) {
+        throw new Error('Estimated signed line is a percent from 0 to 100.');
+      }
+      return api.updateContract(programmeId, { estimatedSignedLine: shareValue });
+    },
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['programmes'] });
+      await qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
+      await qc.invalidateQueries({ queryKey: ['contracts'] });
+    },
+  });
+
+  const shown = useMemo(() => {
+    if (!data) return null;
+    const active = data.views[view] ?? data.views.ADJUSTED;
+    const otherKey = view === 'ADJUSTED' ? 'UNADJUSTED' : 'ADJUSTED';
+    const other = data.views[otherKey];
+    if (!active) return null;
+    const programme = share === 'line' ? active.programmeLine : active.programmeFull;
+    const otherProgramme = other ? (share === 'line' ? other.programmeLine : other.programmeFull) : null;
+    const node = active.nodes.find((n) => n.nodeId === selectedNodeId);
+    const otherNode = other?.nodes.find((n) => n.nodeId === selectedNodeId);
+    const primary = packOf(node, programme, share);
+    const comparison = other
+      ? packOf(otherNode, otherProgramme ?? programme, share).pack
+      : null;
+    const book = horizon === 'planned' ? active.planned : active.current;
+    const marginal = caseOf(book, netting, share);
+    return { active, primary, comparison, book, marginal };
+  }, [data, view, share, horizon, netting, selectedNodeId]);
+
+  return (
+    <div className="card" data-testid="deal-analytics">
+      <div className="card-title">
+        <span>Deal analytics</span>
+        <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+          {data ? `${data.lineBasisLabel} · solver tail ${data.solverBasis}` : 'Programme EP and marginal impact'}
+        </span>
+      </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'flex-end', marginBottom: 12 }}>
+        <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+          Estimated signed line %
+          <input
+            aria-label="Estimated signed line percent"
+            data-testid="estimated-signed-line"
+            type="number"
+            min={0}
+            max={100}
+            step={0.1}
+            value={lineDraft}
+            onChange={(e) => setLineDraft(e.target.value)}
+            placeholder="Written until set"
+            style={{ display: 'block', width: 140, marginTop: 4 }}
+          />
+        </label>
+        <button
+          type="button"
+          className="btn"
+          data-testid="save-estimated-signed-line"
+          disabled={saveLine.isPending || !data}
+          onClick={() => saveLine.mutate()}
+        >
+          {saveLine.isPending ? 'Saving…' : 'Save line'}
+        </button>
+        <span style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 520 }}>
+          {data?.lineBasis === 'SIGNED'
+            ? 'Bound positions stay in the current book at the signed line. This field is for a deal that is written and not yet signed.'
+            : 'A written deal that is not signed contributes to the planned book at this line. Leave it empty to use the written line.'}
+        </span>
+      </div>
+      {saveLine.isError && (
+        <div className="error-banner" style={{ marginBottom: 10 }}>
+          {saveLine.error instanceof Error ? saveLine.error.message : 'Could not save the estimated signed line.'}
+        </div>
+      )}
+
+      {analyticsQ.isPending && <p style={{ fontSize: 12 }}>Reading the trial curves…</p>}
+      {analyticsQ.isError && (
+        <div className="error-banner">
+          {analyticsQ.error instanceof Error ? analyticsQ.error.message : 'Deal analytics could not be loaded.'}
+        </div>
+      )}
+
+      {data && shown && (
+        <>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+            <select aria-label="Uplift view" data-testid="deal-view" value={view} onChange={(e) => setView(e.target.value as RiskView)}>
+              <option value="ADJUSTED">Adjusted (after uplift)</option>
+              <option value="UNADJUSTED">Unadjusted (before uplift)</option>
+            </select>
+            <select aria-label="Share aggregation" data-testid="deal-share" value={share} onChange={(e) => setShare(e.target.value as ShareBasis)}>
+              <option value="full">100% (whole layer)</option>
+              <option value="line">At the line ({data.lineBasisLabel})</option>
+            </select>
+            <select aria-label="Portfolio horizon" data-testid="deal-horizon" value={horizon} onChange={(e) => setHorizon(e.target.value as BookHorizon)}>
+              <option value="current">Versus current portfolio</option>
+              <option value="planned">Versus planned portfolio</option>
+            </select>
+            <select aria-label="Net or gross" data-testid="deal-netting" value={netting} onChange={(e) => setNetting(e.target.value as Netting)}>
+              <option value="net">Net of in-force retro</option>
+              <option value="gross">Gross</option>
+            </select>
+            <select aria-label="Tail basis" data-testid="deal-tail-basis" value={basis} onChange={(e) => setBasis(e.target.value as TailBasis)}>
+              <option value="AEP">AEP — full-year total</option>
+              <option value="OEP">OEP — largest event in the year</option>
+            </select>
+            <select aria-label="EP split" data-testid="deal-dimension" value={dimension} onChange={(e) => setDimension(e.target.value as EpDimension)}>
+              <option value="TOTAL">Programme</option>
+              <option value="PERIL">By peril</option>
+              <option value="REGION">By region</option>
+              <option value="REGION_PERIL">Peril by region</option>
+            </select>
+          </div>
+          <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 0 }} data-testid="deal-solver-note">
+            {data.solverNote} {shown.primary.note}
+          </p>
+
+          <div className="grid-kpi" style={{ marginBottom: 12 }}>
+            <div className="kpi">
+              <div className="kpi-label">Expected profit</div>
+              <div className="kpi-val">{fmtMoneyM(shown.primary.pack.expectedProfit, 2)}</div>
+              <div className="kpi-sub">EL {fmtMoneyM(shown.primary.pack.expectedLoss, 2)} · premium {fmtMoneyM(shown.primary.pack.premium, 2)}</div>
+            </div>
+            <div className="kpi" data-testid="deal-marginal-profit">
+              <div className="kpi-label">Portfolio profit, with minus without</div>
+              <div className="kpi-val" style={{ color: shown.marginal.returnImproves ? 'var(--positive)' : 'var(--text)' }}>
+                {fmtMoneyM(shown.marginal.deltaProfit, 2)}
+              </div>
+              <div className="kpi-sub">
+                {shown.marginal.returnImproves ? 'Expected return improves' : 'Expected return does not improve'}
+                {' · '}
+                with {fmtMoneyM(shown.marginal.withProfit, 2)} / without {fmtMoneyM(shown.marginal.withoutProfit, 2)}
+              </div>
+            </div>
+            <div className="kpi" data-testid="deal-retro-drag">
+              <div className="kpi-label">Extra retro vs profit</div>
+              <div className="kpi-val">{shown.marginal.extraRetroIsDrag ? 'Drag' : 'No extra drag'}</div>
+              <div className="kpi-sub">
+                Extra premium {fmtMoneyM(shown.marginal.extraRetroPremium, 2)}
+                {' · '}
+                in-force allocation {fmtMoneyM(shown.marginal.inForceRetroShare, 2)}
+                {shown.marginal.inForceRetroExceedsProfit ? ' exceeds profit' : ''}
+              </div>
+            </div>
+            <div className="kpi">
+              <div className="kpi-label">Net to gross premium</div>
+              <div className="kpi-val">{fmtMoneyM(shown.marginal.netPremiumWith, 2)}</div>
+              <div className="kpi-sub">Gross {fmtMoneyM(shown.marginal.grossPremiumWith, 2)} · hedge premium {fmtMoneyM(shown.marginal.hedgePremium, 2)}</div>
+            </div>
+          </div>
+
+          <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>{shown.primary.label} exceedance</div>
+          <PortfolioEpChart
+            epCurve={shown.primary.pack.epCurve}
+            comparisonEpCurve={shown.comparison?.epCurve}
+            slices={slicesFor(shown.primary.pack, dimension)}
+            dimension={dimension}
+            metric={metricFor(basis)}
+            primaryLabel={view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
+            comparisonLabel={view === 'ADJUSTED' ? 'Unadjusted' : 'Adjusted'}
+            currency={data.currency}
+          />
+
+          <div style={{ fontWeight: 600, fontSize: 12, margin: '14px 0 6px' }} data-testid="deal-marginal">
+            {horizon === 'current' ? 'Current' : 'Planned'} book, with this deal and without it
+            {' · '}
+            {netting === 'net' ? 'net' : 'gross'}
+            {' · '}
+            {share === 'full' ? '100%' : 'at the line'}
+            {' · '}
+            {basis}
+          </div>
+          <div data-testid="deal-marginal-chart">
+            <PortfolioCompareEpChart
+              epDeltas={shown.marginal.epDeltas}
+              labelA="With deal"
+              labelB="Without deal"
+              curveMode={basis === 'OEP' ? 'oep_tvar' : 'aep_tvar'}
+              currency={data.currency}
+            />
+          </div>
+          <div className="table-wrap" style={{ marginTop: 8 }}>
+            <table className="dense-table" data-testid="deal-marginal-table">
+              <thead>
+                <tr>
+                  <th>Return</th>
+                  <th className="num">Without {basis}</th>
+                  <th className="num">With {basis}</th>
+                  <th className="num">Delta</th>
+                  <th className="num">Without TVaR</th>
+                  <th className="num">With TVaR</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.marginal.epDeltas.map((row) => {
+                  const lossA = basis === 'OEP' ? row.oepA : row.aepA;
+                  const lossB = basis === 'OEP' ? row.oepB : row.aepB;
+                  const lossD = basis === 'OEP' ? row.deltaOep : row.deltaAep;
+                  const tvA = basis === 'OEP' ? row.oepTvarA : row.aepTvarA;
+                  const tvB = basis === 'OEP' ? row.oepTvarB : row.aepTvarB;
+                  return (
+                    <tr key={row.returnPeriod}>
+                      <td>1-in-{fmtNum(row.returnPeriod, 0)}</td>
+                      <td className="num">{fmtMoneyM(lossB, 2)}</td>
+                      <td className="num">{fmtMoneyM(lossA, 2)}</td>
+                      <td className="num">{fmtMoneyM(lossD, 2)}</td>
+                      <td className="num">{fmtMoneyM(tvB, 2)}</td>
+                      <td className="num">{fmtMoneyM(tvA, 2)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div style={{ fontWeight: 600, fontSize: 12, margin: '14px 0 6px' }}>
+            In-force retro allocation by layer
+          </div>
+          <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 0 }}>
+            The programme’s 1-in-250 aggregate tail, as a share of the book with this deal, times retro premium already
+            bought on overlapping perils. Split across layers by each layer’s 1-in-250 aggregate tail. That premium was
+            already bought. It is not a new cover the deal forces.
+          </p>
+          <div className="table-wrap">
+            <table className="dense-table" data-testid="deal-drag-table">
+              <thead>
+                <tr>
+                  <th>Layer</th>
+                  <th className="num">Profit 100%</th>
+                  <th className="num">Profit at line</th>
+                  <th className="num">Retro 100%</th>
+                  <th className="num">Retro at line</th>
+                  <th>Drag</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.book.layers.map((row) => (
+                  <tr key={row.layerId}>
+                    <td>{row.layerName}</td>
+                    <td className="num">{fmtMoneyM(row.profitFull, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.profitLine, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.inForceRetroFull, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.inForceRetroLine, 2)}</td>
+                    <td>
+                      {share === 'full'
+                        ? row.retroExceedsProfitFull
+                          ? 'Exceeds 100% profit'
+                          : 'Within 100% profit'
+                        : row.retroExceedsProfitLine
+                          ? 'Exceeds line profit'
+                          : 'Within line profit'}
+                    </td>
+                  </tr>
+                ))}
+                {shown.book.layers.length === 0 && (
+                  <tr>
+                    <td colSpan={6} style={{ color: 'var(--text-muted)' }}>No layers on this programme.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          {data.limitations.length > 0 && (
+            <ul style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 0 }}>
+              {data.limitations.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          )}
+          <p style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            Written {fmtPct(data.writtenLine * 100, 1)} · signed {fmtPct(data.signedLine * 100, 1)}
+            {data.estimatedSignedLine != null ? ` · estimated signed ${fmtPct(data.estimatedSignedLine * 100, 1)}` : ''}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}

@@ -12,6 +12,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
+import { DealAnalytics } from '../components/DealAnalytics';
 import { SortableTh } from '../components/SortableTh';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
@@ -22,6 +23,7 @@ import { connectNodes, removeEdge, unlinkedLayersForBind } from '../utils/pricin
 import { filterChoices } from '../utils/filterOptions';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
 import { CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
 import {
@@ -87,6 +89,7 @@ export function StructuringStudio({
   const qc = useQueryClient();
   const [draftGraph, setDraftGraph] = useState<GraphSpec>(selectedProg.graph);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [nodeScope, setNodeScope] = useState<StudioNodeScope>('layers');
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   // Raw string while editing so typing '-' does not collapse to NaN and flip sign.
   const [flUplift, setFlUplift] = useState<number | string>(selectedProg.upliftSet.rules[0]?.flatSeverityFactor ?? 1.1);
@@ -469,7 +472,7 @@ export function StructuringStudio({
         : '';
     return [{ u, a, deltaPct, tvar250, layerCode }];
   });
-  const sortedStatRows = sortBy(statRows, statSort, (row, column) => {
+  const sortedStatRows = filterStudioRows(sortBy(statRows, statSort, (row, column) => {
     switch (column) {
       case 'node':
         return `${row.layerCode} ${row.u.nodeLabel}`.trim();
@@ -492,7 +495,7 @@ export function StructuringStudio({
       default:
         return null;
     }
-  });
+  }), nodeScope);
 
   return (
     <>
@@ -1245,9 +1248,25 @@ export function StructuringStudio({
       <div className="card">
         <div className="card-title">
           <span>Review Statistics · Unadjusted vs Adjusted ({selectedProg.currency} M)</span>
-          <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
-            Rust Kernel: {dagEvalQ.data?.computeMs ?? '—'} ms · Cache: {dagEvalQ.data?.cacheHits ?? 0} hits /{' '}
-            {dagEvalQ.data?.cacheMisses ?? 0} misses
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <label style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+              Show
+              <select
+                aria-label="Node types in the review table"
+                data-testid="node-row-scope"
+                value={nodeScope}
+                onChange={(e) => setNodeScope(e.target.value as StudioNodeScope)}
+                style={{ marginLeft: 6 }}
+              >
+                <option value="layers">Layers</option>
+                <option value="sources-filters-outputs">Sources, filters, and outputs</option>
+                <option value="all">All nodes</option>
+              </select>
+            </label>
+            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+              Rust Kernel: {dagEvalQ.data?.computeMs ?? '—'} ms · Cache: {dagEvalQ.data?.cacheHits ?? 0} hits /{' '}
+              {dagEvalQ.data?.cacheMisses ?? 0} misses
+            </span>
           </span>
         </div>
         <div className="table-wrap"><table className="dense-table">
@@ -1267,7 +1286,7 @@ export function StructuringStudio({
           <tbody>
             {sortedStatRows.map(({ u, a, deltaPct, tvar250, layerCode }) => {
               return (
-                <tr key={u.nodeId} onClick={() => setSelectedNodeId(u.nodeId)} style={{ cursor: 'pointer' }}>
+                <tr key={u.nodeId} data-testid="node-stat-row" data-node-type={u.nodeType} onClick={() => setSelectedNodeId(u.nodeId)} style={{ cursor: 'pointer' }}>
                   <td style={{ fontWeight: u.nodeId === selectedNodeId ? 700 : 400 }}>
                     {layerCode && <span className="layer-code-pill" style={{ marginRight: 6 }}>{layerCode}</span>}
                     {u.nodeLabel}
@@ -1285,9 +1304,19 @@ export function StructuringStudio({
                 </tr>
               );
             })}
+            {sortedStatRows.length === 0 && (
+              <tr>
+                <td colSpan={9} style={{ color: 'var(--text-muted)' }}>
+                  {nodeScope === 'layers'
+                    ? 'No layers on this graph. Sources, filters, and outputs are in the list above.'
+                    : 'Nothing in this list.'}
+                </td>
+              </tr>
+            )}
           </tbody>
         </table></div>
       </div>
+      <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
     </>
   );
 }

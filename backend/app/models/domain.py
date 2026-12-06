@@ -138,6 +138,9 @@ class ProgrammeDeal(CamelModel):
     graph: GraphSpec
     written_line: float
     signed_line: float
+    # Share (0–1) used for a written deal that is not yet signed. Null until set.
+    # Bound positions keep using signed_line. This is not profile.estimated_signed_pct.
+    estimated_signed_line: float | None = None
     deposit_premium: float
     limit: float
     rol: float

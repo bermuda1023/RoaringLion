@@ -893,160 +893,77 @@ def evaluate_programme_dag(
     return resp, {"annual": annual_vectors, "rip": rip_vectors, "events": event_vectors}
 
 
-def _ep_points_from_oep_aep(oep_stats: dict[str, Any], aep_stats: dict[str, Any]) -> list[PortfolioEpPoint]:
-    oep_by_rp = {float(p["return_period"]): p for p in oep_stats["ep_points"]}
-    aep_by_rp = {float(p["return_period"]): p for p in aep_stats["ep_points"]}
-    points: list[PortfolioEpPoint] = []
-    for rp in PORTFOLIO_EP_RETURN_PERIODS:
-        op = oep_by_rp.get(rp)
-        ap = aep_by_rp.get(rp)
-        points.append(
-            PortfolioEpPoint(
-                return_period=rp,
-                probability=round(1.0 / rp, 6),
-                oep=round(float(op["var"]) if op else 0.0, 4),
-                oep_tvar=round(float(op["tvar"]) if op else 0.0, 4),
-                aep=round(float(ap["var"]) if ap else 0.0, 4),
-                aep_tvar=round(float(ap["tvar"]) if ap else 0.0, 4),
-            )
+def _rounded_ep_points(rows: list[dict[str, Any]]) -> list[PortfolioEpPoint]:
+    return [
+        PortfolioEpPoint(
+            return_period=float(p["return_period"]),
+            probability=round(float(p["probability"]), 6),
+            oep=round(float(p["oep"]), 4),
+            oep_tvar=round(float(p["oep_tvar"]), 4),
+            aep=round(float(p["aep"]), 4),
+            aep_tvar=round(float(p["aep_tvar"]), 4),
         )
-    return points
-
-
-def _ep_slice_from_event_subset(
-    *,
-    key: str,
-    label: str,
-    dimension: str,
-    trials_0: np.ndarray,
-    losses: np.ndarray,
-    num_trials: int,
-) -> PortfolioEpSlice:
-    aep_vec = np.bincount(trials_0, weights=losses, minlength=num_trials)
-    oep_vec = np.zeros(num_trials, dtype=np.float64)
-    if len(losses):
-        np.maximum.at(oep_vec, trials_0, losses)
-    aep_stats = _ep_stats_from_vector(aep_vec, PORTFOLIO_EP_RETURN_PERIODS)
-    oep_stats = _ep_stats_from_vector(oep_vec, PORTFOLIO_EP_RETURN_PERIODS)
-    ep_pts = _ep_points_from_oep_aep(oep_stats, aep_stats)
-    del aep_vec, oep_vec
-    return PortfolioEpSlice(
-        key=key,
-        label=label,
-        dimension=dimension,
-        aal=round(float(aep_stats["el"]), 4),
-        sd=round(float(aep_stats["sd"]), 4),
-        max_occ=round(float(oep_stats["max_val"]), 4),
-        max_year=round(float(aep_stats["max_val"]), 4),
-        ep_points=ep_pts,
-    )
+        for p in rows
+    ]
 
 
 def _compute_portfolio_ep_splits(
     port_events: np.ndarray,
     yelt: YeltTable,
 ) -> tuple[list[PortfolioEpPoint], list[PortfolioEpSlice], list[PortfolioEpSlice], list[PortfolioEpSlice]]:
-    """Compute live OEP/AEP/TVaR curves for Total Portfolio plus Region, Peril, and Region-Peril splits.
+    """OEP, AEP, and the region and peril splits, computed in the Rust kernel.
 
-    Streams one group at a time from the single 1D `port_events` vector so peak RAM stays minimal.
+    One call reduces the event stream. Occurrence is the largest event in the trial.
+    Aggregate is the full-year sum. The same `compute_ep_stats` routine supplies VaR and TVaR.
     """
-    num_trials = yelt.num_trials
-    nz_idx = np.flatnonzero(port_events != 0.0)
-    if len(nz_idx) == 0:
-        empty_pts = [
-            PortfolioEpPoint(
-                return_period=rp,
-                probability=round(1.0 / rp, 6),
-                oep=0.0,
-                oep_tvar=0.0,
-                aep=0.0,
-                aep_tvar=0.0,
-            )
-            for rp in PORTFOLIO_EP_RETURN_PERIODS
-        ]
-        return empty_pts, [], [], []
-
-    nz_trials = (yelt.trial_ids[nz_idx] - 1).astype(np.intp, copy=False)
-    nz_rps = yelt.rp_ids[nz_idx]
-    nz_losses = port_events[nz_idx]
-
-    total_slice = _ep_slice_from_event_subset(
-        key="TOTAL",
-        label="Total Portfolio",
-        dimension="TOTAL",
-        trials_0=nz_trials,
-        losses=nz_losses,
-        num_trials=num_trials,
+    raw = json.loads(
+        rle.portfolio_ep_splits(
+            np.ascontiguousarray(port_events, dtype=np.float64),
+            np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32),
+            np.ascontiguousarray(yelt.rp_ids, dtype=np.int32),
+            int(yelt.num_trials),
+            PORTFOLIO_EP_RETURN_PERIODS,
+            list(REGION_PERILS),
+        )
     )
 
-    present_rp_ids = sorted(int(r) for r in np.unique(nz_rps) if 0 <= int(r) < len(REGION_PERILS))
-    region_groups: dict[str, list[int]] = {}
-    peril_groups: dict[str, list[int]] = {}
-    for rp_id in present_rp_ids:
-        rp_key = REGION_PERILS[rp_id]
-        region = rp_key.split("-", 1)[0]
-        peril = rp_key.rsplit("-", 1)[-1]
-        region_groups.setdefault(region, []).append(rp_id)
-        peril_groups.setdefault(peril, []).append(rp_id)
-
-    def _sort_key(s: PortfolioEpSlice) -> tuple[float, float, str]:
-        tvar250 = next((pt.aep_tvar for pt in s.ep_points if abs(pt.return_period - 250.0) < 1e-6), 0.0)
-        return (-abs(tvar250), -abs(s.aal), s.key)
-
-    by_region: list[PortfolioEpSlice] = []
-    for region, ids in region_groups.items():
-        mask = nz_rps == ids[0] if len(ids) == 1 else np.isin(nz_rps, ids)
-        if not np.any(mask):
-            continue
-        by_region.append(
-            _ep_slice_from_event_subset(
-                key=region,
-                label=_REGION_LABELS.get(region, region),
-                dimension="REGION",
-                trials_0=nz_trials[mask],
-                losses=nz_losses[mask],
-                num_trials=num_trials,
+    def _slices(rows: list[dict[str, Any]]) -> list[PortfolioEpSlice]:
+        out: list[PortfolioEpSlice] = []
+        for row in rows:
+            key = str(row["key"])
+            dimension = str(row["dimension"])
+            if dimension == "REGION":
+                label = _REGION_LABELS.get(key, key)
+            elif dimension == "PERIL":
+                label = _PERIL_LABELS.get(key, key)
+            else:
+                label = key
+            out.append(
+                PortfolioEpSlice(
+                    key=key,
+                    label=label,
+                    dimension=dimension,
+                    aal=round(float(row["aal"]), 4),
+                    sd=round(float(row["sd"]), 4),
+                    max_occ=round(float(row["max_occ"]), 4),
+                    max_year=round(float(row["max_year"]), 4),
+                    ep_points=_rounded_ep_points(row["ep_points"]),
+                )
             )
-        )
-    by_region.sort(key=_sort_key)
 
-    by_peril: list[PortfolioEpSlice] = []
-    for peril, ids in peril_groups.items():
-        mask = nz_rps == ids[0] if len(ids) == 1 else np.isin(nz_rps, ids)
-        if not np.any(mask):
-            continue
-        by_peril.append(
-            _ep_slice_from_event_subset(
-                key=peril,
-                label=_PERIL_LABELS.get(peril, peril),
-                dimension="PERIL",
-                trials_0=nz_trials[mask],
-                losses=nz_losses[mask],
-                num_trials=num_trials,
-            )
-        )
-    by_peril.sort(key=_sort_key)
+        def _sort_key(s: PortfolioEpSlice) -> tuple[float, float, str]:
+            tvar250 = next((pt.aep_tvar for pt in s.ep_points if abs(pt.return_period - 250.0) < 1e-6), 0.0)
+            return (-abs(tvar250), -abs(s.aal), s.key)
 
-    by_rp: list[PortfolioEpSlice] = []
-    for rp_id in present_rp_ids:
-        rp_key = REGION_PERILS[rp_id]
-        mask = nz_rps == rp_id
-        if not np.any(mask):
-            continue
-        by_rp.append(
-            _ep_slice_from_event_subset(
-                key=rp_key,
-                label=rp_key,
-                dimension="REGION_PERIL",
-                trials_0=nz_trials[mask],
-                losses=nz_losses[mask],
-                num_trials=num_trials,
-            )
-        )
-    by_rp.sort(key=_sort_key)
+        out.sort(key=_sort_key)
+        return out
 
-    del nz_idx, nz_trials, nz_rps, nz_losses
-    return total_slice.ep_points, by_region, by_peril, by_rp
+    return (
+        _rounded_ep_points(raw["curve"]),
+        _slices(raw["by_region"]),
+        _slices(raw["by_peril"]),
+        _slices(raw["by_region_peril"]),
+    )
 
 
 def evaluate_portfolio_rollup(

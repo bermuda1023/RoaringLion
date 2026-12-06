@@ -20,6 +20,8 @@ vi.mock('../api/client', () => ({
     listRelatedProgrammes: async () => [],
     listProgrammes: () => new Promise(() => []),
     getPortfolioSnapshotInfo: async () => null,
+    getDealAnalytics: () => new Promise(() => ({})),
+    updateContract: async () => ({}),
     evaluateProgramme: async () => ({
       computeMs: 1,
       cacheHits: 0,

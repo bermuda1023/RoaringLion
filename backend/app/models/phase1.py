@@ -300,6 +300,7 @@ class ContractCreate(CamelModel):
     hours_clause: int = 72
     written_line: float = 1.0
     signed_line: float = 1.0
+    estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     limit: float = 25.0
     attachment: float = 50.0
     deposit_premium: float = 4.0
@@ -350,6 +351,7 @@ class ContractUpdate(CamelModel):
     sim_set_id: str | None = None
     written_line: float | None = None
     signed_line: float | None = None
+    estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     deposit_premium: float | None = None
     limit: float | None = None
     attachment: float | None = None
@@ -410,6 +412,7 @@ class ContractFull(CamelModel):
     hours_clause: int = 72
     written_line: float = 1.0
     signed_line: float = 1.0
+    estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     limit: float = 0.0
     attachment: float = 0.0
     deposit_premium: float = 0.0
