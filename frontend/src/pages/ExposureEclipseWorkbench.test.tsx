@@ -1059,6 +1059,9 @@ describe('Exposure Eclipse parity & filter-node deterministic push UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Custom wind field' }));
     expect(screen.getByTestId('ee-wind-field-generator')).toBeTruthy();
+    const stormName = screen.getByLabelText('Synthetic storm name') as HTMLInputElement;
+    expect(stormName.value).toBe('');
+    fireEvent.change(stormName, { target: { value: 'MIAMI CAT 4' } });
     fireEvent.click(screen.getByRole('button', { name: 'Generate Wind Field' }));
     await waitFor(() => {
       expect(windGenCalled).toBe(true);

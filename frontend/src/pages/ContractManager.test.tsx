@@ -4,6 +4,24 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContractManager } from './ContractManager';
 
+function fillBlankNewDeal(attachmentLabel = 'Xs ($M)') {
+  const cedent = screen.getByRole('combobox', { name: 'Cedent / Counterparty' }) as HTMLInputElement;
+  if (!cedent.value) fireEvent.change(cedent, { target: { value: 'Coastal Shield Ins' } });
+  const programme = screen.getByPlaceholderText('Programme Name') as HTMLInputElement;
+  if (!programme.value) fireEvent.change(programme, { target: { value: 'FL Peak Cat XL 2027' } });
+  fireEvent.change(screen.getByLabelText('New deal inception date'), { target: { value: '2027-01-01' } });
+  fireEvent.change(screen.getByLabelText('New deal expiry date'), { target: { value: '2027-12-31' } });
+  const region = screen.getByLabelText('Initial region peril filter') as HTMLSelectElement;
+  if (!region.value) fireEvent.change(region, { target: { value: 'US-FL-WS' } });
+  fireEvent.change(screen.getByLabelText('Layer ID'), { target: { value: 'L1' } });
+  fireEvent.change(screen.getByLabelText('Limit ($M)'), { target: { value: '25' } });
+  fireEvent.change(screen.getByLabelText(attachmentLabel), { target: { value: '90' } });
+  fireEvent.change(screen.getByLabelText('ROL (%)'), { target: { value: '21' } });
+  fireEvent.change(screen.getByLabelText('Brokerage (%)'), { target: { value: '10' } });
+  fireEvent.change(screen.getByLabelText('Written (%)'), { target: { value: '15' } });
+  fireEvent.change(screen.getByLabelText('Signed (%)'), { target: { value: '10' } });
+}
+
 const contractFixture = {
   programmeId: 'prog-farmers-us-27',
   chainId: 'chain-prog-farmers-us',
@@ -271,6 +289,7 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(screen.getByText(/connects directly to the Industry Loss Run/i)).toBeTruthy();
     expect(screen.getByLabelText('ILW trigger type')).toBeTruthy();
 
+    fillBlankNewDeal('Trigger ($B)');
     fireEvent.click(screen.getByRole('button', { name: 'Save Contract' }));
     await waitFor(() => {
       expect(createdPayloads.length).toBe(1);
@@ -294,15 +313,24 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     await screen.findByText('US Wind Occ + Agg Tower');
     fireEvent.click(screen.getByRole('button', { name: '+ New Deal' }));
 
-    const cedent = screen.getByRole('combobox', { name: 'Cedent / Counterparty' });
+    const cedent = screen.getByRole('combobox', { name: 'Cedent / Counterparty' }) as HTMLInputElement;
+    const programme = screen.getByPlaceholderText('Programme Name') as HTMLInputElement;
+    expect(cedent.value).toBe('');
+    expect(programme.value).toBe('');
+    expect((screen.getByLabelText('New deal inception date') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('New deal expiry date') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('Initial region peril filter') as HTMLSelectElement).value).toBe('');
+    expect((screen.getByLabelText('Layer ID') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('Limit ($M)') as HTMLInputElement).value).toBe('');
+    expect((screen.getByRole('button', { name: 'Save Contract' }) as HTMLButtonElement).disabled).toBe(true);
+
     fireEvent.change(cedent, { target: { value: 'farm' } });
     fireEvent.click(screen.getByRole('option', { name: 'Farmers Group' }));
-    expect((cedent as HTMLInputElement).value).toBe('Farmers Group');
-
-    const programme = screen.getByPlaceholderText('Programme Name') as HTMLInputElement;
-    expect(programme.value).toBe('FL Peak Cat XL 2027');
+    expect(cedent.value).toBe('Farmers Group');
+    expect(programme.value).toBe('');
     fireEvent.change(programme, { target: { value: 'Separate Tower' } });
 
+    fillBlankNewDeal();
     fireEvent.click(screen.getByRole('button', { name: 'Save Contract' }));
     await waitFor(() => {
       expect(createdPayloads.length).toBe(1);
@@ -330,6 +358,7 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     });
     expect(screen.queryByRole('option', { name: 'Farmers Group' })).toBeNull();
     fireEvent.change(screen.getByPlaceholderText('Programme Name'), { target: { value: 'New Spelling Tower' } });
+    fillBlankNewDeal();
     fireEvent.click(screen.getByRole('button', { name: 'Save Contract' }));
     await waitFor(() => {
       expect(createdPayloads.length).toBe(1);

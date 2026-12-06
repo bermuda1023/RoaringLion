@@ -125,7 +125,7 @@ export function LiveStormPanel({
   weatherControls?: LiveWeatherControlsState;
 }) {
   const [customOpen, setCustomOpen] = useState(false);
-  const [customName, setCustomName] = useState('MIAMI CAT 4');
+  const [customName, setCustomName] = useState('');
   const [hubIdx, setHubIdx] = useState(0);
   const [peakKt, setPeakKt] = useState(130);
   const [rmaxNm, setRmaxNm] = useState(20);
@@ -521,7 +521,7 @@ export function LiveStormPanel({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
               <label>
                 <div style={{ fontSize: 10, color: '#92400e' }}>Name</div>
-                <input className="ee-input" value={customName} onChange={(e) => setCustomName(e.target.value)} aria-label="Synthetic storm name" style={{ width: '100%', fontSize: 11 }} />
+                <input className="ee-input" value={customName} autoComplete="off" placeholder="Storm name" onChange={(e) => setCustomName(e.target.value)} aria-label="Synthetic storm name" style={{ width: '100%', fontSize: 11 }} />
               </label>
               <label>
                 <div style={{ fontSize: 10, color: '#92400e' }}>Landfall Hub</div>
@@ -550,11 +550,11 @@ export function LiveStormPanel({
               type="button"
               className="ee-btn ee-btn-amber"
               style={{ justifyContent: 'center' }}
-              disabled={generatingCustom}
+              disabled={generatingCustom || !customName.trim()}
               onClick={() => {
                 const hub = WIND_GEN_HUBS[hubIdx] ?? WIND_GEN_HUBS[0];
                 onGenerateCustomStorm({
-                  name: customName.trim() || 'CUSTOM STORM',
+                  name: customName.trim(),
                   landfallLat: hub.lat,
                   landfallLon: hub.lon,
                   headingDeg: hub.heading,

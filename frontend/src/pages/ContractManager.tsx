@@ -8,7 +8,6 @@ import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
 import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
-import { nextLayerCode } from '../utils/nodeLabels';
 import { unlinkedLayersForBind } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -63,28 +62,38 @@ interface NewDealLayer {
   layerCode: string;
   name: string;
   layerType: 'OCC_XL' | 'AGG_XL';
-  limit: number;
-  attachment: number;
-  rolPct: number;
-  brokeragePct: number;
-  writtenPct: number;
-  signedPct: number;
+  limit: number | '';
+  attachment: number | '';
+  rolPct: number | '';
+  brokeragePct: number | '';
+  writtenPct: number | '';
+  signedPct: number | '';
   rarcPct: string;
 }
 
-function nextLayer(prev: NewDealLayer, all: NewDealLayer[]): NewDealLayer {
+function emptyLayer(layerType: NewDealLayer['layerType'] = 'OCC_XL'): NewDealLayer {
   return {
-    layerCode: nextLayerCode(all.map((l) => l.layerCode)),
+    layerCode: '',
     name: '',
-    layerType: prev.layerType,
-    limit: prev.limit,
-    attachment: prev.attachment + prev.limit,
-    rolPct: Number(Math.max(prev.rolPct * 0.65, 1).toFixed(2)),
-    brokeragePct: prev.brokeragePct,
-    writtenPct: prev.writtenPct,
-    signedPct: prev.signedPct,
-    rarcPct: prev.rarcPct,
+    layerType,
+    limit: '',
+    attachment: '',
+    rolPct: '',
+    brokeragePct: '',
+    writtenPct: '',
+    signedPct: '',
+    rarcPct: '',
   };
+}
+
+function draftNum(raw: string): number | '' {
+  if (raw.trim() === '') return '';
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : '';
+}
+
+function numOrNull(value: number | ''): number | null {
+  return value === '' || !Number.isFinite(value) ? null : value;
 }
 
 interface RenewalChainRow {
@@ -197,18 +206,16 @@ export function ContractManager({
   const onExposureSort = (column: string) => setExposureSort((current) => toggleSort(current, column));
   const onManifestSort = (column: string) => setManifestSort((current) => toggleSort(current, column));
   const [showNew, setShowNew] = useState(false);
-  const [cedentName, setCedentName] = useState('Coastal Shield Ins');
-  const [programmeName, setProgrammeName] = useState('FL Peak Cat XL 2027');
+  const [cedentName, setCedentName] = useState('');
+  const [programmeName, setProgrammeName] = useState('');
   const [newDirection, setNewDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO'>('ASSUMED');
   const [newDealBasis, setNewDealBasis] = useState<'UNL' | 'ILW'>('UNL');
   const [newIlwTriggerType, setNewIlwTriggerType] = useState<'BINARY' | 'PRO_RATA' | 'AGGREGATE' | 'SECOND_EVENT'>('BINARY');
-  const [newInceptionDate, setNewInceptionDate] = useState('2027-01-01');
-  const [newExpiryDate, setNewExpiryDate] = useState('2027-12-31');
-  const [newSnapshotDate, setNewSnapshotDate] = useState('2027-01-01');
-  const [newLayers, setNewLayers] = useState<NewDealLayer[]>([
-    { layerCode: 'L1', name: '', layerType: 'OCC_XL', limit: 25, attachment: 90, rolPct: 21, brokeragePct: 10, writtenPct: 15, signedPct: 10, rarcPct: '' },
-  ]);
-  const [regionPeril, setRegionPeril] = useState('US-FL-WS');
+  const [newInceptionDate, setNewInceptionDate] = useState('');
+  const [newExpiryDate, setNewExpiryDate] = useState('');
+  const [newSnapshotDate, setNewSnapshotDate] = useState('');
+  const [newLayers, setNewLayers] = useState<NewDealLayer[]>([emptyLayer()]);
+  const [regionPeril, setRegionPeril] = useState('');
 
   // Nothing is open until a row is clicked. The id is not read from or written to browser storage.
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -216,17 +223,30 @@ export function ContractManager({
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');
-  const [draftInceptionDate, setDraftInceptionDate] = useState<string>('2027-01-01');
-  const [draftExpiryDate, setDraftExpiryDate] = useState<string>('2027-12-31');
-  const [draftSnapshotDate, setDraftSnapshotDate] = useState<string>('2027-01-01');
+  const [draftInceptionDate, setDraftInceptionDate] = useState<string>('');
+  const [draftExpiryDate, setDraftExpiryDate] = useState<string>('');
+  const [draftSnapshotDate, setDraftSnapshotDate] = useState<string>('');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
   // Underwriting notes composer
   const [noteScope, setNoteScope] = useState<'programme' | 'cedent'>('programme');
   const [noteCategory, setNoteCategory] = useState('UNDERWRITING');
-  const [noteAuthor, setNoteAuthor] = useState('Lead Underwriter');
+  const [noteAuthor, setNoteAuthor] = useState('');
   const [noteBody, setNoteBody] = useState('');
   const [modelVendor, setModelVendor] = useState('RMS');
+
+  const resetNewDeal = () => {
+    setCedentName('');
+    setProgrammeName('');
+    setNewDirection('ASSUMED');
+    setNewDealBasis('UNL');
+    setNewIlwTriggerType('BINARY');
+    setNewInceptionDate('');
+    setNewExpiryDate('');
+    setNewSnapshotDate('');
+    setNewLayers([emptyLayer()]);
+    setRegionPeril('');
+  };
 
   const contractsQ = useQuery({
     queryKey: ['contracts'],
@@ -315,10 +335,19 @@ export function ContractManager({
     }
   }, [dossierQ.data?.contract?.programmeId, dossierQ.data?.contract?.version]);
 
+  const layerLimits = newLayers.map((l) => numOrNull(l.limit));
+  const layerPremiums = newLayers.map((l) => {
+    const limit = numOrNull(l.limit);
+    const rol = numOrNull(l.rolPct);
+    return limit != null && rol != null ? (limit * rol) / 100 : null;
+  });
+  const layerAttachments = newLayers.map((l) => numOrNull(l.attachment));
   const newDealTotals = {
-    limit: newLayers.reduce((sum, l) => sum + (l.limit || 0), 0),
-    premium: Number(newLayers.reduce((sum, l) => sum + ((l.limit || 0) * (l.rolPct || 0)) / 100, 0).toFixed(4)),
-    attachment: Math.min(...newLayers.map((l) => l.attachment || 0)),
+    limit: layerLimits.every((v) => v != null) ? layerLimits.reduce((sum, v) => sum + (v ?? 0), 0) : null,
+    premium: layerPremiums.every((v) => v != null)
+      ? Number(layerPremiums.reduce((sum, v) => sum + (v ?? 0), 0).toFixed(4))
+      : null,
+    attachment: layerAttachments.every((v) => v != null) ? Math.min(...layerAttachments.map((v) => v ?? 0)) : null,
   };
   const pctOk = (v: number, max = 100) => Number.isFinite(v) && v >= 0 && v <= max;
   const rarcOk = (raw: string) => {
@@ -329,23 +358,40 @@ export function ContractManager({
   const newLayerCodesNormalized = newLayers.map((l) => l.layerCode.trim().toLowerCase());
   const newLayerCodesUnique =
     newLayerCodesNormalized.every(Boolean) && new Set(newLayerCodesNormalized).size === newLayerCodesNormalized.length;
-  const newDatesValid =
-    Boolean(newInceptionDate) && Boolean(newExpiryDate) && newExpiryDate >= newInceptionDate;
+  const newDatesFilled = Boolean(newInceptionDate) && Boolean(newExpiryDate);
+  const newDateOrderInvalid = newDatesFilled && newExpiryDate < newInceptionDate;
+  const newDatesValid = newDatesFilled && !newDateOrderInvalid;
   const draftDatesValid =
     Boolean(draftInceptionDate) && Boolean(draftExpiryDate) && draftExpiryDate >= draftInceptionDate;
+  const snapshotRequired = newDealBasis === 'UNL' && newDirection === 'EXTERNAL_RETRO';
   const newDealValid =
     newDatesValid &&
+    (!snapshotRequired || Boolean(newSnapshotDate)) &&
+    regionPeril !== '' &&
     newLayerCodesUnique &&
-    newLayers.every(
-      (l) =>
-        l.limit > 0 &&
-        l.attachment >= 0 &&
-        l.rolPct >= 0 &&
-        pctOk(l.brokeragePct, 90) &&
-        pctOk(l.writtenPct) &&
-        pctOk(l.signedPct) &&
-        rarcOk(l.rarcPct),
-    ) &&
+    newLayers.every((l) => {
+      const limit = numOrNull(l.limit);
+      const attachment = numOrNull(l.attachment);
+      const rol = numOrNull(l.rolPct);
+      const brokerage = numOrNull(l.brokeragePct);
+      const written = numOrNull(l.writtenPct);
+      const signed = numOrNull(l.signedPct);
+      return (
+        limit != null &&
+        limit > 0 &&
+        attachment != null &&
+        attachment >= 0 &&
+        rol != null &&
+        rol >= 0 &&
+        brokerage != null &&
+        pctOk(brokerage, 90) &&
+        written != null &&
+        pctOk(written) &&
+        signed != null &&
+        pctOk(signed) &&
+        rarcOk(l.rarcPct)
+      );
+    }) &&
     cedentName.trim() &&
     programmeName.trim();
   const setNewLayer = (i: number, patch: Partial<NewDealLayer>) =>
@@ -356,11 +402,12 @@ export function ContractManager({
       const isIlw = newDealBasis === 'ILW';
       const isHedge = newDirection === 'EXTERNAL_RETRO';
       const rps = regionPeril === 'ALL' ? [] : [regionPeril];
+      const treatyYear = Number(newInceptionDate.slice(0, 4));
       return api.createContract({
         cedentName,
         programmeName,
-        treatyYear: 2027,
-        renewalPeriod: 'MY27',
+        treatyYear,
+        renewalPeriod: `MY${newInceptionDate.slice(2, 4)}`,
         office: 'BDA',
         underwriter: 'Lead Underwriter',
         broker: 'Broker A',
@@ -371,36 +418,44 @@ export function ContractManager({
         instrument: isIlw ? 'INDUSTRY_INDEX' : 'UNL',
         inceptionDate: newInceptionDate,
         expiryDate: newExpiryDate,
-        portfolioSnapshotDate: !isIlw && isHedge ? newSnapshotDate || newInceptionDate || '2027-01-01' : null,
-        limit: newDealTotals.limit,
-        attachment: newDealTotals.attachment,
-        depositPremium: newDealTotals.premium,
-        rol: newDealTotals.limit ? newDealTotals.premium / newDealTotals.limit : 0,
+        portfolioSnapshotDate: !isIlw && isHedge ? newSnapshotDate || null : null,
+        limit: newDealTotals.limit ?? 0,
+        attachment: newDealTotals.attachment ?? 0,
+        depositPremium: newDealTotals.premium ?? 0,
+        rol: newDealTotals.limit ? (newDealTotals.premium ?? 0) / newDealTotals.limit : 0,
         collateralRequired: isHedge
           ? 0
           : Number(
               newLayers
                 .reduce((sum, l) => {
-                  const lim = l.limit || 0;
-                  const prem = (lim * (l.rolPct || 0)) / 100;
-                  const share = Math.max(0, (l.signedPct || 0) / 100);
+                  const lim = numOrNull(l.limit) ?? 0;
+                  const prem = (lim * (numOrNull(l.rolPct) ?? 0)) / 100;
+                  const share = Math.max(0, (numOrNull(l.signedPct) ?? 0) / 100);
                   return sum + Math.max(0, (lim - prem) * share);
                 }, 0)
                 .toFixed(4),
             ),
-        layers: newLayers.map((l) => ({
-          layerCode: l.layerCode.trim() || undefined,
-          name: l.name.trim() || undefined,
-          layerType: isIlw ? 'ILW_OPTION' : l.layerType,
-          limit: l.limit,
-          attachment: l.attachment,
-          depositPremium: Number(((l.limit * l.rolPct) / 100).toFixed(4)),
-          triggerType: isIlw ? newIlwTriggerType : undefined,
-          brokeragePct: l.brokeragePct / 100,
-          writtenLine: l.writtenPct / 100,
-          signedLine: l.signedPct / 100,
-          rarcPct: l.rarcPct.trim() === '' ? undefined : Number(l.rarcPct),
-        })),
+        layers: newLayers.map((l) => {
+          const limit = numOrNull(l.limit) ?? 0;
+          const attachment = numOrNull(l.attachment) ?? 0;
+          const rolPct = numOrNull(l.rolPct) ?? 0;
+          const brokeragePct = numOrNull(l.brokeragePct) ?? 0;
+          const writtenPct = numOrNull(l.writtenPct) ?? 0;
+          const signedPct = numOrNull(l.signedPct) ?? 0;
+          return {
+            layerCode: l.layerCode.trim() || undefined,
+            name: l.name.trim() || undefined,
+            layerType: isIlw ? 'ILW_OPTION' : l.layerType,
+            limit,
+            attachment,
+            depositPremium: Number(((limit * rolPct) / 100).toFixed(4)),
+            triggerType: isIlw ? newIlwTriggerType : undefined,
+            brokeragePct: brokeragePct / 100,
+            writtenLine: writtenPct / 100,
+            signedLine: signedPct / 100,
+            rarcPct: l.rarcPct.trim() === '' ? undefined : Number(l.rarcPct),
+          };
+        }),
         regionPerils: rps,
         perils: rps.length ? [rps[0].split('-').pop() || 'WS'] : ['WS', 'EQ'],
         ilwSpec: isIlw
@@ -408,9 +463,9 @@ export function ContractManager({
               industrySimSetId: 'ind-synth-cat-v1-100k',
               regionPerils: rps.length ? rps : ['ALL'],
               triggerType: newIlwTriggerType,
-              triggerBn: newLayers[0].attachment,
-              limitM: newLayers[0].limit,
-              rol: newLayers[0].rolPct / 100,
+              triggerBn: numOrNull(newLayers[0].attachment) ?? 0,
+              limitM: numOrNull(newLayers[0].limit) ?? 0,
+              rol: (numOrNull(newLayers[0].rolPct) ?? 0) / 100,
               direction: newDirection,
             }
           : null,
@@ -418,6 +473,7 @@ export function ContractManager({
     },
     onSuccess: (created) => {
       setShowNew(false);
+      resetNewDeal();
       setActiveId(created.programmeId);
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['programmes'] });
@@ -557,7 +613,13 @@ export function ContractManager({
                 Clear filters ({activeFilterCount})
               </button>
             )}
-            <button className="btn" onClick={() => setShowNew((v) => !v)}>
+            <button
+              className="btn"
+              onClick={() => {
+                if (!showNew) resetNewDeal();
+                setShowNew((v) => !v);
+              }}
+            >
               {showNew ? 'Cancel' : '+ New Deal'}
             </button>
           </div>
@@ -606,6 +668,7 @@ export function ContractManager({
               value={programmeName}
               onChange={(e) => setProgrammeName(e.target.value)}
               placeholder="Programme Name"
+              autoComplete="off"
               style={{ width: 180 }}
             />
             <select
@@ -625,15 +688,7 @@ export function ContractManager({
             <select
               aria-label="Programme basis"
               value={newDealBasis}
-              onChange={(e) => {
-                const nextBasis = e.target.value as 'UNL' | 'ILW';
-                setNewDealBasis(nextBasis);
-                if (nextBasis === 'ILW') {
-                  setNewLayers((ls) =>
-                    ls.map((l, idx) => (idx === 0 ? { ...l, attachment: 40, limit: 25, rolPct: 16, brokeragePct: 0, writtenPct: 100, signedPct: 100 } : l)),
-                  );
-                }
-              }}
+              onChange={(e) => setNewDealBasis(e.target.value as 'UNL' | 'ILW')}
             >
               <option value="UNL">Treaty (UNL)</option>
               <option value="ILW">ILW (Industry Index)</option>
@@ -668,6 +723,7 @@ export function ContractManager({
               <input
                 type="date"
                 aria-label="New deal inception date"
+                autoComplete="off"
                 value={newInceptionDate}
                 onChange={(e) => setNewInceptionDate(e.target.value)}
                 style={{ width: 132 }}
@@ -678,17 +734,19 @@ export function ContractManager({
               <input
                 type="date"
                 aria-label="New deal expiry date"
+                autoComplete="off"
                 value={newExpiryDate}
                 onChange={(e) => setNewExpiryDate(e.target.value)}
                 style={{ width: 132 }}
               />
             </label>
-            {!newDatesValid && (
+            {newDateOrderInvalid && (
               <span style={{ fontSize: 11, color: 'var(--negative)', alignSelf: 'center' }}>
                 Expiry date must be on or after inception date.
               </span>
             )}
             <select aria-label="Initial region peril filter" value={regionPeril} onChange={(e) => setRegionPeril(e.target.value)}>
+              <option value="">Region peril</option>
               <option value="ALL">All Zones &amp; Perils (Unfiltered)</option>
               <option value="US-FL-WS">US-FL-WS</option>
               <option value="US-TX-WS">US-TX-WS</option>
@@ -708,17 +766,25 @@ export function ContractManager({
               {newDealBasis === 'ILW'
                 ? 'DAG Auto-Wire: connects directly to the Industry Loss Run with all industry perils & regions available on the filter.'
                 : newDirection === 'EXTERNAL_RETRO'
-                  ? `DAG Auto-Wire: connects directly to our own UNL Portfolio Snapshot as of ${newSnapshotDate || '2027-01-01'}.`
+                  ? `DAG Auto-Wire: connects directly to our own UNL Portfolio Snapshot${newSnapshotDate ? ` as of ${newSnapshotDate}` : ''}.`
                   : 'DAG Auto-Wire: connects to standard cedent UNL Loss Source.'}
             </div>
             <div className="layer-rows">
-              {newLayers.map((l, i) => (
+              {newLayers.map((l, i) => {
+                const limit = numOrNull(l.limit);
+                const rol = numOrNull(l.rolPct);
+                const signed = numOrNull(l.signedPct);
+                const written = numOrNull(l.writtenPct);
+                const prem = limit != null && rol != null ? (limit * rol) / 100 : null;
+                const ours = prem != null && signed != null ? (prem * signed) / 100 : null;
+                return (
                 <div className="layer-row" key={i}>
                   <label>
                     Layer ID
                     <input
                       value={l.layerCode}
                       placeholder={`L${i + 1}`}
+                      autoComplete="off"
                       onChange={(e) => setNewLayer(i, { layerCode: e.target.value })}
                       className="mono"
                       style={{ width: 72 }}
@@ -733,6 +799,7 @@ export function ContractManager({
                           ? `${i + 1}${['st', 'nd', 'rd'][i] ?? 'th'} ILW`
                           : `${i + 1}${['st', 'nd', 'rd'][i] ?? 'th'} ${l.layerType === 'AGG_XL' ? 'Agg' : 'Cat'} XL`
                       }
+                      autoComplete="off"
                       onChange={(e) => setNewLayer(i, { name: e.target.value })}
                       style={{ width: 150 }}
                     />
@@ -748,37 +815,37 @@ export function ContractManager({
                   )}
                   <label>
                     Limit ($M)
-                    <input type="number" value={l.limit} onChange={(e) => setNewLayer(i, { limit: Number(e.target.value) })} style={{ width: 72 }} />
+                    <input type="number" value={l.limit} onChange={(e) => setNewLayer(i, { limit: draftNum(e.target.value) })} style={{ width: 72 }} />
                   </label>
                   <label>
                     {newDealBasis === 'ILW' ? 'Trigger ($B)' : 'Xs ($M)'}
-                    <input type="number" value={l.attachment} onChange={(e) => setNewLayer(i, { attachment: Number(e.target.value) })} style={{ width: 72 }} />
+                    <input type="number" value={l.attachment} onChange={(e) => setNewLayer(i, { attachment: draftNum(e.target.value) })} style={{ width: 72 }} />
                   </label>
                   <label>
                     ROL (%)
-                    <input type="number" step="0.5" value={l.rolPct} onChange={(e) => setNewLayer(i, { rolPct: Number(e.target.value) })} style={{ width: 64 }} />
+                    <input type="number" step="0.5" value={l.rolPct} onChange={(e) => setNewLayer(i, { rolPct: draftNum(e.target.value) })} style={{ width: 64 }} />
                   </label>
                   <label>
                     Brokerage (%)
-                    <input type="number" step="0.5" value={l.brokeragePct} onChange={(e) => setNewLayer(i, { brokeragePct: Number(e.target.value) })} style={{ width: 64 }} />
+                    <input type="number" step="0.5" value={l.brokeragePct} onChange={(e) => setNewLayer(i, { brokeragePct: draftNum(e.target.value) })} style={{ width: 64 }} />
                   </label>
                   <label>
                     Written (%)
-                    <input type="number" step="0.5" value={l.writtenPct} onChange={(e) => setNewLayer(i, { writtenPct: Number(e.target.value) })} style={{ width: 64 }} />
+                    <input type="number" step="0.5" value={l.writtenPct} onChange={(e) => setNewLayer(i, { writtenPct: draftNum(e.target.value) })} style={{ width: 64 }} />
                   </label>
                   <label>
                     Signed (%)
-                    <input type="number" step="0.5" value={l.signedPct} onChange={(e) => setNewLayer(i, { signedPct: Number(e.target.value) })} style={{ width: 64 }} />
+                    <input type="number" step="0.5" value={l.signedPct} onChange={(e) => setNewLayer(i, { signedPct: draftNum(e.target.value) })} style={{ width: 64 }} />
                   </label>
                   <label>
                     RARC (%)
                     <input type="number" step="0.1" placeholder="0" value={l.rarcPct} onChange={(e) => setNewLayer(i, { rarcPct: e.target.value })} style={{ width: 64 }} />
                   </label>
                   <span style={{ fontSize: 11, color: 'var(--text-muted)', paddingBottom: 8, minWidth: 120, lineHeight: 1.4 }}>
-                    Prem {fmtMoneyM((l.limit * l.rolPct) / 100, 2)}
+                    Prem {fmtMoneyM(prem, 2)}
                     <br />
-                    Our {fmtMoneyM((l.limit * l.rolPct * l.signedPct) / 10000, 2)}
-                    {l.signedPct > l.writtenPct && <span style={{ color: 'var(--warning, #e0a43a)' }}> · signed &gt; written</span>}
+                    Our {fmtMoneyM(ours, 2)}
+                    {signed != null && written != null && signed > written && <span style={{ color: 'var(--warning, #e0a43a)' }}> · signed &gt; written</span>}
                   </span>
                   <button
                     className="icon-btn"
@@ -791,18 +858,22 @@ export function ContractManager({
                     ×
                   </button>
                 </div>
-              ))}
+                );
+              })}
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button className="btn btn-ghost" onClick={() => setNewLayers((ls) => [...ls, nextLayer(ls[ls.length - 1], ls)])}>
+                <button className="btn btn-ghost" onClick={() => setNewLayers((ls) => [...ls, emptyLayer(ls[ls.length - 1]?.layerType)])}>
                   + Add layer
                 </button>
-                {!newLayerCodesUnique && (
+                {newLayerCodesNormalized.some(Boolean) && !newLayerCodesUnique && (
                   <span style={{ fontSize: 11, color: 'var(--negative)' }}>Each layer needs a unique Layer ID.</span>
                 )}
                 <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                   {newLayers.length} layer{newLayers.length > 1 ? 's' : ''} · {fmtMoneyM(newDealTotals.limit, 1)} limit ·{' '}
                   {fmtMoneyM(newDealTotals.premium, 2)} premium ·{' '}
-                  {newDealTotals.limit ? fmtRatioPct(newDealTotals.premium / newDealTotals.limit, 1) : '—'} ROL
+                  {newDealTotals.limit && newDealTotals.premium != null
+                    ? fmtRatioPct(newDealTotals.premium / newDealTotals.limit, 1)
+                    : '—'}{' '}
+                  ROL
                 </span>
                 <button className="btn" style={{ marginLeft: 'auto' }} onClick={() => createMut.mutate()} disabled={!newDealValid || createMut.isPending}>
                   {createMut.isPending ? 'Saving…' : 'Save Contract'}
@@ -1581,6 +1652,7 @@ export function ContractManager({
                     value={noteAuthor}
                     onChange={(e) => setNoteAuthor(e.target.value)}
                     placeholder="Author"
+                    autoComplete="off"
                     style={{ width: 140 }}
                   />
                 </div>

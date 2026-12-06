@@ -280,9 +280,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [exposureBasis, setExposureBasis] = useState<ExposureTrendBasis>('NONE');
   const [trendRefYear, setTrendRefYear] = useState<number | null>(null);
 
-  const [claimNo, setClaimNo] = useState('CLM-2027-001');
-  const [claimEvent, setClaimEvent] = useState('Hurricane Delta (FL)');
-  const [claimLoss, setClaimLoss] = useState(118);
+  const [claimNo, setClaimNo] = useState('');
+  const [claimEvent, setClaimEvent] = useState('');
+  const [claimLoss, setClaimLoss] = useState<number | ''>('');
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
@@ -293,7 +293,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [eventSort, setEventSort] = useState<TableSort | null>(null);
   const [manualEvents, setManualEvents] = useState<ManualBurnEvent[]>([]);
   const [editorActive, setEditorActive] = useState(false);
-  const [draftYear, setDraftYear] = useState(2022);
+  const [draftYear, setDraftYear] = useState<number | ''>('');
   const [draftName, setDraftName] = useState('');
   const [draftPcs, setDraftPcs] = useState('');
   const [draftRegion, setDraftRegion] = useState('');
@@ -544,6 +544,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     },
   });
 
+  const claimLossReady = claimLoss !== '' && Number.isFinite(claimLoss) && claimLoss >= 0;
   const addClaimMut = useMutation({
     mutationFn: () =>
       postJson('/api/claims', {
@@ -557,6 +558,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         note: 'Initial cedent bordereaux advice',
       }),
     onSuccess: () => {
+      setClaimNo('');
+      setClaimEvent('');
+      setClaimLoss('');
       qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
       qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });
     },
@@ -581,7 +585,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setManualEvents([]);
     setEditorActive(false);
     setFormError(null);
-    setDraftYear(2022);
+    setDraftYear('');
     setDraftName('');
     setDraftPcs('');
     setDraftIndustry('');
@@ -620,6 +624,10 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     const groundUp = Number(draftGroundUp);
     const industry = draftIndustry.trim();
     const industryN = Number(industry);
+    if (draftYear === '' || !Number.isFinite(draftYear) || draftYear < 1900 || draftYear > 2100) {
+      setFormError('Enter a year from 1900 to 2100.');
+      return;
+    }
     if (!name) {
       setFormError('Enter an event name.');
       return;
@@ -1410,7 +1418,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 min={1900}
                 max={2100}
                 value={draftYear}
-                onChange={(e) => setDraftYear(Number(e.target.value))}
+                onChange={(e) => setDraftYear(e.target.value.trim() === '' ? '' : Number(e.target.value))}
                 style={{ width: 72, marginLeft: 4 }}
               />
             </label>
@@ -1733,23 +1741,32 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
           <input
             value={claimNo}
+            autoComplete="off"
             onChange={(e) => setClaimNo(e.target.value)}
             placeholder="Claim No"
             style={{ width: 120 }}
           />
           <input
             value={claimEvent}
+            autoComplete="off"
             onChange={(e) => setClaimEvent(e.target.value)}
             placeholder="Event Name"
             style={{ width: 180 }}
           />
           <input
             type="number"
+            aria-label="Claim ground-up loss"
+            placeholder="Loss ($M)"
             value={claimLoss}
-            onChange={(e) => setClaimLoss(Number(e.target.value))}
+            onChange={(e) => setClaimLoss(e.target.value.trim() === '' ? '' : Number(e.target.value))}
             style={{ width: 90 }}
           />
-          <button type="button" className="btn btn-ghost" onClick={() => addClaimMut.mutate()}>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!claimNo.trim() || !claimEvent.trim() || !claimLossReady || addClaimMut.isPending}
+            onClick={() => addClaimMut.mutate()}
+          >
             + Log Claim Advice
           </button>
         </div>
