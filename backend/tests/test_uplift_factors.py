@@ -56,6 +56,13 @@ def test_three_factors_multiply_into_the_applied_uplift():
     assert changed[0] != pytest.approx(applied[0])
 
 
+def test_match_none_keeps_no_pairs_and_blank_params_stay_unfiltered():
+    japan = {"JP-TY-WS", "JP-KANTO-EQ"}
+    assert _allowed_rp_keys_for_filter({"matchNone": True}, japan) == set()
+    assert _allowed_rp_keys_for_filter({"matchNone": True}) == set()
+    assert _allowed_rp_keys_for_filter({}, japan) is None
+
+
 def test_filter_keeps_only_pairs_the_loss_source_lists():
     japan = {"JP-TY-WS", "JP-KANTO-EQ"}
     assert _allowed_rp_keys_for_filter({"perils": ["EQ"]}, japan) == {"JP-KANTO-EQ"}
@@ -146,6 +153,12 @@ def test_uplift_and_filter_reject_pairs_the_loss_source_does_not_have():
     absent = client.put(f"/api/programmes/{pid}/graph", json=graph)
     assert absent.status_code == 422
     assert "US-CA-EQ" in absent.json()["detail"]
+
+    filt["params"] = {"zones": [], "perils": [], "regionPerils": [], "matchNone": True}
+    blocked = client.put(f"/api/programmes/{pid}/graph", json=graph)
+    assert blocked.status_code == 200, blocked.text
+    saved_filter = next(node for node in blocked.json()["graph"]["nodes"] if node["nodeType"] == "REGION_PERIL_FILTER")
+    assert saved_filter["params"]["matchNone"] is True
 
 
 def test_three_factor_columns_save_separately_and_set_the_applied_factor():

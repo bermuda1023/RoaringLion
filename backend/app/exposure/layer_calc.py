@@ -175,6 +175,8 @@ def _filter_node_matches(
     zones = [str(z).strip().upper() for z in (params.get("zones") or params.get("regions") or []) if str(z).strip()]
     perils = [normalize_peril_code(str(p)) or str(p).strip().upper() for p in (params.get("perils") or []) if str(p).strip()]
 
+    if params.get("matchNone") is True and not explicit and not zones and not perils:
+        return False, "NONE"
     if ("ALL" in explicit and not zones and not perils) or (not explicit and not zones and not perils):
         return True, "ALL"
 
