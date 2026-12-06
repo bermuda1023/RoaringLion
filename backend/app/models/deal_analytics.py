@@ -31,15 +31,32 @@ class NodeEp(CamelModel):
     line: EpPack
 
 
+class RetroCoverRow(CamelModel):
+    """One open retro layer, and the expected recovery this deal adds to it."""
+
+    layer_id: str
+    layer_name: str
+    programme_name: str
+    cost_per_el: float | None = None
+    added_el_full: float
+    added_el_line: float
+    cost_full: float | None = None
+    cost_line: float | None = None
+
+
 class LayerDragRow(CamelModel):
+    """This deal's layer against the upcoming retro purchase."""
+
     layer_id: str
     layer_name: str
     profit_full: float
     profit_line: float
-    in_force_retro_full: float
-    in_force_retro_line: float
-    retro_exceeds_profit_full: bool
-    retro_exceeds_profit_line: bool
+    added_el_full: float
+    added_el_line: float
+    retro_cost_full: float | None = None
+    retro_cost_line: float | None = None
+    accretive_full: bool | None = None
+    accretive_line: bool | None = None
 
 
 class MarginalCase(CamelModel):
@@ -52,17 +69,19 @@ class MarginalCase(CamelModel):
     hedge_premium: float
     gross_premium_with: float
     net_premium_with: float
-    extra_retro_premium: float
-    extra_retro_is_drag: bool
-    in_force_retro_share: float
-    in_force_retro_exceeds_profit: bool
     ep_deltas: list[EpDeltaPoint]
     with_book: EpPack
     without_book: EpPack
 
 
 class HorizonMarginal(CamelModel):
-    retro_pool: float
+    outwards_cost_full: float | None = None
+    outwards_cost_line: float | None = None
+    added_el_full: float = 0.0
+    added_el_line: float = 0.0
+    accretive_full: bool | None = None
+    accretive_line: bool | None = None
+    covers: list[RetroCoverRow] = []
     layers: list[LayerDragRow]
     gross_full: MarginalCase
     gross_line: MarginalCase

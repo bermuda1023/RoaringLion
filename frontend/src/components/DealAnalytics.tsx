@@ -23,6 +23,12 @@ function metricFor(basis: TailBasis): EpMetricKey {
   return basis === 'OEP' ? 'oep' : 'aep';
 }
 
+function accretionWord(coverCount: number, accretive: boolean | null): string {
+  if (coverCount === 0) return 'No open retro';
+  if (accretive == null) return 'No price';
+  return accretive ? 'Accretive' : 'Not accretive';
+}
+
 function caseOf(horizon: HorizonMarginal, netting: Netting, share: ShareBasis): MarginalCase {
   if (netting === 'net' && share === 'line') return horizon.netLine;
   if (netting === 'net') return horizon.netFull;
@@ -41,7 +47,7 @@ function packOf(node: NodeEp | undefined, programme: EpPack, share: ShareBasis):
   return {
     pack: programme,
     label: 'Programme',
-    note: 'Sum of the layers on this programme. A loss source on its own is the rolled-up stream; a filter is what leaves that filter.',
+    note: 'Layers this programme rolls into the book. A loss source on its own is the rolled-up stream; a filter is what leaves that filter.',
   };
 }
 
@@ -211,13 +217,16 @@ export function DealAnalytics({
               </div>
             </div>
             <div className="kpi" data-testid="deal-retro-drag">
-              <div className="kpi-label">Extra retro vs profit</div>
-              <div className="kpi-val">{shown.marginal.extraRetroIsDrag ? 'Drag' : 'No extra drag'}</div>
+              <div className="kpi-label">Outwards retro vs profit</div>
+              <div className="kpi-val">
+                {accretionWord(shown.book.covers.length, share === 'full' ? shown.book.accretiveFull : shown.book.accretiveLine)}
+              </div>
               <div className="kpi-sub">
-                Extra premium {fmtMoneyM(shown.marginal.extraRetroPremium, 2)}
+                Profit {fmtMoneyM(share === 'line' ? shown.active.programmeLine.expectedProfit : shown.active.programmeFull.expectedProfit, 2)}
                 {' · '}
-                in-force allocation {fmtMoneyM(shown.marginal.inForceRetroShare, 2)}
-                {shown.marginal.inForceRetroExceedsProfit ? ' exceeds profit' : ''}
+                retro cost {fmtMoneyM(share === 'full' ? shown.book.outwardsCostFull : shown.book.outwardsCostLine, 2)}
+                {' · '}
+                added EL {fmtMoneyM(share === 'full' ? shown.book.addedElFull : shown.book.addedElLine, 2)}
               </div>
             </div>
             <div className="kpi">
@@ -292,23 +301,57 @@ export function DealAnalytics({
           </div>
 
           <div style={{ fontWeight: 600, fontSize: 12, margin: '14px 0 6px' }}>
-            In-force retro allocation by layer
+            Upcoming retro purchase
           </div>
           <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 0 }}>
-            The programme’s 1-in-250 aggregate tail, as a share of the book with this deal, times retro premium already
-            bought on overlapping perils. Split across layers by each layer’s 1-in-250 aggregate tail. That premium was
-            already bought. It is not a new cover the deal forces.
+            Open occurrence and aggregate retro, priced at the premium already on each layer per dollar of its expected
+            loss. Cost is the recovery this deal adds, times that rate. Accretive means expected profit is greater than
+            that cost. A layer with no rate shows the added loss and a blank cost.
           </p>
           <div className="table-wrap">
+            <table className="dense-table" data-testid="deal-retro-covers">
+              <thead>
+                <tr>
+                  <th>Retro layer</th>
+                  <th className="num">Cost per EL</th>
+                  <th className="num">Added EL 100%</th>
+                  <th className="num">Added EL at line</th>
+                  <th className="num">Cost 100%</th>
+                  <th className="num">Cost at line</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.book.covers.map((row) => (
+                  <tr key={`${row.programmeName}-${row.layerId}`}>
+                    <td>{row.programmeName} · {row.layerName}</td>
+                    <td className="num">{row.costPerEl == null ? '—' : fmtNum(row.costPerEl, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.addedElFull, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.addedElLine, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.costFull, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.costLine, 2)}</td>
+                  </tr>
+                ))}
+                {shown.book.covers.length === 0 && (
+                  <tr>
+                    <td colSpan={6} style={{ color: 'var(--text-muted)' }}>No open retro layer on this book.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <div className="table-wrap" style={{ marginTop: 8 }}>
             <table className="dense-table" data-testid="deal-drag-table">
               <thead>
                 <tr>
                   <th>Layer</th>
                   <th className="num">Profit 100%</th>
                   <th className="num">Profit at line</th>
-                  <th className="num">Retro 100%</th>
-                  <th className="num">Retro at line</th>
-                  <th>Drag</th>
+                  <th className="num">Added EL 100%</th>
+                  <th className="num">Added EL at line</th>
+                  <th className="num">Cost 100%</th>
+                  <th className="num">Cost at line</th>
+                  <th>100%</th>
+                  <th>Line</th>
                 </tr>
               </thead>
               <tbody>
@@ -317,22 +360,17 @@ export function DealAnalytics({
                     <td>{row.layerName}</td>
                     <td className="num">{fmtMoneyM(row.profitFull, 2)}</td>
                     <td className="num">{fmtMoneyM(row.profitLine, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.inForceRetroFull, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.inForceRetroLine, 2)}</td>
-                    <td>
-                      {share === 'full'
-                        ? row.retroExceedsProfitFull
-                          ? 'Exceeds 100% profit'
-                          : 'Within 100% profit'
-                        : row.retroExceedsProfitLine
-                          ? 'Exceeds line profit'
-                          : 'Within line profit'}
-                    </td>
+                    <td className="num">{fmtMoneyM(row.addedElFull, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.addedElLine, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.retroCostFull, 2)}</td>
+                    <td className="num">{fmtMoneyM(row.retroCostLine, 2)}</td>
+                    <td>{accretionWord(shown.book.covers.length, row.accretiveFull)}</td>
+                    <td>{accretionWord(shown.book.covers.length, row.accretiveLine)}</td>
                   </tr>
                 ))}
                 {shown.book.layers.length === 0 && (
                   <tr>
-                    <td colSpan={6} style={{ color: 'var(--text-muted)' }}>No layers on this programme.</td>
+                    <td colSpan={9} style={{ color: 'var(--text-muted)' }}>No layers roll into the book from this programme.</td>
                   </tr>
                 )}
               </tbody>
