@@ -215,6 +215,10 @@ def _allowed_rp_keys_for_filter(
     zones = [z for z in (params.get("zones") or []) if z]
     perils = [p for p in (params.get("perils") or []) if p]
 
+    # matchNone is an explicit empty selection. Blank params still pass every pair.
+    if params.get("matchNone") is True and not explicit and not zones and not perils:
+        return set()
+
     if "ALL" in explicit and not zones and not perils:
         return None
     if not explicit and not zones and not perils:

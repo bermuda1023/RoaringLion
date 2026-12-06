@@ -127,6 +127,8 @@ export interface FilterSelection {
   zones: string[];
   perils: string[];
   regionPerils: string[];
+  /** Set when Remove dropped every pair. Empty lists alone still mean unfiltered. */
+  matchNone?: boolean;
 }
 
 function pairKey(region: string, peril: string): string {
@@ -163,10 +165,16 @@ export function offeredFilterChoices(choices: FilterChoiceSet, selected: FilterS
   };
 }
 
+/** A selection with no zone, peril, or pair. Without matchNone this would pass every loss. */
+function matchNothing(): FilterSelection {
+  return { zones: [], perils: [], regionPerils: [], matchNone: true };
+}
+
 /**
  * Drop selections that are not on the loss source.
  * A zone and a peril selected together become the exact pairs that exist.
  * Leaving the zones selected with no perils would keep every peril in those zones.
+ * If none of those pairs exist, the result matches nothing. It does not become unfiltered.
  */
 export function filterSelectionAfterRemove(choices: FilterChoiceSet, selected: FilterSelection): FilterSelection {
   const pairSet = new Set(choices.regionPerils);
@@ -181,8 +189,10 @@ export function filterSelectionAfterRemove(choices: FilterChoiceSet, selected: F
         if (pairSet.has(pair)) kept.add(pair);
       }
     }
+    if (kept.size === 0) return matchNothing();
     return { zones: [], perils: [], regionPerils: [...kept].sort() };
   }
+  if (zones.length === 0 && perils.length === 0 && regionPerils.length === 0) return matchNothing();
   return { zones, perils, regionPerils };
 }
 

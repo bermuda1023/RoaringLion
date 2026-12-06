@@ -126,7 +126,11 @@ def node_terms(node_type: str, params: dict) -> str | None:
     if t == "REGION_PERIL_FILTER":
         zones, perils, rps = _list(p.get("zones")), _list(p.get("perils")), _list(p.get("regionPerils"))
         parts = [x for x in ("/".join(zones), "/".join(perils), ", ".join(rps)) if x]
-        return " · ".join(parts) if parts else "All zones & perils"
+        if parts:
+            return " · ".join(parts)
+        if p.get("matchNone") is True:
+            return "Matches nothing"
+        return "All zones & perils"
     if t == "EVENT_ORDER_FILTER":
         lo = _num(p.get("minOrder"))
         if lo is None:

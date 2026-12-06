@@ -23,6 +23,7 @@ def test_terms_per_node_type():
     ) == "2 layers · 50m xs 30m"
     assert node_terms("REGION_PERIL_FILTER", {"zones": ["US-FL", "US-TX"], "perils": ["WS"]}) == "US-FL/US-TX · WS"
     assert node_terms("REGION_PERIL_FILTER", {}) == "All zones & perils"
+    assert node_terms("REGION_PERIL_FILTER", {"matchNone": True}) == "Matches nothing"
     assert node_terms("EVENT_ORDER_FILTER", {"minOrder": 2}) == "2nd+ events"
     assert node_terms("EVENT_ORDER_FILTER", {"minOrder": 2, "maxOrder": 3}) == "2nd–3rd events"
     assert node_terms("DATE_WINDOW_FILTER", {"startDay": 152, "endDay": 334}) == "Day 152–334"
