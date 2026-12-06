@@ -114,3 +114,19 @@ The Portfolio Optimizer chooses its deals by status:
 1. Never silently mix currencies. Every monetary field carries `currency`.
 2. Every calculated response carries `manifestId` and `breadcrumb[]` linking back to input entity IDs, versions, content hashes, and assumptions.
 3. Deterministic and stochastic runs call the exact same financial-terms code in `engine/` (verified by parity tests).
+
+## 9. As-If Burn Events
+
+`POST /api/burn-cost/evaluate` still returns the yearly burn (`yearlyRows`: year, event count, exposure factor, raw ground-up, trended ground-up, ceded, burn rate). It also returns `eventRows` and `hasPriorYearBurn`.
+
+Each `eventRows` item is one event: `eventName`, `pcsId` (null when unmapped), `pcsStatus` (`KNOWN` | `ESTIMATED` | `UNMAPPED`), `region`, `peril`, `regionPerilKey`, `industryLossM` (null when blank), `exposureFactor`, `rawGroundUp`, `trendedGroundUp`, `priorYearRawGroundUp` (null when unmatched), `structureIncluded`, and `cededLoss`.
+
+`region` and `peril` are the codes a structuring `REGION_PERIL_FILTER` already uses (`US-FL` + `WS` → `US-FL-WS`). The trended ground-up is pushed through the programme's layers. A filter that does not allow that key excludes the loss from those layers. An unknown pair is HTTP 422.
+
+`events` on the request is the manual list. Each item may omit `pcsId` and `industryLossM`. A typed PCS id is stored as `KNOWN` even when the industry catalogue does not contain it. A typed industry loss, including blank, is stored as sent. When `pcsId` is omitted, an estimated id is stored only if `match_industry_pcs` finds exactly one catalogue row with the same normalized event name and year. Otherwise `pcsStatus` is `UNMAPPED` and `pcsId` is null. The burn path does not invent a PCS id and does not call the submission matcher.
+
+The industry catalogue is the `industry_pcs_events` table. It ships empty. A later download of PCS events and industry losses is loaded through `replace_industry_pcs_catalogue` in `backend/app/services/industry_pcs.py`. The burn path only reads it.
+
+Manual events are saved on the programme (`as_if_burn_events`). On a renewal, last year's raw ground-up is matched to this year's event by PCS id when both sides have one, otherwise by normalized event name and event year. `hasPriorYearBurn` is false when the prior programme has no saved burn, and the workbench hides the last-year column.
+
+Sending `events` replaces that programme's saved burn. Omitting `events` keeps the benchmark or `customOwnHistory` path and does not change the saved burn.

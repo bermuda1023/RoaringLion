@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from pydantic import Field, model_validator
 
-from app.engine.slice_runner import evaluate_deterministic_run
+from app.engine.slice_runner import evaluate_deterministic_run, region_peril_reaches_layer
+from app.engine.sim_generator import RP_TO_ID
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, DeterministicLossRow, DeterministicRunRequest, ProgrammeDeal, RunManifest
 from app.models.enums import LossSourceType, ViewOfRisk
@@ -78,6 +79,44 @@ class HistoricalLossInput(CamelModel):
     ldf: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)  # Loss development factor (IBNR/development)
 
 
+PcsStatus = Literal["KNOWN", "ESTIMATED", "UNMAPPED"]
+
+
+class AsIfBurnEventInput(CamelModel):
+    """One manually entered as-if event. PCS id and industry loss may be omitted."""
+
+    year: int = Field(ge=1900, le=2100)
+    event_name: str = Field(min_length=1, max_length=180)
+    region: str = Field(min_length=1, max_length=40)
+    peril: str = Field(min_length=1, max_length=8)
+    ground_up_loss: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    pcs_id: str | None = Field(default=None, max_length=40)
+    industry_loss_m: float | None = Field(default=None, ge=0, le=10_000_000, allow_inf_nan=False)
+    occurrence_datetime: str | None = Field(default=None, max_length=40)
+    ldf: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
+
+
+class AsIfBurnEventsResponse(CamelModel):
+    programme_id: str
+    events: list[StoredAsIfEvent] = Field(default_factory=list)
+
+
+class StoredAsIfEvent(CamelModel):
+    """Resolved as-if event stored on a programme and replayed on the next burn."""
+
+    year: int
+    event_name: str
+    occurrence_datetime: str
+    region: str
+    peril: str
+    region_peril_key: str
+    ground_up_loss: float
+    ldf: float = 1.0
+    pcs_id: str | None = None
+    pcs_status: PcsStatus = "UNMAPPED"
+    industry_loss_m: float | None = None
+
+
 class YearlyExposureFactorInput(CamelModel):
     year: int = Field(ge=1900, le=2100)
     policy_count: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -100,6 +139,7 @@ class BurnCostRequest(CamelModel):
     credibility_weight_burn: float = Field(default=0.30, ge=0, le=1, allow_inf_nan=False)  # Weight on burn vs modelled EL
     modelled_el: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     custom_own_history: list[HistoricalLossInput] | None = None
+    events: list[AsIfBurnEventInput] | None = Field(default=None, max_length=500)
     yearly_exposure_factors: list[YearlyExposureFactorInput] | None = None
     exposure_trend_basis: ExposureTrendBasis = "NONE"
     trend_reference_year: int | None = Field(default=None, ge=1900, le=2100)
@@ -120,6 +160,161 @@ class YearlyBurnRow(CamelModel):
     rip_due: float
     burning_cost_rate_pct: float
     exposure_factor: float = 1.0
+
+
+class BurnEventRow(CamelModel):
+    year: int
+    event_name: str
+    pcs_id: str | None = None
+    pcs_status: PcsStatus = "UNMAPPED"
+    region: str
+    peril: str
+    region_peril_key: str
+    industry_loss_m: float | None = None
+    exposure_factor: float = 1.0
+    raw_ground_up: float
+    trended_ground_up: float
+    prior_year_raw_ground_up: float | None = None
+    structure_included: bool = True
+    ceded_loss: float = 0.0
+
+
+def canonical_region_peril(region: str, peril: str) -> str:
+    """Compose a structuring-filter region-peril key. Unknown pairs are rejected."""
+    key = f"{region.strip().upper()}-{peril.strip().upper()}"
+    if key not in RP_TO_ID:
+        raise ValueError(
+            f"Unknown region/peril '{key}'. Use a region and peril the structuring filter already offers."
+        )
+    return key
+
+
+def _split_region_peril(key: str) -> tuple[str, str]:
+    text = (key or "").strip()
+    if "-" not in text:
+        return text, ""
+    region, peril = text.rsplit("-", 1)
+    return region, peril
+
+
+def _default_occurrence(year: int, index: int) -> str:
+    """Space default dates by 10 days so distinct events stay outside a 72-hour clause."""
+    base = datetime(year, 1, 15) + timedelta(days=index * 10)
+    return base.strftime("%Y-%m-%dT12:00:00Z")
+
+
+def resolve_pcs_fields(
+    typed_pcs_id: str | None,
+    event_name: str,
+    year: int,
+    *,
+    catalogue_empty: bool,
+) -> tuple[str | None, PcsStatus]:
+    """A typed PCS id is known. An omitted id is estimated only from one catalogue hit.
+
+    An empty catalogue, or no single deterministic name-and-year hit, stays unmapped.
+    This never invents a PCS id.
+    """
+    typed = (typed_pcs_id or "").strip()
+    if typed:
+        if len(typed) > 40:
+            raise ValueError("PCS id must be 40 characters or fewer")
+        return typed, "KNOWN"
+    if catalogue_empty:
+        return None, "UNMAPPED"
+    from app.services.industry_pcs import match_industry_pcs
+
+    hit = match_industry_pcs(event_name, year)
+    if hit is None or not hit.pcs_id.strip():
+        return None, "UNMAPPED"
+    return hit.pcs_id, "ESTIMATED"
+
+
+def resolve_as_if_events(events: list[AsIfBurnEventInput]) -> list[StoredAsIfEvent]:
+    """Validate region/peril codes and resolve PCS ids before the burn runs."""
+    from app.services.industry_pcs import industry_pcs_count
+
+    catalogue_empty = industry_pcs_count() == 0
+    resolved: list[StoredAsIfEvent] = []
+    for index, ev in enumerate(events):
+        key = canonical_region_peril(ev.region, ev.peril)
+        region, peril = _split_region_peril(key)
+        pcs_id, pcs_status = resolve_pcs_fields(
+            ev.pcs_id,
+            ev.event_name,
+            ev.year,
+            catalogue_empty=catalogue_empty,
+        )
+        when = (ev.occurrence_datetime or "").strip() or _default_occurrence(ev.year, index)
+        resolved.append(
+            StoredAsIfEvent(
+                year=ev.year,
+                event_name=ev.event_name.strip(),
+                occurrence_datetime=when,
+                region=region,
+                peril=peril,
+                region_peril_key=key,
+                ground_up_loss=ev.ground_up_loss,
+                ldf=ev.ldf,
+                pcs_id=pcs_id,
+                pcs_status=pcs_status,
+                industry_loss_m=ev.industry_loss_m,
+            )
+        )
+    return resolved
+
+
+def align_prior_year_raw(
+    current: Sequence[dict[str, Any]],
+    prior: Sequence[StoredAsIfEvent],
+) -> list[float | None]:
+    """Match last year's event to this year's.
+
+    When both sides have a PCS id, match on that id only. Otherwise match on
+    normalized event name and event year. Each prior event is used at most once.
+    An ambiguous match stays blank rather than guessing.
+    """
+    from app.services.industry_pcs import normalize_event_name, normalize_pcs_id
+
+    used: set[int] = set()
+    aligned: list[float | None] = [None] * len(current)
+
+    def _pcs(raw: str | None) -> str:
+        return normalize_pcs_id(raw)
+
+    def _name(raw: str) -> str:
+        return normalize_event_name(raw)
+
+    for index, ev in enumerate(current):
+        current_pcs = _pcs(ev.get("pcsId"))
+        if not current_pcs:
+            continue
+        hits = [j for j, prev in enumerate(prior) if j not in used and _pcs(prev.pcs_id) == current_pcs]
+        if len(hits) != 1:
+            continue
+        aligned[index] = prior[hits[0]].ground_up_loss
+        used.add(hits[0])
+
+    for index, ev in enumerate(current):
+        if aligned[index] is not None:
+            continue
+        current_pcs = _pcs(ev.get("pcsId"))
+        name = _name(str(ev.get("eventName") or ""))
+        if not name:
+            continue
+        hits: list[int] = []
+        for j, prev in enumerate(prior):
+            if j in used or prev.year != ev.get("year") or _name(prev.event_name) != name:
+                continue
+            prior_pcs = _pcs(prev.pcs_id)
+            if current_pcs and prior_pcs:
+                continue
+            hits.append(j)
+        if len(hits) != 1:
+            continue
+        aligned[index] = prior[hits[0]].ground_up_loss
+        used.add(hits[0])
+    return aligned
 
 
 def compute_yearly_exposure_multipliers(
@@ -211,7 +406,31 @@ class BurnCostResponse(CamelModel):
     credibility_blended_el_m: float | None = None
     recommended_technical_rol_pct: float | None = None
     yearly_rows: list[YearlyBurnRow]
+    event_rows: list[BurnEventRow] = Field(default_factory=list)
+    has_prior_year_burn: bool = False
     manifest: RunManifest
+
+
+def _annotate_identity(
+    event: dict[str, Any],
+    *,
+    typed_pcs_id: str | None,
+    industry_loss_m: float | None,
+    catalogue_empty: bool,
+) -> dict[str, Any]:
+    region, peril = _split_region_peril(str(event.get("regionPerilKey") or ""))
+    pcs_id, pcs_status = resolve_pcs_fields(
+        typed_pcs_id,
+        str(event.get("eventName") or ""),
+        int(event["year"]),
+        catalogue_empty=catalogue_empty,
+    )
+    event["region"] = region
+    event["peril"] = peril
+    event["pcsId"] = pcs_id
+    event["pcsStatus"] = pcs_status
+    event["industryLossM"] = industry_loss_m
+    return event
 
 
 def evaluate_burning_cost(
@@ -219,17 +438,51 @@ def evaluate_burning_cost(
     programme: ProgrammeDeal,
     lineage: LineageRegistry,
     modelled_el_override: float | None = None,
+    *,
+    resolved_events: list[StoredAsIfEvent] | None = None,
+    prior_events: list[StoredAsIfEvent] | None = None,
 ) -> BurnCostResponse:
-    """Run historical events (or programme's own history) year-by-year through current terms with trend/on-level/LDF."""
+    """Run historical events (or programme's own history) year-by-year through current terms with trend/on-level/LDF.
+
+    ``events`` on the request, or ``resolved_events``, replace the benchmark catalogue
+    for this run. Pricing formulas are unchanged: the same trend multiplier and the
+    same deterministic layer pass produce ceded loss. A region/peril filter includes
+    or excludes each event by the structuring-filter key.
+    """
     target_year = programme.treaty_year
     exposure_multipliers = compute_yearly_exposure_multipliers(
         req.yearly_exposure_factors,
         req.exposure_trend_basis,
         reference_year=req.trend_reference_year,
     )
-    if req.custom_own_history is not None:
+    from app.services.industry_pcs import industry_pcs_count
+
+    catalogue_empty = industry_pcs_count() == 0
+    manual = resolved_events if resolved_events is not None else (
+        resolve_as_if_events(req.events) if req.events is not None else None
+    )
+    if manual is not None:
         source_events = [
             {
+                "year": h.year,
+                "eventId": f"ASIF-{i}",
+                "eventName": h.event_name,
+                "date": h.occurrence_datetime,
+                "regionPerilKey": h.region_peril_key,
+                "region": h.region,
+                "peril": h.peril,
+                "groundUpLoss": h.ground_up_loss,
+                "ldf": h.ldf,
+                "pcsId": h.pcs_id,
+                "pcsStatus": h.pcs_status,
+                "industryLossM": h.industry_loss_m,
+            }
+            for i, h in enumerate(manual)
+        ]
+    elif req.custom_own_history is not None:
+        source_events = []
+        for i, h in enumerate(req.custom_own_history):
+            row = {
                 "year": h.year,
                 "eventId": f"OWN-{h.year}-{i}",
                 "eventName": h.event_name,
@@ -238,14 +491,25 @@ def evaluate_burning_cost(
                 "groundUpLoss": h.override_loss if h.override_loss is not None else h.ground_up_loss,
                 "ldf": h.ldf,
             }
-            for i, h in enumerate(req.custom_own_history)
-        ]
+            source_events.append(
+                _annotate_identity(row, typed_pcs_id=None, industry_loss_m=None, catalogue_empty=catalogue_empty)
+            )
     else:
-        source_events = [
-            {**ev, "ldf": 1.0}
-            for ev in HISTORICAL_BENCHMARK_EVENTS
-            if req.start_year <= ev["year"] <= req.end_year
-        ]
+        source_events = []
+        for ev in HISTORICAL_BENCHMARK_EVENTS:
+            if req.start_year <= ev["year"] <= req.end_year:
+                row = {**ev, "ldf": 1.0}
+                source_events.append(
+                    _annotate_identity(row, typed_pcs_id=None, industry_loss_m=None, catalogue_empty=catalogue_empty)
+                )
+
+    has_prior = bool(prior_events)
+    if has_prior and prior_events is not None:
+        # Match only events inside the burn window. A row outside the window is
+        # not shown and must not consume the one prior event a visible row needs.
+        in_window = [ev for ev in source_events if req.start_year <= ev["year"] <= req.end_year]
+        for ev, prior_raw in zip(in_window, align_prior_year_raw(in_window, prior_events), strict=True):
+            ev["priorRaw"] = prior_raw
 
     by_year: dict[int, list[dict[str, Any]]] = {y: [] for y in range(req.start_year, req.end_year + 1)}
     for ev in source_events:
@@ -253,6 +517,7 @@ def evaluate_burning_cost(
             by_year[ev["year"]].append(ev)
 
     yearly_rows: list[YearlyBurnRow] = []
+    event_rows: list[BurnEventRow] = []
     ceded_list: list[float] = []
 
     for yr in range(req.start_year, req.end_year + 1):
@@ -305,6 +570,30 @@ def evaluate_burning_cost(
             LineageRegistry(persist=False),
         )
         trended_gu = sum(r.ground_up_loss for r in grouped)
+        ceded_by_id: dict[str, float] = {}
+        for layer in res.layer_statements:
+            for step in layer.steps:
+                ceded_by_id[step.loss_id] = ceded_by_id.get(step.loss_id, 0.0) + step.ceded_loss
+        for e in evs:
+            trended_one = round(e["groundUpLoss"] * trend_mult * e["ldf"], 4)
+            event_rows.append(
+                BurnEventRow(
+                    year=yr,
+                    event_name=e["eventName"],
+                    pcs_id=e.get("pcsId"),
+                    pcs_status=e.get("pcsStatus") or "UNMAPPED",
+                    region=e.get("region") or "",
+                    peril=e.get("peril") or "",
+                    region_peril_key=e["regionPerilKey"],
+                    industry_loss_m=e.get("industryLossM"),
+                    exposure_factor=round(exp_mult, 4),
+                    raw_ground_up=round(e["groundUpLoss"], 4),
+                    trended_ground_up=trended_one,
+                    prior_year_raw_ground_up=e.get("priorRaw") if has_prior else None,
+                    structure_included=region_peril_reaches_layer(programme, e["regionPerilKey"]),
+                    ceded_loss=round(ceded_by_id.get(e["eventId"], 0.0), 4),
+                )
+            )
         bc_rate = (res.total_ceded / programme.limit) * 100.0 if programme.limit > 0 else 0.0
         yearly_rows.append(
             YearlyBurnRow(
@@ -359,5 +648,7 @@ def evaluate_burning_cost(
         credibility_blended_el_m=round(blended, 4) if blended is not None else None,
         recommended_technical_rol_pct=round(rec_rol, 3) if rec_rol is not None else None,
         yearly_rows=yearly_rows,
+        event_rows=event_rows,
+        has_prior_year_burn=has_prior,
         manifest=manifest,
     )

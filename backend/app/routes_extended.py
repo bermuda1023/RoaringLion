@@ -23,7 +23,15 @@ from app.engine.backtest_scenario import (
     ScenarioOut,
     run_all_direction_backtest,
 )
-from app.engine.burn_cost import BurnCostRequest, BurnCostResponse, evaluate_burning_cost
+from app.engine.burn_cost import (
+    AsIfBurnEventsResponse,
+    BurnCostRequest,
+    BurnCostResponse,
+    evaluate_burning_cost,
+    resolve_as_if_events,
+)
+from app.engine.sim_generator import REGION_PERILS
+from app.services.as_if_burn import load_as_if_burn_events, save_as_if_burn_events
 from app.services.pcs_catalog import (
     PcsEventRecord,
     PcsMatchRequest,
@@ -540,6 +548,19 @@ def create_extended_router(
 
     # ── Phase 2b: Burn Cost & Live Claims ──
 
+    @router.get("/api/burn-cost/region-perils")
+    def burn_region_perils() -> dict[str, Any]:
+        """Region and peril codes the structuring filter already accepts."""
+        regions = sorted({key.rsplit("-", 1)[0] for key in REGION_PERILS})
+        perils = sorted({key.rsplit("-", 1)[-1] for key in REGION_PERILS})
+        return {"regionPerils": list(REGION_PERILS), "regions": regions, "perils": perils}
+
+    @router.get("/api/burn-cost/events", response_model=AsIfBurnEventsResponse)
+    def get_burn_events(programme_id: str = Query(alias="programmeId")) -> AsIfBurnEventsResponse:
+        if not contract_store.get_contract(programme_id):
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return AsIfBurnEventsResponse(programme_id=programme_id, events=load_as_if_burn_events(programme_id))
+
     @router.post("/api/burn-cost/evaluate", response_model=BurnCostResponse)
     def run_burn_cost(req: BurnCostRequest) -> BurnCostResponse:
         c = contract_store.get_contract(req.programme_id)
@@ -552,7 +573,25 @@ def create_extended_router(
             m.el for m in dag_res.views["ADJUSTED"]
             if m.node_type.value in ("OCC_XL", "AGG_XL", "QUOTA_SHARE", "AGG_QUOTA_SHARE", "SURPLUS_SHARE", "CASCADING_TOWER")
         )
-        return evaluate_burning_cost(req, prog, lineage, modelled_el_override=mod_el)
+        resolved = None
+        if req.events is not None:
+            try:
+                resolved = resolve_as_if_events(req.events)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            save_as_if_burn_events(req.programme_id, resolved)
+        prior = load_as_if_burn_events(c.prior_contract_id) if c.prior_contract_id else []
+        try:
+            return evaluate_burning_cost(
+                req,
+                prog,
+                lineage,
+                modelled_el_override=mod_el,
+                resolved_events=resolved,
+                prior_events=prior,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/api/pcs/events")
     def list_pcs_events(
