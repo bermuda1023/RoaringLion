@@ -283,6 +283,65 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     });
   });
 
+  it('saves the exact stored cedent when a suggestion is picked and leaves name, year, and structure alone', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText('US Wind Occ + Agg Tower');
+    fireEvent.click(screen.getByRole('button', { name: '+ New Deal' }));
+
+    const cedent = screen.getByRole('combobox', { name: 'Cedent / Counterparty' });
+    fireEvent.change(cedent, { target: { value: 'farm' } });
+    fireEvent.click(screen.getByRole('option', { name: 'Farmers Group' }));
+    expect((cedent as HTMLInputElement).value).toBe('Farmers Group');
+
+    const programme = screen.getByPlaceholderText('Programme Name') as HTMLInputElement;
+    expect(programme.value).toBe('FL Peak Cat XL 2027');
+    fireEvent.change(programme, { target: { value: 'Separate Tower' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Contract' }));
+    await waitFor(() => {
+      expect(createdPayloads.length).toBe(1);
+    });
+    expect(createdPayloads[0]).toMatchObject({
+      cedentName: 'Farmers Group',
+      programmeName: 'Separate Tower',
+      treatyYear: 2027,
+      structure: 'OCC_XL',
+    });
+  });
+
+  it('saves a new cedent spelling as its own string', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText('US Wind Occ + Agg Tower');
+    fireEvent.click(screen.getByRole('button', { name: '+ New Deal' }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Cedent / Counterparty' }), {
+      target: { value: 'Farmers Groupe' },
+    });
+    expect(screen.queryByRole('option', { name: 'Farmers Group' })).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText('Programme Name'), { target: { value: 'New Spelling Tower' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Contract' }));
+    await waitFor(() => {
+      expect(createdPayloads.length).toBe(1);
+    });
+    expect(createdPayloads[0]).toMatchObject({
+      cedentName: 'Farmers Groupe',
+      programmeName: 'New Spelling Tower',
+      treatyYear: 2027,
+      structure: 'OCC_XL',
+    });
+  });
+
   it('re-fetches contracts when expectedCount disagrees with stale cached rows and surfaces refresh errors', async () => {
     const makeBatch = (n: number) =>
       Array.from({ length: n }, (_, i) => ({

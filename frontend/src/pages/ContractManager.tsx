@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
+import { CedentSuggestInput } from '../components/CedentSuggestInput';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
 import { SortableTh } from '../components/SortableTh';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
@@ -596,7 +597,11 @@ export function ContractManager({
               border: '1px solid var(--border-strong)',
             }}
           >
-            <input value={cedentName} onChange={(e) => setCedentName(e.target.value)} placeholder="Cedent / Counterparty" />
+            <CedentSuggestInput
+              value={cedentName}
+              onChange={setCedentName}
+              storedNames={(contractsQ.data ?? []).map((c) => c.cedentName)}
+            />
             <input
               value={programmeName}
               onChange={(e) => setProgrammeName(e.target.value)}

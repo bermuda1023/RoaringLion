@@ -849,6 +849,61 @@ input:disabled { opacity: 0.5; }
 select { padding-right: 28px; cursor: pointer; }
 label { color: var(--text-muted); }
 
+/* Cedent / Counterparty suggestions — same field chrome as the other Kraken inputs */
+.cedent-suggest {
+  position: relative;
+  width: 220px;
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+.cedent-suggest.open { z-index: 40; }
+.cedent-suggest > input { width: 100%; }
+.cedent-suggest-list {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 100%;
+  width: max-content;
+  max-width: 360px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  max-height: 220px;
+  overflow-y: auto;
+}
+.cedent-suggest-list button {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 32px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  white-space: normal;
+}
+.cedent-suggest-list button.active,
+.cedent-suggest-list button:hover {
+  background: var(--accent-bg);
+  color: var(--text-strong);
+}
+.cedent-suggest-match { color: var(--accent-soft); font-weight: 600; }
+
 /* Segmented tabs (in-card sub navigation) */
 .tab {
   height: 32px;
