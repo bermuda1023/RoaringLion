@@ -292,11 +292,26 @@ export function metricsFromPoint(metrics: PortfolioMetricsSnapshot): SavedRunMet
 }
 
 export type WorkbenchConstraint =
-  | { kind: 'TVAR'; returnPeriod: number; maxTvarM: number; regionPerilKey: string }
-  | { kind: 'RP_CAP'; regionPerilKey: string; maxLimitM: number }
+  | {
+      kind: 'TVAR';
+      returnPeriod: number;
+      maxTvarM: number;
+      regionPerilKey: string;
+      peril?: string;
+      region?: string;
+      measure?: 'TVAR' | 'VAR';
+      basis?: 'AEP' | 'OEP';
+    }
+  | { kind: 'RP_CAP'; regionPerilKey: string; peril?: string; region?: string; maxLimitM: number }
   | { kind: 'EL_CAP'; maxRatio: number }
   | { kind: 'CEDENT_CAP'; maxLimitM: number }
-  | { kind: 'ROC'; metric: 'VAR' | 'TVAR' | 'EXPECTED'; returnPeriod: number | null; minRocPct: number };
+  | {
+      kind: 'ROC';
+      metric: 'VAR' | 'TVAR' | 'EXPECTED';
+      returnPeriod: number | null;
+      minRocPct: number;
+      basis?: 'AEP' | 'OEP';
+    };
 
 export interface WorkbenchPolicy {
   maxSingleLayerLimitM: number | null;
@@ -326,16 +341,30 @@ export function constraintRowsFromWorkbench(
   for (const row of constraints) {
     if (row.kind === 'TVAR') {
       if (!Number.isFinite(row.maxTvarM) || row.maxTvarM <= 0) continue;
-      const where = row.regionPerilKey ? ` · ${row.regionPerilKey}` : ' · all perils';
+      const where = row.regionPerilKey
+        ? ` · ${row.regionPerilKey}`
+        : row.peril && row.region
+          ? ` · ${row.region}-${row.peril}`
+          : row.peril
+            ? ` · ${row.peril}`
+            : row.region
+              ? ` · ${row.region}`
+              : ' · all perils';
+      const named = row.measure || row.basis;
+      const word = row.measure === 'VAR' ? 'VaR' : 'TVaR';
+      const basisWord = row.basis === 'OEP' ? 'OEP ' : row.basis === 'AEP' ? 'AEP ' : '';
       rows.push({
         kind: 'TVAR',
-        label: `1-in-${row.returnPeriod} TVaR${where}`,
+        label: named ? `1-in-${row.returnPeriod} ${basisWord}${word}${where}` : `1-in-${row.returnPeriod} TVaR${where}`,
         detail: `≤ ${fmtMoneyM(row.maxTvarM, 1)}`,
       });
     } else if (row.kind === 'RP_CAP') {
       rows.push({
         kind: 'RP_CAP',
-        label: `${row.regionPerilKey} limit`,
+        label: `${
+          row.regionPerilKey ||
+          (row.peril || row.region ? [row.region, row.peril].filter(Boolean).join('-') : row.regionPerilKey)
+        } limit`,
         detail: `≤ ${fmtMoneyM(row.maxLimitM, 1)}`,
       });
     } else if (row.kind === 'EL_CAP') {
@@ -352,10 +381,10 @@ export function constraintRowsFromWorkbench(
         detail: `≤ ${fmtMoneyM(row.maxLimitM, 1)}`,
       });
     } else {
+      const tailWord = row.metric === 'VAR' ? 'VaR' : 'TVaR';
+      const basisWord = row.basis === 'OEP' ? 'OEP ' : row.basis === 'AEP' ? 'AEP ' : '';
       const basis =
-        row.metric === 'EXPECTED'
-          ? 'mean'
-          : `1-in-${row.returnPeriod ?? ''} ${row.metric === 'VAR' ? 'VaR' : 'TVaR'}`;
+        row.metric === 'EXPECTED' ? 'mean' : `1-in-${row.returnPeriod ?? ''} ${basisWord}${tailWord}`;
       rows.push({
         kind: 'ROC',
         label: `Return on capital · ${basis}`,

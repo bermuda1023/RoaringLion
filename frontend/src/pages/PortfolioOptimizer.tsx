@@ -28,6 +28,14 @@ import {
 import { fmtInt, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import { formatReinstatements, industryTriggerBnFromLabel, structureFromLabel, structureNameFromLabel } from '../utils/nodeLabels';
 import {
+  CONSTRAINT_PERILS,
+  CONSTRAINT_REGIONS,
+  scopeKey,
+  tailConstraintLabel,
+  type TailBasis,
+  type TailMeasure,
+} from '../utils/constraintScope';
+import {
   clampSharePct,
   computeAutoBandBound,
   computeLayerDeployedCapitalM,
@@ -117,11 +125,21 @@ interface FrontierExplorerResponse {
 }
 
 type DynamicConstraint =
-  | { id: string; kind: 'TVAR'; returnPeriod: number; maxTvarM: number; regionPerilKey: string }
-  | { id: string; kind: 'RP_CAP'; regionPerilKey: string; maxLimitM: number }
+  | {
+      id: string;
+      kind: 'TVAR';
+      returnPeriod: number;
+      maxTvarM: number;
+      regionPerilKey: string;
+      peril: string;
+      region: string;
+      measure: TailMeasure;
+      basis: TailBasis;
+    }
+  | { id: string; kind: 'RP_CAP'; regionPerilKey: string; peril: string; region: string; maxLimitM: number }
   | { id: string; kind: 'EL_CAP'; maxRatio: number }
   | { id: string; kind: 'CEDENT_CAP'; maxLimitM: number }
-  | { id: string; kind: 'ROC'; metric: RocMetricType; returnPeriod: number | null; minRocPct: number };
+  | { id: string; kind: 'ROC'; metric: RocMetricType; returnPeriod: number | null; minRocPct: number; basis: TailBasis };
 
 type PortfolioPolicyState = {
   maxSingleLayerLimitM: number | null;
@@ -185,8 +203,16 @@ function constraintKindIndex(constraints: DynamicConstraint[], idx: number, kind
   return constraints.slice(0, idx + 1).filter((c) => c.kind === kind).length - 1;
 }
 
-function isPortfolioTvarRow(c: DynamicConstraint): c is Extract<DynamicConstraint, { kind: 'TVAR' }> {
-  return c.kind === 'TVAR' && !c.regionPerilKey && (c.returnPeriod === 100 || c.returnPeriod === 250);
+function isPortfolioTvarRow(c: DynamicConstraint): boolean {
+  return (
+    c.kind === 'TVAR' &&
+    c.measure !== 'VAR' &&
+    c.basis !== 'OEP' &&
+    !c.peril &&
+    !c.region &&
+    !c.regionPerilKey &&
+    (c.returnPeriod === 100 || c.returnPeriod === 250)
+  );
 }
 
 /** Index of this row in the tvarCaps array that is actually sent. Portfolio-wide 1-in-100 and 1-in-250 rows are not in that array. */
@@ -196,7 +222,44 @@ function sentTvarCapIndex(constraints: DynamicConstraint[], idx: number): number
 
 type SubTab = 'results' | 'config' | 'portfolio' | 'method';
 
-const REGION_PERILS = ['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-CA-EQ', 'JP-KANTO-EQ', 'EU-DE-WS'];
+function ScopeSelects({
+  idx,
+  peril,
+  region,
+  perilEmpty,
+  regionEmpty,
+  onPeril,
+  onRegion,
+}: {
+  idx: number;
+  peril: string;
+  region: string;
+  perilEmpty: string;
+  regionEmpty: string;
+  onPeril: (code: string) => void;
+  onRegion: (code: string) => void;
+}) {
+  return (
+    <>
+      <select aria-label={`Constraint peril ${idx + 1}`} value={peril} onChange={(e) => onPeril(e.target.value)}>
+        <option value="">{perilEmpty}</option>
+        {CONSTRAINT_PERILS.map((option) => (
+          <option key={option.code} value={option.code}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+      <select aria-label={`Constraint region ${idx + 1}`} value={region} onChange={(e) => onRegion(e.target.value)}>
+        <option value="">{regionEmpty}</option>
+        {CONSTRAINT_REGIONS.map((option) => (
+          <option key={option.code} value={option.code}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    </>
+  );
+}
 
 const MODE_LABELS: Record<OptimizerMode, string> = {
   FORWARD_PLANNING: 'Forward-Looking Planning',
@@ -587,30 +650,33 @@ export function PortfolioOptimizer({
   const buildPayload = (opts?: { suggestRetroOverride?: boolean; curvesOverride?: RetroMarketCurves }) => {
     const regionPerilCaps = constraints
       .filter((c): c is Extract<DynamicConstraint, { kind: 'RP_CAP' }> => c.kind === 'RP_CAP')
-      .map((c) => ({ regionPerilKey: c.regionPerilKey, maxLimitM: c.maxLimitM }));
+      .map((c) => ({
+        regionPerilKey: scopeKey(c.peril, c.region) || c.regionPerilKey || null,
+        peril: c.peril || null,
+        region: c.region || null,
+        maxLimitM: c.maxLimitM,
+      }));
 
     const tvarRows = constraints.filter((c): c is Extract<DynamicConstraint, { kind: 'TVAR' }> => c.kind === 'TVAR');
     const portfolioTvarCap = (period: number): number | null => {
       const caps = tvarRows
-        .filter((c) => c.returnPeriod === period && !c.regionPerilKey && Number.isFinite(c.maxTvarM) && c.maxTvarM > 0)
+        .filter((c) => isPortfolioTvarRow(c) && c.returnPeriod === period && Number.isFinite(c.maxTvarM) && c.maxTvarM > 0)
         .map((c) => c.maxTvarM);
       return caps.length > 0 ? Math.min(...caps) : null;
     };
     const maxTvar100 = portfolioTvarCap(100);
     const maxTvar250 = portfolioTvarCap(250);
-    // Portfolio-wide 1-in-100 and 1-in-250 rows are the dedicated caps. Region rows and other return periods stay extra caps.
-    // An empty or removed row is null, not a stand-in cap.
+    // Dedicated rows are portfolio-wide AEP TVaR at 1-in-100 and 1-in-250. VaR, OEP, a peril, or a region stays in tvarCaps.
     const tvarCaps = tvarRows
-      .filter(
-        (c) =>
-          Number.isFinite(c.maxTvarM) &&
-          c.maxTvarM > 0 &&
-          (Boolean(c.regionPerilKey) || (c.returnPeriod !== 100 && c.returnPeriod !== 250)),
-      )
+      .filter((c) => Number.isFinite(c.maxTvarM) && c.maxTvarM > 0 && !isPortfolioTvarRow(c))
       .map((c) => ({
         returnPeriod: c.returnPeriod,
         maxTvarM: c.maxTvarM,
-        regionPerilKey: c.regionPerilKey || null,
+        regionPerilKey: scopeKey(c.peril, c.region) || null,
+        peril: c.peril || null,
+        region: c.region || null,
+        ...(c.measure === 'VAR' ? { measure: 'VAR' as const } : {}),
+        ...(c.basis === 'OEP' ? { basis: 'OEP' as const } : {}),
       }));
 
     const rocConstraints = constraints
@@ -619,6 +685,7 @@ export function PortfolioOptimizer({
         metric: c.metric,
         returnPeriod: c.metric === 'EXPECTED' ? null : c.returnPeriod,
         minRocPct: c.minRocPct,
+        ...(c.basis === 'OEP' && c.metric !== 'EXPECTED' ? { basis: 'OEP' as const } : {}),
       }));
 
     const elCap = constraints.find((c): c is Extract<DynamicConstraint, { kind: 'EL_CAP' }> => c.kind === 'EL_CAP');
@@ -1040,13 +1107,19 @@ export function PortfolioOptimizer({
   const addConstraint = (kind: DynamicConstraint['kind']) => {
     const id = `c-${Date.now().toString(36)}`;
     if (kind === 'TVAR') {
-      setConstraints((cs) => [...cs, { id, kind: 'TVAR', returnPeriod: 500, maxTvarM: 130, regionPerilKey: '' }]);
+      setConstraints((cs) => [
+        ...cs,
+        { id, kind: 'TVAR', returnPeriod: 500, maxTvarM: 130, regionPerilKey: '', peril: '', region: '', measure: 'TVAR', basis: 'AEP' },
+      ]);
     } else if (kind === 'RP_CAP') {
-      setConstraints((cs) => [...cs, { id, kind: 'RP_CAP', regionPerilKey: 'US-CA-EQ', maxLimitM: 60 }]);
+      setConstraints((cs) => [
+        ...cs,
+        { id, kind: 'RP_CAP', regionPerilKey: 'US-CA-EQ', peril: 'EQ', region: 'US-CA', maxLimitM: 60 },
+      ]);
     } else if (kind === 'EL_CAP') {
       setConstraints((cs) => [...cs, { id, kind: 'EL_CAP', maxRatio: 0.35 }]);
     } else if (kind === 'ROC') {
-      setConstraints((cs) => [...cs, { id, kind: 'ROC', metric: 'VAR', returnPeriod: 10, minRocPct: 0 }]);
+      setConstraints((cs) => [...cs, { id, kind: 'ROC', metric: 'VAR', returnPeriod: 10, minRocPct: 0, basis: 'AEP' }]);
     } else {
       setConstraints((cs) => [...cs, { id, kind: 'CEDENT_CAP', maxLimitM: 85 }]);
     }
@@ -1936,20 +2009,61 @@ export function PortfolioOptimizer({
                               ))}
                             </select>
                             <select
-                              value={c.regionPerilKey}
+                              aria-label={`Constraint tail measure ${idx + 1}`}
+                              value={c.measure}
                               onChange={(e) =>
                                 setConstraints((cs) =>
-                                  cs.map((x, i) => (i === idx && x.kind === 'TVAR' ? { ...x, regionPerilKey: e.target.value } : x)),
+                                  cs.map((x, i) =>
+                                    i === idx && x.kind === 'TVAR' ? { ...x, measure: e.target.value as TailMeasure } : x,
+                                  ),
                                 )
                               }
                             >
-                              <option value="">All Perils</option>
-                              {REGION_PERILS.map((rp) => (
-                                <option key={rp} value={rp}>
-                                  {rp}
-                                </option>
-                              ))}
+                              <option value="TVAR">TVaR</option>
+                              <option value="VAR">VaR</option>
                             </select>
+                            <select
+                              aria-label={`Constraint tail basis ${idx + 1}`}
+                              value={c.basis}
+                              onChange={(e) =>
+                                setConstraints((cs) =>
+                                  cs.map((x, i) =>
+                                    i === idx && x.kind === 'TVAR' ? { ...x, basis: e.target.value as TailBasis } : x,
+                                  ),
+                                )
+                              }
+                            >
+                              <option value="AEP">AEP — full-year total</option>
+                              <option value="OEP">OEP — largest event</option>
+                            </select>
+                            <span data-testid={`constraint-tail-label-${idx}`} style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              {tailConstraintLabel(c.measure, c.basis)}
+                            </span>
+                            <ScopeSelects
+                              idx={idx}
+                              peril={c.peril}
+                              region={c.region}
+                              perilEmpty="All perils"
+                              regionEmpty="All regions"
+                              onPeril={(code) =>
+                                setConstraints((cs) =>
+                                  cs.map((x, i) =>
+                                    i === idx && x.kind === 'TVAR'
+                                      ? { ...x, peril: code, regionPerilKey: scopeKey(code, x.region) }
+                                      : x,
+                                  ),
+                                )
+                              }
+                              onRegion={(code) =>
+                                setConstraints((cs) =>
+                                  cs.map((x, i) =>
+                                    i === idx && x.kind === 'TVAR'
+                                      ? { ...x, region: code, regionPerilKey: scopeKey(x.peril, code) }
+                                      : x,
+                                  ),
+                                )
+                              }
+                            />
                             <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                               Max $M
                               <input
@@ -1969,20 +2083,31 @@ export function PortfolioOptimizer({
 
                         {c.kind === 'RP_CAP' && (
                           <>
-                            <select
-                              value={c.regionPerilKey}
-                              onChange={(e) =>
+                            <ScopeSelects
+                              idx={idx}
+                              peril={c.peril}
+                              region={c.region}
+                              perilEmpty="Any peril"
+                              regionEmpty="Whole peril"
+                              onPeril={(code) =>
                                 setConstraints((cs) =>
-                                  cs.map((x, i) => (i === idx && x.kind === 'RP_CAP' ? { ...x, regionPerilKey: e.target.value } : x)),
+                                  cs.map((x, i) =>
+                                    i === idx && x.kind === 'RP_CAP'
+                                      ? { ...x, peril: code, regionPerilKey: scopeKey(code, x.region) }
+                                      : x,
+                                  ),
                                 )
                               }
-                            >
-                              {REGION_PERILS.map((rp) => (
-                                <option key={rp} value={rp}>
-                                  {rp}
-                                </option>
-                              ))}
-                            </select>
+                              onRegion={(code) =>
+                                setConstraints((cs) =>
+                                  cs.map((x, i) =>
+                                    i === idx && x.kind === 'RP_CAP'
+                                      ? { ...x, region: code, regionPerilKey: scopeKey(x.peril, code) }
+                                      : x,
+                                  ),
+                                )
+                              }
+                            />
                             <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                               Max Limit $M
                               <input
@@ -2055,6 +2180,24 @@ export function PortfolioOptimizer({
                               <option value="EXPECTED">Mean RoC</option>
                             </select>
                             {c.metric !== 'EXPECTED' && (
+                              <>
+                              <select
+                                aria-label={`Constraint tail basis ${idx + 1}`}
+                                value={c.basis}
+                                onChange={(e) =>
+                                  setConstraints((cs) =>
+                                    cs.map((x, i) =>
+                                      i === idx && x.kind === 'ROC' ? { ...x, basis: e.target.value as TailBasis } : x,
+                                    ),
+                                  )
+                                }
+                              >
+                                <option value="AEP">AEP — full-year total</option>
+                                <option value="OEP">OEP — largest event</option>
+                              </select>
+                              <span data-testid={`constraint-tail-label-${idx}`} style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                {tailConstraintLabel(c.metric === 'VAR' ? 'VAR' : 'TVAR', c.basis)}
+                              </span>
                               <select
                                 value={c.returnPeriod ?? 10}
                                 onChange={(e) =>
@@ -2071,6 +2214,7 @@ export function PortfolioOptimizer({
                                   </option>
                                 ))}
                               </select>
+                              </>
                             )}
                             <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                               Min RoC %
