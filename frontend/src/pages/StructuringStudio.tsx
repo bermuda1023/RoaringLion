@@ -890,9 +890,19 @@ export function StructuringStudio({
                   const perilOptions = offered.perils;
                   const regionOptions = offered.regionPerils;
 
+                  const matchNone = selectedNode.params.matchNone === true && selZones.length === 0 && selPerils.length === 0 && selRps.length === 0;
+                  const writeFilter = (next: { zones?: string[]; perils?: string[]; regionPerils?: string[]; matchNone?: boolean }) => {
+                    updateSelectedNode((n) =>
+                      withParams(n, {
+                        ...n.params,
+                        ...next,
+                        matchNone: next.matchNone === true,
+                      }),
+                    );
+                  };
                   const toggle = (key: 'zones' | 'perils' | 'regionPerils', current: string[], item: string) => {
                     const next = current.includes(item) ? current.filter((x) => x !== item) : [...current, item];
-                    updateSelectedNodeParam(key, next);
+                    writeFilter({ [key]: next, matchNone: false });
                   };
 
                   const chipStyle = (active: boolean): React.CSSProperties => ({
@@ -914,7 +924,7 @@ export function StructuringStudio({
                           {selZones.length > 0 && (
                             <button
                               style={{ background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
-                              onClick={() => updateSelectedNodeParam('zones', [])}
+                              onClick={() => writeFilter({ zones: [], matchNone: false })}
                             >
                               Clear
                             </button>
@@ -935,7 +945,7 @@ export function StructuringStudio({
                           {selPerils.length > 0 && (
                             <button
                               style={{ background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
-                              onClick={() => updateSelectedNodeParam('perils', [])}
+                              onClick={() => writeFilter({ perils: [], matchNone: false })}
                             >
                               Clear
                             </button>
@@ -956,7 +966,7 @@ export function StructuringStudio({
                           {selRps.length > 0 && (
                             <button
                               style={{ background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
-                              onClick={() => updateSelectedNodeParam('regionPerils', [])}
+                              onClick={() => writeFilter({ regionPerils: [], matchNone: false })}
                             >
                               Clear
                             </button>
@@ -979,14 +989,12 @@ export function StructuringStudio({
                             style={{ marginLeft: 6, background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
                             onClick={() => {
                               const kept = filterSelectionAfterRemove(choices, selectedFilter);
-                              updateSelectedNode((n) =>
-                                withParams(n, {
-                                  ...n.params,
-                                  zones: kept.zones,
-                                  perils: kept.perils,
-                                  regionPerils: kept.regionPerils,
-                                }),
-                              );
+                              writeFilter({
+                                zones: kept.zones,
+                                perils: kept.perils,
+                                regionPerils: kept.regionPerils,
+                                matchNone: kept.matchNone === true,
+                              });
                             }}
                           >
                             Remove
@@ -1000,7 +1008,9 @@ export function StructuringStudio({
                         </div>
                       )}
                       <div style={{ fontSize: 10, color: 'var(--teal)', background: 'var(--surface)', border: '1px solid var(--border-strong)', borderRadius: 4, padding: '5px 7px' }}>
-                        {selZones.length === 0 && selPerils.length === 0 && selRps.length === 0
+                        {matchNone
+                          ? 'Filter: matches nothing'
+                          : selZones.length === 0 && selPerils.length === 0 && selRps.length === 0
                           ? 'Filter: All zones & perils (unfiltered)'
                           : `Active: ${[
                               selZones.length ? `Zones[${selZones.join(', ')}]` : '',

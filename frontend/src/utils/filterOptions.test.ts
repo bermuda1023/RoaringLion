@@ -164,6 +164,15 @@ describe('a filter cannot pick a pair the loss source does not have', () => {
     expect(offered.zones).toEqual(['JP-KANTO']);
   });
 
+  it('matches nothing when the zone and peril exist but the pair does not', () => {
+    const kept = filterSelectionAfterRemove(japan, {
+      zones: ['JP-TY'],
+      perils: ['EQ'],
+      regionPerils: [],
+    });
+    expect(kept).toEqual({ zones: [], perils: [], regionPerils: [], matchNone: true });
+  });
+
   it('keeps only the valid pairs when an invalid zone-peril cross is removed', () => {
     const kept = filterSelectionAfterRemove(japan, {
       zones: ['JP-KANTO', 'JP-TY', 'US-FL'],

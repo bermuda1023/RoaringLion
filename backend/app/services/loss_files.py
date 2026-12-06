@@ -170,6 +170,9 @@ def validate_filters_match_loss_files(
         zones = [str(z) for z in (node.params.get("zones") or []) if z and z != "ALL"]
         peril_sel = [str(p) for p in (node.params.get("perils") or []) if p and p != "ALL"]
         explicit = [str(k) for k in (node.params.get("regionPerils") or []) if k and k != "ALL"]
+        # matchNone keeps no pairs. It is not an unfiltered filter and names no missing code.
+        if node.params.get("matchNone") is True and not zones and not peril_sel and not explicit:
+            continue
         # A zone and a peril selected together are the pair zone-peril. That pair
         # has to be on the loss source; the two codes existing on different rows is not enough.
         crossed = [

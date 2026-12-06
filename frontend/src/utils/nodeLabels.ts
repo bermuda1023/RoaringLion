@@ -136,7 +136,8 @@ export function nodeTerms(nodeType: string, params: Params | undefined): string 
     }
     case 'REGION_PERIL_FILTER': {
       const parts = [list(p.zones).join('/'), list(p.perils).join('/'), list(p.regionPerils).join(', ')].filter(Boolean);
-      return parts.length ? parts.join(' · ') : 'All zones & perils';
+      if (parts.length) return parts.join(' · ');
+      return p.matchNone === true ? 'Matches nothing' : 'All zones & perils';
     }
     case 'EVENT_ORDER_FILTER': {
       const lo = num(p.minOrder);
