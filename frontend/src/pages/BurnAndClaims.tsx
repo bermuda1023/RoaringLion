@@ -31,6 +31,132 @@ interface BurnRunOverrides {
   exposureRows?: YearlyExposureFactor[];
   exposureBasis?: ExposureTrendBasis;
   trendRefYear?: number | null;
+  /** null omits manual events. An array, including empty, is the manual burn. */
+  events?: ManualBurnPayload[] | null;
+}
+
+interface ManualBurnEvent {
+  localId: string;
+  year: number;
+  eventName: string;
+  pcsId: string;
+  region: string;
+  peril: string;
+  industryLoss: string;
+  groundUp: string;
+}
+
+interface ManualBurnPayload {
+  year: number;
+  eventName: string;
+  region: string;
+  peril: string;
+  groundUpLoss: number;
+  pcsId?: string;
+  industryLossM?: number;
+}
+
+interface BurnEventResult {
+  year: number;
+  eventName: string;
+  pcsId?: string | null;
+  pcsStatus?: 'KNOWN' | 'ESTIMATED' | 'UNMAPPED';
+  region: string;
+  peril: string;
+  industryLossM?: number | null;
+  exposureFactor?: number;
+  rawGroundUp: number;
+  trendedGroundUp: number;
+  priorYearRawGroundUp?: number | null;
+  structureIncluded?: boolean;
+  cededLoss?: number;
+}
+
+/** Same codes as the structuring region/peril filter. The API list replaces this when it loads. */
+const STRUCTURING_REGION_PERILS = [
+  'US-FL-WS',
+  'US-TX-WS',
+  'US-SE-WS',
+  'US-CA-EQ',
+  'JP-KANTO-EQ',
+  'EU-DE-WS',
+  'US-NE-WS',
+  'US-PNW-EQ',
+  'US-MW-CS',
+  'US-CA-WF',
+  'JP-TY-WS',
+  'AU-QLD-WS',
+  'GL-CY-CY',
+];
+
+function structuringPairs(data: unknown): string[] {
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const keys = (data as { regionPerils?: unknown }).regionPerils;
+    if (Array.isArray(keys)) {
+      const parsed = keys.filter((key): key is string => typeof key === 'string' && key.includes('-'));
+      if (parsed.length > 0) return parsed;
+    }
+  }
+  return STRUCTURING_REGION_PERILS;
+}
+
+function regionsOf(pairs: string[]): string[] {
+  return [...new Set(pairs.map((key) => key.slice(0, key.lastIndexOf('-'))))].sort();
+}
+
+function perilsFor(pairs: string[], region: string): string[] {
+  const prefix = `${region}-`;
+  return [...new Set(pairs.filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length)))].sort();
+}
+
+function splitRegionPeril(key: string): { region: string; peril: string } {
+  const at = key.lastIndexOf('-');
+  if (at <= 0) return { region: 'US-FL', peril: 'WS' };
+  return { region: key.slice(0, at), peril: key.slice(at + 1) };
+}
+
+function eventPayload(events: ManualBurnEvent[]): ManualBurnPayload[] {
+  return events.map((ev) => {
+    const pcs = ev.pcsId.trim();
+    const industry = ev.industryLoss.trim();
+    const industryN = Number(industry);
+    return {
+      year: ev.year,
+      eventName: ev.eventName.trim(),
+      region: ev.region,
+      peril: ev.peril,
+      groundUpLoss: Number(ev.groundUp),
+      ...(pcs ? { pcsId: pcs } : {}),
+      ...(industry !== '' && Number.isFinite(industryN) ? { industryLossM: industryN } : {}),
+    };
+  });
+}
+
+function parseStoredEvents(data: unknown): ManualBurnEvent[] {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return [];
+  const events = (data as { events?: unknown }).events;
+  if (!Array.isArray(events)) return [];
+  return events.flatMap((item, index) => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    const eventName = typeof row.eventName === 'string' ? row.eventName.trim() : '';
+    const region = typeof row.region === 'string' ? row.region : '';
+    const peril = typeof row.peril === 'string' ? row.peril : '';
+    if (!eventName || !region || !peril) return [];
+    const pcs = row.pcsStatus === 'KNOWN' && typeof row.pcsId === 'string' ? row.pcsId : '';
+    return [
+      {
+        localId: `stored-${index}-${eventName}`,
+        year: typeof row.year === 'number' ? row.year : 2022,
+        eventName,
+        pcsId: pcs,
+        region,
+        peril,
+        industryLoss: typeof row.industryLossM === 'number' ? String(row.industryLossM) : '',
+        groundUp: typeof row.groundUpLoss === 'number' ? String(row.groundUpLoss) : '0',
+      },
+    ];
+  });
 }
 
 function computeDerivedExposureFactors(
@@ -164,12 +290,35 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [exposureSort, setExposureSort] = useState<TableSort | null>(null);
   const [burnSort, setBurnSort] = useState<TableSort | null>(null);
   const [claimSort, setClaimSort] = useState<TableSort | null>(null);
+  const [eventSort, setEventSort] = useState<TableSort | null>(null);
+  const [manualEvents, setManualEvents] = useState<ManualBurnEvent[]>([]);
+  const [editorActive, setEditorActive] = useState(false);
+  const [draftYear, setDraftYear] = useState(2022);
+  const [draftName, setDraftName] = useState('');
+  const [draftPcs, setDraftPcs] = useState('');
+  const [draftRegion, setDraftRegion] = useState('');
+  const [draftPeril, setDraftPeril] = useState('');
+  const [draftIndustry, setDraftIndustry] = useState('');
+  const [draftGroundUp, setDraftGroundUp] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
   const onExtractSort = (column: string) => setExtractSort((current) => toggleSort(current, column));
   const onExposureSort = (column: string) => setExposureSort((current) => toggleSort(current, column));
   const onBurnSort = (column: string) => setBurnSort((current) => toggleSort(current, column));
   const onClaimSort = (column: string) => setClaimSort((current) => toggleSort(current, column));
+  const onEventSort = (column: string) => setEventSort((current) => toggleSort(current, column));
 
   const defaultRp = programme.regionPerils[0] ?? 'US-FL-WS';
+
+  const regionChoicesQ = useQuery({
+    queryKey: ['burnRegionPerils'],
+    queryFn: () => fetchJson<unknown>('/api/burn-cost/region-perils'),
+    staleTime: Infinity,
+  });
+  const regionPairs = structuringPairs(regionChoicesQ.data);
+  const regionOptions = regionsOf(regionPairs);
+  const selectedRegion = regionOptions.includes(draftRegion) ? draftRegion : (regionOptions[0] ?? 'US-FL');
+  const perilOptions = perilsFor(regionPairs, selectedRegion);
+  const selectedPeril = perilOptions.includes(draftPeril) ? draftPeril : (perilOptions[0] ?? 'WS');
 
   const pcsCatalogQ = useQuery({
     queryKey: ['pcsEvents'],
@@ -215,12 +364,16 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   const burnMut = useMutation({
     mutationFn: (opts?: BurnRunOverrides) => {
+      const explicitEvents = opts && 'events' in opts ? opts.events : undefined;
+      const useManual = explicitEvents !== undefined ? explicitEvents !== null : editorActive;
       const activeUseExtracted = opts?.useExtracted ?? useExtractedHistory;
-      const sourceRows =
-        opts?.customRows ?? (activeUseExtracted ? pullResult?.claims ?? [] : []);
+      const sourceRows = useManual
+        ? []
+        : (opts?.customRows ?? (activeUseExtracted ? pullResult?.claims ?? [] : []));
       const activeOverrides = opts?.overrideLosses ?? overrideLosses;
       const customOwnHistory =
         sourceRows.length > 0 ? toCustomHistory(sourceRows, activeOverrides) : undefined;
+      const eventsBody = useManual ? (explicitEvents ?? eventPayload(manualEvents)) : undefined;
 
       const sYr = opts?.startYear ?? startYear;
       const eYr = opts?.endYear ?? endYear;
@@ -243,6 +396,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         annualSeverityTrend: trend,
         credibilityWeightBurn: credWeight,
         ...(customOwnHistory ? { customOwnHistory } : {}),
+        ...(eventsBody ? { events: eventsBody } : {}),
         ...(includeExposure
           ? {
               exposureTrendBasis: activeBasis,
@@ -413,6 +567,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   });
 
   useEffect(() => {
+    const seeded = splitRegionPeril(programme.regionPerils[0] ?? 'US-FL-WS');
     setPullResult(null);
     setUseExtractedHistory(false);
     setImportNotice(null);
@@ -423,16 +578,89 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setTrendRefYear(null);
     setStartYear(1990);
     setEndYear(2025);
-    burnMut.mutate({
-      customRows: [],
+    setManualEvents([]);
+    setEditorActive(false);
+    setFormError(null);
+    setDraftYear(2022);
+    setDraftName('');
+    setDraftPcs('');
+    setDraftIndustry('');
+    setDraftGroundUp('');
+    setDraftRegion(seeded.region);
+    setDraftPeril(seeded.peril);
+    const benchmarkRun = {
+      customRows: [] as ExtractedClaimRow[],
       useExtracted: false,
       startYear: 1990,
       endYear: 2025,
-      exposureRows: [],
-      exposureBasis: 'NONE',
+      exposureRows: [] as YearlyExposureFactor[],
+      exposureBasis: 'NONE' as const,
       trendRefYear: null,
-    });
+      events: null,
+    };
+    burnMut.mutate(benchmarkRun);
+    let cancelled = false;
+    fetchJson<unknown>(`/api/burn-cost/events?programmeId=${encodeURIComponent(programme.programmeId)}`)
+      .then((data) => {
+        if (cancelled) return;
+        const stored = parseStoredEvents(data);
+        if (stored.length === 0) return;
+        setManualEvents(stored);
+        setEditorActive(true);
+        burnMut.mutate({ ...benchmarkRun, events: eventPayload(stored) });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [programme.programmeId]);
+
+  const addManualEvent = () => {
+    const name = draftName.trim();
+    const groundUp = Number(draftGroundUp);
+    const industry = draftIndustry.trim();
+    const industryN = Number(industry);
+    if (!name) {
+      setFormError('Enter an event name.');
+      return;
+    }
+    if (!Number.isFinite(groundUp) || groundUp < 0) {
+      setFormError('Enter a raw ground-up of zero or more.');
+      return;
+    }
+    if (industry !== '' && (!Number.isFinite(industryN) || industryN < 0)) {
+      setFormError('Industry loss must be blank or zero or more.');
+      return;
+    }
+    if (!selectedRegion || !selectedPeril) {
+      setFormError('Choose a region and a peril.');
+      return;
+    }
+    setFormError(null);
+    setEditorActive(true);
+    setManualEvents((prev) => [
+      ...prev,
+      {
+        localId: `manual-${prev.length}-${name}`,
+        year: draftYear,
+        eventName: name,
+        pcsId: draftPcs.trim(),
+        region: selectedRegion,
+        peril: selectedPeril,
+        industryLoss: industry,
+        groundUp: String(groundUp),
+      },
+    ]);
+    setDraftName('');
+    setDraftPcs('');
+    setDraftIndustry('');
+    setDraftGroundUp('');
+  };
+
+  const removeManualEvent = (localId: string) => {
+    setEditorActive(true);
+    setManualEvents((prev) => prev.filter((ev) => ev.localId !== localId));
+  };
 
   const bc = burnMut.data;
   const extractedClaims = pullResult?.claims ?? [];
@@ -519,6 +747,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     const minYr = years.length > 0 ? Math.min(...years) : 1990;
     const maxYr = years.length > 0 ? Math.max(...years) : 2025;
     setUseExtractedHistory(true);
+    setEditorActive(false);
     setStartYear(minYr);
     setEndYear(maxYr);
     burnMut.mutate({
@@ -527,11 +756,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       startYear: minYr,
       endYear: maxYr,
       overrideLosses,
+      events: null,
     });
   };
 
   const handleUseBenchmark = () => {
     setUseExtractedHistory(false);
+    setEditorActive(false);
     setStartYear(1990);
     setEndYear(2025);
     burnMut.mutate({
@@ -539,6 +770,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       useExtracted: false,
       startYear: 1990,
       endYear: 2025,
+      events: null,
     });
   };
 
@@ -1088,9 +1320,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               As-If Burning Cost — {programme.cedentName}
             </span>
             <span className="badge">
-              {useExtractedHistory && extractedClaims.length > 0
-                ? `Client Loss Run (${extractedClaims.length} rows · ${startYear}–${endYear})`
-                : `Benchmark ${startYear}–${endYear}`}
+              {editorActive
+                ? `Manual events (${manualEvents.length})`
+                : useExtractedHistory && extractedClaims.length > 0
+                  ? `Client Loss Run (${extractedClaims.length} rows · ${startYear}–${endYear})`
+                  : `Benchmark ${startYear}–${endYear}`}
             </span>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1147,10 +1381,167 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 Use Benchmark
               </button>
             )}
-            <button type="button" className="btn" onClick={() => burnMut.mutate(undefined)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                burnMut.mutate(
+                  editorActive || manualEvents.length > 0
+                    ? { events: eventPayload(manualEvents) }
+                    : { events: null },
+                )
+              }
+            >
               Run Burn Cost
             </button>
           </div>
+        </div>
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8 }}>
+            Enter each event with a name, an optional PCS id, a region, a peril, an optional industry loss, and raw ground-up.
+            A blank PCS id is estimated only when the industry catalogue has one matching name and year. The catalogue is empty until that download is loaded, so a blank PCS stays unmapped.
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Year
+              <input
+                type="number"
+                aria-label="As-if event year"
+                min={1900}
+                max={2100}
+                value={draftYear}
+                onChange={(e) => setDraftYear(Number(e.target.value))}
+                style={{ width: 72, marginLeft: 4 }}
+              />
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Event
+              <input
+                aria-label="As-if event name"
+                value={draftName}
+                onChange={(e) => setDraftName(e.target.value)}
+                placeholder="Hurricane Ian"
+                style={{ width: 150, marginLeft: 4 }}
+              />
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              PCS
+              <input
+                aria-label="As-if PCS id"
+                value={draftPcs}
+                onChange={(e) => setDraftPcs(e.target.value)}
+                placeholder="Optional"
+                style={{ width: 110, marginLeft: 4 }}
+              />
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Region
+              <select
+                aria-label="As-if region"
+                value={selectedRegion}
+                onChange={(e) => {
+                  setDraftRegion(e.target.value);
+                  const nextPerils = perilsFor(regionPairs, e.target.value);
+                  if (!nextPerils.includes(draftPeril)) setDraftPeril(nextPerils[0] ?? '');
+                }}
+                style={{ marginLeft: 4 }}
+              >
+                {regionOptions.map((region) => (
+                  <option key={region} value={region}>
+                    {region}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Peril
+              <select
+                aria-label="As-if peril"
+                value={selectedPeril}
+                onChange={(e) => setDraftPeril(e.target.value)}
+                style={{ marginLeft: 4 }}
+              >
+                {perilOptions.map((peril) => (
+                  <option key={peril} value={peril}>
+                    {peril}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Industry ($M)
+              <input
+                type="number"
+                aria-label="As-if industry loss"
+                min={0}
+                value={draftIndustry}
+                onChange={(e) => setDraftIndustry(e.target.value)}
+                placeholder="Blank"
+                style={{ width: 90, marginLeft: 4 }}
+              />
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Raw GU ($M)
+              <input
+                type="number"
+                aria-label="As-if raw ground-up"
+                min={0}
+                value={draftGroundUp}
+                onChange={(e) => setDraftGroundUp(e.target.value)}
+                style={{ width: 90, marginLeft: 4 }}
+              />
+            </label>
+            <button type="button" className="btn btn-ghost" onClick={addManualEvent}>
+              Add as-if event
+            </button>
+          </div>
+          {formError && (
+            <div className="error-banner" style={{ marginTop: 8 }}>
+              {formError}
+            </div>
+          )}
+          {manualEvents.length > 0 && (
+            <div className="table-wrap" style={{ marginTop: 8 }}>
+              <table className="compact-table">
+                <thead>
+                  <tr>
+                    <th>Year</th>
+                    <th>Event</th>
+                    <th>PCS</th>
+                    <th>Region</th>
+                    <th>Peril</th>
+                    <th className="num">Industry ($M)</th>
+                    <th className="num">Raw GU ($M)</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {manualEvents.map((ev) => (
+                    <tr key={ev.localId}>
+                      <td className="mono">{ev.year}</td>
+                      <td>{ev.eventName}</td>
+                      <td className="mono" style={{ whiteSpace: 'pre' }}>{ev.pcsId || '—'}</td>
+                      <td className="mono">{ev.region}</td>
+                      <td className="mono">{ev.peril}</td>
+                      <td className="num">{ev.industryLoss === '' ? '—' : ev.industryLoss}</td>
+                      <td className="num">{ev.groundUp}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          aria-label={`Remove as-if event ${ev.eventName}`}
+                          style={{ padding: '1px 6px', fontSize: 11 }}
+                          onClick={() => removeManualEvent(ev.localId)}
+                        >
+                          ×
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
         {bc && (
           <>
@@ -1229,6 +1620,87 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                           {fmtMoneyM(yr.cededLoss, 2)}
                         </td>
                         <td className="num">{fmtPct(yr.burningCostRatePct, 2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {Array.isArray(bc.eventRows) && bc.eventRows.length > 0 && (
+              <div className="table-wrap" style={{ maxHeight: 280, overflowY: 'auto', marginTop: 10 }}>
+                <table className="compact-table">
+                  <thead>
+                    <tr>
+                      <SortableTh column="year" sort={eventSort} onSort={onEventSort}>Year</SortableTh>
+                      <SortableTh column="event" sort={eventSort} onSort={onEventSort}>Event</SortableTh>
+                      <SortableTh column="pcs" sort={eventSort} onSort={onEventSort}>PCS</SortableTh>
+                      <SortableTh column="region" sort={eventSort} onSort={onEventSort}>Region</SortableTh>
+                      <SortableTh column="peril" sort={eventSort} onSort={onEventSort}>Peril</SortableTh>
+                      <SortableTh column="factor" sort={eventSort} onSort={onEventSort} className="num">Exp Factor</SortableTh>
+                      <SortableTh column="raw" sort={eventSort} onSort={onEventSort} className="num">Raw GU ($M)</SortableTh>
+                      {bc.hasPriorYearBurn === true && (
+                        <SortableTh column="prior" sort={eventSort} onSort={onEventSort} className="num">
+                          Last year raw GU ($M)
+                        </SortableTh>
+                      )}
+                      <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ($M)</SortableTh>
+                      <SortableTh column="layer" sort={eventSort} onSort={onEventSort}>Layer</SortableTh>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortBy(bc.eventRows as BurnEventResult[], eventSort, (row, column) => {
+                      switch (column) {
+                        case 'year':
+                          return row.year;
+                        case 'event':
+                          return row.eventName;
+                        case 'pcs':
+                          return row.pcsId || 'Unmapped';
+                        case 'region':
+                          return row.region;
+                        case 'peril':
+                          return row.peril;
+                        case 'factor':
+                          return Number(row.exposureFactor ?? 1);
+                        case 'raw':
+                          return row.rawGroundUp;
+                        case 'prior':
+                          return row.priorYearRawGroundUp;
+                        case 'trended':
+                          return row.trendedGroundUp;
+                        case 'layer':
+                          return row.structureIncluded ? 1 : 0;
+                        default:
+                          return null;
+                      }
+                    }).map((row, index) => (
+                      <tr key={`${row.year}-${row.eventName}-${index}`}>
+                        <td className="mono">{row.year}</td>
+                        <td>{row.eventName}</td>
+                        <td>
+                          {row.pcsStatus === 'UNMAPPED' || !row.pcsId ? (
+                            <span className="badge">Unmapped</span>
+                          ) : (
+                            <span>
+                              <span className="mono" style={{ whiteSpace: 'pre' }}>{row.pcsId}</span>{' '}
+                              <span className="badge">{row.pcsStatus === 'ESTIMATED' ? 'Estimated' : 'Known'}</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono">{row.region}</td>
+                        <td className="mono">{row.peril}</td>
+                        <td className="num mono">{Number(row.exposureFactor ?? 1).toFixed(3)}×</td>
+                        <td className="num">{fmtMoneyM(row.rawGroundUp, 2)}</td>
+                        {bc.hasPriorYearBurn === true && (
+                          <td className="num">{fmtMoneyM(row.priorYearRawGroundUp, 2)}</td>
+                        )}
+                        <td className="num">{fmtMoneyM(row.trendedGroundUp, 2)}</td>
+                        <td>
+                          {row.structureIncluded ? 'Included' : 'Excluded'}
+                          <span className="num" style={{ marginLeft: 6 }}>
+                            {fmtMoneyM(row.cededLoss, 2)}
+                          </span>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

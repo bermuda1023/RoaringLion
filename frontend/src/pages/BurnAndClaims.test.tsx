@@ -369,4 +369,243 @@ describe('BurnAndClaims per-deal behaviour', () => {
       expect(row2020.customFactor).toBeUndefined();
     });
   });
+
+  it('enters name, PCS, region and peril, and shows last-year ground-up only when a prior burn exists', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        if (url.includes('/api/burn-cost/region-perils')) {
+          return new Response(
+            JSON.stringify({
+              regionPerils: ['US-FL-WS', 'US-TX-WS', 'US-CA-EQ'],
+              regions: ['US-CA', 'US-FL', 'US-TX'],
+              perils: ['EQ', 'WS'],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/events')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27', events: [] }), { status: 200 });
+        }
+        if (url.includes('/api/burn-cost/evaluate')) {
+          const events = Array.isArray(body?.events) ? body.events : [];
+          const hasPrior = events.some((event: { pcsId?: string }) => !event.pcsId);
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              programmeName: 'US Wind Occ + Agg Tower',
+              currency: 'USD',
+              startYear: body?.startYear ?? 1990,
+              endYear: body?.endYear ?? 2025,
+              numYears: 1,
+              averageAnnualBurnM: 12,
+              exLargestBurnM: 8,
+              burningCostRatePct: 10,
+              modelledElM: 9,
+              credibilityBlendedElM: 10,
+              recommendedTechnicalRolPct: 15,
+              hasPriorYearBurn: hasPrior,
+              yearlyRows: [],
+              eventRows: events.map((event: any) => ({
+                year: event.year,
+                eventName: event.eventName,
+                pcsId: event.pcsId ?? null,
+                pcsStatus: event.pcsId ? 'KNOWN' : 'UNMAPPED',
+                region: event.region,
+                peril: event.peril,
+                industryLossM: event.industryLossM ?? null,
+                exposureFactor: 1,
+                rawGroundUp: event.groundUpLoss,
+                trendedGroundUp: event.groundUpLoss,
+                priorYearRawGroundUp: hasPrior ? (event.pcsId ? 100 : 40) : null,
+                structureIncluded: event.peril === 'WS',
+                cededLoss: event.peril === 'WS' ? 50 : 0,
+              })),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'Farmers Group',
+            programmeName: 'US Wind Occ + Agg Tower',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByRole('columnheader', { name: 'Last year raw GU ($M)' })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('As-if event year'), { target: { value: '2022' } });
+    fireEvent.change(screen.getByLabelText('As-if event name'), { target: { value: 'Hurricane Ian' } });
+    fireEvent.change(screen.getByLabelText('As-if PCS id'), { target: { value: 'PCS 44' } });
+    fireEvent.change(screen.getByLabelText('As-if region'), { target: { value: 'US-FL' } });
+    fireEvent.change(screen.getByLabelText('As-if peril'), { target: { value: 'WS' } });
+    fireEvent.change(screen.getByLabelText('As-if industry loss'), { target: { value: '1200' } });
+    fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: '200' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run Burn Cost' }));
+
+    expect(await screen.findByText('Known')).toBeTruthy();
+    expect(screen.getAllByText('PCS 44').length).toBeGreaterThan(0);
+    expect(screen.getByText('Included')).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Last year raw GU ($M)' })).toBeNull();
+
+    const fetchMock = vi.mocked(globalThis.fetch);
+    const burnCalls = () =>
+      fetchMock.mock.calls.filter((call) => String(call[0]).includes('/api/burn-cost/evaluate'));
+    await waitFor(() => {
+      const latest = burnCalls().at(-1);
+      const init = latest?.[1] as RequestInit;
+      const sent = JSON.parse(String(init.body));
+      expect(sent.events).toEqual([
+        {
+          year: 2022,
+          eventName: 'Hurricane Ian',
+          region: 'US-FL',
+          peril: 'WS',
+          groundUpLoss: 200,
+          pcsId: 'PCS 44',
+          industryLossM: 1200,
+        },
+      ]);
+    });
+
+    fireEvent.change(screen.getByLabelText('As-if event year'), { target: { value: '2021' } });
+    fireEvent.change(screen.getByLabelText('As-if event name'), { target: { value: 'Hail outbreak' } });
+    fireEvent.change(screen.getByLabelText('As-if PCS id'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('As-if region'), { target: { value: 'US-TX' } });
+    fireEvent.change(screen.getByLabelText('As-if peril'), { target: { value: 'WS' } });
+    fireEvent.change(screen.getByLabelText('As-if industry loss'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: '55' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));
+
+    fireEvent.change(screen.getByLabelText('As-if event name'), { target: { value: 'California Quake' } });
+    fireEvent.change(screen.getByLabelText('As-if PCS id'), { target: { value: 'PCS 1' } });
+    fireEvent.change(screen.getByLabelText('As-if region'), { target: { value: 'US-CA' } });
+    fireEvent.change(screen.getByLabelText('As-if peril'), { target: { value: 'EQ' } });
+    fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: '200' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run Burn Cost' }));
+
+    expect(await screen.findByRole('columnheader', { name: 'Last year raw GU ($M)' })).toBeTruthy();
+    expect(screen.getAllByText('$100.00m').length).toBeGreaterThan(0);
+    expect(screen.getByText('$40.00m')).toBeTruthy();
+    expect(screen.getByText('Unmapped')).toBeTruthy();
+    expect(screen.getByText('Excluded')).toBeTruthy();
+    await waitFor(() => {
+      const latest = burnCalls().at(-1);
+      const init = latest?.[1] as RequestInit;
+      const sent = JSON.parse(String(init.body));
+      expect(sent.events.map((event: { eventName: string; pcsId?: string; region: string; peril: string }) => ({
+        eventName: event.eventName,
+        pcsId: event.pcsId ?? null,
+        region: event.region,
+        peril: event.peril,
+      }))).toEqual([
+        { eventName: 'Hurricane Ian', pcsId: 'PCS 44', region: 'US-FL', peril: 'WS' },
+        { eventName: 'Hail outbreak', pcsId: null, region: 'US-TX', peril: 'WS' },
+        { eventName: 'California Quake', pcsId: 'PCS 1', region: 'US-CA', peril: 'EQ' },
+      ]);
+    });
+  });
+
+  it('omits manual events when the client loss run or the benchmark is requested', async () => {
+    const calls: { url: string; body: any }[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, body });
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27', eventRows: [], hasPriorYearBurn: false }), { status: 200 });
+        }
+        if (url.includes('/api/intake/claims/pull')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              cedentName: 'Farmers Group',
+              documentsScanned: 1,
+              claims: [
+                {
+                  occurrenceDate: '2022-09-28',
+                  year: 2022,
+                  amountM: 85.5,
+                  currency: 'USD',
+                  perilCause: 'Windstorm',
+                  regionPerilKey: 'US-FL-WS',
+                  description: 'Hurricane Ian',
+                  sourceFilename: 'farmers_loss_run.xlsx',
+                  confidence: 0.9,
+                },
+              ],
+              documents: [],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'Farmers Group',
+            programmeName: 'US Wind Occ + Agg Tower',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText('As-if event name'), { target: { value: 'Hurricane Ian' } });
+    fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: '100' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run Burn Cost' }));
+
+    const burnBodies = () => calls.filter((call) => call.url.includes('/api/burn-cost/evaluate')).map((call) => call.body);
+    await waitFor(() => {
+      expect(burnBodies().at(-1).events).toHaveLength(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pull Claims from Submissions' }));
+    await screen.findByRole('button', { name: /Trend & Push Through Deal Layers/ });
+    fireEvent.click(screen.getByRole('button', { name: /Trend & Push Through Deal Layers/ }));
+    await waitFor(() => {
+      const latest = burnBodies().at(-1);
+      expect(latest.customOwnHistory).toHaveLength(1);
+      expect(latest.events).toBeUndefined();
+    });
+    expect(screen.getByText(/Client Loss Run/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use Benchmark' }));
+    await waitFor(() => {
+      const latest = burnBodies().at(-1);
+      expect(latest.events).toBeUndefined();
+      expect(latest.customOwnHistory).toBeUndefined();
+      expect(latest.startYear).toBe(1990);
+      expect(latest.endYear).toBe(2025);
+    });
+    expect(screen.getByText(/Benchmark 1990/)).toBeTruthy();
+  });
 });

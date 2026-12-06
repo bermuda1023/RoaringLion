@@ -234,6 +234,38 @@ def _allowed_rp_keys_for_filter(params: dict[str, Any]) -> set[str] | None:
     return matched
 
 
+def region_peril_reaches_layer(programme: ProgrammeDeal, region_peril_key: str) -> bool:
+    """True when at least one occurrence or aggregate layer still sees this region-peril.
+
+    Matches ``evaluate_deterministic_run``: a direct ``REGION_PERIL_FILTER`` parent
+    zeros a loss whose key is outside that filter. A layer with no such filter
+    keeps the loss. The event reaches the structure when any layer keeps it.
+    """
+    nodes_by_id = {n.node_id: n for n in programme.graph.nodes}
+    incoming: dict[str, list[str]] = {n.node_id: [] for n in programme.graph.nodes}
+    for edge in programme.graph.edges:
+        if edge.target in incoming:
+            incoming[edge.target].append(edge.source)
+
+    saw_layer = False
+    for node in programme.graph.nodes:
+        if node.node_type not in (NodeType.OCC_XL, NodeType.AGG_XL):
+            continue
+        saw_layer = True
+        blocked = False
+        for src_id in incoming.get(node.node_id, []):
+            src = nodes_by_id.get(src_id)
+            if src is None or src.node_type != NodeType.REGION_PERIL_FILTER:
+                continue
+            allowed = _allowed_rp_keys_for_filter(src.params)
+            if allowed is not None and region_peril_key not in allowed:
+                blocked = True
+                break
+        if not blocked:
+            return True
+    return not saw_layer
+
+
 def _validate_node_params(node: Any) -> None:
     _check_finite_numbers(node.params, f"Node {node.node_id} params")
     t = node.node_type

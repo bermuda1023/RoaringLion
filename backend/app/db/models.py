@@ -246,6 +246,43 @@ class SubmissionDraftRecord(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class IndustryPcsEventRecord(Base):
+    """Industry PCS catalogue. Ships empty; a later download of about two decades of PCS events loads here."""
+
+    __tablename__ = "industry_pcs_events"
+    __table_args__ = (Index("ix_industry_pcs_year_name", "year", "name_key"),)
+
+    pcs_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    event_name: Mapped[str] = mapped_column(String(180))
+    name_key: Mapped[str] = mapped_column(String(180))
+    year: Mapped[int] = mapped_column(Integer)
+    region: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    peril: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    industry_loss_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class AsIfBurnEventRecord(Base):
+    """One manually entered as-if burn event for a programme. Prior-year matching reads this table."""
+
+    __tablename__ = "as_if_burn_events"
+    __table_args__ = (Index("ix_as_if_burn_programme", "programme_id", "sort_order"),)
+
+    event_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    programme_id: Mapped[str] = mapped_column(String(80))
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    year: Mapped[int] = mapped_column(Integer)
+    event_name: Mapped[str] = mapped_column(String(180))
+    occurrence_datetime: Mapped[str] = mapped_column(String(40))
+    pcs_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    pcs_status: Mapped[str] = mapped_column(String(16))
+    region: Mapped[str] = mapped_column(String(40))
+    peril: Mapped[str] = mapped_column(String(8))
+    region_peril_key: Mapped[str] = mapped_column(String(48))
+    industry_loss_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    raw_ground_up: Mapped[float] = mapped_column(Float)
+    ldf: Mapped[float] = mapped_column(Float, default=1.0)
+
+
 class WatchedIngestionRecord(Base):
     __tablename__ = "watched_ingestions"
 
