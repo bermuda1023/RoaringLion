@@ -21,7 +21,7 @@ import {
   computeWeightedRarc,
   type LayerLossRatioInput,
 } from '../utils/layerRollup';
-import { composeLabel, nextLayerCode, nodeTerms } from '../utils/nodeLabels';
+import { composeLabel, nodeTerms } from '../utils/nodeLabels';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export interface ContractLayer {
@@ -124,22 +124,18 @@ interface NewLayerDraft {
   rarcPct: string;
 }
 
-function blankLayer(layers: ContractLayer[]): NewLayerDraft {
-  const top = layers.reduce<ContractLayer | null>(
-    (best, l) => (l.limit != null && l.attachment != null && (!best || l.attachment + l.limit > (best.attachment ?? 0) + (best.limit ?? 0)) ? l : best),
-    null,
-  );
+function blankLayer(): NewLayerDraft {
   return {
-    layerCode: nextLayerCode(layers.map((l) => l.layerCode)),
+    layerCode: '',
     name: '',
     layerType: 'OCC_XL',
-    limit: top?.limit != null ? String(top.limit) : '',
-    attachment: top?.limit != null && top.attachment != null ? String(top.attachment + top.limit) : '',
+    limit: '',
+    attachment: '',
     depositPremium: '',
-    reinstatements: '1',
-    brokeragePct: top ? String(Number((top.brokeragePct * 100).toFixed(4))) : '10',
-    writtenLine: top ? String(Number((top.writtenLine * 100).toFixed(4))) : '100',
-    signedLine: top ? String(Number((top.signedLine * 100).toFixed(4))) : '100',
+    reinstatements: '',
+    brokeragePct: '',
+    writtenLine: '',
+    signedLine: '',
     rarcPct: '',
   };
 }
@@ -436,8 +432,8 @@ export function ContractLayersEditor({
     if (lim == null || lim <= 0) newLayerProblems.push('limit must be greater than 0');
     if (att == null || att < 0) newLayerProblems.push('attachment must be 0 or more');
     if ((parseNum(newLayer.depositPremium) ?? 0) < 0) newLayerProblems.push('premium must be 0 or more');
-    const b = parseNum(newLayer.brokeragePct) ?? 10;
-    if (b < 0 || b > 90) newLayerProblems.push('brokerage must be 0–90%');
+    const b = parseNum(newLayer.brokeragePct);
+    if (b == null || b < 0 || b > 90) newLayerProblems.push('brokerage must be 0–90%');
     if (nr != null && (nr < -100 || nr > 500)) newLayerProblems.push('RARC must be between -100% and 500%');
     for (const [label, v] of [['written', w], ['signed', sg]] as const) {
       if (v == null || v < 0 || v > 100) newLayerProblems.push(`${label} line must be 0–100%`);
@@ -457,9 +453,9 @@ export function ContractLayersEditor({
           attachment: parseNum(nl.attachment),
           depositPremium: parseNum(nl.depositPremium) ?? 0,
           reinstatements: nl.layerType === 'OCC_XL' ? parseNum(nl.reinstatements) : undefined,
-          brokeragePct: (parseNum(nl.brokeragePct) ?? 10) / 100,
-          writtenLine: (parseNum(nl.writtenLine) ?? 100) / 100,
-          signedLine: (parseNum(nl.signedLine) ?? 100) / 100,
+          brokeragePct: (parseNum(nl.brokeragePct) ?? 0) / 100,
+          writtenLine: (parseNum(nl.writtenLine) ?? 0) / 100,
+          signedLine: (parseNum(nl.signedLine) ?? 0) / 100,
           rarcPct: parsedRarc ?? undefined,
         }),
       });
@@ -565,7 +561,7 @@ export function ContractLayersEditor({
           )}
           <button
             className="btn btn-ghost"
-            onClick={() => setNewLayer((nl) => (nl ? null : blankLayer(layers)))}
+            onClick={() => setNewLayer((nl) => (nl ? null : blankLayer()))}
             disabled={addMut.isPending}
           >
             {newLayer ? 'Cancel new layer' : '+ Add layer'}
@@ -591,7 +587,9 @@ export function ContractLayersEditor({
       )}
       {problems.length > 0 && <div className="error-banner">{problems.join(' · ')}</div>}
       {warnings.length > 0 && <div className="warning-banner">{warnings.join(' · ')}</div>}
-      {newLayer && newLayerProblems.length > 0 && (
+      {newLayer &&
+        [newLayer.layerCode, newLayer.name, newLayer.limit, newLayer.attachment, newLayer.depositPremium, newLayer.reinstatements, newLayer.brokeragePct, newLayer.writtenLine, newLayer.signedLine, newLayer.rarcPct].some((v) => v.trim() !== '') &&
+        newLayerProblems.length > 0 && (
         <div className="warning-banner">New layer: {newLayerProblems.join(' · ')}</div>
       )}
       {savedMsg && <div className="success-banner">{savedMsg}</div>}
@@ -972,7 +970,8 @@ export function ContractLayersEditor({
                         placedShare: sg == null ? 1 : sg / 100,
                       })
                     : null;
-                const net = sg != null ? ((prem * sg) / 100) * (1 - (parseNum(newLayer.brokeragePct) ?? 10) / 100) : null;
+                const brokerage = parseNum(newLayer.brokeragePct);
+                const net = sg != null && brokerage != null ? ((prem * sg) / 100) * (1 - brokerage / 100) : null;
 
                 const renderNewCell = (colId: LayerColumnId) => {
                   switch (colId) {

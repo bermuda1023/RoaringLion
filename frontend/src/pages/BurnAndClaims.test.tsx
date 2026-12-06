@@ -578,6 +578,7 @@ describe('BurnAndClaims per-deal behaviour', () => {
       </QueryClientProvider>,
     );
 
+    fireEvent.change(screen.getByLabelText('As-if event year'), { target: { value: '2022' } });
     fireEvent.change(screen.getByLabelText('As-if event name'), { target: { value: 'Hurricane Ian' } });
     fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: '100' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));

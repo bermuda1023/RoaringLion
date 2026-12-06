@@ -7,12 +7,12 @@ import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 export function SimSetCatalog() {
   const qc = useQueryClient();
   const simSetsQ = useQuery({ queryKey: ['simSets'], queryFn: api.listSimSets });
-  const [name, setName] = useState('Uploaded Broker YELT');
-  const [trialCol, setTrialCol] = useState('trial_id');
-  const [eventCol, setEventCol] = useState('event_id');
-  const [lossCol, setLossCol] = useState('loss_amount');
-  const [rpCol, setRpCol] = useState('region_peril_key');
-  const [numTrials, setNumTrials] = useState(10000);
+  const [name, setName] = useState('');
+  const [trialCol, setTrialCol] = useState('');
+  const [eventCol, setEventCol] = useState('');
+  const [lossCol, setLossCol] = useState('');
+  const [rpCol, setRpCol] = useState('');
+  const [numTrials, setNumTrials] = useState<number | ''>('');
   const [file, setFile] = useState<File | null>(null);
   const [sort, setSort] = useState<TableSort | null>(null);
   const onSort = (column: string) => setSort((current) => toggleSort(current, column));
@@ -47,7 +47,7 @@ export function SimSetCatalog() {
       const fd = new FormData();
       fd.append('file', file);
       fd.append('name', name);
-      fd.append('num_trials', String(numTrials));
+      fd.append('num_trials', String(numTrials === '' ? '' : numTrials));
       fd.append('trial_col', trialCol);
       fd.append('event_col', eventCol);
       fd.append('loss_col', lossCol);
@@ -129,13 +129,34 @@ export function SimSetCatalog() {
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <input type="file" accept=".csv,.parquet" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Simulation Set Name" style={{ width: 180 }} />
-          <input value={trialCol} onChange={(e) => setTrialCol(e.target.value)} placeholder="Trial Col" style={{ width: 95 }} />
-          <input value={eventCol} onChange={(e) => setEventCol(e.target.value)} placeholder="Event Col" style={{ width: 95 }} />
-          <input value={lossCol} onChange={(e) => setLossCol(e.target.value)} placeholder="Loss Col" style={{ width: 105 }} />
-          <input value={rpCol} onChange={(e) => setRpCol(e.target.value)} placeholder="Region-Peril Col" style={{ width: 125 }} />
-          <input type="number" value={numTrials} onChange={(e) => setNumTrials(Number(e.target.value))} style={{ width: 85 }} />
-          <button className="btn" disabled={!file || uploadMut.isPending} onClick={() => uploadMut.mutate()}>
+          <input value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="Simulation Set Name" style={{ width: 180 }} />
+          <input value={trialCol} autoComplete="off" onChange={(e) => setTrialCol(e.target.value)} placeholder="e.g. trial_id" style={{ width: 110 }} />
+          <input value={eventCol} autoComplete="off" onChange={(e) => setEventCol(e.target.value)} placeholder="e.g. event_id" style={{ width: 110 }} />
+          <input value={lossCol} autoComplete="off" onChange={(e) => setLossCol(e.target.value)} placeholder="e.g. loss_amount" style={{ width: 130 }} />
+          <input value={rpCol} autoComplete="off" onChange={(e) => setRpCol(e.target.value)} placeholder="e.g. region_peril_key" style={{ width: 160 }} />
+          <input
+            type="number"
+            value={numTrials}
+            placeholder="Trials"
+            onChange={(e) => setNumTrials(e.target.value.trim() === '' ? '' : Number(e.target.value))}
+            style={{ width: 85 }}
+          />
+          <button
+            className="btn"
+            disabled={
+              !file ||
+              uploadMut.isPending ||
+              !name.trim() ||
+              !trialCol.trim() ||
+              !eventCol.trim() ||
+              !lossCol.trim() ||
+              !rpCol.trim() ||
+              numTrials === '' ||
+              !Number.isFinite(numTrials) ||
+              numTrials <= 0
+            }
+            onClick={() => uploadMut.mutate()}
+          >
             {uploadMut.isPending ? 'Ingesting...' : 'Ingest to Parquet'}
           </button>
         </div>

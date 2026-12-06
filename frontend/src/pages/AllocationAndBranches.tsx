@@ -16,7 +16,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
   const qc = useQueryClient();
   const [allocMethod, setAllocMethod] = useState('TAIL_RELIEF_COTVAR');
   const [retroLimit, setRetroLimit] = useState(25);
-  const [branchName, setBranchName] = useState('Cut FL Wind 50%');
+  const [branchName, setBranchName] = useState('');
   const [farmersShare, setFarmersShare] = useState(0.5);
   const [targetRoc, setTargetRoc] = useState(0.0);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -259,7 +259,13 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
             <span>Portfolio Branches & Backtest · 1990–2025</span>
           </div>
           <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
-            <input value={branchName} onChange={(e) => setBranchName(e.target.value)} style={{ width: 160 }} />
+            <input
+              value={branchName}
+              autoComplete="off"
+              placeholder="Branch name"
+              onChange={(e) => setBranchName(e.target.value)}
+              style={{ width: 160 }}
+            />
             <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
               Farmers Share (%)
               <input
@@ -270,7 +276,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
                 style={{ width: 65, marginLeft: 4 }}
               />
             </label>
-            <button className="btn" onClick={() => createBranchMut.mutate()}>
+            <button className="btn" disabled={!branchName.trim() || createBranchMut.isPending} onClick={() => createBranchMut.mutate()}>
               Branch, Diff & Backtest
             </button>
           </div>

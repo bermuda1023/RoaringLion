@@ -40,9 +40,7 @@ export function CatModelsAndOps({
 } = {}) {
   const qc = useQueryClient();
   const [vendor, setVendor] = useState('RMS');
-  const [slipText, setSlipText] = useState(
-    'Cedent: Beacon Property Mutual. Layer: 30m xs 85m Florida Windstorm Cat XL, 21.5% ROL, 72 hours clause.',
-  );
+  const [slipText, setSlipText] = useState('');
   const [jobSort, setJobSort] = useState<TableSort | null>(null);
   const [eeSort, setEeSort] = useState<TableSort | null>(null);
   const [invSort, setInvSort] = useState<TableSort | null>(null);
@@ -280,12 +278,14 @@ export function CatModelsAndOps({
         <div className="card">
           <div className="card-title">
             <span>Slip Intake</span>
-            <button className="btn" onClick={() => slipMut.mutate()}>
+            <button className="btn" disabled={!slipText.trim() || slipMut.isPending} onClick={() => slipMut.mutate()}>
               Extract Draft Terms
             </button>
           </div>
           <textarea
             value={slipText}
+            autoComplete="off"
+            placeholder="Paste slip wording"
             onChange={(e) => setSlipText(e.target.value)}
             rows={3}
             style={{ width: '100%', background: 'var(--surface-sunken)', color: 'var(--text)', border: '1px solid var(--border-strong)', borderRadius: 6, padding: 8, fontSize: 12 }}
