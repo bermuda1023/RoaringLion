@@ -1823,6 +1823,58 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(browserStorageSnapshot()).toBe(storedBefore);
   });
 
+  it('shows AEP or OEP and VaR or TVaR on a tail cap, with peril and region as separate controls', async () => {
+    await openConfig();
+    fireEvent.click(screen.getByRole('button', { name: '+ TVaR Cap' }));
+    const measure = screen.getByLabelText('Constraint tail measure 1') as HTMLSelectElement;
+    const basis = screen.getByLabelText('Constraint tail basis 1') as HTMLSelectElement;
+    const peril = screen.getByLabelText('Constraint peril 1') as HTMLSelectElement;
+    const region = screen.getByLabelText('Constraint region 1') as HTMLSelectElement;
+    expect(measure.value).toBe('TVAR');
+    expect(basis.value).toBe('AEP');
+    expect(screen.getByTestId('constraint-tail-label-0').textContent).toContain('AEP TVaR');
+    expect(screen.getByTestId('constraint-tail-label-0').textContent).toContain('full-year total');
+    const perilText = [...peril.options].map((option) => option.text).join(' ');
+    const regionText = [...region.options].map((option) => option.text).join(' ');
+    expect(perilText).toContain('Hurricane / Windstorm');
+    expect(perilText).toContain('Earthquake');
+    expect(regionText).toContain('California');
+    expect(regionText).toContain('US Northeast');
+    expect(peril).not.toBe(region);
+
+    fireEvent.change(measure, { target: { value: 'VAR' } });
+    fireEvent.change(basis, { target: { value: 'OEP' } });
+    fireEvent.change(peril, { target: { value: 'EQ' } });
+    expect(screen.getByTestId('constraint-tail-label-0').textContent).toContain('OEP VaR');
+    expect(screen.getByTestId('constraint-tail-label-0').textContent).toContain('largest event');
+
+    const sent = (await runAndGetPayload()) as ExplorePayload & {
+      maxTvar100M?: number | null;
+      maxTvar250M?: number | null;
+      tvarCaps?: {
+        returnPeriod: number;
+        measure?: string;
+        basis?: string;
+        peril: string | null;
+        region: string | null;
+        regionPerilKey: string | null;
+      }[];
+    };
+    expect(sent.maxTvar100M).toBeNull();
+    expect(sent.maxTvar250M).toBeNull();
+    expect(sent.tvarCaps).toEqual([
+      {
+        returnPeriod: 500,
+        maxTvarM: 130,
+        regionPerilKey: null,
+        peril: 'EQ',
+        region: null,
+        measure: 'VAR',
+        basis: 'OEP',
+      },
+    ]);
+  });
+
   it('matches each Tail VaR chip to the cap that is sent', async () => {
     postMock.mockImplementation(async (url: string, body?: unknown) => {
       if (String(url).startsWith('/api/optimizer/baseline')) {

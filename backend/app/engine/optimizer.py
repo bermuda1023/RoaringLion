@@ -33,6 +33,7 @@ from app.models.domain import BreadcrumbStep, GraphNodeSpec, ProgrammeDeal, RunM
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ProgrammeStatus, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.engine.constraint_scope import layer_in_scope, scope_is_whole_book, scope_phrase, tail_statistic
 from app.services.loss_files import split_region_peril
 from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
 from app.services.sim_sets import _trim_memory
@@ -105,8 +106,19 @@ def optimizer_link_target_statuses(included_statuses: list[ProgrammeStatus] | No
 
 
 class RegionPerilCap(CamelModel):
-    region_peril_key: str
+    region_peril_key: str | None = None
+    peril: str | None = None
+    region: str | None = None
     max_limit_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _need_scope(self):
+        self.region_peril_key = _blank_code(self.region_peril_key)
+        self.peril = _blank_code(self.peril)
+        self.region = _blank_code(self.region)
+        if scope_is_whole_book(peril=self.peril, region=self.region, region_peril_key=self.region_peril_key):
+            raise ValueError("A region-peril cap needs a peril, a region, or a regionPerilKey")
+        return self
 
 
 class LayerParticipationBound(CamelModel):
@@ -288,6 +300,8 @@ class RocConstraint(CamelModel):
     metric: RocMetricType = "VAR"
     return_period: float | None = Field(default=10.0, ge=2.0, le=1000.0, allow_inf_nan=False)
     min_roc_pct: float = Field(default=0.0, ge=-100.0, le=200.0, allow_inf_nan=False)
+    # AEP is the full-year total the solver already uses. OEP is the largest event in each of those trials.
+    basis: Literal["AEP", "OEP"] = "AEP"
 
     @model_validator(mode="after")
     def _check_rp(self):
@@ -296,10 +310,29 @@ class RocConstraint(CamelModel):
         return self
 
 
+def _blank_code(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 class TvarCapConstraint(CamelModel):
     return_period: float = Field(ge=5, le=1000, allow_inf_nan=False)
     max_tvar_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
     region_peril_key: str | None = None
+    peril: str | None = None
+    region: str | None = None
+    # Default stays TVaR of the full-year total. VaR and OEP select another statistic of the same trials.
+    measure: Literal["TVAR", "VAR"] = "TVAR"
+    basis: Literal["AEP", "OEP"] = "AEP"
+
+    @model_validator(mode="after")
+    def _blank_scope(self):
+        self.region_peril_key = _blank_code(self.region_peril_key)
+        self.peril = _blank_code(self.peril)
+        self.region = _blank_code(self.region)
+        return self
 
 
 class OptimizerRequest(CamelModel):
@@ -873,6 +906,7 @@ def _evaluate_for_rollup(
     industry_yelt: YeltTable | None = None,
     portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
     snapshot_hashes_out: dict[str, str] | None = None,
+    occurrence_out: dict[str, np.ndarray] | None = None,
 ) -> tuple[ProgrammeDeal, dict[str, np.ndarray], dict[str, np.ndarray], set[str]]:
     """Evaluate a programme's graph and make its unplaced layers scalable.
 
@@ -895,12 +929,15 @@ def _evaluate_for_rollup(
         portfolio_unl_resolver=portfolio_unl_resolver,
         compute_metrics=False,
         need_events=False,
+        need_occurrence=occurrence_out is not None,
     )
     if snapshot_hashes_out is not None:
         for k, h in dag_resp.manifest.input_hashes.items():
             if k.startswith("portfolio_snapshot:"):
                 snapshot_hashes_out[k] = h
     ann, rip = out["annual"][view.value], out["rip"][view.value]
+    if occurrence_out is not None:
+        occurrence_out.update(out.get("occurrence", {}).get(view.value, {}))
     unplaced = {n.node_id for n in programme.graph.nodes if _is_unplaced(n, programme.signed_line)}
     if not unplaced:
         return programme, ann, rip, unplaced
@@ -939,9 +976,12 @@ def _evaluate_for_rollup(
                 portfolio_unl_resolver=portfolio_unl_resolver,
                 compute_metrics=False,
                 need_events=False,
+                need_occurrence=occurrence_out is not None,
             )
         ann[node_id] = runs[at_full]["annual"][view.value][node_id]
         rip[node_id] = runs[at_full]["rip"][view.value][node_id]
+        if occurrence_out is not None:
+            occurrence_out[node_id] = runs[at_full]["occurrence"][view.value][node_id]
     return _with_full_share(programme, unplaced), ann, rip, unplaced
 
 
@@ -955,6 +995,7 @@ def _build_vectors(
     snapshot_hashes_out: dict[str, str] | None = None,
     *,
     build_matrix: bool = True,
+    occurrence_holder: list[np.ndarray] | None = None,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
     """Build 100%-share annual loss vectors (M x N) at either DEAL or LAYER granularity + optional retro ILW.
 
@@ -1008,10 +1049,13 @@ def _build_vectors(
     deferred_progs: list[ProgrammeDeal] = []
     deferred_ann: dict[str, dict[str, np.ndarray]] = {}
     deferred_rip: dict[str, dict[str, np.ndarray]] = {}
+    deferred_occ: dict[str, dict[str, np.ndarray]] = {}
     unplaced_layers: set[tuple[str, str]] = set()
+    need_occ = occurrence_holder is not None and build_matrix
 
     for p in active_progs:
         needs_unl = any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in p.graph.nodes)
+        occ_bucket: dict[str, np.ndarray] | None = {} if need_occ else None
         restated, ann, rip, unplaced = _evaluate_for_rollup(
             p,
             yelt,
@@ -1019,12 +1063,15 @@ def _build_vectors(
             industry_yelt=ind_yelt,
             portfolio_unl_resolver=_effective_unl_resolver if needs_unl else None,
             snapshot_hashes_out=snapshot_hashes_out,
+            occurrence_out=occ_bucket,
         )
         unplaced_layers.update((p.programme_id, layer_id) for layer_id in unplaced)
         if p.programme_id in deferred_ids:
             deferred_progs.append(restated)
             deferred_ann[p.programme_id] = ann
             deferred_rip[p.programme_id] = rip
+            if occ_bucket is not None:
+                deferred_occ[p.programme_id] = occ_bucket
         else:
             local_entries = extract_rollup_layers(
                 [restated],
@@ -1035,6 +1082,7 @@ def _build_vectors(
                 include_placed=not is_layer_mode,
                 include_rip_vecs=False,
                 consume_maps=True,
+                occ_by_prog={p.programme_id: occ_bucket} if occ_bucket is not None else None,
             )
             del ann, rip
             if not build_matrix and is_layer_mode:
@@ -1054,10 +1102,12 @@ def _build_vectors(
                 include_placed=not is_layer_mode,
                 include_rip_vecs=False,
                 consume_maps=True,
+                occ_by_prog=deferred_occ if need_occ else None,
             )
         )
         deferred_ann.clear()
         deferred_rip.clear()
+        deferred_occ.clear()
 
     for entry in rollup_entries:
         if (entry.programme_id, entry.layer_id) in unplaced_layers:
@@ -1069,9 +1119,12 @@ def _build_vectors(
             if len(entry.loss_vec):
                 entry.loss_vec = np.zeros_like(entry.loss_vec_1x)
 
+    occ_mat: np.ndarray | None = None
     if is_layer_mode:
         total_rows = len(rollup_entries) + (1 if has_ilw_cand else 0)
         mat = np.empty((total_rows, yelt.num_trials), dtype=np.float32) if build_matrix else np.zeros((0, 0), dtype=np.float32)
+        if need_occ:
+            occ_mat = np.empty((total_rows, yelt.num_trials), dtype=np.float32)
         row_idx = 0
         for i in range(len(rollup_entries)):
             entry = rollup_entries[i]
@@ -1119,6 +1172,12 @@ def _build_vectors(
                     mat[row_idx] = -loss_1x
                 else:
                     mat[row_idx] = loss_1x
+                if occ_mat is not None:
+                    src = entry.occ_vec_1x
+                    if len(src) == mat.shape[1]:
+                        occ_mat[row_idx] = -src if entry.is_hedge else src
+                    else:
+                        occ_mat[row_idx] = mat[row_idx]
             row_idx += 1
             del entry, loss_1x
         rollup_entries.clear()
@@ -1130,25 +1189,37 @@ def _build_vectors(
         active_with_entries = [p for p in active_progs if by_prog.get(p.programme_id)]
         total_rows = len(active_with_entries) + (1 if has_ilw_cand else 0)
         mat = np.empty((total_rows, yelt.num_trials), dtype=np.float32) if build_matrix else np.zeros((0, 0), dtype=np.float32)
+        if need_occ:
+            occ_mat = np.empty((total_rows, yelt.num_trials), dtype=np.float32)
         row_idx = 0
         for p in active_with_entries:
             p_entries = by_prog.pop(p.programme_id)
             ann_total = np.zeros(yelt.num_trials, dtype=np.float64)
+            occ_total = np.zeros(yelt.num_trials, dtype=np.float64) if need_occ else None
             no_line_held = p.signed_line <= _UNPLACED_SHARE or all(
                 entry.signed_line <= _UNPLACED_SHARE for entry in p_entries
             )
             if no_line_held:
                 for entry in p_entries:
                     ann_total += entry.loss_vec_1x
+                    if occ_total is not None:
+                        src = entry.occ_vec_1x
+                        occ_total += src if len(src) == yelt.num_trials else entry.loss_vec_1x
                 loss_1x = ann_total
                 rip_1x = sum(entry.expected_rip_1x for entry in p_entries)
                 prem_1x = sum(entry.prem_1x for entry in p_entries)
                 lim_1x = sum(entry.limit_1x for entry in p_entries)
                 cap_1x = sum(deployed_capital_m(entry.limit_1x, entry.prem_1x, is_hedge=entry.is_hedge) for entry in p_entries)
             else:
+                scale = 1.0 / max(p.signed_line, 1e-6)
                 for entry in p_entries:
                     ann_total += entry.loss_vec
-                scale = 1.0 / max(p.signed_line, 1e-6)
+                    if occ_total is not None:
+                        src = entry.occ_vec_1x
+                        if len(src) == yelt.num_trials:
+                            occ_total += src
+                        else:
+                            occ_total += entry.loss_vec * scale
                 ann_total *= scale
                 loss_1x = ann_total
                 rip_1x = sum(entry.expected_rip for entry in p_entries) * scale
@@ -1197,6 +1268,8 @@ def _build_vectors(
                     mat[row_idx] = -loss_1x
                 else:
                     mat[row_idx] = loss_1x
+                if occ_mat is not None and occ_total is not None:
+                    occ_mat[row_idx] = -occ_total if p_is_hedge else occ_total
             row_idx += 1
             del p_entries, loss_1x
 
@@ -1247,6 +1320,8 @@ def _build_vectors(
         })
         if build_matrix:
             mat[row_idx] = -payout
+            if occ_mat is not None:
+                occ_mat[row_idx] = mat[row_idx]
         row_idx += 1
 
     if req.suggest_retro_from_market and build_matrix and mat.size:
@@ -1255,8 +1330,12 @@ def _build_vectors(
         if market_items:
             extra = np.vstack([-(it.pop("recovery")) for it in market_items]).astype(np.float32)
             mat = np.vstack([mat, extra])
+            if occ_mat is not None:
+                occ_mat = np.vstack([occ_mat, extra])
             items.extend(market_items)
 
+    if occurrence_holder is not None and occ_mat is not None:
+        occurrence_holder.append(occ_mat)
     return items, mat
 
 
@@ -2116,7 +2195,8 @@ def _roc_constraint_label(rc: RocConstraint) -> str:
         return "Min Expected RoC (%)"
     rp = int(round(float(rc.return_period or 10.0)))
     suffix = "TVaR" if rc.metric == "TVAR" else "VaR"
-    return f"Min 1-in-{rp} RoC ({suffix}) (%)"
+    basis = "OEP " if rc.basis == "OEP" else ""
+    return f"Min 1-in-{rp} {basis}RoC ({suffix}) (%)"
 
 
 # Modal sets this to the physical cores reserved for the optimizer function.
@@ -2228,6 +2308,113 @@ class _HighsModelHandle:
     roc_constraints: list[RocConstraint] | None = None
     user_tvar_100_m: float | None = None
     user_tvar_250_m: float | None = None
+    var_caps: list[TvarCapConstraint] | None = None
+    scope_items: list[dict[str, Any]] | None = None
+    occ_mat: np.ndarray | None = None
+
+
+def _request_needs_occurrence(req: OptimizerRequest) -> bool:
+    """OEP constraints need the largest event in each trial. AEP solves do not allocate that matrix."""
+    if any(tc.basis == "OEP" for tc in req.tvar_caps):
+        return True
+    return any(rc.basis == "OEP" and rc.metric in ("VAR", "TVAR") for rc in req.roc_constraints)
+
+
+def _scope_idxs(
+    items: list[dict[str, Any]],
+    *,
+    peril: str | None,
+    region: str | None,
+    region_peril_key: str | None,
+) -> list[int]:
+    return [
+        i
+        for i, it in enumerate(items)
+        if layer_in_scope(
+            list(it.get("region_perils") or []),
+            peril=peril,
+            region=region,
+            region_peril_key=region_peril_key,
+        )
+    ]
+
+
+def _scope_label(*, peril: str | None, region: str | None, region_peril_key: str | None) -> str:
+    phrase = scope_phrase(peril=peril, region=region, region_peril_key=region_peril_key).strip()
+    if phrase.startswith("[") and phrase.endswith("]"):
+        return phrase[1:-1]
+    return phrase
+
+
+def _loss_matrix_for(basis: str, mat: np.ndarray, occ_mat: np.ndarray | None) -> np.ndarray:
+    if basis == "OEP" and occ_mat is not None and occ_mat.shape == mat.shape:
+        return occ_mat
+    return mat
+
+
+def _scoped_port_loss(loss_mat: np.ndarray, weights: np.ndarray, idxs: list[int]) -> np.ndarray:
+    port = np.zeros(loss_mat.shape[1], dtype=np.float64)
+    for i in idxs:
+        wi = float(weights[i])
+        if abs(wi) > 1e-12:
+            port += wi * loss_mat[i]
+    return port
+
+
+def _tail_index_for(mat: np.ndarray, occ_mat: np.ndarray | None) -> np.ndarray:
+    idx = _select_tail_scenarios(mat)
+    if occ_mat is None:
+        return idx
+    extra = _select_tail_scenarios(occ_mat)
+    return np.unique(np.concatenate([idx, extra]))
+
+
+def _missing_for_basis(
+    mat: np.ndarray,
+    occ_mat: np.ndarray | None,
+    tail_idx: np.ndarray,
+    weights: np.ndarray,
+    *,
+    top_k: int = 1200,
+) -> np.ndarray:
+    missing = _missing_tail_trials(mat, tail_idx, weights, top_k=top_k)
+    if occ_mat is None:
+        return missing
+    extra = _missing_tail_trials(occ_mat, tail_idx, weights, top_k=top_k)
+    if len(extra) == 0:
+        return missing
+    if len(missing) == 0:
+        return extra
+    return np.unique(np.concatenate([missing, extra]))
+
+
+def _take_occurrence(holder: list[np.ndarray] | None) -> np.ndarray | None:
+    if not holder:
+        return None
+    return holder[0]
+
+
+def _build_vectors_with_occurrence(
+    programmes: list[ProgrammeDeal],
+    yelt: YeltTable,
+    ind_yelt: YeltTable,
+    req: OptimizerRequest,
+    all_programmes: dict[str, ProgrammeDeal] | None = None,
+    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    snapshot_hashes_out: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray | None]:
+    holder: list[np.ndarray] | None = [] if _request_needs_occurrence(req) else None
+    items, mat = _build_vectors(
+        programmes,
+        yelt,
+        ind_yelt,
+        req,
+        all_programmes,
+        portfolio_unl_resolver=portfolio_unl_resolver,
+        snapshot_hashes_out=snapshot_hashes_out,
+        occurrence_holder=holder,
+    )
+    return items, mat, _take_occurrence(holder)
 
 
 def _request_uses_integers(req: OptimizerRequest) -> bool:
@@ -2248,6 +2435,8 @@ def _build_highs_model(
     mat: np.ndarray,
     tail_mat: np.ndarray,
     include_tvar_1000: bool = False,
+    occ_mat: np.ndarray | None = None,
+    occ_tail: np.ndarray | None = None,
 ) -> _HighsModelHandle:
     """Build the HiGHS LP/MILP model once so frontier sweeps can update TVaR bounds and warm-start."""
     m, n_trials = mat.shape
@@ -2341,13 +2530,16 @@ def _build_highs_model(
         for s in range(s_count):
             h.changeColCost(z250_start + s, lam * inv_250)
 
-    # Extra dynamic TVaR constraints (arbitrary return periods, optional region-peril filter)
-    extra_tvar_specs: list[tuple[TvarCapConstraint, int, int, list[int], float]] = []
+    # Extra tail caps. TVaR keeps the Rockafellar-Uryasev rows. VaR is a cut, not an epigraph.
+    # OEP reads the largest-event column of the same scenario. AEP reads the full-year column.
+    extra_tvar_specs: list[tuple[TvarCapConstraint, int, int, list[int], float, bool]] = []
+    var_caps: list[TvarCapConstraint] = []
     for tc in req.tvar_caps:
-        if tc.region_peril_key:
-            sub_idxs = [i for i, it in enumerate(items) if tc.region_peril_key in it["region_perils"]]
-        else:
-            sub_idxs = list(range(m))
+        sub_idxs = _scope_idxs(items, peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
+        if tc.measure == "VAR":
+            if sub_idxs:
+                var_caps.append(tc)
+            continue
         if not sub_idxs:
             continue
         a_idx = next_var
@@ -2357,7 +2549,7 @@ def _build_highs_model(
             h.addVar(0.0, highspy.kHighsInf)
         next_var = z_start + s_count
         inv_rp = 1.0 / ((1.0 / tc.return_period) * n_trials)
-        extra_tvar_specs.append((tc, a_idx, z_start, sub_idxs, inv_rp))
+        extra_tvar_specs.append((tc, a_idx, z_start, sub_idxs, inv_rp, tc.basis == "OEP"))
 
     named_rows: list[tuple[str, int, float, str | None]] = []
     row_cursor = 0
@@ -2474,12 +2666,22 @@ def _build_highs_model(
             tag="el_cap",
         )
 
-    # 5. Region-Peril Limit Caps
+    # 5. Region-Peril Limit Caps. A layer counts once. Empty region is the whole peril.
     for cap in req.region_peril_caps:
-        rp_idxs = [i for i in assumed_idxs if cap.region_peril_key in items[i]["region_perils"]]
+        rp_idxs = [
+            i
+            for i in assumed_idxs
+            if layer_in_scope(
+                list(items[i]["region_perils"]),
+                peril=cap.peril,
+                region=cap.region,
+                region_peril_key=cap.region_peril_key,
+            )
+        ]
         if rp_idxs:
+            label = _scope_label(peril=cap.peril, region=cap.region, region_peril_key=cap.region_peril_key) or cap.region_peril_key
             add_named_row(
-                f"Region-Peril Cap: {cap.region_peril_key} ($M)",
+                f"Region-Peril Cap: {label} ($M)",
                 -highspy.kHighsInf,
                 float(cap.max_limit_m),
                 rp_idxs,
@@ -2512,11 +2714,15 @@ def _build_highs_model(
         ]
         add_named_row("Max Retro Spend (% Gross Prem)", -highspy.kHighsInf, 0.0, r_idx, r_val)
 
-    # 8. Extra dynamic TVaR constraints
-    for tc, a_idx, z_start, _, inv_rp in extra_tvar_specs:
-        scope = f" [{tc.region_peril_key}]" if tc.region_peril_key else ""
+    # 8. Extra dynamic TVaR constraints. AEP TVaR keeps the historical name.
+    for tc, a_idx, z_start, _, inv_rp, _use_occ in extra_tvar_specs:
+        scope = scope_phrase(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
+        if tc.basis == "OEP":
+            title = f"Max 1-in-{int(tc.return_period)} OEP TVaR{scope} ($M)"
+        else:
+            title = f"Max 1-in-{int(tc.return_period)} TVaR{scope} ($M)"
         add_named_row(
-            f"Max 1-in-{int(tc.return_period)} TVaR{scope} ($M)",
+            title,
             -highspy.kHighsInf,
             float(tc.max_tvar_m),
             [a_idx] + list(range(z_start, z_start + s_count)),
@@ -2579,11 +2785,12 @@ def _build_highs_model(
         if float(np.sum(eq_w)) > 1e-6:
             seed_weights.append(eq_w)
         for sw in seed_weights:
-            s_loss = _portfolio_loss_vec(mat, sw)
             for rc in tvar_roc_constraints:
                 rp = float(rc.return_period or 10.0)
                 rhs = yield_m - (float(rc.min_roc_pct) / 100.0) * float(req.total_capital)
-                grad = _tvar_subgradient(mat, s_loss, rp)
+                loss_mat = _loss_matrix_for(rc.basis, mat, occ_mat)
+                s_loss = _portfolio_loss_vec(loss_mat, sw)
+                grad = _tvar_subgradient(loss_mat, s_loss, rp)
                 coeffs = [float(grad[i] - net_income_1x[i]) for i in range(m)]
                 h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), coeffs)
                 row_cursor += 1
@@ -2599,15 +2806,16 @@ def _build_highs_model(
             h.addRow(-highspy.kHighsInf, 0.0, len(nz_list) + 2, nz_list + [alpha250_idx, z250_start + s], vals_list + [-1.0, -1.0])
             if alpha1000_idx is not None and z1000_start is not None:
                 h.addRow(-highspy.kHighsInf, 0.0, len(nz_list) + 2, nz_list + [alpha1000_idx, z1000_start + s], vals_list + [-1.0, -1.0])
-        for _, a_idx, z_start, sub_idxs, _ in extra_tvar_specs:
-            sub_nz = [i for i in sub_idxs if abs(col[i]) > 1e-12]
+        for _, a_idx, z_start, sub_idxs, _, use_occ in extra_tvar_specs:
+            spec_col = occ_tail[:, s] if use_occ and occ_tail is not None else col
+            sub_nz = [i for i in sub_idxs if abs(float(spec_col[i])) > 1e-12]
             if sub_nz:
                 h.addRow(
                     -highspy.kHighsInf,
                     0.0,
                     len(sub_nz) + 2,
                     sub_nz + [a_idx, z_start + s],
-                    [float(col[i]) for i in sub_nz] + [-1.0, -1.0],
+                    [float(spec_col[i]) for i in sub_nz] + [-1.0, -1.0],
                 )
 
     return _HighsModelHandle(
@@ -2634,6 +2842,9 @@ def _build_highs_model(
         roc_constraints=list(req.roc_constraints),
         user_tvar_100_m=user_tvar_100,
         user_tvar_250_m=user_tvar_250,
+        var_caps=var_caps,
+        scope_items=items,
+        occ_mat=occ_mat,
     )
 
 
@@ -2645,7 +2856,10 @@ def _extract_diagnostics(
     sol: Any,
     ub_overrides: dict[int, float] | None = None,
     w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
 ) -> list[ConstraintDiagnostic]:
+    if occ_mat is None:
+        occ_mat = handle.occ_mat
     ub_map = ub_overrides or {}
     row_duals = sol.row_dual if (not handle.use_milp and sol is not None) else []
     row_values = sol.row_value if sol is not None else []
@@ -2711,13 +2925,16 @@ def _extract_diagnostics(
 
     rp_rocs = [rc for rc in (handle.roc_constraints or []) if rc.metric in ("VAR", "TVAR")]
     if rp_rocs:
-        port_loss = _portfolio_loss_vec(mat, opt_w)
-        unique_rps = sorted({float(rc.return_period or 10.0) for rc in rp_rocs})
-        vt = _eval_var_tvar_at_rps(port_loss, unique_rps)
         net_inc = float(np.dot(opt_w, handle.net_income_1x))
+        aep_rps = sorted({float(rc.return_period or 10.0) for rc in rp_rocs if rc.basis != "OEP"})
+        aep_vt = _eval_var_tvar_at_rps(_portfolio_loss_vec(mat, opt_w), aep_rps) if aep_rps else {}
         for rc in rp_rocs:
             rp = float(rc.return_period or 10.0)
-            loss_rp = vt[rp][0] if rc.metric == "VAR" else vt[rp][1]
+            if rc.basis == "OEP":
+                pair = _eval_var_tvar_at_rps(_portfolio_loss_vec(_loss_matrix_for("OEP", mat, occ_mat), opt_w), [rp])[rp]
+            else:
+                pair = aep_vt[rp]
+            loss_rp = tail_statistic(pair[0], pair[1], rc.metric)
             act_roc = ((net_inc + yield_m - loss_rp) / handle.total_capital) * 100.0
             slack = act_roc - float(rc.min_roc_pct)
             diags.append(
@@ -2744,7 +2961,10 @@ def _enforce_roc_cutting_planes(
     max_iters: int = 16,
     tol_pct: float = 0.05,
     restore_var_cuts: bool = False,
+    occ_mat: np.ndarray | None = None,
 ) -> tuple[str, Any, np.ndarray, int]:
+    if occ_mat is None:
+        occ_mat = handle.occ_mat
     """Iteratively add exact TVaR / local Co-VaR cuts until all return-period RoC constraints hold on 100k trials.
 
     Returns (status_str, sol, opt_w, temp_var_cut_start_row) where temp_var_cut_start_row >= 0
@@ -2767,18 +2987,25 @@ def _enforce_roc_cutting_planes(
     best_feasible_profit = -float("inf")
 
     for it_num in range(max_iters):
-        port_loss = _portfolio_loss_vec(mat, opt_w)
-        vt = _eval_var_tvar_at_rps(port_loss, unique_rps)
         net_inc = float(np.dot(opt_w, handle.net_income_1x))
+        aep_loss = _portfolio_loss_vec(mat, opt_w)
+        aep_vt = _eval_var_tvar_at_rps(aep_loss, unique_rps)
 
-        violated_cuts: list[tuple[RocConstraint, float, bool]] = []
+        violated_cuts: list[tuple[RocConstraint, float, bool, np.ndarray, np.ndarray]] = []
         for rc in rp_rocs:
             rp = float(rc.return_period or 10.0)
-            loss_rp = vt[rp][0] if rc.metric == "VAR" else vt[rp][1]
+            loss_mat = _loss_matrix_for(rc.basis, mat, occ_mat)
+            if rc.basis == "OEP":
+                port_loss = _portfolio_loss_vec(loss_mat, opt_w)
+                pair = _eval_var_tvar_at_rps(port_loss, [rp])[rp]
+            else:
+                port_loss = aep_loss
+                pair = aep_vt[rp]
+            loss_rp = tail_statistic(pair[0], pair[1], rc.metric)
             act_roc = ((net_inc + yield_m - loss_rp) / handle.total_capital) * 100.0
             if act_roc < float(rc.min_roc_pct) - tol_pct:
                 use_tvar_grad = rc.metric == "TVAR" or it_num >= 8
-                violated_cuts.append((rc, loss_rp, use_tvar_grad))
+                violated_cuts.append((rc, loss_rp, use_tvar_grad, loss_mat, port_loss))
 
         if not violated_cuts:
             prof = float(np.dot(opt_w, handle.profit_1x))
@@ -2789,13 +3016,13 @@ def _enforce_roc_cutting_planes(
                 best_feasible_profit = prof
             break
 
-        for rc, loss_rp, use_tvar_grad in violated_cuts:
+        for rc, loss_rp, use_tvar_grad, loss_mat, port_loss in violated_cuts:
             rp = float(rc.return_period or 10.0)
             rhs = yield_m - (float(rc.min_roc_pct) / 100.0) * handle.total_capital
             if use_tvar_grad:
-                grad = _tvar_subgradient(mat, port_loss, rp)
+                grad = _tvar_subgradient(loss_mat, port_loss, rp)
             else:
-                grad = _var_local_gradient(mat, port_loss, opt_w, rp, loss_rp)
+                grad = _var_local_gradient(loss_mat, port_loss, opt_w, rp, loss_rp)
             coeffs = [float(grad[i] - handle.net_income_1x[i]) for i in range(m)]
             h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), coeffs)
             if rc.metric == "VAR":
@@ -2812,6 +3039,66 @@ def _enforce_roc_cutting_planes(
         opt_w = cand_w if np.all(np.isfinite(cand_w)) else handle.cur_w
 
     return status_str, sol, opt_w, (temp_var_start if (restore_var_cuts and var_cuts_added > 0) else -1)
+
+
+def _enforce_var_cap_cuts(
+    handle: _HighsModelHandle,
+    *,
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    occ_mat: np.ndarray | None,
+    status_str: str,
+    sol: Any,
+    opt_w: np.ndarray,
+    max_iters: int = 8,
+) -> tuple[str, Any, np.ndarray, int]:
+    """VaR is not a Rockafellar-Uryasev epigraph. Cut it with the same local Co-VaR gradient RoC already uses.
+
+    The returned row index is where those cuts start. They are local, so the caller drops them
+    before the same model is solved again.
+    """
+    caps = list(handle.var_caps or [])
+    if not caps or status_str not in ("Optimal", "Feasible"):
+        return status_str, sol, opt_w, -1
+    h = handle.highs
+    m = handle.m
+    cut_start = h.getNumRow()
+    for _ in range(max_iters):
+        added = False
+        for tc in caps:
+            loss_mat = _loss_matrix_for(tc.basis, mat, occ_mat)
+            idxs = _scope_idxs(items or [], peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
+            if not idxs or loss_mat.shape[1] == 0:
+                continue
+            port = _scoped_port_loss(loss_mat, opt_w, idxs)
+            rp = float(tc.return_period)
+            var_v, _tvar_v = _eval_var_tvar_at_rps(port, [rp])[rp]
+            if var_v <= float(tc.max_tvar_m) + _TVAR_ABS_EPS:
+                continue
+            grad = _var_local_gradient(loss_mat, port, opt_w, rp, var_v)
+            allowed = set(idxs)
+            for i in range(m):
+                if i not in allowed:
+                    grad[i] = 0.0
+            raw = float(np.dot(grad, opt_w))
+            if abs(raw) > 1e-9 and var_v > 1e-9:
+                grad *= var_v / raw
+            h.addRow(-highspy.kHighsInf, float(tc.max_tvar_m), m, list(range(m)), [float(v) for v in grad])
+            added = True
+        if not added:
+            break
+        h.run()
+        status_str = h.modelStatusToString(h.getModelStatus())
+        sol = h.getSolution()
+        if status_str not in ("Optimal", "Feasible") or len(sol.col_value) < m:
+            break
+        candidate = np.array(sol.col_value[:m], dtype=np.float64)
+        if not np.all(np.isfinite(candidate)):
+            break
+        opt_w = candidate
+    if h.getNumRow() <= cut_start:
+        cut_start = -1
+    return status_str, sol, opt_w, cut_start
 
 
 def _solve_handle(
@@ -2853,6 +3140,7 @@ def _solve_handle(
     else:
         opt_w = handle.cur_w
 
+    occ_mat = handle.occ_mat
     status_str, sol, opt_w, temp_cut_start = _enforce_roc_cutting_planes(
         handle,
         mat=mat,
@@ -2860,11 +3148,23 @@ def _solve_handle(
         sol=sol,
         opt_w=opt_w,
         restore_var_cuts=restore_var_cuts,
+        occ_mat=occ_mat,
+    )
+    status_str, sol, opt_w, var_cut_start = _enforce_var_cap_cuts(
+        handle,
+        items=handle.scope_items or [],
+        mat=mat,
+        occ_mat=occ_mat,
+        status_str=status_str,
+        sol=sol,
+        opt_w=opt_w,
     )
 
     diags = _extract_diagnostics(
-        handle, mat=mat, opt_w=opt_w, sol=sol, ub_overrides=ub_overrides, w_mat_buf=w_mat_buf
+        handle, mat=mat, opt_w=opt_w, sol=sol, ub_overrides=ub_overrides, w_mat_buf=w_mat_buf, occ_mat=occ_mat
     )
+    if var_cut_start >= 0 and h.getNumRow() > var_cut_start:
+        h.deleteRows(var_cut_start, h.getNumRow() - 1)
     if temp_cut_start >= 0 and h.getNumRow() > temp_cut_start:
         h.deleteRows(temp_cut_start, h.getNumRow() - 1)
     solver_name = "HiGHS MILP" if handle.use_milp else "HiGHS LP"
@@ -2878,6 +3178,8 @@ def _solve_max_return_on_collateral(
     mat: np.ndarray,
     tail_mat: np.ndarray,
     w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
+    occ_tail: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
     """Maximize expected underwriting profit / trust collateral.
 
@@ -2887,7 +3189,9 @@ def _solve_max_return_on_collateral(
     the largest-profit portfolio that still holds the optimal ratio.
     """
     base_req = req.model_copy(update={"objective": "MAX_EXPECTED_PROFIT"})
-    handle = _build_highs_model(req=base_req, items=items, mat=mat, tail_mat=tail_mat)
+    handle = _build_highs_model(
+        req=base_req, items=items, mat=mat, tail_mat=tail_mat, occ_mat=occ_mat, occ_tail=occ_tail
+    )
     h = handle.highs
     m = handle.m
     profit = handle.profit_1x
@@ -2982,6 +3286,16 @@ def _solve_max_return_on_collateral(
         best_status, best_sol, best_w, _ = _enforce_roc_cutting_planes(
             handle, mat=mat, status_str=best_status, sol=best_sol, opt_w=best_w, max_iters=12
         )
+    if handle.var_caps:
+        best_status, best_sol, best_w, _ = _enforce_var_cap_cuts(
+            handle,
+            items=items,
+            mat=mat,
+            occ_mat=occ_mat,
+            status_str=best_status,
+            sol=best_sol,
+            opt_w=best_w,
+        )
 
     diags = _extract_diagnostics(handle, mat=mat, opt_w=best_w, sol=best_sol, w_mat_buf=w_mat_buf)
     del handle, h
@@ -3015,6 +3329,7 @@ def _portfolio_constraint_breaches(
     *,
     tvar_100_limit: float | None = None,
     tvar_250_limit: float | None = None,
+    occ_mat: np.ndarray | None = None,
 ) -> list[str]:
     """Names of set constraints this book breaks, using the same definitions as the baseline readout.
 
@@ -3034,7 +3349,7 @@ def _portfolio_constraint_breaches(
     if cap_250 is not None:
         rps.add(250.0)
     for tc in req.tvar_caps:
-        if not tc.region_peril_key:
+        if scope_is_whole_book(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key) and tc.basis != "OEP":
             rps.add(float(tc.return_period))
     for rc in req.roc_constraints:
         if rc.metric in ("VAR", "TVAR") and rc.return_period is not None:
@@ -3047,21 +3362,19 @@ def _portfolio_constraint_breaches(
         breaches.append("max_tvar_250")
     for tc in req.tvar_caps:
         rp = float(tc.return_period)
-        if tc.region_peril_key:
-            sub_idxs = [i for i, it in enumerate(items) if tc.region_peril_key in it["region_perils"]]
-            if sub_idxs and n_trials > 0:
-                sub_loss = np.zeros(n_trials, dtype=np.float64)
-                for i in sub_idxs:
-                    wi = float(w[i])
-                    if abs(wi) > 1e-12:
-                        sub_loss += wi * mat[i]
-                tv = _eval_var_tvar_at_rps(sub_loss, [rp])[rp][1]
-            else:
-                tv = 0.0
+        whole_aep = scope_is_whole_book(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key) and tc.basis != "OEP"
+        if whole_aep:
+            pair = vt[rp]
         else:
-            tv = vt[rp][1]
+            loss_mat = _loss_matrix_for(tc.basis, mat, occ_mat)
+            sub_idxs = _scope_idxs(items, peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
+            if sub_idxs and loss_mat.shape[1] > 0:
+                pair = _eval_var_tvar_at_rps(_scoped_port_loss(loss_mat, w, sub_idxs), [rp])[rp]
+            else:
+                pair = (0.0, 0.0)
+        tv = tail_statistic(pair[0], pair[1], tc.measure)
         if float(tv) > float(tc.max_tvar_m) + _TVAR_ABS_EPS:
-            scope = tc.region_peril_key or ""
+            scope = _scope_label(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
             breaches.append(f"tvar:{int(round(rp))}:{scope}")
 
     deployed = float(sum(float(w[i]) * _item_capital_1x(items[i]) for i in range(m)))
@@ -3108,8 +3421,22 @@ def _portfolio_constraint_breaches(
                 breaches.append(f"filter:{it['layer_key']}")
 
     for cap in req.region_peril_caps:
-        if limit_by_rp.get(cap.region_peril_key, 0.0) > float(cap.max_limit_m) + _TVAR_ABS_EPS:
-            breaches.append(f"rp_cap:{cap.region_peril_key}")
+        if cap.peril or cap.region:
+            held = 0.0
+            for i, it in enumerate(items):
+                if is_hedge_direction(it["direction"]):
+                    continue
+                if layer_in_scope(
+                    list(it["region_perils"]),
+                    peril=cap.peril,
+                    region=cap.region,
+                    region_peril_key=cap.region_peril_key,
+                ):
+                    held += float(w[i]) * float(it["limit_1x"])
+        else:
+            held = limit_by_rp.get(cap.region_peril_key or "", 0.0)
+        if held > float(cap.max_limit_m) + _TVAR_ABS_EPS:
+            breaches.append(f"rp_cap:{cap.region_peril_key or _scope_label(peril=cap.peril, region=cap.region, region_peril_key=cap.region_peril_key)}")
     if req.max_single_cedent_limit_m is not None and cedent_limits:
         if max(cedent_limits.values()) > float(req.max_single_cedent_limit_m) + _TVAR_ABS_EPS:
             breaches.append("single_cedent")
@@ -3135,7 +3462,11 @@ def _portfolio_constraint_breaches(
                 breaches.append("roc:EXPECTED")
         else:
             rp = float(rc.return_period or 10.0)
-            loss_rp = vt[rp][0] if rc.metric == "VAR" else vt[rp][1]
+            if rc.basis == "OEP":
+                pair = _eval_var_tvar_at_rps(_portfolio_loss_vec(_loss_matrix_for("OEP", mat, occ_mat), w), [rp])[rp]
+            else:
+                pair = vt[rp]
+            loss_rp = tail_statistic(pair[0], pair[1], rc.metric)
             act_roc = ((net_income + yield_m - loss_rp) / total_cap) * 100.0 if total_cap > 1e-9 else 0.0
             if act_roc + 0.05 < float(rc.min_roc_pct):
                 breaches.append(f"roc:{rc.metric}:{int(round(rp))}")
@@ -3150,6 +3481,7 @@ def _tail_caps_exceeded(
     *,
     tvar_100_limit: float | None = None,
     tvar_250_limit: float | None = None,
+    occ_mat: np.ndarray | None = None,
 ) -> bool:
     return any(
         name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:")
@@ -3160,6 +3492,7 @@ def _tail_caps_exceeded(
             weights,
             tvar_100_limit=tvar_100_limit,
             tvar_250_limit=tvar_250_limit,
+            occ_mat=occ_mat,
         )
     )
 
@@ -3203,7 +3536,12 @@ def _published_snapshot_over_set_rows(req: OptimizerRequest, metrics: Any) -> bo
     ):
         return True
     for tc in req.tvar_caps:
-        if tc.region_peril_key or _active_tvar_cap(tc.max_tvar_m) is None:
+        if (
+            not scope_is_whole_book(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
+            or tc.measure == "VAR"
+            or tc.basis == "OEP"
+            or _active_tvar_cap(tc.max_tvar_m) is None
+        ):
             continue
         field = _SNAPSHOT_TVAR_FIELDS.get(float(tc.return_period))
         if field is None or not hasattr(metrics, field):
@@ -3356,11 +3694,18 @@ def _solve_max_return_on_collateral_enriched(
     mat: np.ndarray,
     tail_idx: np.ndarray,
     w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic], np.ndarray]:
     """Collateral-return solve, re-cutting the tail if the reduced scenarios understate TVaR caps."""
     cur_idx = tail_idx
     solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
-        req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx], w_mat_buf=w_mat_buf
+        req=req,
+        items=items,
+        mat=mat,
+        tail_mat=mat[:, cur_idx],
+        w_mat_buf=w_mat_buf,
+        occ_mat=occ_mat,
+        occ_tail=None if occ_mat is None else occ_mat[:, cur_idx],
     )
     if status_str in ("Optimal", "Feasible"):
         for _ in range(2):
@@ -3373,12 +3718,18 @@ def _solve_max_return_on_collateral_enriched(
                 tvar_250_limit=req.max_tvar_250_m,
             ):
                 break
-            missing = _missing_tail_trials(mat, cur_idx, opt_w, top_k=1200)
+            missing = _missing_for_basis(mat, occ_mat, cur_idx, opt_w, top_k=1200)
             if len(missing) == 0:
                 break
             cur_idx = np.unique(np.concatenate([cur_idx, missing]))
             solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
-                req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx], w_mat_buf=w_mat_buf
+                req=req,
+                items=items,
+                mat=mat,
+                tail_mat=mat[:, cur_idx],
+                w_mat_buf=w_mat_buf,
+                occ_mat=occ_mat,
+                occ_tail=None if occ_mat is None else occ_mat[:, cur_idx],
             )
             if status_str not in ("Optimal", "Feasible"):
                 break
@@ -3392,6 +3743,7 @@ def _solve_max_return_on_collateral_enriched(
                 opt_w,
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
+                occ_mat=occ_mat,
             ),
         )
     return solver_name, status_str, opt_w, diags, cur_idx
@@ -3405,6 +3757,8 @@ def _solve_max_return_on_tvar(
     tail_mat: np.ndarray,
     horizon_rp: float = 250.0,
     w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
+    occ_tail: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic], np.ndarray | None]:
     """Maximize Expected Return / TVaR(horizon_rp) subject to all LP/MILP constraints via Dinkelbach's method.
 
@@ -3421,6 +3775,8 @@ def _solve_max_return_on_tvar(
         mat=mat,
         tail_mat=tail_mat,
         include_tvar_1000=(horizon_rp >= 999.0),
+        occ_mat=occ_mat,
+        occ_tail=occ_tail,
     )
     h = handle.highs
     m = handle.m
@@ -3567,6 +3923,16 @@ def _solve_max_return_on_tvar(
         best_status, best_sol, best_w, _ = _enforce_roc_cutting_planes(
             handle, mat=mat, status_str=best_status, sol=best_sol, opt_w=best_w, max_iters=12
         )
+    if handle.var_caps:
+        best_status, best_sol, best_w, _ = _enforce_var_cap_cuts(
+            handle,
+            items=items,
+            mat=mat,
+            occ_mat=occ_mat,
+            status_str=best_status,
+            sol=best_sol,
+            opt_w=best_w,
+        )
 
     diags = _extract_diagnostics(handle, mat=mat, opt_w=best_w, sol=best_sol, w_mat_buf=w_mat_buf)
     del handle, h
@@ -3582,11 +3948,19 @@ def _solve_max_return_on_tvar_enriched(
     horizon_rp: float = 250.0,
     max_rounds: int = 2,
     w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic], np.ndarray]:
     """Run fractional Return/TVaR solve with cutting-plane tail enrichment so true 100k TVaR caps hold."""
     cur_idx = tail_idx
     solver_name, status_str, opt_w, diags, probe_w = _solve_max_return_on_tvar(
-        req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx], horizon_rp=horizon_rp, w_mat_buf=w_mat_buf
+        req=req,
+        items=items,
+        mat=mat,
+        tail_mat=mat[:, cur_idx],
+        horizon_rp=horizon_rp,
+        w_mat_buf=w_mat_buf,
+        occ_mat=occ_mat,
+        occ_tail=None if occ_mat is None else occ_mat[:, cur_idx],
     )
     for _ in range(max_rounds):
         if status_str not in ("Optimal", "Feasible"):
@@ -3601,18 +3975,18 @@ def _solve_max_return_on_tvar_enriched(
         )
         missing_parts: list[np.ndarray] = []
         if probe_w is not None:
-            m_probe = _missing_tail_trials(mat, cur_idx, probe_w, top_k=1200)
+            m_probe = _missing_for_basis(mat, occ_mat, cur_idx, probe_w, top_k=1200)
             if len(m_probe) > 0:
                 missing_parts.append(m_probe)
         if violated:
-            m_opt = _missing_tail_trials(mat, cur_idx, opt_w, top_k=1200)
+            m_opt = _missing_for_basis(mat, occ_mat, cur_idx, opt_w, top_k=1200)
             if len(m_opt) > 0:
                 missing_parts.append(m_opt)
         else:
             horizon_k = max(250, int(round(mat.shape[1] / horizon_rp)))
-            horizon_missing = _missing_tail_trials(mat, cur_idx, opt_w, top_k=horizon_k)
+            horizon_missing = _missing_for_basis(mat, occ_mat, cur_idx, opt_w, top_k=horizon_k)
             if len(horizon_missing) > max(10, int(0.03 * horizon_k)):
-                missing_parts.append(_missing_tail_trials(mat, cur_idx, opt_w, top_k=1200))
+                missing_parts.append(_missing_for_basis(mat, occ_mat, cur_idx, opt_w, top_k=1200))
         if not missing_parts:
             break
         extra = np.unique(np.concatenate(missing_parts))
@@ -3620,7 +3994,14 @@ def _solve_max_return_on_tvar_enriched(
             break
         cur_idx = np.unique(np.concatenate([cur_idx, extra]))
         solver_name, status_str, opt_w, diags, probe_w = _solve_max_return_on_tvar(
-            req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx], horizon_rp=horizon_rp, w_mat_buf=w_mat_buf
+            req=req,
+            items=items,
+            mat=mat,
+            tail_mat=mat[:, cur_idx],
+            horizon_rp=horizon_rp,
+            w_mat_buf=w_mat_buf,
+            occ_mat=occ_mat,
+            occ_tail=None if occ_mat is None else occ_mat[:, cur_idx],
         )
     if status_str in ("Optimal", "Feasible"):
         status_str = _demote_if_illegal(
@@ -3632,6 +4013,7 @@ def _solve_max_return_on_tvar_enriched(
                 opt_w,
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
+                occ_mat=occ_mat,
             ),
         )
     return solver_name, status_str, opt_w, diags, cur_idx
@@ -3645,16 +4027,23 @@ def _solve_core(
     tail_mat: np.ndarray,
     tail_idx: np.ndarray | None = None,
     w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
     """Run one HiGHS LP/MILP solve over pre-built vectors and return (solver, status, opt_w, diagnostics)."""
     if req.objective == "MAX_RETURN_ON_COLLATERAL":
         if tail_idx is None:
             solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
-                req=req, items=items, mat=mat, tail_mat=tail_mat, w_mat_buf=w_mat_buf
+                req=req,
+                items=items,
+                mat=mat,
+                tail_mat=tail_mat,
+                w_mat_buf=w_mat_buf,
+                occ_mat=occ_mat,
+                occ_tail=None if occ_mat is None or tail_idx is None else occ_mat[:, tail_idx],
             )
             return solver_name, status_str, opt_w, diags
         solver_name, status_str, opt_w, diags, _ = _solve_max_return_on_collateral_enriched(
-            req=req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
+            req=req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
         return solver_name, status_str, opt_w, diags
 
@@ -3662,16 +4051,25 @@ def _solve_core(
         rp = RATIO_OBJECTIVE_RP[req.objective]
         if tail_idx is not None:
             solver_name, status_str, opt_w, diags, _ = _solve_max_return_on_tvar_enriched(
-                req=req, items=items, mat=mat, tail_idx=tail_idx, horizon_rp=rp, w_mat_buf=w_mat_buf
+                req=req, items=items, mat=mat, tail_idx=tail_idx, horizon_rp=rp, w_mat_buf=w_mat_buf, occ_mat=occ_mat
             )
             return solver_name, status_str, opt_w, diags
         solver_name, status_str, opt_w, diags, _ = _solve_max_return_on_tvar(
-            req=req, items=items, mat=mat, tail_mat=tail_mat, horizon_rp=rp, w_mat_buf=w_mat_buf
+            req=req,
+            items=items,
+            mat=mat,
+            tail_mat=tail_mat,
+            horizon_rp=rp,
+            w_mat_buf=w_mat_buf,
+            occ_mat=occ_mat,
+            occ_tail=None if occ_mat is None or tail_idx is None else occ_mat[:, tail_idx],
         )
         return solver_name, status_str, opt_w, diags
 
     cur_idx = tail_idx
-    handle = _build_highs_model(req=req, items=items, mat=mat, tail_mat=tail_mat)
+    handle = _build_highs_model(
+        req=req, items=items, mat=mat, tail_mat=tail_mat, occ_mat=occ_mat, occ_tail=None if occ_mat is None or cur_idx is None else occ_mat[:, cur_idx]
+    )
     solver_name, status_str, opt_w, diags = _solve_handle(handle, mat=mat, w_mat_buf=w_mat_buf)
     if cur_idx is not None and status_str in ("Optimal", "Feasible"):
         for _ in range(2):
@@ -3682,14 +4080,22 @@ def _solve_core(
                 opt_w,
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
+                occ_mat=occ_mat,
             ):
                 break
-            missing = _missing_tail_trials(mat, cur_idx, opt_w, top_k=1200)
+            missing = _missing_for_basis(mat, occ_mat, cur_idx, opt_w, top_k=1200)
             if len(missing) == 0:
                 break
             cur_idx = np.unique(np.concatenate([cur_idx, missing]))
             del handle
-            handle = _build_highs_model(req=req, items=items, mat=mat, tail_mat=mat[:, cur_idx])
+            handle = _build_highs_model(
+                req=req,
+                items=items,
+                mat=mat,
+                tail_mat=mat[:, cur_idx],
+                occ_mat=occ_mat,
+                occ_tail=None if occ_mat is None else occ_mat[:, cur_idx],
+            )
             solver_name, status_str, opt_w, diags = _solve_handle(handle, mat=mat, w_mat_buf=w_mat_buf)
     if status_str in ("Optimal", "Feasible"):
         status_str = _demote_if_illegal(
@@ -3701,6 +4107,7 @@ def _solve_core(
                 opt_w,
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
+                occ_mat=occ_mat,
             ),
         )
     del handle
@@ -3720,7 +4127,7 @@ def solve_portfolio_optimization(
     """Solve constrained portfolio optimization via HiGHS LP/MILP with tail-scenario reduction & shadow prices."""
     t0 = time.perf_counter()
     snapshot_hashes: dict[str, str] = {}
-    items, mat = _build_vectors(
+    items, mat, occ_mat = _build_vectors_with_occurrence(
         programmes,
         yelt,
         ind_yelt,
@@ -3757,17 +4164,17 @@ def solve_portfolio_optimization(
         diags = []
     else:
         pre_retro = _retro_market_snapshot(items, mat)
-        tail_idx = _select_tail_scenarios(mat)
+        tail_idx = _tail_index_for(mat, occ_mat)
         tail_mat = mat[:, tail_idx]
         solver_name, status_str, opt_w, diags = _solve_core(
-            req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
+            req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
         del tail_mat
         if status_str in ("Optimal", "Feasible") and reprice_market_retro(items, mat, opt_w, req, yelt):
-            tail_idx = _select_tail_scenarios(mat)
+            tail_idx = _tail_index_for(mat, occ_mat)
             tail_mat = mat[:, tail_idx]
             solver_name, status_str, opt_w, diags = _solve_core(
-                req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
+                req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
             )
             del tail_mat
         if status_str in ("Optimal", "Feasible"):
@@ -3778,6 +4185,7 @@ def solve_portfolio_optimization(
                 opt_w,
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
+                occ_mat=occ_mat,
             )
             if illegal:
                 status_str = "Infeasible"
@@ -3912,17 +4320,24 @@ def compute_efficient_frontier(
     portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
 ) -> list[FrontierPoint]:
     """Sweep 1-in-250 TVaR budgets to generate the Pareto Efficient Frontier."""
-    items, mat = _build_vectors(
+    items, mat, occ_mat = _build_vectors_with_occurrence(
         programmes, yelt, ind_yelt, req, all_programmes, portfolio_unl_resolver=portfolio_unl_resolver
     )
     m, _ = mat.shape
     if not any(not is_hedge_direction(it["direction"]) for it in items):
         raise ValueError(NO_DEALS_MESSAGE)
 
-    tail_idx = _select_tail_scenarios(mat)
+    tail_idx = _tail_index_for(mat, occ_mat)
     tail_mat = mat[:, tail_idx]
     sweep_req = req.model_copy(update={"objective": "MAX_EXPECTED_PROFIT"})
-    handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
+    handle = _build_highs_model(
+        req=sweep_req,
+        items=items,
+        mat=mat,
+        tail_mat=tail_mat,
+        occ_mat=occ_mat,
+        occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
+    )
     w_mat_buf = np.empty(mat.shape, dtype=np.float64)
     yield_m = req.total_capital * 0.03
 
@@ -4013,13 +4428,20 @@ def compute_efficient_frontier(
     for _ in range(2):
         if not violated:
             break
-        missing_batches = [_missing_tail_trials(mat, tail_idx, w, top_k=600) for _, _, w in violated]
+        missing_batches = [_missing_for_basis(mat, occ_mat, tail_idx, w, top_k=600) for _, _, w in violated]
         extra = np.unique(np.concatenate(missing_batches)) if missing_batches else np.arange(0, dtype=np.int64)
         if len(extra) == 0:
             break
         tail_idx = np.unique(np.concatenate([tail_idx, extra]))
         del handle
-        handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=mat[:, tail_idx])
+        handle = _build_highs_model(
+            req=sweep_req,
+            items=items,
+            mat=mat,
+            tail_mat=mat[:, tail_idx],
+            occ_mat=occ_mat,
+            occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
+        )
         still_open: list[tuple[int, float, np.ndarray]] = []
         for idx, cap, _ in violated:
             b100, b250 = _tail_row_bounds(req, budget_250=float(cap))
@@ -4438,7 +4860,7 @@ def explore_efficient_frontier(
     t0 = time.perf_counter()
     layer_req = req.model_copy(update={"granularity": req.granularity})
     snapshot_hashes: dict[str, str] = {}
-    items, mat = _build_vectors(
+    items, mat, occ_mat = _build_vectors_with_occurrence(
         programmes,
         yelt,
         ind_yelt,
@@ -4538,7 +4960,7 @@ def explore_efficient_frontier(
             manifest=manifest,
         )
 
-    tail_idx = _select_tail_scenarios(mat)
+    tail_idx = _tail_index_for(mat, occ_mat)
     tail_mat = mat[:, tail_idx]
 
     # Always trace the Pareto frontier with MAX_EXPECTED_PROFIT at each TVaR budget so every point
@@ -4549,7 +4971,14 @@ def explore_efficient_frontier(
     sweep_req = layer_req.model_copy(
         update={"objective": "MAX_EXPECTED_PROFIT", "min_retro_layers": None, "max_retro_layers": None}
     )
-    handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
+    handle = _build_highs_model(
+        req=sweep_req,
+        items=items,
+        mat=mat,
+        tail_mat=tail_mat,
+        occ_mat=occ_mat,
+        occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
+    )
 
     # Probe the highest 1-in-250 TVaR still inside every set constraint, so the grid does not
     # climb past a cap or stack duplicate points on a flat plateau. An empty 1-in-250 row is unbounded.
@@ -4618,7 +5047,14 @@ def explore_efficient_frontier(
         )
     if len(tail_idx) != tail_mat.shape[1]:
         tail_mat = mat[:, tail_idx]
-    handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
+    handle = _build_highs_model(
+        req=sweep_req,
+        items=items,
+        mat=mat,
+        tail_mat=tail_mat,
+        occ_mat=occ_mat,
+        occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
+    )
     exact_ratio_point: FrontierExplorerPoint | None = None
     exact_ratio_slot: int | None = None
     if pk_status in ("Optimal", "Feasible") and num_points >= 4:
@@ -4709,14 +5145,21 @@ def explore_efficient_frontier(
     for _ in range(2):
         if not violated_slots:
             break
-        missing_batches = [_missing_tail_trials(mat, tail_idx, w, top_k=600) for _, _, w in violated_slots]
+        missing_batches = [_missing_for_basis(mat, occ_mat, tail_idx, w, top_k=600) for _, _, w in violated_slots]
         extra = np.unique(np.concatenate(missing_batches)) if missing_batches else np.arange(0, dtype=np.int64)
         if len(extra) == 0:
             break
         tail_idx = np.unique(np.concatenate([tail_idx, extra]))
         tail_mat = mat[:, tail_idx]
         del handle
-        handle = _build_highs_model(req=sweep_req, items=items, mat=mat, tail_mat=tail_mat)
+        handle = _build_highs_model(
+        req=sweep_req,
+        items=items,
+        mat=mat,
+        tail_mat=tail_mat,
+        occ_mat=occ_mat,
+        occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
+    )
         still_open: list[tuple[int, float, np.ndarray]] = []
         for idx, cap, _ in violated_slots:
             b100, b250 = _tail_row_bounds(layer_req, budget_250=float(cap))
@@ -4797,7 +5240,7 @@ def explore_efficient_frontier(
             if retro_market_idxs and (differs or violates_count):
                 del handle
                 if idx == budget_idx:
-                    tail_idx = _select_tail_scenarios(mat)
+                    tail_idx = _tail_index_for(mat, occ_mat)
                 tail_mat = mat[:, tail_idx]
                 resolve_req = sweep_req.model_copy(
                     update={
@@ -4805,7 +5248,14 @@ def explore_efficient_frontier(
                         "max_retro_layers": layer_req.max_retro_layers,
                     }
                 )
-                handle = _build_highs_model(req=resolve_req, items=items, mat=mat, tail_mat=tail_mat)
+                handle = _build_highs_model(
+                    req=resolve_req,
+                    items=items,
+                    mat=mat,
+                    tail_mat=tail_mat,
+                    occ_mat=occ_mat,
+                    occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
+                )
                 cap = float(pt.target_tvar_250_m)
                 b100, b250 = _tail_row_bounds(layer_req, budget_250=cap)
                 solver_name, status_str, opt_w, diags = _solve_handle(
@@ -5017,7 +5467,7 @@ def compute_optimizer_baseline(
     t0 = time.perf_counter()
     # Current shares of suggested retro covers are zero, so the live readout does not need those columns.
     layer_req = req.model_copy(update={"granularity": "LAYER", "suggest_retro_from_market": False})
-    items, mat = _build_vectors(
+    items, mat, occ_mat = _build_vectors_with_occurrence(
         programmes,
         yelt,
         ind_yelt,
@@ -5075,28 +5525,42 @@ def compute_optimizer_baseline(
         roc_var_by_rp[k] = round(((net_income_m + yield_m - v_loss) / total_cap) * 100.0, 2)
         roc_tvar_by_rp[k] = round(((net_income_m + yield_m - tv_loss) / total_cap) * 100.0, 2)
 
-    # Region-peril TVaR for any scoped tvar_caps
+    # Tail caps read VaR or TVaR of the full-year total, or of the largest event, on the layers in scope.
+    cap_values: dict[int, float] = {}
     tvar_by_rp_scope: dict[str, float] = {}
-    scoped_rps_by_key: dict[str, set[float]] = {}
-    for tc in req.tvar_caps:
-        if tc.region_peril_key:
-            scoped_rps_by_key.setdefault(tc.region_peril_key, set()).add(float(tc.return_period))
-    for rp_key_str, rps_needed in scoped_rps_by_key.items():
-        sub_idxs = [i for i, it in enumerate(items) if rp_key_str in it["region_perils"]]
-        if sub_idxs and n_trials > 0:
-            sub_loss = np.zeros(n_trials, dtype=np.float64)
-            for i in sub_idxs:
-                w_i = float(cur_w[i])
-                if abs(w_i) > 1e-12:
-                    sub_loss += w_i * mat[i]
-            sub_vt = _eval_var_tvar_at_rps(sub_loss, sorted(rps_needed))
-            for rp in rps_needed:
-                tvar_by_rp_scope[f"{rp_key_str}::{_rp_key(rp)}"] = round(sub_vt[rp][1], 4)
+    for idx, tc in enumerate(req.tvar_caps):
+        rp = float(tc.return_period)
+        if scope_is_whole_book(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key) and tc.basis != "OEP":
+            k = _rp_key(rp)
+            cap_values[idx] = var_by_rp[k] if tc.measure == "VAR" else tvar_by_rp[k]
+            continue
+        loss_mat = _loss_matrix_for(tc.basis, mat, occ_mat)
+        sub_idxs = _scope_idxs(items, peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
+        if sub_idxs and loss_mat.shape[1] > 0:
+            pair = _eval_var_tvar_at_rps(_scoped_port_loss(loss_mat, cur_w, sub_idxs), [rp])[rp]
+            cap_values[idx] = round(tail_statistic(pair[0], pair[1], tc.measure), 4)
         else:
-            for rp in rps_needed:
-                tvar_by_rp_scope[f"{rp_key_str}::{_rp_key(rp)}"] = 0.0
+            cap_values[idx] = 0.0
+        if tc.region_peril_key and not tc.peril and not tc.region:
+            tvar_by_rp_scope[f"{tc.region_peril_key}::{_rp_key(rp)}"] = cap_values[idx]
+
+    oep_roc: dict[int, float] = {}
+    oep_rocs = [rc for rc in req.roc_constraints if rc.basis == "OEP" and rc.metric in ("VAR", "TVAR")]
+    if oep_rocs and occ_mat is not None:
+        oep_vt = _eval_var_tvar_at_rps(
+            _portfolio_loss_vec(occ_mat, cur_w),
+            sorted({float(rc.return_period or 10.0) for rc in oep_rocs}),
+        )
+        for idx, rc in enumerate(req.roc_constraints):
+            if rc.basis != "OEP" or rc.metric not in ("VAR", "TVAR"):
+                continue
+            rp = float(rc.return_period or 10.0)
+            loss_rp = tail_statistic(oep_vt[rp][0], oep_vt[rp][1], rc.metric)
+            oep_roc[idx] = round(((net_income_m + yield_m - loss_rp) / total_cap) * 100.0, 2)
 
     del mat
+    if occ_mat is not None:
+        del occ_mat
     _trim_memory()
 
     # Portfolio limit & concentration metrics on current weights
@@ -5200,22 +5664,42 @@ def compute_optimizer_baseline(
             _add_ge(f"roc:{idx}", _roc_constraint_label(rc), mean_roc_pct, float(rc.min_roc_pct), "%")
         else:
             rpk = _rp_key(float(rc.return_period or 10.0))
-            cur_roc = roc_var_by_rp.get(rpk, 0.0) if rc.metric == "VAR" else roc_tvar_by_rp.get(rpk, 0.0)
+            if rc.basis == "OEP":
+                cur_roc = oep_roc.get(idx, 0.0)
+            else:
+                cur_roc = roc_var_by_rp.get(rpk, 0.0) if rc.metric == "VAR" else roc_tvar_by_rp.get(rpk, 0.0)
             _add_ge(f"roc:{idx}", _roc_constraint_label(rc), cur_roc, float(rc.min_roc_pct), "%")
 
     for idx, tc in enumerate(req.tvar_caps):
         rpk = _rp_key(float(tc.return_period))
-        if tc.region_peril_key:
-            cur_tv = tvar_by_rp_scope.get(f"{tc.region_peril_key}::{rpk}", 0.0)
-            lbl = f"Max 1-in-{rpk} TVaR [{tc.region_peril_key}]"
+        scope = scope_phrase(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
+        if tc.measure == "VAR" or tc.basis == "OEP":
+            word = "VaR" if tc.measure == "VAR" else "TVaR"
+            basis = "OEP " if tc.basis == "OEP" else ""
+            lbl = f"Max 1-in-{rpk} {basis}{word}{scope}"
         else:
-            cur_tv = tvar_by_rp.get(rpk, 0.0)
-            lbl = f"Max 1-in-{rpk} TVaR"
-        _add_le(f"tvar:{idx}", lbl, cur_tv, float(tc.max_tvar_m), "$M")
+            lbl = f"Max 1-in-{rpk} TVaR{scope}"
+        _add_le(f"tvar:{idx}", lbl, cap_values.get(idx, 0.0), float(tc.max_tvar_m), "$M")
 
     for idx, cap in enumerate(req.region_peril_caps):
-        cur_lim = limit_by_rp.get(cap.region_peril_key, 0.0)
-        _add_le(f"rp_cap:{idx}", f"Region-Peril Cap: {cap.region_peril_key}", cur_lim, float(cap.max_limit_m), "$M")
+        if cap.peril or cap.region or not cap.region_peril_key:
+            cur_lim = 0.0
+            for i, it in enumerate(items):
+                if is_hedge_direction(it["direction"]):
+                    continue
+                if layer_in_scope(
+                    list(it["region_perils"]),
+                    peril=cap.peril,
+                    region=cap.region,
+                    region_peril_key=cap.region_peril_key,
+                ):
+                    cur_lim += float(cur_w[i]) * float(it["limit_1x"])
+            scope_name = _scope_label(peril=cap.peril, region=cap.region, region_peril_key=cap.region_peril_key) or cap.region_peril_key
+            lbl = f"Region-Peril Cap: {scope_name}"
+        else:
+            cur_lim = limit_by_rp.get(cap.region_peril_key, 0.0)
+            lbl = f"Region-Peril Cap: {cap.region_peril_key}"
+        _add_le(f"rp_cap:{idx}", lbl, cur_lim, float(cap.max_limit_m), "$M")
 
     if req.max_el_capital_ratio is not None:
         _add_le("el_cap", "Max EL / Capital Ratio", el_cap_ratio, float(req.max_el_capital_ratio), "ratio")

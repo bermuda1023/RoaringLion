@@ -74,6 +74,8 @@ class RollupLayerEntry:
     source_programme_id: str = ""
     layer_structure: str = "OCCURRENCE"
     attachment_1x_m: float | None = None
+    # Largest event in each trial, scaled like loss_vec_1x. Empty unless a constraint asked for OEP.
+    occ_vec_1x: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
 
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
@@ -327,6 +329,7 @@ def extract_rollup_layers(
     include_placed: bool = True,
     include_rip_vecs: bool = True,
     consume_maps: bool = False,
+    occ_by_prog: dict[str, dict[str, np.ndarray]] | None = None,
 ) -> list[RollupLayerEntry]:
     """Select the layers that roll up into portfolio / optimizer / retro allocation.
 
@@ -384,6 +387,9 @@ def extract_rollup_layers(
             feeder_id, _, _ = _feeder_metadata(in_edges, nodes_by_id)
             raw_ann = ann_map[px.node_id]
             raw_rip = rip_map[px.node_id]
+            raw_occ = None
+            if occ_by_prog is not None:
+                raw_occ = (occ_by_prog.get(prog.programme_id) or {}).get(px.node_id)
 
             if not in_edges:
                 inv_up = 0.0
@@ -417,6 +423,15 @@ def extract_rollup_layers(
             else:
                 loss_1x = _EMPTY_F64
                 rip_1x = _EMPTY_F64
+
+            occ_1x = _EMPTY_F64
+            if include_1x and raw_occ is not None and len(raw_occ):
+                if abs(inv_up - 1.0) < 1e-12:
+                    occ_1x = raw_occ
+                elif inv_up == 0.0:
+                    occ_1x = np.zeros_like(raw_occ)
+                else:
+                    occ_1x = raw_occ * inv_up
 
             if include_placed:
                 if abs(loss_scale_placed - 1.0) < 1e-12:
@@ -471,6 +486,7 @@ def extract_rollup_layers(
                     source_programme_id=prog.programme_id,
                     layer_structure=target_struct,
                     attachment_1x_m=target_att_1x,
+                    occ_vec_1x=occ_1x,
                 )
             )
 
@@ -493,6 +509,9 @@ def extract_rollup_layers(
             inv_placed = 1.0 / max(placed, 1e-6)
             raw_loss = ann_map[node.node_id]
             raw_rip = rip_map[node.node_id]
+            raw_occ = None
+            if occ_by_prog is not None:
+                raw_occ = (occ_by_prog.get(prog.programme_id) or {}).get(node.node_id)
             exp_rip_placed = float(np.mean(raw_rip)) if len(raw_rip) else 0.0
             exp_rip_1x = exp_rip_placed * inv_placed
             loss_placed = raw_loss if include_placed else _EMPTY_F64
@@ -507,6 +526,12 @@ def extract_rollup_layers(
             else:
                 loss_1x = _EMPTY_F64
                 rip_1x = _EMPTY_F64
+            occ_1x = _EMPTY_F64
+            if include_1x and raw_occ is not None and len(raw_occ):
+                if abs(inv_placed - 1.0) < 1e-12:
+                    occ_1x = raw_occ
+                else:
+                    occ_1x = raw_occ * inv_placed
             entries.append(
                 RollupLayerEntry(
                     programme_id=prog.programme_id,
@@ -537,6 +562,7 @@ def extract_rollup_layers(
                     source_programme_id=prog.programme_id,
                     layer_structure=node_struct,
                     attachment_1x_m=att_1x,
+                    occ_vec_1x=occ_1x,
                 )
             )
 

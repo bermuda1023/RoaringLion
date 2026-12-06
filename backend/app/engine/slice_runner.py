@@ -426,6 +426,7 @@ def evaluate_programme_dag(
     compute_metrics: bool = True,
     need_events: bool = True,
     need_rollup_events: bool = False,
+    need_occurrence: bool = False,
 ) -> tuple[DagEvalResponse, dict[str, dict[str, np.ndarray]]]:
     """Evaluate a programme's DAG on UNADJUSTED and ADJUSTED views via Rust with content-addressed node caching."""
     t0 = time.perf_counter()
@@ -461,6 +462,7 @@ def evaluate_programme_dag(
     annual_vectors: dict[str, dict[str, np.ndarray]] = {}
     rip_vectors: dict[str, dict[str, np.ndarray]] = {}
     event_vectors: dict[str, dict[str, np.ndarray]] = {}
+    occurrence_vectors: dict[str, dict[str, np.ndarray]] = {}
     cache_hits = 0
     cache_misses = 0
     used_industry_yelt = False
@@ -786,9 +788,15 @@ def evaluate_programme_dag(
                 node_event_streams[nid] = ev_out
             node_ann[nid] = ann
             node_rip[nid] = rip
-            if compute_metrics:
+            # OEP is the largest event in the trial, from the same event stream as the annual sum.
+            # Only computed when a constraint asks for it, so the default solve keeps one matrix.
+            if need_occurrence and mx is _ZERO_TRIALS:
+                mx = np.zeros(yelt.num_trials, dtype=np.float64)
+                if ev_out is not None and len(ev_out) == len(yelt.trial_ids):
+                    np.maximum.at(mx, yelt.trial_ids - 1, np.asarray(ev_out, dtype=np.float64))
+            if compute_metrics or need_occurrence:
                 node_mx[nid] = mx
-                if ep is not None:
+                if compute_metrics and ep is not None:
                     node_ep[nid] = ep
 
             # Free upstream event streams once their last consumer has evaluated (when caller doesn't need events)
@@ -850,8 +858,12 @@ def evaluate_programme_dag(
             }
             node_ann = {k: v for k, v in node_ann.items() if k in keep_ids}
             node_rip = {k: v for k, v in node_rip.items() if k in keep_ids}
+            if need_occurrence:
+                node_mx = {k: v for k, v in node_mx.items() if k in keep_ids}
         annual_vectors[view_key] = node_ann
         rip_vectors[view_key] = node_rip
+        if need_occurrence:
+            occurrence_vectors[view_key] = node_mx
 
     compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     breadcrumb = [
@@ -922,7 +934,10 @@ def evaluate_programme_dag(
         views=views_output,
         manifest=manifest,
     )
-    return resp, {"annual": annual_vectors, "rip": rip_vectors, "events": event_vectors}
+    out: dict[str, Any] = {"annual": annual_vectors, "rip": rip_vectors, "events": event_vectors}
+    if need_occurrence:
+        out["occurrence"] = occurrence_vectors
+    return resp, out
 
 
 def _rounded_ep_points(rows: list[dict[str, Any]]) -> list[PortfolioEpPoint]:
