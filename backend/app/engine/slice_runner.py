@@ -32,6 +32,7 @@ from app.engine.pricing_link import (
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable
+from app.services.loss_files import explicit_upstream_pairs
 from app.models.domain import (
     BreadcrumbStep,
     CdfPoint,
@@ -200,9 +201,16 @@ def _num(node: Any, key: str, default: float | None = None) -> float:
     return val
 
 
-def _allowed_rp_keys_for_filter(params: dict[str, Any]) -> set[str] | None:
+def _allowed_rp_keys_for_filter(
+    params: dict[str, Any],
+    universe: set[str] | None = None,
+) -> set[str] | None:
     """Resolve allowed region-peril keys from zones, perils, and/or explicit regionPerils.
-    Returns None when unfiltered (pass all)."""
+
+    Returns None when unfiltered (pass all). ``universe`` is the region-peril
+    pairs on the upstream loss source. When it is set, a zone or peril can only
+    keep pairs that source actually has.
+    """
     explicit = [k for k in (params.get("regionPerils") or []) if k]
     zones = [z for z in (params.get("zones") or []) if z]
     perils = [p for p in (params.get("perils") or []) if p]
@@ -212,11 +220,14 @@ def _allowed_rp_keys_for_filter(params: dict[str, Any]) -> set[str] | None:
     if not explicit and not zones and not perils:
         return None
 
-    all_keys = list(RP_TO_ID.keys())
+    all_keys = list(universe) if universe is not None else list(RP_TO_ID.keys())
     matched: set[str] = set()
 
     if explicit and "ALL" not in explicit:
-        matched.update(k for k in explicit if k in RP_TO_ID)
+        explicit_keys = [k for k in explicit if k in RP_TO_ID]
+        if universe is not None:
+            explicit_keys = [k for k in explicit_keys if k in universe]
+        matched.update(explicit_keys)
 
     if zones or perils:
         zp_set = set(all_keys)
@@ -257,7 +268,10 @@ def region_peril_reaches_layer(programme: ProgrammeDeal, region_peril_key: str) 
             src = nodes_by_id.get(src_id)
             if src is None or src.node_type != NodeType.REGION_PERIL_FILTER:
                 continue
-            allowed = _allowed_rp_keys_for_filter(src.params)
+            allowed = _allowed_rp_keys_for_filter(
+                src.params,
+                explicit_upstream_pairs(programme.graph, src.node_id),
+            )
             if allowed is not None and region_peril_key not in allowed:
                 blocked = True
                 break
@@ -449,6 +463,11 @@ def evaluate_programme_dag(
             keep_event_ids = {n.node_id for n in programme.graph.nodes if n.node_type in LAYER_NODE_TYPES}
 
     topo = validate_dag_acyclic(programme.graph)
+    filter_universe = {
+        n.node_id: explicit_upstream_pairs(programme.graph, n.node_id)
+        for n in programme.graph.nodes
+        if n.node_type == NodeType.REGION_PERIL_FILTER
+    }
     _PASS_THROUGH_TYPES = (
         NodeType.COMBINATION,
         NodeType.PRICING_OUTPUT,
@@ -576,7 +595,7 @@ def evaluate_programme_dag(
                         ev_out = combined
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.REGION_PERIL_FILTER:
-                    allowed = _allowed_rp_keys_for_filter(node.params)
+                    allowed = _allowed_rp_keys_for_filter(node.params, filter_universe.get(nid))
                     if allowed is None:
                         ev_out = combined
                     else:
@@ -1804,7 +1823,10 @@ def evaluate_deterministic_run(
         for src_id in incoming_map[node.node_id]:
             src = nodes_by_id[src_id]
             if src.node_type == NodeType.REGION_PERIL_FILTER:
-                allowed = _allowed_rp_keys_for_filter(src.params)
+                allowed = _allowed_rp_keys_for_filter(
+                    src.params,
+                    explicit_upstream_pairs(programme.graph, src.node_id),
+                )
                 if allowed is not None:
                     for i, row in enumerate(ordered_losses):
                         if row.region_peril_key not in allowed:

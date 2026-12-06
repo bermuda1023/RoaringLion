@@ -54,7 +54,7 @@ from app.models.phase1 import (
 )
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.node_labels import label_name, node_terms, relabel_graph, smart_label
-from app.services.loss_files import files_from_stored, validate_filters_match_loss_files
+from app.services.loss_files import files_from_stored, programme_source_pairs, validate_filters_match_loss_files
 from app.services.portfolio_snapshot import (
     is_ilw_programme,
     is_unl_retro_hedge,
@@ -2511,6 +2511,15 @@ class ContractStore:
             rec = db.get(ContractRecord, programme_id)
             if not rec:
                 return None
+            graph = GraphSpec(**json.loads(rec.graph_json))
+            pairs = programme_source_pairs(graph, _sim_loss_files(db), rec.sim_set_id)
+            missing = [rule.region_peril_key for rule in rules if rule.region_peril_key not in pairs]
+            if missing:
+                available = ", ".join(sorted(pairs)) or "none"
+                raise ValueError(
+                    "Uplift rows can only use region-peril pairs on the loss source. "
+                    f"Not on that source: {', '.join(missing)}. Available: {available}."
+                )
             uplift = UpliftSet(**json.loads(rec.uplift_set_json))
             uplift.version += 1
             uplift.rules = rules

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from .common import CamelModel
 from .enums import (
@@ -53,14 +54,128 @@ class CurvePoint(CamelModel):
     factor: float = Field(ge=0, le=20, allow_inf_nan=False)
 
 
+def combine_uplift_factors(growth_factor: float, itv_load: float, le_load: float) -> float:
+    """The severity factor the existing kernel applies.
+
+    Growth (including a quota share that was not in the cat model), the
+    insurance-to-value load, and the loss-and-expense load are recorded
+    separately. They combine by multiplication. 1 means that column adds no load.
+    """
+    return growth_factor * itv_load * le_load
+
+
+def _split_region_peril_key(key: str) -> tuple[str, str] | None:
+    text = str(key or "").strip()
+    if not text or text == "ALL" or "-" not in text:
+        return None
+    region, peril = text.rsplit("-", 1)
+    if not region or not peril:
+        return None
+    return region, peril
+
+
 class UpliftRule(CamelModel):
+    """One house uplift for a region and peril that the loss source actually has.
+
+    ``growth_factor``, ``itv_load``, and ``le_load`` are the recorded reasons.
+    ``flat_severity_factor`` is their product and is what the kernel multiplies
+    into the loss, together with any severity curve and additive load already
+    on the rule.
+    """
+
     region_peril_key: str = "ALL"
+    region: str | None = None
+    peril: str | None = None
+    growth_factor: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
+    itv_load: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
+    le_load: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
     flat_severity_factor: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
     curve_points: list[CurvePoint] = []
     additive_load: float = Field(default=0.0, ge=-1_000_000, le=1_000_000, allow_inf_nan=False)
     min_loss: float | None = None
     max_loss: float | None = None
     note: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _record_factor_columns(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw = dict(data)
+        for camel, snake in (
+            ("regionPerilKey", "region_peril_key"),
+            ("growthFactor", "growth_factor"),
+            ("itvLoad", "itv_load"),
+            ("leLoad", "le_load"),
+            ("flatSeverityFactor", "flat_severity_factor"),
+            ("curvePoints", "curve_points"),
+            ("additiveLoad", "additive_load"),
+            ("minLoss", "min_loss"),
+            ("maxLoss", "max_loss"),
+        ):
+            if camel in raw and snake not in raw:
+                raw[snake] = raw.pop(camel)
+            else:
+                raw.pop(camel, None)
+
+        def present(*names: str) -> bool:
+            return any(name in raw and raw[name] is not None for name in names)
+
+        def pick(*names: str) -> Any:
+            for name in names:
+                if name in raw and raw[name] is not None:
+                    return raw[name]
+            return None
+
+        region = pick("region")
+        peril = pick("peril")
+        if isinstance(region, str):
+            region = region.strip() or None
+        if isinstance(peril, str):
+            peril = peril.strip() or None
+        if region and peril:
+            raw["region"] = region
+            raw["peril"] = peril
+            raw["region_peril_key"] = f"{region}-{peril}"
+        else:
+            key = str(pick("region_peril_key") or "ALL").strip() or "ALL"
+            raw["region_peril_key"] = key
+            parts = _split_region_peril_key(key)
+            if parts:
+                raw["region"] = region or parts[0]
+                raw["peril"] = peril or parts[1]
+
+        def as_factor(value: Any, default: float) -> float:
+            if value is None:
+                return default
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("uplift factors must be numbers") from exc
+            return number
+
+        has_component = present("growth_factor", "itv_load", "le_load")
+        if not has_component:
+            # A rule saved before the three columns existed keeps its single number
+            # as the growth factor. ITV and LE stay at 1, so the applied uplift is unchanged.
+            recorded = as_factor(pick("flat_severity_factor"), 1.0)
+            raw["growth_factor"] = recorded
+            raw["itv_load"] = 1.0
+            raw["le_load"] = 1.0
+            raw["flat_severity_factor"] = recorded
+            return raw
+
+        growth = as_factor(pick("growth_factor"), 1.0)
+        itv = as_factor(pick("itv_load"), 1.0)
+        le = as_factor(pick("le_load"), 1.0)
+        applied = combine_uplift_factors(growth, itv, le)
+        if not math.isfinite(applied) or applied < 0 or applied > 20:
+            raise ValueError("Combined uplift (growth × ITV × LE) must be between 0 and 20")
+        raw["growth_factor"] = growth
+        raw["itv_load"] = itv
+        raw["le_load"] = le
+        raw["flat_severity_factor"] = applied
+        return raw
 
 
 class UpliftSet(CamelModel):

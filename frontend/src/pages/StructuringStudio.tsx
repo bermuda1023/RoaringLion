@@ -9,18 +9,20 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
 import { DealAnalytics } from '../components/DealAnalytics';
 import { SortableTh } from '../components/SortableTh';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
+import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge, unlinkedLayersForBind } from '../utils/pricingBind';
-import { filterChoices } from '../utils/filterOptions';
+import { filterChoices, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
+import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
@@ -91,8 +93,8 @@ export function StructuringStudio({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [nodeScope, setNodeScope] = useState<StudioNodeScope>('layers');
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
-  // Raw string while editing so typing '-' does not collapse to NaN and flip sign.
-  const [flUplift, setFlUplift] = useState<number | string>(selectedProg.upliftSet.rules[0]?.flatSeverityFactor ?? 1.1);
+  const [upliftRows, setUpliftRows] = useState<UpliftDraftRow[]>([]);
+  const [upliftDirty, setUpliftDirty] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
   const [graphSavePending, setGraphSavePending] = useState(0);
@@ -125,7 +127,6 @@ export function StructuringStudio({
     draftRef.current = selectedProg.graph;
     dirtyRef.current = false;
     setDraftGraph(selectedProg.graph);
-    setFlUplift(selectedProg.upliftSet.rules[0]?.flatSeverityFactor ?? 1.1);
     setSelectedNodeId((id) => (id && selectedProg.graph.nodes.some((n) => n.nodeId === id) ? id : null));
     setSelectedEdgeId((id) => (id && selectedProg.graph.edges.some((e) => e.edgeId === id) ? id : null));
     setDirty(false);
@@ -234,16 +235,32 @@ export function StructuringStudio({
     drainSaves();
   };
 
+  const simFiles = useMemo(
+    () => Object.fromEntries((simSetsQ.data ?? []).map((set) => [set.simSetId, set.lossFiles ?? []])),
+    [simSetsQ.data],
+  );
+  const sourceFiles = useMemo(
+    () => programmeLossFiles(draftGraph, simFiles, selectedProg.simSetId),
+    [draftGraph, simFiles, selectedProg.simSetId],
+  );
+  const sourcePairKey = sourceFiles
+    .map((file) => file.regionPeril || `${file.region}-${file.peril}`)
+    .sort()
+    .join('|');
+
+  useEffect(() => {
+    setUpliftRows(upliftRowsFromSource(sourceFiles, selectedProg.upliftSet.rules));
+    setUpliftDirty(false);
+    // sourcePairKey is the stable identity of the loss-source pairs. Dragging a node must not reset an edit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedProg.programmeId, selectedProg.upliftSet.version, sourcePairKey]);
+
   const upliftMut = useMutation({
     mutationFn: async () => {
-      const factor = typeof flUplift === 'string' ? Number(flUplift) : flUplift;
-      const baseRules = selectedProg.upliftSet.rules.length
-        ? selectedProg.upliftSet.rules
-        : [{ regionPerilKey: 'ALL', flatSeverityFactor: factor, curvePoints: [], additiveLoad: 0 }];
-      const updated = baseRules.map((r, i) => (i === 0 ? { ...r, flatSeverityFactor: factor } : r));
-      await api.updateUplifts(selectedProg.programmeId, updated);
+      await api.updateUplifts(selectedProg.programmeId, upliftRulesFromRows(upliftRows));
     },
     onSuccess: () => {
+      setUpliftDirty(false);
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['dagEval'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
@@ -527,22 +544,6 @@ export function StructuringStudio({
               }}
               onChange={onSelectProgramme}
             />
-            <label style={{ color: 'var(--text-muted)', fontSize: 11 }}>
-              Uplift ×
-              <input
-                type="number"
-                step="0.02"
-                value={flUplift}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setFlUplift(raw === '' || raw === '-' ? raw : Number(raw));
-                }}
-                style={{ width: 64, marginLeft: 4 }}
-              />
-            </label>
-            <button className="btn btn-ghost" onClick={() => upliftMut.mutate()}>
-              Apply Uplift
-            </button>
             <button className="btn" onClick={() => persistGraph(draftRef.current)} disabled={graphSavePending > 0}>
               {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
             </button>
@@ -881,14 +882,13 @@ export function StructuringStudio({
                     ? (selectedNode.params.regionPerils as string[])
                     : [];
 
-                  const simFiles = Object.fromEntries((simSetsQ.data ?? []).map((set) => [set.simSetId, set.lossFiles ?? []]));
                   const choices = filterChoices(draftGraph, selectedNode.nodeId, simFiles, selectedProg.simSetId);
-                  const zoneOptions = [...new Set([...choices.zones, ...selZones])];
-                  const perilOptions = [...choices.perils];
-                  for (const code of selPerils) {
-                    if (!perilOptions.some((peril) => peril.code === code)) perilOptions.push({ code, label: code });
-                  }
-                  const regionOptions = [...new Set([...choices.regionPerils, ...selRps])];
+                  const selectedFilter = { zones: selZones, perils: selPerils, regionPerils: selRps };
+                  const offered = offeredFilterChoices(choices, selectedFilter);
+                  const outside = selectionOutsideSource(choices, selectedFilter);
+                  const zoneOptions = offered.zones;
+                  const perilOptions = offered.perils;
+                  const regionOptions = offered.regionPerils;
 
                   const toggle = (key: 'zones' | 'perils' | 'regionPerils', current: string[], item: string) => {
                     const next = current.includes(item) ? current.filter((x) => x !== item) : [...current, item];
@@ -922,7 +922,7 @@ export function StructuringStudio({
                         </div>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                           {zoneOptions.map((z) => (
-                            <button key={z} type="button" style={chipStyle(selZones.includes(z))} onClick={() => toggle('zones', selZones, z)}>
+                            <button key={z} type="button" data-testid={`filter-zone-${z}`} style={chipStyle(selZones.includes(z))} onClick={() => toggle('zones', selZones, z)}>
                               {z}
                             </button>
                           ))}
@@ -943,7 +943,7 @@ export function StructuringStudio({
                         </div>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                           {perilOptions.map((p) => (
-                            <button key={p.code} type="button" style={chipStyle(selPerils.includes(p.code))} onClick={() => toggle('perils', selPerils, p.code)}>
+                            <button key={p.code} type="button" data-testid={`filter-peril-${p.code}`} style={chipStyle(selPerils.includes(p.code))} onClick={() => toggle('perils', selPerils, p.code)}>
                               {p.label}
                             </button>
                           ))}
@@ -964,12 +964,40 @@ export function StructuringStudio({
                         </div>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                           {regionOptions.map((rp) => (
-                            <button key={rp} type="button" style={chipStyle(selRps.includes(rp))} onClick={() => toggle('regionPerils', selRps, rp)}>
+                            <button key={rp} type="button" data-testid={`filter-pair-${rp}`} style={chipStyle(selRps.includes(rp))} onClick={() => toggle('regionPerils', selRps, rp)}>
                               {rp}
                             </button>
                           ))}
                         </div>
                       </div>
+
+                      {outside.length > 0 && (
+                        <div style={{ fontSize: 10, color: 'var(--negative)' }}>
+                          Not on this loss source: {outside.join(', ')}. A filter cannot select that pair.
+                          <button
+                            type="button"
+                            style={{ marginLeft: 6, background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
+                            onClick={() => {
+                              const zones = selZones.filter((zone) => choices.zones.includes(zone));
+                              const perils = selPerils.filter(
+                                (peril) =>
+                                  choices.perils.some((item) => item.code === peril) &&
+                                  (zones.length === 0 || zones.every((zone) => choices.regionPerils.includes(`${zone}-${peril}`))),
+                              );
+                              updateSelectedNode((n) =>
+                                withParams(n, {
+                                  ...n.params,
+                                  zones,
+                                  perils,
+                                  regionPerils: selRps.filter((pair) => choices.regionPerils.includes(pair)),
+                                }),
+                              );
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      )}
 
                       {choices.zones.length === 0 && choices.perils.length === 0 && choices.regionPerils.length === 0 && (
                         <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
@@ -1244,6 +1272,18 @@ export function StructuringStudio({
           </div>
         </div>
       </div>
+
+      <UpliftTable
+        rows={upliftRows}
+        onChange={(update) => {
+          setUpliftRows(update);
+          setUpliftDirty(true);
+        }}
+        onSave={() => upliftMut.mutate()}
+        saving={upliftMut.isPending}
+        dirty={upliftDirty}
+        error={upliftMut.error instanceof Error ? upliftMut.error.message : null}
+      />
 
       <div className="card">
         <div className="card-title">

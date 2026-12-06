@@ -170,9 +170,17 @@ def validate_filters_match_loss_files(
         zones = [str(z) for z in (node.params.get("zones") or []) if z and z != "ALL"]
         peril_sel = [str(p) for p in (node.params.get("perils") or []) if p and p != "ALL"]
         explicit = [str(k) for k in (node.params.get("regionPerils") or []) if k and k != "ALL"]
+        # A zone and a peril selected together are the pair zone-peril. That pair
+        # has to be on the loss source; the two codes existing on different rows is not enough.
+        crossed = [
+            f"{zone}-{peril}"
+            for zone in zones
+            for peril in peril_sel
+            if f"{zone}-{peril}" not in pairs
+        ]
         missing = [z for z in zones if z not in regions] + [p for p in peril_sel if p not in perils] + [
             k for k in explicit if k not in pairs
-        ]
+        ] + crossed
         if not missing:
             continue
         available = ", ".join(sorted(pairs)) or "none"
@@ -181,3 +189,47 @@ def validate_filters_match_loss_files(
             f"on the upstream loss source. Not in those files: {', '.join(missing)}. "
             f"Available: {available}."
         )
+
+
+def programme_source_pairs(
+    graph: GraphSpec,
+    sim_files: dict[str, list[dict[str, Any]]],
+    programme_sim_set_id: str,
+) -> set[str]:
+    """Region-peril pairs on this programme's loss sources.
+
+    An explicit ``lossFiles`` list on the source wins. Otherwise the sim set
+    named on the node, then the programme sim set, supplies the pairs.
+    """
+    pairs: set[str] = set()
+    for node in graph.nodes:
+        if node.node_type not in SOURCE_NODE_TYPES:
+            continue
+        _, _, node_pairs = choices_from_files(files_for_loss_source(node.params, sim_files, programme_sim_set_id))
+        pairs.update(node_pairs)
+    return pairs
+
+
+def explicit_upstream_pairs(graph: GraphSpec, start_id: str) -> set[str] | None:
+    """Pairs named on upstream loss-source files.
+
+    ``None`` when no upstream source lists files, so evaluation keeps matching
+    the catalogue. An empty set means the source listed files and none name a pair.
+    """
+    sources = _upstream_sources(graph, start_id)
+    if not sources:
+        return None
+    files: list[dict[str, Any]] = []
+    listed = False
+    for source in sources:
+        raw = source.params.get("lossFiles")
+        explicit = _explicit_files(raw)
+        if explicit:
+            listed = True
+            files.extend(explicit)
+        elif isinstance(raw, list):
+            listed = True
+    if not listed:
+        return None
+    _, _, pairs = choices_from_files(files)
+    return pairs

@@ -386,7 +386,10 @@ def get_programme(programme_id: str) -> ProgrammeDeal:
 
 @app.put("/api/programmes/{programme_id}/uplifts", response_model=ProgrammeDeal)
 def update_programme_uplifts(programme_id: str, rules: list[UpliftRule]) -> ProgrammeDeal:
-    c = CONTRACT_STORE.update_uplifts(programme_id, rules)
+    try:
+        c = CONTRACT_STORE.update_uplifts(programme_id, rules)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Programme not found")
     _sync_memory_aliases()

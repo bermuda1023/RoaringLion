@@ -63,6 +63,16 @@ export function lossFilesForSource(
 
 const SOURCE_NODE_TYPES = new Set(['LOSS_SOURCE', 'INDUSTRY_INDEX_SOURCE', 'PORTFOLIO_ROLLUP']);
 
+export function programmeLossFiles(
+  graph: GraphSpec,
+  simFiles: Record<string, LossFileRef[]>,
+  programmeSimSetId: string,
+): LossFileRef[] {
+  return graph.nodes
+    .filter((node) => SOURCE_NODE_TYPES.has(node.nodeType))
+    .flatMap((node) => lossFilesForSource(node.params, simFiles, programmeSimSetId));
+}
+
 function upstreamSources(graph: GraphSpec, startId: string): GraphNodeSpec[] {
   const incoming = new Map<string, string[]>();
   for (const edge of graph.edges) {
@@ -111,4 +121,57 @@ export function filterChoices(
     regionPerils: [...regionPerils].sort(),
     sourceLabels: sources.map((source) => source.label),
   };
+}
+
+export interface FilterSelection {
+  zones: string[];
+  perils: string[];
+  regionPerils: string[];
+}
+
+function pairKey(region: string, peril: string): string {
+  return `${region}-${peril}`;
+}
+
+/** A zone can be added only when every already selected peril pairs with it on the source. */
+function canAddZone(zone: string, choices: FilterChoiceSet, selectedPerils: string[]): boolean {
+  if (!choices.zones.includes(zone)) return false;
+  if (selectedPerils.length === 0) return true;
+  return selectedPerils.every((peril) => choices.regionPerils.includes(pairKey(zone, peril)));
+}
+
+/** A peril can be added only when every already selected zone pairs with it on the source. */
+function canAddPeril(peril: string, choices: FilterChoiceSet, selectedZones: string[]): boolean {
+  if (!choices.perils.some((item) => item.code === peril)) return false;
+  if (selectedZones.length === 0) return true;
+  return selectedZones.every((zone) => choices.regionPerils.includes(pairKey(zone, peril)));
+}
+
+/**
+ * Chips a filter may show. Codes that are not on the loss source are omitted.
+ * A zone and a peril that do not form a pair on the source cannot be selected together.
+ * A code that is already selected stays visible so it can be turned off.
+ */
+export function offeredFilterChoices(choices: FilterChoiceSet, selected: FilterSelection): FilterChoiceSet {
+  return {
+    zones: choices.zones.filter((zone) => selected.zones.includes(zone) || canAddZone(zone, choices, selected.perils)),
+    perils: choices.perils.filter(
+      (peril) => selected.perils.includes(peril.code) || canAddPeril(peril.code, choices, selected.zones),
+    ),
+    regionPerils: choices.regionPerils.filter((pair) => choices.regionPerils.includes(pair)),
+    sourceLabels: choices.sourceLabels,
+  };
+}
+
+export function selectionOutsideSource(choices: FilterChoiceSet, selected: FilterSelection): string[] {
+  const pairs = new Set(choices.regionPerils);
+  const missing = [
+    ...selected.zones.filter((zone) => !choices.zones.includes(zone)),
+    ...selected.perils.filter((peril) => !choices.perils.some((item) => item.code === peril)),
+    ...selected.regionPerils.filter((pair) => !pairs.has(pair)),
+    ...selected.zones.flatMap((zone) =>
+      selected.perils.filter((peril) => !pairs.has(pairKey(zone, peril))).map((peril) => pairKey(zone, peril)),
+    ),
+  ];
+  return [...new Set(missing)];
 }
