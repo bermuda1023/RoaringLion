@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import type { TailBasisView } from '../types/dealAnalytics';
 import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout';
 import { DealStatusBadge, LayerStatusBadge } from '../components/DealStatusBadge';
 import {
@@ -342,6 +343,7 @@ export function PortfolioOptimizer({
   // Core Optimization Config state
   const [mode, setMode] = useState<OptimizerMode>('FORWARD_PLANNING');
   const [view, setView] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
+  const [tailBasis, setTailBasis] = useState<'AEP' | 'OEP'>('AEP');
   const [objectiveKind, setObjectiveKind] = useState<WorkbenchObjective>('RETURN');
   const [tailReturnPeriod, setTailReturnPeriod] = useState<TailReturnPeriod>(250);
   const objective = wireObjective(objectiveKind, tailReturnPeriod);
@@ -872,6 +874,42 @@ export function PortfolioOptimizer({
   }, [objective, data]);
   const activePoint: FrontierExplorerPoint | null =
     data && data.frontier.length ? data.frontier[Math.min(selectedIdx, data.frontier.length - 1)] : null;
+  const tailShareKey = activePoint
+    ? activePoint.layers.map((layer) => `${layer.programmeId}:${layer.layerId}:${layer.optimalShare}`).join('|')
+    : '';
+  const tailViewQ = useQuery({
+    queryKey: ['optimizer-tail-view', view, tailShareKey, keepInForceHedges],
+    enabled: tailBasis === 'OEP' && !!activePoint && activePoint.layers.length > 0,
+    queryFn: () =>
+      postJson<TailBasisView>('/api/optimizer/tail-view', {
+        view,
+        includeInForceHedges: keepInForceHedges,
+        layers: (activePoint?.layers ?? []).map((layer) => ({
+          programmeId: layer.programmeId,
+          layerId: layer.layerId,
+          share: layer.optimalShare,
+        })),
+      }),
+    staleTime: 60_000,
+  });
+  const oepReadout = useMemo(() => {
+    if (tailBasis !== 'OEP' || !tailViewQ.data) return null;
+    const at = (rp: number) =>
+      tailViewQ.data?.epCurve.find((point) => Math.abs(point.returnPeriod - rp) < 0.1)?.oepTvar ?? null;
+    const profit = tailViewQ.data.expectedProfit;
+    const ratio = (rp: number) => {
+      const tvar = at(rp);
+      return tvar != null && tvar > 1e-9 ? profit / tvar : null;
+    };
+    return {
+      t100: at(100),
+      t250: at(250),
+      t1000: at(1000),
+      r100: ratio(100),
+      r250: ratio(250),
+      r1000: ratio(1000),
+    };
+  }, [tailBasis, tailViewQ.data]);
 
   const activePreset = useMemo(() => detectActivePreset(xKey, yKey), [xKey, yKey]);
   const highlight = objectiveHighlight(objective);
@@ -1357,6 +1395,22 @@ export function PortfolioOptimizer({
                       <option value="FORWARD_PLANNING">{MODE_LABELS.FORWARD_PLANNING}</option>
                       <option value="CURRENT">{MODE_LABELS.CURRENT}</option>
                     </select>
+                  </label>
+                  <label style={{ fontSize: 11, color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
+                    Tail basis
+                    <select
+                      aria-label="Tail basis"
+                      data-testid="tail-basis"
+                      value={tailBasis}
+                      onChange={(e) => setTailBasis(e.target.value as 'AEP' | 'OEP')}
+                      style={{ width: '100%', marginTop: 4 }}
+                    >
+                      <option value="AEP">AEP — full-year total (solver)</option>
+                      <option value="OEP">OEP — largest event in the year (view)</option>
+                    </select>
+                    <span className="objective-definition" data-testid="tail-basis-note">
+                      The solver optimizes the aggregate tail. Occurrence reads the same shares and does not re-solve.
+                    </span>
                   </label>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     View of Risk
@@ -2303,16 +2357,20 @@ export function PortfolioOptimizer({
                       On fund {fmtPct(activePoint.metrics.meanRocPct, 2)}
                     </div>
                   </div>
-                  <div className={`kpi${highlight === 'tvar' ? ' kpi-highlight kpi-lead' : ''}`}>
+                  <div className={`kpi${highlight === 'tvar' ? ' kpi-highlight kpi-lead' : ''}`} data-testid="tail-tvar-kpi">
                     <div className="kpi-label-row">
-                      <span className="kpi-label">1-in-250 TVaR ($M)</span>
+                      <span className="kpi-label">{oepReadout ? '1-in-250 OEP TVaR ($M)' : '1-in-250 AEP TVaR ($M)'}</span>
                       {highlight === 'tvar' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val" style={{ color: 'var(--accent)' }}>
-                      {fmtMoneyM(activePoint.metrics.tvar250M, 1)}
+                      {fmtMoneyM(oepReadout?.t250 ?? activePoint.metrics.tvar250M, 1)}
                     </div>
                     <div className="kpi-sub">
-                      100yr {fmtMoneyM(activePoint.metrics.tvar100M, 1)} · 1000yr {fmtMoneyM(activePoint.metrics.tvar1000M, 1)}
+                      {tailBasis === 'OEP' && tailViewQ.isPending
+                        ? 'Reading the occurrence tail of these shares…'
+                        : oepReadout
+                          ? `Occurrence view · 100yr ${fmtMoneyM(oepReadout.t100, 1)} · 1000yr ${fmtMoneyM(oepReadout.t1000, 1)}. Frontier axis stays AEP.`
+                          : `Aggregate, the solver's tail · 100yr ${fmtMoneyM(activePoint.metrics.tvar100M, 1)} · 1000yr ${fmtMoneyM(activePoint.metrics.tvar1000M, 1)}`}
                     </div>
                   </div>
                   <div
@@ -2320,39 +2378,39 @@ export function PortfolioOptimizer({
                     title={`Return / TVaR 1-in-100: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar100'))}`}
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">Ret / TVaR 100</span>
+                      <span className="kpi-label">{oepReadout ? 'Ret / OEP TVaR 100' : 'Ret / TVaR 100'}</span>
                       {highlight === 'returnToTvar100' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
-                      {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar100'))}
+                      {formatRatioHeadline(oepReadout ? (oepReadout.r100 ?? Number.NaN) : getRatioValue(activePoint.metrics, 'returnToTvar100'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}× per $ of 1-in-100 TVaR</div>
+                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r100 : getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}× per $ of 1-in-100 {oepReadout ? 'OEP ' : ''}TVaR</div>
                   </div>
                   <div
                     className={`kpi ${highlight === 'returnToTvar250' ? 'kpi-highlight kpi-lead' : ''}`}
                     title={`Return / TVaR 1-in-250: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar250'))}`}
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">Ret / TVaR 250</span>
+                      <span className="kpi-label">{oepReadout ? 'Ret / OEP TVaR 250' : 'Ret / TVaR 250'}</span>
                       {highlight === 'returnToTvar250' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val" style={collateralObjective ? undefined : { color: 'var(--positive)' }}>
-                      {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar250'))}
+                      {formatRatioHeadline(oepReadout ? (oepReadout.r250 ?? Number.NaN) : getRatioValue(activePoint.metrics, 'returnToTvar250'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}× per $ of 1-in-250 TVaR</div>
+                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r250 : getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}× per $ of 1-in-250 {oepReadout ? 'OEP ' : ''}TVaR</div>
                   </div>
                   <div
                     className={`kpi ${highlight === 'returnToTvar1000' ? 'kpi-highlight kpi-lead' : ''}`}
                     title={`Return / TVaR 1-in-1000: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}`}
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">Ret / TVaR 1000</span>
+                      <span className="kpi-label">{oepReadout ? 'Ret / OEP TVaR 1000' : 'Ret / TVaR 1000'}</span>
                       {highlight === 'returnToTvar1000' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
-                      {formatRatioHeadline(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}
+                      {formatRatioHeadline(oepReadout ? (oepReadout.r1000 ?? Number.NaN) : getRatioValue(activePoint.metrics, 'returnToTvar1000'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}× per $ of 1-in-1000 TVaR</div>
+                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r1000 : getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}× per $ of 1-in-1000 {oepReadout ? 'OEP ' : ''}TVaR</div>
                   </div>
                   <div
                     className={`kpi ${highlight === 'returnToStdDev' ? 'kpi-highlight kpi-lead' : ''}`}
@@ -2458,6 +2516,10 @@ export function PortfolioOptimizer({
                       markedPeak={peakPoint}
                       markedPeakLabel={objectivePeakLabel(objective)}
                     />
+                    <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '6px 0 0' }} data-testid="frontier-axis-note">
+                      Frontier axis is the solver&apos;s aggregate 1-in-250 tail.
+                      {tailBasis === 'OEP' ? ' Occurrence is the readout above, on these shares.' : ''}
+                    </p>
                   </div>
 
                   {/* Diverging Share Summary */}

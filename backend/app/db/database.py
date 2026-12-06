@@ -72,6 +72,9 @@ def init_engine(db_url: str | None = None):
         if "watched_folder" not in cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE contracts ADD COLUMN watched_folder VARCHAR(260)"))
+        if "estimated_signed_line" not in cols:
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE contracts ADD COLUMN estimated_signed_line FLOAT"))
         if "unique_code_key" not in cols:
             import json as _json
 

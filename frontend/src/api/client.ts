@@ -14,6 +14,7 @@ import type {
   UpliftRule,
   ViewOfRisk,
 } from '../types/contracts';
+import type { DealAnalyticsResponse } from '../types/dealAnalytics';
 
 export interface ProgrammeProfile {
   uniqueCode: string;
@@ -300,6 +301,8 @@ export const api = {
     fetchJson<ContractFull>('/api/ilw/promote', { method: 'POST', body: JSON.stringify(payload) }),
   evaluateProgramme: (id: string) =>
     fetchJson<DagEvalResponse>(`/api/programmes/${id}/evaluate`, { method: 'POST' }),
+  getDealAnalytics: (id: string) =>
+    fetchJson<DealAnalyticsResponse>(`/api/programmes/${encodeURIComponent(id)}/deal-analytics`),
   updateGraph: (id: string, graph: unknown) =>
     fetchJson<ProgrammeDeal>(`/api/programmes/${id}/graph`, {
       method: 'PUT',
