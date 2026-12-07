@@ -197,7 +197,7 @@ export function ContractLayersEditor({
   const hasCustomWidths = Object.keys(colPrefs.widths).length > 0;
   const colWidth = (id: LayerColumnId) => colPrefs.widths[id] ?? LAYER_COLUMN_BY_ID[id].defaultWidth;
   const totalCustomWidth =
-    26 + 40 + colPrefs.order.reduce((sum, id) => sum + colWidth(id), 0);
+    28 + 32 + colPrefs.order.reduce((sum, id) => sum + colWidth(id), 0);
 
   const layersQ = useQuery({
     queryKey: ['contractLayers', programmeId],
@@ -492,7 +492,7 @@ export function ContractLayersEditor({
         placeholder={opts.placeholder}
         value={newLayer[key]}
         onChange={(e) => setNewLayer({ ...newLayer, [key]: e.target.value })}
-        className={`cell-input changed${key === 'layerCode' ? ' mono' : ''}`}
+        className={`cell-input changed${key === 'layerCode' ? ' mono' : ''}${key === 'name' ? ' layer-name-input' : ''}`}
         style={{ textAlign: key === 'name' || key === 'layerCode' ? 'left' : 'right' }}
       />
     );

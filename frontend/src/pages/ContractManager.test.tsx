@@ -689,6 +689,9 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
       'Signed',
       'Brokerage',
     ]);
+    expect(labels).toContain('Fund');
+    expect(labels).not.toContain('Per');
+    expect(screen.getAllByText('J27').length).toBeGreaterThan(0);
 
     expect(screen.getByTestId('brokerage-prog-quoted-line').textContent).toBe('4.0%');
     expect(screen.getByTestId('brokerage-prog-bound-line').textContent).toBe('0.0%');
