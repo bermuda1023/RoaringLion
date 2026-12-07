@@ -59,7 +59,7 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   { key: 'programme', label: 'Programme', kind: 'text', get: (c) => c.programmeName },
   { key: 'dir', label: 'Dir', title: 'Long (sell / assumed) vs Hedge (buy / ceded)', kind: 'select', get: (c) => (isHedgeContract(c) ? 'Hedge' : 'Long') },
   { key: 'type', label: 'Type', title: 'Programme basis (UNL, ILW, Retro UNL)', kind: 'select', get: (c) => contractTypeLabel(c) },
-  { key: 'period', label: 'Per', title: 'Renewal period', kind: 'text', get: (c) => c.renewalPeriod },
+  { key: 'period', label: 'Fund', title: 'Renewal period', kind: 'text', get: (c) => c.renewalPeriod },
   {
     key: 'term',
     label: 'Incep / Exp',
