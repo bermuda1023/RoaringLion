@@ -1,4 +1,4 @@
-"""House uplift is recorded as growth, ITV, and LE, and only for pairs on the loss source."""
+"""House uplift is recorded as growth, ITV, and LAE, and only for pairs on the loss source."""
 
 from __future__ import annotations
 

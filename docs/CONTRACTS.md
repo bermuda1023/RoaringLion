@@ -14,9 +14,9 @@ Three recorded factors say why the load is there. They are not a new loss model:
 
 - `growthFactor` — growth or scaling, including a quota share that was not in the original cat model. `1` is no change. `0.40` is a 40% share.
 - `itvLoad` — insurance-to-value load. `1` is no load. `1.10` is a 10% ITV load.
-- `leLoad` — loss-and-expense load. `1` is no load. `1.05` is a 5% LE load.
+- `leLoad` — loss adjustment expense (LAE). The column is labeled LAE. `1` is no load. `1.05` is a 5% LAE load.
 
-The applied severity factor is `growthFactor × itvLoad × leLoad`. That product is stored as `flatSeverityFactor` and is the number the existing kernel multiplies into the loss for that region-peril. Any severity curve and additive load already on the rule are unchanged. Each factor is from 0 to 20, and the product must stay in that range.
+The applied severity factor is growth × ITV × LAE (`growthFactor × itvLoad × leLoad`). That product is stored as `flatSeverityFactor` and is the number the existing kernel multiplies into the loss for that region-peril. Any severity curve and additive load already on the rule are unchanged. Each factor is from 0 to 20, and the product must stay in that range.
 
 ## 2. Granular Region-Peril & Peril Codes (`PerilCode`)
 

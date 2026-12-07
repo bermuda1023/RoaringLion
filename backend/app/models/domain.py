@@ -58,7 +58,7 @@ def combine_uplift_factors(growth_factor: float, itv_load: float, le_load: float
     """The severity factor the existing kernel applies.
 
     Growth (including a quota share that was not in the cat model), the
-    insurance-to-value load, and the loss-and-expense load are recorded
+    insurance-to-value load, and the loss adjustment expense (LAE) are recorded
     separately. They combine by multiplication. 1 means that column adds no load.
     """
     return growth_factor * itv_load * le_load
@@ -77,7 +77,7 @@ def _split_region_peril_key(key: str) -> tuple[str, str] | None:
 class UpliftRule(CamelModel):
     """One house uplift for a region and peril that the loss source actually has.
 
-    ``growth_factor``, ``itv_load``, and ``le_load`` are the recorded reasons.
+    ``growth_factor``, ``itv_load``, and ``le_load`` (labeled LAE, loss adjustment expense) are the recorded reasons.
     ``flat_severity_factor`` is their product and is what the kernel multiplies
     into the loss, together with any severity curve and additive load already
     on the rule.
@@ -161,7 +161,7 @@ class UpliftRule(CamelModel):
         has_component = present("growth_factor", "itv_load", "le_load")
         if not has_component:
             # A rule saved before the three columns existed keeps its single number
-            # as the growth factor. ITV and LE stay at 1, so the applied uplift is unchanged.
+            # as the growth factor. ITV and LAE stay at 1, so the applied uplift is unchanged.
             recorded = as_factor(pick("flat_severity_factor"), 1.0)
             raw["growth_factor"] = recorded
             raw["itv_load"] = 1.0
@@ -174,7 +174,7 @@ class UpliftRule(CamelModel):
         le = as_factor(pick("le_load"), 1.0)
         applied = combine_uplift_factors(growth, itv, le)
         if not math.isfinite(applied) or applied < 0 or applied > 20:
-            raise ValueError("Combined uplift (growth × ITV × LE) must be between 0 and 20")
+            raise ValueError("Combined uplift (growth × ITV × LAE) must be between 0 and 20")
         raw["growth_factor"] = growth
         raw["itv_load"] = itv
         raw["le_load"] = le
