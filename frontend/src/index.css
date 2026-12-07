@@ -636,7 +636,14 @@ select { min-width: 0; text-overflow: ellipsis; }
   overflow: hidden;
   min-width: 0;
 }
-.layer-terms:not(.has-custom-widths) .layer-name-cell { min-width: 9rem; }
+/* Auto layout sizes the column from content. Cap the name cell so a long
+   terms line cannot push Limit, premium, and line inputs sideways.
+   A resized table uses fixed columns, so the name still follows that width. */
+.layer-terms:not(.has-custom-widths) .layer-name-cell {
+  width: 9rem;
+  min-width: 9rem;
+  max-width: 9rem;
+}
 .layer-terms .layer-name-input {
   text-overflow: ellipsis;
   overflow: hidden;
@@ -699,7 +706,11 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 .layer-terms-line {
   display: block;
-  width: 100%;
+  /* width: 100% does not cap min-content, so nowrap text widens an auto column
+     and the ellipsis never runs. A zero width drops that intrinsic size;
+     min-width 100% then fills the name cell once the cell has its own width. */
+  width: 0;
+  min-width: 100%;
   max-width: 100%;
   margin-top: 2px;
   font-size: 10px;
