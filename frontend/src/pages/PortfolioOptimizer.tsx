@@ -222,6 +222,36 @@ function sentTvarCapIndex(constraints: DynamicConstraint[], idx: number): number
 
 type SubTab = 'results' | 'config' | 'portfolio' | 'method';
 
+interface StoredPortfolioSummary {
+  resultId: string;
+  savedAt: string;
+  label: string;
+  objective: string;
+  pointIndex: number;
+  status: string;
+  expectedProfitM: number;
+  tvar250M: number;
+  meanRocPct: number;
+}
+
+interface StoredPortfolioDetail extends StoredPortfolioSummary {
+  point: FrontierExplorerPoint;
+}
+
+function formatStoredAt(iso: string): string {
+  const moment = new Date(iso);
+  if (Number.isNaN(moment.getTime())) return iso;
+  const text = moment.toLocaleString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZone: 'UTC',
+  });
+  return `${text} UTC`;
+}
+
 function ScopeSelects({
   idx,
   peril,
@@ -402,6 +432,7 @@ export function PortfolioOptimizer({
 } = {}) {
   const qc = useQueryClient();
   const [subTab, setSubTab] = useState<SubTab>('config');
+  const [storedPortfolioId, setStoredPortfolioId] = useState<string | null>(null);
 
   // Core Optimization Config state
   const [mode, setMode] = useState<OptimizerMode>('FORWARD_PLANNING');
@@ -886,9 +917,11 @@ export function PortfolioOptimizer({
     onSuccess: ({ res, sig }) => {
       setLastSolvedConstraintSig(sig);
       setForkedBranchMsg(null);
+      setStoredPortfolioId(null);
       const peak = findObjectivePeak(res.frontier, objective);
       setSelectedIdx(peak ? peak.pointIndex : res.recommendedIndex);
       applyObjectiveAxes(objective);
+      qc.invalidateQueries({ queryKey: ['optimizerPortfolios'] });
     },
   });
 
@@ -1038,14 +1071,6 @@ export function PortfolioOptimizer({
   const sortedShareRows = useMemo(() => {
     return [...resultLayers].sort((a, b) => a.deltaShare - b.deltaShare);
   }, [resultLayers]);
-
-  const resultContributions = useMemo(() => {
-    if (!activePoint) return [];
-    return activePoint.returnPeriodContributions.map((row) => ({
-      ...row,
-      byLayer: frontierResultByLayer(activePoint.layers, row.byLayer),
-    }));
-  }, [activePoint]);
 
   const shareValue = (row: (typeof sortedShareRows)[number], column: string) => {
     switch (column) {
@@ -1299,6 +1324,24 @@ export function PortfolioOptimizer({
     staleTime: 15_000,
   });
   const savedRuns = Array.isArray(savedRunsQ.data) ? savedRunsQ.data : [];
+  const storedListQ = useQuery({
+    queryKey: ['optimizerPortfolios'],
+    queryFn: () => fetchJson<StoredPortfolioSummary[]>('/api/optimizer/portfolios'),
+    enabled: subTab === 'portfolio',
+    staleTime: 15_000,
+  });
+  const storedList = Array.isArray(storedListQ.data) ? storedListQ.data : [];
+  const selectedStoredId =
+    storedPortfolioId ?? (!activePoint ? (storedList[0]?.resultId ?? null) : null);
+  const storedDetailQ = useQuery({
+    queryKey: ['optimizerPortfolio', selectedStoredId],
+    queryFn: () => fetchJson<StoredPortfolioDetail>(`/api/optimizer/portfolios/${selectedStoredId}`),
+    enabled: subTab === 'portfolio' && !!selectedStoredId,
+    staleTime: 60_000,
+  });
+  const storedPoint =
+    storedDetailQ.data && storedDetailQ.data.resultId === selectedStoredId ? storedDetailQ.data.point : null;
+  const portfolioPoint = selectedStoredId ? storedPoint : activePoint;
   const liveInputs = useMemo(
     () => solvedInputsFromCall(optimizerPayload, constraints, portfolioPolicy),
     [optimizerPayload, constraints, portfolioPolicy],
@@ -1306,6 +1349,29 @@ export function PortfolioOptimizer({
   const solvedInputs = exploreMut.data?.saveInputs ?? null;
   const savePoint = exploreMut.data?.savePoint ?? null;
   const saveDrifted = solvedInputs != null && !sameSolvedInputs(solvedInputs, liveInputs);
+  const portfolioLayers = useMemo(
+    () => (portfolioPoint ? frontierResultLayers(portfolioPoint.layers) : []),
+    [portfolioPoint],
+  );
+  const portfolioSorted = useMemo(
+    () => [...portfolioLayers].sort((a, b) => a.deltaShare - b.deltaShare),
+    [portfolioLayers],
+  );
+  const portfolioLayerRows = useMemo(
+    () => sortBy(portfolioSorted, layerSort, shareValue),
+    [portfolioSorted, layerSort],
+  );
+  const portfolioContributions = useMemo(() => {
+    if (!portfolioPoint) return [];
+    return portfolioPoint.returnPeriodContributions.map((row) => ({
+      ...row,
+      byLayer: frontierResultByLayer(portfolioPoint.layers, row.byLayer),
+    }));
+  }, [portfolioPoint]);
+  const portfolioMaxAbsDelta = useMemo(
+    () => portfolioSorted.reduce((max, row) => Math.max(max, Math.abs(row.deltaShare)), 0.1),
+    [portfolioSorted],
+  );
 
   const saveRunMut = useMutation({
     mutationFn: (label: string) => {
@@ -3001,14 +3067,71 @@ export function PortfolioOptimizer({
               onSave={(name) => saveRunMut.mutate(name)}
               onRemove={(runId) => deleteRunMut.mutate(runId)}
             />
-            {data && activePoint && (
+            <section className="panel" data-testid="stored-portfolio-panel" style={{ marginBottom: 14 }}>
+              <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 4 }}>
+                Stored portfolios
+              </div>
+              <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '0 0 8px' }}>
+                The winning point of each frontier is kept in the application database. A new session reads this list.
+              </p>
+              {storedListQ.isError && <div className="warning-banner">Stored portfolios could not be loaded.</div>}
+              {storedList.length === 0 ? (
+                <p data-testid="stored-portfolio-empty" style={{ fontSize: 12, color: 'var(--text-muted)', margin: 0 }}>
+                  No stored portfolio yet. Run the frontier. The winning point is kept here.
+                </p>
+              ) : (
+                <div className="table-wrap" data-testid="stored-portfolio-list">
+                  <table className="compact-table">
+                    <thead>
+                      <tr>
+                        <th>Portfolio</th>
+                        <th>Saved</th>
+                        <th className="num">Exp return</th>
+                        <th className="num">TVaR 250</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {storedList.map((row) => (
+                        <tr key={row.resultId} data-testid={`stored-portfolio-${row.resultId}`}>
+                          <td>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ height: 26, fontSize: 12 }}
+                              aria-pressed={selectedStoredId === row.resultId}
+                              onClick={() => setStoredPortfolioId(row.resultId)}
+                            >
+                              {row.label}
+                            </button>
+                          </td>
+                          <td>{formatStoredAt(row.savedAt)}</td>
+                          <td className="num">{fmtMoneyM(row.expectedProfitM, 2)}</td>
+                          <td className="num">{fmtMoneyM(row.tvar250M, 1)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {activePoint && storedPortfolioId && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ height: 26, fontSize: 12, marginTop: 8 }}
+                  onClick={() => setStoredPortfolioId(null)}
+                >
+                  Show this solve
+                </button>
+              )}
+            </section>
+            {portfolioPoint && (
           <>
-            <PortfolioStatusSummary layers={activePoint.layers} stale={resultIsStale} />
+            <PortfolioStatusSummary layers={portfolioPoint.layers} stale={selectedStoredId ? false : resultIsStale} />
             <div className="panel" style={{ marginBottom: 14 }}>
               <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 8 }}>
-                Layer Summary — Frontier Point #{activePoint.pointIndex + 1} (TVaR 250: $
-                {activePoint.metrics.tvar250M.toFixed(1)}m · Exp Return: ${activePoint.metrics.expectedProfitM.toFixed(2)}m · Ret/TVaR 250:{' '}
-                {formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar250'))})
+                Layer Summary — Frontier Point #{portfolioPoint.pointIndex + 1} (TVaR 250: $
+                {portfolioPoint.metrics.tvar250M.toFixed(1)}m · Exp Return: ${portfolioPoint.metrics.expectedProfitM.toFixed(2)}m · Ret/TVaR 250:{' '}
+                {formatRatioDual(getRatioValue(portfolioPoint.metrics, 'returnToTvar250'))})
               </div>
               <div className="table-wrap"><table className="dense-table">
                 <thead>
@@ -3046,7 +3169,7 @@ export function PortfolioOptimizer({
                   </tr>
                 </thead>
                 <tbody>
-                  {layerTableRows.map((r) => (
+                  {portfolioLayerRows.map((r) => (
                     <tr key={r.layerKey} className={isOffRiskStatus(r.status) ? 'row-off-risk' : undefined}>
                       <td>
                         <div style={{ fontWeight: 600, fontSize: 12 }}>{r.cedentName}</div>
@@ -3063,7 +3186,7 @@ export function PortfolioOptimizer({
                         {fmtRatioPct(r.optimalShare, 1)}
                       </td>
                       <td>
-                        <DeltaBar deltaShare={r.deltaShare} maxAbsDelta={maxAbsDelta} />
+                        <DeltaBar deltaShare={r.deltaShare} maxAbsDelta={portfolioMaxAbsDelta} />
                       </td>
                       <td className="num">{fmtMoneyM(r.optimalLimitM, 1)}</td>
                       <td className="num">{fmtMoneyM(r.optimalPremiumM, 2)}</td>
@@ -3083,7 +3206,7 @@ export function PortfolioOptimizer({
                 <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 6 }}>
                   Top Layers: Euler Contribution to Return Period (1-in-2 → 1-in-1000)
                 </div>
-                <ReturnPeriodStackChart rows={resultContributions} />
+                <ReturnPeriodStackChart rows={portfolioContributions} />
               </div>
 
               <div className="panel">
@@ -3091,10 +3214,10 @@ export function PortfolioOptimizer({
                   Top Layers by Expected Loss ($M)
                 </div>
                 <LayerContributionBarChart
-                  labels={[...resultLayers]
+                  labels={[...portfolioLayers]
                     .sort((a, b) => b.optimalElM - a.optimalElM)
                     .map((l) => l.layerName)}
-                  values={[...resultLayers]
+                  values={[...portfolioLayers]
                     .sort((a, b) => b.optimalElM - a.optimalElM)
                     .map((l) => Number(l.optimalElM.toFixed(3)))}
                   unit="$M"
@@ -3109,10 +3232,10 @@ export function PortfolioOptimizer({
                   Top Contributing Layers: 1-in-250 TVaR (%)
                 </div>
                 <LayerContributionBarChart
-                  labels={[...resultLayers]
+                  labels={[...portfolioLayers]
                     .sort((a, b) => b.coTvar250Pct - a.coTvar250Pct)
                     .map((l) => l.layerName)}
-                  values={[...resultLayers]
+                  values={[...portfolioLayers]
                     .sort((a, b) => b.coTvar250Pct - a.coTvar250Pct)
                     .map((l) => l.coTvar250Pct)}
                   unit="%"
@@ -3125,10 +3248,10 @@ export function PortfolioOptimizer({
                   Top Contributing Layers: 1-in-250 VaR (%)
                 </div>
                 <LayerContributionBarChart
-                  labels={[...resultLayers]
+                  labels={[...portfolioLayers]
                     .sort((a, b) => b.coVar250Pct - a.coVar250Pct)
                     .map((l) => l.layerName)}
-                  values={[...resultLayers]
+                  values={[...portfolioLayers]
                     .sort((a, b) => b.coVar250Pct - a.coVar250Pct)
                     .map((l) => l.coVar250Pct)}
                   unit="%"
