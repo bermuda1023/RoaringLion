@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EpDeltaPoint, PortfolioEpPoint } from '../types/contracts';
 import type { DealAnalyticsResponse, EpPack, HorizonMarginal, MarginalCase, ViewAnalytics } from '../types/dealAnalytics';
+import { chartTheme } from './chartTheme';
 import { DealAnalytics } from './DealAnalytics';
 
 const echartsMock = vi.hoisted(() => ({
@@ -184,5 +185,48 @@ describe('Deal analytics exceedance charts', () => {
       'Without deal · Unadjusted OEP TVaR',
     ]);
     expect(screen.getByRole('columnheader', { name: 'Without AEP' })).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Uplift view'), { target: { value: 'UNADJUSTED' } });
+    await waitFor(() => {
+      const full = fullChartOptions();
+      expect(full.some((option) => option.series[0]?.name === 'Unadjusted AEP')).toBe(true);
+      expect(full.some((option) => option.series[0]?.name === 'With deal · Unadjusted AEP')).toBe(true);
+    });
+    const programme = lastChart((option) => option.series.some((series) => series.name === 'Unadjusted AEP' && !series.name.includes('·')));
+    const marginal = lastChart((option) => option.series.some((series) => series.name === 'With deal · Unadjusted AEP'));
+    expect(programme?.series[0]?.name).toBe('Unadjusted AEP');
+    expect(marginal?.series[0]?.name).toBe('With deal · Unadjusted AEP');
+    const sameColor: [string, string, string][] = [
+      ['Unadjusted AEP', 'With deal · Unadjusted AEP', chartTheme.blue],
+      ['Unadjusted OEP', 'With deal · Unadjusted OEP', chartTheme.teal],
+      ['Unadjusted AEP TVaR', 'With deal · Unadjusted AEP TVaR', chartTheme.cyan],
+      ['Unadjusted OEP TVaR', 'With deal · Unadjusted OEP TVaR', chartTheme.slate],
+      ['Adjusted AEP', 'With deal · Adjusted AEP', chartTheme.brass],
+      ['Adjusted OEP', 'With deal · Adjusted OEP', chartTheme.positive],
+      ['Adjusted AEP TVaR', 'With deal · Adjusted AEP TVaR', chartTheme.negative],
+      ['Adjusted OEP TVaR', 'With deal · Adjusted OEP TVaR', chartTheme.violet],
+    ];
+    for (const [programmeName, marginalName, color] of sameColor) {
+      expect(programme?.series.find((series) => series.name === programmeName)?.lineStyle?.color).toBe(color);
+      expect(marginal?.series.find((series) => series.name === marginalName)?.lineStyle?.color).toBe(color);
+      expect(marginal?.series.find((series) => series.name === marginalName.replace('With deal', 'Without deal'))?.lineStyle?.color).toBe(color);
+    }
   });
 });
+
+type DrawnSeries = { name: string; lineStyle?: { color?: string } };
+type DrawnChart = { series: DrawnSeries[] };
+
+function fullChartOptions(): DrawnChart[] {
+  return echartsMock.setOption.mock.calls
+    .map((call) => call[0] as { series?: DrawnSeries[] })
+    .filter((option): option is DrawnChart => (option.series?.length ?? 0) >= 8);
+}
+
+function lastChart(match: (option: DrawnChart) => boolean): DrawnChart | undefined {
+  const charts = fullChartOptions();
+  for (let index = charts.length - 1; index >= 0; index -= 1) {
+    if (match(charts[index])) return charts[index];
+  }
+  return undefined;
+}

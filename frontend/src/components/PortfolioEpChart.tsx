@@ -154,13 +154,14 @@ export function PortfolioEpChart({
     const rps = axisReturnPeriods.map((rp) => `1-in-${Math.round(rp)}`);
 
     if (matchedTotal) {
+      const primaryRole = viewRole(primaryLabel, 0);
+      const comparisonRole = viewRole(comparisonLabel, 1);
       for (const measure of MATCHED_MEASURES) {
-        const color = MEASURE_COLOR.primary[measure.field];
         series.push(
           lossLine(
             `${primaryLabel} ${measure.label}`,
             axisReturnPeriods.map((rp) => pointAt(epCurve, rp)?.[measure.field] ?? null),
-            color,
+            MEASURE_COLOR[primaryRole][measure.field],
             measure.symbol,
             measure.tvar ? 'dotted' : 'solid',
             measure.tvar ? 2 : measure.field === 'oep' ? 2.2 : 2.5,
@@ -173,7 +174,7 @@ export function PortfolioEpChart({
             lossLine(
               `${comparisonLabel} ${measure.label}`,
               axisReturnPeriods.map((rp) => pointAt(comparisonEpCurve, rp)?.[measure.field] ?? null),
-              MEASURE_COLOR.comparison[measure.field],
+              MEASURE_COLOR[comparisonRole][measure.field],
               'none',
               'dashed',
               1.8,

@@ -2,6 +2,7 @@
 import { render } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EpDeltaPoint, PortfolioEpPoint } from '../types/contracts';
+import { chartTheme } from './chartTheme';
 import { PortfolioCompareEpChart, PortfolioEpChart } from './PortfolioEpChart';
 
 const echartsMock = vi.hoisted(() => ({
@@ -18,7 +19,7 @@ vi.mock('echarts', () => ({
 
 type Drawn = {
   xAxis: { data: string[] };
-  series: { name: string; data: (number | null)[] }[];
+  series: { name: string; data: (number | null)[]; lineStyle?: { color?: string } }[];
 };
 
 function drawnOption(call = 0): Drawn {
@@ -112,6 +113,32 @@ describe('PortfolioEpChart matched bases', () => {
     expect(byName['Unadjusted OEP']).toEqual([60, 75]);
     expect(byName['Unadjusted AEP']).not.toEqual(byName['Unadjusted OEP']);
   });
+
+  it('keeps Adjusted and Unadjusted colors when Unadjusted is the selected view', () => {
+    render(
+      <PortfolioEpChart
+        epCurve={[point(10, 1)]}
+        comparisonEpCurve={[point(10, 2)]}
+        slices={[]}
+        dimension="TOTAL"
+        metric="aep"
+        primaryLabel="Unadjusted"
+        comparisonLabel="Adjusted"
+        pairMeasures
+      />,
+    );
+    const colors = Object.fromEntries(
+      drawnOption().series.map((series) => [series.name, series.lineStyle?.color]),
+    );
+    expect(colors['Unadjusted AEP']).toBe(chartTheme.blue);
+    expect(colors['Unadjusted OEP']).toBe(chartTheme.teal);
+    expect(colors['Unadjusted AEP TVaR']).toBe(chartTheme.cyan);
+    expect(colors['Unadjusted OEP TVaR']).toBe(chartTheme.slate);
+    expect(colors['Adjusted AEP']).toBe(chartTheme.brass);
+    expect(colors['Adjusted OEP']).toBe(chartTheme.positive);
+    expect(colors['Adjusted AEP TVaR']).toBe(chartTheme.negative);
+    expect(colors['Adjusted OEP TVaR']).toBe(chartTheme.violet);
+  });
 });
 
 describe('PortfolioCompareEpChart matched bases', () => {
@@ -169,5 +196,27 @@ describe('PortfolioCompareEpChart matched bases', () => {
     expect(byName['With deal · Adjusted OEP']).toEqual([11, 26]);
     expect(byName['With deal · Unadjusted OEP']).toEqual([60, 75]);
     expect(byName['With deal · Adjusted OEP']).not.toEqual(byName['With deal · Adjusted AEP']);
+  });
+
+  it('keeps each view on its own color when Unadjusted is listed first', () => {
+    render(
+      <PortfolioCompareEpChart
+        epDeltas={[delta(10, 1)]}
+        labelA="With deal"
+        labelB="Without deal"
+        curveMode="matched"
+        views={[
+          { label: 'Unadjusted', epDeltas: [delta(10, 50)] },
+          { label: 'Adjusted', epDeltas: [delta(10, 1)] },
+        ]}
+      />,
+    );
+    const colors = Object.fromEntries(drawnOption().series.map((series) => [series.name, series.lineStyle?.color]));
+    expect(colors['With deal · Unadjusted AEP']).toBe(chartTheme.blue);
+    expect(colors['Without deal · Unadjusted AEP']).toBe(chartTheme.blue);
+    expect(colors['With deal · Adjusted AEP']).toBe(chartTheme.brass);
+    expect(colors['Without deal · Adjusted AEP']).toBe(chartTheme.brass);
+    expect(colors['With deal · Unadjusted OEP TVaR']).toBe(chartTheme.slate);
+    expect(colors['With deal · Adjusted OEP TVaR']).toBe(chartTheme.violet);
   });
 });
