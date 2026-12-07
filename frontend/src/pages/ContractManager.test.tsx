@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContractManager } from './ContractManager';
 
@@ -628,5 +628,116 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     await waitFor(() => expect(putPayloads.length).toBe(1));
     expect(putPayloads[0].programmeId).toBeUndefined();
     expect(putPayloads[0].profile.uniqueCode).toBe('RL-2027-001');
+  });
+
+  it('places Estimated signed between Written and Signed and saves that field only', async () => {
+    const quoted = {
+      ...contractFixture,
+      programmeId: 'prog-quoted-line',
+      cedentName: 'Gulf Mutual',
+      programmeName: 'Gulf Wind XL',
+      status: 'QUOTED',
+      writtenLine: 0.2,
+      signedLine: 0.12,
+      estimatedSignedLine: null,
+      brokeragePct: 0.04,
+      profile: { ...contractFixture.profile, uniqueCode: 'RL-2027-020' },
+    };
+    const bound = {
+      ...contractFixture,
+      programmeId: 'prog-bound-line',
+      cedentName: 'Bound Mutual',
+      programmeName: 'Bound Wind XL',
+      status: 'BOUND',
+      writtenLine: 0.25,
+      signedLine: 0.18,
+      estimatedSignedLine: 0.11,
+      brokeragePct: 0,
+      profile: { ...contractFixture.profile, uniqueCode: 'RL-2027-021' },
+    };
+    const puts: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.endsWith('/api/contracts') && method === 'GET') {
+          return new Response(JSON.stringify([quoted, bound]), { status: 200 });
+        }
+        if (method === 'PUT' && url.includes('/api/contracts/')) {
+          puts.push({ url, body: JSON.parse(String(init?.body ?? '{}')) });
+          return new Response(JSON.stringify({ ...quoted, estimatedSignedLine: 0.15 }), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Gulf Mutual')).toBeTruthy();
+    const labels = within(screen.getByTestId('deal-list'))
+      .getAllByRole('columnheader')
+      .map((th) => (th.textContent ?? '').replace(/[▲▼]/g, '').trim());
+    expect(labels.filter((label) => ['Written', 'Estimated signed', 'Signed', 'Brokerage'].includes(label))).toEqual([
+      'Written',
+      'Estimated signed',
+      'Signed',
+      'Brokerage',
+    ]);
+
+    expect(screen.getByTestId('brokerage-prog-quoted-line').textContent).toBe('4.0%');
+    expect(screen.getByTestId('brokerage-prog-bound-line').textContent).toBe('0.0%');
+
+    const quotedLine = screen.getByTestId('estimated-signed-prog-quoted-line') as HTMLInputElement;
+    const boundLine = screen.getByTestId('estimated-signed-prog-bound-line') as HTMLInputElement;
+    expect(quotedLine.value).toBe('');
+    expect(quotedLine.title).toMatch(/written line/i);
+    expect(boundLine.value).toBe('11');
+    expect(boundLine.title).toMatch(/saved on this contract/i);
+
+    fireEvent.blur(quotedLine);
+    fireEvent.change(quotedLine, { target: { value: '15' } });
+    fireEvent.blur(quotedLine);
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].url).toContain('/api/contracts/prog-quoted-line');
+    expect(puts[0].body).toEqual({ estimatedSignedLine: 0.15 });
+    expect(puts[0].body).not.toHaveProperty('brokeragePct');
+
+    fireEvent.change(boundLine, { target: { value: '' } });
+    fireEvent.blur(boundLine);
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1].body).toEqual({ estimatedSignedLine: null });
+  });
+
+  it('defaults a new deal brokerage to 10% and saves a changed brokerage', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText('US Wind Occ + Agg Tower');
+    expect(screen.getByTestId('brokerage-prog-farmers-us-27').textContent).toBe('10.0%');
+    expect(screen.getByTestId('brokerage-prog-retro-unl-27').textContent).toBe('0.0%');
+
+    fireEvent.click(screen.getByRole('button', { name: '+ New Deal' }));
+    const brokerage = screen.getByLabelText('Brokerage (%)') as HTMLInputElement;
+    expect(brokerage.value).toBe('10');
+    fireEvent.change(brokerage, { target: { value: '4' } });
+    expect(brokerage.value).toBe('4');
+
+    fillBlankNewDeal();
+    fireEvent.change(screen.getByLabelText('Brokerage (%)'), { target: { value: '4' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Contract' }));
+    await waitFor(() => expect(createdPayloads.length).toBe(1));
+    const layers = createdPayloads[0].layers as { brokeragePct: number }[];
+    expect(layers[0].brokeragePct).toBeCloseTo(0.04);
+    expect(createdPayloads[0]).not.toHaveProperty('brokeragePct');
   });
 });
