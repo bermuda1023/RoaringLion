@@ -1829,12 +1829,15 @@ tr.total-row td { font-weight: 600; border-top: 1px solid var(--border-strong); 
 .ledger-table tr.dossier-expand-row:hover > td.dossier-expand-cell {
   background: var(--surface-2);
 }
-.ledger-table td.dossier-expand-cell {
+.table-wrap .ledger-table.dense-table td.dossier-expand-cell {
   padding: 16px 18px;
   background: var(--surface-2);
   border-bottom: 2px solid var(--accent);
   white-space: normal;
   font-size: var(--text-body);
+  overflow: visible;
+  text-overflow: clip;
+  width: auto;
 }
 .dossier-inline-card {
   background: var(--surface);
