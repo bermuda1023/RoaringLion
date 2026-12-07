@@ -4,7 +4,7 @@ import { api } from '../api/client';
 import type { EpPack, HorizonMarginal, MarginalCase, NodeEp } from '../types/dealAnalytics';
 import type { PortfolioEpSlice } from '../types/contracts';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
-import { PortfolioCompareEpChart, PortfolioEpChart, type EpDimension, type EpMetricKey } from './PortfolioEpChart';
+import { PortfolioCompareEpChart, PortfolioEpChart, type EpDimension, type EpMetricKey, type MatchedEpView } from './PortfolioEpChart';
 
 type RiskView = 'ADJUSTED' | 'UNADJUSTED';
 type ShareBasis = 'full' | 'line';
@@ -109,7 +109,17 @@ export function DealAnalytics({
       : null;
     const book = horizon === 'planned' ? active.planned : active.current;
     const marginal = caseOf(book, netting, share);
-    return { active, primary, comparison, book, marginal };
+    const viewOrder: RiskView[] = view === 'ADJUSTED' ? ['ADJUSTED', 'UNADJUSTED'] : ['UNADJUSTED', 'ADJUSTED'];
+    const marginalViews: MatchedEpView[] = viewOrder.flatMap((key) => {
+      const analytics = data.views[key];
+      if (!analytics) return [];
+      const horizonBook = horizon === 'planned' ? analytics.planned : analytics.current;
+      return [{
+        label: key === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted',
+        epDeltas: caseOf(horizonBook, netting, share).epDeltas,
+      }];
+    });
+    return { active, primary, comparison, book, marginal, marginalViews };
   }, [data, view, share, horizon, netting, selectedNodeId]);
 
   return (
@@ -246,6 +256,7 @@ export function DealAnalytics({
             primaryLabel={view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
             comparisonLabel={view === 'ADJUSTED' ? 'Unadjusted' : 'Adjusted'}
             currency={data.currency}
+            pairMeasures
           />
 
           <div style={{ fontWeight: 600, fontSize: 12, margin: '14px 0 6px' }} data-testid="deal-marginal">
@@ -255,14 +266,15 @@ export function DealAnalytics({
             {' · '}
             {share === 'full' ? '100%' : 'at the line'}
             {' · '}
-            {basis}
+            adjusted and unadjusted, AEP and OEP
           </div>
           <div data-testid="deal-marginal-chart">
             <PortfolioCompareEpChart
               epDeltas={shown.marginal.epDeltas}
               labelA="With deal"
               labelB="Without deal"
-              curveMode={basis === 'OEP' ? 'oep_tvar' : 'aep_tvar'}
+              curveMode="matched"
+              views={shown.marginalViews}
               currency={data.currency}
             />
           </div>
