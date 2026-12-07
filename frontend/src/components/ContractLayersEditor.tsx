@@ -492,7 +492,7 @@ export function ContractLayersEditor({
         placeholder={opts.placeholder}
         value={newLayer[key]}
         onChange={(e) => setNewLayer({ ...newLayer, [key]: e.target.value })}
-        className={`cell-input changed${key === 'layerCode' ? ' mono' : ''}`}
+        className={`cell-input changed${key === 'layerCode' ? ' mono' : ''}${key === 'name' ? ' layer-name-input' : ''}`}
         style={{ textAlign: key === 'name' || key === 'layerCode' ? 'left' : 'right' }}
       />
     );

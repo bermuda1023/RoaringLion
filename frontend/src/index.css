@@ -536,8 +536,8 @@ select { min-width: 0; text-overflow: ellipsis; }
   vertical-align: middle;
 }
 .layer-terms td { overflow: hidden; }
-.layer-terms th:last-child,
-.layer-terms td:last-child {
+.layer-terms tr:not(.layer-detail) > th:last-child,
+.layer-terms tr:not(.layer-detail) > td:last-child {
   width: 30px;
   min-width: 30px;
   overflow: visible;
@@ -553,6 +553,12 @@ select { min-width: 0; text-overflow: ellipsis; }
 .layer-terms thead th .th-sort { white-space: nowrap; line-height: 1.15; }
 .layer-terms tr.layer-detail td,
 .layer-terms tr.total-row td { overflow: visible; white-space: normal; }
+.layer-terms tr.layer-detail td {
+  width: auto;
+  min-width: 0;
+  max-width: none;
+  text-align: left;
+}
 .layer-terms.has-custom-widths .col-toggle { width: 28px; }
 .layer-terms.has-custom-widths .col-layerCode,
 .layer-terms.has-custom-widths .col-id { width: 64px; }
@@ -627,10 +633,10 @@ select { min-width: 0; text-overflow: ellipsis; }
   background: rgba(56, 189, 248, 0.35);
 }
 .layer-terms .layer-name-cell {
-  width: 9rem;
-  max-width: 9rem;
   overflow: hidden;
+  min-width: 0;
 }
+.layer-terms:not(.has-custom-widths) .layer-name-cell { min-width: 9rem; }
 .layer-terms .layer-name-input {
   text-overflow: ellipsis;
   overflow: hidden;
@@ -654,7 +660,11 @@ select { min-width: 0; text-overflow: ellipsis; }
   margin: 0;
 }
 .layer-terms select.cell-input { width: 4.4rem !important; }
-.layer-terms .layer-name-input { width: 8.5rem !important; max-width: 8.5rem; }
+.layer-terms .layer-name-input {
+  width: 100% !important;
+  max-width: 100%;
+  min-width: 0;
+}
 .layer-cluster {
   display: flex;
   align-items: center;
@@ -689,8 +699,8 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 .layer-terms-line {
   display: block;
-  width: 8.5rem;
-  max-width: 8.5rem;
+  width: 100%;
+  max-width: 100%;
   margin-top: 2px;
   font-size: 10px;
   line-height: 1.2;
