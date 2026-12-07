@@ -24,6 +24,26 @@ interface LedgerColumn {
 
 const LAYER_NODE_TYPES = ['OCC_XL', 'AGG_XL', 'QUOTA_SHARE', 'AGG_QUOTA_SHARE', 'SURPLUS_SHARE', 'CASCADING_TOWER', 'ILW_OPTION'];
 const layerCount = (c: ContractFull) => c.graph?.nodes.filter((n) => LAYER_NODE_TYPES.includes(n.nodeType)).length ?? 0;
+const BOUND_DEAL_STATUSES = new Set(['BOUND', 'BOUND_FOR_OPS']);
+/** Percent shown in the new-deal form. Existing contracts keep the brokerage already saved. */
+const NEW_DEAL_BROKERAGE_PCT = 10;
+
+function isBoundDeal(status: string): boolean {
+  return BOUND_DEAL_STATUSES.has(status);
+}
+
+function linePercentText(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '';
+  return String(Math.round(value * 1000) / 10);
+}
+
+function parseEstimatedSignedPercent(raw: string): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = raw.trim();
+  if (trimmed === '') return { ok: true, value: null };
+  const pct = Number(trimmed);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return { ok: false };
+  return { ok: true, value: Math.round((pct / 100) * 1e6) / 1e6 };
+}
 const isHedgeContract = (c: { isHedge?: boolean; direction?: string }) =>
   Boolean(c.isHedge) || c.direction === 'EXTERNAL_RETRO' || c.direction === 'INTERNAL_CEDED';
 const contractTypeLabel = (c: { structure?: string; instrument?: string; isHedge?: boolean; direction?: string }) => {
@@ -49,8 +69,16 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   },
   { key: 'uw', label: 'UW', title: 'Underwriter and office', kind: 'text', get: (c) => `${c.underwriter} (${c.office})` },
   { key: 'status', label: 'Status', kind: 'select', get: (c) => String(c.status) },
-  { key: 'written', label: 'Writ', title: 'Written line, percent', kind: 'num', get: (c) => c.writtenLine * 100 },
-  { key: 'signed', label: 'Sign', title: 'Signed line, percent', kind: 'num', get: (c) => c.signedLine * 100 },
+  { key: 'written', label: 'Written', title: 'Written line, percent', kind: 'num', get: (c) => c.writtenLine * 100 },
+  {
+    key: 'estimated',
+    label: 'Estimated signed',
+    title: 'Estimated signed line, percent. Empty means unset: a deal that is not bound uses the written line, and a bound deal keeps the signed line.',
+    kind: 'num',
+    get: (c) => (c.estimatedSignedLine == null ? null : c.estimatedSignedLine * 100),
+  },
+  { key: 'signed', label: 'Signed', title: 'Signed line, percent', kind: 'num', get: (c) => c.signedLine * 100 },
+  { key: 'brokerage', label: 'Brokerage', title: 'Saved brokerage, percent', kind: 'num', get: (c) => c.brokeragePct * 100 },
   { key: 'layers', label: 'Lyr', title: 'Number of layers', kind: 'num', get: (c) => layerCount(c) },
   { key: 'limit', label: 'Lim', title: 'Limit, $M', kind: 'num', get: (c) => c.limit },
   { key: 'prem', label: 'Prem', title: 'Deposit premium, $M', kind: 'num', get: (c) => c.depositPremium },
@@ -79,7 +107,7 @@ function emptyLayer(layerType: NewDealLayer['layerType'] = 'OCC_XL'): NewDealLay
     limit: '',
     attachment: '',
     rolPct: '',
-    brokeragePct: '',
+    brokeragePct: NEW_DEAL_BROKERAGE_PCT,
     writtenPct: '',
     signedPct: '',
     rarcPct: '',
@@ -227,6 +255,7 @@ export function ContractManager({
   const [draftExpiryDate, setDraftExpiryDate] = useState<string>('');
   const [draftSnapshotDate, setDraftSnapshotDate] = useState<string>('');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [estimatedDrafts, setEstimatedDrafts] = useState<Record<string, string>>({});
 
   // Underwriting notes composer
   const [noteScope, setNoteScope] = useState<'programme' | 'cedent'>('programme');
@@ -439,7 +468,7 @@ export function ContractManager({
           const limit = numOrNull(l.limit) ?? 0;
           const attachment = numOrNull(l.attachment) ?? 0;
           const rolPct = numOrNull(l.rolPct) ?? 0;
-          const brokeragePct = numOrNull(l.brokeragePct) ?? 0;
+          const brokeragePct = numOrNull(l.brokeragePct) ?? NEW_DEAL_BROKERAGE_PCT;
           const writtenPct = numOrNull(l.writtenPct) ?? 0;
           const signedPct = numOrNull(l.signedPct) ?? 0;
           return {
@@ -489,6 +518,23 @@ export function ContractManager({
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['contractDossier'] });
+    },
+  });
+
+  const saveEstimatedMut = useMutation({
+    mutationFn: ({ id, value }: { id: string; value: number | null }) =>
+      api.updateContract(id, { estimatedSignedLine: value }),
+    onSuccess: (_saved, vars) => {
+      setEstimatedDrafts((drafts) => {
+        if (!(vars.id in drafts)) return drafts;
+        const next = { ...drafts };
+        delete next[vars.id];
+        return next;
+      });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics', vars.id] });
+      qc.invalidateQueries({ queryKey: ['contractDossier', vars.id] });
     },
   });
 
@@ -637,10 +683,10 @@ export function ContractManager({
           </div>
         )}
 
-        {(createMut.error || bindMut.error || saveProfileMut.error || addNoteMut.error || linkPriorMut.error || renewMut.error) && (
+        {(createMut.error || bindMut.error || saveEstimatedMut.error || saveProfileMut.error || addNoteMut.error || linkPriorMut.error || renewMut.error) && (
           <div className="error-banner">
             {String(
-              ((createMut.error ?? bindMut.error ?? saveProfileMut.error ?? addNoteMut.error ?? linkPriorMut.error ?? renewMut.error) as Error)
+              ((createMut.error ?? bindMut.error ?? saveEstimatedMut.error ?? saveProfileMut.error ?? addNoteMut.error ?? linkPriorMut.error ?? renewMut.error) as Error)
                 .message,
             )}
           </div>
@@ -884,7 +930,28 @@ export function ContractManager({
         )}
 
         <div className="table-wrap">
-          <table className="ledger-table dense-table">
+          <table className="ledger-table dense-table" data-testid="deal-list">
+            <colgroup>
+              <col className="fit" />
+              <col className="grow" />
+              <col className="grow" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+              <col className="fit" />
+            </colgroup>
             <thead>
               <tr>
                 {LEDGER_COLUMNS.map((col) => (
@@ -967,8 +1034,8 @@ export function ContractManager({
                       <span className="row-chevron" aria-hidden="true">{isSelected ? '▾' : '▸'}</span>
                       {c.profile?.uniqueCode || c.programmeId}
                     </td>
-                    <td style={{ fontWeight: 600 }}>{c.cedentName}</td>
-                    <td>{c.programmeName}</td>
+                    <td style={{ fontWeight: 600 }} title={c.cedentName}>{c.cedentName}</td>
+                    <td title={c.programmeName}>{c.programmeName}</td>
                     <td>
                       <span className="dir-text">{hedge ? 'Hedge' : 'Long'}</span>
                     </td>
@@ -986,14 +1053,67 @@ export function ContractManager({
                       <div>{c.inceptionDate || '—'}</div>
                       <div>{c.expiryDate || '—'}</div>
                     </td>
-                    <td style={{ color: 'var(--text-muted)' }}>
+                    <td style={{ color: 'var(--text-muted)' }} title={`${c.underwriter} (${c.office})`}>
                       {c.underwriter} ({c.office})
                     </td>
                     <td>
                       <span className={`badge status-${String(c.status).toLowerCase()}`}>{c.status}</span>
                     </td>
                     <td className="num">{fmtRatioPct(c.writtenLine, 1)}</td>
+                    <td className="num" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={0.1}
+                        inputMode="decimal"
+                        className="cell-input ledger-line-input"
+                        aria-label={`Estimated signed percent for ${c.cedentName}`}
+                        data-testid={`estimated-signed-${c.programmeId}`}
+                        placeholder="—"
+                        title={
+                          c.estimatedSignedLine != null
+                            ? 'Estimated signed line saved on this contract'
+                            : isBoundDeal(String(c.status))
+                              ? 'Unset. This bound deal keeps the signed line.'
+                              : 'Unset. This deal uses the written line until an estimated signed line is saved.'
+                        }
+                        value={estimatedDrafts[c.programmeId] ?? linePercentText(c.estimatedSignedLine)}
+                        disabled={saveEstimatedMut.isPending && saveEstimatedMut.variables?.id === c.programmeId}
+                        onChange={(e) => setEstimatedDrafts((drafts) => ({ ...drafts, [c.programmeId]: e.target.value }))}
+                        onBlur={() => {
+                          if (!(c.programmeId in estimatedDrafts)) return;
+                          const parsed = parseEstimatedSignedPercent(estimatedDrafts[c.programmeId]);
+                          if (!parsed.ok) {
+                            setEstimatedDrafts((drafts) => {
+                              const next = { ...drafts };
+                              delete next[c.programmeId];
+                              return next;
+                            });
+                            return;
+                          }
+                          const current = c.estimatedSignedLine ?? null;
+                          const nextValue = parsed.value;
+                          const unchanged =
+                            current == null
+                              ? nextValue == null
+                              : nextValue != null && Math.abs(current - nextValue) < 1e-6;
+                          if (unchanged) {
+                            setEstimatedDrafts((drafts) => {
+                              const next = { ...drafts };
+                              delete next[c.programmeId];
+                              return next;
+                            });
+                            return;
+                          }
+                          saveEstimatedMut.mutate({ id: c.programmeId, value: nextValue });
+                        }}
+                      />
+                    </td>
                     <td className="num">{fmtRatioPct(c.signedLine, 1)}</td>
+                    <td className="num" data-testid={`brokerage-${c.programmeId}`} title="Saved brokerage">
+                      {fmtRatioPct(c.brokeragePct, 1)}
+                    </td>
                     <td className="num">{layerCount(c)}</td>
                     <td className="num">{fmtMoneyM(c.limit, 1)}</td>
                     <td className="num">{fmtMoneyM(c.depositPremium, 2)}</td>
@@ -1002,11 +1122,11 @@ export function ContractManager({
                       {fmtPct(rarc, 1, { signed: true })}
                     </td>
                     <td className="num" onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                      <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
                         {c.status !== 'BOUND' && (
                           <button
                             className="btn"
-                            style={{ height: 26, padding: '0 10px', fontSize: 11 }}
+                            style={{ height: 24, padding: '0 7px', fontSize: 11 }}
                             disabled={Boolean(bindBlockedReason) || bindMut.isPending}
                             title={bindBlockedReason ?? `Bind ${c.cedentName} — ${c.programmeName} to live book`}
                             onClick={() => {
@@ -1021,7 +1141,7 @@ export function ContractManager({
                         )}
                         <button
                           className="btn btn-ghost"
-                          style={{ height: 26, padding: '0 10px', fontSize: 11 }}
+                          style={{ height: 24, padding: '0 7px', fontSize: 11 }}
                           onClick={() => onSelectProgramme(c.programmeId)}
                         >
                           Open DAG
