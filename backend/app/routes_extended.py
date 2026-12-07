@@ -61,6 +61,7 @@ from app.engine.optimizer import (
     optimizer_link_target_statuses,
     resolve_optimizer_statuses,
 )
+from app.services.optimizer_portfolios import register_portfolio_result_routes, remember_explored_portfolio
 from app.services.optimizer_runs import register_saved_run_routes
 from app.engine.pricing_periods_fx import (
     DEFAULT_FX_TABLES,
@@ -851,9 +852,13 @@ def create_extended_router(
         req: OptimizerRequest,
         num_points: int = Query(default=12, ge=4, le=20),
     ) -> FrontierExplorerResponse:
-        return _run_optimizer("explore", req, num_points=num_points)
+        result = _run_optimizer("explore", req, num_points=num_points)
+        # The worker returns the point. This process writes it. The worker's disk is not the store.
+        remember_explored_portfolio(req, result)
+        return result
 
     register_saved_run_routes(router)
+    register_portfolio_result_routes(router)
 
     @router.post("/api/optimizer/baseline", response_model=OptimizerBaselineResponse)
     def get_optimizer_baseline(req: OptimizerRequest) -> OptimizerBaselineResponse:

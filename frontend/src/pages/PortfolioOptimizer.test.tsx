@@ -2983,4 +2983,83 @@ describe('saved optimization runs on the portfolio dashboard', () => {
     expect(postMock.mock.calls.filter(([url]) => String(url).startsWith('/api/optimizer/explore')).length).toBe(explores);
     expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/retro-apply'))).toBe(false);
   });
+
+  it('shows a portfolio stored on the server without solving again', async () => {
+    const point = {
+      pointIndex: 0,
+      targetTvar250M: 55,
+      status: 'Optimal',
+      solver: 'HiGHS LP',
+      metrics: { ...METRICS, tvar250M: 55, expectedProfitM: 12.5 },
+      layers: [
+        {
+          layerKey: 'prog-farmers::lyr',
+          programmeId: 'prog-farmers',
+          layerId: 'lyr',
+          cedentName: 'Farmers Group',
+          programmeName: 'Cat XL',
+          layerName: '1st',
+          direction: 'ASSUMED',
+          status: 'BOUND',
+          regionPerils: ['US-FL-WS'],
+          currentShare: 0.5,
+          optimalShare: 0.75,
+          deltaShare: 0.25,
+          optimalLimitM: 15,
+          optimalPremiumM: 2.25,
+          optimalElM: 0.8,
+          optimalExpectedProfitM: 1.45,
+          coTvar100M: 3,
+          coTvar250M: 6,
+          coTvar250Pct: 10.9,
+          coVar250M: 4,
+          coVar250Pct: 7.3,
+        },
+      ],
+      constraints: [],
+      returnPeriodContributions: [],
+    };
+    fetchMock.mockImplementation(async (url: string) => {
+      const target = String(url);
+      if (target === '/api/optimizer/portfolios') {
+        return [
+          {
+            resultId: 'pfl-kept',
+            savedAt: '2026-12-07T09:00:00Z',
+            label: 'Expected return · point 1',
+            objective: 'MAX_EXPECTED_PROFIT',
+            pointIndex: 0,
+            status: 'Optimal',
+            expectedProfitM: 12.5,
+            tvar250M: 55,
+            meanRocPct: 8,
+          },
+        ] as never;
+      }
+      if (target === '/api/optimizer/portfolios/pfl-kept') {
+        return {
+          resultId: 'pfl-kept',
+          savedAt: '2026-12-07T09:00:00Z',
+          label: 'Expected return · point 1',
+          objective: 'MAX_EXPECTED_PROFIT',
+          pointIndex: 0,
+          status: 'Optimal',
+          expectedProfitM: 12.5,
+          tvar250M: 55,
+          meanRocPct: 8,
+          point,
+        } as never;
+      }
+      if (target.startsWith('/api/optimizer/runs')) return [] as never;
+      if (target.includes('/api/optimizer/layers')) return bookCatalog(target) as never;
+      return candidatesPage(target) as never;
+    });
+    postMock.mockImplementation(async (url: string, body?: unknown) => routeOptimizerPost(url, body) as never);
+    renderOptimizer();
+    fireEvent.click(screen.getByRole('button', { name: '3. Portfolio Dashboard' }));
+    expect(await screen.findByTestId('stored-portfolio-pfl-kept')).toBeTruthy();
+    expect(await screen.findByText('Farmers Group')).toBeTruthy();
+    expect(screen.getByText(/kept in the application database/i)).toBeTruthy();
+    expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/explore'))).toBe(false);
+  });
 });

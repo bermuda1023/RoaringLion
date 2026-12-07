@@ -4,9 +4,15 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
+    # The application database is the SQLite file under ROARING_LION_DATA_DIR.
+    # /tmp is wiped when the API host is replaced. This disk stays with the service.
+    disk:
+      name: roaringlion-data
+      mountPath: /data
+      sizeGB: 1
     envVars:
       - key: ROARING_LION_DATA_DIR
-        value: /tmp/roaring_lion_data
+        value: /data
       - key: MALLOC_ARENA_MAX
         value: "2"
       - key: RAYON_NUM_THREADS

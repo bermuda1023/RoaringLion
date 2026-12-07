@@ -202,6 +202,28 @@ class OptimizerSavedRunRecord(Base):
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
+class OptimizerPortfolioResultRecord(Base):
+    """The portfolio the optimizer Portfolio tab shows for one solved frontier.
+
+    This is a copy of the winning point already computed. It is not a contract,
+    not a bind, and not a second copy of the location table.
+    """
+
+    __tablename__ = "optimizer_portfolio_results"
+
+    result_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    label: Mapped[str] = mapped_column(String(120), default="")
+    objective: Mapped[str] = mapped_column(String(40), index=True)
+    content_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    point_index: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(40), default="")
+    expected_profit_m: Mapped[float] = mapped_column(Float, default=0.0)
+    tvar_250_m: Mapped[float] = mapped_column(Float, default=0.0)
+    mean_roc_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
 class BookRetroCurveRecord(Base):
     """Rate-on-line vs loss-on-line chart for one book. Not a contract and not a bind."""
 
