@@ -144,6 +144,41 @@ def _event_subject(
     return trials, share * annual[trials]
 
 
+def occurrence_basis_recovery(
+    annual_recovery: np.ndarray,
+    subject: np.ndarray,
+    trial_ids: np.ndarray,
+    event_losses: np.ndarray,
+    attachment: float,
+    limit: float,
+    structure: str,
+) -> np.ndarray:
+    """Recovery that offsets the largest event in the year, not the year's total.
+
+    An occurrence cover pays one limit on that event. An aggregate cover's annual
+    recovery is shared with the event in proportion to its size, so several events
+    in one year do not credit the whole-year recovery against one of them.
+    """
+    annual_recovery = np.asarray(annual_recovery, dtype=np.float64)
+    subject_f = np.asarray(subject, dtype=np.float64)
+    n = int(subject_f.shape[0])
+    split = _event_subject(subject_f, trial_ids, event_losses)
+    if split is None or float(limit) <= 1e-12:
+        return annual_recovery.copy()
+    trials, event_subject = split
+    if str(structure) == "OCCURRENCE":
+        per_event = np.clip(event_subject - float(attachment), 0.0, float(limit))
+        out = np.zeros(n, dtype=np.float64)
+        if per_event.size:
+            np.maximum.at(out, trials, per_event)
+        return out
+    largest = np.zeros(n, dtype=np.float64)
+    if event_subject.size:
+        np.maximum.at(largest, trials, event_subject)
+    share = np.divide(largest, subject_f, out=np.zeros(n, dtype=np.float64), where=subject_f > 1e-12)
+    return annual_recovery * share
+
+
 def occurrence_recovery(
     annual: np.ndarray,
     trial_ids: np.ndarray,
@@ -785,6 +820,7 @@ def reprice_market_retro(
     weights: np.ndarray,
     req: Any,
     yelt: YeltTable,
+    occ_mat: np.ndarray | None = None,
 ) -> bool:
     """Reprice existing market covers on a new subject (with Cat XL inuring to Agg XL).
 
@@ -794,6 +830,7 @@ def reprice_market_retro(
     if not idxs:
         return False
     subject = subject_annual(items, mat, weights)
+    agg_subject = subject
     occ_idxs = [i for i in idxs if str(items[i].get("retro_structure") or "AGGREGATE") == "OCCURRENCE"]
     agg_idxs = [i for i in idxs if str(items[i].get("retro_structure") or "AGGREGATE") != "OCCURRENCE"]
 
@@ -870,6 +907,11 @@ def reprice_market_retro(
             it["capital_1x"] = 0.0
             it["net_income_1x"] = 0.0
             mat[i] = 0
+            if occ_mat is not None:
+                previous_occ = np.asarray(occ_mat[i], dtype=np.float64)
+                occ_mat[i] = 0
+                if previous_occ.size and float(np.max(np.abs(previous_occ))) > 1e-3:
+                    changed = True
             continue
         premium = float(nxt["prem_1x"])
         el = float(nxt["el_1x"])
@@ -888,7 +930,25 @@ def reprice_market_retro(
         if nxt.get("reinstatements") is not None:
             it["reinstatements"] = float(nxt["reinstatements"])
             it["reinstatement_pct"] = float(nxt.get("reinstatement_pct") or 0.0)
-        mat[i] = -np.asarray(nxt["recovery"], dtype=np.float32)
+        recovery = np.asarray(nxt["recovery"], dtype=np.float64)
+        mat[i] = -recovery.astype(np.float32)
+        if occ_mat is not None:
+            structure = str(it.get("retro_structure") or "AGGREGATE")
+            basis = subject if structure == "OCCURRENCE" else agg_subject
+            occ_row = -occurrence_basis_recovery(
+                recovery,
+                basis,
+                yelt.trial_ids,
+                yelt.losses,
+                float(it.get("attachment_m") or 0.0),
+                float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
+                structure,
+            ).astype(np.float32)
+            previous_occ = np.asarray(occ_mat[i], dtype=np.float64)
+            # A flat annual cap can hide a different largest event. That is still a new subject.
+            if previous_occ.shape != occ_row.shape or float(np.max(np.abs(previous_occ - occ_row))) > 1e-3:
+                changed = True
+            occ_mat[i] = occ_row
     return changed
 
 

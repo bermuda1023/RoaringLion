@@ -21,6 +21,7 @@ from app.engine.ilw import evaluate_ilw_trial_payouts
 from app.engine.retro_market import (
     build_market_retro_items,
     non_overlapping_cliques,
+    occurrence_basis_recovery,
     reprice_market_retro,
     subject_annual,
     summarize_point_retro_stack,
@@ -876,6 +877,39 @@ class FrontierExplorerResponse(CamelModel):
 _UNPLACED_SHARE = 1e-9
 
 
+def _restate_placed_book(
+    entries: list[Any],
+    n_trials: int,
+    programme_signed_line: float,
+    *,
+    with_occurrence: bool,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Placed annual loss, and the placed largest event, restated to the programme line.
+
+    ``loss_vec`` is already the signed share, and an unplaced layer's share is zero.
+    The 100% occurrence vector is scaled by that same share before the programme
+    line restates the sum, so an unplaced layer does not keep its full largest event.
+    """
+    ann = np.zeros(n_trials, dtype=np.float64)
+    occ = np.zeros(n_trials, dtype=np.float64) if with_occurrence else None
+    for entry in entries:
+        loss = np.asarray(entry.loss_vec, dtype=np.float64)
+        if loss.shape[0] == n_trials:
+            ann += loss
+        if occ is None:
+            continue
+        src = np.asarray(entry.occ_vec_1x, dtype=np.float64)
+        if src.shape[0] == n_trials:
+            occ += src * float(entry.signed_line)
+        elif loss.shape[0] == n_trials:
+            occ += loss
+    scale = 1.0 / max(float(programme_signed_line), 1e-6)
+    ann *= scale
+    if occ is not None:
+        occ *= scale
+    return ann, occ
+
+
 def _is_unplaced(node: GraphNodeSpec, programme_signed_line: float) -> bool:
     """True for a layer whose share, as the rollup reads it, is 0%."""
     if node.node_type not in LAYER_NODE_TYPES:
@@ -983,6 +1017,43 @@ def _evaluate_for_rollup(
         if occurrence_out is not None:
             occurrence_out[node_id] = runs[at_full]["occurrence"][view.value][node_id]
     return _with_full_share(programme, unplaced), ann, rip, unplaced
+
+
+def _stack_market_retro(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    occ_mat: np.ndarray | None,
+    yelt: YeltTable,
+    req: OptimizerRequest,
+) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray | None]:
+    """Append suggested market covers. The occurrence row uses the largest-event recovery."""
+    shares = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
+    subject = subject_annual(items, mat, shares)
+    market_items = build_market_retro_items(subject, yelt, req)
+    if not market_items:
+        return items, mat, occ_mat
+    annual_rows: list[np.ndarray] = []
+    occ_rows: list[np.ndarray] = []
+    for it in market_items:
+        recovery = np.asarray(it.pop("recovery"), dtype=np.float64)
+        annual_rows.append(-recovery)
+        if occ_mat is not None:
+            occ_rows.append(
+                -occurrence_basis_recovery(
+                    recovery,
+                    subject,
+                    yelt.trial_ids,
+                    yelt.losses,
+                    float(it.get("attachment_m") or 0.0),
+                    float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
+                    str(it.get("retro_structure") or "AGGREGATE"),
+                )
+            )
+    mat = np.vstack([mat, np.vstack(annual_rows)]).astype(np.float32)
+    if occ_mat is not None:
+        occ_mat = np.vstack([occ_mat, np.vstack(occ_rows)]).astype(np.float32)
+    items.extend(market_items)
+    return items, mat, occ_mat
 
 
 def _build_vectors(
@@ -1212,15 +1283,14 @@ def _build_vectors(
                 cap_1x = sum(deployed_capital_m(entry.limit_1x, entry.prem_1x, is_hedge=entry.is_hedge) for entry in p_entries)
             else:
                 scale = 1.0 / max(p.signed_line, 1e-6)
-                for entry in p_entries:
-                    ann_total += entry.loss_vec
-                    if occ_total is not None:
-                        src = entry.occ_vec_1x
-                        if len(src) == yelt.num_trials:
-                            occ_total += src
-                        else:
-                            occ_total += entry.loss_vec * scale
-                ann_total *= scale
+                ann_total, placed_occ = _restate_placed_book(
+                    p_entries,
+                    yelt.num_trials,
+                    p.signed_line,
+                    with_occurrence=occ_total is not None,
+                )
+                if placed_occ is not None:
+                    occ_total = placed_occ
                 loss_1x = ann_total
                 rip_1x = sum(entry.expected_rip for entry in p_entries) * scale
                 prem_1x = p.deposit_premium * scale
@@ -1325,14 +1395,7 @@ def _build_vectors(
         row_idx += 1
 
     if req.suggest_retro_from_market and build_matrix and mat.size:
-        shares = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
-        market_items = build_market_retro_items(subject_annual(items, mat, shares), yelt, req)
-        if market_items:
-            extra = np.vstack([-(it.pop("recovery")) for it in market_items]).astype(np.float32)
-            mat = np.vstack([mat, extra])
-            if occ_mat is not None:
-                occ_mat = np.vstack([occ_mat, extra])
-            items.extend(market_items)
+        items, mat, occ_mat = _stack_market_retro(items, mat, occ_mat, yelt, req)
 
     if occurrence_holder is not None and occ_mat is not None:
         occurrence_holder.append(occ_mat)
@@ -3716,6 +3779,7 @@ def _solve_max_return_on_collateral_enriched(
                 opt_w,
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
+                occ_mat=occ_mat,
             ):
                 break
             missing = _missing_for_basis(mat, occ_mat, cur_idx, opt_w, top_k=1200)
@@ -3972,6 +4036,7 @@ def _solve_max_return_on_tvar_enriched(
             opt_w,
             tvar_100_limit=req.max_tvar_100_m,
             tvar_250_limit=req.max_tvar_250_m,
+            occ_mat=occ_mat,
         )
         missing_parts: list[np.ndarray] = []
         if probe_w is not None:
@@ -4163,14 +4228,14 @@ def solve_portfolio_optimization(
         opt_w = cur_w
         diags = []
     else:
-        pre_retro = _retro_market_snapshot(items, mat)
+        pre_retro = _retro_market_snapshot(items, mat, occ_mat)
         tail_idx = _tail_index_for(mat, occ_mat)
         tail_mat = mat[:, tail_idx]
         solver_name, status_str, opt_w, diags = _solve_core(
             req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
         del tail_mat
-        if status_str in ("Optimal", "Feasible") and reprice_market_retro(items, mat, opt_w, req, yelt):
+        if status_str in ("Optimal", "Feasible") and reprice_market_retro(items, mat, opt_w, req, yelt, occ_mat=occ_mat):
             tail_idx = _tail_index_for(mat, occ_mat)
             tail_mat = mat[:, tail_idx]
             solver_name, status_str, opt_w, diags = _solve_core(
@@ -4193,7 +4258,7 @@ def solve_portfolio_optimization(
                 diags = []
     if status_str not in ("Optimal", "Feasible"):
         if pre_retro is not None:
-            _restore_retro_market_snapshot(items, mat, pre_retro)
+            _restore_retro_market_snapshot(items, mat, pre_retro, occ_mat)
         opt_w = cur_w
         diags = []
 
@@ -4416,6 +4481,7 @@ def compute_efficient_frontier(
                 opt_w,
                 tvar_100_limit=req.max_tvar_100_m,
                 tvar_250_limit=req.max_tvar_250_m,
+                occ_mat=occ_mat,
             )
             over_budget = _over_own_budget(float(cap), float(slot["actual_tvar_250_m"]))
             if _tail_names(breaches) or over_budget:
@@ -4462,6 +4528,7 @@ def compute_efficient_frontier(
                     opt_w,
                     tvar_100_limit=req.max_tvar_100_m,
                     tvar_250_limit=req.max_tvar_250_m,
+                    occ_mat=occ_mat,
                 )
                 over_budget = _over_own_budget(float(cap), float(slot["actual_tvar_250_m"]))
                 if _tail_names(breaches) or over_budget:
@@ -4482,6 +4549,7 @@ def compute_efficient_frontier(
             slot_w[idx],
             tvar_100_limit=req.max_tvar_100_m,
             tvar_250_limit=req.max_tvar_250_m,
+            occ_mat=occ_mat,
         )
         over_budget = _over_own_budget(float(cap), float(slots[idx]["actual_tvar_250_m"]))
         if breaches or over_budget:
@@ -4791,30 +4859,40 @@ def compute_deal_stability(
     )
 
 
-def _retro_market_snapshot(items: list[dict[str, Any]], mat: np.ndarray) -> list[dict[str, Any]]:
+def _retro_market_snapshot(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    occ_mat: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
     """Copy the sweep's market-retro prices and recovery rows so each frontier point can start from them."""
     snap: list[dict[str, Any]] = []
     for i, it in enumerate(items):
         if not it.get("retro_market"):
             continue
-        snap.append(
-            {
-                "i": i,
-                "prem_1x": float(it.get("prem_1x") or 0.0),
-                "el_1x": float(it.get("el_1x") or 0.0),
-                "profit_1x": float(it.get("profit_1x") or 0.0),
-                "capital_1x": float(it.get("capital_1x") or 0.0),
-                "net_income_1x": float(it.get("net_income_1x") or 0.0),
-                "rol_pct": float(it.get("rol_pct") or 0.0),
-                "standalone_roc_pct": float(it.get("standalone_roc_pct") or 0.0),
-                "retro_blocked": bool(it.get("retro_blocked")),
-                "row": np.array(mat[i], copy=True),
-            }
-        )
+        entry: dict[str, Any] = {
+            "i": i,
+            "prem_1x": float(it.get("prem_1x") or 0.0),
+            "el_1x": float(it.get("el_1x") or 0.0),
+            "profit_1x": float(it.get("profit_1x") or 0.0),
+            "capital_1x": float(it.get("capital_1x") or 0.0),
+            "net_income_1x": float(it.get("net_income_1x") or 0.0),
+            "rol_pct": float(it.get("rol_pct") or 0.0),
+            "standalone_roc_pct": float(it.get("standalone_roc_pct") or 0.0),
+            "retro_blocked": bool(it.get("retro_blocked")),
+            "row": np.array(mat[i], copy=True),
+        }
+        if occ_mat is not None:
+            entry["occ_row"] = np.array(occ_mat[i], copy=True)
+        snap.append(entry)
     return snap
 
 
-def _restore_retro_market_snapshot(items: list[dict[str, Any]], mat: np.ndarray, snap: list[dict[str, Any]]) -> None:
+def _restore_retro_market_snapshot(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    snap: list[dict[str, Any]],
+    occ_mat: np.ndarray | None = None,
+) -> None:
     """Put the market-retro rows back to the sweep book. The snapshot arrays themselves are not reused."""
     for row in snap:
         it = items[row["i"]]
@@ -4827,10 +4905,17 @@ def _restore_retro_market_snapshot(items: list[dict[str, Any]], mat: np.ndarray,
         it["standalone_roc_pct"] = row["standalone_roc_pct"]
         it["retro_blocked"] = row["retro_blocked"]
         mat[row["i"]] = np.array(row["row"], copy=True)
+        if occ_mat is not None and "occ_row" in row:
+            occ_mat[row["i"]] = np.array(row["occ_row"], copy=True)
 
 
-def _retro_market_differs_from_snapshot(items: list[dict[str, Any]], mat: np.ndarray, snap: list[dict[str, Any]]) -> bool:
-    """True when a point's market-retro premium, expected recovery, or recovery vector differs from the sweep."""
+def _retro_market_differs_from_snapshot(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    snap: list[dict[str, Any]],
+    occ_mat: np.ndarray | None = None,
+) -> bool:
+    """True when premium, expected recovery, the annual row, or the largest-event row differs from the sweep."""
     for row in snap:
         it = items[row["i"]]
         if bool(it.get("retro_blocked")) != row["retro_blocked"]:
@@ -4842,6 +4927,10 @@ def _retro_market_differs_from_snapshot(items: list[dict[str, Any]], mat: np.nda
         current = np.asarray(mat[row["i"]], dtype=np.float64)
         if float(np.max(np.abs(current - row["row"]))) > 1e-3:
             return True
+        if occ_mat is not None and "occ_row" in row:
+            current_occ = np.asarray(occ_mat[row["i"]], dtype=np.float64)
+            if float(np.max(np.abs(current_occ - row["occ_row"]))) > 1e-3:
+                return True
     return False
 
 
@@ -5034,7 +5123,7 @@ def explore_efficient_frontier(
     del handle
     if is_collateral_obj:
         pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_collateral_enriched(
-            req=peak_req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf
+            req=peak_req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
     else:
         pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_tvar_enriched(
@@ -5044,6 +5133,7 @@ def explore_efficient_frontier(
             tail_idx=tail_idx,
             horizon_rp=peak_rp,
             w_mat_buf=w_mat_buf,
+            occ_mat=occ_mat,
         )
     if len(tail_idx) != tail_mat.shape[1]:
         tail_mat = mat[:, tail_idx]
@@ -5118,6 +5208,7 @@ def explore_efficient_frontier(
                 opt_w,
                 tvar_100_limit=layer_req.max_tvar_100_m,
                 tvar_250_limit=layer_req.max_tvar_250_m,
+                occ_mat=occ_mat,
             )
             over_budget = float(snap.tvar_250_m) > float(cap) + _TVAR_ABS_EPS
             tail_miss = over_budget or any(
@@ -5183,6 +5274,7 @@ def explore_efficient_frontier(
                     opt_w,
                     tvar_100_limit=layer_req.max_tvar_100_m,
                     tvar_250_limit=layer_req.max_tvar_250_m,
+                    occ_mat=occ_mat,
                 )
                 over_budget = float(snap.tvar_250_m) > float(cap) + _TVAR_ABS_EPS
                 if breaches or over_budget:
@@ -5210,6 +5302,7 @@ def explore_efficient_frontier(
             point_weights[idx],
             tvar_100_limit=layer_req.max_tvar_100_m,
             tvar_250_limit=layer_req.max_tvar_250_m,
+            occ_mat=occ_mat,
         )
         if breaches:
             frontier_pts[idx] = pt.model_copy(update={"status": "Infeasible"})
@@ -5222,15 +5315,15 @@ def explore_efficient_frontier(
         min_rl = int(layer_req.min_retro_layers or 0)
         max_rl = layer_req.max_retro_layers
         # The sweep priced the menu once. Reprice each point from that book, not from the previous point.
-        sweep_retro = _retro_market_snapshot(items, mat)
+        sweep_retro = _retro_market_snapshot(items, mat, occ_mat)
         for idx, pt in enumerate(frontier_pts):
             if pt.status not in ("Optimal", "Feasible"):
                 continue
-            _restore_retro_market_snapshot(items, mat, sweep_retro)
+            _restore_retro_market_snapshot(items, mat, sweep_retro, occ_mat)
             pt_w = point_weights[idx]
             if retro_market_idxs:
-                reprice_market_retro(items, mat, pt_w, req, yelt)
-            differs = _retro_market_differs_from_snapshot(items, mat, sweep_retro)
+                reprice_market_retro(items, mat, pt_w, req, yelt, occ_mat=occ_mat)
+            differs = _retro_market_differs_from_snapshot(items, mat, sweep_retro, occ_mat)
             bought_cnt = sum(1 for i in retro_market_idxs if float(pt_w[i]) > 1e-3 and not items[i].get("retro_blocked"))
             violates_count = has_layer_counts and (
                 bought_cnt < min_rl or (max_rl is not None and bought_cnt > max_rl)
@@ -5271,6 +5364,7 @@ def explore_efficient_frontier(
                             opt_w,
                             tvar_100_limit=layer_req.max_tvar_100_m,
                             tvar_250_limit=layer_req.max_tvar_250_m,
+                            occ_mat=occ_mat,
                         ),
                     )
                 if status_str in ("Optimal", "Feasible"):
@@ -5291,7 +5385,7 @@ def explore_efficient_frontier(
                     )
                 else:
                     # Keep the swept point, and the stack that describes it, on the sweep book.
-                    _restore_retro_market_snapshot(items, mat, sweep_retro)
+                    _restore_retro_market_snapshot(items, mat, sweep_retro, occ_mat)
                     pt_w = point_weights[idx]
             stack = RetroHedgePackage(**summarize_point_retro_stack(items, mat, pt_w, yelt, req))
             frontier_pts[idx] = pt.model_copy(update={"retro_stack": stack})
