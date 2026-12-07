@@ -326,6 +326,59 @@ a { color: var(--accent-soft); }
 }
 .card-title > span:first-child { display: inline-flex; align-items: center; gap: 8px; }
 
+.uplift-panel { padding: 8px 14px; }
+.uplift-panel.is-open { padding-bottom: 10px; }
+.uplift-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0;
+}
+.uplift-panel.is-open .uplift-summary {
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.uplift-toggle {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  margin: 0;
+  font: inherit;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-strong);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  min-width: 0;
+}
+.uplift-toggle::before {
+  content: '';
+  flex: none;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 5px solid var(--text-muted);
+}
+.uplift-panel.is-open .uplift-toggle::before { transform: rotate(90deg); }
+.uplift-toggle:focus-visible {
+  outline: 2px solid var(--accent-soft);
+  outline-offset: 2px;
+}
+.uplift-panel .btn { height: 28px; padding: 0 10px; font-size: 12px; }
+.uplift-panel .table-wrap { margin: 0; }
+.uplift-panel .dense-table th,
+.uplift-panel .dense-table td { padding: 3px 4px; }
+.uplift-pair { display: flex; flex-direction: column; line-height: 1.15; }
+.uplift-code { font-size: 10px; color: var(--text-faint); }
+.uplift-empty { margin: 0; font-size: 12px; color: var(--text-muted); }
+
 .panel {
   background: transparent;
   border: 0;

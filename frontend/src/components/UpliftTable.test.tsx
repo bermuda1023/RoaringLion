@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { UpliftTable } from './UpliftTable';
 import { upliftRowsFromSource, type UpliftDraftRow } from '../utils/upliftRows';
 
@@ -32,10 +32,77 @@ function Harness({ onSave }: { onSave: (rows: UpliftDraftRow[]) => void }) {
   );
 }
 
+afterEach(() => cleanup());
+
 describe('uplift table', () => {
+  it('starts collapsed and hides house-view notes under region rows', () => {
+    const rows = upliftRowsFromSource(
+      [
+        { region: 'US-FL', peril: 'WS', regionPeril: 'US-FL-WS' },
+        { region: 'US-TX', peril: 'WS', regionPeril: 'US-TX-WS' },
+      ],
+      [
+        {
+          regionPerilKey: 'US-FL-WS',
+          flatSeverityFactor: 1.1,
+          curvePoints: [],
+          additiveLoad: 0,
+          note: 'FL Wind house view: +10% demand surge + working-layer severity curve uplift',
+        },
+        {
+          regionPerilKey: 'US-TX-WS',
+          flatSeverityFactor: 1.06,
+          curvePoints: [],
+          additiveLoad: 0,
+          note: 'TX coastal exposure growth load',
+        },
+      ],
+    );
+    render(
+      <UpliftTable
+        rows={rows}
+        dirty={false}
+        saving={false}
+        error={null}
+        onChange={() => undefined}
+        onSave={() => undefined}
+      />,
+    );
+
+    const toggle = screen.getByRole('button', { name: 'House uplift by region and peril' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('uplift-row-US-FL-WS')).toBeNull();
+    expect(screen.queryByText(/demand surge/)).toBeNull();
+    expect(screen.queryByText(/coastal exposure growth load/)).toBeNull();
+    expect(screen.queryByText(/Each row is a region and peril/)).toBeNull();
+
+    fireEvent.click(toggle);
+
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const florida = screen.getByTestId('uplift-row-US-FL-WS');
+    const texas = screen.getByTestId('uplift-row-US-TX-WS');
+    expect(florida.textContent).toContain('Florida');
+    expect(florida.textContent).toContain('US-FL');
+    expect(florida.textContent).toContain('Wind');
+    expect(florida.textContent).toContain('WS');
+    expect(florida.textContent).not.toMatch(/demand surge/);
+    expect(texas.textContent).toContain('Texas');
+    expect(texas.textContent).toContain('US-TX');
+    expect(texas.textContent).not.toMatch(/coastal exposure/);
+    expect(screen.getByLabelText('Growth US-FL-WS')).toBeTruthy();
+    expect(screen.getByLabelText('ITV US-FL-WS')).toBeTruthy();
+    expect(screen.getByLabelText('LAE US-FL-WS')).toBeTruthy();
+    expect(screen.queryByText(/Each row is a region and peril/)).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('uplift-row-US-FL-WS')).toBeNull();
+  });
+
   it('shows only the source rows and keeps the three factors separate from the applied product', () => {
     const onSave = vi.fn();
     render(<Harness onSave={onSave} />);
+    fireEvent.click(screen.getByRole('button', { name: 'House uplift by region and peril' }));
 
     expect(screen.getByTestId('uplift-row-JP-TY-WS')).toBeTruthy();
     expect(screen.getByTestId('uplift-row-JP-KANTO-EQ')).toBeTruthy();

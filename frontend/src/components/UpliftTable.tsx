@@ -78,29 +78,29 @@ export function UpliftTable({
     const applied = appliedUpliftFactor(row.growthFactor, row.itvLoad, row.leLoad);
     return !Number.isFinite(applied) || applied < 0 || applied > 20;
   });
+  const [open, setOpen] = useState(false);
 
   return (
-    <div className="card" data-testid="uplift-table">
-      <div className="card-title">
-        <span>House uplift by region and peril</span>
+    <div className={`card uplift-panel${open ? ' is-open' : ''}`} data-testid="uplift-table">
+      <div className="uplift-summary">
+        <button
+          type="button"
+          className="uplift-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((current) => !current)}
+        >
+          House uplift by region and peril
+        </button>
         <button className="btn" type="button" onClick={onSave} disabled={saving || !dirty || overCap || rows.length === 0}>
           {saving ? 'Saving uplift…' : 'Save uplift'}
         </button>
       </div>
-      <p style={{ margin: '0 0 8px', fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.45 }}>
-        Each row is a region and peril on this loss source. Growth or scaling (including a quota share that was not in
-        the cat model), the insurance-to-value load, and the loss adjustment expense (LAE) are saved as separate columns. The
-        applied uplift is <strong>growth × ITV × LAE</strong>, and that factor is what gets multiplied into the loss. 1
-        means that column adds no load.
-        {rows.some((row) => row.regionPerilKey === 'ALL')
-          ? ' The all-region row is an existing house factor. It stays, and still applies to every pair, until you remove it.'
-          : ''}
-      </p>
-      {rows.length === 0 ? (
-        <p style={{ margin: 0, fontSize: 12, color: 'var(--text-muted)' }}>
+      {open && rows.length === 0 ? (
+        <p className="uplift-empty">
           This loss source has no region-peril rows. Connect a loss source that lists its loss files.
         </p>
-      ) : (
+      ) : null}
+      {open && rows.length > 0 ? (
         <div className="table-wrap">
           <table className="dense-table">
             <thead>
@@ -119,18 +119,15 @@ export function UpliftTable({
                 return (
                   <tr key={row.regionPerilKey} data-testid={`uplift-row-${row.regionPerilKey}`}>
                     <td>
-                      <div>{regionLabel(row.region)}</div>
-                      <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-                        {row.region}
+                      <div className="uplift-pair">
+                        <span>{regionLabel(row.region)}</span>
+                        <span className="mono uplift-code">{row.region}</span>
                       </div>
-                      {row.note ? (
-                        <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>{row.note}</div>
-                      ) : null}
                     </td>
                     <td>
-                      <div>{perilLabel(row.peril)}</div>
-                      <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-                        {row.peril}
+                      <div className="uplift-pair">
+                        <span>{perilLabel(row.peril)}</span>
+                        <span className="mono uplift-code">{row.peril}</span>
                       </div>
                     </td>
                     <td className="num">
@@ -174,11 +171,11 @@ export function UpliftTable({
             </tbody>
           </table>
         </div>
-      )}
-      {overCap && (
+      ) : null}
+      {open && overCap && (
         <div className="warning-banner">Combined uplift (growth × ITV × LAE) must stay between 0 and 20.</div>
       )}
-      {error && <div className="error-banner">{error}</div>}
+      {open && error && <div className="error-banner">{error}</div>}
     </div>
   );
 }
