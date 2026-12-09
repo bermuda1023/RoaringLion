@@ -1121,15 +1121,17 @@ def _retarget_layer_references(graph: GraphSpec, old_id: str, new_id: str, progr
     px_old = f"px-{old_id}"
     px_new = f"px-{new_id}"
     used = {n.node_id for n in graph.nodes} | {e.edge_id for e in graph.edges}
-    rename_px = px_new not in used and any(n.node_id == px_old for n in graph.nodes)
+    local_px = next((n for n in graph.nodes if n.node_id == px_old and n.node_type == NodeType.PRICING_OUTPUT), None)
+    local_owner = str(local_px.params.get("contractId") or "").strip() if local_px is not None else ""
+    rename_px = local_px is not None and px_new not in used and (not local_owner or local_owner == programme_id)
     for node in graph.nodes:
-        if rename_px and node.node_id == px_old:
-            node.node_id = px_new
         if node.node_type != NodeType.PRICING_OUTPUT:
             continue
         owner = str(node.params.get("contractId") or "").strip()
         if owner and owner != programme_id:
             continue
+        if rename_px and node.node_id == px_old:
+            node.node_id = px_new
         params = dict(node.params)
         changed = False
         for key in ("layerNodeId", "layerId"):
@@ -1328,13 +1330,13 @@ def reconcile_layer_identities(db) -> None:
         )
         after = graph.model_dump_json()
         if before != after:
+            graph.version += 1
             graph.content_hash = canonical_hash({
                 "nodes": [n.model_dump() for n in graph.nodes],
                 "edges": [e.model_dump() for e in graph.edges],
             })
+            rec.version += 1
             rec.graph_json = graph.model_dump_json()
-            # Fingerprint the repaired graph. Version stays put: this is a
-            # backfill, not a user edit, so the next save is still a +1.
             rec.content_hash = canonical_hash({
                 "programme_id": rec.programme_id,
                 "version": rec.version,

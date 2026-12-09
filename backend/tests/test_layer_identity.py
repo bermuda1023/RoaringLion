@@ -128,12 +128,13 @@ def test_reconcile_repairs_missing_and_duplicate_ids_and_keeps_the_unique_one():
         graph.edges.append(GraphEdgeSpec(edge_id="e-kept", source=original.node_id, target=kept, sign=1, weight=1.0))
         rec.graph_json = graph.model_dump_json()
         version_before = rec.version
+        graph_version_before = graph.version
         db.commit()
         reconcile_layer_identities(db)
         db.refresh(rec)
         repaired = GraphSpec(**json.loads(rec.graph_json))
-        assert rec.version == version_before
-        assert repaired.version == graph.version
+        assert rec.version == version_before + 1
+        assert repaired.version == graph_version_before + 1
         assert rec.content_hash == canonical_hash({
             "programme_id": pid,
             "version": rec.version,
