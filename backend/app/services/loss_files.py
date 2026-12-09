@@ -9,10 +9,19 @@ filter may only offer what those files contain.
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar, Token
 from typing import Any
 
 from app.models.domain import GraphSpec
 from app.models.enums import NodeType
+
+# A Modal worker has no copy of the API database. Dispatch binds the sim-set
+# loss files for the duration of the job so a zone/peril filter uses the same
+# pairs the in-process path reads. None means "ask the database".
+_sim_loss_files: ContextVar[dict[str, list[dict[str, Any]]] | None] = ContextVar(
+    "roaring_lion_sim_loss_files",
+    default=None,
+)
 
 
 def split_region_peril(key: str) -> tuple[str, str] | None:
@@ -246,8 +255,24 @@ def _sources_need_sim_catalog(graph: GraphSpec) -> bool:
     return False
 
 
+def bind_sim_loss_files(catalog: dict[str, list[dict[str, Any]]]) -> Token:
+    """Use this catalog instead of the process database until ``reset_sim_loss_files``."""
+    return _sim_loss_files.set(catalog)
+
+
+def reset_sim_loss_files(token: Token) -> None:
+    _sim_loss_files.reset(token)
+
+
 def load_sim_loss_files() -> dict[str, list[dict[str, Any]]]:
-    """Loss files stored on each sim set. Same fallback the filter chips use."""
+    """Loss files stored on each sim set. Same fallback the filter chips use.
+
+    A bound catalog, when the calc worker set one, wins over this process's
+    database. The worker database does not hold the API's sim-set rows.
+    """
+    bound = _sim_loss_files.get()
+    if bound is not None:
+        return bound
     from app.db.database import get_session
     from app.db.models import SimSetRecord
 

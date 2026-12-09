@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import json
 import sys
 import types
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from app.engine.slice_runner import clear_dag_cache
 from app.models.enums import ViewOfRisk
 from app.services import calc_dispatch as cd
 from app.services.calc_dispatch import (
@@ -248,3 +250,146 @@ def test_optimizer_and_calc_functions_keep_a_warm_container(monkeypatch: pytest.
         assert kwargs["cpu"] == 8.0
         assert kwargs["memory"] == 16384
     assert modal_app.run_calc_job.__name__ == CALC_FUNCTION_NAME
+
+
+def _node_el(response, node_id: str, view: str = "ADJUSTED") -> float:
+    return next(row.el for row in response.views[view] if row.node_id == node_id)
+
+
+class _SimRows:
+    """Stand-in for the sim-set query. ``rows`` is swapped to imitate the worker database."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self.rows = rows
+
+    def query(self, *_args: Any, **_kwargs: Any) -> "_SimRows":
+        return self
+
+    def all(self) -> list[Any]:
+        return list(self.rows)
+
+    def __enter__(self) -> "_SimRows":
+        return self
+
+    def __exit__(self, *_args: Any) -> bool:
+        return False
+
+
+def test_worker_without_sim_loss_files_keeps_layer_expected_loss(monkeypatch: pytest.MonkeyPatch):
+    """A Modal container has no sim-set rows. The filter must still use the API catalog.
+
+    Without those files the zone/peril filter matches nothing, the job still
+    succeeds, and every layer and pricing figure under the filter comes back as 0.
+    """
+    from app.engine.sim_generator import REGION_PERILS
+
+    clear_dag_cache()
+    yelt, _programme, programmes = _small_book()
+    programme = programmes["prog-farmers-us-27"]
+    catalog_row = types.SimpleNamespace(
+        sim_set_id=yelt.sim_set_id,
+        name=yelt.name,
+        loss_files_json="[]",
+        region_perils_json=json.dumps(REGION_PERILS),
+    )
+    database = _SimRows([catalog_row])
+
+    import app.db.database as db
+
+    monkeypatch.setattr(db, "get_session", lambda: database)
+
+    lineage = LineageRegistry(persist=False)
+    local, _vecs = dispatch_programme_dag(
+        programme,
+        yelt,
+        lineage,
+        views=[ViewOfRisk.ADJUSTED],
+    )
+    local_rollup = dispatch_portfolio_rollup(
+        portfolio_id="book",
+        portfolio_name="Book",
+        programmes=[programme],
+        yelt=yelt,
+        view=ViewOfRisk.ADJUSTED,
+        total_capital=160.0,
+        lineage=lineage,
+    )
+    assert _node_el(local, "flt-us-wind") > 0
+    assert _node_el(local, "lyr-occ-1") > 0
+
+    captured: dict[str, dict[str, Any]] = {}
+
+    class _WorkerFunction:
+        def remote(self, payload: dict[str, Any]) -> dict[str, Any]:
+            captured[payload["operation"]] = payload
+            database.rows = []
+            # The worker is a different process, so it does not share the API cache.
+            clear_dag_cache()
+            try:
+                return execute_calc_payload(payload)
+            finally:
+                database.rows = [catalog_row]
+
+    class _WorkerNamespace:
+        @classmethod
+        def from_name(cls, *_args: Any, **_kwargs: Any) -> _WorkerFunction:
+            return _WorkerFunction()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Function = _WorkerNamespace  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "ak-mock-unit-test")
+    monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "as-mock-unit-test")
+
+    modal_resp, _modal_vecs = dispatch_programme_dag(
+        programme,
+        yelt,
+        LineageRegistry(persist=False),
+        views=[ViewOfRisk.ADJUSTED],
+    )
+    modal_rollup = dispatch_portfolio_rollup(
+        portfolio_id="book",
+        portfolio_name="Book",
+        programmes=[programme],
+        yelt=yelt,
+        view=ViewOfRisk.ADJUSTED,
+        total_capital=160.0,
+        lineage=LineageRegistry(persist=False),
+    )
+
+    payload = captured["programme_dag"]
+    assert payload["sim_loss_files"]
+    assert "ak-mock-unit-test" not in repr(payload)
+    assert "as-mock-unit-test" not in repr(payload)
+
+    database.rows = []
+    clear_dag_cache()
+    stripped = dict(payload)
+    stripped.pop("sim_loss_files")
+    bare = execute_calc_payload(stripped)
+    database.rows = [catalog_row]
+    bare_filter = next(
+        row["el"] for row in bare["result"]["views"]["ADJUSTED"] if row["node_id"] == "flt-us-wind"
+    )
+    bare_layer = next(
+        row["el"] for row in bare["result"]["views"]["ADJUSTED"] if row["node_id"] == "lyr-occ-1"
+    )
+    assert bare_filter == 0
+    assert bare_layer == 0
+
+    assert _node_el(modal_resp, "flt-us-wind") == _node_el(local, "flt-us-wind")
+    assert _node_el(modal_resp, "lyr-occ-1") == _node_el(local, "lyr-occ-1")
+    local_layer = next(row for row in local.views["ADJUSTED"] if row.node_id == "lyr-occ-1")
+    modal_layer = next(row for row in modal_resp.views["ADJUSTED"] if row.node_id == "lyr-occ-1")
+    assert modal_layer.expected_rip == local_layer.expected_rip
+    for node_id in ("out-pricing-occ", "px-lyr-agg-1"):
+        local_px = next(row for row in local.views["ADJUSTED"] if row.node_id == node_id)
+        modal_px = next(row for row in modal_resp.views["ADJUSTED"] if row.node_id == node_id)
+        if local_px.pricing is None and modal_px.pricing is None:
+            continue
+        assert local_px.pricing is not None and modal_px.pricing is not None
+        assert modal_px.pricing.expected_loss == pytest.approx(local_px.pricing.expected_loss)
+    assert modal_rollup.expected_loss == pytest.approx(local_rollup.expected_loss)
+    assert modal_rollup.expected_loss > 0
+    assert modal_rollup.portfolio_tvar_250 == pytest.approx(local_rollup.portfolio_tvar_250)
+    assert modal_rollup.mean_roc_pct == pytest.approx(local_rollup.mean_roc_pct)
