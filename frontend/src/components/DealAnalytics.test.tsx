@@ -58,12 +58,25 @@ function delta(returnPeriod: number, scale: number): EpDeltaPoint {
   };
 }
 
+function slice(label: string, dimension: 'REGION' | 'PERIL' | 'REGION_PERIL', scale: number, order: number[]) {
+  return {
+    key: label,
+    label,
+    dimension,
+    aal: 1,
+    sd: 1,
+    maxOcc: 1,
+    maxYear: 1,
+    epPoints: order.map((rp) => point(rp, scale)),
+  };
+}
+
 function pack(scale: number, order: number[]): EpPack {
   return {
     epCurve: order.map((rp) => point(rp, scale)),
-    epByRegion: [],
-    epByPeril: [],
-    epByRegionPeril: [],
+    epByRegion: [slice('Florida', 'REGION', scale, order)],
+    epByPeril: [slice('Wind', 'PERIL', scale, order)],
+    epByRegionPeril: [slice('Florida Wind', 'REGION_PERIL', scale, order)],
     expectedLoss: 1,
     premium: 2,
     expectedRip: 0,
@@ -134,18 +147,13 @@ function analytics(): DealAnalyticsResponse {
   };
 }
 
-function seriesNames(call: number): string[] {
-  const option = echartsMock.setOption.mock.calls[call][0] as { series: { name: string }[] };
-  return option.series.map((series) => series.name);
-}
-
 describe('Deal analytics exceedance charts', () => {
   beforeEach(() => {
     echartsMock.setOption.mockClear();
     getDealAnalytics.mockResolvedValue(analytics());
   });
 
-  it('draws a matched set on the programme chart and the with-deal chart, and leaves the basis on AEP', async () => {
+  it('follows the page dropdowns and leaves the basis on AEP exceedance', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
@@ -153,78 +161,59 @@ describe('Deal analytics exceedance charts', () => {
       </QueryClientProvider>,
     );
 
-    await waitFor(() => expect(echartsMock.setOption).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByTestId('portfolio-ep-chart').getAttribute('data-series')).toBe('Adjusted AEP'));
     expect((screen.getByLabelText('Tail basis') as HTMLSelectElement).value).toBe('AEP');
-    expect(screen.getByTestId('deal-marginal').textContent).toContain('adjusted and unadjusted, AEP and OEP');
-    expect(seriesNames(0)).toEqual([
-      'Adjusted AEP',
-      'Adjusted OEP',
-      'Adjusted AEP TVaR',
-      'Adjusted OEP TVaR',
-      'Unadjusted AEP',
-      'Unadjusted OEP',
-      'Unadjusted AEP TVaR',
-      'Unadjusted OEP TVaR',
+    expect((screen.getByLabelText('Loss statistic') as HTMLSelectElement).value).toBe('exceedance');
+    expect(screen.getByTestId('portfolio-compare-ep-chart').getAttribute('data-series')).toBe(
+      'With deal · Adjusted AEP|Without deal · Adjusted AEP',
+    );
+    expect(screen.getByTestId('deal-marginal').textContent).toContain('Adjusted · AEP exceedance');
+    expect(screen.getByRole('columnheader', { name: 'Without AEP' })).toBeTruthy();
+    expect(lastChart((option) => option.series[0]?.name === 'Adjusted AEP')?.series[0]?.lineStyle?.color).toBe(chartTheme.brass);
+    expect(lastChart((option) => option.series[0]?.name === 'With deal · Adjusted AEP')?.series.map((series) => series.lineStyle?.color)).toEqual([
+      chartTheme.brass,
+      chartTheme.brass,
     ]);
-    expect(seriesNames(1)).toEqual([
-      'With deal · Adjusted AEP',
-      'Without deal · Adjusted AEP',
-      'With deal · Adjusted OEP',
-      'Without deal · Adjusted OEP',
-      'With deal · Adjusted AEP TVaR',
-      'Without deal · Adjusted AEP TVaR',
-      'With deal · Adjusted OEP TVaR',
-      'Without deal · Adjusted OEP TVaR',
-      'With deal · Unadjusted AEP',
-      'Without deal · Unadjusted AEP',
-      'With deal · Unadjusted OEP',
-      'Without deal · Unadjusted OEP',
-      'With deal · Unadjusted AEP TVaR',
-      'Without deal · Unadjusted AEP TVaR',
+
+    fireEvent.change(screen.getByLabelText('Uplift view'), { target: { value: 'UNADJUSTED' } });
+    fireEvent.change(screen.getByLabelText('Tail basis'), { target: { value: 'OEP' } });
+    fireEvent.change(screen.getByLabelText('Loss statistic'), { target: { value: 'tvar' } });
+    await waitFor(() => expect(screen.getByTestId('portfolio-ep-chart').getAttribute('data-series')).toBe('Unadjusted OEP TVaR'));
+    expect(screen.getByTestId('portfolio-compare-ep-chart').getAttribute('data-series')).toBe(
+      'With deal · Unadjusted OEP TVaR|Without deal · Unadjusted OEP TVaR',
+    );
+    expect(lastChart((option) => option.series[0]?.name === 'Unadjusted OEP TVaR')?.series[0]?.lineStyle?.color).toBe(chartTheme.slate);
+    const marginal = lastChart((option) => option.series[0]?.name === 'With deal · Unadjusted OEP TVaR');
+    expect(marginal?.series.map((series) => series.name)).toEqual([
       'With deal · Unadjusted OEP TVaR',
       'Without deal · Unadjusted OEP TVaR',
     ]);
-    expect(screen.getByRole('columnheader', { name: 'Without AEP' })).toBeTruthy();
+    expect(marginal?.series.map((series) => series.lineStyle?.color)).toEqual([chartTheme.slate, chartTheme.slate]);
+    expect(screen.getByRole('columnheader', { name: 'Without OEP' })).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText('Uplift view'), { target: { value: 'UNADJUSTED' } });
-    await waitFor(() => {
-      const full = fullChartOptions();
-      expect(full.some((option) => option.series[0]?.name === 'Unadjusted AEP')).toBe(true);
-      expect(full.some((option) => option.series[0]?.name === 'With deal · Unadjusted AEP')).toBe(true);
-    });
-    const programme = lastChart((option) => option.series.some((series) => series.name === 'Unadjusted AEP' && !series.name.includes('·')));
-    const marginal = lastChart((option) => option.series.some((series) => series.name === 'With deal · Unadjusted AEP'));
-    expect(programme?.series[0]?.name).toBe('Unadjusted AEP');
-    expect(marginal?.series[0]?.name).toBe('With deal · Unadjusted AEP');
-    const sameColor: [string, string, string][] = [
-      ['Unadjusted AEP', 'With deal · Unadjusted AEP', chartTheme.blue],
-      ['Unadjusted OEP', 'With deal · Unadjusted OEP', chartTheme.teal],
-      ['Unadjusted AEP TVaR', 'With deal · Unadjusted AEP TVaR', chartTheme.cyan],
-      ['Unadjusted OEP TVaR', 'With deal · Unadjusted OEP TVaR', chartTheme.slate],
-      ['Adjusted AEP', 'With deal · Adjusted AEP', chartTheme.brass],
-      ['Adjusted OEP', 'With deal · Adjusted OEP', chartTheme.positive],
-      ['Adjusted AEP TVaR', 'With deal · Adjusted AEP TVaR', chartTheme.negative],
-      ['Adjusted OEP TVaR', 'With deal · Adjusted OEP TVaR', chartTheme.violet],
-    ];
-    for (const [programmeName, marginalName, color] of sameColor) {
-      expect(programme?.series.find((series) => series.name === programmeName)?.lineStyle?.color).toBe(color);
-      expect(marginal?.series.find((series) => series.name === marginalName)?.lineStyle?.color).toBe(color);
-      expect(marginal?.series.find((series) => series.name === marginalName.replace('With deal', 'Without deal'))?.lineStyle?.color).toBe(color);
+    for (const [dimension, seriesName] of [
+      ['PERIL', 'Wind'],
+      ['REGION', 'Florida'],
+      ['REGION_PERIL', 'Florida Wind'],
+    ] as const) {
+      fireEvent.change(screen.getByLabelText('EP split'), { target: { value: dimension } });
+      await waitFor(() => expect(screen.getByTestId('portfolio-ep-chart').getAttribute('data-series')).toBe(seriesName));
+      expect(screen.getByTestId('portfolio-compare-ep-chart').getAttribute('data-series')).toBe(
+        'With deal · Unadjusted OEP TVaR|Without deal · Unadjusted OEP TVaR',
+      );
+      const split = lastChart((option) => option.series.length === 1 && option.series[0]?.name === seriesName);
+      expect(split?.series[0]?.data).toEqual([175, 160]);
     }
   });
 });
 
-type DrawnSeries = { name: string; lineStyle?: { color?: string } };
+type DrawnSeries = { name: string; data?: (number | null)[]; lineStyle?: { color?: string } };
 type DrawnChart = { series: DrawnSeries[] };
 
-function fullChartOptions(): DrawnChart[] {
-  return echartsMock.setOption.mock.calls
-    .map((call) => call[0] as { series?: DrawnSeries[] })
-    .filter((option): option is DrawnChart => (option.series?.length ?? 0) >= 8);
-}
-
 function lastChart(match: (option: DrawnChart) => boolean): DrawnChart | undefined {
-  const charts = fullChartOptions();
+  const charts = echartsMock.setOption.mock.calls
+    .map((call) => call[0] as { series?: DrawnSeries[] })
+    .filter((option): option is DrawnChart => (option.series?.length ?? 0) > 0);
   for (let index = charts.length - 1; index >= 0; index -= 1) {
     if (match(charts[index])) return charts[index];
   }
