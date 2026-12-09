@@ -1462,47 +1462,40 @@ export function PortfolioOptimizer({
   return (
     <>
       <div className="card">
-        <div className="card-title">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <div className="card-title optimizer-titlebar">
+          <div className="optimizer-title">
             <span>Frontier Explorer</span>
             <span className="badge">HiGHS LP / MILP</span>
           </div>
-          <div className="tab-rail" aria-label="Optimizer sections" style={{ display: 'flex', gap: 0, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="optimizer-flow">
+            <div className="tab-rail" role="group" aria-label="Optimizer steps">
+              <button
+                type="button"
+                aria-label="1. Optimization Config"
+                className={`tab ${subTab === 'config' ? 'active' : ''}`}
+                onClick={() => setSubTab('config')}
+              >
+                Config
+              </button>
+              <button
+                type="button"
+                aria-label="2. Results Dashboard"
+                className={`tab ${subTab === 'results' ? 'active' : ''}`}
+                onClick={() => setSubTab('results')}
+              >
+                Results
+              </button>
+              <button
+                type="button"
+                aria-label="3. Portfolio Dashboard"
+                className={`tab ${subTab === 'portfolio' ? 'active' : ''}`}
+                onClick={() => setSubTab('portfolio')}
+              >
+                Portfolio
+              </button>
+            </div>
             <button
               type="button"
-              aria-label="1. Optimization Config"
-              className={`tab ${subTab === 'config' ? 'active' : ''}`}
-              onClick={() => setSubTab('config')}
-            >
-              Config
-            </button>
-            <button
-              type="button"
-              aria-label="2. Results Dashboard"
-              className={`tab ${subTab === 'results' ? 'active' : ''}`}
-              onClick={() => setSubTab('results')}
-            >
-              Results
-            </button>
-            <button
-              type="button"
-              aria-label="3. Portfolio Dashboard"
-              className={`tab ${subTab === 'portfolio' ? 'active' : ''}`}
-              onClick={() => setSubTab('portfolio')}
-            >
-              Portfolio
-            </button>
-            <button
-              type="button"
-              aria-label="4. Methodology"
-              className={`tab ${subTab === 'method' ? 'active' : ''}`}
-              onClick={() => setSubTab('method')}
-            >
-              Method
-            </button>
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <button
               className="btn"
               onClick={() => {
                 exploreMut.mutate();
@@ -1513,6 +1506,13 @@ export function PortfolioOptimizer({
               {exploreMut.isPending ? 'Solving Frontier…' : 'Run Frontier Explorer'}
             </button>
           </div>
+          <button
+            type="button"
+            className={`method-side${subTab === 'method' ? ' active' : ''}`}
+            onClick={() => setSubTab('method')}
+          >
+            Method
+          </button>
         </div>
 
         {(exploreMut.error || forkBranchMut.error) && (

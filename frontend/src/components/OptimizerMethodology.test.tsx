@@ -27,5 +27,6 @@ describe('OptimizerMethodology', () => {
     expect(text).toMatch(/40%, 30%, and 30%/);
     expect(text).toMatch(/out\/out\/out through in\/in\/in/);
     expect(text).toMatch(/one node at a time/);
+    expect(screen.getByRole('img', { name: /two heaviest years, 50 and 30/ })).toBeTruthy();
   });
 });
