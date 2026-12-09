@@ -7,12 +7,13 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models.enums import NodeType
-from app.models.phase1 import ContractFull
+from app.models.phase1 import ContractFull, ContractLayer
 from app.models.domain import GraphNodeSpec, GraphSpec
 from app.services.graph_templates import (
     BLANK_CANVAS_X,
     GraphTemplate,
     GraphTemplatePricingOutput,
+    _occurrence_params,
     apply_cms_layer_suggestion,
     build_graph_templates,
     in_blank_canvas,
@@ -438,6 +439,46 @@ def test_cascading_programme_suggests_occurrence_layers_and_keeps_the_tower():
     still = next(n for n in placed.graph.nodes if n.node_type == NodeType.CASCADING_TOWER)
     assert len(still.params["layers"]) == 3
     assert still.node_id == tower["nodeId"]
+
+
+def test_blank_tranche_terms_match_how_the_tower_prices_them():
+    """A suggested occurrence layer keeps the tower's blank reinstatement terms.
+
+    The tower prices a present blank reinstatement as unlimited and a missing
+    or blank rip rate as 0. Explicit numbers stay as written.
+    """
+    layer = ContractLayer(
+        node_id="tower-1",
+        label="Tower",
+        node_type="CASCADING_TOWER",
+        written_line=1.0,
+        signed_line=1.0,
+        limit=30,
+        attachment=50,
+    )
+
+    def copied(tranche: dict) -> dict:
+        return _occurrence_params(tranche, layer_code="L1", name="1st Cat XL", node=None, layer=layer)
+
+    blank = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": None, "ripRate": ""})
+    assert blank["reinstatements"] is None
+    assert blank["ripRate"] == 0.0
+
+    whitespace = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": "  ", "ripRate": " "})
+    assert whitespace["reinstatements"] is None
+    assert whitespace["ripRate"] == 0.0
+
+    missing = copied({"occLimit": 30, "occAttachment": 50})
+    assert missing["reinstatements"] == 0.0
+    assert missing["ripRate"] == 0.0
+
+    explicit = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": 1, "ripRate": 1.0})
+    assert explicit["reinstatements"] == 1
+    assert explicit["ripRate"] == 1.0
+
+    none_reinstated = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": 0, "ripRate": 0})
+    assert none_reinstated["reinstatements"] == 0
+    assert none_reinstated["ripRate"] == 0
 
 
 def test_empty_cascading_suggestion_is_saved_as_occurrence_xl():

@@ -234,6 +234,33 @@ def _tower_tranches(node: GraphNodeSpec | None) -> list[dict[str, Any]]:
     return [dict(item) for item in raw if isinstance(item, dict)]
 
 
+def _blank_term(raw: Any) -> bool:
+    """Blank the same way the tower reader does: None or a whitespace string."""
+    return raw is None or (isinstance(raw, str) and raw.strip() == "")
+
+
+def _copied_reinstatements(tranche: dict[str, Any]) -> Any:
+    """Match the cascading tower's reinstatement read.
+
+    A missing key prices as no reinstatement. A present blank prices as
+    unlimited, and an occurrence layer prices that same blank as unlimited.
+    """
+    if "reinstatements" not in tranche:
+        return 0.0
+    raw = tranche["reinstatements"]
+    if _blank_term(raw):
+        return None
+    return raw
+
+
+def _copied_rip_rate(tranche: dict[str, Any]) -> Any:
+    """A missing or blank ripRate prices at 0 on the tower."""
+    raw = tranche.get("ripRate")
+    if _blank_term(raw):
+        return 0.0
+    return raw
+
+
 def _occurrence_params(
     tranche: dict[str, Any],
     *,
@@ -250,8 +277,8 @@ def _occurrence_params(
         "occLimit": tranche.get("occLimit", layer.limit),
         "occAttachment": tranche.get("occAttachment", layer.attachment),
         "occFranchise": 0.0 if tranche.get("occFranchise") in (None, "") else tranche.get("occFranchise", 0.0),
-        "reinstatements": 0.0 if tranche.get("reinstatements") in (None, "") else tranche.get("reinstatements", 0.0),
-        "ripRate": 1.0 if tranche.get("ripRate") in (None, "") else tranche.get("ripRate", 1.0),
+        "reinstatements": _copied_reinstatements(tranche),
+        "ripRate": _copied_rip_rate(tranche),
         "depositPremium": 0.0 if tranche.get("depositPremium") in (None, "") else tranche.get("depositPremium", 0.0),
         "placedShare": tranche.get("placedShare", parent.get("placedShare", layer.signed_line)),
     }
