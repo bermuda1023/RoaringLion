@@ -473,3 +473,25 @@ class LayerElBlendRecord(Base):
     pareto_el_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     pareto_model: Mapped[str | None] = mapped_column(String(40), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class LayerPerilElFitRecord(Base):
+    """Per-layer, per-peril 100%-basis Cat Model / Historical Burn / Fitted Pareto ELs and optional blend weights.
+
+    Supports multiple perils per layer (e.g. WS + EQ + SCS), all stored on a 100% like-for-like basis.
+    """
+
+    __tablename__ = "layer_peril_el_fits"
+
+    id: Mapped[str] = mapped_column(String(220), primary_key=True)  # "{programme_id}::{layer_id}::{peril}"
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    layer_id: Mapped[str] = mapped_column(String(100), index=True)
+    peril: Mapped[str] = mapped_column(String(24), index=True)
+    cat_model_el_100_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hist_burn_el_100_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pareto_el_100_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pareto_model: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    cat_model_weight: Mapped[float] = mapped_column(Float, default=1.0)
+    hist_burn_weight: Mapped[float] = mapped_column(Float, default=0.0)
+    pareto_weight: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

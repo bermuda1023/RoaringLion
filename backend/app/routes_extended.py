@@ -33,11 +33,16 @@ from app.engine.burn_cost import (
 from app.engine.pareto_burn import (
     LayerElBlendItem,
     LayerElBlendSaveRequest,
+    LayerPerilCatElRow,
+    LayerPerilElFitItem,
+    LayerPerilElFitSaveRequest,
     ParetoFitRequest,
     ParetoFitResponse,
     fit_pareto_burn_model,
     load_layer_el_blends,
+    load_layer_peril_fits,
     save_layer_el_blends,
+    save_layer_peril_fits,
 )
 from app.services.uw_memo import (
     UwMemoResponse,
@@ -1794,5 +1799,64 @@ def create_extended_router(
     @router.put("/api/programmes/{programme_id}/el-blends", response_model=list[LayerElBlendItem])
     def put_layer_el_blends(programme_id: str, payload: LayerElBlendSaveRequest) -> list[LayerElBlendItem]:
         return save_layer_el_blends(programme_id, payload.blends)
+
+    @router.get("/api/programmes/{programme_id}/peril-el-fits", response_model=list[LayerPerilElFitItem])
+    def get_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
+        return load_layer_peril_fits(programme_id)
+
+    @router.put("/api/programmes/{programme_id}/peril-el-fits", response_model=list[LayerPerilElFitItem])
+    def put_layer_peril_fits(programme_id: str, payload: LayerPerilElFitSaveRequest) -> list[LayerPerilElFitItem]:
+        return save_layer_peril_fits(programme_id, payload.fits)
+
+    @router.get("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
+    def get_layer_peril_cat_el(programme_id: str) -> list[LayerPerilCatElRow]:
+        """Exact 100%-basis Adjusted Cat Model EL broken down by peril (WS, EQ, CS, WF, etc.) per layer."""
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        prog = contract_to_programme_deal(c)
+        yelt = sim_store.get_yelt(prog.sim_set_id)
+        links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
+        dag_eval, vectors = dispatch_programme_dag(
+            prog,
+            yelt,
+            LineageRegistry(persist=False),
+            industry_yelt=sim_store.get_yelt(ind_sim_id),
+            pricing_links=links,
+            portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+            need_events=True,
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=sim_store.get_yelt(base_sim_id),
+            exclude_programme_id=c.programme_id,
+            return_vectors=True,
+        )
+        ev_map = (vectors or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
+        num_trials = max(1, int(yelt.num_trials))
+        rp_ids = yelt.region_peril_ids
+        all_contracts = contract_store.list_contracts()
+        layers = contract_layers(c, all_contracts=all_contracts)
+        out: list[LayerPerilCatElRow] = []
+        for lyr in layers:
+            ev = ev_map.get(lyr.node_id)
+            share = float(lyr.signed_line) if (lyr.signed_line and lyr.signed_line > 1e-6) else 1.0
+            by_peril: dict[str, float] = {}
+            total_100 = 0.0
+            if ev is not None and len(ev) == len(rp_ids):
+                ev_arr = np.asarray(ev, dtype=np.float64)
+                nz = np.flatnonzero(ev_arr > 1e-12)
+                if nz.size > 0:
+                    for rp_idx in np.unique(rp_ids[nz]):
+                        if 0 <= int(rp_idx) < len(REGION_PERILS):
+                            peril_code = REGION_PERILS[int(rp_idx)].rsplit("-", 1)[-1].upper()
+                        else:
+                            peril_code = "OTHER"
+                        mask = rp_ids[nz] == rp_idx
+                        el_100 = float(np.sum(ev_arr[nz[mask]])) / float(num_trials) / share
+                        by_peril[peril_code] = round(by_peril.get(peril_code, 0.0) + el_100, 4)
+                    total_100 = round(sum(by_peril.values()), 4)
+            elif lyr.expected_loss is not None:
+                total_100 = round(float(lyr.expected_loss) / share, 4)
+            out.append(LayerPerilCatElRow(layer_id=lyr.node_id, total_cat_el_100_m=total_100, by_peril=by_peril))
+        return out
 
     return router
