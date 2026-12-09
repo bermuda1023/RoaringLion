@@ -431,6 +431,7 @@ class _LayerStream:
 class _RetroCover:
     layer_id: str
     layer_name: str
+    programme_id: str
     programme_name: str
     kind: str
     params_json: str
@@ -493,9 +494,11 @@ def _retro_cover(entry, prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal]) 
     el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
     premium = abs(float(entry.premium))
     rate = (premium / el) if el > 1e-9 and premium > 1e-9 else None
+    on_this_programme = any(candidate is node for candidate in prog.graph.nodes)
     return _RetroCover(
         layer_id=str(entry.layer_id),
         layer_name=str(entry.layer_name),
+        programme_id=prog.programme_id if on_this_programme else str(entry.programme_id),
         programme_name=prog.programme_name,
         kind=kind,
         params_json=params_json,
@@ -812,6 +815,7 @@ def build_deal_analytics(
                     RetroCoverRow(
                         layer_id=cover.layer_id,
                         layer_name=cover.layer_name,
+                        programme_id=cover.programme_id,
                         programme_name=cover.programme_name,
                         cost_per_el=round(rate, 6) if rate is not None else None,
                         added_el_full=round(added_full, 4),

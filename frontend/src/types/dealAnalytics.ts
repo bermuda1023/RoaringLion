@@ -24,6 +24,7 @@ export interface NodeEp {
 export interface RetroCoverRow {
   layerId: string;
   layerName: string;
+  programmeId: string;
   programmeName: string;
   costPerEl: number | null;
   addedElFull: number;
