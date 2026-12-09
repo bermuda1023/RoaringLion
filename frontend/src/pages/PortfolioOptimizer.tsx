@@ -487,7 +487,7 @@ export function PortfolioOptimizer({
   const [suggestRetro, setSuggestRetro] = useState(false);
   const [keepInForceHedges, setKeepInForceHedges] = useState(true);
   const [retroCostOfCapital, setRetroCostOfCapital] = useState(10);
-  const [buyAggXl, setBuyAggXl] = useState(true);
+  const [buyAggXl, setBuyAggXl] = useState(false);
   const [buyCatXl, setBuyCatXl] = useState(true);
   const [catXlReinstatements, setCatXlReinstatements] = useState(1);
   const [catXlReinstatementPct, setCatXlReinstatementPct] = useState(100);
