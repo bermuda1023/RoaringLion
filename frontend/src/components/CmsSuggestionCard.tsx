@@ -28,6 +28,7 @@ export function CmsSuggestionCard({
   return (
     <div
       className={`palette-item suggested${pricing ? ' has-tree' : ''}`}
+      data-node-type={template.nodeType}
       role="button"
       tabIndex={0}
       draggable={Boolean(pricing)}
