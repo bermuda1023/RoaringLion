@@ -657,6 +657,10 @@ def _build_hypothetical_deal(
         layers=layer_specs,
     )
     graph = _default_graph_for_contract(create_spec, prog_id, all_contracts=all_contracts)
+    minted_ids = [n.node_id for n in graph.nodes if n.node_type in _LAYER_TYPES]
+    if len(minted_ids) == len(layer_rows):
+        for row, node_id in zip(layer_rows, minted_ids):
+            row.node_id = node_id
     graph.content_hash = canonical_hash(
         {
             "nodes": [n.model_dump() for n in graph.nodes],

@@ -12,7 +12,8 @@ from app.db.models import ContractRecord, IssuedLayerIdRecord
 from app.main import app
 from app.models.domain import GraphEdgeSpec, GraphNodeSpec, GraphSpec
 from app.models.enums import NodeType
-from app.services.contracts import reconcile_layer_identities
+from app.services.contracts import assign_layer_identities, reconcile_layer_identities
+from app.services.lineage import canonical_hash
 
 client = TestClient(app)
 
@@ -126,10 +127,18 @@ def test_reconcile_repairs_missing_and_duplicate_ids_and_keeps_the_unique_one():
         graph.nodes.extend([blank, duplicate])
         graph.edges.append(GraphEdgeSpec(edge_id="e-kept", source=original.node_id, target=kept, sign=1, weight=1.0))
         rec.graph_json = graph.model_dump_json()
+        version_before = rec.version
         db.commit()
         reconcile_layer_identities(db)
         db.refresh(rec)
         repaired = GraphSpec(**json.loads(rec.graph_json))
+        assert rec.version == version_before
+        assert repaired.version == graph.version
+        assert rec.content_hash == canonical_hash({
+            "programme_id": pid,
+            "version": rec.version,
+            "graph": repaired.content_hash,
+        })
 
     layer_ids = [n.node_id for n in repaired.nodes if n.node_type in {NodeType.OCC_XL, NodeType.AGG_XL}]
     assert kept in layer_ids
@@ -143,6 +152,57 @@ def test_reconcile_repairs_missing_and_duplicate_ids_and_keeps_the_unique_one():
             if node.node_id != kept:
                 assert match and match.group(1) == pid
     assert all(edge.target for edge in repaired.edges)
+
+
+def test_repair_keeps_a_pricing_link_that_belongs_to_another_programme():
+    shared = "lyr-shared"
+    local = "prog-local"
+    other = "prog-other"
+    graph = GraphSpec(
+        graph_id="g-local",
+        name="Local",
+        nodes=[
+            GraphNodeSpec(
+                node_id=shared,
+                node_type=NodeType.OCC_XL,
+                label="Local copy",
+                params={"layerCode": "L1", "occLimit": 10.0, "occAttachment": 10.0},
+            ),
+            GraphNodeSpec(
+                node_id="px-local",
+                node_type=NodeType.PRICING_OUTPUT,
+                label="Local price",
+                params={"contractId": local, "layerNodeId": shared, "layerId": shared},
+            ),
+            GraphNodeSpec(
+                node_id="px-ext",
+                node_type=NodeType.PRICING_OUTPUT,
+                label="Other programme",
+                params={"contractId": other, "layerNodeId": shared, "layerId": shared},
+            ),
+        ],
+        edges=[GraphEdgeSpec(edge_id="e-local", source=shared, target="px-local", sign=1, weight=1.0)],
+    )
+    assign_layer_identities(
+        graph,
+        local,
+        stored_ids=set(),
+        other_owners={shared: other},
+        registry={shared: other},
+        reserved={shared},
+        on_foreign="repair",
+    )
+    layer = next(n for n in graph.nodes if n.node_type == NodeType.OCC_XL)
+    assert layer.node_id != shared
+    assert layer.node_id.startswith(f"lyr-{local}-")
+    own = next(n for n in graph.nodes if n.node_id == "px-local")
+    assert own.params["layerNodeId"] == layer.node_id
+    assert own.params["layerId"] == layer.node_id
+    external = next(n for n in graph.nodes if n.node_id == "px-ext")
+    assert external.params["contractId"] == other
+    assert external.params["layerNodeId"] == shared
+    assert external.params["layerId"] == shared
+    assert graph.edges[0].source == layer.node_id
 
 
 def test_deleted_layer_id_is_not_reused():

@@ -1110,8 +1110,12 @@ def _stamp_layer_programme(node: GraphNodeSpec, programme_id: str) -> None:
         node.params = {**node.params, "programmeId": programme_id}
 
 
-def _retarget_layer_references(graph: GraphSpec, old_id: str, new_id: str) -> None:
-    """Point edges and pricing links at ``new_id`` when ``old_id`` no longer names a layer."""
+def _retarget_layer_references(graph: GraphSpec, old_id: str, new_id: str, programme_id: str) -> None:
+    """Point this programme's edges and pricing links at ``new_id``.
+
+    A pricing output whose ``contractId`` names another programme still belongs
+    to the layer that kept ``old_id``. Its link is left alone.
+    """
     if not old_id or old_id == new_id:
         return
     px_old = f"px-{old_id}"
@@ -1121,15 +1125,19 @@ def _retarget_layer_references(graph: GraphSpec, old_id: str, new_id: str) -> No
     for node in graph.nodes:
         if rename_px and node.node_id == px_old:
             node.node_id = px_new
-        if node.node_type == NodeType.PRICING_OUTPUT:
-            params = dict(node.params)
-            changed = False
-            for key in ("layerNodeId", "layerId"):
-                if str(params.get(key) or "").strip() == old_id:
-                    params[key] = new_id
-                    changed = True
-            if changed:
-                node.params = params
+        if node.node_type != NodeType.PRICING_OUTPUT:
+            continue
+        owner = str(node.params.get("contractId") or "").strip()
+        if owner and owner != programme_id:
+            continue
+        params = dict(node.params)
+        changed = False
+        for key in ("layerNodeId", "layerId"):
+            if str(params.get(key) or "").strip() == old_id:
+                params[key] = new_id
+                changed = True
+        if changed:
+            node.params = params
     for edge in graph.edges:
         if edge.source == old_id:
             edge.source = new_id
@@ -1214,7 +1222,7 @@ def assign_layer_identities(
                     other.node_id == nid and other.node_type in _LAYER_TYPES for other in graph.nodes
                 )
                 if not still_used:
-                    _retarget_layer_references(graph, nid, new_id)
+                    _retarget_layer_references(graph, nid, new_id, pid)
             else:
                 node.node_id = new_id
             nid = new_id
@@ -1325,6 +1333,13 @@ def reconcile_layer_identities(db) -> None:
                 "edges": [e.model_dump() for e in graph.edges],
             })
             rec.graph_json = graph.model_dump_json()
+            # Fingerprint the repaired graph. Version stays put: this is a
+            # backfill, not a user edit, so the next save is still a +1.
+            rec.content_hash = canonical_hash({
+                "programme_id": rec.programme_id,
+                "version": rec.version,
+                "graph": graph.content_hash,
+            })
             changed = True
         if issued:
             _register_layer_ids(db, pid, issued)
