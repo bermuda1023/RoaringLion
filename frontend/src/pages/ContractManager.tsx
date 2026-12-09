@@ -6,6 +6,7 @@ import { ContractLayersEditor } from '../components/ContractLayersEditor';
 import { SortableTh } from '../components/SortableTh';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
 import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
+import { ProgrammeRateChange, type RateChangeComparison } from '../components/ProgrammeRateChange';
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import { unlinkedLayersForBind } from '../utils/pricingBind';
@@ -197,6 +198,7 @@ interface ContractDossier {
     upliftSet: any;
     modelRuns: any[];
   };
+  rateChange?: RateChangeComparison | null;
   claimsCount: number;
   recentManifests: {
     manifestId: string;
@@ -1789,6 +1791,8 @@ export function ContractManager({
                   </tbody>
                 </table></div>
               </div>
+
+              {d.contract.priorContractId ? <ProgrammeRateChange comparison={d.rateChange ?? null} /> : null}
             </>
           )}
 

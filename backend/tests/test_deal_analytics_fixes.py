@@ -42,11 +42,12 @@ def _deal(
     region_perils: list[str] | None = None,
     written: float = 1.0,
     signed: float = 1.0,
+    name: str | None = None,
 ) -> ProgrammeDeal:
     return ProgrammeDeal(
         programme_id=pid,
         cedent_name=pid,
-        programme_name=pid,
+        programme_name=name or pid,
         treaty_year=2027,
         renewal_period="J27",
         office="BDA",
@@ -304,6 +305,9 @@ def test_open_retro_cost_is_added_el_times_the_layers_own_rate():
     view = _adjusted(_analytics(subject, [subject, retro], yelt))
     assert len(view.current.covers) == 1
     cover = view.current.covers[0]
+    assert cover.programme_id == "retro"
+    assert cover.programme_name == "retro"
+    assert cover.layer_id == "agg"
     assert cover.cost_per_el == 3.0
     assert cover.added_el_full == 10.0
     assert cover.added_el_line == 10.0
@@ -316,6 +320,41 @@ def test_open_retro_cost_is_added_el_times_the_layers_own_rate():
     assert view.current.layers[0].retro_cost_full == 30.0
     assert view.current.layers[0].accretive_full is True
     assert view.programme_full.expected_profit == 70.0
+
+
+def test_open_retro_names_the_contract_its_layer_link_opens():
+    yelt = _yelt([10.0, 10.0, 10.0, 10.0])
+    subject = _deal(
+        "subject",
+        status=ProgrammeStatus.BOUND,
+        direction=ContractDirection.ASSUMED,
+        graph=_graph([_source(), _occ("lyr", premium=80.0, placed=1.0)], [_edge("src", "lyr")]),
+    )
+    priced, priced_edge = _pricing("px", "feeder", "home", "lyr-home")
+    retro = _deal(
+        "retro",
+        status=ProgrammeStatus.QUOTED,
+        direction=ContractDirection.EXTERNAL_RETRO,
+        structure=StructureType.AGG_XL,
+        name="Walked Retro",
+        graph=_graph(
+            [_source(), _occ("feeder", premium=30.0, placed=1.0), priced],
+            [_edge("src", "feeder"), priced_edge],
+        ),
+    )
+    home = _deal(
+        "home",
+        status=ProgrammeStatus.QUOTED,
+        direction=ContractDirection.ASSUMED,
+        name="Layer Home",
+        graph=_graph([_source(), _agg("lyr-home", premium=30.0, placed=1.0)], [_edge("src", "lyr-home")]),
+    )
+    view = _adjusted(_analytics(subject, [subject, retro, home], yelt))
+    assert len(view.current.covers) == 1
+    cover = view.current.covers[0]
+    assert cover.layer_id == "lyr-home"
+    assert cover.programme_id == "home"
+    assert cover.programme_name == "Layer Home"
 
 
 def test_open_retro_without_a_premium_leaves_the_cost_blank():

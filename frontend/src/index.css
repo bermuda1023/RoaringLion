@@ -570,9 +570,9 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 .table-fit td:nth-child(2) .cell-input { width: 11rem !important; max-width: 14rem; }
 
-/* Layer strip uses the same fit-to-content columns as the deal list.
-   Inputs keep a fixed width so Limit xs att and W / S / Br sit side by side.
-   The wrapper scrolls when the desk is narrower than that row. */
+/* Layer strip keeps limit, premium, and line inputs side by side.
+   Headings stack on two short lines so the words fit the input width.
+   The wrapper scrolls only when the desk is narrower than that row. */
 .layer-terms { overflow-x: auto; max-width: 100%; min-width: 0; }
 .dossier-expand-cell .layer-terms { width: 0; min-width: 100%; }
 .layer-terms:not(.has-custom-widths) > table {
@@ -584,7 +584,7 @@ select { min-width: 0; text-overflow: ellipsis; }
 .layer-terms.has-custom-widths > table { table-layout: fixed; width: 100%; min-width: 0; }
 .layer-terms th, .layer-terms td {
   white-space: nowrap;
-  padding: 3px 4px;
+  padding: 2px 3px;
   font-size: 11px;
   vertical-align: middle;
 }
@@ -598,12 +598,16 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 .layer-terms th {
   overflow: visible;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.15;
   letter-spacing: 0;
   vertical-align: bottom;
 }
-.layer-terms thead th .th-sort { white-space: nowrap; line-height: 1.15; }
+.layer-terms thead th .th-sort {
+  white-space: normal;
+  align-items: flex-end;
+  line-height: 1.15;
+}
 .layer-terms tr.layer-detail td,
 .layer-terms tr.total-row td { overflow: visible; white-space: normal; }
 .layer-terms tr.layer-detail td {
@@ -630,7 +634,7 @@ select { min-width: 0; text-overflow: ellipsis; }
   position: relative;
   cursor: grab;
   user-select: none;
-  padding-right: 7px;
+  padding-right: 5px;
 }
 .layer-terms .layer-col-th.th-drag-over {
   box-shadow: inset 2px 0 0 var(--accent);
@@ -642,9 +646,20 @@ select { min-width: 0; text-overflow: ellipsis; }
   min-width: 0;
 }
 .layer-terms .layer-th-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  overflow: visible;
+  text-overflow: unset;
+  white-space: normal;
+  line-height: 1.15;
+}
+.layer-terms th.num .layer-th-label {
+  align-items: flex-end;
+  text-align: right;
+}
+.layer-terms .layer-th-line {
+  display: block;
 }
 .layer-terms .col-move-controls {
   position: absolute;
@@ -693,9 +708,9 @@ select { min-width: 0; text-overflow: ellipsis; }
    terms line cannot push Limit, premium, and line inputs sideways.
    A resized table uses fixed columns, so the name still follows that width. */
 .layer-terms:not(.has-custom-widths) .layer-name-cell {
-  width: 9rem;
-  min-width: 9rem;
-  max-width: 9rem;
+  width: 8rem;
+  min-width: 8rem;
+  max-width: 8rem;
 }
 .layer-terms .layer-name-input {
   text-overflow: ellipsis;
@@ -703,12 +718,17 @@ select { min-width: 0; text-overflow: ellipsis; }
   white-space: nowrap;
 }
 .layer-terms .cell-input, .layer-terms select.cell-input {
-  width: 4rem !important;
+  width: 3.3rem !important;
   max-width: 100%;
   min-width: 0;
   height: 22px;
   padding: 0 3px;
   font-size: 11px;
+}
+.layer-terms .cell-input.mono {
+  width: 2.6rem !important;
+  min-width: 2.6rem;
+  max-width: 2.6rem;
 }
 .layer-terms input[type='number'] {
   -moz-appearance: textfield;
@@ -719,7 +739,7 @@ select { min-width: 0; text-overflow: ellipsis; }
   -webkit-appearance: none;
   margin: 0;
 }
-.layer-terms select.cell-input { width: 4.4rem !important; }
+.layer-terms select.cell-input { width: 3.4rem !important; }
 .layer-terms .layer-name-input {
   width: 100% !important;
   max-width: 100%;
@@ -728,14 +748,14 @@ select { min-width: 0; text-overflow: ellipsis; }
 .layer-cluster {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   min-width: max-content;
 }
 .layer-cluster > .cell-input {
   flex: 0 0 auto;
-  width: 3.6rem !important;
-  min-width: 3.6rem;
-  max-width: 3.6rem;
+  width: 3.3rem !important;
+  min-width: 3.3rem;
+  max-width: 3.3rem;
 }
 .layer-cluster > span:not(.sep) {
   flex: 0 0 auto;
@@ -790,6 +810,13 @@ select { min-width: 0; text-overflow: ellipsis; }
   color: var(--text-muted);
 }
 .layer-detail-grid b { font-size: 12px; color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.layer-roll-note {
+  margin: 8px 0 0;
+  max-width: 78ch;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
 
 .dense-table { table-layout: fixed; width: 100%; min-width: 0; }
 .table-wrap:has(> .dense-table) { overflow-x: hidden; }
@@ -2346,4 +2373,122 @@ tr.row-selected .row-chevron {
 }
 .card:has(.tab-rail) .table-wrap:not(.share-summary-scroll) td:has(.badge) {
   white-space: nowrap;
+}
+
+/* Upcoming retro purchase: what is bought, and what it costs. */
+.retro-purchase {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+}
+.retro-purchase h3,
+.retro-purchase h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.retro-purchase h4 { margin-top: 4px; }
+.retro-purchase-note,
+.retro-purchase-empty {
+  margin: 4px 0 0;
+  max-width: 68ch;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.retro-purchase-totals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.retro-purchase-totals > div,
+.retro-buy {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.retro-purchase-totals > div { padding: 8px 12px; }
+.retro-purchase-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+a.retro-buy {
+  color: inherit;
+  text-decoration: none;
+}
+a.retro-buy:hover { border-color: var(--accent-soft); }
+a.retro-buy:focus-visible {
+  outline: 2px solid var(--accent-soft);
+  outline-offset: 2px;
+}
+.retro-buy {
+  display: grid;
+  grid-template-columns: minmax(12rem, 1.4fr) repeat(2, minmax(7.5rem, 0.7fr));
+  gap: 2px 16px;
+  align-items: end;
+  padding: 10px 12px;
+}
+.retro-buy-identity { min-width: 0; }
+.retro-buy-name {
+  display: block;
+  color: var(--accent-soft);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.retro-buy-programme {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.retro-buy-label {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+.retro-buy-value {
+  margin-top: 2px;
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.retro-buy-value.is-cover { color: var(--positive); }
+.retro-buy-value.is-short { color: var(--negative); }
+.retro-buy-rate {
+  grid-column: 1 / -1;
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.retro-deal-table { width: 100%; border-collapse: separate; border-spacing: 0; }
+.retro-deal-table th,
+.retro-deal-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+  font-size: 12.5px;
+}
+.retro-deal-table th {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.retro-deal-table td.num,
+.retro-deal-table th.num { text-align: right; white-space: nowrap; }
+.retro-deal-table a { font-weight: 600; }
+@media (max-width: 800px) {
+  .retro-purchase-totals,
+  .retro-buy { grid-template-columns: 1fr 1fr; }
+  .retro-buy-identity { grid-column: 1 / -1; }
 }

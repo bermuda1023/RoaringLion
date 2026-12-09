@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import type { EpPack, HorizonMarginal, MarginalCase, NodeEp } from '../types/dealAnalytics';
+import type { EpPack, HorizonMarginal, MarginalCase, NodeEp, RetroCoverRow } from '../types/dealAnalytics';
 import type { PortfolioEpSlice } from '../types/contracts';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { buildAppPath } from '../utils/urlRouting';
 import { PortfolioCompareEpChart, PortfolioEpChart, type EpDimension, type EpMetricKey, type MatchedEpView } from './PortfolioEpChart';
 
 type RiskView = 'ADJUSTED' | 'UNADJUSTED';
@@ -33,6 +34,198 @@ function accretionWord(coverCount: number, accretive: boolean | null): string {
   if (coverCount === 0) return 'No open retro';
   if (accretive == null) return 'No price';
   return accretive ? 'Accretive' : 'Not accretive';
+}
+
+function amountAt(share: ShareBasis, full: number | null, line: number | null): number | null {
+  return share === 'full' ? full : line;
+}
+
+function layerViewHref(programmeId: string | null | undefined): string | null {
+  const id = programmeId?.trim() ?? '';
+  if (!id) return null;
+  return buildAppPath({ tab: 'cms', programmeId: id, subView: 'layers' });
+}
+
+function purchaseVerdict(coverCount: number, accretive: boolean | null): string {
+  if (coverCount === 0) return 'No open retro';
+  if (accretive == null) return 'No price on the retro';
+  return accretive ? 'Profit covers this cost' : 'Profit is below this cost';
+}
+
+function premiumPerEl(rate: number | null): string {
+  if (rate == null) return 'No premium on this layer, so the cost is blank.';
+  return `$${fmtNum(rate, 2)} of premium for each $1 of expected loss`;
+}
+
+function RetroLayerLink({
+  programmeId,
+  layerId,
+  layerName,
+  testId,
+}: {
+  programmeId: string;
+  layerId: string;
+  layerName: string;
+  testId: string;
+}) {
+  const href = layerViewHref(programmeId);
+  if (!href) return <span>{layerName}</span>;
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener"
+      data-testid={testId}
+      aria-label={`Open ${layerName} in a new window`}
+      title={`Open ${layerName} in a new window`}
+    >
+      {layerName}
+    </a>
+  );
+}
+
+function PurchaseRow({ row, share }: { row: RetroCoverRow; share: ShareBasis }) {
+  const href = layerViewHref(row.programmeId);
+  const programmeName = row.programmeName.trim();
+  const cost = amountAt(share, row.costFull, row.costLine);
+  const added = share === 'full' ? row.addedElFull : row.addedElLine;
+  const body = (
+    <>
+      <div className="retro-buy-identity">
+        <span className="retro-buy-name">{row.layerName}</span>
+        {programmeName ? <span className="retro-buy-programme">{programmeName}</span> : null}
+      </div>
+      <div className="retro-buy-fact">
+        <div className="retro-buy-label">Cost</div>
+        <div className="retro-buy-value">{fmtMoneyM(cost, 2)}</div>
+      </div>
+      <div className="retro-buy-fact">
+        <div className="retro-buy-label">Extra recovery</div>
+        <div className="retro-buy-value">{fmtMoneyM(added, 2)}</div>
+      </div>
+      <p className="retro-buy-rate">{premiumPerEl(row.costPerEl)}</p>
+    </>
+  );
+  if (!href) {
+    return <li className="retro-buy">{body}</li>;
+  }
+  return (
+    <li>
+      <a
+        className="retro-buy"
+        href={href}
+        target="_blank"
+        rel="noopener"
+        data-testid={`retro-cover-link-${row.layerId}`}
+        aria-label={`Open ${row.layerName} on ${programmeName || row.programmeId}`}
+        title={`Open ${programmeName || row.programmeId} in a new window`}
+      >
+        {body}
+      </a>
+    </li>
+  );
+}
+
+function UpcomingRetroPurchase({
+  programmeId,
+  book,
+  share,
+  lineBasisLabel,
+}: {
+  programmeId: string;
+  book: HorizonMarginal;
+  share: ShareBasis;
+  lineBasisLabel: string;
+}) {
+  const basis = share === 'full' ? '100% of each layer' : `the line (${lineBasisLabel})`;
+  const cost = amountAt(share, book.outwardsCostFull, book.outwardsCostLine);
+  const added = share === 'full' ? book.addedElFull : book.addedElLine;
+  const accretive = share === 'full' ? book.accretiveFull : book.accretiveLine;
+  const verdict = purchaseVerdict(book.covers.length, accretive);
+  const tone = book.covers.length === 0 || accretive == null ? '' : accretive ? 'is-cover' : 'is-short';
+
+  return (
+    <section className="retro-purchase" data-testid="deal-retro-purchase" aria-label="Upcoming retro purchase">
+      <div>
+        <h3>Upcoming retro purchase</h3>
+        <p className="retro-purchase-note">
+          Open retro that is not in force yet. Each layer opens that contract&apos;s layers in a new window. Amounts
+          follow the share selected above: {basis}.
+        </p>
+      </div>
+      {book.covers.length === 0 ? (
+        <p className="retro-purchase-empty" data-testid="deal-retro-covers">
+          No open retro layer on this book.
+        </p>
+      ) : (
+        <>
+          <div className="retro-purchase-totals" data-testid="deal-retro-totals">
+            <div>
+              <div className="retro-buy-label">What it costs</div>
+              <div className="retro-buy-value">{fmtMoneyM(cost, 2)}</div>
+            </div>
+            <div>
+              <div className="retro-buy-label">Extra recovery</div>
+              <div className="retro-buy-value">{fmtMoneyM(added, 2)}</div>
+            </div>
+            <div>
+              <div className="retro-buy-label">Against this deal&apos;s profit</div>
+              <div className={`retro-buy-value ${tone}`}>{verdict}</div>
+            </div>
+          </div>
+          <ul className="retro-purchase-list" data-testid="deal-retro-covers">
+            {book.covers.map((row) => (
+              <PurchaseRow key={`${row.programmeId}-${row.layerId}`} row={row} share={share} />
+            ))}
+          </ul>
+        </>
+      )}
+      <div>
+        <h4>This deal against that cost</h4>
+        {book.layers.length === 0 ? (
+          <p className="retro-purchase-empty">No layers roll into the book from this programme.</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="retro-deal-table" data-testid="deal-drag-table">
+              <thead>
+                <tr>
+                  <th>Layer</th>
+                  <th className="num">Expected profit</th>
+                  <th className="num">Extra recovery</th>
+                  <th className="num">Retro cost</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {book.layers.map((row) => {
+                  const profit = share === 'full' ? row.profitFull : row.profitLine;
+                  const layerAdded = share === 'full' ? row.addedElFull : row.addedElLine;
+                  const layerCost = amountAt(share, row.retroCostFull, row.retroCostLine);
+                  const layerAccretive = share === 'full' ? row.accretiveFull : row.accretiveLine;
+                  return (
+                    <tr key={row.layerId}>
+                      <td>
+                        <RetroLayerLink
+                          programmeId={programmeId}
+                          layerId={row.layerId}
+                          layerName={row.layerName}
+                          testId={`deal-layer-link-${row.layerId}`}
+                        />
+                      </td>
+                      <td className="num">{fmtMoneyM(profit, 2)}</td>
+                      <td className="num">{fmtMoneyM(layerAdded, 2)}</td>
+                      <td className="num">{fmtMoneyM(layerCost, 2)}</td>
+                      <td>{purchaseVerdict(book.covers.length, layerAccretive)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </section>
+  );
 }
 
 function caseOf(horizon: HorizonMarginal, netting: Netting, share: ShareBasis): MarginalCase {
@@ -323,79 +516,12 @@ export function DealAnalytics({
             </table>
           </div>
 
-          <div className="deal-section-title">Upcoming retro purchase</div>
-          <p className="deal-note">
-            Open occurrence and aggregate retro, priced at each layer's premium per dollar of expected loss. Accretive
-            means profit is above that cost. No rate leaves the cost blank.
-          </p>
-          <div className="table-wrap">
-            <table className="dense-table" data-testid="deal-retro-covers">
-              <thead>
-                <tr>
-                  <th>Retro layer</th>
-                  <th className="num">Cost per EL</th>
-                  <th className="num">Added EL 100%</th>
-                  <th className="num">Added EL at line</th>
-                  <th className="num">Cost 100%</th>
-                  <th className="num">Cost at line</th>
-                </tr>
-              </thead>
-              <tbody>
-                {shown.book.covers.map((row) => (
-                  <tr key={`${row.programmeName}-${row.layerId}`}>
-                    <td>{row.programmeName} · {row.layerName}</td>
-                    <td className="num">{row.costPerEl == null ? '—' : fmtNum(row.costPerEl, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.addedElFull, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.addedElLine, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.costFull, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.costLine, 2)}</td>
-                  </tr>
-                ))}
-                {shown.book.covers.length === 0 && (
-                  <tr>
-                    <td colSpan={6} style={{ color: 'var(--text-muted)' }}>No open retro layer on this book.</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <div className="table-wrap deal-follow-table">
-            <table className="dense-table" data-testid="deal-drag-table">
-              <thead>
-                <tr>
-                  <th>Layer</th>
-                  <th className="num">Profit 100%</th>
-                  <th className="num">Profit at line</th>
-                  <th className="num">Added EL 100%</th>
-                  <th className="num">Added EL at line</th>
-                  <th className="num">Cost 100%</th>
-                  <th className="num">Cost at line</th>
-                  <th>100%</th>
-                  <th>Line</th>
-                </tr>
-              </thead>
-              <tbody>
-                {shown.book.layers.map((row) => (
-                  <tr key={row.layerId}>
-                    <td>{row.layerName}</td>
-                    <td className="num">{fmtMoneyM(row.profitFull, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.profitLine, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.addedElFull, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.addedElLine, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.retroCostFull, 2)}</td>
-                    <td className="num">{fmtMoneyM(row.retroCostLine, 2)}</td>
-                    <td>{accretionWord(shown.book.covers.length, row.accretiveFull)}</td>
-                    <td>{accretionWord(shown.book.covers.length, row.accretiveLine)}</td>
-                  </tr>
-                ))}
-                {shown.book.layers.length === 0 && (
-                  <tr>
-                    <td colSpan={9} style={{ color: 'var(--text-muted)' }}>No layers roll into the book from this programme.</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+          <UpcomingRetroPurchase
+            programmeId={data.programmeId}
+            book={shown.book}
+            share={share}
+            lineBasisLabel={data.lineBasisLabel}
+          />
           {data.limitations.length > 0 && (
             <ul className="deal-limits">
               {data.limitations.map((line) => (

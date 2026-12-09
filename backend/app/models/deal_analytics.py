@@ -36,6 +36,7 @@ class RetroCoverRow(CamelModel):
 
     layer_id: str
     layer_name: str
+    programme_id: str
     programme_name: str
     cost_per_el: float | None = None
     added_el_full: float

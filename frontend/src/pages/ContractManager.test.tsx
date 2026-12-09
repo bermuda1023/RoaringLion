@@ -4,6 +4,14 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContractManager } from './ContractManager';
 
+vi.mock('echarts', () => ({
+  init: () => ({
+    setOption: vi.fn(),
+    resize: vi.fn(),
+    dispose: vi.fn(),
+  }),
+}));
+
 function fillBlankNewDeal(attachmentLabel = 'Xs ($M)') {
   const cedent = screen.getByRole('combobox', { name: 'Cedent / Counterparty' }) as HTMLInputElement;
   if (!cedent.value) fireEvent.change(cedent, { target: { value: 'Coastal Shield Ins' } });
@@ -153,10 +161,93 @@ describe('ContractManager CMS cleanups', () => {
     const rarcReadonly = screen.getByTestId('programme-rarc-readonly');
     expect(rarcReadonly.textContent).toBe('+6.10%');
     expect(screen.queryByLabelText(/Risk-Adjusted Rate Change \(RARC\) %/i)).toBeNull();
+    expect(screen.queryByTestId('programme-rate-change')).toBeNull();
 
     // Clicking "Edit per layer" switches to the Layers & Lines tab
     fireEvent.click(screen.getByRole('button', { name: /Edit per layer/i }));
     expect(await screen.findByText(/Layer Terms & Lines/i)).toBeTruthy();
+  });
+
+  it('shows the rate change section only when a prior-year programme is linked', async () => {
+    const linkedContract = { ...contractFixture, priorContractId: 'prog-farmers-us-26' };
+    const linkedDossier = {
+      ...dossierFixture,
+      contract: linkedContract,
+      rateChange: {
+        priorProgrammeId: 'prog-farmers-us-26',
+        priorProgrammeName: 'US Wind 2026',
+        priorTreatyYear: 2026,
+        currency: 'USD',
+        views: {
+          ADJUSTED: {
+            view: 'ADJUSTED',
+            priorLayers: [],
+            currentLayers: [],
+            priorCurve: [{ elPct: 10, rolPct: 20 }, { elPct: 30, rolPct: 40 }],
+            powerCurve: [],
+            curveNote: 'Joined last year.',
+            methods: [
+              {
+                methodId: 'curve-interpolation',
+                label: 'Programme curve (EL% vs ROL%)',
+                primary: true,
+                usesExpectedLoss: true,
+                independentOfUplift: false,
+                programmeRateChangePct: 4.5,
+                thisYearPremiumM: 19.3,
+                theoreticalPremiumM: 18.47,
+                premiumGapM: 0.83,
+                note: 'Read on last year.',
+                layers: [],
+              },
+            ],
+          },
+          UNADJUSTED: {
+            view: 'UNADJUSTED',
+            priorLayers: [],
+            currentLayers: [],
+            priorCurve: [{ elPct: 8, rolPct: 18 }, { elPct: 24, rolPct: 36 }],
+            powerCurve: [],
+            curveNote: 'Joined last year.',
+            methods: [
+              {
+                methodId: 'curve-interpolation',
+                label: 'Programme curve (EL% vs ROL%)',
+                primary: true,
+                usesExpectedLoss: true,
+                independentOfUplift: false,
+                programmeRateChangePct: 3.1,
+                thisYearPremiumM: 19.3,
+                theoreticalPremiumM: 18.72,
+                premiumGapM: 0.58,
+                note: 'Read on last year.',
+                layers: [],
+              },
+            ],
+          },
+        },
+      },
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/api/contracts')) return { ok: true, json: async () => [linkedContract] };
+        if (url.includes('/dossier')) return { ok: true, json: async () => linkedDossier };
+        if (url.includes('/layers')) return { ok: true, json: async () => [] };
+        return { ok: true, json: async () => [] };
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
+    expect(await screen.findByTestId('programme-rate-change')).toBeTruthy();
+    expect(screen.getByTestId('rate-change-adjusted-rate').textContent).toBe('+4.50%');
+    expect(screen.getByTestId('rate-change-unadjusted-rate').textContent).toBe('+3.10%');
+    expect(screen.getByTestId('rate-method-curve-interpolation').textContent).toContain('Programme curve (EL% vs ROL%)');
   });
 });
 
