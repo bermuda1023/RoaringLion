@@ -130,6 +130,7 @@ from app.services.contracts import (
     contract_layers,
     contract_to_programme_deal,
 )
+from app.services.rate_change import build_programme_rate_change
 from app.services.node_outputs import resolve_pricing_links
 from app.services.exports import build_portfolio_csv, build_portfolio_tearsheet_html, build_programme_tearsheet_html
 from app.services.fund_ops import CashEntry, EventReserve, FundOpsStore, InvestorSeries, MarketMark, SlipIntakeDraft, check_permission
@@ -1478,7 +1479,7 @@ def create_extended_router(
         prog = contract_to_programme_deal(c)
         yelt = sim_store.get_yelt(prog.sim_set_id)
         pricing_links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
-        dag_eval, _ = evaluate_programme_dag(
+        dag_eval, current_vectors = evaluate_programme_dag(
             prog,
             yelt,
             LineageRegistry(persist=False),
@@ -1486,9 +1487,13 @@ def create_extended_router(
             pricing_links=pricing_links,
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
         )
+        del current_vectors
+        del yelt
         adj_nodes = dag_eval.views.get("ADJUSTED", [])
+        all_contracts = contract_store.list_contracts()
+        current_layers = contract_layers(c, all_contracts=all_contracts)
         enriched_layers = enrich_layers_with_loss_ratio(
-            contract_layers(c, all_contracts=contract_store.list_contracts()),
+            [layer.model_copy() for layer in current_layers],
             adj_nodes,
             c.programme_id,
         )
@@ -1528,14 +1533,42 @@ def create_extended_router(
                 "limit": other.limit,
                 "rol": other.rol,
             }
-            for other in contract_store.list_contracts()
+            for other in all_contracts
             if other.cedent_name == c.cedent_name and other.programme_id != c.programme_id
         ]
+
+        prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
+        prior_views = None
+        prior_layers: list = []
+        if prior_c is not None:
+            prior_prog = contract_to_programme_deal(prior_c)
+            prior_yelt = sim_store.get_yelt(prior_prog.sim_set_id)
+            prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
+            prior_eval, prior_vectors = evaluate_programme_dag(
+                prior_prog,
+                prior_yelt,
+                LineageRegistry(persist=False),
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                pricing_links=prior_links,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=prior_c.programme_id),
+                need_events=False,
+            )
+            prior_views = prior_eval.views
+            prior_layers = contract_layers(prior_c, all_contracts=all_contracts)
+            del prior_vectors
+            del prior_yelt
+        rate_change = build_programme_rate_change(
+            c,
+            prior_c,
+            current_layers,
+            prior_layers,
+            dag_eval.views,
+            prior_views,
+        )
 
         # Linked ExposureEclipse programme (embedded unified exposure catalog)
         from app.exposure.catalog import build_client_exposure_detail
 
-        prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
         edm_ov, linked_job_id = cat_orch.linked_edms.get(c.programme_id, (None, None))
         ee_match = build_client_exposure_detail(
             c,
@@ -1590,6 +1623,7 @@ def create_extended_router(
             },
             "claimsCount": len(claims),
             "recentManifests": manifests,
+            "rateChange": None if rate_change is None else rate_change.model_dump(by_alias=True),
         }
 
     @router.get("/api/contracts/{programme_id}/chain", response_model=list[RenewalChainRow])

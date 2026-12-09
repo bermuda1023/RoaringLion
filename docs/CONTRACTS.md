@@ -142,3 +142,18 @@ The industry catalogue is the `industry_pcs_events` table. It ships empty. A lat
 Manual events are saved on the programme (`as_if_burn_events`). On a renewal, last year's raw ground-up is matched to this year's event by PCS id when both sides have one, otherwise by normalized event name and event year. `hasPriorYearBurn` is false when the prior programme has no saved burn, and the workbench hides the last-year column.
 
 Sending `events` replaces that programme's saved burn. Omitting `events` keeps the benchmark or `customOwnHistory` path and does not change the saved burn.
+
+## 10. Programme rate change (display only)
+
+`GET /api/contracts/{programmeId}/dossier` includes `rateChange`. It is `null` when the programme has no `priorContractId`, and the workbench hides the section. When a prior programme is linked, `rateChange` compares this year with that programme. It does not write RARC, premium, brokerage, or loss, and it does not change the solver.
+
+`views.ADJUSTED` uses expected loss after the programme's house uplift. `views.UNADJUSTED` uses expected loss before it. Premium, ROL, and limit are the stored layer terms in both views. EL% is modelled expected loss at 100% divided by the layer limit. A layer with no modelled loss is omitted from any method that needs EL. No loss is filled in.
+
+Each view lists four methods:
+
+- `curve-interpolation` — programme curve. Last year's layers are joined in EL% and ROL%. This year's EL% is read on that curve. The premium at that ROL is what last year would have charged. Rate change is this year's premium divided by that premium, minus one. An EL% past either end of a curve with two or more points is shown and left out of the programme rate. One prior point holds that point's ROL and says so.
+- `power-curve` — a straight line in log EL% and log ROL% through last year's positive points, when two distinct points exist.
+- `matched-el` — this year's ROL divided by the ROL of the prior layer with the closest EL%, minus one. The EL gap is on the row.
+- `same-attachment` — premium on line where the attachment matches. Expected loss is not used, so both views match.
+
+The programme figure is the sum of included premiums divided by the sum of the theoretical premiums, minus one. Amounts are 100% deposit premium.
