@@ -101,14 +101,23 @@ describe('ContractLayersEditor', () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText('Limit xs att')).toBeTruthy();
-    expect(screen.getByText('Prem / ROL')).toBeTruthy();
-    expect(screen.getByText('W / S / Br')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Limit xs attachment' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Premium / ROL' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Written / Signed / Brokerage' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Rate change' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Loss ratio' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Our share' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'EL / adequacy' })).toBeTruthy();
+    expect(screen.queryByText('Limit xs att')).toBeNull();
+    expect(screen.queryByText('Prem / ROL')).toBeNull();
+    expect(screen.queryByText('W / S / Br')).toBeNull();
     expect(screen.queryByText('A / W / S / Br')).toBeNull();
-    expect(screen.getByText('RARC %')).toBeTruthy();
-    expect(screen.getByText('Loss Ratio')).toBeTruthy();
+    expect(screen.queryByText('RARC %')).toBeNull();
     expect(screen.queryByText(/Technical ROL/i)).toBeNull();
     expect(screen.queryByText(/Authorised/i)).toBeNull();
+    expect(screen.queryByText(/line-size-weighted/i)).toBeNull();
+    expect(screen.queryByText(/limit-weighted/i)).toBeNull();
+    expect(screen.getByText(/Written and signed lines give more weight to bigger limits/)).toBeTruthy();
 
     // Loss ratio values are shown read-only: layer1 = 19.0%, layer2 = 10.0%, total = 1.25 / 7.75 = 16.1%
     expect(screen.getByText('19.0%')).toBeTruthy();
@@ -150,7 +159,7 @@ describe('ContractLayersEditor', () => {
       </QueryClientProvider>,
     );
 
-    const rarcInput = await screen.findByLabelText('RARC for 1st Cat XL');
+    const rarcInput = await screen.findByLabelText('Rate change for 1st Cat XL');
     // Change layer1 RARC from 10 to 16 -> weighted average = (25*16 + 25*4) / 50 = +10.0%
     fireEvent.change(rarcInput, { target: { value: '16' } });
     expect(screen.getByText('+10.0%')).toBeTruthy();
