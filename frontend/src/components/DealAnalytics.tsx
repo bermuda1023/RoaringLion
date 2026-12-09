@@ -94,7 +94,7 @@ export function DealAnalytics({
   });
 
   const shown = useMemo(() => {
-    if (!data) return null;
+    if (!data?.views) return null;
     const active = data.views[view] ?? data.views.ADJUSTED;
     const otherKey = view === 'ADJUSTED' ? 'UNADJUSTED' : 'ADJUSTED';
     const other = data.views[otherKey];

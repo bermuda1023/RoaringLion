@@ -185,6 +185,28 @@ class PortfolioBranchRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
+class BusinessPlanRecord(Base):
+    """Saved forward-looking pro-forma Business Plan (snapshot + renewal roll-forward + market/deal/layer overrides).
+
+    Never mutates live CMS contracts. Evaluated through the Rust kernel and selectable in Compare & Optimizer.
+    """
+
+    __tablename__ = "business_plans"
+
+    plan_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    name: Mapped[str] = mapped_column(String(180))
+    description: Mapped[str] = mapped_column(Text, default="")
+    snapshot_date: Mapped[str] = mapped_column(String(30), index=True)
+    target_date: Mapped[str] = mapped_column(String(30), index=True)
+    view: Mapped[str] = mapped_column(String(20), default="ADJUSTED")
+    baseline_capital_m: Mapped[float] = mapped_column(Float, default=450.0)
+    target_capital_m: Mapped[float] = mapped_column(Float, default=450.0)
+    spec_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
 class OptimizerSavedRunRecord(Base):
     """One solved frontier point kept for later comparison.
 
@@ -314,3 +336,107 @@ class WatchedIngestionRecord(Base):
     external_key: Mapped[str] = mapped_column(String(400), unique=True, index=True)
     draft_id: Mapped[str] = mapped_column(String(80), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class DeskPreferenceRecord(Base):
+    """Server-persisted desk & workbench preferences (replaces browser localStorage/sessionStorage)."""
+
+    __tablename__ = "desk_preferences"
+
+    pref_key: Mapped[str] = mapped_column(String(120), primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class CatModelRunRecord(Base):
+    """Persisted Cat Model API job history and programme-to-EDM links."""
+
+    __tablename__ = "cat_model_runs"
+
+    job_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    vendor: Mapped[str] = mapped_column(String(30), index=True)
+    model_version: Mapped[str] = mapped_column(String(40), default="v23")
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    edm_database_name: Mapped[str] = mapped_column(String(160))
+    status: Mapped[str] = mapped_column(String(30), default="completed")
+    mode: Mapped[str] = mapped_column(String(20), default="mock")
+    sim_set_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    manifest_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    exposure_eclipse_programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    linked_total_tiv_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
+
+
+class ExposureSyncEventRecord(Base):
+    """Persisted Exposure Eclipse bound-deal synchronization log."""
+
+    __tablename__ = "exposure_sync_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    exposure_eclipse_programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(30))
+    signed_line: Mapped[float] = mapped_column(Float, default=0.0)
+    limit_m: Mapped[float] = mapped_column(Float, default=0.0)
+    rol: Mapped[float] = mapped_column(Float, default=0.0)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
+    mode: Mapped[str] = mapped_column(String(30), default="embedded")
+
+
+class FundInvestorRecord(Base):
+    """Persisted Fund Operations investor series & NAV."""
+
+    __tablename__ = "fund_investors"
+
+    series_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    investor_name: Mapped[str] = mapped_column(String(180))
+    share_class: Mapped[str] = mapped_column(String(40))
+    amf_pct: Mapped[float] = mapped_column(Float, default=0.015)
+    perf_fee_pct: Mapped[float] = mapped_column(Float, default=0.15)
+    nav_m: Mapped[float] = mapped_column(Float, default=0.0)
+    trapped_side_pocket_m: Mapped[float] = mapped_column(Float, default=0.0)
+    dealing_date: Mapped[str] = mapped_column(String(30), default="2027-01-01")
+
+
+class FundEventReserveRecord(Base):
+    """Persisted Fund Operations event reserves & trapped collateral."""
+
+    __tablename__ = "fund_event_reserves"
+
+    reserve_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    event_name: Mapped[str] = mapped_column(String(180))
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    case_reserve_m: Mapped[float] = mapped_column(Float, default=0.0)
+    ibnr_m: Mapped[float] = mapped_column(Float, default=0.0)
+    total_reserve_m: Mapped[float] = mapped_column(Float, default=0.0)
+    trapped_collateral_m: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class FundCashEntryRecord(Base):
+    """Persisted Fund Operations cash sub-ledger entries."""
+
+    __tablename__ = "fund_cash_entries"
+
+    entry_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    entry_type: Mapped[str] = mapped_column(String(40), index=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    counterparty: Mapped[str] = mapped_column(String(160))
+    amount_m: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    due_date: Mapped[str] = mapped_column(String(30))
+    status: Mapped[str] = mapped_column(String(30), default="SCHEDULED")
+
+
+class MarketMarkRecord(Base):
+    """Persisted secondary market marks for ILW & Cat Bond instruments."""
+
+    __tablename__ = "market_marks"
+
+    instrument_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    name: Mapped[str] = mapped_column(String(180))
+    instrument_type: Mapped[str] = mapped_column(String(30), index=True)
+    region_peril: Mapped[str] = mapped_column(String(40))
+    indicative_spread_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    mark_price: Mapped[float] = mapped_column(Float, default=100.0)
+    as_of_date: Mapped[str] = mapped_column(String(30))

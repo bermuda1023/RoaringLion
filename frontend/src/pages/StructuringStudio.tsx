@@ -14,6 +14,7 @@ import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
 import { DealAnalytics } from '../components/DealAnalytics';
 import { SortableTh } from '../components/SortableTh';
+import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
 import { UpliftTable } from '../components/UpliftTable';
@@ -81,10 +82,12 @@ function nodeStyle(nodeType: string, selected: boolean): React.CSSProperties {
 
 export function StructuringStudio({
   selectedProg,
+  allProgrammes,
   onSelectProgramme,
   onOpenExposure,
 }: {
   selectedProg: ProgrammeDeal;
+  allProgrammes?: readonly ProgrammeDeal[];
   onSelectProgramme: (id: string) => void;
   onOpenExposure?: (id: string) => void;
 }) {
@@ -532,6 +535,9 @@ export function StructuringStudio({
             {dirty && <span style={{ color: 'var(--warning)', marginLeft: 4 }}>Unsaved changes</span>}
           </span>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {allProgrammes && allProgrammes.length > 1 && (
+              <ProgrammeSearchChooser compact programmes={allProgrammes} onSelect={onSelectProgramme} />
+            )}
             <RelatedProgrammeSelect
               programmeId={selectedProg.programmeId}
               current={{

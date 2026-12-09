@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { type EpDimension, type EpMetricKey, PortfolioEpChart } from '../components/PortfolioEpChart';
 import { PortfolioTimelineCompare } from '../components/PortfolioTimelineCompare';
@@ -38,6 +38,8 @@ export function PortfolioReturnsView({
   totalCapital,
   onChangeCapital,
   initialSubTab = 'live',
+  subTab: controlledSubTab,
+  onChangeSubTab,
   refreshKey,
 }: {
   data: PortfolioHedgeComparisonResponse;
@@ -46,9 +48,24 @@ export function PortfolioReturnsView({
   totalCapital: number;
   onChangeCapital: (cap: number) => void;
   initialSubTab?: PortfolioSubTab;
+  subTab?: PortfolioSubTab;
+  onChangeSubTab?: (next: PortfolioSubTab) => void;
   refreshKey?: number | string;
 }) {
-  const [subTab, setSubTab] = useState<PortfolioSubTab>(initialSubTab);
+  const [subTab, setSubTabState] = useState<PortfolioSubTab>(controlledSubTab ?? initialSubTab);
+  const subTabRef = useRef(subTab);
+  subTabRef.current = subTab;
+  useEffect(() => {
+    if (controlledSubTab !== undefined && controlledSubTab !== subTabRef.current) {
+      subTabRef.current = controlledSubTab;
+      setSubTabState(controlledSubTab);
+    }
+  }, [controlledSubTab]);
+  const setSubTab = (next: PortfolioSubTab) => {
+    subTabRef.current = next;
+    setSubTabState(next);
+    onChangeSubTab?.(next);
+  };
   const [mode, setMode] = useState<HedgeDisplayMode>('compare');
   const [epDim, setEpDim] = useState<EpDimension>('TOTAL');
   const [epMetric, setEpMetric] = useState<EpMetricKey>('aep');
@@ -953,12 +970,16 @@ export function PortfolioReturns({
   onChangeView,
   totalCapital,
   onChangeCapital,
+  subTab,
+  onChangeSubTab,
   refreshKey,
 }: {
   portfolioView: ViewOfRisk;
   onChangeView: (v: ViewOfRisk) => void;
   totalCapital: number;
   onChangeCapital: (cap: number) => void;
+  subTab?: PortfolioSubTab;
+  onChangeSubTab?: (next: PortfolioSubTab) => void;
   refreshKey?: number | string;
 }) {
   const compQ = useQuery({
@@ -984,6 +1005,8 @@ export function PortfolioReturns({
       onChangeView={onChangeView}
       totalCapital={totalCapital}
       onChangeCapital={onChangeCapital}
+      subTab={subTab}
+      onChangeSubTab={onChangeSubTab}
       refreshKey={refreshKey}
     />
   );

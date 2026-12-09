@@ -14,6 +14,7 @@ import {
   CENTER_MIN,
   LEFT_PANE,
   RIGHT_PANE,
+  fetchPaneWidths,
   nextPaneWidth,
   readPaneWidths,
   writePaneWidths,
@@ -45,6 +46,7 @@ import { LiveStormPanel, type LiveStormsListResponse } from '../components/LiveS
 import { ProgrammeBreadcrumb, type WorkflowTab } from '../components/ProgrammeBreadcrumb';
 import {
   customCountyLoss,
+  fetchSshws,
   loadSshws,
   pcsCountyLoss,
   saveSshws,
@@ -718,6 +720,8 @@ export function ExposureEclipseWorkbench({
   selectedProgId,
   onSelectProgramme,
   initialSubView = 'deal',
+  subView: controlledSubView,
+  onChangeSubView,
   embedded = false,
   onNavigateTab,
   onOpenStructure,
@@ -727,6 +731,8 @@ export function ExposureEclipseWorkbench({
   selectedProgId: string;
   onSelectProgramme: (id: string) => void;
   initialSubView?: 'deal' | 'portfolio';
+  subView?: 'deal' | 'portfolio';
+  onChangeSubView?: (next: 'deal' | 'portfolio') => void;
   embedded?: boolean;
   onNavigateTab?: (tab: WorkflowTab) => void;
   onOpenStructure?: (programmeId: string) => void;
@@ -735,13 +741,35 @@ export function ExposureEclipseWorkbench({
   const qc = useQueryClient();
 
   // Shell & panel layout state
-  const [subView, setSubView] = useState<'deal' | 'portfolio'>(initialSubView);
+  const [subView, setSubViewState] = useState<'deal' | 'portfolio'>(controlledSubView ?? initialSubView);
+  const subViewRef = useRef(subView);
+  subViewRef.current = subView;
+  useEffect(() => {
+    if (controlledSubView !== undefined && controlledSubView !== subViewRef.current) {
+      subViewRef.current = controlledSubView;
+      setSubViewState(controlledSubView);
+    }
+  }, [controlledSubView]);
+  const setSubView = (next: 'deal' | 'portfolio') => {
+    subViewRef.current = next;
+    setSubViewState(next);
+    onChangeSubView?.(next);
+  };
   const [industryActive, setIndustryActive] = useState(false);
   const [industrySegment, setIndustrySegment] = useState<'BUNDLED' | 'RESIDENTIAL' | 'COMMERCIAL' | 'AUTO'>('BUNDLED');
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [paneWidths, setPaneWidths] = useState<PaneWidths>(readPaneWidths);
+  useEffect(() => {
+    let active = true;
+    void fetchPaneWidths().then((saved) => {
+      if (active) setPaneWidths(saved);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const resizePane = (side: 'left' | 'right', dx: number) => {
     setPaneWidths((prev) => {
       const measured = bodyRef.current?.clientWidth ?? 0;
@@ -805,6 +833,15 @@ export function ExposureEclipseWorkbench({
   const [reconEnabled, setReconEnabled] = useState(false);
   const [damageModel, setDamageModel] = useState<DamageModel>('custom');
   const [sshws, setSshwsState] = useState<SshwsAssumptions>(() => loadSshws());
+  useEffect(() => {
+    let active = true;
+    void fetchSshws().then((saved) => {
+      if (active) setSshwsState(saved);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const setSshws = (next: SshwsAssumptions) => {
     setSshwsState(next);
     saveSshws(next);

@@ -304,6 +304,8 @@ export interface PortfolioSliceSpec {
   inceptionTo?: string | null;
   regionPerils?: string[] | null;
   programmeIds?: string[] | null;
+  businessPlanId?: string | null;
+  businessPlanSide?: 'PROFORMA' | 'SNAPSHOT' | null;
 }
 
 export interface PortfolioCompareRequest {
@@ -411,6 +413,13 @@ export interface PortfolioCompareOptionsResponse {
   renewalPeriods: string[];
   regionPerils: string[];
   presets: PortfolioComparePreset[];
+  businessPlans?: {
+    planId: string;
+    name: string;
+    snapshotDate: string;
+    targetDate: string;
+    targetCapitalM: number;
+  }[];
   contracts: PortfolioCompareContractMeta[];
 }
 

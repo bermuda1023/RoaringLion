@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 from pydantic import Field
 
+from app.db.database import get_session
+from app.db.models import CatModelRunRecord, ContractRecord
 from app.engine.sim_generator import generate_synthetic_sim_set
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep
@@ -102,9 +104,41 @@ class CatModelOrchestrator:
             "KCC": MockVendorAdapter("KCC", 303),
             "OASIS": MockVendorAdapter("OASIS", 404),
         }
-        self.jobs: list[ModelRunJob] = []
-        # programme_id -> (edm_database_name, job_id) from completed cat-model runs
-        self.linked_edms: dict[str, tuple[str, str]] = {}
+
+    def _row_to_job(self, rec: CatModelRunRecord) -> ModelRunJob:
+        return ModelRunJob(
+            job_id=rec.job_id,
+            vendor=rec.vendor,
+            model_version=rec.model_version,
+            programme_id=rec.programme_id,
+            edm_database_name=rec.edm_database_name,
+            status=rec.status,
+            mode=rec.mode,
+            sim_set_id=rec.sim_set_id,
+            manifest_id=rec.manifest_id,
+            exposure_eclipse_programme_id=rec.exposure_eclipse_programme_id,
+            linked_total_tiv_m=rec.linked_total_tiv_m,
+            created_at=rec.created_at,
+        )
+
+    @property
+    def jobs(self) -> list[ModelRunJob]:
+        return self.list_jobs()
+
+    @property
+    def linked_edms(self) -> dict[str, tuple[str, str]]:
+        """programme_id -> (edm_database_name, job_id) from persisted cat-model runs (latest wins)."""
+        with get_session() as db:
+            rows = (
+                db.query(CatModelRunRecord)
+                .order_by(CatModelRunRecord.created_at.desc())
+                .all()
+            )
+            out: dict[str, tuple[str, str]] = {}
+            for rec in rows:
+                if rec.programme_id and rec.programme_id not in out and rec.edm_database_name:
+                    out[rec.programme_id] = (rec.edm_database_name, rec.job_id)
+            return out
 
     def submit_run(
         self,
@@ -123,8 +157,6 @@ class CatModelOrchestrator:
         if contract_store is not None:
             contract = contract_store.get_contract(req.programme_id)
             if contract is not None:
-                from app.db.database import get_session
-                from app.db.models import ContractRecord
                 from app.exposure.catalog import build_client_exposure_detail, canonical_ee_programme_id
 
                 ee_id = contract.exposure_eclipse_programme_id or canonical_ee_programme_id(contract.programme_id)
@@ -134,7 +166,6 @@ class CatModelOrchestrator:
                         if rec is not None:
                             rec.exposure_eclipse_programme_id = ee_id
                             db.commit()
-                self.linked_edms[contract.programme_id] = (req.edm_database_name, job.job_id)
                 detail = build_client_exposure_detail(
                     contract,
                     linked_edm_override=req.edm_database_name,
@@ -143,8 +174,31 @@ class CatModelOrchestrator:
                 job.exposure_eclipse_programme_id = ee_id
                 job.linked_total_tiv_m = detail.total_tiv_m
 
-        self.jobs.insert(0, job)
+        with get_session() as db:
+            db.add(
+                CatModelRunRecord(
+                    job_id=job.job_id,
+                    vendor=job.vendor,
+                    model_version=job.model_version,
+                    programme_id=job.programme_id,
+                    edm_database_name=job.edm_database_name,
+                    status=job.status,
+                    mode=job.mode,
+                    sim_set_id=job.sim_set_id,
+                    manifest_id=job.manifest_id,
+                    exposure_eclipse_programme_id=job.exposure_eclipse_programme_id,
+                    linked_total_tiv_m=job.linked_total_tiv_m,
+                    created_at=job.created_at,
+                )
+            )
+            db.commit()
         return job
 
     def list_jobs(self) -> list[ModelRunJob]:
-        return self.jobs
+        with get_session() as db:
+            rows = (
+                db.query(CatModelRunRecord)
+                .order_by(CatModelRunRecord.created_at.desc())
+                .all()
+            )
+            return [self._row_to_job(r) for r in rows]

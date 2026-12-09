@@ -117,7 +117,9 @@ export interface LayerColumnPrefs {
   widths: Partial<Record<LayerColumnId, number>>;
 }
 
-export const LAYER_COLUMNS_STORAGE_KEY = 'rl.cms.layerColumns.v1';
+import { clearPreference, fetchPreference, persistPreference } from '../api/preferences';
+
+export const LAYER_COLUMNS_STORAGE_KEY = 'cms-layer-columns';
 
 export function defaultLayerColumnPrefs(): LayerColumnPrefs {
   return { order: [...DEFAULT_LAYER_COLUMN_ORDER], widths: {} };
@@ -162,29 +164,21 @@ export function sanitizeLayerColumnPrefs(raw: unknown): LayerColumnPrefs {
 }
 
 export function loadLayerColumnPrefs(): LayerColumnPrefs {
-  try {
-    const raw = window.localStorage.getItem(LAYER_COLUMNS_STORAGE_KEY);
-    if (!raw) return defaultLayerColumnPrefs();
-    return sanitizeLayerColumnPrefs(JSON.parse(raw));
-  } catch {
-    return defaultLayerColumnPrefs();
-  }
+  return defaultLayerColumnPrefs();
+}
+
+export async function fetchLayerColumnPrefs(): Promise<LayerColumnPrefs> {
+  const saved = await fetchPreference<unknown>(LAYER_COLUMNS_STORAGE_KEY);
+  if (!saved) return defaultLayerColumnPrefs();
+  return sanitizeLayerColumnPrefs(saved);
 }
 
 export function saveLayerColumnPrefs(prefs: LayerColumnPrefs): void {
-  try {
-    window.localStorage.setItem(LAYER_COLUMNS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
+  void persistPreference(LAYER_COLUMNS_STORAGE_KEY, prefs);
 }
 
 export function resetLayerColumnPrefs(): LayerColumnPrefs {
-  try {
-    window.localStorage.removeItem(LAYER_COLUMNS_STORAGE_KEY);
-  } catch {
-    // Ignore
-  }
+  void clearPreference(LAYER_COLUMNS_STORAGE_KEY);
   return defaultLayerColumnPrefs();
 }
 

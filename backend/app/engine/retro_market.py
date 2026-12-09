@@ -15,9 +15,15 @@ from typing import Any
 
 import numpy as np
 
+try:
+    import roaring_lion_engine as rle
+except Exception:
+    rle = None  # type: ignore[assignment]
+
+from app.engine.ilw import evaluate_ilw_trial_payouts
 from app.engine.pricing_link import deployed_capital_m
 from app.engine.sim_generator import YeltTable
-from app.models.enums import is_hedge_direction
+from app.models.enums import IlwTriggerType, is_hedge_direction
 
 # Quoted covers sit on a $5m grid. The limit is not a variable inside the linear programme:
 # each width is priced on its own expected recovery, so its loss on line, and the rate read
@@ -427,12 +433,42 @@ def _priced_candidates(
                 att_r = round(float(attachment), 1)
                 for limit in RETRO_LIMITS_M:
                     menu.append((structure, att_r, float(limit)))
-    for structure, attachment, limit in menu:
-        if wanted is not None and (structure, round(attachment, 4), round(limit, 4)) not in wanted:
-            continue
+    filtered_menu = [
+        (structure, attachment, limit)
+        for structure, attachment, limit in menu
+        if wanted is None or (structure, round(attachment, 4), round(limit, 4)) in wanted
+    ]
+
+    # Parallel Rust Rayon batch evaluation for all Cat XL occurrence covers
+    occ_recoveries: dict[tuple[float, float], np.ndarray] = {}
+    if split is not None and rle is not None and hasattr(rle, "eval_retro_cat_xl_batch"):
+        trials, event_subject = split
+        occ_specs_keys: list[tuple[float, float]] = []
+        occ_specs_args: list[tuple[float, float, float]] = []
+        seen_occ: set[tuple[float, float]] = set()
+        for structure, attachment, limit in filtered_menu:
+            if structure == "OCCURRENCE":
+                k = (round(float(attachment), 4), round(float(limit), 4))
+                if k not in seen_occ:
+                    seen_occ.add(k)
+                    occ_specs_keys.append(k)
+                    annual_cap = float(limit) * (1.0 + max(0.0, float(reinstatements)))
+                    occ_specs_args.append((float(attachment), float(limit), annual_cap))
+        if occ_specs_args:
+            t_u32 = np.ascontiguousarray(trials + 1, dtype=np.uint32)
+            ev_f64 = np.ascontiguousarray(event_subject, dtype=np.float64)
+            batch_out = rle.eval_retro_cat_xl_batch(t_u32, ev_f64, n, occ_specs_args)
+            for k, arr in zip(occ_specs_keys, batch_out):
+                occ_recoveries[k] = np.asarray(arr, dtype=np.float64)
+
+    for structure, attachment, limit in filtered_menu:
         if structure == "OCCURRENCE" and split is not None:
-            trials, event_subject = split
-            recovery = occurrence_year_recovery(trials, event_subject, attachment, limit, n, reinstatements)
+            k = (round(float(attachment), 4), round(float(limit), 4))
+            if k in occ_recoveries:
+                recovery = occ_recoveries[k]
+            else:
+                trials, event_subject = split
+                recovery = occurrence_year_recovery(trials, event_subject, attachment, limit, n, reinstatements)
         elif structure == "OCCURRENCE":
             recovery = aggregate_recovery(subject, attachment, limit)
         else:
@@ -801,6 +837,243 @@ def build_hedge_package(
     }
 
 
+def build_quota_share_retro_item(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    weights: np.ndarray,
+    req: Any,
+) -> dict[str, Any] | None:
+    """Whole-account Quota Share / Sidecar cession co-optimized linearly with inwards lines.
+
+    At 100% cession (bounded by `retro_qs_max_cession_pct / 100`), recovers 100% of assumed
+    losses in exchange for ceding (1 - ceding_commission) of assumed gross premium.
+    """
+    max_cess = float(getattr(req, "retro_qs_max_cession_pct", 25.0) or 0.0) / 100.0
+    if max_cess <= 1e-6:
+        return None
+    comm = float(getattr(req, "retro_qs_ceding_commission_pct", 25.0) or 0.0) / 100.0
+    assumed_idxs = [i for i, it in enumerate(items) if not it.get("retro_market") and not is_hedge_direction(it.get("direction"))]
+    if not assumed_idxs:
+        return None
+
+    subject = gross_assumed_annual(items, mat, weights)
+    if subject.size == 0 or float(np.max(subject)) <= 1e-6:
+        return None
+    gross_prem = sum(float(weights[i]) * float(items[i].get("prem_1x") or 0.0) for i in assumed_idxs)
+    gross_lim = sum(float(weights[i]) * float(items[i].get("limit_1x") or 0.0) for i in assumed_idxs)
+    if gross_prem <= 1e-6:
+        return None
+
+    ceded_prem_1x = gross_prem * (1.0 - comm)
+    el_1x = float(np.mean(subject))
+    profit_1x = el_1x - ceded_prem_1x
+    cap_1x = deployed_capital_m(gross_lim, ceded_prem_1x, is_hedge=True)
+    rol_pct = (ceded_prem_1x / gross_lim * 100.0) if gross_lim > 1e-9 else 0.0
+    sa_roc = (profit_1x / cap_1x * 100.0) if cap_1x > 1e-9 else 0.0
+
+    return {
+        "layer_key": "retro-mkt::QUOTA_SHARE::whole-account",
+        "programme_id": "retro-mkt-qs",
+        "layer_id": "qs-whole-account",
+        "cedent_name": "Retro Sidecar / QS",
+        "programme_name": f"Whole-Account Quota Share ({comm * 100:.0f}% comm)",
+        "layer_name": f"Quota Share (up to {max_cess * 100:.0f}% · {comm * 100:.0f}% comm)",
+        "direction": "EXTERNAL_RETRO",
+        "status": "QUOTED",
+        "current_share": 0.0,
+        "limit_1x": 0.0,
+        "contract_limit_1x": round(gross_lim, 4),
+        "cover_limit_m": round(gross_lim, 4),
+        "prem_1x": round(ceded_prem_1x, 6),
+        "net_income_1x": round(-ceded_prem_1x, 6),
+        "capital_1x": round(cap_1x, 6),
+        "el_1x": round(el_1x, 6),
+        "profit_1x": round(profit_1x, 6),
+        "rol_pct": round(rol_pct, 4),
+        "adequacy_multiple": None,
+        "standalone_roc_pct": round(sa_roc, 4),
+        "layer_structure": "PROPORTIONAL",
+        "retro_structure": "PROPORTIONAL",
+        "retro_market": True,
+        "retro_quota_share": True,
+        "retro_max_share": max_cess,
+        "attachment_m": 0.0,
+        "attachment_1x_m": 0.0,
+        "region_perils": ["ALL"],
+        "recovery": subject,
+    }
+
+
+_MULTI_PERIL_ILW_MENU: tuple[tuple[str, str, float, float, float], ...] = (
+    ("US-FL-WS", "FL Wind $40B Binary ILW", 40.0, 25.0, 0.20),
+    ("US-TX-WS", "TX/Gulf Wind $35B Binary ILW", 35.0, 25.0, 0.18),
+    ("US-CA-EQ", "CA Quake $30B Binary ILW", 30.0, 25.0, 0.14),
+    ("EU-DE-WS", "EU Wind $25B Binary ILW", 25.0, 20.0, 0.12),
+    ("JP-EQ", "Japan Quake $30B Binary ILW", 30.0, 20.0, 0.13),
+)
+
+
+def build_multi_peril_ilw_items(ind_yelt: YeltTable | None) -> list[dict[str, Any]]:
+    """Multi-peril industry-index ILW candidates (100% exact linear variables on the 100k YELT)."""
+    if ind_yelt is None or ind_yelt.num_trials == 0:
+        return []
+    out: list[dict[str, Any]] = []
+    for rp_key, label, trigger_bn, limit_m, rol in _MULTI_PERIL_ILW_MENU:
+        payout = evaluate_ilw_trial_payouts(
+            ind_yelt=ind_yelt,
+            region_perils=[rp_key],
+            trigger_type=IlwTriggerType.BINARY,
+            trigger_bn=trigger_bn,
+            exhaustion_bn=None,
+            limit_m=limit_m,
+        )
+        el_1x = float(np.mean(payout))
+        if el_1x <= 1e-6:
+            continue
+        prem_1x = limit_m * rol
+        profit_1x = el_1x - prem_1x
+        cap_1x = deployed_capital_m(limit_m, prem_1x, is_hedge=True)
+        sa_roc = (profit_1x / cap_1x * 100.0) if cap_1x > 1e-9 else 0.0
+        out.append(
+            {
+                "layer_key": f"retro-mkt::ILW::{rp_key}::{int(trigger_bn)}B",
+                "programme_id": f"retro-mkt-ilw-{rp_key.lower()}",
+                "layer_id": f"ilw-{rp_key.lower()}-{int(trigger_bn)}b",
+                "cedent_name": "Industry Index ILW",
+                "programme_name": label,
+                "layer_name": f"{label} (${limit_m:.0f}M @ {rol * 100:.0f}% ROL)",
+                "direction": "EXTERNAL_RETRO",
+                "status": "QUOTED",
+                "current_share": 0.0,
+                "limit_1x": 0.0,
+                "contract_limit_1x": limit_m,
+                "cover_limit_m": limit_m,
+                "prem_1x": round(prem_1x, 6),
+                "net_income_1x": round(-prem_1x, 6),
+                "capital_1x": round(cap_1x, 6),
+                "el_1x": round(el_1x, 6),
+                "profit_1x": round(profit_1x, 6),
+                "rol_pct": round(rol * 100.0, 4),
+                "adequacy_multiple": None,
+                "standalone_roc_pct": round(sa_roc, 4),
+                "layer_structure": "ILW",
+                "retro_structure": "ILW",
+                "retro_market": True,
+                "retro_ilw": True,
+                "attachment_m": trigger_bn,
+                "attachment_1x_m": trigger_bn,
+                "region_perils": [rp_key],
+                "recovery": payout,
+            }
+        )
+    return out
+
+
+_PERIL_CARVE_BUCKETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("US-WS", "US Wind UNL Retro", ("US-FL-WS", "US-TX-WS", "US-SE-WS", "US-NE-WS", "US-GC-WS", "US-WS")),
+    ("US-EQ", "US Quake UNL Retro", ("US-CA-EQ", "US-PNW-EQ", "US-NM-EQ", "US-EQ")),
+    ("EU-WS", "EU Wind UNL Retro", ("EU-DE-WS", "EU-UK-WS", "EU-FR-WS", "EU-WS")),
+    ("JP-CAT", "Japan Cat UNL Retro", ("JP-EQ", "JP-TY-WS", "JP-WS")),
+)
+
+
+def _layer_matches_peril_bucket(region_perils: list[str] | None, prefixes: tuple[str, ...]) -> bool:
+    if not region_perils:
+        return False
+    for rp in region_perils:
+        up = str(rp).upper()
+        for pref in prefixes:
+            if up == pref or up.startswith(pref):
+                return True
+    return False
+
+
+def _peril_bucket_subject(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    weights: np.ndarray,
+    prefixes: tuple[str, ...],
+) -> np.ndarray:
+    acc = np.zeros(mat.shape[1], dtype=np.float64)
+    for i, it in enumerate(items):
+        if it.get("retro_market") or is_hedge_direction(it.get("direction")):
+            continue
+        if _layer_matches_peril_bucket(it.get("region_perils"), prefixes):
+            acc += float(weights[i]) * np.asarray(mat[i], dtype=np.float64)
+    return np.maximum(acc, 0.0)
+
+
+def build_peril_carved_unl_retro_items(
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    weights: np.ndarray,
+    yelt: YeltTable,
+    req: Any,
+) -> list[dict[str, Any]]:
+    """Build peril-carved UNL Cat XL / Agg XL retro candidates (e.g. US Wind-only, US Quake-only)."""
+    if mat.size == 0:
+        return []
+    curves = _curve_points(req)
+    reinstatements, rip_rate = cat_xl_terms(req)
+    out: list[dict[str, Any]] = []
+    for bucket_key, bucket_label, prefixes in _PERIL_CARVE_BUCKETS:
+        sub = _peril_bucket_subject(items, mat, weights, prefixes)
+        if sub.size == 0:
+            continue
+        att_10 = snap_quote_m(loss_at_return_period(sub, 10.0))
+        if att_10 < RETRO_QUOTE_STEP_M:
+            continue
+        for lim in (10.0, 25.0, 50.0):
+            rec = aggregate_recovery(sub, att_10, lim)
+            el = float(np.mean(rec))
+            if el <= 1e-6:
+                continue
+            lol_pct = (el / lim) * 100.0
+            rol_pct = interpolate_rol_pct(curves.get("AGGREGATE") or DEFAULT_CURVES["AGGREGATE"], lol_pct)
+            if not _within_rol(req, rol_pct):
+                continue
+            deposit = lim * rol_pct / 100.0
+            profit = el - deposit
+            cap = deployed_capital_m(0.0, deposit, is_hedge=True)
+            label = f"{bucket_label} {lim:.0f} xs {att_10:.1f}"
+            key = f"retro-mkt-carve-{bucket_key.lower()}-{lim:.0f}-xs-{att_10:.1f}"
+            out.append(
+                {
+                    "layer_key": key,
+                    "programme_id": key,
+                    "layer_id": key,
+                    "cedent_name": f"Retro Market ({bucket_key})",
+                    "programme_name": label,
+                    "layer_name": label,
+                    "direction": "EXTERNAL_RETRO",
+                    "status": "PLANNED",
+                    "current_share": 0.0,
+                    "limit_1x": float(lim),
+                    "contract_limit_1x": float(lim),
+                    "cover_limit_m": float(lim),
+                    "prem_1x": deposit,
+                    "net_income_1x": -deposit,
+                    "capital_1x": cap,
+                    "el_1x": el,
+                    "profit_1x": profit,
+                    "rol_pct": float(rol_pct),
+                    "adequacy_multiple": None,
+                    "standalone_roc_pct": (profit / cap) * 100.0 if cap > 1e-9 else 0.0,
+                    "layer_structure": "AGGREGATE",
+                    "retro_structure": "AGGREGATE",
+                    "retro_market": True,
+                    "retro_peril_carve": bucket_key,
+                    "retro_peril_prefixes": list(prefixes),
+                    "attachment_m": float(att_10),
+                    "attachment_1x_m": float(att_10),
+                    "region_perils": list(prefixes),
+                    "retro_blocked": False,
+                    "recovery": rec.astype(np.float32),
+                }
+            )
+    return out
+
+
 def build_market_retro_items(subject: np.ndarray, yelt: YeltTable, req: Any) -> list[dict[str, Any]]:
     """Market covers priced off the curves.
 
@@ -821,15 +1094,144 @@ def reprice_market_retro(
     req: Any,
     yelt: YeltTable,
     occ_mat: np.ndarray | None = None,
+    recenter_attachments: bool = False,
 ) -> bool:
     """Reprice existing market covers on a new subject (with Cat XL inuring to Agg XL).
 
+    When `recenter_attachments=True`, shifts UNL attachment bands proportionally (snapped to
+    the $5m grid) if the optimized book's 1-in-10 tail moved by more than 15%.
     Returns True when any cover's premium, expected recovery, or blocked state changed materially.
     """
-    idxs = [i for i, it in enumerate(items) if it.get("retro_market")]
+    # ILW payouts depend solely on industry loss indices (fixed & exact), so they never need repricing.
+    # Quota Share / Sidecar and Peril-Carved UNL retro are repriced on their respective subjects.
+    qs_idxs = [i for i, it in enumerate(items) if it.get("retro_quota_share")]
+    carve_idxs = [i for i, it in enumerate(items) if it.get("retro_peril_carve")]
+    idxs = [
+        i
+        for i, it in enumerate(items)
+        if it.get("retro_market")
+        and not it.get("retro_ilw")
+        and not it.get("retro_quota_share")
+        and not it.get("retro_peril_carve")
+    ]
+    changed = False
+
+    if carve_idxs:
+        curves = _curve_points(req)
+        by_bucket: dict[str, list[int]] = {}
+        for ci in carve_idxs:
+            by_bucket.setdefault(str(items[ci].get("retro_peril_carve")), []).append(ci)
+        for b_key, c_list in by_bucket.items():
+            prefixes = tuple(items[c_list[0]].get("retro_peril_prefixes") or (b_key,))
+            sub = _peril_bucket_subject(items, mat, weights, prefixes)
+            new_att = snap_quote_m(loss_at_return_period(sub, 10.0)) if sub.size else 0.0
+            for ci in c_list:
+                cit = items[ci]
+                lim = float(cit.get("cover_limit_m") or cit.get("limit_1x") or 0.0)
+                att = float(cit.get("attachment_m") or 0.0)
+                if recenter_attachments and new_att >= RETRO_QUOTE_STEP_M and abs(new_att - att) > max(RETRO_QUOTE_STEP_M, 0.15 * max(att, 1.0)):
+                    att = new_att
+                    cit["attachment_m"] = att
+                    cit["attachment_1x_m"] = att
+                    changed = True
+                rec = aggregate_recovery(sub, att, lim) if sub.size and lim > 1e-9 else np.zeros(mat.shape[1], dtype=np.float64)
+                el = float(np.mean(rec)) if rec.size else 0.0
+                lol_pct = (el / lim) * 100.0 if lim > 1e-9 else 0.0
+                rol_pct = interpolate_rol_pct(curves.get("AGGREGATE") or DEFAULT_CURVES["AGGREGATE"], lol_pct)
+                blocked = (el <= 1e-6) or (not _within_rol(req, rol_pct))
+                if blocked:
+                    if not cit.get("retro_blocked"):
+                        changed = True
+                    cit["retro_blocked"] = True
+                    cit["prem_1x"] = 0.0
+                    cit["el_1x"] = 0.0
+                    cit["profit_1x"] = 0.0
+                    cit["capital_1x"] = 0.0
+                    cit["net_income_1x"] = 0.0
+                    mat[ci] = 0
+                    if occ_mat is not None:
+                        occ_mat[ci] = 0
+                    continue
+                deposit = lim * rol_pct / 100.0
+                if abs(deposit - float(cit.get("prem_1x") or 0.0)) > max(0.05, 0.02 * deposit):
+                    changed = True
+                if abs(el - float(cit.get("el_1x") or 0.0)) > max(0.05, 0.02 * el):
+                    changed = True
+                cit["retro_blocked"] = False
+                cit["prem_1x"] = deposit
+                cit["el_1x"] = el
+                cit["profit_1x"] = el - deposit
+                cit["rol_pct"] = rol_pct
+                cit["capital_1x"] = deployed_capital_m(0.0, deposit, is_hedge=True)
+                cit["net_income_1x"] = -deposit
+                mat[ci] = -rec.astype(np.float32)
+                if occ_mat is not None:
+                    occ_mat[ci] = mat[ci]
+
+    if qs_idxs:
+        comm = float(getattr(req, "retro_qs_ceding_commission_pct", 25.0) or 0.0) / 100.0
+        assumed_idxs = [i for i, it in enumerate(items) if not it.get("retro_market") and not is_hedge_direction(it.get("direction"))]
+        gross_sub = gross_assumed_annual(items, mat, weights)
+        gross_prem = sum(float(weights[i]) * float(items[i].get("prem_1x") or 0.0) for i in assumed_idxs)
+        gross_lim = sum(float(weights[i]) * float(items[i].get("limit_1x") or 0.0) for i in assumed_idxs)
+        ceded_prem_1x = gross_prem * (1.0 - comm)
+        el_1x = float(np.mean(gross_sub)) if gross_sub.size else 0.0
+        profit_1x = el_1x - ceded_prem_1x
+        cap_1x = deployed_capital_m(gross_lim, ceded_prem_1x, is_hedge=True)
+        rol_pct = (ceded_prem_1x / gross_lim * 100.0) if gross_lim > 1e-9 else 0.0
+        sa_roc = (profit_1x / cap_1x * 100.0) if cap_1x > 1e-9 else 0.0
+        for qi in qs_idxs:
+            qit = items[qi]
+            if abs(ceded_prem_1x - float(qit.get("prem_1x") or 0.0)) > max(0.05, 0.02 * ceded_prem_1x):
+                changed = True
+            if abs(el_1x - float(qit.get("el_1x") or 0.0)) > max(0.05, 0.02 * el_1x):
+                changed = True
+            qit["retro_blocked"] = gross_prem <= 1e-6 or gross_sub.size == 0
+            qit["contract_limit_1x"] = round(gross_lim, 4)
+            qit["cover_limit_m"] = round(gross_lim, 4)
+            qit["prem_1x"] = round(ceded_prem_1x, 6)
+            qit["net_income_1x"] = round(-ceded_prem_1x, 6)
+            qit["capital_1x"] = round(cap_1x, 6)
+            qit["el_1x"] = round(el_1x, 6)
+            qit["profit_1x"] = round(profit_1x, 6)
+            qit["rol_pct"] = round(rol_pct, 4)
+            qit["standalone_roc_pct"] = round(sa_roc, 4)
+            mat[qi] = -gross_sub.astype(np.float32)
+            if occ_mat is not None:
+                occ_mat[qi] = mat[qi]
+
     if not idxs:
-        return False
+        return changed
     subject = subject_annual(items, mat, weights)
+    if recenter_attachments and subject.size > 0:
+        new_ref = snap_quote_m(loss_at_return_period(subject, 10.0))
+        if new_ref >= RETRO_QUOTE_STEP_M:
+            for struct_name in ("OCCURRENCE", "AGGREGATE"):
+                s_idxs = [
+                    i
+                    for i in idxs
+                    if str(items[i].get("retro_structure") or "AGGREGATE") == struct_name
+                ]
+                if not s_idxs:
+                    continue
+                cur_atts = sorted({float(items[i].get("attachment_m") or 0.0) for i in s_idxs if float(items[i].get("attachment_m") or 0.0) > 0})
+                if not cur_atts:
+                    continue
+                ref_old = cur_atts[len(cur_atts) // 2]
+                if ref_old > 1e-6 and abs(new_ref - ref_old) / ref_old > 0.15:
+                    scale = new_ref / ref_old
+                    for i in s_idxs:
+                        old_a = float(items[i].get("attachment_m") or 0.0)
+                        shifted = snap_quote_m(max(RETRO_QUOTE_STEP_M, old_a * scale))
+                        if abs(shifted - old_a) >= RETRO_QUOTE_STEP_M - 1e-6:
+                            items[i]["attachment_m"] = shifted
+                            items[i]["attachment_1x_m"] = shifted
+                            lim_v = float(items[i].get("cover_limit_m") or items[i].get("limit_1x") or 0.0)
+                            kind = "Cat XL" if struct_name == "OCCURRENCE" else "Agg XL"
+                            lbl = f"Retro {kind} {lim_v:.0f} xs {shifted:.1f}"
+                            items[i]["layer_name"] = lbl
+                            items[i]["programme_name"] = lbl
+                            changed = True
     agg_subject = subject
     occ_idxs = [i for i in idxs if str(items[i].get("retro_structure") or "AGGREGATE") == "OCCURRENCE"]
     agg_idxs = [i for i in idxs if str(items[i].get("retro_structure") or "AGGREGATE") != "OCCURRENCE"]
@@ -888,7 +1290,6 @@ def reprice_market_retro(
         ): it
         for it in priced
     }
-    changed = False
     for i in idxs:
         it = items[i]
         key = (

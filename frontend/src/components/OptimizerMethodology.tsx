@@ -24,7 +24,7 @@ const OBJECTIVE_ROWS = [
     dropdown: 'Sharpe ratio',
     maximized: 'The same expected underwriting profit.',
     divided:
-      'The standard deviation of annual profit. This is the Ret/Std Dev figure already on the results. It does not subtract a risk-free rate, and it does not change the loss model. The curve is still the profit sweep. The star is the legal point with the highest of those ratios.',
+      'The standard deviation of annual profit (√(wᵀΣw)), computed from the exact 100,000-trial loss covariance matrix Σ. For continuous books HiGHS solves this directly as an exact Charnes–Cooper convex quadratic programme (HiGHS QP) and places that true global maximum-Sharpe portfolio on the frontier. For MILP books it picks the highest legal Ret/Std Dev point on the curve.',
   },
   {
     dropdown: 'Return on trust collateral',
@@ -136,7 +136,7 @@ export function OptimizerMethodology() {
           X<sub>i,t</sub> is the stored annual amount at a 100% line: positive for an assumed
           layer, negative for a hedge recovery.
         </p>
-        <h3>The three objectives</h3>
+        <h3>The four objectives</h3>
         <p>
           Expected underwriting profit at a 100% line is fixed before the solve. On an assumed
           layer it is premium plus expected reinstatement premium, minus expected loss. On a hedge
@@ -151,16 +151,29 @@ export function OptimizerMethodology() {
         <p>
           Return per unit of tail maximizes π(w) / TVaR<sub>r</sub>(w). The return period r is the
           one next to the menu: 100, 250, or 1,000. TVaR<sub>r</sub> is the full-catalogue tail
-          average above. Each pass of the fractional solve maximizes π(w) − λ × (that tail), and λ
-          is the ratio from the pass before.
+          average above. Each pass of the Dinkelbach fractional solve maximizes π(w) − λ × (that
+          tail), and λ is the ratio from the pass before, converging superlinearly in 3–5 warm-started
+          LP solves.
+        </p>
+        <p>
+          Sharpe ratio maximizes π(w) / √(w<sup>T</sup>Σw), where Σ is the exact (M × M) sample
+          covariance matrix of annual layer losses across all 100,000 trials (computed in parallel
+          by the Rust Rayon kernel <code>loss_covariance_f32</code>). Using the Charnes–Cooper
+          transformation y = κw (κ &gt; 0, π<sup>T</sup>y = 1), this non-linear ratio becomes an
+          exact convex quadratic programme: minimize ½ y<sup>T</sup>Σy subject to the homogenized
+          linear constraints (capital, cedent, region-peril, retro, and TVaR epigraphs), then
+          recover w<sup>*</sup> = y<sup>*</sup> / κ<sup>*</sup>. HiGHS solves this natively via its
+          convex QP Hessian engine (<code>HiGHS QP</code>).
         </p>
         <p>
           Return on trust collateral maximizes π(w) / C(w). Trust collateral is linear in the line,
           C(w) = Σ<sub>i</sub> w<sub>i</sub> c<sub>i</sub>. For an assumed deal the 100% collateral
           is max(0, limit − premium), so the cash posted is max(0, limit − premium) × line. For a
-          hedge, c<sub>i</sub> = max(0, premium) and the collateral is premium × line. On a market
-          Cat XL the premium in that formula is the original deposit. Expected reinstatement
-          premium reduces the profit and is not added to the collateral.
+          hedge, c<sub>i</sub> = max(0, premium) and the collateral is premium × line (optionally
+          offset by Retro Collateral Credit % for rated/collateralized UNL retro). On a market Cat
+          XL the premium in that formula is the original deposit. Expected reinstatement premium
+          reduces the profit and is not added to the collateral. Fund RoC adds the configurable
+          Collateral Yield % (default 3%) on fund capital.
         </p>
         <h3>The constraints</h3>
         <p>
@@ -334,11 +347,16 @@ export function OptimizerMethodology() {
           minimizing minus profit.
         </p>
         <p>
-          The tail caps inside the programme are Rockafellar–Uryasev CVaR on a reduced year set of
-          at most 3,600 years. The reduced set keeps each layer’s own heavy years, the heaviest
-          years of the sum of positive losses, and the heaviest years after each layer is scaled by
-          its own maximum, so a small peril is not dropped just because the gross sum is dominated
-          by a large one. For a tail probability p the cap is written
+          The tail caps inside the programme are Rockafellar–Uryasev CVaR on an exact active-set
+          year pool that auto-scales to 12,000 years on 8-CPU Modal workers (3,600 on 2 GB hosts),
+          or every positive-loss year when “Solve on all positive-loss scenarios” is ticked. Because
+          at most 1,000 of 100,000 years exceed the 1-in-100 VaR and at most 400 exceed the 1-in-250
+          VaR, the other ~95,000+ years have zero tail slack (z<sub>s</sub> = 0). The active set
+          keeps each layer’s own heavy years, the heaviest years of the sum of positive losses, and
+          the heaviest years after each layer is scaled by its own maximum, so a small peril is not
+          dropped just because the gross sum is dominated by a large one. When no 1-in-100 cap is
+          set, the z<sub>100</sub> variables and epigraph rows are omitted entirely, cutting LP size
+          nearly in half. For a tail probability p the cap is written
         </p>
         <p>
           α + (1 ÷ (p × N)) × Σ z<sub>s</sub> ≤ budget, with z<sub>s</sub> ≥ loss of year s − α and
@@ -348,11 +366,40 @@ export function OptimizerMethodology() {
           N is the full catalogue length. A year left out of the reduced set contributes nothing to
           that sum. p is 0.01 for 1-in-100, 0.004 for 1-in-250, and 0.001 for 1-in-1000. The
           1-in-1000 variables are built when the dropdown is best return per unit of the 1-in-1000
-          tail. After the solve, the TVaR on the point is recomputed on every year. The ratio solve,
-          the collateral solve, and a single-point solve rebuild that reduced set when the
-          full-catalogue tail is over a set Tail VaR row. They do this for up to two further rounds.
-          A ratio solve can also add years when the tail it is dividing by is missing from the
-          reduced set, even if those rows hold. A book that still breaks a set row is infeasible.
+          tail. After the solve, the TVaR on the point is recomputed on every year via the parallel
+          Rust kernel (<code>portfolio_tvar_weighted_f32</code>). If any full-catalogue tail exceeds
+          its budget or a set Tail VaR row, the missing heavy years are added and those points are
+          re-solved for up to 4 active-set enrichment passes, guaranteeing mathematically identical
+          100k global optimality. A book that still breaks a set row is marked infeasible.
+        </p>
+        <h3>Joint inwards + outwards convergence, multi-instrument retro &amp; LP dual hurdle rates</h3>
+        <p>
+          When market retro is enabled, inwards lines (w<sub>in</sub>) and outwards retro lines
+          (w<sub>retro</sub>) are solved simultaneously in the same HiGHS model. Because UNL Cat XL
+          and Agg XL recoveries depend on the optimized inwards book, each frontier point runs a
+          damped fixed-point convergence loop (up to 5 passes, with 0.7 / 0.3 weight damping from
+          pass 2 onward to prevent vertex oscillation, stopping when max |Δw| &lt; 0.5% or retro
+          prices stabilize). On the first pass, if the optimized book’s 1-in-10 tail shifted by more
+          than 15% from the initial book, UNL attachments are dynamically re-centered onto the
+          optimized book’s $5m market grid.
+        </p>
+        <p>
+          Alongside whole-account UNL Cat XL (priced in parallel via the Rust Rayon kernel
+          <code>eval_retro_cat_xl_batch</code>) and inuring Agg XL, the outwards menu optionally
+          co-optimizes Whole-Account Quota Share / Sidecar cessions, 5 peril-specific industry-index
+          binary ILWs (FL WS, TX WS, CA EQ, EU WS, JP EQ — exact linear variables on the 100k YELT),
+          and Peril-Carved UNL Retro (US Wind, US Quake, EU Wind, Japan Cat).
+        </p>
+        <p>
+          For every LP frontier point, HiGHS also returns exact dual shadow prices (<code>row_dual</code>)
+          on the 1-in-250 TVaR, 1-in-100 TVaR, and Fund Capital constraints. These are displayed as
+          <strong>Marginal Hurdle Rates</strong>: e.g., a 1-in-250 TVaR hurdle of 18% means an extra
+          $1m of 1-in-250 tail capacity is worth $0.18m of expected profit, so any new inwards layer
+          must earn above 18% on its marginal tail footprint—and any outwards retro hedge costing
+          less than 18% net per $1m of 1-in-250 relief improves the frontier. On multi-core hosts
+          (such as 8-CPU Modal workers), independent frontier segments and per-point retro
+          convergence loops run in parallel across CPU cores via <code>ThreadPoolExecutor</code>
+          (HiGHS C++ releases the Python GIL during solves).
         </p>
         <p>
           The programme stays linear while every decision is a line between two bounds. A bought

@@ -58,6 +58,7 @@ from app.models.phase1 import (
     StaleManifestInfo,
     YeltFromNodeRequest,
 )
+from app.services.business_planning import BusinessPlanStore, build_business_plan_portfolios
 from app.services.contracts import (
     ContractStore,
     contract_layers,
@@ -924,12 +925,40 @@ def get_portfolio_compare_options() -> dict:
             },
         })
 
+    saved_plans = BusinessPlanStore().list_plans()
+    for bp in saved_plans:
+        presets.insert(
+            0,
+            {
+                "id": f"bplan-{bp.plan_id}",
+                "name": f"Business Plan: {bp.name}",
+                "description": f"Projected Pro-Forma ({bp.target_date}) vs Snapshot ({bp.snapshot_date})",
+                "portfolioA": {
+                    "label": f"{bp.name} · Pro-Forma ({bp.target_date})",
+                    "view": bp.view.value,
+                    "totalCapital": bp.target_capital_m,
+                    "includeHedges": True,
+                    "businessPlanId": bp.plan_id,
+                    "businessPlanSide": "PROFORMA",
+                },
+                "portfolioB": {
+                    "label": f"{bp.name} · Snapshot ({bp.snapshot_date})",
+                    "view": bp.view.value,
+                    "totalCapital": bp.target_capital_m,
+                    "includeHedges": True,
+                    "businessPlanId": bp.plan_id,
+                    "businessPlanSide": "SNAPSHOT",
+                },
+            },
+        )
+
     return {
         "treatyYears": years,
         "statuses": statuses_out,
         "renewalPeriods": renewal_periods,
         "regionPerils": region_perils,
         "presets": presets,
+        "businessPlans": [bp.model_dump(by_alias=True) for bp in saved_plans],
         "contracts": [
             {
                 "programmeId": c.programme_id,
@@ -947,11 +976,33 @@ def get_portfolio_compare_options() -> dict:
 
 @app.post("/api/portfolio/compare", response_model=PortfolioCompareResponse)
 def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse:
-    """Compare two portfolio slices (timelines, statuses, hedge basis, or views) side by side."""
+    """Compare two portfolio slices (timelines, statuses, saved Business Plans, hedge basis, or views) side by side."""
     all_contracts = CONTRACT_STORE.list_contracts()
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
+    plan_store = BusinessPlanStore()
 
     def _select_for(spec, side_name: str) -> list[ProgrammeDeal]:
+        if spec.business_plan_id:
+            plan = plan_store.get_plan(spec.business_plan_id)
+            if not plan:
+                raise HTTPException(status_code=404, detail=f"Business plan '{spec.business_plan_id}' not found")
+            snap_deals, prof_deals, _, _, prof_lookup = build_business_plan_portfolios(
+                plan.spec,
+                all_contracts,
+                base_sim_id=_base_yelt.sim_set_id,
+                ind_sim_id=_ind_yelt.sim_set_id,
+            )
+            all_deals.update(prof_lookup)
+            chosen_list = snap_deals if (spec.business_plan_side or "").upper() == "SNAPSHOT" else prof_deals
+            if not spec.include_hedges:
+                chosen_list = [d for d in chosen_list if not is_hedge_direction(d.direction)]
+            if not chosen_list:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{side_name} ('{spec.label}') matched 0 deals in Business Plan '{plan.name}'.",
+                )
+            return chosen_list
+
         slice_req = SliceRollupRequest(
             portfolio_name=spec.label,
             view=spec.view,

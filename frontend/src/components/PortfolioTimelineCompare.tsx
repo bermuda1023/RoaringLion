@@ -27,6 +27,8 @@ interface EditableSlice {
   inceptionFrom: string;
   inceptionTo: string;
   programmeIds: string[] | null;
+  businessPlanId: string | null;
+  businessPlanSide: 'PROFORMA' | 'SNAPSHOT' | null;
 }
 
 function fromPresetSlice(spec: PortfolioSliceSpec, fallbackCapital: number, fallbackView: ViewOfRisk): EditableSlice {
@@ -40,6 +42,8 @@ function fromPresetSlice(spec: PortfolioSliceSpec, fallbackCapital: number, fall
     inceptionFrom: spec.inceptionFrom ?? '',
     inceptionTo: spec.inceptionTo ?? '',
     programmeIds: spec.programmeIds ? [...spec.programmeIds] : null,
+    businessPlanId: spec.businessPlanId ?? null,
+    businessPlanSide: spec.businessPlanSide ?? null,
   };
 }
 
@@ -49,15 +53,20 @@ function toApiSpec(s: EditableSlice): PortfolioSliceSpec {
     view: s.view,
     totalCapital: s.totalCapital,
     includeHedges: s.includeHedges,
-    treatyYears: s.treatyYears.length > 0 ? s.treatyYears : null,
-    statuses: s.statuses.length > 0 ? s.statuses : null,
-    inceptionFrom: s.inceptionFrom.trim() || null,
-    inceptionTo: s.inceptionTo.trim() || null,
-    programmeIds: s.programmeIds && s.programmeIds.length > 0 ? s.programmeIds : null,
+    treatyYears: s.businessPlanId ? null : s.treatyYears.length > 0 ? s.treatyYears : null,
+    statuses: s.businessPlanId ? null : s.statuses.length > 0 ? s.statuses : null,
+    inceptionFrom: s.businessPlanId ? null : s.inceptionFrom.trim() || null,
+    inceptionTo: s.businessPlanId ? null : s.inceptionTo.trim() || null,
+    programmeIds: s.businessPlanId ? null : s.programmeIds && s.programmeIds.length > 0 ? s.programmeIds : null,
+    businessPlanId: s.businessPlanId || null,
+    businessPlanSide: s.businessPlanId ? s.businessPlanSide ?? 'PROFORMA' : null,
   };
 }
 
 function countMatchingContracts(slice: EditableSlice, contracts: PortfolioCompareContractMeta[]): number {
+  if (slice.businessPlanId) {
+    return Math.max(1, contracts.filter((c) => slice.includeHedges || !c.isHedge).length);
+  }
   const from = slice.inceptionFrom.trim();
   const to = slice.inceptionTo.trim();
   return contracts.filter((c) => {
@@ -151,6 +160,62 @@ function SliceBuilderCard({
             </select>
           </label>
         </div>
+
+        {(options.businessPlans?.length ?? 0) > 0 && (
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8 }}>
+            <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              Saved Business Plan (optional)
+              <select
+                aria-label={`${title} business plan`}
+                value={slice.businessPlanId ?? ''}
+                onChange={(e) => {
+                  const pid = e.target.value || null;
+                  const found = options.businessPlans?.find((bp) => bp.planId === pid);
+                  onChange({
+                    ...slice,
+                    businessPlanId: pid,
+                    businessPlanSide: pid ? slice.businessPlanSide ?? 'PROFORMA' : null,
+                    label: found ? `${found.name} · Pro-Forma (${found.targetDate})` : slice.label,
+                  });
+                }}
+                style={{ height: 30, fontSize: 12 }}
+              >
+                <option value="">Live CMS Contracts (Filter Slice)</option>
+                {(options.businessPlans ?? []).map((bp) => (
+                  <option key={bp.planId} value={bp.planId}>
+                    {bp.name} ({bp.snapshotDate} → {bp.targetDate})
+                  </option>
+                ))}
+              </select>
+            </label>
+            {slice.businessPlanId && (
+              <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                Plan Horizon
+                <select
+                  aria-label={`${title} business plan side`}
+                  value={slice.businessPlanSide ?? 'PROFORMA'}
+                  onChange={(e) => {
+                    const side = e.target.value as 'PROFORMA' | 'SNAPSHOT';
+                    const found = options.businessPlans?.find((bp) => bp.planId === slice.businessPlanId);
+                    onChange({
+                      ...slice,
+                      businessPlanSide: side,
+                      label: found
+                        ? side === 'SNAPSHOT'
+                          ? `${found.name} · Snapshot (${found.snapshotDate})`
+                          : `${found.name} · Pro-Forma (${found.targetDate})`
+                        : slice.label,
+                    });
+                  }}
+                  style={{ height: 30, fontSize: 12 }}
+                >
+                  <option value="PROFORMA">Projected Pro-Forma</option>
+                  <option value="SNAPSHOT">Baseline Snapshot</option>
+                </select>
+              </label>
+            )}
+          </div>
+        )}
 
         <div>
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 5 }}>Underwriting Year</div>
@@ -284,6 +349,8 @@ export function PortfolioTimelineCompareView({
           inceptionFrom: '',
           inceptionTo: '',
           programmeIds: null,
+          businessPlanId: null,
+          businessPlanSide: null,
         },
   );
   const [sliceB, setSliceB] = useState<EditableSlice>(() =>
@@ -299,6 +366,8 @@ export function PortfolioTimelineCompareView({
           inceptionFrom: '',
           inceptionTo: '',
           programmeIds: null,
+          businessPlanId: null,
+          businessPlanSide: null,
         },
   );
   const [curveMode, setCurveMode] = useState<CompareCurveMode>('oep_aep');

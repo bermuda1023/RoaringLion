@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_LAYER_COLUMN_ORDER,
   LAYER_COLUMNS_STORAGE_KEY,
   clampColumnWidth,
+  fetchLayerColumnPrefs,
   isDefaultLayerColumnPrefs,
   loadLayerColumnPrefs,
   moveColumn,
@@ -15,11 +16,31 @@ import { unlinkedLayersForBind } from './pricingBind';
 import type { GraphSpec } from '../types/contracts';
 
 describe('layerColumns preferences', () => {
-  beforeEach(() => {
-    window.localStorage.clear();
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
-  it('persists reordered and resized columns and resets cleanly', () => {
+  it('persists reordered and resized columns to the backend database and resets cleanly without browser storage', async () => {
+    const db = new Map<string, unknown>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const key = decodeURIComponent(url.split('/api/preferences/')[1] ?? '');
+        if (method === 'PUT') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { value: unknown };
+          db.set(key, parsed.value);
+          return new Response(JSON.stringify({ prefKey: key, value: parsed.value }), { status: 200 });
+        }
+        if (method === 'DELETE') {
+          db.delete(key);
+          return new Response(JSON.stringify({ deleted: true, prefKey: key }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ prefKey: key, value: db.get(key) ?? null }), { status: 200 });
+      }),
+    );
+
     const initial = loadLayerColumnPrefs();
     expect(initial.order).toEqual(DEFAULT_LAYER_COLUMN_ORDER);
     expect(isDefaultLayerColumnPrefs(initial)).toBe(true);
@@ -34,17 +55,21 @@ describe('layerColumns preferences', () => {
     expect(clampColumnWidth('label', 10)).toBe(84);
 
     saveLayerColumnPrefs({ order: shifted, widths: { label: 160 } });
-    expect(window.localStorage.getItem(LAYER_COLUMNS_STORAGE_KEY)).toBeTruthy();
+    await Promise.resolve();
+    expect(window.localStorage.getItem(LAYER_COLUMNS_STORAGE_KEY)).toBeNull();
+    expect(db.has(LAYER_COLUMNS_STORAGE_KEY)).toBe(true);
 
-    const loaded = loadLayerColumnPrefs();
+    const loaded = await fetchLayerColumnPrefs();
     expect(loaded.order).toEqual(shifted);
     expect(loaded.widths.label).toBe(160);
     expect(isDefaultLayerColumnPrefs(loaded)).toBe(false);
 
     const reset = resetLayerColumnPrefs();
+    await Promise.resolve();
     expect(reset.order).toEqual(DEFAULT_LAYER_COLUMN_ORDER);
     expect(reset.widths).toEqual({});
     expect(isDefaultLayerColumnPrefs(reset)).toBe(true);
+    expect(db.has(LAYER_COLUMNS_STORAGE_KEY)).toBe(false);
   });
 });
 

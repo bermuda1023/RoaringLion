@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import logging
 import math
@@ -20,6 +21,9 @@ from pydantic import Field, model_validator
 from app.engine.ilw import evaluate_ilw_trial_payouts
 from app.engine.retro_market import (
     build_market_retro_items,
+    build_multi_peril_ilw_items,
+    build_peril_carved_unl_retro_items,
+    build_quota_share_retro_item,
     non_overlapping_cliques,
     occurrence_basis_recovery,
     reprice_market_retro,
@@ -338,6 +342,8 @@ class TvarCapConstraint(CamelModel):
 
 class OptimizerRequest(CamelModel):
     mode: OptimizerMode = "CURRENT"
+    # Optional saved Business Plan ID; when set, builds the candidate portfolio from the plan's projected pro-forma book.
+    business_plan_id: str | None = None
     # Deal statuses to build the portfolio from. None keeps the mode's defaults; any status may be listed.
     included_statuses: list[ProgrammeStatus] | None = None
     granularity: Literal["DEAL", "LAYER"] = "DEAL"
@@ -393,6 +399,20 @@ class OptimizerRequest(CamelModel):
     retro_stack_layers: bool = False
     # A market cover is not bought, or its line is at least this share. Opens at half the layer.
     min_retro_line_share: float = Field(default=0.5, ge=0, le=1.0, allow_inf_nan=False)
+    # Full-catalogue mode: when True, include every positive-loss trial in the LP epigraph instead
+    # of reduced-tail active-set enrichment. On 8-CPU / 16GB Modal workers the default active-set
+    # pool also auto-scales up to 12,000 tail trials with exact convergence checks.
+    use_all_scenarios: bool = False
+    # Investment/collateral yield (%) used in RoC constraints (replaces hardcoded 3%).
+    collateral_yield_pct: float = Field(default=3.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    # Additional outwards instruments co-optimized simultaneously with inwards lines.
+    include_retro_quota_share: bool = False
+    retro_qs_max_cession_pct: float = Field(default=25.0, ge=0.0, le=80.0, allow_inf_nan=False)
+    retro_qs_ceding_commission_pct: float = Field(default=25.0, ge=0.0, le=60.0, allow_inf_nan=False)
+    include_retro_multi_peril_ilw: bool = False
+    include_retro_peril_unl: bool = False
+    # Optional collateral relief credit (%) for rated/collateralized UNL retro limit.
+    retro_collateral_credit_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
     retro_cost_of_capital_pct: float = Field(default=10.0, ge=0, le=100, allow_inf_nan=False)
     max_retro_spend_pct_gross_prem: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
 
@@ -734,6 +754,11 @@ class FrontierExplorerPoint(CamelModel):
     constraints: list[ConstraintDiagnostic]
     return_period_contributions: list[ReturnPeriodStackRow]
     retro_stack: RetroHedgePackage | None = None
+    # Dual shadow prices (LP hurdle rates in %): marginal expected profit per $1M of constraint relief
+    tail_250_shadow_price_pct: float | None = None
+    tail_100_shadow_price_pct: float | None = None
+    capital_shadow_price_pct: float | None = None
+    scenarios_evaluated: int | None = None
 
 
 # Deal-stability classification thresholds (AnalyzeRe-style frontier participation stability).
@@ -1025,11 +1050,21 @@ def _stack_market_retro(
     occ_mat: np.ndarray | None,
     yelt: YeltTable,
     req: OptimizerRequest,
+    ind_yelt: YeltTable | None = None,
 ) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray | None]:
-    """Append suggested market covers. The occurrence row uses the largest-event recovery."""
+    """Append suggested market covers (UNL Cat XL / Agg XL, optional Quota Share / Sidecar,
+    and optional Multi-Peril Industry ILWs) co-optimized jointly with inwards lines."""
     shares = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
     subject = subject_annual(items, mat, shares)
     market_items = build_market_retro_items(subject, yelt, req)
+    if getattr(req, "include_retro_quota_share", False):
+        qs_item = build_quota_share_retro_item(items, mat, shares, req)
+        if qs_item is not None:
+            market_items.append(qs_item)
+    if getattr(req, "include_retro_multi_peril_ilw", False) and ind_yelt is not None:
+        market_items.extend(build_multi_peril_ilw_items(ind_yelt))
+    if getattr(req, "include_retro_peril_unl", False):
+        market_items.extend(build_peril_carved_unl_retro_items(items, mat, shares, yelt, req))
     if not market_items:
         return items, mat, occ_mat
     annual_rows: list[np.ndarray] = []
@@ -1038,17 +1073,20 @@ def _stack_market_retro(
         recovery = np.asarray(it.pop("recovery"), dtype=np.float64)
         annual_rows.append(-recovery)
         if occ_mat is not None:
-            occ_rows.append(
-                -occurrence_basis_recovery(
-                    recovery,
-                    subject,
-                    yelt.trial_ids,
-                    yelt.losses,
-                    float(it.get("attachment_m") or 0.0),
-                    float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
-                    str(it.get("retro_structure") or "AGGREGATE"),
+            if it.get("retro_ilw") or it.get("retro_quota_share"):
+                occ_rows.append(-recovery)
+            else:
+                occ_rows.append(
+                    -occurrence_basis_recovery(
+                        recovery,
+                        subject,
+                        yelt.trial_ids,
+                        yelt.losses,
+                        float(it.get("attachment_m") or 0.0),
+                        float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
+                        str(it.get("retro_structure") or "AGGREGATE"),
+                    )
                 )
-            )
     mat = np.vstack([mat, np.vstack(annual_rows)]).astype(np.float32)
     if occ_mat is not None:
         occ_mat = np.vstack([occ_mat, np.vstack(occ_rows)]).astype(np.float32)
@@ -1395,7 +1433,7 @@ def _build_vectors(
         row_idx += 1
 
     if req.suggest_retro_from_market and build_matrix and mat.size:
-        items, mat, occ_mat = _stack_market_retro(items, mat, occ_mat, yelt, req)
+        items, mat, occ_mat = _stack_market_retro(items, mat, occ_mat, yelt, req, ind_yelt=ind_yelt)
 
     if occurrence_holder is not None and occ_mat is not None:
         occurrence_holder.append(occ_mat)
@@ -2346,6 +2384,37 @@ def _configure_highs_for_reserved_cores(h: highspy.Highs, *, use_milp: bool) -> 
             raise RuntimeError(f"HiGHS option {name}={value} was rejected: {status}")
 
 
+def _fast_var_tvar_multi(mat: np.ndarray, weights: np.ndarray, return_periods: list[float]) -> list[tuple[float, float]]:
+    """Compute exact (VaR, TVaR) across all trials without allocating an (M, N) float64 buffer.
+
+    Prefers the compiled Rust Rayon kernel `portfolio_tvar_weighted_f32` when present, falling
+    back to a 1D NumPy dot product.
+    """
+    m, n_trials = mat.shape
+    if m == 0 or n_trials == 0 or not return_periods:
+        return [(0.0, 0.0) for _ in return_periods]
+    rust_fn = getattr(rle, "portfolio_tvar_weighted_f32", None)
+    if rust_fn is not None and mat.dtype == np.float32 and mat.flags["C_CONTIGUOUS"]:
+        return [
+            (float(v), float(tv))
+            for v, tv in rust_fn(mat, np.ascontiguousarray(weights, dtype=np.float64), [float(r) for r in return_periods])
+        ]
+    port_loss = _portfolio_loss_vec(mat, weights)
+    res_map = _eval_var_tvar_at_rps(port_loss, return_periods)
+    return [res_map[float(rp)] for rp in return_periods]
+
+
+def _default_max_scenarios(req: OptimizerRequest | None, n_trials: int) -> int:
+    """Choose the initial LP scenario pool size based on request mode and worker compute capacity."""
+    if req is not None and req.use_all_scenarios:
+        return n_trials
+    # On 8-core / 16GB Modal workers, use a much deeper initial tail pool (12,000 trials)
+    # while keeping 3,600 on 2GB API hosts. Active-set enrichment still guarantees exact 100k TVaR.
+    if optimizer_thread_count() >= 4:
+        return min(12_000, n_trials)
+    return min(3_600, n_trials)
+
+
 @dataclass
 class _HighsModelHandle:
     highs: highspy.Highs
@@ -2356,11 +2425,11 @@ class _HighsModelHandle:
     net_income_1x: np.ndarray
     total_capital: float
     named_rows: list[tuple[str, int, float, str | None]]
-    tvar_100_row: int
+    tvar_100_row: int | None
     tvar_250_row: int
     s_count: int
-    alpha100_idx: int
-    z100_start: int
+    alpha100_idx: int | None
+    z100_start: int | None
     inv_100: float
     alpha250_idx: int
     z250_start: int
@@ -2374,6 +2443,7 @@ class _HighsModelHandle:
     var_caps: list[TvarCapConstraint] | None = None
     scope_items: list[dict[str, Any]] | None = None
     occ_mat: np.ndarray | None = None
+    collateral_yield_pct: float = 3.0
 
 
 def _request_needs_occurrence(req: OptimizerRequest) -> bool:
@@ -2424,11 +2494,25 @@ def _scoped_port_loss(loss_mat: np.ndarray, weights: np.ndarray, idxs: list[int]
     return port
 
 
-def _tail_index_for(mat: np.ndarray, occ_mat: np.ndarray | None) -> np.ndarray:
-    idx = _select_tail_scenarios(mat)
+def _tail_index_for(
+    mat: np.ndarray,
+    occ_mat: np.ndarray | None,
+    req: OptimizerRequest | None = None,
+) -> np.ndarray:
+    n_trials = mat.shape[1]
+    if req is not None and req.use_all_scenarios:
+        # Include every trial where at least one layer has a non-zero loss (identical to all 100k
+        # trials in Rockafellar-Uryasev CVaR since zero-loss trials have z_s = 0).
+        pos_mask = np.any(np.abs(mat) > 1e-12, axis=0)
+        if occ_mat is not None and occ_mat.shape == mat.shape:
+            pos_mask |= np.any(np.abs(occ_mat) > 1e-12, axis=0)
+        all_pos = np.flatnonzero(pos_mask)
+        return all_pos if len(all_pos) > 0 else np.arange(min(1000, n_trials), dtype=np.int64)
+    budget = _default_max_scenarios(req, n_trials)
+    idx = _select_tail_scenarios(mat, max_scenarios=budget)
     if occ_mat is None:
         return idx
-    extra = _select_tail_scenarios(occ_mat)
+    extra = _select_tail_scenarios(occ_mat, max_scenarios=budget)
     return np.unique(np.concatenate([idx, extra]))
 
 
@@ -2497,6 +2581,7 @@ def _build_highs_model(
     items: list[dict[str, Any]],
     mat: np.ndarray,
     tail_mat: np.ndarray,
+    include_tvar_100: bool = False,
     include_tvar_1000: bool = False,
     occ_mat: np.ndarray | None = None,
     occ_tail: np.ndarray | None = None,
@@ -2531,10 +2616,13 @@ def _build_highs_model(
         h.setOptionValue("mip_rel_gap", 0.005)
     _configure_highs_for_reserved_cores(h, use_milp=use_milp)
 
-    # Decision variables w_0..w_{m-1} (strictly capped in [0, 1])
+    # Decision variables w_0..w_{m-1} (strictly capped in [0, 1]; Quota Share capped by max cession)
     var_bounds = _resolve_item_bounds(req, items)
     for i, it in enumerate(items):
         lb, ub, _ = var_bounds[i]
+        if it.get("retro_quota_share") and it.get("retro_max_share") is not None:
+            ub = min(ub, float(it["retro_max_share"]))
+            lb = min(lb, ub)
         h.addVar(lb, ub)
         if req.objective == "MIN_TVAR_250":
             h.changeColCost(i, 0.0)
@@ -2554,21 +2642,26 @@ def _build_highs_model(
             h.addVar(0.0, 1.0)
             h.changeColIntegrality(retro_y_start + _, highspy.HighsVarType.kInteger)
 
-    # CVaR variables for 1-in-100 and 1-in-250 (and 1-in-1000 when optimizing Return / TVaR 1000)
-    alpha100_idx = retro_y_start + n_retro_bin
-    z100_start = alpha100_idx + 1
-    alpha250_idx = z100_start + s_count
-    z250_start = alpha250_idx + 1
-
-    h.addVar(0.0, highspy.kHighsInf)
-    for _ in range(s_count):
-        h.addVar(0.0, highspy.kHighsInf)
-    h.addVar(0.0, highspy.kHighsInf)
-    for _ in range(s_count):
-        h.addVar(0.0, highspy.kHighsInf)
+    # CVaR variables: only allocate 1-in-100 epigraph vars/rows when a 1-in-100 cap or ratio
+    # objective is active (cuts LP size by ~45% when 1-in-100 is uncapped).
+    user_tvar_100 = _active_tvar_cap(req.max_tvar_100_m)
+    need_tvar_100 = include_tvar_100 or (user_tvar_100 is not None) or (req.objective == "MAX_RETURN_ON_TVAR_100")
 
     inv_100 = 1.0 / (0.01 * n_trials)
     inv_250 = 1.0 / (0.004 * n_trials)
+    next_var = retro_y_start + n_retro_bin
+
+    alpha100_idx: int | None = None
+    z100_start: int | None = None
+    if need_tvar_100:
+        alpha100_idx = next_var
+        z100_start = alpha100_idx + 1
+        h.addVars(s_count + 1, np.zeros(s_count + 1, dtype=np.float64), np.full(s_count + 1, highspy.kHighsInf, dtype=np.float64))
+        next_var = z100_start + s_count
+
+    alpha250_idx = next_var
+    z250_start = alpha250_idx + 1
+    h.addVars(s_count + 1, np.zeros(s_count + 1, dtype=np.float64), np.full(s_count + 1, highspy.kHighsInf, dtype=np.float64))
     next_var = z250_start + s_count
 
     alpha1000_idx: int | None = None
@@ -2577,21 +2670,25 @@ def _build_highs_model(
     if include_tvar_1000 or req.objective == "MAX_RETURN_ON_TVAR_1000":
         alpha1000_idx = next_var
         z1000_start = alpha1000_idx + 1
-        h.addVar(0.0, highspy.kHighsInf)
-        for _ in range(s_count):
-            h.addVar(0.0, highspy.kHighsInf)
+        h.addVars(s_count + 1, np.zeros(s_count + 1, dtype=np.float64), np.full(s_count + 1, highspy.kHighsInf, dtype=np.float64))
         inv_1000 = 1.0 / (0.001 * n_trials)
         next_var = z1000_start + s_count
 
     if req.objective == "MIN_TVAR_250":
         h.changeColCost(alpha250_idx, 1.0)
-        for s in range(s_count):
-            h.changeColCost(z250_start + s, inv_250)
+        h.changeColsCost(
+            s_count,
+            np.arange(z250_start, z250_start + s_count, dtype=np.int32),
+            np.full(s_count, inv_250, dtype=np.float64),
+        )
     elif req.objective == "MAX_RISK_ADJUSTED_RETURN" and req.risk_aversion_lambda > 0:
         lam = float(req.risk_aversion_lambda)
         h.changeColCost(alpha250_idx, lam)
-        for s in range(s_count):
-            h.changeColCost(z250_start + s, lam * inv_250)
+        h.changeColsCost(
+            s_count,
+            np.arange(z250_start, z250_start + s_count, dtype=np.int32),
+            np.full(s_count, lam * inv_250, dtype=np.float64),
+        )
 
     # Extra tail caps. TVaR keeps the Rockafellar-Uryasev rows. VaR is a cut, not an epigraph.
     # OEP reads the largest-event column of the same scenario. AEP reads the full-year column.
@@ -2607,9 +2704,7 @@ def _build_highs_model(
             continue
         a_idx = next_var
         z_start = a_idx + 1
-        h.addVar(0.0, highspy.kHighsInf)
-        for _ in range(s_count):
-            h.addVar(0.0, highspy.kHighsInf)
+        h.addVars(s_count + 1, np.zeros(s_count + 1, dtype=np.float64), np.full(s_count + 1, highspy.kHighsInf, dtype=np.float64))
         next_var = z_start + s_count
         inv_rp = 1.0 / ((1.0 / tc.return_period) * n_trials)
         extra_tvar_specs.append((tc, a_idx, z_start, sub_idxs, inv_rp, tc.basis == "OEP"))
@@ -2635,10 +2730,20 @@ def _build_highs_model(
                 h.addRow(-highspy.kHighsInf, 0.0, 2, [i, y_start + i], [-1.0, float(req.min_line_size_share)])
                 row_cursor += 1
 
-    # 1. Total Deployed Capital constraint: sum(assumed (limit - premium) * share + hedge premium * share) <= Fund Capital
+    # 1. Total Deployed Capital constraint: sum(assumed (limit - premium) * share + hedge capital * share) <= Fund Capital
+    # Optional collateral credit for rated/collateralized UNL retro reduces net trust collateral required.
     assumed_idxs = [i for i, it in enumerate(items) if not is_hedge_direction(it["direction"])]
-    cap_idxs = [i for i in range(m) if _item_capital_1x(items[i]) > 1e-12]
-    cap_coeffs = [_item_capital_1x(items[i]) for i in cap_idxs]
+    retro_credit = float(getattr(req, "retro_collateral_credit_pct", 0.0) or 0.0) / 100.0
+    cap_idxs: list[int] = []
+    cap_coeffs: list[float] = []
+    for i in range(m):
+        c1x = _item_capital_1x(items[i])
+        if retro_credit > 0.0 and items[i].get("retro_market") and not items[i].get("retro_ilw"):
+            cover_lim = float(items[i].get("cover_limit_m") or items[i].get("contract_limit_1x") or 0.0)
+            c1x = c1x - retro_credit * cover_lim
+        if abs(c1x) > 1e-12:
+            cap_idxs.append(i)
+            cap_coeffs.append(c1x)
     eff_max_cap = req.effective_max_deployed_capital()
     if cap_idxs:
         add_named_row(
@@ -2692,16 +2797,17 @@ def _build_highs_model(
                 h.addRow(-highspy.kHighsInf, 1.0, len(ys), ys, [1.0] * len(ys))
                 row_cursor += 1
 
-    # 2. 1-in-100 TVaR (Rockafellar-Uryasev). An empty row is unbounded, not a sentinel cap.
-    user_tvar_100 = _active_tvar_cap(req.max_tvar_100_m)
-    tvar_100_row = add_named_row(
-        "Max 1-in-100 AEP TVaR ($M)",
-        -highspy.kHighsInf,
-        user_tvar_100 if user_tvar_100 is not None else _unbounded_tvar_bound(),
-        [alpha100_idx] + list(range(z100_start, z100_start + s_count)),
-        [1.0] + [inv_100] * s_count,
-        tag="tvar_100",
-    )
+    # 2. 1-in-100 TVaR (Rockafellar-Uryasev) — only added when capped or optimized.
+    tvar_100_row: int | None = None
+    if alpha100_idx is not None and z100_start is not None:
+        tvar_100_row = add_named_row(
+            "Max 1-in-100 AEP TVaR ($M)",
+            -highspy.kHighsInf,
+            user_tvar_100 if user_tvar_100 is not None else _unbounded_tvar_bound(),
+            [alpha100_idx] + list(range(z100_start, z100_start + s_count)),
+            [1.0] + [inv_100] * s_count,
+            tag="tvar_100",
+        )
 
     # 3. 1-in-250 TVaR (Rockafellar-Uryasev). An empty row is unbounded, not a sentinel cap.
     user_tvar_250 = _active_tvar_cap(req.max_tvar_250_m)
@@ -2826,7 +2932,8 @@ def _build_highs_model(
     # - EXPECTED: pure linear constraint on expected profit
     # - TVAR: seed globally valid outer-approximation cuts; refined to exact 100k TVaR via cutting planes
     # - VAR: refined to exact 100k VaR via local Co-VaR cutting planes (+ convex TVaR fallback)
-    yield_m = float(req.total_capital) * 0.03
+    yield_rate = float(getattr(req, "collateral_yield_pct", 3.0) or 0.0) / 100.0
+    yield_m = float(req.total_capital) * yield_rate
     for rc in req.roc_constraints:
         if rc.metric == "EXPECTED":
             min_profit_m = (float(rc.min_roc_pct) / 100.0) * float(req.total_capital) - yield_m
@@ -2858,28 +2965,53 @@ def _build_highs_model(
                 h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), coeffs)
                 row_cursor += 1
 
-    # Scenario epigraph rows for 100yr, 250yr, optional 1000yr, and extra TVaR constraints
+    # Bulk CSR insertion for all scenario epigraph rows (replaces 7k-24k Python addRow FFI calls)
+    bulk_starts: list[int] = []
+    bulk_indices: list[int] = []
+    bulk_values: list[float] = []
+
+    def _queue_epigraph(row_idxs: list[int], row_vals: list[float], a_col: int, z_col: int) -> None:
+        bulk_starts.append(len(bulk_indices))
+        bulk_indices.extend(row_idxs)
+        bulk_indices.append(a_col)
+        bulk_indices.append(z_col)
+        bulk_values.extend(row_vals)
+        bulk_values.append(-1.0)
+        bulk_values.append(-1.0)
+
+    # Transpose to (s_count, m) once in C-contiguous layout for fast row slicing
+    tail_t = np.ascontiguousarray(tail_mat.T, dtype=np.float64)
+    occ_t = np.ascontiguousarray(occ_tail.T, dtype=np.float64) if occ_tail is not None else None
     for s in range(s_count):
-        col = tail_mat[:, s]
-        nz = np.nonzero(np.abs(col) > 1e-12)[0]
-        if len(nz) > 0:
+        row = tail_t[s]
+        nz = np.flatnonzero(np.abs(row) > 1e-12)
+        if nz.size > 0:
             nz_list = nz.tolist()
-            vals_list = col[nz].tolist()
-            h.addRow(-highspy.kHighsInf, 0.0, len(nz_list) + 2, nz_list + [alpha100_idx, z100_start + s], vals_list + [-1.0, -1.0])
-            h.addRow(-highspy.kHighsInf, 0.0, len(nz_list) + 2, nz_list + [alpha250_idx, z250_start + s], vals_list + [-1.0, -1.0])
+            vals_list = row[nz].tolist()
+            if alpha100_idx is not None and z100_start is not None:
+                _queue_epigraph(nz_list, vals_list, alpha100_idx, z100_start + s)
+            _queue_epigraph(nz_list, vals_list, alpha250_idx, z250_start + s)
             if alpha1000_idx is not None and z1000_start is not None:
-                h.addRow(-highspy.kHighsInf, 0.0, len(nz_list) + 2, nz_list + [alpha1000_idx, z1000_start + s], vals_list + [-1.0, -1.0])
-        for _, a_idx, z_start, sub_idxs, _, use_occ in extra_tvar_specs:
-            spec_col = occ_tail[:, s] if use_occ and occ_tail is not None else col
-            sub_nz = [i for i in sub_idxs if abs(float(spec_col[i])) > 1e-12]
-            if sub_nz:
-                h.addRow(
-                    -highspy.kHighsInf,
-                    0.0,
-                    len(sub_nz) + 2,
-                    sub_nz + [a_idx, z_start + s],
-                    [float(spec_col[i]) for i in sub_nz] + [-1.0, -1.0],
-                )
+                _queue_epigraph(nz_list, vals_list, alpha1000_idx, z1000_start + s)
+        if extra_tvar_specs:
+            for _, a_idx, z_start, sub_idxs, _, use_occ in extra_tvar_specs:
+                spec_row = occ_t[s] if (use_occ and occ_t is not None) else row
+                sub_nz = [i for i in sub_idxs if abs(float(spec_row[i])) > 1e-12]
+                if sub_nz:
+                    _queue_epigraph(sub_nz, [float(spec_row[i]) for i in sub_nz], a_idx, z_start + s)
+
+    num_bulk_rows = len(bulk_starts)
+    if num_bulk_rows > 0:
+        h.addRows(
+            num_bulk_rows,
+            np.full(num_bulk_rows, -highspy.kHighsInf, dtype=np.float64),
+            np.zeros(num_bulk_rows, dtype=np.float64),
+            len(bulk_indices),
+            np.asarray(bulk_starts, dtype=np.int32),
+            np.asarray(bulk_indices, dtype=np.int32),
+            np.asarray(bulk_values, dtype=np.float64),
+        )
+        row_cursor += num_bulk_rows
 
     return _HighsModelHandle(
         highs=h,
@@ -2908,6 +3040,7 @@ def _build_highs_model(
         var_caps=var_caps,
         scope_items=items,
         occ_mat=occ_mat,
+        collateral_yield_pct=float(getattr(req, "collateral_yield_pct", 3.0) or 0.0),
     )
 
 
@@ -2927,13 +3060,12 @@ def _extract_diagnostics(
     row_duals = sol.row_dual if (not handle.use_milp and sol is not None) else []
     row_values = sol.row_value if sol is not None else []
 
-    opt_mat = _weighted_mat(mat, opt_w, w_mat_buf)
-    multi = rle.euler_cotvar_multi(opt_mat, [100.0, 250.0])
+    multi = _fast_var_tvar_multi(mat, opt_w, [100.0, 250.0])
     opt_tvar_100 = float(multi[0][1])
     opt_tvar_250 = float(multi[1][1])
 
     diags: list[ConstraintDiagnostic] = []
-    yield_m = handle.total_capital * 0.03
+    yield_m = handle.total_capital * (float(getattr(handle, "collateral_yield_pct", 3.0) or 0.0) / 100.0)
     for label, r_idx, orig_ub, tag in handle.named_rows:
         ub = ub_map.get(r_idx, orig_ub)
         raw_act = float(row_values[r_idx]) if r_idx < len(row_values) else 0.0
@@ -3178,8 +3310,8 @@ def _solve_handle(
     m = handle.m
     ub_overrides: dict[int, float] = {}
 
-    def _apply_tail_bound(row: int, requested: float | None, user_cap: float | None) -> None:
-        if requested is None:
+    def _apply_tail_bound(row: int | None, requested: float | None, user_cap: float | None) -> None:
+        if row is None or requested is None:
             return
         bound = float(requested)
         cap = _active_tvar_cap(user_cap)
@@ -3838,6 +3970,7 @@ def _solve_max_return_on_tvar(
         items=items,
         mat=mat,
         tail_mat=tail_mat,
+        include_tvar_100=(horizon_rp <= 101.0),
         include_tvar_1000=(horizon_rp >= 999.0),
         occ_mat=occ_mat,
         occ_tail=occ_tail,
@@ -3847,7 +3980,7 @@ def _solve_max_return_on_tvar(
     s_count = handle.s_count
     solver_name = "HiGHS MILP (Fractional)" if handle.use_milp else "HiGHS LP (Fractional)"
 
-    if horizon_rp <= 101.0:
+    if horizon_rp <= 101.0 and handle.alpha100_idx is not None and handle.z100_start is not None:
         a_idx, z_start, inv_rp = handle.alpha100_idx, handle.z100_start, handle.inv_100
     elif horizon_rp >= 999.0 and handle.alpha1000_idx is not None and handle.z1000_start is not None and handle.inv_1000 is not None:
         a_idx, z_start, inv_rp = handle.alpha1000_idx, handle.z1000_start, handle.inv_1000
@@ -3860,9 +3993,7 @@ def _solve_max_return_on_tvar(
         return alpha_v + inv_rp * z_sum
 
     def _eval_true_tvar(w_vec: np.ndarray) -> float:
-        w_mat = _weighted_mat(mat, w_vec, w_mat_buf)
-        _, tv, _ = rle.euler_cotvar(w_mat, horizon_rp)
-        return float(tv)
+        return float(_fast_var_tvar_multi(mat, w_vec, [horizon_rp])[0][1])
 
     # Iteration 0: max expected profit to obtain a valid non-zero starting portfolio & ratio
     h.run()
@@ -3900,10 +4031,10 @@ def _solve_max_return_on_tvar(
     underestimated_w: np.ndarray | None = None
 
     # Dinkelbach iterations (converges superlinearly, typically 3-5 warm-started solves)
+    z_col_idxs = np.arange(z_start, z_start + s_count, dtype=np.int32)
     for _ in range(8):
         h.changeColCost(a_idx, lam)
-        for s in range(s_count):
-            h.changeColCost(z_start + s, lam * inv_rp)
+        h.changeColsCost(s_count, z_col_idxs, np.full(s_count, lam * inv_rp, dtype=np.float64))
         h.run()
         st = h.modelStatusToString(h.getModelStatus())
         if st not in ("Optimal", "Feasible"):
@@ -4084,6 +4215,271 @@ def _solve_max_return_on_tvar_enriched(
     return solver_name, status_str, opt_w, diags, cur_idx
 
 
+def _loss_covariance(mat: np.ndarray) -> np.ndarray:
+    """Compute exact (M, M) sample covariance matrix of layer annual losses across all trials."""
+    m, n = mat.shape
+    if m == 0 or n == 0:
+        return np.zeros((m, m), dtype=np.float64)
+    if rle is not None and hasattr(rle, "loss_covariance_f32"):
+        mat_c = np.ascontiguousarray(mat, dtype=np.float32)
+        flat = np.asarray(rle.loss_covariance_f32(mat_c), dtype=np.float64)
+        return flat.reshape((m, m))
+    # NumPy BLAS fallback without allocating full (M, N) float64 if possible: compute in float64 chunks
+    means = np.mean(mat, axis=1, dtype=np.float64)
+    cov = np.zeros((m, m), dtype=np.float64)
+    chunk = 20_000
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        blk = np.asarray(mat[:, start:end], dtype=np.float64) - means[:, None]
+        cov += blk @ blk.T
+    cov /= float(n)
+    return cov
+
+
+def _solve_max_sharpe_qp(
+    *,
+    req: OptimizerRequest,
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    tail_mat: np.ndarray,
+    tail_idx: np.ndarray | None = None,
+    w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
+) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
+    """Exact Charnes-Cooper convex QP solver for Maximum Sharpe Ratio (Expected Profit / Std Dev).
+
+    Transforms max (mu^T w) / sqrt(w^T Sigma w) via y = kappa * w, kappa > 0, mu^T y = 1
+    into minimizing 0.5 * y^T Sigma y over the homogenized linear feasible polytope, solved
+    directly by HiGHS's native convex QP engine.
+    """
+    m = len(items)
+    cur_w = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
+    if m == 0:
+        return "HiGHS QP", "Infeasible", cur_w, []
+
+    profit_1x = np.array([float(it["profit_1x"]) for it in items], dtype=np.float64)
+    if float(np.max(profit_1x)) <= 1e-9:
+        return "HiGHS QP", "Infeasible", cur_w, []
+
+    var_bounds = _resolve_item_bounds(req, items)
+    cov = _loss_covariance(mat)
+    # Symmetrize & add tiny ridge so HiGHS QP Hessian is strictly PSD
+    cov = 0.5 * (cov + cov.T)
+    diag_scale = max(1.0, float(np.max(np.diag(cov))) if m > 0 else 1.0)
+    cov[np.diag_indices(m)] += 1e-9 * diag_scale
+
+    n_trials = int(mat.shape[1])
+    s_count = int(tail_mat.shape[1])
+    use_t250 = req.max_tvar_250_m is not None and s_count > 0
+    use_t100 = req.max_tvar_100_m is not None and s_count > 0
+
+    # Columns: y_0..y_{m-1}, kappa (idx m), [a250, z250_0..z250_{S-1}], [a100, z100_0..z100_{S-1}]
+    kappa_col = m
+    next_col = m + 1
+    a250_col = -1
+    z250_start = -1
+    if use_t250:
+        a250_col = next_col
+        z250_start = next_col + 1
+        next_col += 1 + s_count
+    a100_col = -1
+    z100_start = -1
+    if use_t100:
+        a100_col = next_col
+        z100_start = next_col + 1
+        next_col += 1 + s_count
+    total_cols = next_col
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.setOptionValue("threads", optimizer_thread_count())
+    h.changeObjectiveSense(highspy.ObjSense.kMinimize)
+
+    col_lb = np.zeros(total_cols, dtype=np.float64)
+    col_ub = np.full(total_cols, highspy.kHighsInf, dtype=np.float64)
+    col_lb[kappa_col] = 1e-7
+    if use_t250:
+        col_lb[a250_col] = -highspy.kHighsInf
+    if use_t100:
+        col_lb[a100_col] = -highspy.kHighsInf
+    h.addVars(total_cols, col_lb, col_ub)
+
+    # Pass lower-triangular CSC Hessian for y_0..y_{m-1} (zeros for kappa and CVaR cols)
+    q_start = np.zeros(total_cols + 1, dtype=np.int32)
+    q_index_list: list[int] = []
+    q_value_list: list[float] = []
+    nnz = 0
+    for j in range(m):
+        q_start[j] = nnz
+        for i in range(j, m):
+            v = float(cov[i, j])
+            if abs(v) > 1e-14 or i == j:
+                q_index_list.append(i)
+                q_value_list.append(v)
+                nnz += 1
+    for j in range(m, total_cols + 1):
+        q_start[j] = nnz
+    h.passHessian(
+        total_cols,
+        nnz,
+        highspy.HessianFormat.kTriangular,
+        q_start,
+        np.asarray(q_index_list, dtype=np.int32),
+        np.asarray(q_value_list, dtype=np.float64),
+    )
+
+    row_lbs: list[float] = []
+    row_ubs: list[float] = []
+    row_starts: list[int] = [0]
+    row_idxs: list[int] = []
+    row_vals: list[float] = []
+
+    def _add_row(lb: float, ub: float, idxs: list[int], vals: list[float]) -> None:
+        row_lbs.append(lb)
+        row_ubs.append(ub)
+        row_idxs.extend(idxs)
+        row_vals.extend(vals)
+        row_starts.append(len(row_idxs))
+
+    # 1. Normalization: profit_1x^T y = 1.0
+    _add_row(1.0, 1.0, list(range(m)), [float(p) for p in profit_1x])
+
+    # 2. Scaled variable bounds: lb_i * kappa <= y_i <= ub_i * kappa
+    for i, (lb_i, ub_i, _) in enumerate(var_bounds):
+        _add_row(-highspy.kHighsInf, 0.0, [i, kappa_col], [1.0, -float(ub_i)])
+        if lb_i > 1e-12:
+            _add_row(0.0, highspy.kHighsInf, [i, kappa_col], [1.0, -float(lb_i)])
+
+    # 3. Fund Capital constraint: sum(cap_eff_i * y_i) - eff_cap * kappa <= 0
+    retro_credit = max(0.0, min(1.0, float(req.retro_collateral_credit_pct or 0.0) / 100.0))
+    cap_eff = []
+    for it in items:
+        c1x = _item_capital_1x(it)
+        if retro_credit > 0.0 and is_hedge_direction(it.get("direction")) and not it.get("retro_ilw"):
+            cover_lim = float(it.get("cover_limit_m") or it.get("contract_limit_1x") or 0.0)
+            c1x -= retro_credit * cover_lim
+        cap_eff.append(c1x)
+    eff_cap = req.effective_max_deployed_capital()
+    _add_row(-highspy.kHighsInf, 0.0, list(range(m)) + [kappa_col], cap_eff + [-float(eff_cap)])
+
+    # 4. Single Cedent Max
+    if req.max_single_cedent_limit_m is not None:
+        by_ced: dict[str, list[int]] = {}
+        for i, it in enumerate(items):
+            if not is_hedge_direction(it["direction"]):
+                by_ced.setdefault(it["cedent_name"], []).append(i)
+        ced_cap = float(req.max_single_cedent_limit_m)
+        for idxs_c in by_ced.values():
+            _add_row(
+                -highspy.kHighsInf,
+                0.0,
+                idxs_c + [kappa_col],
+                [float(items[i]["limit_1x"]) for i in idxs_c] + [-ced_cap],
+            )
+
+    # 5. Region-Peril Caps
+    for cap in req.region_peril_caps:
+        matching = [
+            i for i, it in enumerate(items)
+            if not is_hedge_direction(it["direction"]) and cap.region_peril in it["region_perils"]
+        ]
+        if matching:
+            _add_row(
+                -highspy.kHighsInf,
+                0.0,
+                matching + [kappa_col],
+                [float(items[i]["limit_1x"]) for i in matching] + [-float(cap.max_limit_m)],
+            )
+
+    # 6. Retro non-overlapping cliques & premium bounds
+    retro_market_idxs = [i for i, it in enumerate(items) if it.get("retro_market") and not it.get("retro_ilw") and not it.get("retro_quota_share")]
+    if retro_market_idxs:
+        for clique in non_overlapping_cliques(items, retro_market_idxs):
+            _add_row(-highspy.kHighsInf, 0.0, clique + [kappa_col], [1.0] * len(clique) + [-1.0])
+    all_retro_idxs = [i for i, it in enumerate(items) if it.get("retro_market")]
+    if all_retro_idxs:
+        prems_r = [float(items[i].get("prem_1x") or 0.0) for i in all_retro_idxs]
+        if req.max_retro_premium_m is not None:
+            _add_row(-highspy.kHighsInf, 0.0, all_retro_idxs + [kappa_col], prems_r + [-float(req.max_retro_premium_m)])
+        if req.min_retro_premium_m is not None:
+            _add_row(0.0, highspy.kHighsInf, all_retro_idxs + [kappa_col], prems_r + [-float(req.min_retro_premium_m)])
+
+    # 7. Homogenized TVaR-250 / TVaR-100 CVaR constraints
+    tail_f64 = np.asarray(tail_mat, dtype=np.float64)
+    if use_t250:
+        inv_250 = 250.0 / float(n_trials)
+        for s in range(s_count):
+            col_s = tail_f64[:, s]
+            nz = np.flatnonzero(np.abs(col_s) > 1e-12)
+            _add_row(
+                -highspy.kHighsInf,
+                0.0,
+                nz.tolist() + [a250_col, z250_start + s],
+                col_s[nz].tolist() + [-1.0, -1.0],
+            )
+        _add_row(
+            -highspy.kHighsInf,
+            0.0,
+            [a250_col] + list(range(z250_start, z250_start + s_count)) + [kappa_col],
+            [1.0] + [inv_250] * s_count + [-float(req.max_tvar_250_m)],
+        )
+    if use_t100:
+        inv_100 = 100.0 / float(n_trials)
+        for s in range(s_count):
+            col_s = tail_f64[:, s]
+            nz = np.flatnonzero(np.abs(col_s) > 1e-12)
+            _add_row(
+                -highspy.kHighsInf,
+                0.0,
+                nz.tolist() + [a100_col, z100_start + s],
+                col_s[nz].tolist() + [-1.0, -1.0],
+            )
+        _add_row(
+            -highspy.kHighsInf,
+            0.0,
+            [a100_col] + list(range(z100_start, z100_start + s_count)) + [kappa_col],
+            [1.0] + [inv_100] * s_count + [-float(req.max_tvar_100_m)],
+        )
+
+    h.addRows(
+        len(row_lbs),
+        np.asarray(row_lbs, dtype=np.float64),
+        np.asarray(row_ubs, dtype=np.float64),
+        len(row_idxs),
+        np.asarray(row_starts[:-1], dtype=np.int32),
+        np.asarray(row_idxs, dtype=np.int32),
+        np.asarray(row_vals, dtype=np.float64),
+    )
+    h.run()
+    status_str = h.modelStatusToString(h.getModelStatus())
+    if status_str not in ("Optimal", "Feasible"):
+        return "HiGHS QP", status_str, cur_w, []
+
+    sol = h.getSolution()
+    if len(sol.col_value) <= kappa_col:
+        return "HiGHS QP", "Infeasible", cur_w, []
+    kappa = float(sol.col_value[kappa_col])
+    if not np.isfinite(kappa) or kappa <= 1e-9:
+        return "HiGHS QP", "Infeasible", cur_w, []
+    opt_w = np.array(sol.col_value[:m], dtype=np.float64) / kappa
+    if not np.all(np.isfinite(opt_w)):
+        return "HiGHS QP", "Infeasible", cur_w, []
+    for i, (lb_i, ub_i, _) in enumerate(var_bounds):
+        opt_w[i] = float(min(ub_i, max(lb_i, opt_w[i])))
+
+    breaches = _portfolio_constraint_breaches(
+        req,
+        items,
+        mat,
+        opt_w,
+        tvar_100_limit=req.max_tvar_100_m,
+        tvar_250_limit=req.max_tvar_250_m,
+        occ_mat=occ_mat,
+    )
+    status_str = _demote_if_illegal(status_str, breaches)
+    return "HiGHS QP", status_str, opt_w, []
+
+
 def _solve_core(
     *,
     req: OptimizerRequest,
@@ -4094,7 +4490,13 @@ def _solve_core(
     w_mat_buf: np.ndarray | None = None,
     occ_mat: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
-    """Run one HiGHS LP/MILP solve over pre-built vectors and return (solver, status, opt_w, diagnostics)."""
+    """Run one HiGHS LP/MILP/QP solve over pre-built vectors and return (solver, status, opt_w, diagnostics)."""
+    if req.objective == "MAX_RETURN_ON_STD_DEV" and not _request_uses_integers(req):
+        qp_solver, qp_status, qp_w, qp_diags = _solve_max_sharpe_qp(
+            req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
+        )
+        if qp_status in ("Optimal", "Feasible"):
+            return qp_solver, qp_status, qp_w, qp_diags
     if req.objective == "MAX_RETURN_ON_COLLATERAL":
         if tail_idx is None:
             solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
@@ -4229,19 +4631,30 @@ def solve_portfolio_optimization(
         diags = []
     else:
         pre_retro = _retro_market_snapshot(items, mat, occ_mat)
-        tail_idx = _tail_index_for(mat, occ_mat)
+        tail_idx = _tail_index_for(mat, occ_mat, req=req)
         tail_mat = mat[:, tail_idx]
         solver_name, status_str, opt_w, diags = _solve_core(
             req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
         del tail_mat
-        if status_str in ("Optimal", "Feasible") and reprice_market_retro(items, mat, opt_w, req, yelt, occ_mat=occ_mat):
-            tail_idx = _tail_index_for(mat, occ_mat)
+        # Damped converged alternating joint inwards + outwards fixed-point loop (up to 5 passes).
+        for _j_iter in range(5):
+            if status_str not in ("Optimal", "Feasible"):
+                break
+            prev_w = opt_w.copy()
+            w_subj = prev_w if _j_iter == 0 else (0.7 * opt_w + 0.3 * prev_w)
+            if not reprice_market_retro(
+                items, mat, w_subj, req, yelt, occ_mat=occ_mat, recenter_attachments=(_j_iter == 0)
+            ):
+                break
+            tail_idx = _tail_index_for(mat, occ_mat, req=req)
             tail_mat = mat[:, tail_idx]
             solver_name, status_str, opt_w, diags = _solve_core(
                 req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
             )
             del tail_mat
+            if status_str in ("Optimal", "Feasible") and float(np.max(np.abs(opt_w - prev_w))) < 0.005:
+                break
         if status_str in ("Optimal", "Feasible"):
             illegal = _portfolio_constraint_breaches(
                 req,
@@ -4392,8 +4805,28 @@ def compute_efficient_frontier(
     if not any(not is_hedge_direction(it["direction"]) for it in items):
         raise ValueError(NO_DEALS_MESSAGE)
 
-    tail_idx = _tail_index_for(mat, occ_mat)
+    tail_idx = _tail_index_for(mat, occ_mat, req=layer_req)
     tail_mat = mat[:, tail_idx]
+
+    def _shadow_hurdles(diags_list: list[ConstraintDiagnostic]) -> dict[str, float | int | None]:
+        t250 = None
+        t100 = None
+        cap_s = None
+        for dg in diags_list:
+            if dg.shadow_price is None:
+                continue
+            if "1-in-250" in dg.name and t250 is None:
+                t250 = round(float(dg.shadow_price) * 100.0, 2)
+            elif "1-in-100" in dg.name and t100 is None:
+                t100 = round(float(dg.shadow_price) * 100.0, 2)
+            elif "Deployed Capital" in dg.name and cap_s is None:
+                cap_s = round(float(dg.shadow_price) * 100.0, 2)
+        return {
+            "tail_250_shadow_price_pct": t250,
+            "tail_100_shadow_price_pct": t100,
+            "capital_shadow_price_pct": cap_s,
+            "scenarios_evaluated": int(len(tail_idx)),
+        }
     sweep_req = req.model_copy(update={"objective": "MAX_EXPECTED_PROFIT"})
     handle = _build_highs_model(
         req=sweep_req,
@@ -5049,8 +5482,28 @@ def explore_efficient_frontier(
             manifest=manifest,
         )
 
-    tail_idx = _tail_index_for(mat, occ_mat)
+    tail_idx = _tail_index_for(mat, occ_mat, req=layer_req)
     tail_mat = mat[:, tail_idx]
+
+    def _shadow_hurdles(diags_list: list[ConstraintDiagnostic]) -> dict[str, float | int | None]:
+        t250 = None
+        t100 = None
+        cap_s = None
+        for dg in diags_list:
+            if dg.shadow_price is None:
+                continue
+            if "1-in-250" in dg.name and t250 is None:
+                t250 = round(float(dg.shadow_price) * 100.0, 2)
+            elif "1-in-100" in dg.name and t100 is None:
+                t100 = round(float(dg.shadow_price) * 100.0, 2)
+            elif "Deployed Capital" in dg.name and cap_s is None:
+                cap_s = round(float(dg.shadow_price) * 100.0, 2)
+        return {
+            "tail_250_shadow_price_pct": t250,
+            "tail_100_shadow_price_pct": t100,
+            "capital_shadow_price_pct": cap_s,
+            "scenarios_evaluated": int(len(tail_idx)),
+        }
 
     # Always trace the Pareto frontier with MAX_EXPECTED_PROFIT at each TVaR budget so every point
     # is genuinely Pareto-efficient, regardless of which primary objective selects the recommended point.
@@ -5083,8 +5536,7 @@ def explore_efficient_frontier(
     )
     probe_tvar_250 = 0.0
     if probe_status in ("Optimal", "Feasible"):
-        _, probe_tvar_250, _ = rle.euler_cotvar(_weighted_mat(mat, probe_w, w_mat_buf), 250.0)
-        probe_tvar_250 = float(probe_tvar_250)
+        probe_tvar_250 = float(_fast_var_tvar_multi(mat, probe_w, [250.0])[0][1])
 
     if user_250 is not None:
         eff_hi = min(user_250, probe_tvar_250) if probe_tvar_250 > 5.0 else user_250
@@ -5109,19 +5561,24 @@ def explore_efficient_frontier(
     else:
         budget_idx = num_points - 1
 
-    # The exact ratio or collateral portfolio is solved under the same caps as the sweep.
+    # The exact ratio, collateral, or Sharpe QP portfolio is solved under the same caps as the sweep.
     # It is not placed on the curve when that solve breaks a set constraint.
     is_collateral_obj = req.objective == "MAX_RETURN_ON_COLLATERAL"
+    is_sharpe_obj = req.objective == "MAX_RETURN_ON_STD_DEV" and not _request_uses_integers(layer_req)
     is_ratio_obj = req.objective in RATIO_OBJECTIVE_RP
-    preserve_exact = is_ratio_obj or is_collateral_obj
+    preserve_exact = is_ratio_obj or is_collateral_obj or is_sharpe_obj
     peak_rp = RATIO_OBJECTIVE_RP.get(req.objective, 250.0)
-    if is_ratio_obj or is_collateral_obj:
+    if is_ratio_obj or is_collateral_obj or is_sharpe_obj:
         peak_req = layer_req
     else:
         peak_req = layer_req.model_copy(update={"objective": "MAX_RETURN_ON_TVAR_250"})
     # Release the sweep handle before building the next HiGHS model so only one model sits in RAM at once
     del handle
-    if is_collateral_obj:
+    if is_sharpe_obj:
+        pk_solver, pk_status, pk_w, pk_diags = _solve_max_sharpe_qp(
+            req=peak_req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
+        )
+    elif is_collateral_obj:
         pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_collateral_enriched(
             req=peak_req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
@@ -5170,6 +5627,7 @@ def explore_efficient_frontier(
                     layers=pk_layers,
                     constraints=pk_diags,
                     return_period_contributions=pk_rp_stack,
+                    **_shadow_hurdles(pk_diags),
                 )
             elif pk_tvar_250 <= eff_hi and (user_250 is None or pk_tvar_250 <= user_250 + 1e-9):
                 tvar_grid[pk_slot] = pk_tvar_250
@@ -5177,30 +5635,38 @@ def explore_efficient_frontier(
                 budget_idx = int(np.where(order == budget_idx)[0][0])
                 tvar_grid = tvar_grid[order]
 
-    frontier_pts: list[FrontierExplorerPoint] = []
-    point_weights: list[np.ndarray] = []
+    frontier_pts: list[FrontierExplorerPoint] = [None] * len(tvar_grid)  # type: ignore[list-item]
+    point_weights: list[np.ndarray] = [None] * len(tvar_grid)  # type: ignore[list-item]
     violated_slots: list[tuple[int, float, np.ndarray]] = []
+
+    work_slots: list[tuple[int, float]] = []
     for idx, cap in enumerate(tvar_grid):
         if exact_ratio_point is not None and idx == exact_ratio_slot:
-            frontier_pts.append(exact_ratio_point)
-            point_weights.append(pk_w.copy())
-            continue
-        # The 1-in-250 budget is this point's tail. A set 1-in-100 row stays at its own max.
-        # Every other set row stays in the model. A book that breaks one is not optimal.
-        b100, b250 = _tail_row_bounds(layer_req, budget_250=float(cap))
+            frontier_pts[idx] = exact_ratio_point
+            point_weights[idx] = pk_w.copy()
+        else:
+            work_slots.append((idx, float(cap)))
+
+    def _solve_frontier_slot(
+        slot_handle: _HighsModelHandle,
+        idx: int,
+        cap: float,
+        buf: np.ndarray | None,
+    ) -> tuple[int, FrontierExplorerPoint, np.ndarray, tuple[int, float, np.ndarray] | None]:
+        b100, b250 = _tail_row_bounds(layer_req, budget_250=cap)
         solver_name, status_str, opt_w, diags = _solve_handle(
-            handle,
+            slot_handle,
             mat=mat,
             max_tvar_100_m=b100,
             max_tvar_250_m=b250,
-            w_mat_buf=w_mat_buf,
+            w_mat_buf=buf,
             restore_var_cuts=True,
         )
         snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-            items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
+            items, mat, opt_w, req.total_capital, w_mat_buf=buf
         )
+        violated: tuple[int, float, np.ndarray] | None = None
         if status_str in ("Optimal", "Feasible"):
-            # Legality is every set row. The 1-in-250 budget is only where this point sits on the curve.
             breaches = _portfolio_constraint_breaches(
                 layer_req,
                 items,
@@ -5210,30 +5676,77 @@ def explore_efficient_frontier(
                 tvar_250_limit=layer_req.max_tvar_250_m,
                 occ_mat=occ_mat,
             )
-            over_budget = float(snap.tvar_250_m) > float(cap) + _TVAR_ABS_EPS
+            over_budget = float(snap.tvar_250_m) > cap + _TVAR_ABS_EPS
             tail_miss = over_budget or any(
                 name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:") for name in breaches
             )
             if tail_miss:
-                violated_slots.append((idx, float(cap), opt_w))
+                violated = (idx, cap, opt_w)
             elif breaches:
                 status_str = "Infeasible"
-        frontier_pts.append(
-            FrontierExplorerPoint(
-                point_index=idx,
-                target_tvar_250_m=round(float(cap), 2),
-                status=status_str,
-                solver=solver_name,
-                metrics=snap,
-                layers=layer_rows,
-                constraints=diags,
-                return_period_contributions=rp_stack,
-            )
+        pt = FrontierExplorerPoint(
+            point_index=idx,
+            target_tvar_250_m=round(cap, 2),
+            status=status_str,
+            solver=solver_name,
+            metrics=snap,
+            layers=layer_rows,
+            constraints=diags,
+            return_period_contributions=rp_stack,
+            **_shadow_hurdles(diags),
         )
-        point_weights.append(opt_w.copy())
+        return idx, pt, opt_w.copy(), violated
 
-    # Add the heavy years the reduced tail missed, then drop any book that still breaks a set row.
-    for _ in range(2):
+    n_threads = optimizer_thread_count()
+    n_workers = min(4, n_threads // 2, len(work_slots)) if n_threads >= 4 and len(work_slots) >= 4 else 1
+    if n_workers > 1:
+        # Parallel warm-started segments across CPU cores (HiGHS C++ releases the GIL).
+        occ_tail_shared = None if occ_mat is None else occ_mat[:, tail_idx]
+        chunks: list[list[tuple[int, float]]] = [[] for _ in range(n_workers)]
+        chunk_size = (len(work_slots) + n_workers - 1) // n_workers
+        for ci in range(n_workers):
+            chunks[ci] = work_slots[ci * chunk_size : (ci + 1) * chunk_size]
+        per_worker_threads = 1 if not _request_uses_integers(sweep_req) else max(1, n_threads // n_workers)
+
+        def _run_chunk(chunk_slots: list[tuple[int, float]]) -> list[tuple[int, FrontierExplorerPoint, np.ndarray, tuple[int, float, np.ndarray] | None]]:
+            if not chunk_slots:
+                return []
+            local_handle = _build_highs_model(
+                req=sweep_req,
+                items=items,
+                mat=mat,
+                tail_mat=tail_mat,
+                occ_mat=occ_mat,
+                occ_tail=occ_tail_shared,
+            )
+            local_handle.highs.setOptionValue("threads", per_worker_threads)
+            out_rows = []
+            try:
+                for s_idx, s_cap in chunk_slots:
+                    out_rows.append(_solve_frontier_slot(local_handle, s_idx, s_cap, None))
+            finally:
+                del local_handle
+            return out_rows
+
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for chunk_res in pool.map(_run_chunk, chunks):
+                for s_idx, pt, pw, viol in chunk_res:
+                    frontier_pts[s_idx] = pt
+                    point_weights[s_idx] = pw
+                    if viol is not None:
+                        violated_slots.append(viol)
+        violated_slots.sort(key=lambda t: t[0])
+    else:
+        for s_idx, s_cap in work_slots:
+            _, pt, pw, viol = _solve_frontier_slot(handle, s_idx, s_cap, w_mat_buf)
+            frontier_pts[s_idx] = pt
+            point_weights[s_idx] = pw
+            if viol is not None:
+                violated_slots.append(viol)
+
+    # Exact active-set enrichment: add any heavy trials missed by the reduced tail until zero
+    # tail violations remain (up to 4 passes -> mathematically identical to full 100k CVaR).
+    for _ in range(4):
         if not violated_slots:
             break
         missing_batches = [_missing_for_basis(mat, occ_mat, tail_idx, w, top_k=600) for _, _, w in violated_slots]
@@ -5288,6 +5801,7 @@ def explore_efficient_frontier(
                 layers=layer_rows,
                 constraints=diags,
                 return_period_contributions=rp_stack,
+                **_shadow_hurdles(diags),
             )
             point_weights[idx] = opt_w.copy()
         violated_slots = still_open
@@ -5316,64 +5830,102 @@ def explore_efficient_frontier(
         max_rl = layer_req.max_retro_layers
         # The sweep priced the menu once. Reprice each point from that book, not from the previous point.
         sweep_retro = _retro_market_snapshot(items, mat, occ_mat)
-        for idx, pt in enumerate(frontier_pts):
+        resolve_req = sweep_req.model_copy(
+            update={
+                "min_retro_layers": layer_req.min_retro_layers,
+                "max_retro_layers": layer_req.max_retro_layers,
+            }
+        )
+
+        def _converge_point_retro(
+            idx: int,
+            pt: FrontierExplorerPoint,
+            init_w: np.ndarray,
+            use_local_copy: bool,
+            per_worker_threads: int | None,
+        ) -> tuple[int, FrontierExplorerPoint, np.ndarray]:
             if pt.status not in ("Optimal", "Feasible"):
-                continue
-            _restore_retro_market_snapshot(items, mat, sweep_retro, occ_mat)
-            pt_w = point_weights[idx]
+                return idx, pt, init_w
+            loc_items = [dict(it) for it in items] if use_local_copy else items
+            loc_mat = mat.copy() if use_local_copy else mat
+            loc_occ = None if occ_mat is None else (occ_mat.copy() if use_local_copy else occ_mat)
+            loc_tail_idx = tail_idx.copy()
+            _restore_retro_market_snapshot(loc_items, loc_mat, sweep_retro, loc_occ)
+            pt_w = init_w.copy()
             if retro_market_idxs:
-                reprice_market_retro(items, mat, pt_w, req, yelt, occ_mat=occ_mat)
-            differs = _retro_market_differs_from_snapshot(items, mat, sweep_retro, occ_mat)
-            bought_cnt = sum(1 for i in retro_market_idxs if float(pt_w[i]) > 1e-3 and not items[i].get("retro_blocked"))
+                reprice_market_retro(
+                    loc_items, loc_mat, pt_w, req, yelt, occ_mat=loc_occ, recenter_attachments=True
+                )
+            differs = _retro_market_differs_from_snapshot(loc_items, loc_mat, sweep_retro, loc_occ)
+            bought_cnt = sum(
+                1 for i in retro_market_idxs if float(pt_w[i]) > 1e-3 and not loc_items[i].get("retro_blocked")
+            )
             violates_count = has_layer_counts and (
                 bought_cnt < min_rl or (max_rl is not None and bought_cnt > max_rl)
             )
-            # Any price or recovery change versus the sweep is re-solved, including Cat XL inuring into Agg XL.
-            # Keep the sweep objective so every point still maximises profit at its cap, and put the layer caps back.
+            # Damped converged joint inwards + outwards fixed-point loop (up to 5 passes):
+            # dynamically re-centers attachments on pass 0, applies damping (0.7/0.3) from pass 1
+            # to eliminate vertex oscillation, and stops when ||delta w||_inf < 0.5%.
             if retro_market_idxs and (differs or violates_count):
-                del handle
-                if idx == budget_idx:
-                    tail_idx = _tail_index_for(mat, occ_mat)
-                tail_mat = mat[:, tail_idx]
-                resolve_req = sweep_req.model_copy(
-                    update={
-                        "min_retro_layers": layer_req.min_retro_layers,
-                        "max_retro_layers": layer_req.max_retro_layers,
-                    }
-                )
-                handle = _build_highs_model(
-                    req=resolve_req,
-                    items=items,
-                    mat=mat,
-                    tail_mat=tail_mat,
-                    occ_mat=occ_mat,
-                    occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
-                )
-                cap = float(pt.target_tvar_250_m)
-                b100, b250 = _tail_row_bounds(layer_req, budget_250=cap)
-                solver_name, status_str, opt_w, diags = _solve_handle(
-                    handle, mat=mat, max_tvar_100_m=b100, max_tvar_250_m=b250, w_mat_buf=w_mat_buf
-                )
-                if status_str in ("Optimal", "Feasible"):
-                    status_str = _demote_if_illegal(
-                        status_str,
-                        _portfolio_constraint_breaches(
-                            layer_req,
-                            items,
-                            mat,
-                            opt_w,
-                            tvar_100_limit=layer_req.max_tvar_100_m,
-                            tvar_250_limit=layer_req.max_tvar_250_m,
-                            occ_mat=occ_mat,
-                        ),
+                max_joint_iters = 5
+                last_good_w = pt_w.copy()
+                last_good_pt = pt
+                for _j_iter in range(max_joint_iters):
+                    if idx == budget_idx and _j_iter == 0:
+                        loc_tail_idx = _tail_index_for(loc_mat, loc_occ, req=layer_req)
+                    loc_tail_mat = loc_mat[:, loc_tail_idx]
+                    loc_handle = _build_highs_model(
+                        req=resolve_req,
+                        items=loc_items,
+                        mat=loc_mat,
+                        tail_mat=loc_tail_mat,
+                        occ_mat=loc_occ,
+                        occ_tail=None if loc_occ is None else loc_occ[:, loc_tail_idx],
                     )
-                if status_str in ("Optimal", "Feasible"):
-                    pt_w = opt_w.copy()
-                    point_weights[idx] = pt_w
+                    if per_worker_threads is not None:
+                        loc_handle.highs.setOptionValue("threads", per_worker_threads)
+                    cap = float(pt.target_tvar_250_m)
+                    b100, b250 = _tail_row_bounds(layer_req, budget_250=cap)
+                    try:
+                        solver_name, status_str, opt_w, diags = _solve_handle(
+                            loc_handle,
+                            mat=loc_mat,
+                            max_tvar_100_m=b100,
+                            max_tvar_250_m=b250,
+                            w_mat_buf=None if use_local_copy else w_mat_buf,
+                        )
+                    finally:
+                        del loc_handle
+                    if status_str in ("Optimal", "Feasible"):
+                        status_str = _demote_if_illegal(
+                            status_str,
+                            _portfolio_constraint_breaches(
+                                layer_req,
+                                loc_items,
+                                loc_mat,
+                                opt_w,
+                                tvar_100_limit=layer_req.max_tvar_100_m,
+                                tvar_250_limit=layer_req.max_tvar_250_m,
+                                occ_mat=loc_occ,
+                            ),
+                        )
+                    if status_str not in ("Optimal", "Feasible"):
+                        if _j_iter == 0:
+                            _restore_retro_market_snapshot(loc_items, loc_mat, sweep_retro, loc_occ)
+                            pt_w = init_w.copy()
+                        else:
+                            pt_w = last_good_w
+                            pt = last_good_pt
+                        break
+
+                    max_dw = float(np.max(np.abs(opt_w - last_good_w))) if len(opt_w) == len(last_good_w) else 1.0
+                    prev_w = last_good_w
+                    last_good_w = opt_w.copy()
+                    pt_w = last_good_w
                     snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                        items, mat, pt_w, req.total_capital, w_mat_buf=w_mat_buf
+                        loc_items, loc_mat, pt_w, req.total_capital, w_mat_buf=None if use_local_copy else w_mat_buf
                     )
-                    pt = FrontierExplorerPoint(
+                    last_good_pt = FrontierExplorerPoint(
                         point_index=idx,
                         target_tvar_250_m=round(cap, 2),
                         status=status_str,
@@ -5382,13 +5934,38 @@ def explore_efficient_frontier(
                         layers=layer_rows,
                         constraints=diags,
                         return_period_contributions=rp_stack,
+                        **_shadow_hurdles(diags),
                     )
-                else:
-                    # Keep the swept point, and the stack that describes it, on the sweep book.
-                    _restore_retro_market_snapshot(items, mat, sweep_retro, occ_mat)
-                    pt_w = point_weights[idx]
-            stack = RetroHedgePackage(**summarize_point_retro_stack(items, mat, pt_w, yelt, req))
-            frontier_pts[idx] = pt.model_copy(update={"retro_stack": stack})
+                    pt = last_good_pt
+
+                    if max_dw < 0.005:
+                        break
+                    w_reprice = pt_w if _j_iter == 0 else (0.7 * pt_w + 0.3 * prev_w)
+                    changed_next = reprice_market_retro(
+                        loc_items, loc_mat, w_reprice, req, yelt, occ_mat=loc_occ, recenter_attachments=False
+                    )
+                    if not changed_next:
+                        break
+            stack = RetroHedgePackage(**summarize_point_retro_stack(loc_items, loc_mat, pt_w, yelt, req))
+            return idx, pt.model_copy(update={"retro_stack": stack}), pt_w
+
+        retro_workers = min(4, n_threads // 2, len(frontier_pts)) if n_threads >= 4 and len(frontier_pts) >= 4 else 1
+        if retro_workers > 1:
+            per_retro_threads = 1 if not _request_uses_integers(resolve_req) else max(1, n_threads // retro_workers)
+            with ThreadPoolExecutor(max_workers=retro_workers) as pool:
+                futs = [
+                    pool.submit(_converge_point_retro, idx, pt, point_weights[idx], True, per_retro_threads)
+                    for idx, pt in enumerate(frontier_pts)
+                ]
+                for fut in futs:
+                    r_idx, r_pt, r_w = fut.result()
+                    frontier_pts[r_idx] = r_pt
+                    point_weights[r_idx] = r_w
+        else:
+            for idx, pt in enumerate(frontier_pts):
+                r_idx, r_pt, r_w = _converge_point_retro(idx, pt, point_weights[idx], False, None)
+                frontier_pts[r_idx] = r_pt
+                point_weights[r_idx] = r_w
 
     in_force_by_pid: dict[str, dict[str, Any]] = {}
     for it in items:

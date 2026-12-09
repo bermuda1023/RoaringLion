@@ -112,26 +112,32 @@ export function roundBandPercents(bands: WindBand[]): number[] {
   return floors;
 }
 
-export function loadSshws(): SshwsAssumptions {
-  try {
-    const raw = window.localStorage?.getItem('kraken-sshws-assumptions');
-    if (!raw) return { ...DEFAULT_SSHWS };
-    const parsed = JSON.parse(raw) as Partial<SshwsAssumptions>;
-    const out = { ...DEFAULT_SSHWS };
-    for (const k of SSHWS_KEYS) {
-      const v = parsed[k];
-      if (v && Number.isFinite(v.mean) && Number.isFinite(v.sd)) out[k] = { mean: v.mean, sd: v.sd };
+import { fetchPreference, persistPreference } from '../api/preferences';
+
+export const SSHWS_PREF_KEY = 'sshws-assumptions';
+
+export function sanitizeSshws(raw: unknown): SshwsAssumptions {
+  const out = { ...DEFAULT_SSHWS };
+  if (!raw || typeof raw !== 'object') return out;
+  const parsed = raw as Partial<SshwsAssumptions>;
+  for (const k of SSHWS_KEYS) {
+    const v = parsed[k];
+    if (v && Number.isFinite(v.mean) && Number.isFinite(v.sd)) {
+      out[k] = { mean: v.mean, sd: v.sd };
     }
-    return out;
-  } catch {
-    return { ...DEFAULT_SSHWS };
   }
+  return out;
+}
+
+export function loadSshws(): SshwsAssumptions {
+  return { ...DEFAULT_SSHWS };
+}
+
+export async function fetchSshws(): Promise<SshwsAssumptions> {
+  const saved = await fetchPreference<Partial<SshwsAssumptions>>(SSHWS_PREF_KEY);
+  return sanitizeSshws(saved);
 }
 
 export function saveSshws(a: SshwsAssumptions): void {
-  try {
-    window.localStorage?.setItem('kraken-sshws-assumptions', JSON.stringify(a));
-  } catch {
-    // storage unavailable (private mode); keep in memory only
-  }
+  void persistPreference(SSHWS_PREF_KEY, a);
 }

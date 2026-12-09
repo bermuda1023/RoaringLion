@@ -399,6 +399,148 @@ pub fn compute_euler_cotvar_multi(
         .collect()
 }
 
+/// Compute exact (VaR, TVaR) across all trials directly from a row-major float32 layer matrix
+/// and float64 weights using Rayon parallelism, avoiding any (M, N) float64 copy.
+pub fn compute_portfolio_tvar_weighted_f32(
+    mat_f32: &[f32],
+    num_layers: usize,
+    num_trials: usize,
+    weights: &[f64],
+    return_periods: &[f64],
+) -> Vec<(f64, f64)> {
+    if num_layers == 0 || num_trials == 0 || return_periods.is_empty() {
+        return return_periods.iter().map(|_| (0.0, 0.0)).collect();
+    }
+    let active: Vec<(usize, f64)> = weights
+        .iter()
+        .enumerate()
+        .take(num_layers)
+        .filter_map(|(i, &w)| if w.abs() > 1e-12 { Some((i, w)) } else { None })
+        .collect();
+    if active.is_empty() {
+        return return_periods.iter().map(|_| (0.0, 0.0)).collect();
+    }
+
+    let port_loss: Vec<f64> = (0..num_trials)
+        .into_par_iter()
+        .map(|t| {
+            let mut acc = 0.0_f64;
+            for &(i, w) in &active {
+                acc += w * (mat_f32[i * num_trials + t] as f64);
+            }
+            acc
+        })
+        .collect();
+
+    let nf = num_trials as f64;
+    let max_k = return_periods
+        .iter()
+        .map(|&rp| ((nf / rp.max(1.0)).round() as usize).clamp(1, num_trials))
+        .max()
+        .unwrap_or(1);
+
+    let mut work = port_loss;
+    if max_k < num_trials {
+        work.select_nth_unstable_by(max_k - 1, |a, b| b.total_cmp(a));
+        work.truncate(max_k);
+    }
+    work.par_sort_unstable_by(|a, b| b.total_cmp(a));
+
+    return_periods
+        .iter()
+        .map(|&rp| {
+            let k = ((nf / rp.max(1.0)).round() as usize).clamp(1, work.len());
+            let var_val = work[k - 1];
+            let tvar_val = work[..k].iter().sum::<f64>() / (k as f64);
+            (var_val, tvar_val)
+        })
+        .collect()
+}
+
+/// Evaluate a batch of Cat XL occurrence retro covers `(attachment, limit, annual_cap)` in parallel
+/// across all trials using Rayon.
+pub fn eval_retro_cat_xl_batch_parallel(
+    trial_ids: &[u32],
+    event_subject: &[f64],
+    num_trials: usize,
+    specs: &[(f64, f64, f64)],
+) -> Vec<Vec<f64>> {
+    if num_trials == 0 || specs.is_empty() {
+        return vec![vec![0.0; num_trials]; specs.len()];
+    }
+    specs
+        .par_iter()
+        .map(|&(attachment, limit, annual_cap)| {
+            let mut ann = vec![0.0_f64; num_trials];
+            if limit <= 0.0 || annual_cap <= 0.0 {
+                return ann;
+            }
+            for (&tid, &ev) in trial_ids.iter().zip(event_subject.iter()) {
+                if ev > attachment && tid >= 1 {
+                    let idx = (tid - 1) as usize;
+                    if idx < num_trials {
+                        let rec = (ev - attachment).min(limit);
+                        let next = ann[idx] + rec;
+                        ann[idx] = if next > annual_cap { annual_cap } else { next };
+                    }
+                }
+            }
+            ann
+        })
+        .collect()
+}
+
+/// Exact symmetric sample covariance matrix of row-major `f32` layer losses `[num_layers][num_trials]`,
+/// computed in parallel via Rayon without allocating an `(M, N)` `f64` copy.
+pub fn compute_loss_covariance_f32(
+    mat_f32: &[f32],
+    num_layers: usize,
+    num_trials: usize,
+) -> Vec<f64> {
+    if num_layers == 0 || num_trials == 0 {
+        return vec![0.0; num_layers * num_layers];
+    }
+    let nf = num_trials as f64;
+    let means: Vec<f64> = (0..num_layers)
+        .into_par_iter()
+        .map(|i| {
+            let row = &mat_f32[i * num_trials..(i + 1) * num_trials];
+            let mut s = 0.0_f64;
+            for &v in row {
+                s += v as f64;
+            }
+            s / nf
+        })
+        .collect();
+
+    // Compute upper-triangle pairs (i, j) with i <= j in parallel.
+    let pairs: Vec<(usize, usize)> = (0..num_layers)
+        .flat_map(|i| (i..num_layers).map(move |j| (i, j)))
+        .collect();
+
+    let pair_vals: Vec<f64> = pairs
+        .par_iter()
+        .map(|&(i, j)| {
+            let ri = &mat_f32[i * num_trials..(i + 1) * num_trials];
+            let rj = &mat_f32[j * num_trials..(j + 1) * num_trials];
+            let mi = means[i];
+            let mj = means[j];
+            let mut acc = 0.0_f64;
+            for t in 0..num_trials {
+                acc += (ri[t] as f64 - mi) * (rj[t] as f64 - mj);
+            }
+            acc / nf
+        })
+        .collect();
+
+    let mut cov = vec![0.0_f64; num_layers * num_layers];
+    for (&(i, j), &val) in pairs.iter().zip(pair_vals.iter()) {
+        cov[i * num_layers + j] = val;
+        cov[j * num_layers + i] = val;
+    }
+    cov
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

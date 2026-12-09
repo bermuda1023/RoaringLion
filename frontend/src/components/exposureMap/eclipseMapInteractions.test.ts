@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dropRaster, rasterKey, syncRaster } from './imageryRaster';
 import { buoyHoverHtml, obsIdwAt, renderWindPopupHtml, type InspectCell } from './eclipseWindInspect';
-import { PANE_WIDTH_KEY, clampPane, readPaneWidths, writePaneWidths } from './paneLayout';
+import { PANE_WIDTH_KEY, clampPane, fetchPaneWidths, readPaneWidths, writePaneWidths } from './paneLayout';
 
 function fakeMap() {
   const sources = new Map<string, { type: 'raster'; tiles: string[]; setTiles: (tiles: string[]) => void }>();
@@ -123,11 +123,31 @@ describe('Eclipse wind and buoy interactions', () => {
 });
 
 describe('exposure pane sizes', () => {
-  it('keeps dragged widths for the session', () => {
-    sessionStorage.removeItem(PANE_WIDTH_KEY);
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('persists dragged widths in the database without touching sessionStorage', async () => {
+    const db = new Map<string, unknown>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const key = decodeURIComponent(url.split('/api/preferences/')[1] ?? '');
+        if (method === 'PUT') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { value: unknown };
+          db.set(key, parsed.value);
+          return new Response(JSON.stringify({ prefKey: key, value: parsed.value }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ prefKey: key, value: db.get(key) ?? null }), { status: 200 });
+      }),
+    );
+
     expect(readPaneWidths()).toEqual({ left: 300, right: 320 });
     writePaneWidths({ left: clampPane(480, 220, 560), right: clampPane(900, 260, 640) });
-    expect(readPaneWidths()).toEqual({ left: 480, right: 640 });
-    sessionStorage.removeItem(PANE_WIDTH_KEY);
+    await Promise.resolve();
+    expect(sessionStorage.getItem(PANE_WIDTH_KEY)).toBeNull();
+    expect(await fetchPaneWidths()).toEqual({ left: 480, right: 640 });
   });
 });

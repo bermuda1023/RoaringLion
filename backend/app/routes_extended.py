@@ -104,6 +104,16 @@ from app.models.phase1 import (
     SimSetDetail,
 )
 from app.services.branching import BranchCreate, BranchDiffResponse, BranchOut, BranchService
+from app.services.business_planning import (
+    BusinessPlanEvaluateResponse,
+    BusinessPlanOut,
+    BusinessPlanSpec,
+    BusinessPlanStore,
+    BusinessPlanSummary,
+    BusinessPlanWrite,
+    build_business_plan_portfolios,
+    evaluate_business_plan,
+)
 from app.services.optimizer_dispatch import OptimizerOperation, dispatch_optimizer_run
 from app.services.claims import (
     ClaimBatchImportRequest,
@@ -125,6 +135,14 @@ from app.services.exports import build_portfolio_csv, build_portfolio_tearsheet_
 from app.services.fund_ops import CashEntry, EventReserve, FundOpsStore, InvestorSeries, MarketMark, SlipIntakeDraft, check_permission
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import resolve_pricing_links
+from app.services.preferences import (
+    PreferenceOut,
+    PreferenceWrite,
+    delete_preference,
+    get_preference,
+    list_preferences,
+    save_preference,
+)
 from app.services.portfolio_snapshot import (
     compute_unl_portfolio_events,
     is_ilw_programme,
@@ -202,6 +220,7 @@ def create_extended_router(
     router = APIRouter()
     claims_svc = ClaimsService()
     branch_svc = BranchService()
+    plan_store = BusinessPlanStore()
     forge_svc = ScenarioForgeService()
     cat_orch = cat_orch or CatModelOrchestrator()
     ee_client = ExposureEclipseClient(
@@ -529,12 +548,57 @@ def create_extended_router(
             linked_deals = {c.programme_id: contract_to_programme_deal(c) for c in targets}
         return unl_deals, linked_deals
 
+    def _plan_optimizer_universe(
+        plan_id: str,
+        *,
+        search: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+        with_ilw_hedges: bool = False,
+    ) -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal], int, list[ProgrammeDeal]]:
+        plan = plan_store.get_plan(plan_id)
+        if not plan:
+            raise HTTPException(status_code=404, detail=f"Business plan '{plan_id}' not found")
+        _, proforma_deals, _, _, proforma_lookup = build_business_plan_portfolios(
+            plan.spec,
+            contract_store.list_contracts(),
+            base_sim_id=base_sim_id,
+            ind_sim_id=ind_sim_id,
+        )
+        non_ilw = [d for d in proforma_deals if not is_ilw_programme(d.structure, d.instrument)]
+        term = (search or "").strip().lower()
+        if term:
+            filtered = [
+                d
+                for d in non_ilw
+                if term in d.cedent_name.lower()
+                or term in d.programme_name.lower()
+                or term in d.programme_id.lower()
+                or term in (d.broker or "").lower()
+            ]
+        else:
+            filtered = list(non_ilw)
+        total = len(filtered)
+        paged = filtered[offset : offset + limit] if limit is not None else filtered
+        deals = list(paged)
+        if with_ilw_hedges:
+            for d in proforma_deals:
+                if is_hedge_direction(d.direction) and is_ilw_programme(d.structure, d.instrument):
+                    if all(x.programme_id != d.programme_id for x in deals):
+                        deals.append(d)
+        return deals, proforma_lookup, total, non_ilw
+
     def _run_optimizer(operation: OptimizerOperation, req: OptimizerRequest, *, num_points: int | None = None):
-        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
+        if req.business_plan_id:
+            deals, lookup, _, _ = _plan_optimizer_universe(req.business_plan_id, with_ilw_hedges=True)
+            eff_req = req.model_copy(update={"included_statuses": list(ProgrammeStatus)})
+        else:
+            deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
+            eff_req = req
         try:
             return dispatch_optimizer_run(
                 operation=operation,
-                req=req,
+                req=eff_req,
                 programmes=deals,
                 yelt=sim_store.get_yelt(base_sim_id),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
@@ -737,6 +801,52 @@ def create_extended_router(
     def run_reverse_stress(req: ReverseStressRequest) -> ReverseStressResponse:
         return forge_svc.reverse_stress(req, _bound_deals(), lineage)
 
+    # ── Business Planning (Snapshot -> Pro-Forma Target Date Projection) ──
+
+    @router.get("/api/business-plans", response_model=list[BusinessPlanSummary])
+    def list_business_plans() -> list[BusinessPlanSummary]:
+        return plan_store.list_plans()
+
+    @router.post("/api/business-plans", response_model=BusinessPlanOut)
+    def create_business_plan(payload: BusinessPlanWrite) -> BusinessPlanOut:
+        return plan_store.create_plan(payload)
+
+    @router.get("/api/business-plans/{plan_id}", response_model=BusinessPlanOut)
+    def get_business_plan(plan_id: str) -> BusinessPlanOut:
+        found = plan_store.get_plan(plan_id)
+        if not found:
+            raise HTTPException(status_code=404, detail="Business plan not found")
+        return found
+
+    @router.put("/api/business-plans/{plan_id}", response_model=BusinessPlanOut)
+    def update_business_plan(plan_id: str, payload: BusinessPlanWrite) -> BusinessPlanOut:
+        updated = plan_store.update_plan(plan_id, payload)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Business plan not found")
+        return updated
+
+    @router.delete("/api/business-plans/{plan_id}")
+    def delete_business_plan(plan_id: str) -> dict[str, Any]:
+        if not plan_store.delete_plan(plan_id):
+            raise HTTPException(status_code=404, detail="Business plan not found")
+        return {"deleted": True, "planId": plan_id}
+
+    @router.post("/api/business-plans/evaluate", response_model=BusinessPlanEvaluateResponse)
+    def evaluate_business_plan_route(spec: BusinessPlanSpec) -> BusinessPlanEvaluateResponse:
+        try:
+            return evaluate_business_plan(
+                spec,
+                all_contracts=contract_store.list_contracts(),
+                yelt=sim_store.get_yelt(base_sim_id),
+                ind_yelt=sim_store.get_yelt(ind_sim_id),
+                lineage=lineage,
+                base_sim_id=base_sim_id,
+                ind_sim_id=ind_sim_id,
+                portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     # ── Phase 4: True HiGHS Constrained Portfolio Optimizer & Efficient Frontier ──
 
     @router.post("/api/optimizer/solve", response_model=OptimizerResponse)
@@ -752,14 +862,20 @@ def create_extended_router(
         view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
         mode: str = Query(default="FORWARD_PLANNING"),
         included_statuses: list[ProgrammeStatus] | None = Query(default=None, alias="includedStatuses"),
+        business_plan_id: str | None = Query(default=None, alias="businessPlanId"),
     ) -> list[OptimizerLayerCatalogItem]:
-        """Every layer of every deal in the selected statuses, unpaged, plus bound ILW hedges.
+        """Every layer of every deal in the selected statuses (or saved Business Plan), unpaged, plus bound ILW hedges.
 
         Prefer `/api/optimizer/candidates` for a page. This catalog is what book-wide participation
         presets apply to, so an in-force ILW hedge is visible from any page.
         """
         safe_mode: OptimizerMode = "CURRENT" if mode == "CURRENT" else "FORWARD_PLANNING"
-        deals, lookup, _ = _optimizer_universe(safe_mode, included_statuses or None, with_ilw_hedges=True)
+        if business_plan_id:
+            deals, lookup, _, _ = _plan_optimizer_universe(business_plan_id, with_ilw_hedges=True)
+            eff_statuses: list[ProgrammeStatus] | None = list(ProgrammeStatus)
+        else:
+            deals, lookup, _ = _optimizer_universe(safe_mode, included_statuses or None, with_ilw_hedges=True)
+            eff_statuses = included_statuses or None
         try:
             return list_optimizable_layers(
                 programmes=deals,
@@ -767,7 +883,7 @@ def create_extended_router(
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 view=view,
                 mode=safe_mode,
-                included_statuses=included_statuses or None,
+                included_statuses=eff_statuses,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
             )
@@ -779,16 +895,83 @@ def create_extended_router(
         view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
         mode: OptimizerMode = Query(default="FORWARD_PLANNING"),
         included_statuses: list[ProgrammeStatus] | None = Query(default=None, alias="includedStatuses"),
+        business_plan_id: str | None = Query(default=None, alias="businessPlanId"),
         search: str = Query(default="", max_length=120),
         limit: int = Query(default=25, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
     ) -> OptimizerCandidatesPage:
-        """One page of the deals a portfolio is built from, with their layers and per-status deal counts.
+        """One page of the deals a portfolio is built from, with their layers and per-status deal counts."""
+        if business_plan_id:
+            deals, lookup, matched, all_plan_non_ilw = _plan_optimizer_universe(
+                business_plan_id,
+                search=search,
+                limit=limit,
+                offset=offset,
+            )
+            all_statuses = list(ProgrammeStatus)
+            try:
+                layers = list_optimizable_layers(
+                    programmes=deals,
+                    yelt=sim_store.get_yelt(base_sim_id),
+                    ind_yelt=sim_store.get_yelt(ind_sim_id),
+                    view=view,
+                    mode=mode,
+                    included_statuses=all_statuses,
+                    all_programmes=lookup,
+                    portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        Only the page's programmes are loaded and evaluated; `search` matches cedent, programme, broker
-        or programme id. Layers are worked out from the page's own graphs, so a layer that another
-        programme's graph prices is listed with that programme and can also show on its own contract's page.
-        """
+            plan_counts: dict[ProgrammeStatus, int] = {}
+            deployed_cap = 0.0
+            max_layer_lim = 0.0
+            max_layer_lbl = ""
+            cedent_lim: dict[str, float] = {}
+            for d in all_plan_non_ilw:
+                plan_counts[d.status] = plan_counts.get(d.status, 0) + 1
+                deployed_cap += float(d.collateral_required)
+                lim_1x = (d.limit / d.signed_line) if d.signed_line > 1e-6 else d.limit
+                if not d.is_hedge:
+                    cedent_lim[d.cedent_name] = cedent_lim.get(d.cedent_name, 0.0) + lim_1x
+                    if lim_1x > max_layer_lim:
+                        max_layer_lim = lim_1x
+                        max_layer_lbl = f"{d.cedent_name} — {d.programme_name}"
+            max_ced_name, max_ced_val = ("", 0.0)
+            if cedent_lim:
+                max_ced_name, max_ced_val = max(cedent_lim.items(), key=lambda kv: kv[1])
+
+            return OptimizerCandidatesPage(
+                mode=mode,
+                view=view.value,
+                included_statuses=all_statuses,
+                default_statuses=default_optimizer_statuses(mode),
+                uses_default_statuses=True,
+                status_counts=[
+                    OptimizerStatusCount(
+                        status=s,
+                        programmes=plan_counts.get(s, 0),
+                        included=True,
+                        default_included=s in default_optimizer_statuses(mode),
+                    )
+                    for s in ProgrammeStatus
+                ],
+                universe_programmes=len(all_plan_non_ilw),
+                matched_programmes=matched,
+                search=search.strip(),
+                limit=limit,
+                offset=offset,
+                programme_ids=[d.programme_id for d in deals],
+                layers=[l for l in layers if l.layer_key != "cand-retro-ilw-fl" and l.direction == "ASSUMED"],
+                in_force_hedge_layers=[l for l in layers if l.layer_key != "cand-retro-ilw-fl" and is_hedge_direction(l.direction) and l.current_share > 1e-9],
+                open_hedge_layers=[l for l in layers if l.layer_key != "cand-retro-ilw-fl" and is_hedge_direction(l.direction) and l.current_share <= 1e-9],
+                retro_candidate=next((l for l in layers if l.layer_key == "cand-retro-ilw-fl"), None),
+                universe_deployed_capital_m=round(deployed_cap, 4),
+                universe_max_layer_limit_1x_m=round(max_layer_lim, 4),
+                universe_max_layer_label=max_layer_lbl,
+                universe_max_cedent_limit_1x_m=round(max_ced_val, 4),
+                universe_max_cedent_name=max_ced_name,
+            )
         chosen = included_statuses or None
         statuses = resolve_optimizer_statuses(mode, chosen)
         defaults = default_optimizer_statuses(mode)
@@ -863,10 +1046,15 @@ def create_extended_router(
     @router.post("/api/optimizer/baseline", response_model=OptimizerBaselineResponse)
     def get_optimizer_baseline(req: OptimizerRequest) -> OptimizerBaselineResponse:
         """Compute exact current-portfolio baseline metrics & pass/breach readouts for configured constraints."""
-        deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
+        if req.business_plan_id:
+            deals, lookup, _, _ = _plan_optimizer_universe(req.business_plan_id, with_ilw_hedges=True)
+            eff_req = req.model_copy(update={"included_statuses": list(ProgrammeStatus)})
+        else:
+            deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
+            eff_req = req
         try:
             return compute_optimizer_baseline(
-                req=req,
+                req=eff_req,
                 programmes=deals,
                 yelt=sim_store.get_yelt(base_sim_id),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
@@ -1152,6 +1340,30 @@ def create_extended_router(
     @router.get("/api/market-marks", response_model=list[MarketMark])
     def list_market_marks() -> list[MarketMark]:
         return ops_store.market_marks
+
+    # ── Database-backed Desk Preferences (replaces browser localStorage/sessionStorage) ──
+
+    @router.get("/api/preferences")
+    def get_all_preferences() -> dict[str, Any]:
+        return list_preferences()
+
+    @router.get("/api/preferences/{pref_key}", response_model=PreferenceOut)
+    def read_preference(pref_key: str) -> PreferenceOut:
+        found = get_preference(pref_key)
+        if found is None:
+            return PreferenceOut(pref_key=pref_key, value=None)
+        return found
+
+    @router.put("/api/preferences/{pref_key}", response_model=PreferenceOut)
+    def write_preference(pref_key: str, body: PreferenceWrite) -> PreferenceOut:
+        try:
+            return save_preference(pref_key, body.value)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/api/preferences/{pref_key}")
+    def remove_preference(pref_key: str) -> dict[str, Any]:
+        return {"deleted": delete_preference(pref_key), "prefKey": pref_key}
 
     @router.post("/api/intake/parse-slip", response_model=SlipIntakeDraft)
     def parse_slip(payload: SlipTextPayload) -> SlipIntakeDraft:

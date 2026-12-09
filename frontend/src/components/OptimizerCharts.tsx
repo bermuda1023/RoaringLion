@@ -110,6 +110,10 @@ export interface FrontierExplorerPoint {
   }[];
   returnPeriodContributions: ReturnPeriodStackRow[];
   retroStack?: RetroHedgePackage | null;
+  tail250ShadowPricePct?: number | null;
+  tail100ShadowPricePct?: number | null;
+  capitalShadowPricePct?: number | null;
+  scenariosEvaluated?: number | null;
 }
 
 const PALETTE = chartSeries;

@@ -73,7 +73,7 @@ describe('opening the app', () => {
     vi.restoreAllMocks();
     localStorage.clear();
     sessionStorage.clear();
-    window.location.hash = '';
+    window.history.replaceState(null, '', '/');
   });
 
   it('does not read or write the account-selection key', async () => {
@@ -130,6 +130,7 @@ describe('opening the app', () => {
           return jsonResponse([apiDefault, remembered, farmers]);
         }
         if (url.includes('/evaluate')) return jsonResponse({ views: { UNADJUSTED: [], ADJUSTED: [] } });
+        if (url.includes('/deal-analytics')) return jsonResponse({ views: {} });
         return jsonResponse([]);
       }),
     );
@@ -140,7 +141,7 @@ describe('opening the app', () => {
       disconnect() {}
     }
     vi.stubGlobal('ResizeObserver', ResizeObserver);
-    window.location.hash = '';
+    window.history.replaceState(null, '', '/');
 
     const { App } = await import('./App');
     const renderApp = () => {
@@ -155,14 +156,27 @@ describe('opening the app', () => {
 
     expect(await screen.findByTestId('programme-chooser')).toBeTruthy();
     expect(screen.queryByLabelText('Linked programmes')).toBeNull();
-    expect(screen.queryByText(/Programme/)).toBeTruthy();
+    // Shows only the fuzzy search bar without dumping the list of companies upfront
+    expect(screen.queryByRole('button', { name: /Remembered Account/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Harbour Mutual/ })).toBeNull();
+
+    const searchInput = screen.getByRole('combobox', { name: 'Search programmes' });
+    fireEvent.change(searchInput, { target: { value: 'r' } });
+    const broadMatches = await screen.findAllByRole('button', { name: /tower/ });
+    expect(broadMatches.length).toBeGreaterThan(1);
+
+    // Narrows as more characters are typed
+    fireEvent.change(searchInput, { target: { value: 'remem' } });
+    expect(screen.getAllByRole('button', { name: /tower/ }).length).toBe(1);
 
     fireEvent.click(await screen.findByRole('button', { name: /Remembered Account/ }));
     const linked = (await screen.findByLabelText('Linked programmes')) as HTMLSelectElement;
     await waitFor(() => expect(linked.value).toBe(rememberedId));
+    expect(window.location.pathname).toBe(`/${rememberedId}/structuring`);
     expect(screen.queryByTestId('programme-chooser')).toBeNull();
 
     unmount();
+    window.history.replaceState(null, '', '/');
     renderApp();
     expect(await screen.findByTestId('programme-chooser')).toBeTruthy();
     expect(screen.queryByLabelText('Linked programmes')).toBeNull();
@@ -174,5 +188,69 @@ describe('opening the app', () => {
     }
     expect(origGet.call(localStorage, ACCOUNT_SELECTION_KEY)).toBe(rememberedId);
     expect(origGet.call(sessionStorage, ACCOUNT_SELECTION_KEY)).toBe(rememberedId);
-  });
+  }, 15_000);
+
+  it('opens a shared programme URL directly and updates the URL as the user navigates', async () => {
+    const apiDefault = programme('prog-api-default', 'Harbour Mutual');
+    const farmers = programme('prog-farmers-us-27', 'Farmers Group');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/health')) return jsonResponse({ status: 'ok', programmesLoaded: 2 });
+        if (url.includes('/related')) {
+          return jsonResponse(
+            [apiDefault, farmers].map((row) => ({
+              programmeId: row.programmeId,
+              cedentName: row.cedentName,
+              programmeName: row.programmeName,
+              treatyYear: row.treatyYear,
+              renewalPeriod: row.renewalPeriod,
+              status: row.status,
+            })),
+          );
+        }
+        if (url.endsWith('/api/programmes') || url.includes('/api/programmes?')) {
+          return jsonResponse([apiDefault, farmers]);
+        }
+        if (url.includes('/evaluate')) return jsonResponse({ views: { UNADJUSTED: [], ADJUSTED: [] } });
+        if (url.includes('/deal-analytics')) return jsonResponse({ views: {} });
+        return jsonResponse([]);
+      }),
+    );
+
+    class ResizeObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', ResizeObserver);
+    window.history.replaceState(null, '', '/prog-farmers-us-27/structuring');
+
+    const { App } = await import('./App');
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    const linked = (await screen.findByLabelText('Linked programmes')) as HTMLSelectElement;
+    await waitFor(() => expect(linked.value).toBe('prog-farmers-us-27'));
+    expect(screen.queryByTestId('programme-chooser')).toBeNull();
+    expect(window.location.pathname).toBe('/prog-farmers-us-27/structuring');
+
+    // Switching to Models & Operations preserves the programme in the URL
+    fireEvent.click(screen.getByRole('button', { name: /Models & Operations/ }));
+    expect(window.location.pathname).toBe('/prog-farmers-us-27/models');
+
+    // Browser Back returns to Structuring Studio with the programme still active
+    window.history.back();
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() => expect(window.location.pathname).toBe('/prog-farmers-us-27/structuring'));
+    expect(((await screen.findByLabelText('Linked programmes')) as HTMLSelectElement).value).toBe(
+      'prog-farmers-us-27',
+    );
+  }, 15_000);
 });

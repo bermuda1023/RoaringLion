@@ -38,6 +38,7 @@ export interface CandidatesQuery {
   view: ViewOfRisk;
   mode: OptimizerMode;
   includedStatuses: readonly ProgrammeStatus[] | null;
+  businessPlanId?: string | null;
   search: string;
   limit: number;
   offset: number;
@@ -47,12 +48,14 @@ export interface CandidatesQuery {
 export function layersUrl(q: Omit<CandidatesQuery, 'search' | 'limit' | 'offset'>): string {
   const qs = new URLSearchParams({ view: q.view, mode: q.mode });
   for (const s of q.includedStatuses ?? []) qs.append('includedStatuses', s);
+  if (q.businessPlanId) qs.set('businessPlanId', q.businessPlanId);
   return `/api/optimizer/layers?${qs.toString()}`;
 }
 
 export function candidatesUrl(q: CandidatesQuery): string {
   const qs = new URLSearchParams({ view: q.view, mode: q.mode });
   for (const s of q.includedStatuses ?? []) qs.append('includedStatuses', s);
+  if (q.businessPlanId) qs.set('businessPlanId', q.businessPlanId);
   const term = q.search.trim();
   if (term) qs.set('search', term);
   qs.set('limit', String(q.limit));

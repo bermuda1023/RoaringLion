@@ -1,6 +1,7 @@
-/** Session sizes for the Exposure & Map left, center, and right panes. */
+/** Database-backed sizes for the Exposure & Map left, center, and right panes. */
+import { fetchPreference, persistPreference } from '../../api/preferences';
 
-export const PANE_WIDTH_KEY = 'ee-exposure-pane-widths';
+export const PANE_WIDTH_KEY = 'exposure-pane-widths';
 
 export const LEFT_PANE = { min: 220, max: 560, fallback: 300 };
 export const RIGHT_PANE = { min: 260, max: 640, fallback: 320 };
@@ -20,22 +21,26 @@ export function defaultPaneWidths(): PaneWidths {
   return { left: LEFT_PANE.fallback, right: RIGHT_PANE.fallback };
 }
 
+export function sanitizePaneWidths(raw: unknown): PaneWidths {
+  if (!raw || typeof raw !== 'object') return defaultPaneWidths();
+  const parsed = raw as Partial<PaneWidths>;
+  return {
+    left: clampPane(parsed.left ?? LEFT_PANE.fallback, LEFT_PANE.min, LEFT_PANE.max),
+    right: clampPane(parsed.right ?? RIGHT_PANE.fallback, RIGHT_PANE.min, RIGHT_PANE.max),
+  };
+}
+
 export function readPaneWidths(): PaneWidths {
-  try {
-    const raw = sessionStorage.getItem(PANE_WIDTH_KEY);
-    if (!raw) return defaultPaneWidths();
-    const parsed = JSON.parse(raw) as Partial<PaneWidths>;
-    return {
-      left: clampPane(parsed.left ?? LEFT_PANE.fallback, LEFT_PANE.min, LEFT_PANE.max),
-      right: clampPane(parsed.right ?? RIGHT_PANE.fallback, RIGHT_PANE.min, RIGHT_PANE.max),
-    };
-  } catch {
-    return defaultPaneWidths();
-  }
+  return defaultPaneWidths();
+}
+
+export async function fetchPaneWidths(): Promise<PaneWidths> {
+  const saved = await fetchPreference<unknown>(PANE_WIDTH_KEY);
+  return sanitizePaneWidths(saved);
 }
 
 export function writePaneWidths(widths: PaneWidths): void {
-  sessionStorage.setItem(PANE_WIDTH_KEY, JSON.stringify(widths));
+  void persistPreference(PANE_WIDTH_KEY, widths);
 }
 
 /** Keep a draggable pane inside its limits and leave the map a usable strip. */

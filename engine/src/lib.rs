@@ -7,7 +7,9 @@ mod py_bindings {
     use pyo3::prelude::*;
 
     use crate::metrics::{
-        compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi, compute_portfolio_ep_splits,
+        compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi,
+        compute_loss_covariance_f32, compute_portfolio_ep_splits,
+        compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_parallel,
     };
     use crate::terms::{
         apply_uplifts_parallel, eval_agg_xl_parallel, eval_cascading_parallel,
@@ -272,6 +274,51 @@ mod py_bindings {
         ))
     }
 
+    #[pyfunction]
+    fn portfolio_tvar_weighted_f32<'py>(
+        py: Python<'py>,
+        mat: PyReadonlyArray2<'py, f32>,
+        weights: PyReadonlyArray1<'py, f64>,
+        return_periods: Vec<f64>,
+    ) -> PyResult<Vec<(f64, f64)>> {
+        let shape = mat.shape();
+        let (num_layers, num_trials) = (shape[0], shape[1]);
+        let m_slice = mat.as_slice()?;
+        let w_slice = weights.as_slice()?;
+        let out = py.allow_threads(|| {
+            compute_portfolio_tvar_weighted_f32(m_slice, num_layers, num_trials, w_slice, &return_periods)
+        });
+        Ok(out)
+    }
+
+    #[pyfunction]
+    fn eval_retro_cat_xl_batch<'py>(
+        py: Python<'py>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        event_subject: PyReadonlyArray1<'py, f64>,
+        num_trials: usize,
+        specs: Vec<(f64, f64, f64)>,
+    ) -> PyResult<Vec<Bound<'py, PyArray1<f64>>>> {
+        let t_slice = trial_ids.as_slice()?;
+        let e_slice = event_subject.as_slice()?;
+        let batches = py.allow_threads(|| {
+            eval_retro_cat_xl_batch_parallel(t_slice, e_slice, num_trials, &specs)
+        });
+        Ok(batches.into_iter().map(|v| v.into_pyarray_bound(py)).collect())
+    }
+
+    #[pyfunction]
+    fn loss_covariance_f32<'py>(
+        py: Python<'py>,
+        mat: PyReadonlyArray2<'py, f32>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let shape = mat.shape();
+        let (num_layers, num_trials) = (shape[0], shape[1]);
+        let m_slice = mat.as_slice()?;
+        let cov = py.allow_threads(|| compute_loss_covariance_f32(m_slice, num_layers, num_trials));
+        Ok(cov.into_pyarray_bound(py))
+    }
+
     #[pymodule]
     fn roaring_lion_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(apply_uplifts_yelt, m)?)?;
@@ -287,6 +334,9 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(portfolio_ep_splits, m)?)?;
         m.add_function(wrap_pyfunction!(euler_cotvar, m)?)?;
         m.add_function(wrap_pyfunction!(euler_cotvar_multi, m)?)?;
+        m.add_function(wrap_pyfunction!(portfolio_tvar_weighted_f32, m)?)?;
+        m.add_function(wrap_pyfunction!(eval_retro_cat_xl_batch, m)?)?;
+        m.add_function(wrap_pyfunction!(loss_covariance_f32, m)?)?;
         Ok(())
     }
 }

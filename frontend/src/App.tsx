@@ -1,15 +1,18 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { API_BASE, api, fetchJson } from './api/client';
+import { fetchPreference, persistPreference } from './api/preferences';
 import { NavIcon } from './components/NavIcon';
+import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
 import { SortableTh } from './components/SortableTh';
 import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
+import { BusinessPlanning } from './pages/BusinessPlanning';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
-import { ContractManager } from './pages/ContractManager';
+import { ContractManager, type DossierTab } from './pages/ContractManager';
 import { ExposureEclipseWorkbench } from './pages/ExposureEclipseWorkbench';
-import { PortfolioOptimizer } from './pages/PortfolioOptimizer';
-import { PortfolioReturns } from './pages/PortfolioReturns';
+import { PortfolioOptimizer, type OptimizerSubTab } from './pages/PortfolioOptimizer';
+import { PortfolioReturns, type PortfolioSubTab } from './pages/PortfolioReturns';
 import { SimSetCatalog } from './pages/SimSetCatalog';
 import { StructuringStudio } from './pages/StructuringStudio';
 import { SubmissionsInbox } from './pages/SubmissionsInbox';
@@ -18,18 +21,14 @@ import { openProgrammeId } from './utils/browserSelection';
 import { fmtOptimizerCompute } from './utils/format';
 import { sortBy, toggleSort, type TableSort } from './utils/tableSort';
 import { useContentOverflowsY } from './utils/sidebarOverflow';
-
-type TabKey =
-  | 'cms'
-  | 'submissions'
-  | 'exposure'
-  | 'simsets'
-  | 'dag'
-  | 'portfolio'
-  | 'allocation'
-  | 'optimizer'
-  | 'modelsops'
-  | 'benchmarks';
+import {
+  buildAppPath,
+  isProgrammeScopedTab,
+  normalizeSubView,
+  parseAppLocation,
+  type AppRoute,
+  type TabKey,
+} from './utils/urlRouting';
 
 const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: string }[] }[] = [
   {
@@ -45,6 +44,7 @@ const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: st
     label: 'Portfolio',
     items: [
       { key: 'portfolio', label: 'Portfolio Returns', icon: 'pie' },
+      { key: 'planning', label: 'Business Planning', icon: 'index' },
       { key: 'optimizer', label: 'Optimizer', icon: 'target' },
       { key: 'allocation', label: 'Retro & Scenarios', icon: 'branch' },
     ],
@@ -68,6 +68,7 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   exposure: { title: 'Exposure & Impact', subtitle: 'Maps, TIV analytics, HURDAT2 & parametric wind fields, live recon hunters, and deal/book stress testing' },
   dag: { title: 'Structuring Studio', subtitle: 'Build layer structures and review loss statistics' },
   portfolio: { title: 'Portfolio Returns', subtitle: 'Live EP curves, return-period analytics, timeline comparisons, and capital allocation' },
+  planning: { title: 'Business Planning', subtitle: 'Project a point-in-time book snapshot to a target pro-forma date with renewal roll-forwards, market rate changes, line scaling, and layer edits' },
   optimizer: { title: 'Portfolio Optimizer', subtitle: 'Explore efficient frontiers with layer constraints' },
   allocation: { title: 'Retro & Scenarios', subtitle: 'Retrocession, branching, and historical backtests' },
   simsets: { title: 'Simulation Sets', subtitle: 'Event loss tables and synthetic catalogues' },
@@ -75,57 +76,185 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   benchmarks: { title: 'Audit & Benchmarks', subtitle: 'Run history, freshness, and performance' },
 };
 
-function resolveHashTab(rawHash: string): { tab: TabKey; redirected: boolean } {
-  const raw = rawHash.replace(/^#/, '');
-  if (raw === 'ilw' || raw === 'burnclaims') return { tab: 'cms', redirected: true };
-  if (raw === 'deterministic') return { tab: 'exposure', redirected: true };
-  if (raw in PAGE_INFO) return { tab: raw as TabKey, redirected: false };
-  return { tab: 'dag', redirected: false };
+interface NavState {
+  tab: TabKey;
+  sessionProgrammeId: string | null;
+  dossierId: string | null;
+  subView: string | null;
+}
+
+function routeFromNavState(nav: NavState): AppRoute {
+  if (nav.tab === 'cms') {
+    return {
+      tab: 'cms',
+      programmeId: nav.dossierId,
+      subView: nav.dossierId ? normalizeSubView('cms', nav.subView) : null,
+    };
+  }
+  if (isProgrammeScopedTab(nav.tab)) {
+    return {
+      tab: nav.tab,
+      programmeId: nav.sessionProgrammeId,
+      subView: normalizeSubView(nav.tab, nav.subView),
+    };
+  }
+  return {
+    tab: nav.tab,
+    programmeId: null,
+    subView: normalizeSubView(nav.tab, nav.subView),
+  };
 }
 
 export function App() {
-  const [tab, setTabState] = useState<TabKey>(() => {
-    const { tab: resolved, redirected } = resolveHashTab(window.location.hash);
-    if (redirected) {
-      window.history.replaceState(null, '', `#${resolved}`);
-    }
-    return resolved;
-  });
-  const [lastMainTab, setLastMainTab] = useState<TabKey>(() => (tab === 'exposure' ? 'dag' : tab));
+  const [initialParsed] = useState(() => parseAppLocation(window.location));
+  const [tab, setTabState] = useState<TabKey>(initialParsed.route.tab);
+  const [lastMainTab, setLastMainTab] = useState<TabKey>(() =>
+    initialParsed.route.tab === 'exposure' ? 'dag' : initialParsed.route.tab,
+  );
+  // Session + URL-driven only; never read from or written to browser storage.
+  const [sessionProgrammeId, setSessionProgrammeIdState] = useState<string | null>(initialParsed.route.programmeId);
+  const [dossierId, setDossierIdState] = useState<string | null>(
+    initialParsed.route.tab === 'cms' ? initialParsed.route.programmeId : null,
+  );
+  const [subView, setSubViewState] = useState<string | null>(initialParsed.route.subView);
   const [manifestSort, setManifestSort] = useState<TableSort | null>(null);
   const onManifestSort = (column: string) => setManifestSort((current) => toggleSort(current, column));
+
+  const navRef = useRef<NavState & { pushedInCurrentTick: boolean }>({
+    tab: initialParsed.route.tab,
+    sessionProgrammeId: initialParsed.route.programmeId,
+    dossierId: initialParsed.route.tab === 'cms' ? initialParsed.route.programmeId : null,
+    subView: initialParsed.route.subView,
+    pushedInCurrentTick: false,
+  });
+
+  useEffect(() => {
+    if (initialParsed.redirectTo) {
+      window.history.replaceState(null, '', initialParsed.redirectTo);
+    }
+  }, [initialParsed]);
+
+  const commitNav = (patch: Partial<NavState>, options?: { replace?: boolean }) => {
+    const prev = navRef.current;
+    const nextTab = patch.tab !== undefined ? patch.tab : prev.tab;
+    if (nextTab !== prev.tab && prev.tab !== 'exposure') {
+      setLastMainTab(prev.tab);
+    }
+    const nextSessionProg =
+      patch.sessionProgrammeId !== undefined ? patch.sessionProgrammeId : prev.sessionProgrammeId;
+    const nextDossier = patch.dossierId !== undefined ? patch.dossierId : prev.dossierId;
+    const rawSub = patch.subView !== undefined ? patch.subView : nextTab === prev.tab ? prev.subView : null;
+    const nextSub = normalizeSubView(nextTab, rawSub);
+
+    navRef.current = {
+      ...prev,
+      tab: nextTab,
+      sessionProgrammeId: nextSessionProg,
+      dossierId: nextDossier,
+      subView: nextSub,
+    };
+
+    setTabState(nextTab);
+    setSessionProgrammeIdState(nextSessionProg);
+    setDossierIdState(nextDossier);
+    setSubViewState(nextSub);
+
+    const nextPath = buildAppPath(routeFromNavState(navRef.current));
+    const currentUrl = `${window.location.pathname}${window.location.hash}`;
+    if (currentUrl !== nextPath) {
+      if (options?.replace || navRef.current.pushedInCurrentTick) {
+        window.history.replaceState(null, '', nextPath);
+      } else {
+        window.history.pushState(null, '', nextPath);
+        navRef.current.pushedInCurrentTick = true;
+        queueMicrotask(() => {
+          navRef.current.pushedInCurrentTick = false;
+        });
+      }
+    }
+  };
+
   const setTab = (next: TabKey) => {
-    if (tab !== 'exposure') setLastMainTab(tab);
-    setTabState(next);
-    window.history.replaceState(null, '', `#${next}`);
+    commitNav({
+      tab: next,
+      dossierId: next === 'cms' ? null : navRef.current.dossierId,
+      subView: null,
+    });
+  };
+
+  const navigateWorkflowTab = (next: WorkflowTab) => {
+    commitNav({
+      tab: next,
+      dossierId: next === 'cms' ? navRef.current.sessionProgrammeId : navRef.current.dossierId,
+      subView: null,
+    });
+  };
+
+  const setSelectedProgId = (id: string) => {
+    const nextId = id || null;
+    commitNav({ sessionProgrammeId: nextId });
   };
 
   useEffect(() => {
-    const onHashChange = () => {
-      const { tab: resolved, redirected } = resolveHashTab(window.location.hash);
-      setTabState(resolved);
-      if (redirected) {
-        window.history.replaceState(null, '', `#${resolved}`);
+    const syncFromLocation = () => {
+      const { route, redirectTo } = parseAppLocation(window.location);
+      if (redirectTo) {
+        window.history.replaceState(null, '', redirectTo);
       }
+      const prev = navRef.current;
+      if (route.tab !== prev.tab && prev.tab !== 'exposure') {
+        setLastMainTab(prev.tab);
+      }
+      const nextSessionProg =
+        route.tab === 'cms'
+          ? route.programmeId ?? prev.sessionProgrammeId
+          : isProgrammeScopedTab(route.tab)
+            ? route.programmeId
+            : prev.sessionProgrammeId;
+      const nextDossier = route.tab === 'cms' ? route.programmeId : null;
+
+      navRef.current = {
+        ...prev,
+        tab: route.tab,
+        sessionProgrammeId: nextSessionProg,
+        dossierId: nextDossier,
+        subView: route.subView,
+      };
+      setTabState(route.tab);
+      setSessionProgrammeIdState(nextSessionProg);
+      setDossierIdState(nextDossier);
+      setSubViewState(route.subView);
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', syncFromLocation);
+    window.addEventListener('hashchange', syncFromLocation);
+    return () => {
+      window.removeEventListener('popstate', syncFromLocation);
+      window.removeEventListener('hashchange', syncFromLocation);
+    };
   }, []);
 
-  const [navCollapsed, setNavCollapsedState] = useState<boolean>(
-    () => typeof window !== 'undefined' && window.localStorage?.getItem('kraken-nav-collapsed') === '1',
-  );
+  const [navCollapsed, setNavCollapsedState] = useState<boolean>(false);
+  useEffect(() => {
+    let active = true;
+    void fetchPreference<boolean>('nav-collapsed').then((saved) => {
+      if (active && typeof saved === 'boolean') {
+        setNavCollapsedState(saved);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const setNavCollapsed = (update: (prev: boolean) => boolean) => {
     setNavCollapsedState((prev) => {
       const next = update(prev);
-      window.localStorage?.setItem('kraken-nav-collapsed', next ? '1' : '0');
+      void persistPreference('nav-collapsed', next);
       return next;
     });
   };
-  // Session-only. A reload starts with nothing selected and does not restore a browser-saved account.
-  const [sessionProgrammeId, setSessionProgrammeId] = useState<string | null>(null);
   const [portfolioView, setPortfolioView] = useState<ViewOfRisk>('ADJUSTED');
   const [totalCapital, setTotalCapital] = useState<number>(450);
+  const [optimizerPlanId, setOptimizerPlanId] = useState<string | null>(null);
 
   const qc = useQueryClient();
   const programmesQ = useQuery({ queryKey: ['programmes'], queryFn: api.listProgrammes });
@@ -160,8 +289,17 @@ export function App() {
     }
   }, [programmesQ.data?.length, qc]);
   const selectedProgId = openProgrammeId(programmesQ.data, sessionProgrammeId);
-  const setSelectedProgId = (id: string) => setSessionProgrammeId(id || null);
+  const pendingUrlProgId = programmesQ.isPending && sessionProgrammeId ? sessionProgrammeId : '';
   const selectedProg = programmesQ.data?.find((p) => p.programmeId === selectedProgId);
+  const titleProgId = tab === 'cms' ? dossierId : isProgrammeScopedTab(tab) ? selectedProgId || pendingUrlProgId : '';
+  const titleProg = titleProgId ? programmesQ.data?.find((p) => p.programmeId === titleProgId) : undefined;
+
+  useEffect(() => {
+    const pageTitle = PAGE_INFO[tab].title;
+    document.title = titleProg
+      ? `${titleProg.cedentName} — ${titleProg.programmeName} · ${pageTitle} | Kraken`
+      : `${pageTitle} | Kraken`;
+  }, [tab, titleProg]);
 
   const benchmarksQ = useQuery({ queryKey: ['benchmarks'], queryFn: api.getBenchmarks, enabled: tab === 'benchmarks' });
   const manifestsQ = useQuery({ queryKey: ['manifests', tab], queryFn: api.listManifests, enabled: tab === 'benchmarks' });
@@ -182,16 +320,18 @@ export function App() {
   // Exposure swaps out the Kraken menu entirely: its own rail takes the sidebar slot and
   // the map gets the full viewport. "Back to main menu" returns to the last page.
   if (tab === 'exposure') {
+    const exposureSubView: 'deal' | 'portfolio' = subView === 'portfolio' ? 'portfolio' : 'deal';
     return (
       <ExposureEclipseWorkbench
         embedded
         programmes={programmesQ.data ?? []}
-        selectedProgId={selectedProgId}
+        selectedProgId={selectedProgId || pendingUrlProgId}
         onSelectProgramme={setSelectedProgId}
-        onNavigateTab={(next) => setTab(next)}
+        subView={exposureSubView}
+        onChangeSubView={(next) => commitNav({ subView: next === 'portfolio' ? 'portfolio' : null })}
+        onNavigateTab={(next) => navigateWorkflowTab(next)}
         onOpenStructure={(id) => {
-          setSelectedProgId(id);
-          setTab('dag');
+          commitNav({ tab: 'dag', sessionProgrammeId: id || null, subView: null });
         }}
         onBackToMenu={() => setTab(lastMainTab)}
       />
@@ -289,7 +429,7 @@ export function App() {
             cedentName={selectedProg?.cedentName}
             programmeName={selectedProg?.programmeName}
             status={selectedProg?.status}
-            onNavigate={(next) => setTab(next)}
+            onNavigate={(next) => navigateWorkflowTab(next)}
           />
         )}
         {programmesQ.isError && (
@@ -303,13 +443,21 @@ export function App() {
         {tab === 'cms' && (
           <ContractManager
             expectedCount={programmesQ.data?.length}
+            activeDossierId={dossierId}
+            activeDossierTab={((subView as DossierTab | null) ?? 'profile')}
+            onDossierRouteChange={(nextDossierId, nextDossierTab) => {
+              commitNav({
+                tab: 'cms',
+                dossierId: nextDossierId,
+                sessionProgrammeId: nextDossierId ?? navRef.current.sessionProgrammeId,
+                subView: nextDossierId && nextDossierTab !== 'profile' ? nextDossierTab : null,
+              });
+            }}
             onSelectProgramme={(id) => {
-              setSelectedProgId(id);
-              setTab('dag');
+              commitNav({ tab: 'dag', sessionProgrammeId: id || null, subView: null });
             }}
             onOpenExposure={(id) => {
-              setSelectedProgId(id);
-              setTab('exposure');
+              commitNav({ tab: 'exposure', sessionProgrammeId: id || null, subView: null });
             }}
           />
         )}
@@ -319,21 +467,41 @@ export function App() {
         {tab === 'allocation' && <AllocationAndBranches totalCapital={totalCapital} />}
 
         {tab === 'optimizer' && (
-          <PortfolioOptimizer totalCapital={totalCapital} onChangeCapital={setTotalCapital} />
+          <PortfolioOptimizer
+            totalCapital={totalCapital}
+            onChangeCapital={setTotalCapital}
+            subTab={((subView as OptimizerSubTab | null) ?? 'config')}
+            onChangeSubTab={(next) => commitNav({ subView: next === 'config' ? null : next })}
+            initialBusinessPlanId={optimizerPlanId}
+          />
+        )}
+
+        {tab === 'planning' && (
+          <BusinessPlanning
+            totalCapital={totalCapital}
+            portfolioView={portfolioView}
+            activePlanId={subView}
+            onChangeActivePlanId={(planId) => commitNav({ tab: 'planning', subView: planId })}
+            onOpenInOptimizer={(planId) => {
+              setOptimizerPlanId(planId);
+              commitNav({ tab: 'optimizer', subView: null });
+            }}
+            onOpenInCompare={() => {
+              commitNav({ tab: 'portfolio', subView: 'compare' });
+            }}
+          />
         )}
 
         {tab === 'modelsops' && (
           <CatModelsAndOps
             programmes={programmesQ.data ?? []}
-            selectedProgId={selectedProgId}
+            selectedProgId={selectedProgId || pendingUrlProgId}
             onSelectProgramme={setSelectedProgId}
             onOpenStructure={(id) => {
-              setSelectedProgId(id);
-              setTab('dag');
+              commitNav({ tab: 'dag', sessionProgrammeId: id || null, subView: null });
             }}
             onOpenExposure={(id) => {
-              setSelectedProgId(id);
-              setTab('exposure');
+              commitNav({ tab: 'exposure', sessionProgrammeId: id || null, subView: null });
             }}
           />
         )}
@@ -341,41 +509,32 @@ export function App() {
         {tab === 'submissions' && (
           <SubmissionsInbox
             onOpenProgramme={(progId) => {
-              setSelectedProgId(progId);
-              setTab('dag');
+              commitNav({ tab: 'dag', sessionProgrammeId: progId || null, subView: null });
             }}
           />
         )}
 
-        {tab === 'dag' && !selectedProg && (
-          <div className="card" data-testid="programme-chooser">
-            <div className="card-title">
-              <span>Choose a programme</span>
-            </div>
-            {programmesQ.isPending && <p>Loading programmes…</p>}
-            {programmesQ.data?.length === 0 && <p>No programmes yet.</p>}
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
-              {programmesQ.data?.map((p) => (
-                <button
-                  key={p.programmeId}
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => setSelectedProgId(p.programmeId)}
-                >
-                  {p.cedentName} — {p.programmeName}
-                </button>
-              ))}
-            </div>
+        {tab === 'dag' && !selectedProg && pendingUrlProgId && (
+          <div className="card">
+            <p>Loading programme…</p>
           </div>
+        )}
+
+        {tab === 'dag' && !selectedProg && !pendingUrlProgId && (
+          <ProgrammeSearchChooser
+            programmes={programmesQ.data ?? []}
+            isLoading={programmesQ.isPending}
+            onSelect={setSelectedProgId}
+          />
         )}
 
         {tab === 'dag' && selectedProg && programmesQ.data && (
           <StructuringStudio
             selectedProg={selectedProg}
+            allProgrammes={programmesQ.data}
             onSelectProgramme={setSelectedProgId}
             onOpenExposure={(id) => {
-              setSelectedProgId(id);
-              setTab('exposure');
+              commitNav({ tab: 'exposure', sessionProgrammeId: id || null, subView: null });
             }}
           />
         )}
@@ -386,6 +545,8 @@ export function App() {
             onChangeView={setPortfolioView}
             totalCapital={totalCapital}
             onChangeCapital={setTotalCapital}
+            subTab={((subView as PortfolioSubTab | null) ?? 'live')}
+            onChangeSubTab={(next) => commitNav({ subView: next === 'live' ? null : next })}
             refreshKey={selectedProg?.upliftSet.version}
           />
         )}

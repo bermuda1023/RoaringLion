@@ -10,6 +10,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Callable
 
+from app.db.database import get_session
+from app.db.models import ExposureSyncEventRecord
 from app.exposure.catalog import build_client_exposure_detail
 from app.models.common import CamelModel
 
@@ -50,7 +52,28 @@ class ExposureEclipseClient:
     ) -> None:
         self._contract_store = contract_store
         self._get_linked_edm_map = get_linked_edm_map
-        self.sync_outbox: list[BoundDealSyncEvent] = []
+
+    @property
+    def sync_outbox(self) -> list[BoundDealSyncEvent]:
+        with get_session() as db:
+            rows = (
+                db.query(ExposureSyncEventRecord)
+                .order_by(ExposureSyncEventRecord.synced_at.desc(), ExposureSyncEventRecord.id.desc())
+                .all()
+            )
+            return [
+                BoundDealSyncEvent(
+                    programme_id=r.programme_id,
+                    exposure_eclipse_programme_id=r.exposure_eclipse_programme_id,
+                    status=r.status,
+                    signed_line=r.signed_line,
+                    limit_m=r.limit_m,
+                    rol=r.rol,
+                    synced_at=r.synced_at,
+                    mode=r.mode,
+                )
+                for r in rows
+            ]
 
     def list_exposure_programmes(self) -> list[ExposureProgrammeRef]:
         if self._contract_store is not None:
@@ -108,15 +131,28 @@ class ExposureEclipseClient:
         limit_m: float,
         rol: float,
     ) -> BoundDealSyncEvent:
-        evt = BoundDealSyncEvent(
+        now = datetime.now(timezone.utc)
+        with get_session() as db:
+            db.add(
+                ExposureSyncEventRecord(
+                    programme_id=programme_id,
+                    exposure_eclipse_programme_id=ee_programme_id,
+                    status=status,
+                    signed_line=signed_line,
+                    limit_m=limit_m,
+                    rol=rol,
+                    synced_at=now,
+                    mode="embedded",
+                )
+            )
+            db.commit()
+        return BoundDealSyncEvent(
             programme_id=programme_id,
             exposure_eclipse_programme_id=ee_programme_id,
             status=status,
             signed_line=signed_line,
             limit_m=limit_m,
             rol=rol,
-            synced_at=datetime.now(timezone.utc),
+            synced_at=now,
             mode="embedded",
         )
-        self.sync_outbox.insert(0, evt)
-        return evt

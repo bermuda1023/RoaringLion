@@ -12,7 +12,7 @@ import { unlinkedLayersForBind } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
-type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
+export type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 
 interface LedgerColumn {
   key: string;
@@ -211,10 +211,16 @@ export function ContractManager({
   onSelectProgramme,
   onOpenExposure,
   expectedCount,
+  activeDossierId,
+  activeDossierTab,
+  onDossierRouteChange,
 }: {
   onSelectProgramme: (id: string) => void;
   onOpenExposure?: (id: string) => void;
   expectedCount?: number;
+  activeDossierId?: string | null;
+  activeDossierTab?: DossierTab;
+  onDossierRouteChange?: (dossierId: string | null, tab: DossierTab) => void;
 }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
@@ -245,9 +251,42 @@ export function ContractManager({
   const [newLayers, setNewLayers] = useState<NewDealLayer[]>([emptyLayer()]);
   const [regionPeril, setRegionPeril] = useState('');
 
-  // Nothing is open until a row is clicked. The id is not read from or written to browser storage.
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [dossierTab, setDossierTab] = useState<DossierTab>('profile');
+  // Nothing is open until a row is clicked (or linked via URL). The id is not read from or written to browser storage.
+  const [activeId, setActiveIdState] = useState<string | null>(activeDossierId ?? null);
+  const [dossierTab, setDossierTabState] = useState<DossierTab>(activeDossierTab ?? 'profile');
+  const activeIdRef = useRef(activeId);
+  const dossierTabRef = useRef(dossierTab);
+  activeIdRef.current = activeId;
+  dossierTabRef.current = dossierTab;
+
+  useEffect(() => {
+    if (activeDossierId !== undefined && activeDossierId !== activeIdRef.current) {
+      activeIdRef.current = activeDossierId;
+      setActiveIdState(activeDossierId);
+    }
+  }, [activeDossierId]);
+
+  useEffect(() => {
+    if (activeDossierTab !== undefined && activeDossierTab !== dossierTabRef.current) {
+      dossierTabRef.current = activeDossierTab;
+      setDossierTabState(activeDossierTab);
+    }
+  }, [activeDossierTab]);
+
+  const setActiveId = (update: string | null | ((prev: string | null) => string | null)) => {
+    const next = typeof update === 'function' ? update(activeIdRef.current) : update;
+    if (next === activeIdRef.current) return;
+    activeIdRef.current = next;
+    setActiveIdState(next);
+    onDossierRouteChange?.(next, dossierTabRef.current);
+  };
+
+  const setDossierTab = (next: DossierTab) => {
+    if (next === dossierTabRef.current) return;
+    dossierTabRef.current = next;
+    setDossierTabState(next);
+    onDossierRouteChange?.(activeIdRef.current, next);
+  };
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');

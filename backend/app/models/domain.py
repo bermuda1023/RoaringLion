@@ -480,6 +480,8 @@ class PortfolioSliceSpec(CamelModel):
     inception_to: str | None = None
     region_perils: list[str] | None = None
     programme_ids: list[str] | None = None
+    business_plan_id: str | None = None
+    business_plan_side: str | None = None  # "PROFORMA" (default) | "SNAPSHOT"
 
 
 class PortfolioCompareRequest(CamelModel):

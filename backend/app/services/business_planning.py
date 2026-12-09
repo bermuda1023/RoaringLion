@@ -1,0 +1,992 @@
+"""Business Planning service — point-in-time book snapshot, renewal roll-forward,
+bulk market cohort assumptions, per-deal & per-layer overrides, hypothetical new deals,
+and full Rust-kernel pro-forma evaluation (usable in Compare & Optimizer).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import uuid
+from datetime import date, datetime
+from typing import Any, Callable, Literal
+
+import numpy as np
+from pydantic import Field
+
+from app.db.database import get_session
+from app.db.models import BusinessPlanRecord
+from app.engine.sim_generator import YeltTable
+from app.engine.slice_runner import evaluate_portfolio_comparison
+from app.models.common import CamelModel
+from app.models.domain import PortfolioCompareResponse, ProgrammeDeal
+from app.models.enums import (
+    ContractDirection,
+    InstrumentType,
+    NodeType,
+    ProgrammeStatus,
+    StructureType,
+    ViewOfRisk,
+    is_hedge_direction,
+)
+from app.models.phase1 import ContractCreate, ContractFull, ContractLayerSpec
+from app.services.contracts import (
+    _LAYER_TYPES,
+    _default_graph_for_contract,
+    contract_to_programme_deal,
+    smart_label,
+)
+from app.services.lineage import LineageRegistry, canonical_hash
+
+PlanDisposition = Literal["CARRYOVER", "RENEWED", "NON_RENEWED", "PIPELINE", "NEW_DEAL"]
+
+
+class MarketCohortRule(CamelModel):
+    rule_id: str = Field(default_factory=lambda: f"rule-{uuid.uuid4().hex[:6]}")
+    label: str = ""
+    renewal_period: str = "ALL"
+    region: str = "ALL"
+    peril: str = "ALL"
+    direction: Literal["ASSUMED", "HEDGE", "ALL"] = "ASSUMED"
+    rate_change_pct: float = Field(default=0.0, ge=-95.0, le=500.0, allow_inf_nan=False)
+    exposure_growth_pct: float = Field(default=0.0, ge=-90.0, le=500.0, allow_inf_nan=False)
+    line_scale_factor: float = Field(default=1.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    attachment_shift_pct: float = Field(default=0.0, ge=-95.0, le=500.0, allow_inf_nan=False)
+
+
+class LayerPlanOverride(CamelModel):
+    node_id: str
+    excluded: bool = False
+    attachment: float | None = Field(default=None, ge=0.0, le=1_000_000.0, allow_inf_nan=False)
+    limit: float | None = Field(default=None, gt=0.0, le=1_000_000.0, allow_inf_nan=False)
+    rol_pct: float | None = Field(default=None, ge=0.0, le=500.0, allow_inf_nan=False)
+    placed_share: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
+class DealPlanOverride(CamelModel):
+    programme_id: str
+    non_renew: bool = False
+    rate_change_pct: float | None = Field(default=None, ge=-95.0, le=500.0, allow_inf_nan=False)
+    exposure_growth_pct: float | None = Field(default=None, ge=-90.0, le=500.0, allow_inf_nan=False)
+    line_scale_factor: float | None = Field(default=None, ge=0.0, le=10.0, allow_inf_nan=False)
+    target_signed_line: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    layer_overrides: list[LayerPlanOverride] = []
+
+
+class HypotheticalLayerSpec(CamelModel):
+    layer_code: str = "L1"
+    name: str = ""
+    layer_type: Literal["OCC_XL", "AGG_XL", "ILW_OPTION"] = "OCC_XL"
+    attachment: float = Field(default=50.0, ge=0.0, le=1_000_000.0, allow_inf_nan=False)
+    limit: float = Field(default=25.0, gt=0.0, le=1_000_000.0, allow_inf_nan=False)
+    rol_pct: float = Field(default=18.0, ge=0.0, le=500.0, allow_inf_nan=False)
+    reinstatements: float = Field(default=1.0, ge=0.0, le=20.0, allow_inf_nan=False)
+
+
+class HypotheticalPlanDeal(CamelModel):
+    deal_id: str = Field(default_factory=lambda: f"plan-deal-{uuid.uuid4().hex[:6]}")
+    cedent_name: str
+    programme_name: str
+    direction: Literal["ASSUMED", "EXTERNAL_RETRO"] = "ASSUMED"
+    structure: Literal["OCC_XL", "AGG_XL", "ILW"] = "OCC_XL"
+    renewal_period: str = "J28"
+    office: str = "BDA"
+    region_perils: list[str] = ["US-FL-WS"]
+    signed_line: float = Field(default=0.10, ge=0.0, le=1.0, allow_inf_nan=False)
+    layers: list[HypotheticalLayerSpec] = []
+
+
+class BusinessPlanSpec(CamelModel):
+    snapshot_date: str = "2027-01-15"
+    target_date: str = "2028-01-15"
+    view: ViewOfRisk = ViewOfRisk.ADJUSTED
+    baseline_capital_m: float = Field(default=450.0, gt=0.0, le=1_000_000.0, allow_inf_nan=False)
+    target_capital_m: float = Field(default=450.0, gt=0.0, le=1_000_000.0, allow_inf_nan=False)
+    include_hedges: bool = True
+    include_pipeline: bool = False
+    apply_rules_to_carryover: bool = False
+    cohort_rules: list[MarketCohortRule] = []
+    deal_overrides: list[DealPlanOverride] = []
+    hypothetical_deals: list[HypotheticalPlanDeal] = []
+
+
+class BusinessPlanWrite(CamelModel):
+    name: str
+    description: str = ""
+    spec: BusinessPlanSpec
+
+
+class BusinessPlanOut(CamelModel):
+    plan_id: str
+    name: str
+    description: str
+    spec: BusinessPlanSpec
+    content_hash: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class BusinessPlanSummary(CamelModel):
+    plan_id: str
+    name: str
+    description: str
+    snapshot_date: str
+    target_date: str
+    view: ViewOfRisk
+    target_capital_m: float
+    cohort_rule_count: int
+    deal_override_count: int
+    hypothetical_deal_count: int
+    updated_at: datetime
+
+
+class ProjectedLayerRow(CamelModel):
+    node_id: str
+    layer_code: str
+    layer_name: str
+    layer_type: str
+    excluded: bool
+    baseline_attachment_m: float | None
+    projected_attachment_m: float | None
+    baseline_limit_1x_m: float
+    projected_limit_1x_m: float
+    baseline_rol_pct: float
+    projected_rol_pct: float
+    baseline_share: float
+    projected_share: float
+    baseline_our_premium_m: float
+    projected_our_premium_m: float
+
+
+class ProjectedDealRow(CamelModel):
+    programme_id: str
+    cedent_name: str
+    programme_name: str
+    direction: str
+    is_hedge: bool
+    structure: str
+    status: str
+    renewal_period: str
+    projected_renewal_period: str
+    region_perils: list[str]
+    inception_date: str
+    expiry_date: str
+    projected_inception_date: str
+    projected_expiry_date: str
+    renewal_cycles: int
+    disposition: PlanDisposition
+    matched_rules: list[str]
+    effective_rate_change_pct: float
+    effective_exposure_growth_pct: float
+    baseline_signed_line: float
+    projected_signed_line: float
+    baseline_our_limit_m: float
+    projected_our_limit_m: float
+    baseline_our_premium_m: float
+    projected_our_premium_m: float
+    baseline_rol_pct: float
+    projected_rol_pct: float
+    layers: list[ProjectedLayerRow]
+
+
+class BusinessPlanCounts(CamelModel):
+    snapshot_deals: int
+    carryover_deals: int
+    renewed_deals: int
+    non_renewed_deals: int
+    pipeline_deals: int
+    hypothetical_deals: int
+    proforma_deals: int
+
+
+class BusinessPlanEvaluateResponse(CamelModel):
+    spec: BusinessPlanSpec
+    counts: BusinessPlanCounts
+    deals: list[ProjectedDealRow]
+    comparison: PortfolioCompareResponse
+
+
+_RENEWAL_YEAR_RE = re.compile(r"^([A-Za-z]+)(\d{2})$")
+
+
+def _parse_iso_date(raw: str | None, fallback_year: int, is_end: bool = False) -> date:
+    text = (raw or "").strip()
+    if text:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            pass
+    return date(fallback_year, 12, 31) if is_end else date(fallback_year, 1, 1)
+
+
+def _add_years(d: date, years: int) -> date:
+    if years == 0:
+        return d
+    target_year = d.year + years
+    try:
+        return d.replace(year=target_year)
+    except ValueError:
+        # Feb 29 -> Feb 28 in non-leap years
+        return d.replace(year=target_year, day=28)
+
+
+def _roll_renewal_period(period: str, cycles: int) -> str:
+    if cycles <= 0 or not period:
+        return period
+    m = _RENEWAL_YEAR_RE.match(period.strip())
+    if not m:
+        return period
+    prefix, yy = m.group(1), int(m.group(2))
+    return f"{prefix}{(yy + cycles) % 100:02d}"
+
+
+def _rule_matches_deal(rule: MarketCohortRule, deal: ProgrammeDeal) -> bool:
+    is_hedge = is_hedge_direction(deal.direction)
+    if rule.direction == "ASSUMED" and is_hedge:
+        return False
+    if rule.direction == "HEDGE" and not is_hedge:
+        return False
+
+    rp_filter = (rule.renewal_period or "ALL").strip().upper()
+    if rp_filter and rp_filter != "ALL":
+        deal_rp = (deal.renewal_period or "").strip().upper()
+        # Allow matching exact ("J27") or season prefix ("J" for Jan, "A" for Apr, "M"/"JJ" for Mid-year)
+        if deal_rp != rp_filter and not deal_rp.startswith(rp_filter):
+            return False
+
+    reg_filter = (rule.region or "ALL").strip().upper()
+    if reg_filter and reg_filter != "ALL":
+        if not any(rp.upper().startswith(reg_filter) for rp in deal.region_perils):
+            return False
+
+    peril_filter = (rule.peril or "ALL").strip().upper()
+    if peril_filter and peril_filter != "ALL":
+        if not any(rp.upper().endswith(f"-{peril_filter}") or rp.upper() == peril_filter for rp in deal.region_perils):
+            return False
+
+    return True
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or (isinstance(val, str) and val.strip() == ""):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _layer_param_keys(node_type: NodeType) -> tuple[str | None, str | None]:
+    return _LAYER_TYPES.get(node_type, (None, None))
+
+
+def _project_existing_deal(
+    base_deal: ProgrammeDeal,
+    *,
+    snapshot_dt: date,
+    target_dt: date,
+    is_pipeline: bool,
+    spec: BusinessPlanSpec,
+    override: DealPlanOverride | None,
+) -> tuple[ProgrammeDeal | None, ProjectedDealRow]:
+    inc_dt = _parse_iso_date(base_deal.inception_date, base_deal.treaty_year, is_end=False)
+    exp_dt = _parse_iso_date(base_deal.expiry_date, base_deal.treaty_year, is_end=True)
+
+    cycles = 0
+    proj_inc = inc_dt
+    proj_exp = exp_dt
+    if exp_dt < target_dt:
+        while proj_exp < target_dt and cycles < 20:
+            cycles += 1
+            proj_inc = _add_years(inc_dt, cycles)
+            proj_exp = _add_years(exp_dt, cycles)
+
+    if override and override.non_renew:
+        disposition: PlanDisposition = "NON_RENEWED"
+    elif is_pipeline:
+        disposition = "PIPELINE"
+    elif cycles > 0:
+        disposition = "RENEWED"
+    else:
+        disposition = "CARRYOVER"
+
+    apply_cohort = disposition in ("RENEWED", "PIPELINE") or (
+        disposition == "CARRYOVER" and spec.apply_rules_to_carryover
+    )
+
+    rate_mult = 1.0
+    exp_mult = 1.0
+    line_mult = 1.0
+    att_mult = 1.0
+    matched_labels: list[str] = []
+
+    if apply_cohort:
+        for rule in spec.cohort_rules:
+            if _rule_matches_deal(rule, base_deal):
+                rate_mult *= 1.0 + rule.rate_change_pct / 100.0
+                exp_mult *= 1.0 + rule.exposure_growth_pct / 100.0
+                line_mult *= rule.line_scale_factor
+                att_mult *= 1.0 + rule.attachment_shift_pct / 100.0
+                matched_labels.append(rule.label or f"{rule.region}/{rule.peril} ({rule.rate_change_pct:+.1f}%)")
+
+    eff_rate_pct = (rate_mult - 1.0) * 100.0
+    eff_exp_pct = (exp_mult - 1.0) * 100.0
+    eff_line_scale = line_mult
+
+    if override is not None:
+        if override.rate_change_pct is not None:
+            eff_rate_pct = override.rate_change_pct
+        if override.exposure_growth_pct is not None:
+            eff_exp_pct = override.exposure_growth_pct
+        if override.line_scale_factor is not None:
+            eff_line_scale = override.line_scale_factor
+
+    base_signed = float(
+        base_deal.estimated_signed_line
+        if (is_pipeline and base_deal.estimated_signed_line is not None)
+        else base_deal.signed_line
+    )
+    if base_signed <= 1e-9 and is_pipeline and base_deal.written_line > 0:
+        base_signed = float(base_deal.written_line)
+
+    if override is not None and override.target_signed_line is not None:
+        proj_deal_signed = min(1.0, max(0.0, float(override.target_signed_line)))
+    else:
+        proj_deal_signed = min(1.0, max(0.0, base_signed * eff_line_scale))
+
+    layer_ov_map = {lo.node_id: lo for lo in (override.layer_overrides if override else [])}
+    projected = copy.deepcopy(base_deal)
+    projected.treaty_year = base_deal.treaty_year + cycles
+    projected.renewal_period = _roll_renewal_period(base_deal.renewal_period, cycles)
+    projected.inception_date = proj_inc.isoformat()
+    projected.expiry_date = proj_exp.isoformat()
+    projected.signed_line = proj_deal_signed
+    if is_pipeline:
+        projected.status = ProgrammeStatus.PLANNED
+
+    # Scale source outgoing edges when exposure growth is non-zero so ground-up YELT events
+    # re-evaluate through OccXL / AggXL attachment & exhaustion in the Rust kernel.
+    exp_factor = max(0.0, 1.0 + eff_exp_pct / 100.0)
+    if abs(exp_factor - 1.0) > 1e-9:
+        source_ids = {
+            n.node_id
+            for n in projected.graph.nodes
+            if n.node_type in (NodeType.LOSS_SOURCE, NodeType.INDUSTRY_INDEX_SOURCE)
+        }
+        for edge in projected.graph.edges:
+            if edge.source in source_ids:
+                edge.weight = float(edge.weight) * exp_factor
+
+    layer_rows: list[ProjectedLayerRow] = []
+    excluded_layer_ids: set[str] = set()
+
+    base_our_limit = 0.0
+    proj_our_limit = 0.0
+    base_our_prem = 0.0
+    proj_our_prem = 0.0
+
+    for idx, node in enumerate(projected.graph.nodes):
+        if node.node_type not in _LAYER_TYPES:
+            continue
+        lim_key, att_key = _layer_param_keys(node.node_type)
+        p = dict(node.params)
+        b_lim = _opt_float(p.get(lim_key)) if lim_key else None
+        b_lim_val = b_lim if b_lim is not None else float(base_deal.limit)
+        b_att = _opt_float(p.get(att_key)) if att_key else None
+        b_prem_1x = _opt_float(p.get("depositPremium"))
+        if b_prem_1x is None:
+            b_prem_1x = float(base_deal.deposit_premium)
+        b_rol_pct = (b_prem_1x / b_lim_val * 100.0) if b_lim_val > 1e-9 else 0.0
+        b_share = _opt_float(p.get("placedShare"))
+        b_share_val = b_share if b_share is not None else base_signed
+        if is_pipeline and b_share_val <= 1e-9 and base_signed > 0:
+            b_share_val = base_signed
+
+        lo = layer_ov_map.get(node.node_id)
+        is_excluded = disposition == "NON_RENEWED" or bool(lo and lo.excluded)
+
+        p_att = b_att
+        if b_att is not None:
+            p_att = round(b_att * att_mult, 4)
+        if lo and lo.attachment is not None and att_key:
+            p_att = float(lo.attachment)
+
+        p_lim_val = float(lo.limit) if (lo and lo.limit is not None) else b_lim_val
+
+        if lo and lo.rol_pct is not None:
+            p_rol_pct = float(lo.rol_pct)
+        else:
+            p_rol_pct = max(0.0, b_rol_pct * (1.0 + eff_rate_pct / 100.0))
+
+        p_prem_1x = round(p_lim_val * (p_rol_pct / 100.0), 6) if p_lim_val > 0 else round(b_prem_1x * (1.0 + eff_rate_pct / 100.0), 6)
+
+        if is_excluded:
+            p_share_val = 0.0
+        elif lo and lo.placed_share is not None:
+            p_share_val = min(1.0, max(0.0, float(lo.placed_share)))
+        elif override and override.target_signed_line is not None:
+            p_share_val = proj_deal_signed
+        else:
+            p_share_val = min(1.0, max(0.0, b_share_val * eff_line_scale))
+
+        if lim_key and p_lim_val is not None:
+            p[lim_key] = p_lim_val
+        if att_key and p_att is not None:
+            p[att_key] = p_att
+        p["depositPremium"] = p_prem_1x
+        p["placedShare"] = p_share_val
+        node.params = p
+        node.label = smart_label(node.node_type, p, str(p.get("labelName") or node.label))
+
+        if is_excluded:
+            excluded_layer_ids.add(node.node_id)
+
+        b_our_l = b_lim_val * b_share_val
+        p_our_l = 0.0 if is_excluded else (p_lim_val * p_share_val)
+        b_our_p = b_prem_1x * b_share_val
+        p_our_p = 0.0 if is_excluded else (p_prem_1x * p_share_val)
+
+        base_our_limit += b_our_l
+        proj_our_limit += p_our_l
+        base_our_prem += b_our_p
+        proj_our_prem += p_our_p
+
+        layer_rows.append(
+            ProjectedLayerRow(
+                node_id=node.node_id,
+                layer_code=str(p.get("layerCode") or f"L{idx + 1}"),
+                layer_name=str(p.get("labelName") or node.label),
+                layer_type=node.node_type.value,
+                excluded=is_excluded,
+                baseline_attachment_m=round(b_att, 4) if b_att is not None else None,
+                projected_attachment_m=round(p_att, 4) if p_att is not None else None,
+                baseline_limit_1x_m=round(b_lim_val, 4),
+                projected_limit_1x_m=round(p_lim_val, 4),
+                baseline_rol_pct=round(b_rol_pct, 4),
+                projected_rol_pct=round(p_rol_pct, 4),
+                baseline_share=round(b_share_val, 4),
+                projected_share=round(p_share_val, 4),
+                baseline_our_premium_m=round(b_our_p, 4),
+                projected_our_premium_m=round(p_our_p, 4),
+            )
+        )
+
+    if excluded_layer_ids:
+        # Disconnect excluded layers so they contribute 0 loss, 0 RIP, and 0 capital in rollup & optimizer
+        drop_px = {
+            n.node_id
+            for n in projected.graph.nodes
+            if n.node_type == NodeType.PRICING_OUTPUT
+            and str(n.params.get("layerNodeId") or n.params.get("layerId") or "") in excluded_layer_ids
+        }
+        remove_ids = excluded_layer_ids | drop_px
+        projected.graph.nodes = [n for n in projected.graph.nodes if n.node_id not in remove_ids]
+        projected.graph.edges = [
+            e for e in projected.graph.edges if e.source not in remove_ids and e.target not in remove_ids
+        ]
+
+    active_layers = [lr for lr in layer_rows if not lr.excluded]
+    if disposition == "NON_RENEWED" or (layer_rows and not active_layers):
+        projected_out: ProgrammeDeal | None = None
+        if disposition != "NON_RENEWED":
+            disposition = "NON_RENEWED"
+    else:
+        avg_share = (
+            sum(lr.projected_share for lr in active_layers) / len(active_layers)
+            if active_layers
+            else proj_deal_signed
+        )
+        projected.signed_line = round(avg_share, 6)
+        projected.limit = round(proj_our_limit, 6)
+        projected.deposit_premium = round(proj_our_prem, 6)
+        projected.rol = round(proj_our_prem / proj_our_limit, 6) if proj_our_limit > 1e-9 else 0.0
+        projected.collateral_required = round(
+            proj_our_prem if projected.is_hedge else max(0.0, proj_our_limit - proj_our_prem),
+            6,
+        )
+        projected.graph.content_hash = canonical_hash(
+            {
+                "nodes": [n.model_dump() for n in projected.graph.nodes],
+                "edges": [e.model_dump() for e in projected.graph.edges],
+            }
+        )
+        projected_out = projected
+
+    b_rol_deal = (base_our_prem / base_our_limit * 100.0) if base_our_limit > 1e-9 else float(base_deal.rol * 100.0)
+    p_rol_deal = (proj_our_prem / proj_our_limit * 100.0) if proj_our_limit > 1e-9 else 0.0
+
+    row = ProjectedDealRow(
+        programme_id=base_deal.programme_id,
+        cedent_name=base_deal.cedent_name,
+        programme_name=base_deal.programme_name,
+        direction=base_deal.direction.value if hasattr(base_deal.direction, "value") else str(base_deal.direction),
+        is_hedge=bool(base_deal.is_hedge),
+        structure=base_deal.structure.value if hasattr(base_deal.structure, "value") else str(base_deal.structure),
+        status=base_deal.status.value if hasattr(base_deal.status, "value") else str(base_deal.status),
+        renewal_period=base_deal.renewal_period,
+        projected_renewal_period=projected.renewal_period,
+        region_perils=list(base_deal.region_perils),
+        inception_date=inc_dt.isoformat(),
+        expiry_date=exp_dt.isoformat(),
+        projected_inception_date=proj_inc.isoformat(),
+        projected_expiry_date=proj_exp.isoformat(),
+        renewal_cycles=cycles,
+        disposition=disposition,
+        matched_rules=matched_labels,
+        effective_rate_change_pct=round(eff_rate_pct, 3),
+        effective_exposure_growth_pct=round(eff_exp_pct, 3),
+        baseline_signed_line=round(base_signed, 4),
+        projected_signed_line=0.0 if projected_out is None else round(projected.signed_line, 4),
+        baseline_our_limit_m=round(base_our_limit, 4),
+        projected_our_limit_m=0.0 if projected_out is None else round(proj_our_limit, 4),
+        baseline_our_premium_m=round(base_our_prem, 4),
+        projected_our_premium_m=0.0 if projected_out is None else round(proj_our_prem, 4),
+        baseline_rol_pct=round(b_rol_deal, 3),
+        projected_rol_pct=0.0 if projected_out is None else round(p_rol_deal, 3),
+        layers=layer_rows,
+    )
+    return projected_out, row
+
+
+def _build_hypothetical_deal(
+    h: HypotheticalPlanDeal,
+    *,
+    target_dt: date,
+    base_sim_id: str,
+    ind_sim_id: str,
+    all_contracts: list[ContractFull],
+) -> tuple[ProgrammeDeal, ProjectedDealRow]:
+    prog_id = h.deal_id.strip() or f"plan-deal-{uuid.uuid4().hex[:6]}"
+    is_ilw = h.structure == "ILW"
+    direction = ContractDirection.EXTERNAL_RETRO if h.direction == "EXTERNAL_RETRO" else ContractDirection.ASSUMED
+    structure = (
+        StructureType.ILW
+        if is_ilw
+        else (StructureType.AGG_XL if h.structure == "AGG_XL" else StructureType.OCC_XL)
+    )
+    instrument = InstrumentType.INDUSTRY_INDEX if is_ilw else InstrumentType.UNL
+    sim_id = ind_sim_id if is_ilw else base_sim_id
+
+    raw_layers = h.layers or [
+        HypotheticalLayerSpec(
+            layer_code="L1",
+            name=h.programme_name,
+            layer_type="ILW_OPTION" if is_ilw else ("AGG_XL" if h.structure == "AGG_XL" else "OCC_XL"),
+            attachment=40.0 if is_ilw else 50.0,
+            limit=25.0,
+            rol_pct=18.0,
+            reinstatements=0.0 if is_ilw or h.structure == "AGG_XL" else 1.0,
+        )
+    ]
+
+    layer_specs: list[ContractLayerSpec] = []
+    layer_rows: list[ProjectedLayerRow] = []
+    total_our_limit = 0.0
+    total_our_prem = 0.0
+
+    for idx, lyr in enumerate(raw_layers):
+        ltype = "ILW_OPTION" if is_ilw else lyr.layer_type
+        prem_1x = round(lyr.limit * (lyr.rol_pct / 100.0), 6)
+        our_l = lyr.limit * h.signed_line
+        our_p = prem_1x * h.signed_line
+        total_our_limit += our_l
+        total_our_prem += our_p
+        node_id = f"lyr-{prog_id}" if idx == 0 else f"lyr-{prog_id}-{idx + 1}"
+        lname = lyr.name.strip() or f"{lyr.layer_code or f'L{idx + 1}'} {h.programme_name}"
+
+        layer_specs.append(
+            ContractLayerSpec(
+                layer_code=lyr.layer_code or f"L{idx + 1}",
+                name=lname,
+                layer_type=ltype,
+                limit=lyr.limit,
+                attachment=lyr.attachment,
+                deposit_premium=prem_1x,
+                rol=lyr.rol_pct / 100.0,
+                reinstatements=int(round(lyr.reinstatements)),
+                rip_rate=1.0,
+                written_line=h.signed_line,
+                signed_line=h.signed_line,
+            )
+        )
+        layer_rows.append(
+            ProjectedLayerRow(
+                node_id=node_id,
+                layer_code=lyr.layer_code or f"L{idx + 1}",
+                layer_name=lname,
+                layer_type=ltype,
+                excluded=False,
+                baseline_attachment_m=None,
+                projected_attachment_m=round(lyr.attachment, 4),
+                baseline_limit_1x_m=0.0,
+                projected_limit_1x_m=round(lyr.limit, 4),
+                baseline_rol_pct=0.0,
+                projected_rol_pct=round(lyr.rol_pct, 4),
+                baseline_share=0.0,
+                projected_share=round(h.signed_line, 4),
+                baseline_our_premium_m=0.0,
+                projected_our_premium_m=round(our_p, 4),
+            )
+        )
+
+    inc_iso = date(target_dt.year, 1, 1).isoformat()
+    exp_iso = date(target_dt.year, 12, 31).isoformat()
+    rps = [rp for rp in h.region_perils if rp.strip()] or ["US-FL-WS"]
+
+    create_spec = ContractCreate(
+        cedent_name=h.cedent_name.strip() or "Planned Cedent",
+        programme_name=h.programme_name.strip() or "Planned Programme",
+        treaty_year=target_dt.year,
+        renewal_period=h.renewal_period.strip() or f"J{target_dt.year % 100:02d}",
+        office=h.office.strip() or "BDA",
+        status=ProgrammeStatus.PLANNED,
+        direction=direction,
+        structure=structure,
+        instrument=instrument,
+        inception_date=inc_iso,
+        expiry_date=exp_iso,
+        portfolio_snapshot_date=inc_iso if direction != ContractDirection.ASSUMED and not is_ilw else None,
+        written_line=h.signed_line,
+        signed_line=h.signed_line,
+        limit=round(total_our_limit, 6),
+        attachment=raw_layers[0].attachment,
+        deposit_premium=round(total_our_prem, 6),
+        sim_set_id=sim_id,
+        region_perils=rps,
+        layers=layer_specs,
+    )
+    graph = _default_graph_for_contract(create_spec, prog_id, all_contracts=all_contracts)
+    graph.content_hash = canonical_hash(
+        {
+            "nodes": [n.model_dump() for n in graph.nodes],
+            "edges": [e.model_dump() for e in graph.edges],
+        }
+    )
+
+    is_hedge = is_hedge_direction(direction)
+    rol_val = (total_our_prem / total_our_limit) if total_our_limit > 1e-9 else 0.0
+    collateral = total_our_prem if is_hedge else max(0.0, total_our_limit - total_our_prem)
+
+    deal = ProgrammeDeal(
+        programme_id=prog_id,
+        cedent_name=create_spec.cedent_name,
+        programme_name=create_spec.programme_name,
+        treaty_year=target_dt.year,
+        renewal_period=create_spec.renewal_period,
+        office=create_spec.office,
+        underwriter="Business Plan",
+        broker="Planned",
+        status=ProgrammeStatus.PLANNED,
+        direction=direction,
+        is_hedge=is_hedge,
+        structure=structure,
+        instrument=instrument,
+        inception_date=inc_iso,
+        expiry_date=exp_iso,
+        portfolio_snapshot_date=create_spec.portfolio_snapshot_date,
+        currency="USD",
+        sim_set_id=sim_id,
+        uplift_set={
+            "upliftSetId": f"uplift-{prog_id}",
+            "name": "Default Plan Uplift",
+            "version": 1,
+            "rules": [],
+            "contentHash": "plan-default",
+        },
+        graph=graph,
+        written_line=h.signed_line,
+        signed_line=h.signed_line,
+        estimated_signed_line=h.signed_line,
+        deposit_premium=round(total_our_prem, 6),
+        limit=round(total_our_limit, 6),
+        rol=round(rol_val, 6),
+        collateral_required=round(collateral, 6),
+        region_perils=rps,
+        perils=sorted({rp.split("-")[-1] for rp in rps if "-" in rp}),
+    )
+
+    row = ProjectedDealRow(
+        programme_id=prog_id,
+        cedent_name=deal.cedent_name,
+        programme_name=deal.programme_name,
+        direction=direction.value,
+        is_hedge=is_hedge,
+        structure=structure.value,
+        status=ProgrammeStatus.PLANNED.value,
+        renewal_period=deal.renewal_period,
+        projected_renewal_period=deal.renewal_period,
+        region_perils=rps,
+        inception_date=inc_iso,
+        expiry_date=exp_iso,
+        projected_inception_date=inc_iso,
+        projected_expiry_date=exp_iso,
+        renewal_cycles=0,
+        disposition="NEW_DEAL",
+        matched_rules=[],
+        effective_rate_change_pct=0.0,
+        effective_exposure_growth_pct=0.0,
+        baseline_signed_line=0.0,
+        projected_signed_line=round(h.signed_line, 4),
+        baseline_our_limit_m=0.0,
+        projected_our_limit_m=round(total_our_limit, 4),
+        baseline_our_premium_m=0.0,
+        projected_our_premium_m=round(total_our_prem, 4),
+        baseline_rol_pct=0.0,
+        projected_rol_pct=round(rol_val * 100.0, 3),
+        layers=layer_rows,
+    )
+    return deal, row
+
+
+def build_business_plan_portfolios(
+    spec: BusinessPlanSpec,
+    all_contracts: list[ContractFull],
+    *,
+    base_sim_id: str,
+    ind_sim_id: str,
+) -> tuple[list[ProgrammeDeal], list[ProgrammeDeal], list[ProjectedDealRow], BusinessPlanCounts, dict[str, ProgrammeDeal]]:
+    """Build (baseline_snapshot_deals, projected_proforma_deals, audit_rows, counts, all_lookup)."""
+    fallback_year = datetime.now().year
+    snap_dt = _parse_iso_date(spec.snapshot_date, fallback_year, is_end=False)
+    targ_dt = _parse_iso_date(spec.target_date, snap_dt.year + 1, is_end=False)
+
+    all_deals_lookup: dict[str, ProgrammeDeal] = {
+        c.programme_id: contract_to_programme_deal(c) for c in all_contracts
+    }
+    override_by_id = {ov.programme_id: ov for ov in spec.deal_overrides}
+
+    snapshot_deals: list[ProgrammeDeal] = []
+    proforma_deals: list[ProgrammeDeal] = []
+    rows: list[ProjectedDealRow] = []
+
+    in_force_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED}
+    pipeline_statuses = {
+        ProgrammeStatus.FIRM_ORDER,
+        ProgrammeStatus.AUTHORIZED,
+        ProgrammeStatus.QUOTED,
+        ProgrammeStatus.PLANNED,
+    }
+
+    carryover_cnt = 0
+    renewed_cnt = 0
+    non_renewed_cnt = 0
+    pipeline_cnt = 0
+
+    for c in all_contracts:
+        if not spec.include_hedges and is_hedge_direction(c.direction):
+            continue
+        inc_dt = _parse_iso_date(c.inception_date, c.treaty_year, is_end=False)
+        exp_dt = _parse_iso_date(c.expiry_date, c.treaty_year, is_end=True)
+
+        in_snapshot = (
+            c.status in in_force_statuses
+            and (c.status != ProgrammeStatus.EXPIRED or bool(c.inception_date or c.expiry_date))
+            and inc_dt <= snap_dt <= exp_dt
+        )
+        in_pipeline = (
+            not in_snapshot
+            and spec.include_pipeline
+            and c.status in pipeline_statuses
+            and inc_dt <= targ_dt
+        )
+
+        if not in_snapshot and not in_pipeline:
+            continue
+
+        base_deal = all_deals_lookup[c.programme_id]
+        if in_snapshot:
+            snapshot_deals.append(base_deal)
+
+        proj_deal, row = _project_existing_deal(
+            base_deal,
+            snapshot_dt=snap_dt,
+            target_dt=targ_dt,
+            is_pipeline=in_pipeline,
+            spec=spec,
+            override=override_by_id.get(c.programme_id),
+        )
+        rows.append(row)
+
+        if row.disposition == "NON_RENEWED" or proj_deal is None:
+            non_renewed_cnt += 1
+        else:
+            if row.disposition == "CARRYOVER":
+                carryover_cnt += 1
+            elif row.disposition == "RENEWED":
+                renewed_cnt += 1
+            elif row.disposition == "PIPELINE":
+                pipeline_cnt += 1
+            proforma_deals.append(proj_deal)
+
+    hyp_cnt = 0
+    for hyp in spec.hypothetical_deals:
+        if not spec.include_hedges and hyp.direction == "EXTERNAL_RETRO":
+            continue
+        h_deal, h_row = _build_hypothetical_deal(
+            hyp,
+            target_dt=targ_dt,
+            base_sim_id=base_sim_id,
+            ind_sim_id=ind_sim_id,
+            all_contracts=all_contracts,
+        )
+        proforma_deals.append(h_deal)
+        all_deals_lookup[h_deal.programme_id] = h_deal
+        rows.append(h_row)
+        hyp_cnt += 1
+
+    # Ensure projected lookup points self-linked pricing outputs to their projected graphs
+    proforma_lookup = dict(all_deals_lookup)
+    for d in proforma_deals:
+        proforma_lookup[d.programme_id] = d
+
+    counts = BusinessPlanCounts(
+        snapshot_deals=len(snapshot_deals),
+        carryover_deals=carryover_cnt,
+        renewed_deals=renewed_cnt,
+        non_renewed_deals=non_renewed_cnt,
+        pipeline_deals=pipeline_cnt,
+        hypothetical_deals=hyp_cnt,
+        proforma_deals=len(proforma_deals),
+    )
+    return snapshot_deals, proforma_deals, rows, counts, proforma_lookup
+
+
+def evaluate_business_plan(
+    spec: BusinessPlanSpec,
+    *,
+    all_contracts: list[ContractFull],
+    yelt: YeltTable,
+    ind_yelt: YeltTable,
+    lineage: LineageRegistry,
+    base_sim_id: str,
+    ind_sim_id: str,
+    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+) -> BusinessPlanEvaluateResponse:
+    snapshot_deals, proforma_deals, rows, counts, proforma_lookup = build_business_plan_portfolios(
+        spec,
+        all_contracts,
+        base_sim_id=base_sim_id,
+        ind_sim_id=ind_sim_id,
+    )
+
+    comparison = evaluate_portfolio_comparison(
+        label_a=f"Pro-Forma ({spec.target_date})",
+        programmes_a=proforma_deals,
+        view_a=spec.view,
+        total_capital_a=spec.target_capital_m,
+        include_hedges_a=spec.include_hedges,
+        label_b=f"Snapshot ({spec.snapshot_date})",
+        programmes_b=snapshot_deals,
+        view_b=spec.view,
+        total_capital_b=spec.baseline_capital_m,
+        include_hedges_b=spec.include_hedges,
+        yelt=yelt,
+        lineage=lineage,
+        all_programmes=proforma_lookup,
+        industry_yelt=ind_yelt,
+        portfolio_unl_resolver=portfolio_unl_resolver,
+    )
+
+    return BusinessPlanEvaluateResponse(
+        spec=spec,
+        counts=counts,
+        deals=rows,
+        comparison=comparison,
+    )
+
+
+class BusinessPlanStore:
+    """SQLAlchemy persistence for saved Business Plans."""
+
+    def _to_out(self, rec: BusinessPlanRecord) -> BusinessPlanOut:
+        spec_dict = json.loads(rec.spec_json or "{}")
+        spec = BusinessPlanSpec.model_validate(spec_dict)
+        return BusinessPlanOut(
+            plan_id=rec.plan_id,
+            name=rec.name,
+            description=rec.description,
+            spec=spec,
+            content_hash=rec.content_hash,
+            created_at=rec.created_at,
+            updated_at=rec.updated_at,
+        )
+
+    def _to_summary(self, rec: BusinessPlanRecord) -> BusinessPlanSummary:
+        out = self._to_out(rec)
+        return BusinessPlanSummary(
+            plan_id=out.plan_id,
+            name=out.name,
+            description=out.description,
+            snapshot_date=out.spec.snapshot_date,
+            target_date=out.spec.target_date,
+            view=out.spec.view,
+            target_capital_m=out.spec.target_capital_m,
+            cohort_rule_count=len(out.spec.cohort_rules),
+            deal_override_count=len(out.spec.deal_overrides),
+            hypothetical_deal_count=len(out.spec.hypothetical_deals),
+            updated_at=out.updated_at,
+        )
+
+    def list_plans(self) -> list[BusinessPlanSummary]:
+        with get_session() as db:
+            recs = db.query(BusinessPlanRecord).order_by(BusinessPlanRecord.updated_at.desc()).all()
+            return [self._to_summary(r) for r in recs]
+
+    def get_plan(self, plan_id: str) -> BusinessPlanOut | None:
+        with get_session() as db:
+            rec = db.get(BusinessPlanRecord, plan_id)
+            return self._to_out(rec) if rec else None
+
+    def create_plan(self, payload: BusinessPlanWrite) -> BusinessPlanOut:
+        plan_id = f"plan-{uuid.uuid4().hex[:8]}"
+        spec_dump = payload.spec.model_dump(by_alias=True)
+        spec_json = json.dumps(spec_dump)
+        chash = canonical_hash({"name": payload.name.strip(), "spec": spec_dump})
+        rec = BusinessPlanRecord(
+            plan_id=plan_id,
+            name=payload.name.strip() or "Untitled Business Plan",
+            description=payload.description.strip(),
+            snapshot_date=payload.spec.snapshot_date,
+            target_date=payload.spec.target_date,
+            view=payload.spec.view.value,
+            baseline_capital_m=payload.spec.baseline_capital_m,
+            target_capital_m=payload.spec.target_capital_m,
+            spec_json=spec_json,
+            content_hash=chash,
+        )
+        with get_session() as db:
+            db.add(rec)
+            db.commit()
+            db.refresh(rec)
+            return self._to_out(rec)
+
+    def update_plan(self, plan_id: str, payload: BusinessPlanWrite) -> BusinessPlanOut | None:
+        spec_dump = payload.spec.model_dump(by_alias=True)
+        spec_json = json.dumps(spec_dump)
+        chash = canonical_hash({"name": payload.name.strip(), "spec": spec_dump})
+        with get_session() as db:
+            rec = db.get(BusinessPlanRecord, plan_id)
+            if rec is None:
+                return None
+            rec.name = payload.name.strip() or rec.name
+            rec.description = payload.description.strip()
+            rec.snapshot_date = payload.spec.snapshot_date
+            rec.target_date = payload.spec.target_date
+            rec.view = payload.spec.view.value
+            rec.baseline_capital_m = payload.spec.baseline_capital_m
+            rec.target_capital_m = payload.spec.target_capital_m
+            rec.spec_json = spec_json
+            rec.content_hash = chash
+            db.commit()
+            db.refresh(rec)
+            return self._to_out(rec)
+
+    def delete_plan(self, plan_id: str) -> bool:
+        with get_session() as db:
+            rec = db.get(BusinessPlanRecord, plan_id)
+            if rec is None:
+                return False
+            db.delete(rec)
+            db.commit()
+            return True

@@ -6,6 +6,7 @@ import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import {
   LAYER_COLUMN_BY_ID,
   clampColumnWidth,
+  fetchLayerColumnPrefs,
   isDefaultLayerColumnPrefs,
   loadLayerColumnPrefs,
   moveColumn,
@@ -163,6 +164,15 @@ export function ContractLayersEditor({
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const onLayerSort = (column: string) => setLayerSort((current) => toggleSort(current, column));
   const [colPrefs, setColPrefs] = useState<LayerColumnPrefs>(() => loadLayerColumnPrefs());
+  useEffect(() => {
+    let active = true;
+    void fetchLayerColumnPrefs().then((saved) => {
+      if (active) setColPrefs(saved);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const [dragColId, setDragColId] = useState<LayerColumnId | null>(null);
   const [dragOverColId, setDragOverColId] = useState<LayerColumnId | null>(null);
   const resizeStateRef = useRef<{ id: LayerColumnId; startX: number; startW: number } | null>(null);

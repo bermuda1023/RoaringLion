@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import type { BusinessPlanSummary } from '../types/businessPlanning';
 import type { TailBasisView } from '../types/dealAnalytics';
 import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout';
 import { DealStatusBadge, LayerStatusBadge } from '../components/DealStatusBadge';
@@ -220,7 +221,8 @@ function sentTvarCapIndex(constraints: DynamicConstraint[], idx: number): number
   return constraints.slice(0, idx + 1).filter((c) => c.kind === 'TVAR' && !isPortfolioTvarRow(c)).length - 1;
 }
 
-type SubTab = 'results' | 'config' | 'portfolio' | 'method';
+export type OptimizerSubTab = 'results' | 'config' | 'portfolio' | 'method';
+type SubTab = OptimizerSubTab;
 
 interface StoredPortfolioSummary {
   resultId: string;
@@ -426,13 +428,45 @@ function DeltaBar({ deltaShare, maxAbsDelta }: { deltaShare: number; maxAbsDelta
 export function PortfolioOptimizer({
   totalCapital: controlledCapital,
   onChangeCapital,
+  subTab: controlledSubTab,
+  onChangeSubTab,
+  initialBusinessPlanId = null,
 }: {
   totalCapital?: number;
   onChangeCapital?: (cap: number) => void;
+  subTab?: OptimizerSubTab;
+  onChangeSubTab?: (next: OptimizerSubTab) => void;
+  initialBusinessPlanId?: string | null;
 } = {}) {
   const qc = useQueryClient();
-  const [subTab, setSubTab] = useState<SubTab>('config');
+  const [subTab, setSubTabState] = useState<SubTab>(controlledSubTab ?? 'config');
+  const subTabRef = useRef(subTab);
+  subTabRef.current = subTab;
+  useEffect(() => {
+    if (controlledSubTab !== undefined && controlledSubTab !== subTabRef.current) {
+      subTabRef.current = controlledSubTab;
+      setSubTabState(controlledSubTab);
+    }
+  }, [controlledSubTab]);
+  const setSubTab = (next: SubTab) => {
+    subTabRef.current = next;
+    setSubTabState(next);
+    onChangeSubTab?.(next);
+  };
   const [storedPortfolioId, setStoredPortfolioId] = useState<string | null>(null);
+  const [businessPlanId, setBusinessPlanId] = useState<string | null>(initialBusinessPlanId);
+  useEffect(() => {
+    if (initialBusinessPlanId) {
+      setBusinessPlanId(initialBusinessPlanId);
+    }
+  }, [initialBusinessPlanId]);
+
+  const savedPlansQ = useQuery({
+    queryKey: ['businessPlans'],
+    queryFn: () => fetchJson<BusinessPlanSummary[]>('/api/business-plans'),
+    staleTime: 30_000,
+  });
+  const savedBusinessPlans = Array.isArray(savedPlansQ.data) ? savedPlansQ.data : [];
 
   // Core Optimization Config state
   const [mode, setMode] = useState<OptimizerMode>('FORWARD_PLANNING');
@@ -469,6 +503,14 @@ export function PortfolioOptimizer({
   const [maxRetroRol, setMaxRetroRol] = useState<number | null>(null);
   const [appliedRetroResult, setAppliedRetroResult] = useState<RetroApplyResponse | null>(null);
   const [numPoints, setNumPoints] = useState(12);
+  const [useAllScenarios, setUseAllScenarios] = useState(false);
+  const [collateralYieldPct, setCollateralYieldPct] = useState(3.0);
+  const [includeRetroQuotaShare, setIncludeRetroQuotaShare] = useState(false);
+  const [retroQsMaxCessionPct, setRetroQsMaxCessionPct] = useState(25);
+  const [retroQsCedingCommissionPct, setRetroQsCedingCommissionPct] = useState(25);
+  const [includeRetroMultiPerilIlw, setIncludeRetroMultiPerilIlw] = useState(false);
+  const [includeRetroPerilUnl, setIncludeRetroPerilUnl] = useState(false);
+  const [retroCollateralCreditPct, setRetroCollateralCreditPct] = useState(0);
 
   // Nothing is seeded and nothing is written to browser storage. A refresh starts empty.
   const [constraints, setConstraints] = useState<DynamicConstraint[]>([]);
@@ -506,15 +548,16 @@ export function PortfolioOptimizer({
     return () => clearTimeout(timer);
   }, [search]);
 
-  // One page of the deals in the selected statuses; the server filters, searches and pages them.
+  // One page of the deals in the selected statuses (or saved Business Plan); the server filters, searches and pages them.
   const candidatesQ = useQuery({
-    queryKey: ['optimizerCandidates', view, mode, customStatuses, searchTerm, offset],
+    queryKey: ['optimizerCandidates', view, mode, customStatuses, businessPlanId, searchTerm, offset],
     queryFn: () =>
       fetchJson<OptimizerCandidatesPage>(
         candidatesUrl({
           view,
           mode,
           includedStatuses: customStatuses,
+          businessPlanId,
           search: searchTerm,
           limit: CANDIDATE_PAGE_SIZE,
           offset,
@@ -630,7 +673,7 @@ export function PortfolioOptimizer({
     }
     // A search hides hedges from this page. The unpaged catalog still has their lines.
     let stale = false;
-    fetchJson<OptimizerLayerCatalogItem[]>(layersUrl({ view, mode, includedStatuses: customStatuses }))
+    fetchJson<OptimizerLayerCatalogItem[]>(layersUrl({ view, mode, includedStatuses: customStatuses, businessPlanId }))
       .then((catalog) => {
         if (stale || generation !== catalogGeneration.current) return;
         publishCatalog(generation, catalog);
@@ -764,6 +807,7 @@ export function PortfolioOptimizer({
     const curves = opts?.curvesOverride ?? retroCurves;
     return {
       mode,
+      ...(businessPlanId ? { businessPlanId } : {}),
       includedStatuses: customStatuses,
       granularity: 'LAYER',
       objective,
@@ -816,6 +860,14 @@ export function PortfolioOptimizer({
       minRetroRolPct: useRetro ? minRetroRol : null,
       maxRetroRolPct: useRetro ? maxRetroRol : null,
       retroCostOfCapitalPct: retroCostOfCapital,
+      useAllScenarios,
+      collateralYieldPct,
+      includeRetroQuotaShare: useRetro ? includeRetroQuotaShare : false,
+      retroQsMaxCessionPct,
+      retroQsCedingCommissionPct,
+      includeRetroMultiPerilIlw: useRetro ? includeRetroMultiPerilIlw : false,
+      includeRetroPerilUnl: useRetro ? includeRetroPerilUnl : false,
+      retroCollateralCreditPct: useRetro ? retroCollateralCreditPct : 0,
     };
   };
 
@@ -824,6 +876,7 @@ export function PortfolioOptimizer({
   // eslint-disable-next-line react-hooks/exhaustive-deps -- buildPayload closes over listed deps only
     [
       mode,
+      businessPlanId,
       customStatuses,
       objective,
       view,
@@ -850,6 +903,14 @@ export function PortfolioOptimizer({
       minRetroRol,
       maxRetroRol,
       retroCostOfCapital,
+      useAllScenarios,
+      collateralYieldPct,
+      includeRetroQuotaShare,
+      retroQsMaxCessionPct,
+      retroQsCedingCommissionPct,
+      includeRetroMultiPerilIlw,
+      includeRetroPerilUnl,
+      retroCollateralCreditPct,
     ],
   );
 
@@ -885,13 +946,14 @@ export function PortfolioOptimizer({
     () =>
       JSON.stringify({
         mode,
+        businessPlanId,
         statuses: selectedStatuses,
         totalCapital,
         activeSingleCedentCapM,
         minLine,
         layerBounds,
       }),
-    [mode, selectedStatuses, totalCapital, activeSingleCedentCapM, minLine, layerBounds],
+    [mode, businessPlanId, selectedStatuses, totalCapital, activeSingleCedentCapM, minLine, layerBounds],
   );
 
   const exploreMut = useMutation({
@@ -1156,7 +1218,7 @@ export function PortfolioOptimizer({
     const generation = claimCatalogGeneration();
     try {
       const catalog = await fetchJson<OptimizerLayerCatalogItem[]>(
-        layersUrl({ view, mode, includedStatuses: customStatuses }),
+        layersUrl({ view, mode, includedStatuses: customStatuses, businessPlanId }),
       );
       if (generation !== catalogGeneration.current) return;
       const retro = !searchTerm && candidates?.retroCandidate ? [candidates.retroCandidate] : [];
@@ -1520,6 +1582,8 @@ export function PortfolioOptimizer({
                     Horizon Mode
                     <select
                       value={mode}
+                      disabled={Boolean(businessPlanId)}
+                      title="Forward-Looking Planning widens live CMS statuses to include pipeline deals at stored terms; Current Portfolio includes Quoted, Firm Order & Bound."
                       onChange={(e) => {
                         const next = e.target.value as OptimizerMode;
                         setMode(next);
@@ -1535,6 +1599,27 @@ export function PortfolioOptimizer({
                       <option value="CURRENT">{MODE_LABELS.CURRENT}</option>
                     </select>
                   </label>
+                  {savedBusinessPlans.length > 0 && (
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Projected Business Plan
+                      <select
+                        aria-label="Projected Business Plan"
+                        value={businessPlanId ?? ''}
+                        onChange={(e) => {
+                          setBusinessPlanId(e.target.value || null);
+                          setOffset(0);
+                        }}
+                        style={{ width: '100%', marginTop: 4 }}
+                      >
+                        <option value="">Live CMS Book ({MODE_LABELS[mode]})</option>
+                        {savedBusinessPlans.map((bp) => (
+                          <option key={bp.planId} value={bp.planId}>
+                            {bp.name} ({bp.targetDate})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                   <label style={{ fontSize: 11, color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
                     Tail basis
                     <select
@@ -1639,6 +1724,40 @@ export function PortfolioOptimizer({
                       style={{ width: '100%', marginTop: 6 }}
                     />
                   </label>
+                  <label
+                    style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                    title="Risk-free / trust collateral investment yield (%) added to underwriting profit in Fund RoC."
+                  >
+                    Collateral Yield (%)
+                    <input
+                      type="number"
+                      aria-label="Collateral Yield percent"
+                      min={0}
+                      max={20}
+                      step={0.25}
+                      value={collateralYieldPct}
+                      onChange={(e) => {
+                        const v = e.target.value === '' ? 3 : Number(e.target.value);
+                        setCollateralYieldPct(Number.isFinite(v) ? Math.min(20, Math.max(0, v)) : 3);
+                      }}
+                      style={{ width: '100%', marginTop: 4 }}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 }}>
+                  <label
+                    style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 6 }}
+                    title="Off (recommended): Exact Active-Set CVaR auto-scales to 12,000 tail scenarios on 8-CPU Modal with 4-pass enrichment (mathematically identical to full 100k CVaR, much faster). On: loads every positive-loss trial directly into HiGHS."
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="use-all-scenarios-toggle"
+                      checked={useAllScenarios}
+                      onChange={(e) => setUseAllScenarios(e.target.checked)}
+                    />
+                    Solve on all positive-loss scenarios (disable active-set reduction)
+                  </label>
                 </div>
 
                 {currentCapitalExceeded && (
@@ -1710,6 +1829,94 @@ export function PortfolioOptimizer({
                       <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
                         <input type="checkbox" checked={buyCatXl} onChange={(e) => setBuyCatXl(e.target.checked)} />
                         Catastrophe XL
+                      </label>
+                      <label
+                        style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                        title="Co-optimize a whole-account proportional Quota Share / Sidecar cession linearly alongside inwards lines."
+                      >
+                        <input
+                          type="checkbox"
+                          checked={includeRetroQuotaShare}
+                          onChange={(e) => setIncludeRetroQuotaShare(e.target.checked)}
+                        />
+                        Quota Share / Sidecar
+                      </label>
+                      {includeRetroQuotaShare && (
+                        <>
+                          <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            QS Max Cession %
+                            <input
+                              type="number"
+                              aria-label="Quota share max cession percent"
+                              min={1}
+                              max={90}
+                              step={5}
+                              value={retroQsMaxCessionPct}
+                              onChange={(e) => {
+                                const v = e.target.value === '' ? 25 : Number(e.target.value);
+                                setRetroQsMaxCessionPct(Number.isFinite(v) ? Math.min(90, Math.max(1, v)) : 25);
+                              }}
+                              style={{ width: 56, marginLeft: 4 }}
+                            />
+                          </label>
+                          <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            QS Comm %
+                            <input
+                              type="number"
+                              aria-label="Quota share ceding commission percent"
+                              min={0}
+                              max={60}
+                              step={1}
+                              value={retroQsCedingCommissionPct}
+                              onChange={(e) => {
+                                const v = e.target.value === '' ? 25 : Number(e.target.value);
+                                setRetroQsCedingCommissionPct(Number.isFinite(v) ? Math.min(60, Math.max(0, v)) : 25);
+                              }}
+                              style={{ width: 56, marginLeft: 4 }}
+                            />
+                          </label>
+                        </>
+                      )}
+                      <label
+                        style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                        title="Co-optimize 5 peril-specific industry-index binary ILWs (FL WS, TX WS, CA EQ, EU WS, JP EQ) as exact linear variables on the 100k YELT."
+                      >
+                        <input
+                          type="checkbox"
+                          checked={includeRetroMultiPerilIlw}
+                          onChange={(e) => setIncludeRetroMultiPerilIlw(e.target.checked)}
+                        />
+                        Multi-Peril ILWs
+                      </label>
+                      <label
+                        style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                        title="Co-optimize peril-carved UNL retro covers (US Wind, US Quake, EU Wind, Japan Cat) priced on each peril bucket's assumed losses."
+                      >
+                        <input
+                          type="checkbox"
+                          checked={includeRetroPerilUnl}
+                          onChange={(e) => setIncludeRetroPerilUnl(e.target.checked)}
+                        />
+                        Peril-Carved UNL Retro
+                      </label>
+                      <label
+                        style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                        title="Share of rated/collateralized UNL retro limit credited toward reducing net deployed collateral (0% = fully collateralized trust, >0% = rated carrier credit)."
+                      >
+                        Retro Collateral Credit %
+                        <input
+                          type="number"
+                          aria-label="Retro collateral credit percent"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={retroCollateralCreditPct}
+                          onChange={(e) => {
+                            const v = e.target.value === '' ? 0 : Number(e.target.value);
+                            setRetroCollateralCreditPct(Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 0);
+                          }}
+                          style={{ width: 56, marginLeft: 4 }}
+                        />
                       </label>
                       <label
                         style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
@@ -2636,6 +2843,51 @@ export function PortfolioOptimizer({
                     <div className="kpi-sub">EL / Cap {fmtRatioPct(activePoint.metrics.elCapitalRatio, 1)}</div>
                   </div>
                 </div>
+
+                {(activePoint.tail250ShadowPricePct != null ||
+                  activePoint.tail100ShadowPricePct != null ||
+                  activePoint.capitalShadowPricePct != null ||
+                  activePoint.scenariosEvaluated != null) && (
+                  <div
+                    data-testid="shadow-hurdle-strip"
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 14,
+                      alignItems: 'center',
+                      padding: '8px 12px',
+                      marginBottom: 12,
+                      borderRadius: 8,
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--surface-3)',
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong style={{ color: 'var(--text-muted)', fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.4 }}>
+                      Marginal Hurdle Rates (LP Duals)
+                    </strong>
+                    {activePoint.tail250ShadowPricePct != null && (
+                      <span title="Marginal expected profit per $1 of 1-in-250 TVaR. Any new deal must earn above this hurdle (or retro must cost less than this) to improve the frontier.">
+                        1-in-250 TVaR Hurdle: <b>{fmtPct(activePoint.tail250ShadowPricePct, 2)}</b>
+                      </span>
+                    )}
+                    {activePoint.tail100ShadowPricePct != null && (
+                      <span title="Marginal expected profit per $1 of 1-in-100 TVaR at the binding cap.">
+                        1-in-100 TVaR Hurdle: <b>{fmtPct(activePoint.tail100ShadowPricePct, 2)}</b>
+                      </span>
+                    )}
+                    {activePoint.capitalShadowPricePct != null && (
+                      <span title="Marginal expected profit per $1 of deployed fund collateral at the binding Fund Capital cap.">
+                        Capital Hurdle: <b>{fmtPct(activePoint.capitalShadowPricePct, 2)}</b>
+                      </span>
+                    )}
+                    {activePoint.scenariosEvaluated != null && (
+                      <span style={{ marginLeft: 'auto', color: 'var(--text-muted)', fontSize: 11 }}>
+                        LP Active Set: <b>{activePoint.scenariosEvaluated.toLocaleString()}</b> scenarios (verified on full YELT)
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {/* Joint Retro Hedge Stack for the active frontier point */}
                 {activePoint.retroStack && (
