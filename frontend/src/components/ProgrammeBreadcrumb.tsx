@@ -1,4 +1,4 @@
-export type WorkflowTab = 'submissions' | 'cms' | 'modelsops' | 'dag' | 'exposure';
+export type WorkflowTab = 'submissions' | 'cms' | 'modelsops' | 'burn' | 'dag' | 'exposure';
 
 interface ProgrammeBreadcrumbProps {
   current: WorkflowTab;
@@ -14,6 +14,7 @@ const STEPS: { key: WorkflowTab; label: string }[] = [
   { key: 'submissions', label: 'Submissions' },
   { key: 'cms', label: 'Deal Dossier' },
   { key: 'modelsops', label: 'Cat Modeling' },
+  { key: 'burn', label: 'Burn & Claims' },
   { key: 'dag', label: 'Structuring Studio' },
   { key: 'exposure', label: 'Exposure & Map' },
 ];

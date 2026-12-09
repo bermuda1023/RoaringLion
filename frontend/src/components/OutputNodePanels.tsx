@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { apiUrl, fetchJson, postJson } from '../api/client';
 import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
@@ -160,13 +160,18 @@ function PricingOutputLinkSelectors({
   layerNodeId,
   allProgrammes,
   onParams,
+  modeledEl,
+  premium100,
 }: {
   node: GraphNodeSpec;
   contractId: string;
   layerNodeId: string;
   allProgrammes: readonly ProgrammeDeal[];
   onParams: (params: Params) => void;
+  modeledEl?: number;
+  premium100?: number;
 }) {
+  const qc = useQueryClient();
   const targetLayersQ = useQuery({
     queryKey: ['contractLayers', contractId],
     queryFn: () =>
@@ -182,6 +187,83 @@ function PricingOutputLinkSelectors({
     staleTime: 30_000,
   });
   const targetLayers = Array.isArray(targetLayersQ.data) ? targetLayersQ.data : [];
+
+  const blendsQ = useQuery({
+    queryKey: ['layerElBlends', contractId],
+    queryFn: async () => {
+      try {
+        const res = await fetchJson<
+          Array<{
+            layerId: string;
+            catModelWeight: number;
+            histBurnWeight: number;
+            paretoWeight: number;
+            histBurnElM: number | null;
+            paretoElM: number | null;
+            paretoModel: string | null;
+          }>
+        >(`/api/programmes/${encodeURIComponent(contractId)}/el-blends`);
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: Boolean(contractId && layerNodeId),
+    staleTime: 30_000,
+  });
+
+  const savedBlend = (blendsQ.data ?? []).find((b) => b.layerId === layerNodeId);
+  const [catPct, setCatPct] = useState(100);
+  const [burnPct, setBurnPct] = useState(0);
+  const [paretoPct, setParetoPct] = useState(0);
+  const [blendMsg, setBlendMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (savedBlend) {
+      setCatPct(Math.round(savedBlend.catModelWeight * 100));
+      setBurnPct(Math.round(savedBlend.histBurnWeight * 100));
+      setParetoPct(Math.round(savedBlend.paretoWeight * 100));
+    } else {
+      setCatPct(100);
+      setBurnPct(0);
+      setParetoPct(0);
+    }
+    setBlendMsg(null);
+  }, [contractId, layerNodeId, savedBlend?.catModelWeight, savedBlend?.histBurnWeight, savedBlend?.paretoWeight]);
+
+  const saveBlendMut = useMutation({
+    mutationFn: (weights: { cat: number; burn: number; pareto: number }) => {
+      const existing = blendsQ.data ?? [];
+      const others = existing.filter((b) => b.layerId !== layerNodeId);
+      const next = [
+        ...others,
+        {
+          layerId: layerNodeId,
+          catModelWeight: weights.cat / 100,
+          histBurnWeight: weights.burn / 100,
+          paretoWeight: weights.pareto / 100,
+          histBurnElM: savedBlend?.histBurnElM ?? null,
+          paretoElM: savedBlend?.paretoElM ?? null,
+          paretoModel: savedBlend?.paretoModel ?? null,
+        },
+      ];
+      return fetchJson(`/api/programmes/${encodeURIComponent(contractId)}/el-blends`, {
+        method: 'PUT',
+        body: JSON.stringify({ blends: next }),
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['layerElBlends', contractId] });
+      setBlendMsg('EL blend saved.');
+    },
+  });
+
+  const wSum = Math.max(1, catPct + burnPct + paretoPct);
+  const catElVal = modeledEl ?? 0;
+  const burnElVal = savedBlend?.histBurnElM ?? 0;
+  const paretoElVal = savedBlend?.paretoElM ?? 0;
+  const blendedEl = (catPct * catElVal + burnPct * burnElVal + paretoPct * paretoElVal) / wSum;
+  const blendedLr = premium100 && premium100 > 1e-6 ? blendedEl / premium100 : null;
 
   return (
     <>
@@ -241,6 +323,110 @@ function PricingOutputLinkSelectors({
           )}
         </select>
       </label>
+
+      {contractId && layerNodeId && (
+        <div
+          data-testid="pricing-output-el-blend"
+          style={{
+            padding: '8px',
+            borderRadius: 6,
+            background: 'var(--surface)',
+            border: '1px solid var(--border-strong)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            fontSize: 11,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ color: 'var(--accent-soft)' }}>EL Blending (Optional)</strong>
+            <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Default 100% Cat</span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: 'var(--text-muted)' }}>
+              Cat %
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={5}
+                value={catPct}
+                onChange={(e) => {
+                  setCatPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)));
+                  setBlendMsg(null);
+                }}
+                style={{ width: '100%', textAlign: 'right', fontSize: 11 }}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: 'var(--text-muted)' }}>
+              Burn %
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={5}
+                value={burnPct}
+                onChange={(e) => {
+                  setBurnPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)));
+                  setBlendMsg(null);
+                }}
+                style={{ width: '100%', textAlign: 'right', fontSize: 11 }}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: 'var(--text-muted)' }}>
+              Pareto %
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={5}
+                value={paretoPct}
+                onChange={(e) => {
+                  setParetoPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)));
+                  setBlendMsg(null);
+                }}
+                style={{ width: '100%', textAlign: 'right', fontSize: 11 }}
+              />
+            </label>
+          </div>
+          <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+            Cat {fmtMoneyM(catElVal, 2)} · Burn {savedBlend?.histBurnElM != null ? fmtMoneyM(burnElVal, 2) : '—'} ·{' '}
+            {savedBlend?.paretoModel || 'Pareto'} {savedBlend?.paretoElM != null ? fmtMoneyM(paretoElVal, 2) : '—'}
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>
+              Blended EL: <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(blendedEl, 2)}</b>
+              {blendedLr != null && <> · LR <b>{fmtRatioPct(blendedLr, 1)}</b></>}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{ fontSize: 10, padding: '3px 8px' }}
+              disabled={saveBlendMut.isPending}
+              onClick={() => saveBlendMut.mutate({ cat: catPct, burn: burnPct, pareto: paretoPct })}
+            >
+              {saveBlendMut.isPending ? 'Saving…' : 'Save Blend'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ fontSize: 10, padding: '3px 8px' }}
+              disabled={saveBlendMut.isPending}
+              onClick={() => {
+                setCatPct(100);
+                setBurnPct(0);
+                setParetoPct(0);
+                saveBlendMut.mutate({ cat: 100, burn: 0, pareto: 0 });
+              }}
+            >
+              100% Cat
+            </button>
+          </div>
+          {blendMsg && <div style={{ fontSize: 10, color: 'var(--positive)' }}>{blendMsg}</div>}
+        </div>
+      )}
     </>
   );
 }
@@ -301,6 +487,8 @@ export function PricingOutputPanel({
           layerNodeId={layerNodeId}
           allProgrammes={allProgrammes}
           onParams={onParams}
+          modeledEl={adjusted?.el ?? unadjusted?.el}
+          premium100={pricing?.premium}
         />
       ) : (
         <>

@@ -1,9 +1,19 @@
+import * as echarts from 'echarts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { chartTheme } from './chartTheme';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 
 export type CurveFamily = 'PARETO' | 'GPD' | 'LOGNORMAL';
+
+export interface ParetoEventInput {
+  year: number;
+  eventName: string;
+  peril: string;
+  regionPeril: string;
+  lossM: number;
+}
 
 export interface ParetoRpPoint {
   returnPeriod: number;
@@ -59,24 +69,193 @@ interface ContractLayerBrief {
   expectedLoss?: number | null;
 }
 
+function ParetoFitChart({
+  events,
+  numYears,
+  fitResult,
+  layers,
+}: {
+  events: ParetoEventInput[];
+  numYears: number;
+  fitResult: ParetoFitResponse | null;
+  layers: ContractLayerBrief[];
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof window === 'undefined') return;
+    if (el.clientWidth === 0 && el.clientHeight === 0) return;
+    let chart: echarts.ECharts | null = null;
+    try {
+      chart = echarts.init(el, undefined, { renderer: 'svg' });
+    } catch {
+      return;
+    }
+
+    const sortedDesc = [...events].sort((a, b) => b.lossM - a.lossM);
+    const nSpan = Math.max(1, numYears);
+    const empiricalPts = sortedDesc.map((ev, idx) => {
+      const rp = (nSpan + 1) / (idx + 1);
+      return {
+        value: [Number(rp.toFixed(2)), Number(ev.lossM.toFixed(2))],
+        eventName: ev.eventName,
+        year: ev.year,
+        peril: ev.regionPeril || ev.peril,
+      };
+    });
+
+    const curvePts = (fitResult?.returnPeriodCurve ?? []).map((p) => [p.returnPeriod, p.severityM]);
+
+    const layerMarkLines = layers
+      .filter((l) => (l.attachment ?? 0) > 0)
+      .slice(0, 4)
+      .map((l) => ({
+        yAxis: Number(l.attachment),
+        name: `${l.layerCode || l.label} Att (${fmtMoneyM(l.attachment ?? 0, 0)})`,
+      }));
+
+    const option: echarts.EChartsOption = {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'item',
+        backgroundColor: chartTheme.tooltipBg,
+        borderColor: chartTheme.tooltipBorder,
+        textStyle: { color: chartTheme.textStrong, fontSize: 11 },
+        formatter: (params: unknown) => {
+          const p = params as { seriesName?: string; data?: { value?: [number, number]; eventName?: string; year?: number; peril?: string } | [number, number] };
+          if (p.seriesName === 'Historical Trended Events' && p.data && !Array.isArray(p.data)) {
+            const [rp, loss] = p.data.value ?? [0, 0];
+            return `<strong>${p.data.eventName} (${p.data.year})</strong><br/>${p.data.peril}<br/>Trended GU: <b>${fmtMoneyM(loss, 2)}</b><br/>Empirical RP: <b>1-in-${rp} yr</b>`;
+          }
+          const arr = Array.isArray(p.data) ? p.data : p.data?.value;
+          if (arr) {
+            return `<strong>${p.seriesName}</strong><br/>1-in-${arr[0]} yr: <b>${fmtMoneyM(arr[1], 2)}</b>`;
+          }
+          return '';
+        },
+      },
+      legend: {
+        top: 0,
+        textStyle: { color: chartTheme.text, fontSize: 11 },
+      },
+      grid: { left: 56, right: 20, top: 32, bottom: 38 },
+      xAxis: {
+        type: 'log',
+        name: 'Return Period (Years)',
+        nameLocation: 'middle',
+        nameGap: 24,
+        min: 1,
+        max: 250,
+        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `${v}yr` },
+        splitLine: { lineStyle: { color: chartTheme.grid } },
+      },
+      yAxis: {
+        type: 'value',
+        name: 'Ground-Up Loss ($M)',
+        nameTextStyle: { color: chartTheme.text, fontSize: 10 },
+        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `$${v}M` },
+        splitLine: { lineStyle: { color: chartTheme.grid } },
+      },
+      series: [
+        {
+          name: 'Historical Trended Events',
+          type: 'scatter',
+          symbolSize: 8,
+          itemStyle: { color: '#e8a84a', borderColor: '#fff', borderWidth: 1 },
+          data: empiricalPts,
+        },
+        ...(curvePts.length > 0
+          ? [
+              {
+                name: `Fitted ${fitResult?.modelFamily ?? 'PARETO'} Curve`,
+                type: 'line' as const,
+                smooth: true,
+                symbol: 'circle',
+                symbolSize: 5,
+                lineStyle: { color: '#38bdf8', width: 2.5 },
+                itemStyle: { color: '#38bdf8' },
+                data: curvePts,
+                markLine:
+                  layerMarkLines.length > 0
+                    ? {
+                        silent: true,
+                        symbol: 'none',
+                        lineStyle: { type: 'dashed' as const, color: '#94a3b8', width: 1 },
+                        label: { color: chartTheme.text, fontSize: 10, position: 'insideEndTop' as const, formatter: '{b}' },
+                        data: layerMarkLines,
+                      }
+                    : undefined,
+              },
+            ]
+          : []),
+      ],
+    };
+
+    chart.setOption(option);
+    const onResize = () => chart?.resize();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      chart?.dispose();
+    };
+  }, [events, numYears, fitResult, layers]);
+
+  return (
+    <div
+      ref={ref}
+      data-testid="pareto-fit-chart"
+      style={{ width: '100%', height: 260, marginBottom: 10 }}
+    />
+  );
+}
+
 export function ParetoBlendPanel({
   programmeId,
-  trendedLosses,
+  events,
   numYears,
   histBurnElByLayer,
+  onRunBurn,
+  burnPending = false,
 }: {
   programmeId: string;
-  trendedLosses: number[];
+  events: ParetoEventInput[];
   numYears: number;
   histBurnElByLayer?: Record<string, number>;
+  onRunBurn?: () => void;
+  burnPending?: boolean;
 }) {
   const qc = useQueryClient();
   const [family, setFamily] = useState<CurveFamily>('PARETO');
+  const [selectedPeril, setSelectedPeril] = useState<string>('');
   const [thresholdStr, setThresholdStr] = useState('');
   const [tailCapStr, setTailCapStr] = useState('');
   const [fitResult, setFitResult] = useState<ParetoFitResponse | null>(null);
-  const [weights, setWeights] = useState<Record<string, { cat: number; hist: number; pareto: number }>>({});
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
+
+  const perilOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ev of events) {
+      const p = (ev.peril || 'ALL').toUpperCase();
+      counts.set(p, (counts.get(p) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [events]);
+
+  useEffect(() => {
+    if (perilOptions.length === 0) {
+      setSelectedPeril('ALL');
+      return;
+    }
+    if (!selectedPeril || (selectedPeril !== 'ALL' && !perilOptions.some(([p]) => p === selectedPeril))) {
+      setSelectedPeril(perilOptions[0][0]);
+    }
+  }, [perilOptions, selectedPeril]);
+
+  const filteredEvents = useMemo(() => {
+    if (!selectedPeril || selectedPeril === 'ALL') return events;
+    return events.filter((ev) => (ev.peril || 'ALL').toUpperCase() === selectedPeril);
+  }, [events, selectedPeril]);
 
   const layersQ = useQuery({
     queryKey: ['contractLayers', programmeId],
@@ -85,24 +264,11 @@ export function ParetoBlendPanel({
   });
   const layers = Array.isArray(layersQ.data) ? layersQ.data : [];
 
-  const blendsQ = useQuery({
+  const existingBlendsQ = useQuery({
     queryKey: ['layerElBlends', programmeId],
     queryFn: () => fetchJson<LayerElBlendItem[]>(`/api/programmes/${encodeURIComponent(programmeId)}/el-blends`),
     staleTime: 30_000,
   });
-
-  useEffect(() => {
-    const saved = Array.isArray(blendsQ.data) ? blendsQ.data : [];
-    const next: Record<string, { cat: number; hist: number; pareto: number }> = {};
-    for (const b of saved) {
-      next[b.layerId] = {
-        cat: Math.round(b.catModelWeight * 100),
-        hist: Math.round(b.histBurnWeight * 100),
-        pareto: Math.round(b.paretoWeight * 100),
-      };
-    }
-    setWeights(next);
-  }, [blendsQ.data, programmeId]);
 
   const fitMut = useMutation({
     mutationFn: () => {
@@ -110,7 +276,7 @@ export function ParetoBlendPanel({
       const parsedCap = tailCapStr.trim() === '' ? null : Number(tailCapStr);
       return postJson<ParetoFitResponse>('/api/burn-cost/fit-pareto', {
         programmeId,
-        trendedLosses,
+        trendedLosses: filteredEvents.map((e) => e.lossM),
         numYears: Math.max(1, numYears),
         thresholdM: parsedThr != null && Number.isFinite(parsedThr) && parsedThr > 0 ? parsedThr : null,
         modelFamily: family,
@@ -133,19 +299,22 @@ export function ParetoBlendPanel({
     },
   });
 
-  const saveBlendsMut = useMutation({
+  const saveFittedMut = useMutation({
     mutationFn: () => {
+      const existing = new Map(
+        (Array.isArray(existingBlendsQ.data) ? existingBlendsQ.data : []).map((b) => [b.layerId, b]),
+      );
       const payload: LayerElBlendItem[] = layers.map((l) => {
-        const w = weights[l.nodeId] ?? { cat: 100, hist: 0, pareto: 0 };
+        const prev = existing.get(l.nodeId);
         const fitRow = fitResult?.layers.find((r) => r.layerId === l.nodeId);
         return {
           layerId: l.nodeId,
-          catModelWeight: w.cat / 100,
-          histBurnWeight: w.hist / 100,
-          paretoWeight: w.pareto / 100,
-          histBurnElM: histBurnElByLayer?.[l.nodeId] ?? fitRow?.histBurnElM ?? null,
-          paretoElM: fitRow?.paretoElM ?? null,
-          paretoModel: fitResult?.modelFamily ?? null,
+          catModelWeight: prev?.catModelWeight ?? 1.0,
+          histBurnWeight: prev?.histBurnWeight ?? 0.0,
+          paretoWeight: prev?.paretoWeight ?? 0.0,
+          histBurnElM: histBurnElByLayer?.[l.nodeId] ?? prev?.histBurnElM ?? null,
+          paretoElM: fitRow?.paretoElM ?? prev?.paretoElM ?? null,
+          paretoModel: fitResult ? `${fitResult.modelFamily} (${selectedPeril})` : prev?.paretoModel ?? null,
         };
       });
       return fetchJson<LayerElBlendItem[]>(`/api/programmes/${encodeURIComponent(programmeId)}/el-blends`, {
@@ -155,32 +324,38 @@ export function ParetoBlendPanel({
     },
     onSuccess: (saved) => {
       qc.setQueryData(['layerElBlends', programmeId], saved);
-      setSaveMsg('Per-layer EL blend weights saved (optional — default 100% Cat Model).');
+      setSaveMsg('Fitted Pareto & Burn ELs saved to programme — adjust optional Cat / Burn / Pareto blend weights on any Pricing Output node in Structuring Studio.');
     },
   });
-
-  const getW = (id: string) => weights[id] ?? { cat: 100, hist: 0, pareto: 0 };
-  const setW = (id: string, field: 'cat' | 'hist' | 'pareto', raw: string) => {
-    const n = Math.max(0, Math.min(100, Number(raw) || 0));
-    setSaveMsg(null);
-    setWeights((prev) => ({
-      ...prev,
-      [id]: { ...(prev[id] ?? { cat: 100, hist: 0, pareto: 0 }), [field]: n },
-    }));
-  };
 
   return (
     <div className="panel" data-testid="pareto-blend-panel" style={{ marginTop: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
         <div>
           <div className="panel-title" style={{ marginBottom: 2 }}>
-            Statistical Curve Fitting (Pareto / GPD / Lognormal) &amp; Optional EL Blending
+            By-Peril Statistical Curve Fitting (Pareto / GPD / Lognormal)
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Fit a severity tail to trended historical events, run it analytically through the layer structure, and optionally blend with Cat Model EL for Loss Ratios (defaults to 100% Cat Model; portfolio EP/TVaR rollups remain on the 100k YELT).
+            Fit a severity tail by peril to trended historical events and inspect the visual fit against your layer structure. Save fitted ELs here, then optionally blend with Cat Model EL on the Pricing Output node in Structuring Studio.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <select
+            aria-label="Peril to fit"
+            value={selectedPeril}
+            onChange={(e) => {
+              setSelectedPeril(e.target.value);
+              setFitResult(null);
+            }}
+            style={{ fontSize: 12 }}
+          >
+            {perilOptions.map(([p, cnt]) => (
+              <option key={p} value={p}>
+                Peril: {p} ({cnt} events)
+              </option>
+            ))}
+            <option value="ALL">All Perils ({events.length} events)</option>
+          </select>
           <select
             aria-label="Severity curve family"
             value={family}
@@ -207,20 +382,40 @@ export function ParetoBlendPanel({
             onChange={(e) => setTailCapStr(e.target.value)}
             style={{ width: 125, fontSize: 12 }}
           />
-          <button
-            type="button"
-            className="btn"
-            onClick={() => fitMut.mutate()}
-            disabled={fitMut.isPending || trendedLosses.length === 0}
-          >
-            {fitMut.isPending ? 'Fitting…' : `Fit ${family} Curve (${trendedLosses.length} events)`}
-          </button>
+          {filteredEvents.length === 0 && onRunBurn ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={onRunBurn}
+              disabled={burnPending}
+            >
+              {burnPending ? 'Loading Events…' : 'Load Historical Burn Events'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => fitMut.mutate()}
+              disabled={fitMut.isPending || filteredEvents.length === 0}
+            >
+              {fitMut.isPending ? 'Fitting…' : `Fit ${family} (${filteredEvents.length} ${selectedPeril} events)`}
+            </button>
+          )}
         </div>
       </div>
 
       {fitMut.isError && <div className="error-banner">{String((fitMut.error as Error).message)}</div>}
-      {saveBlendsMut.isError && <div className="error-banner">{String((saveBlendsMut.error as Error).message)}</div>}
+      {saveFittedMut.isError && <div className="error-banner">{String((saveFittedMut.error as Error).message)}</div>}
       {saveMsg && <div className="success-banner" style={{ marginBottom: 8 }}>{saveMsg}</div>}
+
+      {filteredEvents.length > 0 && (
+        <ParetoFitChart
+          events={filteredEvents}
+          numYears={numYears}
+          fitResult={fitResult}
+          layers={layers}
+        />
+      )}
 
       {fitResult && (
         <div style={{ marginBottom: 12 }}>
@@ -237,6 +432,7 @@ export function ParetoBlendPanel({
               marginBottom: 8,
             }}
           >
+            <span>Peril: <b>{selectedPeril}</b></span>
             <span>Threshold u: <b>{fmtMoneyM(fitResult.thresholdM, 2)}</b></span>
             <span>Exceedances: <b>{fitResult.nExceedances}</b> ({fitResult.numYears} yrs)</span>
             <span>Annual Freq λ: <b>{fmtNum(fitResult.annualFrequencyLambda, 3)}/yr</b></span>
@@ -246,135 +442,54 @@ export function ParetoBlendPanel({
             {fitResult.mu != null && <span>Log-Mean μ: <b>{fmtNum(fitResult.mu, 3)}</b></span>}
             <span>KS Stat: <b>{fmtNum(fitResult.ksStat, 3)}</b></span>
           </div>
-          {fitResult.returnPeriodCurve.length > 0 && (
-            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11, color: 'var(--text-muted)', marginBottom: 8 }}>
-              <strong>Fitted Ground-Up Severity RP Curve:</strong>
-              {fitResult.returnPeriodCurve.map((pt) => (
-                <span key={pt.returnPeriod}>
-                  1-in-{pt.returnPeriod}: <b style={{ color: 'var(--text)' }}>{fmtMoneyM(pt.severityM, 1)}</b>
+
+          {fitResult.layers.length > 0 && (
+            <>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent-soft)' }}>
+                  Fitted Layer Expected Losses ({fitResult.modelFamily} · {selectedPeril})
                 </span>
-              ))}
-            </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => saveFittedMut.mutate()}
+                  disabled={saveFittedMut.isPending}
+                >
+                  {saveFittedMut.isPending ? 'Saving…' : 'Save Fitted ELs to Structuring Studio'}
+                </button>
+              </div>
+              <div className="table-wrap">
+                <table className="dense-table">
+                  <thead>
+                    <tr>
+                      <th>Layer</th>
+                      <th className="num">Limit xs Att</th>
+                      <th className="num">Cat Model EL</th>
+                      <th className="num">Hist Burn EL</th>
+                      <th className="num">Fitted {fitResult.modelFamily} EL</th>
+                      <th className="num">Implied {fitResult.modelFamily} LR</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fitResult.layers.map((r) => (
+                      <tr key={r.layerId}>
+                        <td>
+                          <span className="mono" style={{ marginRight: 5, color: 'var(--text-muted)' }}>{r.layerCode}</span>
+                          {r.label}
+                        </td>
+                        <td className="num">{fmtMoneyM(r.limit, 1)} xs {fmtMoneyM(r.attachment, 1)}</td>
+                        <td className="num">{r.modeledElM != null ? fmtMoneyM(r.modeledElM, 3) : '—'}</td>
+                        <td className="num">{r.histBurnElM != null ? fmtMoneyM(r.histBurnElM, 3) : '—'}</td>
+                        <td className="num" style={{ fontWeight: 600, color: 'var(--accent)' }}>{fmtMoneyM(r.paretoElM, 3)}</td>
+                        <td className="num">{r.paretoLrPct != null ? fmtPct(r.paretoLrPct, 1) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
-      )}
-
-      {layers.length > 0 && (
-        <>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent-soft)' }}>
-              Per-Layer EL &amp; Loss Ratio Blend (Optional — Defaults to 100% Cat Model)
-            </span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => {
-                  const reset: Record<string, { cat: number; hist: number; pareto: number }> = {};
-                  layers.forEach((l) => {
-                    reset[l.nodeId] = { cat: 100, hist: 0, pareto: 0 };
-                  });
-                  setWeights(reset);
-                }}
-              >
-                Reset to 100% Cat Model
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => saveBlendsMut.mutate()}
-                disabled={saveBlendsMut.isPending}
-              >
-                {saveBlendsMut.isPending ? 'Saving…' : 'Save EL Blends'}
-              </button>
-            </div>
-          </div>
-          <div className="table-wrap">
-            <table className="dense-table">
-              <thead>
-                <tr>
-                  <th>Layer</th>
-                  <th className="num">100% Prem</th>
-                  <th className="num">Cat Model EL</th>
-                  <th className="num">Hist Burn EL</th>
-                  <th className="num">Pareto/GPD EL</th>
-                  <th className="num">Cat %</th>
-                  <th className="num">Burn %</th>
-                  <th className="num">Pareto %</th>
-                  <th className="num">Blended EL</th>
-                  <th className="num">Blended LR</th>
-                </tr>
-              </thead>
-              <tbody>
-                {layers.map((l) => {
-                  const w = getW(l.nodeId);
-                  const wSum = Math.max(1, w.cat + w.hist + w.pareto);
-                  const fitRow = fitResult?.layers.find((r) => r.layerId === l.nodeId);
-                  const catEl = l.expectedLoss ?? 0;
-                  const histEl = histBurnElByLayer?.[l.nodeId] ?? fitRow?.histBurnElM ?? 0;
-                  const parEl = fitRow?.paretoElM ?? 0;
-                  const blendedEl = (w.cat * catEl + w.hist * histEl + w.pareto * parEl) / wSum;
-                  const prem = l.depositPremium ?? 0;
-                  const blendedLr = prem > 1e-6 ? (blendedEl / prem) * 100 : null;
-                  return (
-                    <tr key={l.nodeId}>
-                      <td>
-                        <span className="mono" style={{ marginRight: 5, color: 'var(--text-muted)' }}>{l.layerCode}</span>
-                        {l.label}
-                      </td>
-                      <td className="num">{fmtMoneyM(prem, 2)}</td>
-                      <td className="num">{l.expectedLoss != null ? fmtMoneyM(l.expectedLoss, 3) : '—'}</td>
-                      <td className="num">{histBurnElByLayer?.[l.nodeId] != null ? fmtMoneyM(histEl, 3) : '—'}</td>
-                      <td className="num">{fitRow ? fmtMoneyM(parEl, 3) : '—'}</td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          step={5}
-                          aria-label={`Cat model weight for ${l.label}`}
-                          value={w.cat}
-                          onChange={(e) => setW(l.nodeId, 'cat', e.target.value)}
-                          style={{ width: 52, textAlign: 'right' }}
-                        />
-                      </td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          step={5}
-                          aria-label={`Historical burn weight for ${l.label}`}
-                          value={w.hist}
-                          onChange={(e) => setW(l.nodeId, 'hist', e.target.value)}
-                          style={{ width: 52, textAlign: 'right' }}
-                        />
-                      </td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          step={5}
-                          aria-label={`Pareto weight for ${l.label}`}
-                          value={w.pareto}
-                          onChange={(e) => setW(l.nodeId, 'pareto', e.target.value)}
-                          style={{ width: 52, textAlign: 'right' }}
-                        />
-                      </td>
-                      <td className="num" style={{ fontWeight: 600, color: 'var(--accent)' }}>
-                        {fmtMoneyM(blendedEl, 3)}
-                      </td>
-                      <td className="num" style={{ fontWeight: 600 }}>
-                        {blendedLr != null ? fmtPct(blendedLr, 1) : '—'}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </>
       )}
     </div>
   );

@@ -317,7 +317,7 @@ export function App() {
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
   const statusLabel = healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline';
 
-  const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'dag', 'exposure'];
+  const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'burn', 'dag', 'exposure'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
 
   // Exposure swaps out the Kraken menu entirely: its own rail takes the sidebar slot and

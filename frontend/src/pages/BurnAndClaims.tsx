@@ -1836,10 +1836,61 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
       <ParetoBlendPanel
         programmeId={programme.programmeId}
-        trendedLosses={(burnMut.data?.events ?? [])
-          .map((e: BurnEventResult) => Number(e.trendedGroundUp ?? e.rawGroundUp ?? 0))
-          .filter((v: number) => Number.isFinite(v) && v > 0)}
+        events={(() => {
+          if ((burnMut.data?.events?.length ?? 0) > 0) {
+            return (burnMut.data?.events ?? [])
+              .map((e: BurnEventResult) => ({
+                year: e.year,
+                eventName: e.eventName,
+                peril: (e.peril || 'ALL').toUpperCase(),
+                regionPeril: e.region && e.peril ? `${e.region}-${e.peril}` : e.peril || 'ALL',
+                lossM: Number(e.trendedGroundUp ?? e.rawGroundUp ?? 0),
+              }))
+              .filter((ev: { lossM: number }) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+          }
+          if ((pullResult?.claims?.length ?? 0) > 0) {
+            return (pullResult?.claims ?? [])
+              .map((c) => {
+                const rp = c.regionPerilKey || 'US-FL-WS';
+                const peril = rp.split('-').pop() || 'WS';
+                return {
+                  year: c.year ?? 2024,
+                  eventName: c.description || c.claimNo || 'Claim',
+                  peril: peril.toUpperCase(),
+                  regionPeril: rp,
+                  lossM: Number(c.amountM ?? 0),
+                };
+              })
+              .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+          }
+          if (manualEvents.length > 0) {
+            return manualEvents
+              .map((m) => ({
+                year: m.year,
+                eventName: m.eventName,
+                peril: (m.peril || 'WS').toUpperCase(),
+                regionPeril: m.region && m.peril ? `${m.region}-${m.peril}` : m.peril || 'WS',
+                lossM: Number(m.groundUp || 0),
+              }))
+              .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+          }
+          return (claimsQ.data ?? [])
+            .map((c) => {
+              const rp = c.regionPerilKey || 'US-FL-WS';
+              const peril = rp.split('-').pop() || 'WS';
+              return {
+                year: Number(String(c.eventName).match(/\b(19|20)\d{2}\b/)?.[0] ?? 2024),
+                eventName: c.eventName,
+                peril: peril.toUpperCase(),
+                regionPeril: rp,
+                lossM: Number(c.latestGroundUpLoss ?? 0),
+              };
+            })
+            .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+        })()}
         numYears={Math.max(1, endYear - startYear + 1)}
+        onRunBurn={() => burnMut.mutate({})}
+        burnPending={burnMut.isPending}
       />
     </div>
   );
