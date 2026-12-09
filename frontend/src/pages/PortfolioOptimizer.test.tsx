@@ -1609,8 +1609,11 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(screen.queryByRole('checkbox', { name: 'Include Candidate Retro FL ILW Hedge' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Try hedge ideas' })).toBeNull();
 
-    // Turn on joint retro optimization and run Frontier Explorer
+    // Turn on joint retro optimization and run Frontier Explorer.
+    // Aggregate XL starts off; a tick is what turns it on for that run.
     fireEvent.click(screen.getByRole('checkbox', { name: /Optimize retro hedges with the frontier/ }));
+    const aggXl = screen.getByRole('checkbox', { name: 'Aggregate XL' }) as HTMLInputElement;
+    expect(aggXl.checked).toBe(false);
     const on = (await runAndGetPayload()) as ExplorePayload & {
       suggestRetroFromMarket?: boolean;
       includeRetroAggXl?: boolean;
@@ -1622,7 +1625,13 @@ describe('PortfolioOptimizer deal status selection', () => {
       retroMarketCurves?: { structure: string; points: { rolPct: number }[] }[];
     };
     expect(on.suggestRetroFromMarket).toBe(true);
-    expect(on.includeRetroAggXl).toBe(true);
+    expect(on.includeRetroAggXl).toBe(false);
+    const aggOn = screen.getByRole('checkbox', { name: 'Aggregate XL' }) as HTMLInputElement;
+    fireEvent.click(aggOn);
+    expect(aggOn.checked).toBe(true);
+    const withAgg = (await runAndGetPayload()) as ExplorePayload & { includeRetroAggXl?: boolean };
+    expect(withAgg.includeRetroAggXl).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Aggregate XL' }));
     expect(on.includeRetroCatXl).toBe(true);
     expect(on.retroStackLayers).toBe(false);
     expect(on.minRetroLineShare).toBe(0.5);
