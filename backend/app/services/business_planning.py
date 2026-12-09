@@ -18,7 +18,7 @@ from pydantic import Field
 from app.db.database import get_session
 from app.db.models import BusinessPlanRecord
 from app.engine.sim_generator import YeltTable
-from app.engine.slice_runner import evaluate_portfolio_comparison
+from app.services.calc_dispatch import dispatch_portfolio_comparison
 from app.models.common import CamelModel
 from app.models.domain import PortfolioCompareResponse, ProgrammeDeal
 from app.models.enums import (
@@ -862,6 +862,7 @@ def evaluate_business_plan(
     base_sim_id: str,
     ind_sim_id: str,
     portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
 ) -> BusinessPlanEvaluateResponse:
     snapshot_deals, proforma_deals, rows, counts, proforma_lookup = build_business_plan_portfolios(
         spec,
@@ -870,7 +871,7 @@ def evaluate_business_plan(
         ind_sim_id=ind_sim_id,
     )
 
-    comparison = evaluate_portfolio_comparison(
+    comparison = dispatch_portfolio_comparison(
         label_a=f"Pro-Forma ({spec.target_date})",
         programmes_a=proforma_deals,
         view_a=spec.view,
@@ -886,6 +887,8 @@ def evaluate_business_plan(
         all_programmes=proforma_lookup,
         industry_yelt=ind_yelt,
         portfolio_unl_resolver=portfolio_unl_resolver,
+        unl_snapshot_loader=unl_snapshot_loader,
+        unl_yelt=yelt,
     )
 
     return BusinessPlanEvaluateResponse(
