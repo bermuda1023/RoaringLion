@@ -12,6 +12,10 @@ heavy calculations: programme DAG evaluation, portfolio roll-ups and comparisons
 gross-versus-net allocation, model-change repricing, deal analytics, the optimizer
 tail reading, and the bound-book gross loss vector used by ILW pricing.
 
+The worker does not have the API database. Each payload carries the sim-set loss
+files so a zone/peril filter keeps the same pairs, and the same expected loss,
+as the in-process path. An empty worker catalog would drop every filtered loss.
+
 Exposure stays aggregated. Nothing here loads or maps a location table.
 """
 
@@ -51,6 +55,7 @@ from app.models.domain import (
 )
 from app.models.enums import ViewOfRisk
 from app.services.lineage import LineageRegistry
+from app.services.loss_files import bind_sim_loss_files, load_sim_loss_files, reset_sim_loss_files
 from app.services.optimizer_dispatch import (
     decode_yelt,
     encode_yelt,
@@ -100,7 +105,11 @@ def _dispatch(
     if not is_modal_configured(env):
         return run_local()
     try:
-        envelope = _invoke_modal_calc(build_payload(), env=env)
+        payload = build_payload()
+        # Captured on the API, where the sim-set rows live. The worker binds this
+        # instead of reading its own empty database.
+        payload["sim_loss_files"] = load_sim_loss_files()
+        envelope = _invoke_modal_calc(payload, env=env)
     except _ModalPackageMissing:
         _log.warning("modal is not installed; %s is running in this process", operation)
         return run_local()
@@ -348,6 +357,16 @@ def bound_gross_loss_vector(
 
 def execute_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Run one serialized calculation. This is the Modal worker body."""
+    catalog = payload.get("sim_loss_files")
+    token = bind_sim_loss_files(catalog) if isinstance(catalog, dict) else None
+    try:
+        return _run_calc_payload(payload)
+    finally:
+        if token is not None:
+            reset_sim_loss_files(token)
+
+
+def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
     operation = payload["operation"]
 
     if operation == "programme_dag":
