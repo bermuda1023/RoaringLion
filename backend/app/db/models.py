@@ -440,3 +440,36 @@ class MarketMarkRecord(Base):
     indicative_spread_pct: Mapped[float] = mapped_column(Float, default=0.0)
     mark_price: Mapped[float] = mapped_column(Float, default=100.0)
     as_of_date: Mapped[str] = mapped_column(String(30))
+
+
+class UwMemoRecord(Base):
+    """Persisted structured AI + Underwriter memo per programme."""
+
+    __tablename__ = "uw_memos"
+
+    programme_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    sections_json: Mapped[str] = mapped_column(Text, default="{}")
+    provider: Mapped[str] = mapped_column(String(40), default="MANUAL")
+    sources_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_by: Mapped[str] = mapped_column(String(120), default="Underwriter")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class LayerElBlendRecord(Base):
+    """Optional per-layer Expected Loss blending weights across Cat Model, Historical Burn, and Fitted Pareto/GPD.
+
+    Defaults to 100% Cat Model (cat_model_weight=1.0, hist_burn_weight=0.0, pareto_weight=0.0).
+    """
+
+    __tablename__ = "layer_el_blends"
+
+    id: Mapped[str] = mapped_column(String(180), primary_key=True)  # "{programme_id}::{layer_id}"
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    layer_id: Mapped[str] = mapped_column(String(100), index=True)
+    cat_model_weight: Mapped[float] = mapped_column(Float, default=1.0)
+    hist_burn_weight: Mapped[float] = mapped_column(Float, default=0.0)
+    pareto_weight: Mapped[float] = mapped_column(Float, default=0.0)
+    hist_burn_el_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pareto_el_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pareto_model: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

@@ -5,7 +5,39 @@
 
 import type { GraphNodeSpec, GraphSpec } from '../types/contracts';
 
-export const CMS_LAYER_PRICE_KEYS = new Set(['depositPremium', 'technicalRol', 'rol', 'authorizedLine', 'rarcPct']);
+// Commercial/financial terms belong on the CMS contract layer / Pricing Output node,
+// never on pure treaty layer nodes (OCC_XL, AGG_XL, QUOTA_SHARE, etc.).
+export const CMS_LAYER_PRICE_KEYS = new Set([
+  'depositPremium',
+  'technicalRol',
+  'rol',
+  'authorizedLine',
+  'writtenLine',
+  'signedLine',
+  'estimatedSignedLine',
+  'placedShare',
+  'brokeragePct',
+  'rarcPct',
+]);
+
+export function attachedPricingOutputs(graph: GraphSpec, layerId: string): GraphNodeSpec[] {
+  const outputs = pricingTargets(graph);
+  const found: GraphNodeSpec[] = [];
+  const seen = new Set<string>();
+  for (const edge of graph.edges) {
+    if (edge.source === layerId && outputs.has(edge.target) && !seen.has(edge.target)) {
+      seen.add(edge.target);
+      found.push(outputs.get(edge.target)!);
+    }
+  }
+  for (const node of graph.nodes) {
+    if (node.nodeType === 'PRICING_OUTPUT' && node.params.layerNodeId === layerId && !seen.has(node.nodeId)) {
+      seen.add(node.nodeId);
+      found.push(node);
+    }
+  }
+  return found;
+}
 
 export interface LayerPremiumFact {
   pricingNodeId: string;

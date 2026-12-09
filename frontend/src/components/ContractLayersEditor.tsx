@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { fetchJson } from '../api/client';
+import { apiUrl, fetchJson } from '../api/client';
 import { SortableTh } from './SortableTh';
 import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import {
@@ -39,6 +39,7 @@ export interface ContractLayer {
   reinstatements: number | null;
   ripRate: number | null;
   writtenLine: number;
+  estimatedSignedLine?: number | null;
   signedLine: number;
   ourLimit: number | null;
   ourPremium: number;
@@ -75,6 +76,7 @@ type Field =
   | 'ripRate'
   | 'brokeragePct'
   | 'writtenLine'
+  | 'estimatedSignedLine'
   | 'signedLine';
 type Draft = Record<string, Partial<Record<Field, string>>>;
 
@@ -100,7 +102,7 @@ const TYPE_SHORT: Record<string, string> = {
 
 // Fields stored as 0..1 ratios on the backend and edited as 0..100% in the UI.
 // Note: rarcPct is stored directly in percentage points (e.g. 6.1 = +6.1%).
-const PCT_FIELDS: Field[] = ['rol', 'ripRate', 'brokeragePct', 'writtenLine', 'signedLine'];
+const PCT_FIELDS: Field[] = ['rol', 'ripRate', 'brokeragePct', 'writtenLine', 'estimatedSignedLine', 'signedLine'];
 
 function initialText(layer: ContractLayer, field: Field): string {
   const v = layer[field as keyof ContractLayer] as number | string | null | undefined;
@@ -151,10 +153,12 @@ export function ContractLayersEditor({
   programmeId,
   currency,
   onSaved,
+  onOpenStudio,
 }: {
   programmeId: string;
   currency: string;
   onSaved: () => void;
+  onOpenStudio?: () => void;
 }) {
   const qc = useQueryClient();
   const [draft, setDraft] = useState<Draft>({});
@@ -213,6 +217,29 @@ export function ContractLayersEditor({
     queryKey: ['contractLayers', programmeId],
     queryFn: () => fetchJson<ContractLayer[]>(`/api/contracts/${programmeId}/layers`),
   });
+
+  const blendsQ = useQuery({
+    queryKey: ['layerElBlends', programmeId],
+    queryFn: async () => {
+      try {
+        const res = await fetchJson<
+          Array<{
+            layerId: string;
+            catModelWeight: number;
+            histBurnWeight: number;
+            paretoWeight: number;
+            histBurnElM?: number | null;
+            paretoElM?: number | null;
+          }>
+        >(`/api/programmes/${encodeURIComponent(programmeId)}/el-blends`);
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    },
+    staleTime: 30_000,
+  });
+  const blendByLayer = new Map((blendsQ.data ?? []).map((b) => [b.layerId, b]));
 
   useEffect(() => {
     setDraft({});
@@ -512,7 +539,8 @@ export function ContractLayersEditor({
     field: Field,
     opts: { width?: number; step?: string; suffix?: string; ariaLabel?: string; placeholder?: string; title?: string } = {},
   ) => {
-    if (!layer.editable.includes(field)) {
+    const canEdit = layer.editable.includes(field) || (field === 'estimatedSignedLine' && layer.editable.includes('signedLine'));
+    if (!canEdit) {
       const v = initialText(layer, field);
       return (
         <span style={{ color: 'var(--text-faint)' }} title={opts.title}>
@@ -559,6 +587,20 @@ export function ContractLayersEditor({
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          {onOpenStudio && (
+            <button type="button" className="btn" onClick={onOpenStudio}>
+              Open in DAG Studio
+            </button>
+          )}
+          <a
+            className="btn btn-ghost"
+            style={{ textDecoration: 'none' }}
+            href={apiUrl(`/api/exports/programme-tearsheet/${encodeURIComponent(programmeId)}`)}
+            target="_blank"
+            rel="noreferrer"
+          >
+            Deal Tear-Sheet (PDF)
+          </a>
           {hasCustomColumns && (
             <button
               type="button"
@@ -603,6 +645,49 @@ export function ContractLayersEditor({
         <div className="warning-banner">New layer: {newLayerProblems.join(' · ')}</div>
       )}
       {savedMsg && <div className="success-banner">{savedMsg}</div>}
+
+      {layers.length > 0 && (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
+            gap: 8,
+            marginBottom: 10,
+            padding: '8px 10px',
+            borderRadius: 8,
+            background: 'var(--surface-2)',
+            border: '1px solid var(--surface-3)',
+            fontSize: 11,
+          }}
+        >
+          <div>
+            <div style={{ color: 'var(--text-muted)' }}>Layers</div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{layers.length}</div>
+          </div>
+          <div>
+            <div style={{ color: 'var(--text-muted)' }}>100% Limit</div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{fmtMoneyM(totals.limit, 1)}</div>
+          </div>
+          <div>
+            <div style={{ color: 'var(--text-muted)' }}>100% Deposit</div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{fmtMoneyM(totals.premium, 2)}</div>
+          </div>
+          <div>
+            <div style={{ color: 'var(--text-muted)' }}>Our Limit</div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{fmtMoneyM(totals.ourLimit, 2)}</div>
+          </div>
+          <div>
+            <div style={{ color: 'var(--text-muted)' }}>Our Net Prem</div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{fmtMoneyM(totals.ourNet, 2)}</div>
+          </div>
+          <div>
+            <div style={{ color: 'var(--text-muted)' }}>Blended / Mod LR</div>
+            <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--accent)' }}>
+              {totalLossRatio == null ? '—' : `LR ${fmtRatioPct(totalLossRatio, 1)}`}
+            </div>
+          </div>
+        </div>
+      )}
 
       {layers.length === 0 && !newLayer ? (
         <div className="empty-cell">This programme has no layers yet. Use “+ Add layer” or add financial-terms nodes in the Structuring Studio.</div>
@@ -825,10 +910,28 @@ export function ContractLayersEditor({
                     case 'lines':
                       return (
                         <td key={colId}>
-                          <div className="layer-cluster">
-                            {cell(layer, 'writtenLine', { step: '0.5', ariaLabel: `Written line for ${layer.label}` })}
-                            {cell(layer, 'signedLine', { step: '0.5', ariaLabel: `Signed line for ${layer.label}` })}
-                            {cell(layer, 'brokeragePct', { step: '0.5', ariaLabel: `Brokerage for ${layer.label}` })}
+                          <div className="layer-cluster" style={{ gap: 4 }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Writ %</span>
+                              {cell(layer, 'writtenLine', { step: '0.5', ariaLabel: `Written line for ${layer.label}` })}
+                            </div>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Est %</span>
+                              {cell(layer, 'estimatedSignedLine', {
+                                step: '0.5',
+                                ariaLabel: `Estimated signed line for ${layer.label}`,
+                                placeholder: '—',
+                                title: 'Estimated signed line (%) before final signing',
+                              })}
+                            </div>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Sign %</span>
+                              {cell(layer, 'signedLine', { step: '0.5', ariaLabel: `Signed line for ${layer.label}` })}
+                            </div>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Brok %</span>
+                              {cell(layer, 'brokeragePct', { step: '0.5', ariaLabel: `Brokerage for ${layer.label}` })}
+                            </div>
                           </div>
                         </td>
                       );
@@ -838,7 +941,17 @@ export function ContractLayersEditor({
                           {cell(layer, 'rarcPct', { step: '0.1', ariaLabel: `Rate change for ${layer.label}`, placeholder: '—' })}
                         </td>
                       );
-                    case 'lr':
+                    case 'lr': {
+                      const b = blendByLayer.get(layer.nodeId);
+                      const hasBlend = b != null && (b.histBurnWeight > 1e-4 || b.paretoWeight > 1e-4);
+                      let blendedLr: number | null = null;
+                      if (hasBlend && l.premium > 1e-6) {
+                        const blendedEl =
+                          b.catModelWeight * (l.expectedLoss ?? 0) +
+                          b.histBurnWeight * (b.histBurnElM ?? 0) +
+                          b.paretoWeight * (b.paretoElM ?? 0);
+                        blendedLr = blendedEl / (l.premium + (layer.expectedRip ?? 0));
+                      }
                       return (
                         <td
                           key={colId}
@@ -846,9 +959,18 @@ export function ContractLayersEditor({
                           title="Loss ratio: adjusted expected loss divided by deposit premium plus expected reinstatement premium"
                           style={{ color: l.lossRatio == null ? 'var(--text-faint)' : 'var(--text)', fontWeight: 600 }}
                         >
-                          {l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}
+                          <div>{l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</div>
+                          {blendedLr != null && (
+                            <div
+                              style={{ fontSize: 10, color: 'var(--accent)', fontWeight: 500 }}
+                              title={`Blended LR (${Math.round(b!.catModelWeight * 100)}% Cat / ${Math.round(b!.histBurnWeight * 100)}% Burn / ${Math.round(b!.paretoWeight * 100)}% Pareto)`}
+                            >
+                              Blend {fmtRatioPct(blendedLr, 1)}
+                            </div>
+                          )}
                         </td>
                       );
+                    }
                     case 'el':
                       return (
                         <td key={colId} className="num ours" title={linkTitle}>

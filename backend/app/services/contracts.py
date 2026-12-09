@@ -937,7 +937,7 @@ def graph_layers(
             continue
         p = node.params
         limit_key, attach_key = _LAYER_TYPES[node.node_type]
-        editable = ["layerCode", "label", "depositPremium", "writtenLine", "signedLine", "brokeragePct", "rarcPct"]
+        editable = ["layerCode", "label", "depositPremium", "writtenLine", "estimatedSignedLine", "signedLine", "brokeragePct", "rarcPct"]
         if node.node_type == NodeType.CASCADING_TOWER:
             subs = p.get("layers", []) or []
             limit = sum(_opt_float(l.get("occLimit")) or 0.0 for l in subs) or None
@@ -963,6 +963,7 @@ def graph_layers(
         if raw_written is None:
             raw_written = _opt_float(p.get("authorizedLine"))
         written = raw_written if raw_written is not None else max(default_written, signed)
+        est_signed = _opt_float(p.get("estimatedSignedLine"))
         brokerage_val = _opt_float(p.get("brokeragePct"))
         brokerage = default_brokerage if brokerage_val is None else brokerage_val
         rarc_pct = _opt_float(p.get("rarcPct"))
@@ -984,6 +985,7 @@ def graph_layers(
                 reinstatements=_opt_float(p.get("reinstatements")) if node.node_type == NodeType.OCC_XL else None,
                 rip_rate=_opt_float(p.get("ripRate")) if node.node_type == NodeType.OCC_XL else None,
                 written_line=written,
+                estimated_signed_line=est_signed,
                 signed_line=signed,
                 our_limit=round(limit * signed, 6) if limit else None,
                 our_premium=round(our_premium, 6),
@@ -1325,6 +1327,11 @@ def apply_layer_updates(graph: GraphSpec, updates: list[ContractLayerUpdate]) ->
                 p["placedShare"] = u.signed_line
         if u.written_line is not None:
             p["writtenLine"] = u.written_line
+        if "estimated_signed_line" in u.model_fields_set:
+            if u.estimated_signed_line is None:
+                p.pop("estimatedSignedLine", None)
+            else:
+                p["estimatedSignedLine"] = u.estimated_signed_line
         if u.brokerage_pct is not None:
             p["brokeragePct"] = u.brokerage_pct
         if "rarc_pct" in u.model_fields_set:

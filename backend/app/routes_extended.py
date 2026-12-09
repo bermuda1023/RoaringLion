@@ -1684,4 +1684,111 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Contract not found")
         return out
 
+    # ── Structured AI Underwriting Memo ──
+    from app.services.uw_memo import UwMemoResponse, UwMemoSaveRequest, draft_ai_uw_memo, load_uw_memo, save_uw_memo
+
+    @router.get("/api/programmes/{programme_id}/uw-memo", response_model=UwMemoResponse)
+    def get_uw_memo(programme_id: str) -> UwMemoResponse:
+        if not contract_store.get_contract(programme_id):
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return load_uw_memo(programme_id)
+
+    @router.put("/api/programmes/{programme_id}/uw-memo", response_model=UwMemoResponse)
+    def put_uw_memo(programme_id: str, payload: UwMemoSaveRequest) -> UwMemoResponse:
+        if not contract_store.get_contract(programme_id):
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return save_uw_memo(programme_id, payload.sections, provider="MANUAL", updated_by=payload.updated_by)
+
+    @router.post("/api/programmes/{programme_id}/uw-memo/draft-ai", response_model=UwMemoResponse)
+    def post_draft_ai_uw_memo(programme_id: str) -> UwMemoResponse:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        all_contracts = contract_store.list_contracts()
+        layers = contract_layers(c, all_contracts=all_contracts)
+        prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
+        burn_events = [e.model_dump(by_alias=True) for e in load_as_if_burn_events(programme_id)]
+
+        # Gather pricing & EP summary from DAG evaluation
+        ep_summary: dict[str, float] = {}
+        try:
+            prog = contract_to_programme_deal(c)
+            yelt = sim_store.get_yelt(prog.sim_set_id)
+            links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
+            dag_eval, _ = dispatch_programme_dag(
+                prog,
+                yelt,
+                LineageRegistry(persist=False),
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                pricing_links=links,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+                need_events=False,
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=sim_store.get_yelt(base_sim_id),
+                exclude_programme_id=c.programme_id,
+                return_vectors=False,
+            )
+            adj_nodes = dag_eval.views.get(ViewOfRisk.ADJUSTED) or []
+            for n in adj_nodes:
+                for ep in (n.ep_points or []):
+                    if ep.return_period in (10, 50, 100, 250):
+                        key = str(int(ep.return_period))
+                        ep_summary[key] = round(ep_summary.get(key, 0.0) + float(ep.tvar or ep.aep or 0.0), 3)
+        except Exception:
+            pass
+
+        ctx = {
+            "programmeId": c.programme_id,
+            "cedentName": c.cedent_name,
+            "programmeName": c.programme_name,
+            "underwritingYear": c.treaty_year,
+            "status": c.status.value,
+            "limitM": c.limit,
+            "depositPremiumM": c.deposit_premium,
+            "rolPct": round((c.rol or 0.0) * 100.0, 2),
+            "rarcPct": c.profile.rarc_pct if hasattr(c, "profile") else 0.0,
+            "writtenLinePct": round((c.written_line or 0.0) * 100.0, 2),
+            "estimatedSignedLinePct": round(c.estimated_signed_line * 100.0, 2) if c.estimated_signed_line is not None else None,
+            "signedLinePct": round((c.signed_line or 0.0) * 100.0, 2),
+            "regionPerils": getattr(c, "region_perils", []),
+            "layers": [l.model_dump(by_alias=True) for l in layers],
+            "prior": (
+                {
+                    "programmeId": prior_c.programme_id,
+                    "programmeName": prior_c.programme_name,
+                    "underwritingYear": prior_c.treaty_year,
+                    "limitM": prior_c.limit,
+                    "depositPremiumM": prior_c.deposit_premium,
+                }
+                if prior_c
+                else None
+            ),
+            "burnEvents": burn_events,
+            "epSummary": ep_summary,
+        }
+        return draft_ai_uw_memo(programme_id, ctx)
+
+    # ── Experience Rating: Pareto / GPD Curve Fitting & Optional Per-Layer EL Blending ──
+    from app.engine.pareto_burn import (
+        LayerElBlendItem,
+        LayerElBlendSaveRequest,
+        ParetoFitRequest,
+        ParetoFitResponse,
+        fit_pareto_burn_model,
+        load_layer_el_blends,
+        save_layer_el_blends,
+    )
+
+    @router.post("/api/burn-cost/fit-pareto", response_model=ParetoFitResponse)
+    def post_fit_pareto_burn(req: ParetoFitRequest) -> ParetoFitResponse:
+        return fit_pareto_burn_model(req)
+
+    @router.get("/api/programmes/{programme_id}/el-blends", response_model=list[LayerElBlendItem])
+    def get_layer_el_blends(programme_id: str) -> list[LayerElBlendItem]:
+        return load_layer_el_blends(programme_id)
+
+    @router.put("/api/programmes/{programme_id}/el-blends", response_model=list[LayerElBlendItem])
+    def put_layer_el_blends(programme_id: str, payload: LayerElBlendSaveRequest) -> list[LayerElBlendItem]:
+        return save_layer_el_blends(programme_id, payload.blends)
+
     return router

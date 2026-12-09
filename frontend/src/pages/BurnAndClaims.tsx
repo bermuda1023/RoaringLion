@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
 import { SortableTh } from '../components/SortableTh';
 import {
   intakeApi,
@@ -1832,6 +1833,14 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           </div>
         )}
       </div>
+
+      <ParetoBlendPanel
+        programmeId={programme.programmeId}
+        trendedLosses={(burnMut.data?.events ?? [])
+          .map((e: BurnEventResult) => Number(e.trendedGroundUp ?? e.rawGroundUp ?? 0))
+          .filter((v: number) => Number.isFinite(v) && v > 0)}
+        numYears={Math.max(1, endYear - startYear + 1)}
+      />
     </div>
   );
 }

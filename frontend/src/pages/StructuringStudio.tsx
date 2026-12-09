@@ -28,7 +28,7 @@ import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } fr
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
-import { CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
+import { attachedPricingOutputs, CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
 import {
   isAutoLabel,
   LABEL_META_KEYS,
@@ -879,6 +879,8 @@ export function StructuringStudio({
                     graph={draftGraph}
                     adjusted={adjById[selectedNode.nodeId]}
                     unadjusted={unadjById[selectedNode.nodeId]}
+                    allProgrammes={allProgrammes}
+                    onParams={(params) => updateSelectedNode((n) => withParams(n, params))}
                   />
                 )}
                 {selectedNode.nodeType === 'REGION_PERIL_FILTER' && (() => {
@@ -1032,11 +1034,16 @@ export function StructuringStudio({
 
                 {LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (() => {
                   const premium = layerPremiumViaPricing(draftGraph, selectedNode.nodeId);
+                  const outputs = attachedPricingOutputs(draftGraph, selectedNode.nodeId);
                   return (
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Premium from pricing output
+                      Commercial terms (via Pricing Output{outputs.length > 1 ? 's' : ''})
                       <div style={{ marginTop: 3, color: 'var(--text)' }}>
-                        {premium?.amount == null ? 'No pricing output attached' : fmtMoneyM(premium.amount, 2)}
+                        {outputs.length > 1
+                          ? `${outputs.length} Pricing Outputs attached (${outputs.map((o) => o.label).join(', ')})`
+                          : premium?.amount == null
+                            ? 'No pricing output attached — attach a Pricing Output node for premium, lines & brokerage'
+                            : fmtMoneyM(premium.amount, 2)}
                       </div>
                     </div>
                   );

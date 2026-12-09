@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
 import { CedentSuggestInput } from '../components/CedentSuggestInput';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
+import { UwMemoPanel } from '../components/UwMemoPanel';
 import { SortableTh } from '../components/SortableTh';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
 import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
@@ -1239,12 +1240,6 @@ export function ContractManager({
                 Underwriting Notes ({d.notes.length})
               </button>
               <button
-                className={`tab ${dossierTab === 'pricing' ? 'active' : ''}`}
-                onClick={() => setDossierTab('pricing')}
-              >
-                Pricing &amp; Modeling
-              </button>
-              <button
                 className={`tab ${dossierTab === 'burnclaims' ? 'active' : ''}`}
                 onClick={() => setDossierTab('burnclaims')}
               >
@@ -1303,10 +1298,11 @@ export function ContractManager({
             </div>
           </div>
 
-          {dossierTab === 'layers' && (
+          {(dossierTab === 'layers' || dossierTab === 'pricing') && (
             <ContractLayersEditor
               programmeId={d.contract.programmeId}
               currency={d.contract.currency}
+              onOpenStudio={() => onSelectProgramme(d.contract.programmeId)}
               onSaved={() => {
                 qc.invalidateQueries({ queryKey: ['contracts'] });
                 qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
@@ -1798,8 +1794,10 @@ export function ContractManager({
 
           {/* ── Sub-tab 2: Underwriting & Discussion Notes ── */}
           {dossierTab === 'notes' && (
-            <div className="grid-2">
-              <div className="panel">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <UwMemoPanel programmeId={d.contract.programmeId} />
+              <div className="grid-2">
+                <div className="panel">
                 <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 8 }}>
                   Add Underwriting / Pricing / Broker Note
                 </div>
@@ -1884,201 +1882,11 @@ export function ContractManager({
                   </div>
                 )}
               </div>
-            </div>
-          )}
-
-          {/* ── Sub-tab 3: Live Pricing & Modeling Linkage ── */}
-          {dossierTab === 'pricing' && (
-            <div className="grid-2">
-              <div className="panel">
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: 8,
-                    marginBottom: 8,
-                  }}
-                >
-                  <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>
-                    Linked Pricing DAG ({d.pricingLink.graphId} v{d.pricingLink.graphVersion})
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button className="btn" onClick={() => onSelectProgramme(d.contract.programmeId)}>
-                      Open in DAG Studio
-                    </button>
-                    <a
-                      className="btn btn-ghost"
-                      style={{ textDecoration: 'none' }}
-                      href={apiUrl(`/api/exports/programme-tearsheet/${d.contract.programmeId}`)}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Deal Tear-Sheet (PDF)
-                    </a>
-                  </div>
-                </div>
-                <div className="table-wrap"><table className="dense-table">
-                  <thead>
-                    <tr>
-                      <SortableTh column="layer" sort={pricingSort} onSort={onPricingSort}>Layer</SortableTh>
-                      <SortableTh column="elu" sort={pricingSort} onSort={onPricingSort} className="num" title="Unadjusted expected loss">EL U</SortableTh>
-                      <SortableTh column="ela" sort={pricingSort} onSort={onPricingSort} className="num" title="Adjusted expected loss">EL A</SortableTh>
-                      <SortableTh column="rip" sort={pricingSort} onSort={onPricingSort} className="num" title="Expected reinstatement premium">RIP</SortableTh>
-                      <SortableTh column="tvar" sort={pricingSort} onSort={onPricingSort} className="num" title="1-in-250 tail value at risk">TVaR</SortableTh>
-                      <SortableTh column="elr" sort={pricingSort} onSort={onPricingSort} className="num" title="Adjusted expected loss ratio">ELR</SortableTh>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sortBy(termAdjNodes, pricingSort, (a, column) => {
-                      const u = unadjById[a.nodeId];
-                      const tvar250 = a.epPoints?.find((p: { returnPeriod: number; tvar?: number }) => Math.abs(p.returnPeriod - 250) < 1e-6)?.tvar ?? 0;
-                      switch (column) {
-                        case 'layer':
-                          return a.nodeLabel;
-                        case 'elu':
-                          return u?.el ?? 0;
-                        case 'ela':
-                          return a.el;
-                        case 'rip':
-                          return a.expectedRip;
-                        case 'tvar':
-                          return tvar250;
-                        case 'elr':
-                          return a.elr;
-                        default:
-                          return null;
-                      }
-                    }).map((a) => {
-                      const u = unadjById[a.nodeId];
-                      const tvar250 = a.epPoints?.find((p: any) => Math.abs(p.returnPeriod - 250) < 1e-6)?.tvar ?? 0;
-                      return (
-                        <tr key={a.nodeId}>
-                          <td style={{ fontWeight: 600 }}>{a.nodeLabel}</td>
-                          <td className="num">{fmtMoneyM(u?.el ?? 0, 3)}</td>
-                          <td className="num" style={{ color: 'var(--accent)', fontWeight: 600 }}>
-                            {fmtMoneyM(a.el, 3)}
-                          </td>
-                          <td className="num">{fmtMoneyM(a.expectedRip, 3)}</td>
-                          <td className="num">{fmtMoneyM(tvar250, 2)}</td>
-                          <td className="num">{fmtRatioPct(a.elr, 1)}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table></div>
-              </div>
-
-              <div className="panel">
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: 8,
-                    marginBottom: 10,
-                  }}
-                >
-                  <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>
-                    Linked Simulation Set, Uplifts &amp; Cat Model Runs
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <select value={modelVendor} onChange={(e) => setModelVendor(e.target.value)}>
-                      <option value="RMS">RMS IRP</option>
-                      <option value="AIR">Verisk AIR</option>
-                      <option value="KCC">KCC RiskInsight</option>
-                      <option value="OASIS">Oasis LMF</option>
-                    </select>
-                    <button
-                      className="btn"
-                      onClick={() => triggerModelMut.mutate()}
-                      disabled={triggerModelMut.isPending}
-                    >
-                      {triggerModelMut.isPending ? 'Running…' : 'Trigger Model Run'}
-                    </button>
-                  </div>
-                </div>
-
-                {d.modelingLink.simSet && (
-                  <div
-                    style={{
-                      background: 'var(--surface)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      padding: 10,
-                      marginBottom: 10,
-                      fontSize: 12,
-                    }}
-                  >
-                    <div>
-                      <strong>SimSet:</strong> {d.modelingLink.simSet.name}{' '}
-                      <code style={{ color: 'var(--teal)' }}>#{d.modelingLink.simSet.contentHash?.slice(0, 8)}</code>
-                    </div>
-                    <div style={{ color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>
-                      Catalog: {d.modelingLink.simSet.eventCatalogId} ·{' '}
-                      {fmtInt(d.modelingLink.simSet.numTrials)} trials ·{' '}
-                      {fmtInt(d.modelingLink.simSet.totalEvents)} events
-                    </div>
-                    <div style={{ color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>
-                      <strong>House Uplift Set:</strong> {d.modelingLink.upliftSet.name} (v
-                      {d.modelingLink.upliftSet.version}) —{' '}
-                      {d.modelingLink.upliftSet.rules
-                        .map((r: any) => `${r.regionPerilKey} ×${r.flatSeverityFactor}`)
-                        .join(', ') || 'None'}
-                    </div>
-                  </div>
-                )}
-
-                {d.modelingLink.modelRuns.length === 0 ? (
-                  <div style={{ color: 'var(--text-faint)', fontSize: 12 }}>
-                    No vendor API runs triggered for this programme yet. Use &quot;Trigger Model Run&quot; above.
-                  </div>
-                ) : (
-                  <div className="table-wrap"><table>
-                    <thead>
-                      <tr>
-                        <SortableTh column="job" sort={modelSort} onSort={onModelSort}>Job</SortableTh>
-                        <SortableTh column="vendor" sort={modelSort} onSort={onModelSort}>Vendor</SortableTh>
-                        <SortableTh column="edm" sort={modelSort} onSort={onModelSort}>EDM</SortableTh>
-                        <SortableTh column="status" sort={modelSort} onSort={onModelSort}>Status</SortableTh>
-                        <SortableTh column="simset" sort={modelSort} onSort={onModelSort}>SimSet</SortableTh>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sortBy(d.modelingLink.modelRuns, modelSort, (j, column) => {
-                        switch (column) {
-                          case 'job':
-                            return j.jobId;
-                          case 'vendor':
-                            return `${j.vendor} ${j.modelVersion}`;
-                          case 'edm':
-                            return j.edmDatabaseName;
-                          case 'status':
-                            return j.status;
-                          case 'simset':
-                            return j.simSetId;
-                          default:
-                            return null;
-                        }
-                      }).map((j) => (
-                        <tr key={j.jobId}>
-                          <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{j.jobId}</td>
-                          <td>
-                            {j.vendor} {j.modelVersion}
-                          </td>
-                          <td style={{ color: 'var(--text-muted)' }}>{j.edmDatabaseName}</td>
-                          <td className="pass">{j.status}</td>
-                          <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{j.simSetId}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table></div>
-                )}
               </div>
             </div>
           )}
+
+          {/* Pricing & Modeling tab merged into Layers & Lines */}
 
           {/* ── Sub-tab 4: ExposureEclipse & Audit Linkage ── */}
           {dossierTab === 'exposure' && (

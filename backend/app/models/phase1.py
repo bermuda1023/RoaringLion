@@ -164,6 +164,7 @@ class ContractLayer(CamelModel):
     reinstatements: float | None = None
     rip_rate: float | None = None
     written_line: float
+    estimated_signed_line: float | None = None
     signed_line: float
     our_limit: float | None = None
     our_premium: float = 0.0
@@ -199,6 +200,7 @@ class ContractLayerUpdate(CamelModel):
     rip_rate: float | None = None
     rol: float | None = None
     written_line: float | None = None
+    estimated_signed_line: float | None = None
     signed_line: float | None = None
     brokerage_pct: float | None = None
     rarc_pct: float | None = None
@@ -220,6 +222,7 @@ class ContractLayerSpec(CamelModel):
     trigger_type: IlwTriggerType | None = None
     exhaustion: float | None = Field(default=None, gt=0)
     written_line: float | None = Field(default=None, ge=0, le=1)
+    estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     signed_line: float | None = Field(default=None, ge=0, le=1)
     brokerage_pct: float | None = Field(default=None, ge=0, le=0.9)
     rarc_pct: float | None = Field(default=None, ge=-100.0, le=500.0, allow_inf_nan=False)
@@ -350,6 +353,7 @@ class ContractUpdate(CamelModel):
     portfolio_snapshot_date: str | None = None
     sim_set_id: str | None = None
     written_line: float | None = None
+    estimated_signed_line: float | None = None
     signed_line: float | None = None
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     deposit_premium: float | None = None

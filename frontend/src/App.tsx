@@ -7,6 +7,7 @@ import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
 import { SortableTh } from './components/SortableTh';
 import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
+import { BurnAndClaims } from './pages/BurnAndClaims';
 import { BusinessPlanning } from './pages/BusinessPlanning';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
 import { ContractManager, type DossierTab } from './pages/ContractManager';
@@ -37,6 +38,7 @@ const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: st
       { key: 'cms', label: 'Contracts', icon: 'ledger' },
       { key: 'submissions', label: 'Submissions', icon: 'inbox' },
       { key: 'exposure', label: 'Exposure & Map', icon: 'globe' },
+      { key: 'burn', label: 'Burn & Claims', icon: 'branch' },
       { key: 'dag', label: 'Structuring Studio', icon: 'graph' },
     ],
   },
@@ -66,6 +68,7 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   cms: { title: 'Contract Management', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, burn & claims, and renewal history' },
   submissions: { title: 'Submission Intake', subtitle: 'Drop-in, Email, and Watched Folder intake — draft review before writing to CMS' },
   exposure: { title: 'Exposure & Impact', subtitle: 'Maps, TIV analytics, HURDAT2 & parametric wind fields, live recon hunters, and deal/book stress testing' },
+  burn: { title: 'Burn, Claims & Experience Rating', subtitle: 'Historical claims, PCS matching, exposure trending, Pareto/GPD curve fitting, and optional per-layer EL blending' },
   dag: { title: 'Structuring Studio', subtitle: 'Build layer structures and review loss statistics' },
   portfolio: { title: 'Portfolio Returns', subtitle: 'Live EP curves, return-period analytics, timeline comparisons, and capital allocation' },
   planning: { title: 'Business Planning', subtitle: 'Project a point-in-time book snapshot to a target pro-forma date with renewal roll-forwards, market rate changes, line scaling, and layer edits' },
@@ -474,6 +477,53 @@ export function App() {
             onChangeSubTab={(next) => commitNav({ subView: next === 'config' ? null : next })}
             initialBusinessPlanId={optimizerPlanId}
           />
+        )}
+
+        {tab === 'burn' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {!selectedProg ? (
+              <ProgrammeSearchChooser
+                programmes={programmesQ.data ?? []}
+                onSelect={(id) => commitNav({ tab: 'burn', sessionProgrammeId: id, subView: null })}
+              />
+            ) : (
+              <>
+                <div
+                  className="panel"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    padding: '8px 12px',
+                  }}
+                >
+                  <div style={{ fontSize: 12 }}>
+                    <strong>{selectedProg.cedentName}</strong> · {selectedProg.programmeName}{' '}
+                    <span className="badge" style={{ marginLeft: 6 }}>{selectedProg.status}</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => commitNav({ tab: 'burn', sessionProgrammeId: null, subView: null })}
+                    >
+                      Switch Programme
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => commitNav({ tab: 'dag', sessionProgrammeId: selectedProg.programmeId, subView: null })}
+                    >
+                      Open in Structuring Studio →
+                    </button>
+                  </div>
+                </div>
+                <BurnAndClaims programme={selectedProg} />
+              </>
+            )}
+          </div>
         )}
 
         {tab === 'planning' && (
