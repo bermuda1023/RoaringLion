@@ -30,6 +30,22 @@ from app.engine.burn_cost import (
     evaluate_burning_cost,
     resolve_as_if_events,
 )
+from app.engine.pareto_burn import (
+    LayerElBlendItem,
+    LayerElBlendSaveRequest,
+    ParetoFitRequest,
+    ParetoFitResponse,
+    fit_pareto_burn_model,
+    load_layer_el_blends,
+    save_layer_el_blends,
+)
+from app.services.uw_memo import (
+    UwMemoResponse,
+    UwMemoSaveRequest,
+    draft_ai_uw_memo,
+    load_uw_memo,
+    save_uw_memo,
+)
 from app.engine.sim_generator import REGION_PERILS
 from app.services.as_if_burn import load_as_if_burn_events, save_as_if_burn_events
 from app.services.pcs_catalog import (
@@ -1685,8 +1701,6 @@ def create_extended_router(
         return out
 
     # ── Structured AI Underwriting Memo ──
-    from app.services.uw_memo import UwMemoResponse, UwMemoSaveRequest, draft_ai_uw_memo, load_uw_memo, save_uw_memo
-
     @router.get("/api/programmes/{programme_id}/uw-memo", response_model=UwMemoResponse)
     def get_uw_memo(programme_id: str) -> UwMemoResponse:
         if not contract_store.get_contract(programme_id):
@@ -1769,16 +1783,6 @@ def create_extended_router(
         return draft_ai_uw_memo(programme_id, ctx)
 
     # ── Experience Rating: Pareto / GPD Curve Fitting & Optional Per-Layer EL Blending ──
-    from app.engine.pareto_burn import (
-        LayerElBlendItem,
-        LayerElBlendSaveRequest,
-        ParetoFitRequest,
-        ParetoFitResponse,
-        fit_pareto_burn_model,
-        load_layer_el_blends,
-        save_layer_el_blends,
-    )
-
     @router.post("/api/burn-cost/fit-pareto", response_model=ParetoFitResponse)
     def post_fit_pareto_burn(req: ParetoFitRequest) -> ParetoFitResponse:
         return fit_pareto_burn_model(req)

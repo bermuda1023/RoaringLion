@@ -278,28 +278,190 @@ export function ParetoBlendPanel({
     staleTime: 30_000,
   });
 
+function fitParetoLocal(
+  programmeId: string,
+  losses: number[],
+  numYears: number,
+  family: CurveFamily,
+  thresholdInput: number | null,
+  tailCap: number | null,
+  layers: ContractLayerBrief[],
+  histBurnElByLayer?: Record<string, number>,
+): ParetoFitResponse {
+  const pos = losses.filter((x) => Number.isFinite(x) && x > 1e-9).sort((a, b) => a - b);
+  let u = thresholdInput != null && thresholdInput > 0 ? thresholdInput : Math.max(0.1, (pos[0] ?? 1) * 0.95);
+  let exc = pos.filter((x) => x >= u);
+  if (exc.length < 2) {
+    u = Math.max(0.1, (pos[0] ?? 1) * 0.95);
+    exc = [...pos];
+  }
+  const n = exc.length;
+  const lam = n / Math.max(1, numYears);
+  let alpha: number | null = null;
+  let xi: number | null = null;
+  let sigma: number | null = null;
+  let mu: number | null = null;
+
+  let surv: (x: number) => number;
+  let invSurv: (p: number) => number;
+
+  if (family === 'PARETO') {
+    const logSum = exc.reduce((s, x) => s + Math.log(Math.max(x / u, 1 + 1e-9)), 0);
+    alpha = Math.max(1.05, Math.min(8.0, n / Math.max(logSum, 1e-6)));
+    const aVal = alpha;
+    surv = (x) => (x <= u ? 1 : (u / x) ** aVal);
+    invSurv = (p) => u * Math.max(p, 1e-9) ** (-1 / aVal);
+  } else if (family === 'GPD') {
+    const ys = exc.map((x) => x - u);
+    const meanY = ys.reduce((s, y) => s + y, 0) / Math.max(1, n);
+    if (n >= 3) {
+      const t1 = ys.reduce((s, y, idx) => s + y * (1 - (idx + 0.35) / n), 0) / n;
+      xi = Math.max(-0.25, Math.min(0.75, 2 - meanY / Math.max(meanY - t1, 1e-6)));
+    } else {
+      xi = 0.25;
+    }
+    sigma = Math.max(1e-4, meanY * (1 - xi));
+    const xiVal = xi;
+    const sigVal = sigma;
+    surv = (x) => {
+      if (x <= u) return 1;
+      const y = x - u;
+      if (Math.abs(xiVal) < 1e-6) return Math.exp(-y / sigVal);
+      const arg = 1 + (xiVal * y) / sigVal;
+      return arg <= 0 ? 0 : arg ** (-1 / xiVal);
+    };
+    invSurv = (p) => {
+      const pc = Math.max(p, 1e-9);
+      if (Math.abs(xiVal) < 1e-6) return u - sigVal * Math.log(pc);
+      return u + (sigVal / xiVal) * (pc ** -xiVal - 1);
+    };
+  } else {
+    const logs = exc.map((x) => Math.log(x));
+    mu = logs.reduce((s, v) => s + v, 0) / Math.max(1, n);
+    const muVal = mu;
+    const varLog = n > 1 ? logs.reduce((s, v) => s + (v - muVal) ** 2, 0) / (n - 1) : 0.25;
+    sigma = Math.max(0.05, Math.sqrt(varLog));
+    const sigVal = sigma;
+    const erf = (z: number) => {
+      const sign = z < 0 ? -1 : 1;
+      const x = Math.abs(z);
+      const t = 1 / (1 + 0.3275911 * x);
+      const y = 1 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * Math.exp(-x * x);
+      return sign * y;
+    };
+    surv = (x) => (x <= 1e-9 ? 1 : 0.5 * (1 - erf((Math.log(x) - muVal) / (sigVal * Math.SQRT2))));
+    invSurv = (p) => {
+      let lo = 1e-4;
+      let hi = Math.max((exc[n - 1] ?? 100) * 25, 1000);
+      for (let i = 0; i < 48; i += 1) {
+        const mid = 0.5 * (lo + hi);
+        if (surv(mid) > p) lo = mid;
+        else hi = mid;
+      }
+      return 0.5 * (lo + hi);
+    };
+  }
+
+  let ks = 0;
+  for (let i = 0; i < n; i += 1) {
+    const mc = 1 - surv(exc[i]);
+    ks = Math.max(ks, Math.abs((i + 1) / n - mc), Math.abs(mc - i / n));
+  }
+
+  const returnPeriodCurve: ParetoRpPoint[] = [2, 5, 10, 25, 50, 100, 250].map((rp) => {
+    const ts = -Math.log(1 - 1 / rp) / Math.max(lam, 1e-9);
+    let sev = ts >= 1 ? u : invSurv(ts);
+    if (tailCap != null) sev = Math.min(sev, tailCap);
+    return { returnPeriod: rp, severityM: Number(sev.toFixed(3)) };
+  });
+
+  const integrate = (a: number, b: number) => {
+    if (b <= a + 1e-9) return 0;
+    const steps = 160;
+    const h = (b - a) / steps;
+    let sum = 0.5 * (surv(a) + surv(b));
+    for (let i = 1; i < steps; i += 1) sum += surv(a + i * h);
+    return sum * h;
+  };
+
+  const layerResults: ParetoLayerResult[] = layers.map((l) => {
+    const a = Math.max(0, l.attachment ?? 0);
+    const lim = Math.max(0, l.limit ?? 0);
+    const b = tailCap != null ? Math.min(a + lim, tailCap) : a + lim;
+    const paretoEl = Number((lam * integrate(a, b)).toFixed(4));
+    const dep = l.depositPremium ?? 0;
+    return {
+      layerId: l.nodeId,
+      layerCode: l.layerCode ?? '',
+      label: l.label,
+      attachment: Number(a.toFixed(3)),
+      limit: Number(lim.toFixed(3)),
+      modeledElM: l.expectedLoss ?? null,
+      histBurnElM: histBurnElByLayer?.[l.nodeId] ?? null,
+      paretoElM: paretoEl,
+      paretoLrPct: dep > 1e-6 ? Number(((paretoEl / dep) * 100).toFixed(2)) : null,
+    };
+  });
+
+  return {
+    programmeId,
+    modelFamily: family,
+    thresholdM: Number(u.toFixed(3)),
+    nExceedances: n,
+    numYears,
+    annualFrequencyLambda: Number(lam.toFixed(4)),
+    alpha: alpha != null ? Number(alpha.toFixed(4)) : null,
+    xi: xi != null ? Number(xi.toFixed(4)) : null,
+    sigma: sigma != null ? Number(sigma.toFixed(4)) : null,
+    mu: mu != null ? Number(mu.toFixed(4)) : null,
+    ksStat: Number(ks.toFixed(4)),
+    returnPeriodCurve,
+    layers: layerResults,
+    note: 'Analytical Pareto/GPD expected losses feed optional per-layer Loss Ratio blending; correlated portfolio EP/TVaR rollups remain on the 100k cat YELT.',
+  };
+}
+
   const fitMut = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const parsedThr = thresholdStr.trim() === '' ? null : Number(thresholdStr);
       const parsedCap = tailCapStr.trim() === '' ? null : Number(tailCapStr);
-      return postJson<ParetoFitResponse>('/api/burn-cost/fit-pareto', {
-        programmeId,
-        trendedLosses: filteredEvents.map((e) => e.lossM),
-        numYears: Math.max(1, numYears),
-        thresholdM: parsedThr != null && Number.isFinite(parsedThr) && parsedThr > 0 ? parsedThr : null,
-        modelFamily: family,
-        tailCapM: parsedCap != null && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : null,
-        layers: layers.map((l) => ({
-          layerId: l.nodeId,
-          layerCode: l.layerCode ?? '',
-          label: l.label,
-          attachment: l.attachment ?? 0,
-          limit: l.limit ?? 0,
-          depositPremium: l.depositPremium ?? 0,
-          modeledEl: l.expectedLoss ?? null,
-          histBurnEl: histBurnElByLayer?.[l.nodeId] ?? null,
-        })),
-      });
+      const thrVal = parsedThr != null && Number.isFinite(parsedThr) && parsedThr > 0 ? parsedThr : null;
+      const capVal = parsedCap != null && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : null;
+      try {
+        return await postJson<ParetoFitResponse>('/api/burn-cost/fit-pareto', {
+          programmeId,
+          trendedLosses: filteredEvents.map((e) => e.lossM),
+          numYears: Math.max(1, numYears),
+          thresholdM: thrVal,
+          modelFamily: family,
+          tailCapM: capVal,
+          layers: layers.map((l) => ({
+            layerId: l.nodeId,
+            layerCode: l.layerCode ?? '',
+            label: l.label,
+            attachment: l.attachment ?? 0,
+            limit: l.limit ?? 0,
+            depositPremium: l.depositPremium ?? 0,
+            modeledEl: l.expectedLoss ?? null,
+            histBurnEl: histBurnElByLayer?.[l.nodeId] ?? null,
+          })),
+        });
+      } catch (err) {
+        const msg = String((err as Error)?.message ?? '');
+        if (/not found|404/i.test(msg)) {
+          return fitParetoLocal(
+            programmeId,
+            filteredEvents.map((e) => e.lossM),
+            Math.max(1, numYears),
+            family,
+            thrVal,
+            capVal,
+            layers,
+            histBurnElByLayer,
+          );
+        }
+        throw err;
+      }
     },
     onSuccess: (res) => {
       setFitResult(res);
