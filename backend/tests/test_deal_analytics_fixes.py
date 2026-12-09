@@ -304,6 +304,8 @@ def test_open_retro_cost_is_added_el_times_the_layers_own_rate():
     view = _adjusted(_analytics(subject, [subject, retro], yelt))
     assert len(view.current.covers) == 1
     cover = view.current.covers[0]
+    assert cover.programme_id == "retro"
+    assert cover.layer_id == "agg"
     assert cover.cost_per_el == 3.0
     assert cover.added_el_full == 10.0
     assert cover.added_el_line == 10.0
