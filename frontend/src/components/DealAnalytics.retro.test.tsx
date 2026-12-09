@@ -187,7 +187,8 @@ describe('Upcoming retro purchase', () => {
     expect(bought.getAttribute('href')).toBe('/prog-syn-038/contracts/layers');
     expect(bought.target).toBe('_blank');
     expect(bought.rel).toBe('noopener');
-    expect(bought.getAttribute('aria-label')).toBe('Open Whole-Acct Agg Retro in a new window');
+    expect(bought.textContent).toContain('Whole-Account Aggregate UNL Retro XL');
+    expect(bought.getAttribute('aria-label')).toBe('Open Whole-Acct Agg Retro on Whole-Account Aggregate UNL Retro XL');
 
     const written = screen.getByTestId('deal-layer-link-lyr') as HTMLAnchorElement;
     expect(written.getAttribute('href')).toBe('/prog-1/contracts/layers');
@@ -199,6 +200,20 @@ describe('Upcoming retro purchase', () => {
     expect(purchase.textContent).toContain('$10.00m');
     expect(purchase.textContent).toContain('Profit covers this cost');
     expect(purchase.textContent).toContain('100% of each layer');
+  });
+
+  it('names the programme the layer link opens', async () => {
+    renderAnalytics(
+      horizon({
+        covers: [cover({ programmeId: 'home', programmeName: 'Layer Home', layerName: 'Quoted Agg' })],
+      }),
+    );
+
+    const bought = (await screen.findByTestId('retro-cover-link-agg')) as HTMLAnchorElement;
+    expect(bought.getAttribute('href')).toBe('/home/contracts/layers');
+    expect(bought.textContent).toContain('Layer Home');
+    expect(bought.textContent).toContain('Quoted Agg');
+    expect(bought.getAttribute('aria-label')).toBe('Open Quoted Agg on Layer Home');
   });
 
   it('leaves the cost blank when the layer has no premium', async () => {
