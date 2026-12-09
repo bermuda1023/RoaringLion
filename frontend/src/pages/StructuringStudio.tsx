@@ -17,6 +17,7 @@ import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
+import { StudioPerilBlendPanel } from '../components/StudioPerilBlendPanel';
 import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
@@ -1374,6 +1375,7 @@ export function StructuringStudio({
           </tbody>
         </table></div>
       </div>
+      <StudioPerilBlendPanel programme={selectedProg} draftGraph={draftGraph} adjById={adjById} />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
     </>
   );

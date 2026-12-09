@@ -4,8 +4,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { chartTheme } from './chartTheme';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import {
+  loadProgrammePerilModels,
+  saveProgrammePerilModels,
+  type CurveFamily,
+  type FittedPerilModel,
+} from '../utils/paretoMath';
 
-export type CurveFamily = 'PARETO' | 'GPD' | 'LOGNORMAL';
+export type { CurveFamily };
 
 export interface ParetoEventInput {
   year: number;
@@ -85,6 +91,7 @@ interface ContractLayerBrief {
   name?: string;
   attachment?: number | null;
   limit?: number | null;
+  reinstatements?: number | null;
   depositPremium?: number;
   signedLine?: number;
   expectedLoss?: number | null;
@@ -460,25 +467,15 @@ function fitParetoLocal(
   });
   const perilCatByLayer = new Map((perilCatElQ.data ?? []).map((r) => [r.layerId, r]));
 
-  const savedPerilFitsQ = useQuery({
-    queryKey: ['layerPerilFits', programmeId],
-    queryFn: async () => {
-      try {
-        const res = await fetchJson<LayerPerilElFitItem[]>(`/api/programmes/${encodeURIComponent(programmeId)}/peril-el-fits`);
-        return Array.isArray(res) ? res : [];
-      } catch {
-        return [];
-      }
-    },
+  const savedModelsQ = useQuery({
+    queryKey: ['programmePerilModels', programmeId],
+    queryFn: () => loadProgrammePerilModels(programmeId),
     staleTime: 30_000,
   });
-  const savedPerilSummary = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const f of savedPerilFitsQ.data ?? []) {
-      if (!map.has(f.peril)) map.set(f.peril, f.paretoModel || 'Fitted');
-    }
-    return [...map.entries()];
-  }, [savedPerilFitsQ.data]);
+  const savedPerilSummary = useMemo(
+    () => (savedModelsQ.data ?? []).map((m) => [m.peril, m.modelFamily] as const),
+    [savedModelsQ.data],
+  );
 
   const catEl100ForLayer = (l: ContractLayerBrief, peril: string): number | null => {
     const row = perilCatByLayer.get(l.nodeId);
@@ -497,10 +494,35 @@ function fitParetoLocal(
   const histBurn100ForLayer = (l: ContractLayerBrief): number => {
     const a = Math.max(0, l.attachment ?? 0);
     const lim = Math.max(0, l.limit ?? 0);
-    const nYrs = Math.max(1, numYears);
-    const total = filteredEvents.reduce((acc, ev) => acc + Math.min(Math.max(ev.lossM - a, 0), lim), 0);
-    return Number((total / nYrs).toFixed(4));
+    if (lim <= 1e-9) return 0;
+    const annualCap =
+      l.reinstatements != null && Number.isFinite(l.reinstatements)
+        ? lim * (1 + Math.max(0, l.reinstatements))
+        : Number.POSITIVE_INFINITY;
+    const byYear = new Map<number, number>();
+    for (const ev of filteredEvents) {
+      const layerLoss = Math.min(Math.max(ev.lossM - a, 0), lim);
+      if (layerLoss > 0) {
+        const cur = byYear.get(ev.year) ?? 0;
+        byYear.set(ev.year, Math.min(annualCap, cur + layerLoss));
+      }
+    }
+    let total = 0;
+    byYear.forEach((v) => {
+      total += v;
+    });
+    return Number((total / Math.max(1, numYears)).toFixed(4));
   };
+
+  const lowestLayerAtt = useMemo(() => {
+    const atts = layers.map((l) => l.attachment ?? 0).filter((a) => a > 0);
+    return atts.length > 0 ? Math.min(...atts) : null;
+  }, [layers]);
+
+  const highestLayerExhaust = useMemo(() => {
+    const ex = layers.map((l) => (l.attachment ?? 0) + (l.limit ?? 0)).filter((v) => v > 0);
+    return ex.length > 0 ? Math.max(...ex) : null;
+  }, [layers]);
 
   const fitMut = useMutation({
     mutationFn: async () => {
@@ -559,34 +581,36 @@ function fitParetoLocal(
   });
 
   const saveFittedMut = useMutation({
-    mutationFn: () => {
-      const existingPeril = new Map(
-        (savedPerilFitsQ.data ?? []).map((b) => [`${b.layerId}::${b.peril}`, b]),
-      );
+    mutationFn: async () => {
+      if (!fitResult) return [];
       const perilKey = (selectedPeril || 'ALL').toUpperCase();
-      const perilPayload: LayerPerilElFitItem[] = layers.map((l) => {
-        const prev = existingPeril.get(`${l.nodeId}::${perilKey}`);
-        const fitRow = fitResult?.layers.find((r) => r.layerId === l.nodeId);
-        return {
-          layerId: l.nodeId,
-          peril: perilKey,
-          catModelEl100M: catEl100ForLayer(l, perilKey),
-          histBurnEl100M: fitRow?.histBurnElM ?? histBurn100ForLayer(l),
-          paretoEl100M: fitRow?.paretoElM ?? prev?.paretoEl100M ?? null,
-          paretoModel: fitResult ? fitResult.modelFamily : prev?.paretoModel ?? null,
-          catModelWeight: prev?.catModelWeight ?? 1.0,
-          histBurnWeight: prev?.histBurnWeight ?? 0.0,
-          paretoWeight: prev?.paretoWeight ?? 0.0,
-        };
-      });
-      return fetchJson<LayerPerilElFitItem[]>(`/api/programmes/${encodeURIComponent(programmeId)}/peril-el-fits`, {
-        method: 'PUT',
-        body: JSON.stringify({ fits: perilPayload }),
-      });
+      const existing = savedModelsQ.data ?? [];
+      const prev = existing.find((m) => m.peril === perilKey);
+      const parsedCap = tailCapStr.trim() === '' ? null : Number(tailCapStr);
+      const nextModel: FittedPerilModel = {
+        peril: perilKey,
+        modelFamily: fitResult.modelFamily,
+        thresholdM: fitResult.thresholdM,
+        tailCapM: parsedCap != null && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : null,
+        annualFrequencyLambda: fitResult.annualFrequencyLambda,
+        alpha: fitResult.alpha,
+        xi: fitResult.xi,
+        sigma: fitResult.sigma,
+        mu: fitResult.mu,
+        numYears: fitResult.numYears,
+        trendedEvents: filteredEvents.map((e) => ({ year: e.year, lossM: e.lossM })),
+        catWeightPct: prev?.catWeightPct ?? 100,
+        burnWeightPct: prev?.burnWeightPct ?? 0,
+        paretoWeightPct: prev?.paretoWeightPct ?? 0,
+      };
+      const merged = [...existing.filter((m) => m.peril !== perilKey), nextModel];
+      return saveProgrammePerilModels(programmeId, merged);
     },
     onSuccess: (saved) => {
-      qc.setQueryData(['layerPerilFits', programmeId], saved);
-      setSaveMsg(`Saved 100%-basis ${selectedPeril} Burn & ${fitResult?.modelFamily ?? 'Pareto'} ELs — blend per peril on any Pricing Output node in Structuring Studio.`);
+      qc.setQueryData(['programmePerilModels', programmeId], saved);
+      setSaveMsg(
+        `Saved ${selectedPeril} ${fitResult?.modelFamily ?? 'Pareto'} parametrization to Structuring Studio — it will now flow live through your layer attachments & limits (defaulted to 100% Cat Model until blended).`,
+      );
     },
   });
 
@@ -746,6 +770,28 @@ function fitParetoLocal(
             {fitResult.mu != null && <span>Log-Mean μ: <b>{fmtNum(fitResult.mu, 3)}</b></span>}
             <span>KS Stat: <b>{fmtNum(fitResult.ksStat, 3)}</b></span>
           </div>
+
+          {fitResult.modelFamily !== 'LOGNORMAL' &&
+            highestLayerExhaust != null &&
+            fitResult.thresholdM >= highestLayerExhaust - 1e-6 && (
+              <div className="warning-banner" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span>
+                  Threshold u ({fmtMoneyM(fitResult.thresholdM, 1)}) is above the tower&apos;s top exhaustion ({fmtMoneyM(highestLayerExhaust, 1)}), so every fitted exceedance exhausts all layers (Fitted EL = λ × Limit = Historical Burn). Lower Threshold to model partial-layer severity.
+                </span>
+                {lowestLayerAtt != null && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: 11, padding: '3px 8px' }}
+                    onClick={() => {
+                      setThresholdStr(String(lowestLayerAtt));
+                    }}
+                  >
+                    Set Threshold = {fmtMoneyM(lowestLayerAtt, 0)} (L1 Att)
+                  </button>
+                )}
+              </div>
+            )}
 
           {fitResult.layers.length > 0 && (
             <>
