@@ -13,6 +13,7 @@ export interface ParetoEventInput {
   peril: string;
   regionPeril: string;
   lossM: number;
+  included?: boolean;
 }
 
 export interface ParetoRpPoint {
@@ -228,19 +229,26 @@ export function ParetoBlendPanel({
   const qc = useQueryClient();
   const [family, setFamily] = useState<CurveFamily>('PARETO');
   const [selectedPeril, setSelectedPeril] = useState<string>('');
+  const [inScopeOnly, setInScopeOnly] = useState<boolean>(true);
   const [thresholdStr, setThresholdStr] = useState('');
   const [tailCapStr, setTailCapStr] = useState('');
   const [fitResult, setFitResult] = useState<ParetoFitResponse | null>(null);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
+  const hasScopeFlags = useMemo(() => events.some((e) => e.included === true), [events]);
+  const scopedEvents = useMemo(
+    () => (inScopeOnly && hasScopeFlags ? events.filter((e) => e.included !== false) : events),
+    [events, inScopeOnly, hasScopeFlags],
+  );
+
   const perilOptions = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const ev of events) {
+    for (const ev of scopedEvents) {
       const p = (ev.peril || 'ALL').toUpperCase();
       counts.set(p, (counts.get(p) ?? 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [events]);
+  }, [scopedEvents]);
 
   useEffect(() => {
     if (perilOptions.length === 0) {
@@ -253,9 +261,9 @@ export function ParetoBlendPanel({
   }, [perilOptions, selectedPeril]);
 
   const filteredEvents = useMemo(() => {
-    if (!selectedPeril || selectedPeril === 'ALL') return events;
-    return events.filter((ev) => (ev.peril || 'ALL').toUpperCase() === selectedPeril);
-  }, [events, selectedPeril]);
+    if (!selectedPeril || selectedPeril === 'ALL') return scopedEvents;
+    return scopedEvents.filter((ev) => (ev.peril || 'ALL').toUpperCase() === selectedPeril);
+  }, [scopedEvents, selectedPeril]);
 
   const layersQ = useQuery({
     queryKey: ['contractLayers', programmeId],
@@ -339,49 +347,83 @@ export function ParetoBlendPanel({
             Fit a severity tail by peril to trended historical events and inspect the visual fit against your layer structure. Save fitted ELs here, then optionally blend with Cat Model EL on the Pricing Output node in Structuring Studio.
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <select
-            aria-label="Peril to fit"
-            value={selectedPeril}
-            onChange={(e) => {
-              setSelectedPeril(e.target.value);
-              setFitResult(null);
-            }}
-            style={{ fontSize: 12 }}
-          >
-            {perilOptions.map(([p, cnt]) => (
-              <option key={p} value={p}>
-                Peril: {p} ({cnt} events)
-              </option>
-            ))}
-            <option value="ALL">All Perils ({events.length} events)</option>
-          </select>
-          <select
-            aria-label="Severity curve family"
-            value={family}
-            onChange={(e) => setFamily(e.target.value as CurveFamily)}
-            style={{ fontSize: 12 }}
-          >
-            <option value="PARETO">Pareto (Type I MLE)</option>
-            <option value="GPD">Generalized Pareto (GPD PWM)</option>
-            <option value="LOGNORMAL">Lognormal (MLE)</option>
-          </select>
-          <input
-            type="number"
-            step="1"
-            placeholder="Threshold $M (auto)"
-            value={thresholdStr}
-            onChange={(e) => setThresholdStr(e.target.value)}
-            style={{ width: 135, fontSize: 12 }}
-          />
-          <input
-            type="number"
-            step="10"
-            placeholder="Tail cap $M (opt)"
-            value={tailCapStr}
-            onChange={(e) => setTailCapStr(e.target.value)}
-            style={{ width: 125, fontSize: 12 }}
-          />
+        <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+            Peril
+            <select
+              aria-label="Peril to fit"
+              value={selectedPeril}
+              onChange={(e) => {
+                setSelectedPeril(e.target.value);
+                setFitResult(null);
+              }}
+              style={{ fontSize: 12, minWidth: 140 }}
+            >
+              {perilOptions.map(([p, cnt]) => (
+                <option key={p} value={p}>
+                  {p} ({cnt} events)
+                </option>
+              ))}
+              <option value="ALL">All Perils ({scopedEvents.length} events)</option>
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+            Distribution
+            <select
+              aria-label="Severity curve family"
+              value={family}
+              onChange={(e) => setFamily(e.target.value as CurveFamily)}
+              style={{ fontSize: 12, minWidth: 175 }}
+            >
+              <option value="PARETO">Pareto (Type I MLE)</option>
+              <option value="GPD">Generalized Pareto (GPD PWM)</option>
+              <option value="LOGNORMAL">Lognormal (MLE)</option>
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+            Threshold ($M)
+            <input
+              type="number"
+              step="1"
+              placeholder="Auto"
+              value={thresholdStr}
+              onChange={(e) => setThresholdStr(e.target.value)}
+              style={{ width: 105, fontSize: 12 }}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+            Tail Cap ($M)
+            <input
+              type="number"
+              step="10"
+              placeholder="None"
+              value={tailCapStr}
+              onChange={(e) => setTailCapStr(e.target.value)}
+              style={{ width: 105, fontSize: 12 }}
+            />
+          </label>
+          {hasScopeFlags && (
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 11,
+                color: 'var(--text-muted)',
+                paddingBottom: 6,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={inScopeOnly}
+                onChange={(e) => {
+                  setInScopeOnly(e.target.checked);
+                  setFitResult(null);
+                }}
+              />
+              In-scope events only
+            </label>
+          )}
           {filteredEvents.length === 0 && onRunBurn ? (
             <button
               type="button"
