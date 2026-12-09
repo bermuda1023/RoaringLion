@@ -329,7 +329,7 @@ export function ContractLayersEditor({
     if (l.brokerage < 0 || l.brokerage > 0.9) problems.push(`${layer.label}: brokerage must be between 0% and 90%`);
     if (l.rol != null && (l.rol < 0 || l.rol > 5)) problems.push(`${layer.label}: ROL must be between 0% and 500%`);
     if (l.rarcPct != null && (l.rarcPct < -100 || l.rarcPct > 500))
-      problems.push(`${layer.label}: RARC must be between -100% and 500%`);
+      problems.push(`${layer.label}: Rate change must be between -100% and 500%`);
     if (layer.editable.includes('limit') && (l.limit == null || l.limit <= 0)) problems.push(`${layer.label}: limit must be greater than 0`);
   }
   const warnings: string[] = [];
@@ -444,7 +444,7 @@ export function ContractLayersEditor({
     if ((parseNum(newLayer.depositPremium) ?? 0) < 0) newLayerProblems.push('premium must be 0 or more');
     const b = parseNum(newLayer.brokeragePct);
     if (b == null || b < 0 || b > 90) newLayerProblems.push('brokerage must be 0–90%');
-    if (nr != null && (nr < -100 || nr > 500)) newLayerProblems.push('RARC must be between -100% and 500%');
+    if (nr != null && (nr < -100 || nr > 500)) newLayerProblems.push('Rate change must be between -100% and 500%');
     for (const [label, v] of [['written', w], ['signed', sg]] as const) {
       if (v == null || v < 0 || v > 100) newLayerProblems.push(`${label} line must be 0–100%`);
     }
@@ -680,7 +680,14 @@ export function ContractLayersEditor({
                             onLayerSort(colId);
                           }}
                         >
-                          <span className="layer-th-label">{def.label}</span>
+                          <span className="layer-th-label">
+                            {(def.labelLines ?? [def.label]).map((line, lineIdx, lines) => (
+                              <span key={line} className="layer-th-line">
+                                {line}
+                                {lineIdx < lines.length - 1 ? ' ' : ''}
+                              </span>
+                            ))}
+                          </span>
                           {layerSort?.column === colId && (
                             <span className="th-sort-mark" aria-hidden="true">
                               {layerSort.dir === 'asc' ? '▲' : '▼'}
@@ -828,7 +835,7 @@ export function ContractLayersEditor({
                     case 'rarc':
                       return (
                         <td key={colId} className="num">
-                          {cell(layer, 'rarcPct', { step: '0.1', ariaLabel: `RARC for ${layer.label}`, placeholder: '—' })}
+                          {cell(layer, 'rarcPct', { step: '0.1', ariaLabel: `Rate change for ${layer.label}`, placeholder: '—' })}
                         </td>
                       );
                     case 'lr':
@@ -836,7 +843,7 @@ export function ContractLayersEditor({
                         <td
                           key={colId}
                           className="num"
-                          title="Read-only modelled Loss Ratio: Adjusted EL / (Deposit Premium + Expected RIP)"
+                          title="Loss ratio: adjusted expected loss divided by deposit premium plus expected reinstatement premium"
                           style={{ color: l.lossRatio == null ? 'var(--text-faint)' : 'var(--text)', fontWeight: 600 }}
                         >
                           {l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}
@@ -863,7 +870,7 @@ export function ContractLayersEditor({
                                 : 'Rate adequacy unavailable'
                             }
                           >
-                            {layer.rateAdequacyPct == null ? '—' : `${layer.rateAdequacyPct.toFixed(0)}% adq`}
+                            {layer.rateAdequacyPct == null ? '—' : `${layer.rateAdequacyPct.toFixed(0)}%`}
                           </span>
                         </td>
                       );
@@ -887,7 +894,7 @@ export function ContractLayersEditor({
                           className="icon-btn"
                           aria-expanded={open}
                           aria-label={`${open ? 'Hide' : 'Show'} detail for ${layer.label}`}
-                          title="Modelled EL, Loss Ratio, reinstatements, RIP and the pricing link"
+                          title="Expected loss, loss ratio, reinstatements, and the pricing link"
                           onClick={() => setOpenRows((rows) => ({ ...rows, [layer.nodeId]: !rows[layer.nodeId] }))}
                         >
                           {open ? '▾' : '▸'}
@@ -919,7 +926,7 @@ export function ContractLayersEditor({
                               <b className="mono">{layer.layerId || layer.nodeId}</b>
                             </div>
                             <div>
-                              <span>Loss Ratio</span>
+                              <span>Loss ratio</span>
                               <b>{l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</b>
                             </div>
                             <div>
@@ -1086,7 +1093,7 @@ export function ContractLayersEditor({
                             <b>{newLayer.layerType === 'OCC_XL' ? '100%' : '—'}</b>
                           </div>
                           <div>
-                            <span>Loss Ratio</span>
+                            <span>Loss ratio</span>
                             <b>Computed after add</b>
                           </div>
                         </div>
@@ -1109,7 +1116,7 @@ export function ContractLayersEditor({
                       return <td key={colId} title="Total limit">{fmtMoneyM(totals.limit, 1)}</td>;
                     case 'price':
                       return (
-                        <td key={colId} title="Total premium and limit-weighted ROL">
+                        <td key={colId} title="Total premium, and rate on line weighted by limit">
                           {fmtMoneyM(totals.premium, 1)}
                           <div className="layer-terms-line">
                             {totals.limit ? fmtRatioPct(totals.premium / totals.limit, 1) : '—'}
@@ -1118,7 +1125,7 @@ export function ContractLayersEditor({
                       );
                     case 'lines':
                       return (
-                        <td key={colId} title="Limit-weighted written and signed lines, and premium-weighted brokerage">
+                        <td key={colId} title="Written and signed lines weighted by limit. Brokerage weighted by premium.">
                           <div className="layer-cluster">
                             <span>{totals.limit ? fmtNum((totals.written / totals.limit) * 100, 0) : '—'}</span>
                             <span>{totals.limit ? fmtNum((totals.ourLimit / totals.limit) * 100, 0) : '—'}</span>
@@ -1131,7 +1138,7 @@ export function ContractLayersEditor({
                         <td
                           key={colId}
                           className="num"
-                          title="Line-size-weighted average RARC across layers (weighted by limit × signed line)"
+                          title="Rate change weighted by limit × signed line"
                           style={{
                             color: weightedRarc == null ? 'var(--text-faint)' : weightedRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
                             fontWeight: 600,
@@ -1145,7 +1152,7 @@ export function ContractLayersEditor({
                         <td
                           key={colId}
                           className="num"
-                          title="Programme Loss Ratio: sum(Adjusted EL) / sum(Our Deposit Premium + Expected RIP)"
+                          title="Loss ratio: total adjusted expected loss divided by our deposit premium plus expected reinstatement premium"
                           style={{ fontWeight: 600 }}
                         >
                           {totalLossRatio == null ? '—' : fmtRatioPct(totalLossRatio, 1)}
@@ -1153,12 +1160,12 @@ export function ContractLayersEditor({
                       );
                     case 'el':
                       return (
-                        <td key={colId} className="num ours" title="Total linked Pricing Output Adjusted EL and weighted rate adequacy">
+                        <td key={colId} className="num ours" title="Total adjusted expected loss and rate adequacy from the linked pricing">
                           <span style={{ color: hasAnyEl ? 'var(--accent)' : 'var(--text-faint)', fontWeight: 600 }}>
                             {hasAnyEl ? fmtMoneyM(totalEl, 2) : '—'}
                           </span>
                           <span style={{ color: totalAdequacy == null ? 'var(--text-faint)' : totalAdequacy >= 100 ? 'var(--positive)' : 'var(--warning)' }}>
-                            {totalAdequacy == null ? '—' : `${totalAdequacy.toFixed(0)}% adq`}
+                            {totalAdequacy == null ? '—' : `${totalAdequacy.toFixed(0)}%`}
                           </span>
                         </td>
                       );
@@ -1178,9 +1185,9 @@ export function ContractLayersEditor({
           </table>
         </div>
       )}
-      <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 8 }}>
-        Programme totals roll up from the layers via their linked Pricing Output nodes: lines are limit-weighted, brokerage is premium-weighted, RARC is line-size-weighted (limit × signed line), and EL / Loss Ratio / Adequacy flow from linked Pricing Outputs. Saving creates a new version of the programme's structure.
-      </div>
+      <p className="layer-roll-note">
+        Totals add up the layers. Written and signed lines give more weight to bigger limits. Brokerage gives more weight to bigger premiums. Rate change gives more weight to the limit we sign (limit × signed line). Expected loss, loss ratio, and adequacy come from the linked pricing. Saving stores a new version of this programme.
+      </p>
     </div>
   );
 }
