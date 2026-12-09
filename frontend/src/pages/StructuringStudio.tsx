@@ -20,6 +20,7 @@ import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePan
 import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
+import { unusedLayerId } from '../utils/layerIdentity';
 import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge, unlinkedLayersForBind } from '../utils/pricingBind';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
@@ -398,8 +399,11 @@ export function StructuringStudio({
       const candidate = String(tpl.layerCode ?? params.layerCode ?? '').trim();
       const usedLower = new Set(existingCodes.map((c) => c.trim().toLowerCase()).filter(Boolean));
       params.layerCode = candidate && !usedLower.has(candidate.toLowerCase()) ? candidate : nextLayerCode(existingCodes);
+      params.programmeId = selectedProg.programmeId;
       if (tpl.layerNodeId && !draftGraph.nodes.some((n) => n.nodeId === tpl.layerNodeId)) {
         nodeId = tpl.layerNodeId;
+      } else {
+        nodeId = unusedLayerId(selectedProg.programmeId, new Set(draftGraph.nodes.map((n) => n.nodeId)));
       }
     }
     if (tpl.nodeType === 'PRICING_OUTPUT' && !params.contractId) {
@@ -427,7 +431,10 @@ export function StructuringStudio({
     if (tpl.source === 'CMS' && tpl.pricingOutput && LAYER_NODE_TYPES.includes(tpl.nodeType)) {
       let placed;
       try {
-        placed = applyCmsLayerSuggestion(draftGraph, tpl, { claimedElsewhere });
+        placed = applyCmsLayerSuggestion(draftGraph, tpl, {
+          claimedElsewhere,
+          programmeId: selectedProg.programmeId,
+        });
       } catch (err) {
         setConnectNotice(err instanceof Error ? err.message : 'This Pricing Output is already bound and cannot be used for another layer.');
         return;
