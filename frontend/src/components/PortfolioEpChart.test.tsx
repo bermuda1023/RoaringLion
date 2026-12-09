@@ -19,6 +19,7 @@ vi.mock('echarts', () => ({
 
 type Drawn = {
   xAxis: { data: string[] };
+  yAxis: { name: string };
   series: { name: string; data: (number | null)[]; lineStyle?: { color?: string } }[];
 };
 
@@ -68,7 +69,7 @@ describe('PortfolioEpChart matched bases', () => {
         comparisonEpCurve={[point(10, 2), point(25, 2)]}
         slices={[]}
         dimension="TOTAL"
-        metric="aep"
+        metric="oepTvar"
       />,
     );
     expect(drawnOption().series.map((series) => series.name)).toEqual([
@@ -79,10 +80,10 @@ describe('PortfolioEpChart matched bases', () => {
     ]);
   });
 
-  it('draws exceedance and TVaR for adjusted and unadjusted, AEP and OEP, on the same return periods', () => {
+  it('draws only the selected metric for the selected view, on sorted return periods', () => {
     render(
       <PortfolioEpChart
-        epCurve={[point(10, 1), point(25, 1)]}
+        epCurve={[point(25, 1), point(10, 1)]}
         comparisonEpCurve={[point(25, 50), point(10, 50)]}
         slices={[]}
         dimension="TOTAL"
@@ -94,50 +95,55 @@ describe('PortfolioEpChart matched bases', () => {
     );
     const option = drawnOption();
     expect(option.xAxis.data).toEqual(['1-in-10', '1-in-25']);
-    expect(option.series.map((series) => series.name)).toEqual([
-      'Adjusted AEP',
-      'Adjusted OEP',
-      'Adjusted AEP TVaR',
-      'Adjusted OEP TVaR',
-      'Unadjusted AEP',
-      'Unadjusted OEP',
-      'Unadjusted AEP TVaR',
-      'Unadjusted OEP TVaR',
-    ]);
-    const byName = Object.fromEntries(option.series.map((series) => [series.name, series.data]));
-    expect(byName['Adjusted AEP']).toEqual([211, 226]);
-    expect(byName['Adjusted OEP']).toEqual([11, 26]);
-    expect(byName['Adjusted AEP TVaR']).toEqual([311, 326]);
-    expect(byName['Adjusted OEP TVaR']).toEqual([111, 126]);
-    expect(byName['Unadjusted AEP']).toEqual([260, 275]);
-    expect(byName['Unadjusted OEP']).toEqual([60, 75]);
-    expect(byName['Unadjusted AEP']).not.toEqual(byName['Unadjusted OEP']);
+    expect(option.series.map((series) => series.name)).toEqual(['Adjusted AEP']);
+    expect(option.series[0].data).toEqual([211, 226]);
+    expect(option.series[0].lineStyle?.color).toBe(chartTheme.brass);
   });
 
-  it('keeps Adjusted and Unadjusted colors when Unadjusted is the selected view', () => {
+  it('keeps the Unadjusted color for the selected OEP TVaR series', () => {
     render(
       <PortfolioEpChart
         epCurve={[point(10, 1)]}
         comparisonEpCurve={[point(10, 2)]}
         slices={[]}
         dimension="TOTAL"
-        metric="aep"
+        metric="oepTvar"
         primaryLabel="Unadjusted"
         comparisonLabel="Adjusted"
         pairMeasures
       />,
     );
-    const colors = Object.fromEntries(
-      drawnOption().series.map((series) => [series.name, series.lineStyle?.color]),
+    const option = drawnOption();
+    expect(option.series.map((series) => series.name)).toEqual(['Unadjusted OEP TVaR']);
+    expect(option.series[0].data).toEqual([111]);
+    expect(option.series[0].lineStyle?.color).toBe(chartTheme.slate);
+  });
+
+  it('plots only the selected metric on a peril, region, or region-peril split', () => {
+    const slice = {
+      key: 'FL-WS',
+      label: 'Florida Wind',
+      dimension: 'REGION_PERIL' as const,
+      aal: 1,
+      sd: 1,
+      maxOcc: 1,
+      maxYear: 1,
+      epPoints: [point(10, 1), point(25, 1)],
+    };
+    render(
+      <PortfolioEpChart
+        epCurve={[point(10, 1), point(25, 1)]}
+        slices={[slice]}
+        dimension="REGION_PERIL"
+        metric="oep"
+        primaryLabel="Adjusted"
+        pairMeasures
+      />,
     );
-    expect(colors['Unadjusted AEP']).toBe(chartTheme.blue);
-    expect(colors['Unadjusted OEP']).toBe(chartTheme.teal);
-    expect(colors['Unadjusted AEP TVaR']).toBe(chartTheme.cyan);
-    expect(colors['Unadjusted OEP TVaR']).toBe(chartTheme.slate);
-    expect(colors['Adjusted AEP']).toBe(chartTheme.brass);
-    expect(colors['Adjusted OEP']).toBe(chartTheme.positive);
-    expect(colors['Adjusted AEP TVaR']).toBe(chartTheme.negative);
-    expect(colors['Adjusted OEP TVaR']).toBe(chartTheme.violet);
+    const option = drawnOption();
+    expect(option.series.map((series) => series.name)).toEqual(['Florida Wind']);
+    expect(option.series[0].data).toEqual([11, 26]);
+    expect(option.yAxis.name).toBe('OEP (USD M)');
   });
 });
 
@@ -148,7 +154,7 @@ describe('PortfolioCompareEpChart matched bases', () => {
 
   it('keeps the portfolio A versus B chart modes', () => {
     const epDeltas = [delta(10, 1), delta(25, 1)];
-    render(<PortfolioCompareEpChart epDeltas={epDeltas} labelA="Book A" labelB="Book B" curveMode="aep_tvar" />);
+    render(<PortfolioCompareEpChart epDeltas={epDeltas} labelA="Book A" labelB="Book B" curveMode="aep_tvar" metric="oep" />);
     expect(drawnOption().series.map((series) => series.name)).toEqual([
       'Book A · AEP TVaR',
       'Book B · AEP TVaR',
@@ -157,17 +163,15 @@ describe('PortfolioCompareEpChart matched bases', () => {
     ]);
   });
 
-  it('pairs with and without for every matched measure on both views', () => {
+  it('pairs with and without for the selected metric only', () => {
     render(
       <PortfolioCompareEpChart
         epDeltas={[delta(10, 1)]}
         labelA="With deal"
         labelB="Without deal"
         curveMode="matched"
-        views={[
-          { label: 'Adjusted', epDeltas: [delta(10, 1), delta(25, 1)] },
-          { label: 'Unadjusted', epDeltas: [delta(25, 50), delta(10, 50)] },
-        ]}
+        metric="aep"
+        views={[{ label: 'Adjusted', epDeltas: [delta(25, 1), delta(10, 1)] }]}
       />,
     );
     const option = drawnOption();
@@ -175,48 +179,32 @@ describe('PortfolioCompareEpChart matched bases', () => {
     expect(option.series.map((series) => series.name)).toEqual([
       'With deal · Adjusted AEP',
       'Without deal · Adjusted AEP',
-      'With deal · Adjusted OEP',
-      'Without deal · Adjusted OEP',
-      'With deal · Adjusted AEP TVaR',
-      'Without deal · Adjusted AEP TVaR',
-      'With deal · Adjusted OEP TVaR',
-      'Without deal · Adjusted OEP TVaR',
-      'With deal · Unadjusted AEP',
-      'Without deal · Unadjusted AEP',
-      'With deal · Unadjusted OEP',
-      'Without deal · Unadjusted OEP',
-      'With deal · Unadjusted AEP TVaR',
-      'Without deal · Unadjusted AEP TVaR',
-      'With deal · Unadjusted OEP TVaR',
-      'Without deal · Unadjusted OEP TVaR',
     ]);
-    const byName = Object.fromEntries(option.series.map((series) => [series.name, series.data]));
-    expect(byName['With deal · Adjusted AEP']).toEqual([31, 46]);
-    expect(byName['Without deal · Adjusted AEP']).toEqual([32, 47]);
-    expect(byName['With deal · Adjusted OEP']).toEqual([11, 26]);
-    expect(byName['With deal · Unadjusted OEP']).toEqual([60, 75]);
-    expect(byName['With deal · Adjusted OEP']).not.toEqual(byName['With deal · Adjusted AEP']);
+    expect(option.series[0].data).toEqual([31, 46]);
+    expect(option.series[1].data).toEqual([32, 47]);
+    expect(option.series[0].lineStyle?.color).toBe(chartTheme.brass);
+    expect(option.series[1].lineStyle?.color).toBe(chartTheme.brass);
+    expect(option.series[0].data).not.toEqual([11, 26]);
   });
 
-  it('keeps each view on its own color when Unadjusted is listed first', () => {
+  it('keeps the Unadjusted color when that view is selected', () => {
     render(
       <PortfolioCompareEpChart
         epDeltas={[delta(10, 1)]}
         labelA="With deal"
         labelB="Without deal"
         curveMode="matched"
-        views={[
-          { label: 'Unadjusted', epDeltas: [delta(10, 50)] },
-          { label: 'Adjusted', epDeltas: [delta(10, 1)] },
-        ]}
+        metric="oepTvar"
+        views={[{ label: 'Unadjusted', epDeltas: [delta(10, 50)] }]}
       />,
     );
-    const colors = Object.fromEntries(drawnOption().series.map((series) => [series.name, series.lineStyle?.color]));
-    expect(colors['With deal · Unadjusted AEP']).toBe(chartTheme.blue);
-    expect(colors['Without deal · Unadjusted AEP']).toBe(chartTheme.blue);
-    expect(colors['With deal · Adjusted AEP']).toBe(chartTheme.brass);
-    expect(colors['Without deal · Adjusted AEP']).toBe(chartTheme.brass);
-    expect(colors['With deal · Unadjusted OEP TVaR']).toBe(chartTheme.slate);
-    expect(colors['With deal · Adjusted OEP TVaR']).toBe(chartTheme.violet);
+    const option = drawnOption();
+    expect(option.series.map((series) => series.name)).toEqual([
+      'With deal · Unadjusted OEP TVaR',
+      'Without deal · Unadjusted OEP TVaR',
+    ]);
+    expect(option.series[0].lineStyle?.color).toBe(chartTheme.slate);
+    expect(option.series[1].lineStyle?.color).toBe(chartTheme.slate);
+    expect(option.series[0].data).toEqual([70]);
   });
 });
