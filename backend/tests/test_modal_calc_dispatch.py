@@ -24,9 +24,11 @@ from app.models.enums import ViewOfRisk
 from app.services import calc_dispatch as cd
 from app.services.calc_dispatch import (
     CALC_FUNCTION_NAME,
+    MODAL_PAGE_CALC_ENV,
     dispatch_portfolio_rollup,
     dispatch_programme_dag,
     execute_calc_payload,
+    page_calc_uses_modal,
 )
 from app.services.lineage import LineageRegistry
 from app.services.optimizer_dispatch import (
@@ -103,6 +105,8 @@ def _layer_el(response, view: str = "ADJUSTED") -> float:
 def test_dispatch_selects_modal_only_when_both_tokens_are_set(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(MODAL_TOKEN_ID_ENV, raising=False)
     monkeypatch.delenv(MODAL_TOKEN_SECRET_ENV, raising=False)
+    monkeypatch.delenv(MODAL_PAGE_CALC_ENV, raising=False)
+    assert page_calc_uses_modal() is False
     yelt, programme, programmes = _small_book()
     lineage = LineageRegistry(persist=False)
     local_resp, local_vecs = dispatch_programme_dag(
@@ -138,6 +142,20 @@ def test_dispatch_selects_modal_only_when_both_tokens_are_set(monkeypatch: pytes
 
     monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "ak-mock-unit-test")
     monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "as-mock-unit-test")
+    # Optimizer tokens stay on. Page reads do not become Modal jobs until asked.
+    assert page_calc_uses_modal() is False
+    stayed, _stayed_vecs = dispatch_programme_dag(
+        programme,
+        yelt,
+        LineageRegistry(persist=False),
+        views=[ViewOfRisk.ADJUSTED],
+        return_vectors=True,
+    )
+    assert calls == []
+    assert _layer_el(stayed) == _layer_el(local_resp)
+
+    monkeypatch.setenv(MODAL_PAGE_CALC_ENV, "1")
+    assert page_calc_uses_modal() is True
     modal_lineage = LineageRegistry(persist=False)
     modal_resp, modal_vecs = dispatch_programme_dag(
         programme,
@@ -178,6 +196,7 @@ def test_dispatch_falls_back_locally_when_modal_cannot_be_imported(monkeypatch: 
     yelt, programme, _programmes = _small_book()
     monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "ak-mock-unit-test")
     monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "as-mock-unit-test")
+    monkeypatch.setenv(MODAL_PAGE_CALC_ENV, "1")
     _block_modal_import(monkeypatch)
 
     direct, direct_vecs = cd.evaluate_programme_dag(
@@ -340,6 +359,7 @@ def test_worker_without_sim_loss_files_keeps_layer_expected_loss(monkeypatch: py
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
     monkeypatch.setenv(MODAL_TOKEN_ID_ENV, "ak-mock-unit-test")
     monkeypatch.setenv(MODAL_TOKEN_SECRET_ENV, "as-mock-unit-test")
+    monkeypatch.setenv(MODAL_PAGE_CALC_ENV, "1")
 
     modal_resp, _modal_vecs = dispatch_programme_dag(
         programme,
