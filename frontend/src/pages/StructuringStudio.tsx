@@ -1274,7 +1274,7 @@ export function StructuringStudio({
               {(templatesQ.data ?? [])
                 .filter((tpl) => tpl.source === 'BLANK')
                 .map((tpl) => (
-                  <button key={tpl.templateId} className="palette-item" onClick={() => placeTemplate(tpl)}>
+                  <button key={tpl.templateId} className="palette-item" data-node-type={tpl.nodeType} onClick={() => placeTemplate(tpl)}>
                     <span className="palette-cat">{tpl.category}</span>
                     <span className="palette-label">{tpl.label}</span>
                   </button>

@@ -237,4 +237,40 @@ describe('CMS layer suggestions', () => {
     expect(second.changed).toBe(false);
     expect(second.graph.nodes.filter((n) => n.nodeType === 'PRICING_OUTPUT')).toHaveLength(1);
   });
+
+  it('saves a cascading suggestion as an occurrence layer and leaves a tower node in place', () => {
+    const tpl = layerTemplate({
+      templateId: 'cms-layer-tower',
+      nodeType: 'CASCADING_TOWER',
+      label: 'CASCADING_TOWER',
+      placement: 'NEW_COPY',
+      layerNodeId: undefined,
+      params: {
+        layerCode: 'L1',
+        labelName: 'CASCADING_TOWER',
+        layers: [],
+        occLimit: 30,
+        occAttachment: 50,
+        depositPremium: 6,
+        placedShare: 1,
+      },
+    });
+    const host = graph([
+      {
+        nodeId: 'tower-1',
+        nodeType: 'CASCADING_TOWER',
+        label: 'Cascading Tower',
+        params: { layerCode: 'T1', layers: [{ occLimit: 30, occAttachment: 50 }] },
+        position: { x: 600, y: 200 },
+      },
+    ]);
+    const placed = applyCmsLayerSuggestion(host, tpl, { idFactory: factory('tower') });
+    const added = placed.graph.nodes.find((n) => n.nodeId === placed.layerNodeId)!;
+    expect(added.nodeType).toBe('OCC_XL');
+    expect(added.label.toLowerCase()).not.toContain('cascad');
+    expect(added.params.layers).toBeUndefined();
+    const tower = placed.graph.nodes.find((n) => n.nodeId === 'tower-1')!;
+    expect(tower.nodeType).toBe('CASCADING_TOWER');
+    expect(tower.params.layers).toEqual([{ occLimit: 30, occAttachment: 50 }]);
+  });
 });
