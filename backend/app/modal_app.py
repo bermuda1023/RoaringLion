@@ -6,9 +6,10 @@ Deploy once with a Modal account configured:
 Smoke-test ephemerally during local development:
     modal run backend/app/modal_app.py
 
-This module is intentionally never imported on the FastAPI request path; the API
-dispatches to it lazily via `modal.Function.from_name(...)` only when Modal
-credentials (`MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`) are configured.
+This module is intentionally never imported on the FastAPI request path. The API
+calls the optimizer worker when both Modal token variables are set. Programme
+evaluation, deal analytics, and portfolio roll-ups stay in the API process
+unless ``MODAL_PAGE_CALC`` is also set.
 """
 
 from __future__ import annotations

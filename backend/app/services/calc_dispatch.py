@@ -1,16 +1,17 @@
 """Dispatch portfolio roll-ups and programme layer calculations locally or on Modal.
 
-Same rules as the optimizer dispatch:
+Page reads stay in this process. Programme evaluation, deal analytics, portfolio
+roll-ups, and the other calls below finish faster next to the YELT that is
+already loaded than they do as a Modal job per request. Optimizer tokens do not
+move them. Set ``MODAL_PAGE_CALC=1`` only when the book is large enough that
+the API host should hand those same calls to the Modal worker.
+
+Same rules as the optimizer dispatch when that offload is on:
 - No top-level ``modal`` import. A missing ``modal`` package stays in-process.
 - Modal is selected only when both ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET`` are set.
 - Token values are never logged, returned, or placed in a payload.
 - The worker calls the existing engine functions. Pricing, loss, brokerage, RARC,
   solver, and simulation math are unchanged.
-
-Page loads, lookups, and small reads stay on the API. This module only wraps the
-heavy calculations: programme DAG evaluation, portfolio roll-ups and comparisons,
-gross-versus-net allocation, model-change repricing, deal analytics, the optimizer
-tail reading, and the bound-book gross loss vector used by ILW pricing.
 
 The worker does not have the API database. Each payload carries the sim-set loss
 files so a zone/peril filter keeps the same pairs, and the same expected loss,
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from typing import Any
@@ -67,6 +69,9 @@ from app.services.portfolio_snapshot import compute_unl_portfolio_events, select
 _log = logging.getLogger(__name__)
 
 CALC_FUNCTION_NAME = "run_calc_job"
+# Off by default. Optimizer tokens alone do not send page reads to Modal.
+MODAL_PAGE_CALC_ENV = "MODAL_PAGE_CALC"
+_PAGE_CALC_ON = frozenset({"1", "true", "yes", "on"})
 
 UnlLoader = Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]]
 
@@ -81,6 +86,18 @@ def _load_modal():
     except ImportError as exc:
         raise _ModalPackageMissing from exc
     return modal
+
+
+def page_calc_uses_modal(env: Mapping[str, str] | None = None) -> bool:
+    """True only when page reads are explicitly offloaded and both tokens are set.
+
+    Does not read or return token values.
+    """
+    source = os.environ if env is None else env
+    flag = (source.get(MODAL_PAGE_CALC_ENV) or "").strip().lower()
+    if flag not in _PAGE_CALC_ON:
+        return False
+    return is_modal_configured(env)
 
 
 def _invoke_modal_calc(payload: dict[str, Any], *, env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -102,7 +119,7 @@ def _dispatch(
     build_payload: Callable[[], dict[str, Any]],
     hydrate: Callable[[dict[str, Any]], Any],
 ) -> Any:
-    if not is_modal_configured(env):
+    if not page_calc_uses_modal(env):
         return run_local()
     try:
         payload = build_payload()
