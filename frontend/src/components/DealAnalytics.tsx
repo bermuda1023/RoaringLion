@@ -12,6 +12,7 @@ type ShareBasis = 'full' | 'line';
 type BookHorizon = 'current' | 'planned';
 type Netting = 'gross' | 'net';
 type TailBasis = 'AEP' | 'OEP';
+type LossStatistic = 'exceedance' | 'tvar';
 
 function slicesFor(pack: EpPack, dimension: EpDimension): PortfolioEpSlice[] {
   if (dimension === 'REGION') return pack.epByRegion;
@@ -20,8 +21,13 @@ function slicesFor(pack: EpPack, dimension: EpDimension): PortfolioEpSlice[] {
   return [];
 }
 
-function metricFor(basis: TailBasis): EpMetricKey {
-  return basis === 'OEP' ? 'oep' : 'aep';
+function metricFor(basis: TailBasis, statistic: LossStatistic): EpMetricKey {
+  if (basis === 'OEP') return statistic === 'tvar' ? 'oepTvar' : 'oep';
+  return statistic === 'tvar' ? 'aepTvar' : 'aep';
+}
+
+function statisticLabel(statistic: LossStatistic): string {
+  return statistic === 'tvar' ? 'TVaR' : 'exceedance';
 }
 
 function accretionWord(coverCount: number, accretive: boolean | null): string {
@@ -260,6 +266,7 @@ export function DealAnalytics({
   const [horizon, setHorizon] = useState<BookHorizon>('current');
   const [netting, setNetting] = useState<Netting>('net');
   const [basis, setBasis] = useState<TailBasis>('AEP');
+  const [statistic, setStatistic] = useState<LossStatistic>('exceedance');
   const [dimension, setDimension] = useState<EpDimension>('TOTAL');
   const [lineDraft, setLineDraft] = useState('');
 
@@ -288,44 +295,37 @@ export function DealAnalytics({
   const shown = useMemo(() => {
     if (!data?.views) return null;
     const active = data.views[view] ?? data.views.ADJUSTED;
-    const otherKey = view === 'ADJUSTED' ? 'UNADJUSTED' : 'ADJUSTED';
-    const other = data.views[otherKey];
     if (!active) return null;
     const programme = share === 'line' ? active.programmeLine : active.programmeFull;
-    const otherProgramme = other ? (share === 'line' ? other.programmeLine : other.programmeFull) : null;
     const node = active.nodes.find((n) => n.nodeId === selectedNodeId);
-    const otherNode = other?.nodes.find((n) => n.nodeId === selectedNodeId);
     const primary = packOf(node, programme, share);
-    const comparison = other
-      ? packOf(otherNode, otherProgramme ?? programme, share).pack
-      : null;
     const book = horizon === 'planned' ? active.planned : active.current;
     const marginal = caseOf(book, netting, share);
-    const viewOrder: RiskView[] = view === 'ADJUSTED' ? ['ADJUSTED', 'UNADJUSTED'] : ['UNADJUSTED', 'ADJUSTED'];
-    const marginalViews: MatchedEpView[] = viewOrder.flatMap((key) => {
-      const analytics = data.views[key];
-      if (!analytics) return [];
-      const horizonBook = horizon === 'planned' ? analytics.planned : analytics.current;
-      return [{
-        label: key === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted',
-        epDeltas: caseOf(horizonBook, netting, share).epDeltas,
-      }];
-    });
-    return { active, primary, comparison, book, marginal, marginalViews };
+    const marginalViews: MatchedEpView[] = [{
+      label: view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted',
+      epDeltas: marginal.epDeltas,
+    }];
+    return { active, primary, book, marginal, marginalViews };
   }, [data, view, share, horizon, netting, selectedNodeId]);
 
+  const lineHint = data?.lineBasis === 'SIGNED'
+    ? 'Bound positions stay at the signed line. This field is for a written deal that is not signed yet.'
+    : 'A written deal that is not signed uses this line on the planned book. Leave it empty to use the written line.';
+
   return (
-    <div className="card" data-testid="deal-analytics">
+    <div className="card deal-analytics" data-testid="deal-analytics">
       <div className="card-title">
         <span>Deal analytics</span>
-        <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
-          {data ? `${data.lineBasisLabel} · solver tail ${data.solverBasis}` : 'Programme EP and marginal impact'}
+        <span className="deal-title-meta">
+          {data
+            ? `${data.lineBasisLabel} · solver tail ${data.solverBasis} · written ${fmtPct(data.writtenLine * 100, 1)} · signed ${fmtPct(data.signedLine * 100, 1)}${data.estimatedSignedLine != null ? ` · est. ${fmtPct(data.estimatedSignedLine * 100, 1)}` : ''}`
+            : 'Programme EP and marginal impact'}
         </span>
       </div>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'flex-end', marginBottom: 12 }}>
-        <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-          Estimated signed line %
+      <div className="deal-toolbar">
+        <label className="deal-line-field" title={lineHint}>
+          Est. signed line %
           <input
             aria-label="Estimated signed line percent"
             data-testid="estimated-signed-line"
@@ -335,8 +335,7 @@ export function DealAnalytics({
             step={0.1}
             value={lineDraft}
             onChange={(e) => setLineDraft(e.target.value)}
-            placeholder="Written until set"
-            style={{ display: 'block', width: 140, marginTop: 4 }}
+            placeholder="Written line"
           />
         </label>
         <button
@@ -348,11 +347,7 @@ export function DealAnalytics({
         >
           {saveLine.isPending ? 'Saving…' : 'Save line'}
         </button>
-        <span style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 520 }}>
-          {data?.lineBasis === 'SIGNED'
-            ? 'Bound positions stay in the current book at the signed line. This field is for a deal that is written and not yet signed.'
-            : 'A written deal that is not signed contributes to the planned book at this line. Leave it empty to use the written line.'}
-        </span>
+        <span className="deal-hint" title={lineHint}>{lineHint}</span>
       </div>
       {saveLine.isError && (
         <div className="error-banner" style={{ marginBottom: 10 }}>
@@ -369,26 +364,36 @@ export function DealAnalytics({
 
       {data && shown && (
         <>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
-            <select aria-label="Uplift view" data-testid="deal-view" value={view} onChange={(e) => setView(e.target.value as RiskView)}>
-              <option value="ADJUSTED">Adjusted (after uplift)</option>
-              <option value="UNADJUSTED">Unadjusted (before uplift)</option>
+          <div className="deal-toolbar">
+            <select aria-label="Uplift view" title="Adjusted is after uplift. Unadjusted is before uplift." data-testid="deal-view" value={view} onChange={(e) => setView(e.target.value as RiskView)}>
+              <option value="ADJUSTED">Adjusted</option>
+              <option value="UNADJUSTED">Unadjusted</option>
             </select>
-            <select aria-label="Share aggregation" data-testid="deal-share" value={share} onChange={(e) => setShare(e.target.value as ShareBasis)}>
-              <option value="full">100% (whole layer)</option>
-              <option value="line">At the line ({data.lineBasisLabel})</option>
+            <select aria-label="Share aggregation" title={`100% is the whole layer. At the line uses the ${data.lineBasisLabel.toLowerCase()}.`} data-testid="deal-share" value={share} onChange={(e) => setShare(e.target.value as ShareBasis)}>
+              <option value="full">100%</option>
+              <option value="line">At the line</option>
             </select>
-            <select aria-label="Portfolio horizon" data-testid="deal-horizon" value={horizon} onChange={(e) => setHorizon(e.target.value as BookHorizon)}>
-              <option value="current">Versus current portfolio</option>
-              <option value="planned">Versus planned portfolio</option>
+            <select aria-label="Portfolio horizon" title="Compare this deal with the current book or the planned book." data-testid="deal-horizon" value={horizon} onChange={(e) => setHorizon(e.target.value as BookHorizon)}>
+              <option value="current">Current book</option>
+              <option value="planned">Planned book</option>
             </select>
-            <select aria-label="Net or gross" data-testid="deal-netting" value={netting} onChange={(e) => setNetting(e.target.value as Netting)}>
-              <option value="net">Net of in-force retro</option>
+            <select aria-label="Net or gross" title="Net subtracts in-force retro. Gross does not." data-testid="deal-netting" value={netting} onChange={(e) => setNetting(e.target.value as Netting)}>
+              <option value="net">Net</option>
               <option value="gross">Gross</option>
             </select>
-            <select aria-label="Tail basis" data-testid="deal-tail-basis" value={basis} onChange={(e) => setBasis(e.target.value as TailBasis)}>
-              <option value="AEP">AEP — full-year total</option>
-              <option value="OEP">OEP — largest event in the year</option>
+            <select aria-label="Tail basis" title="AEP is the full-year total. OEP is the largest event in the year, and it is a view only." data-testid="deal-tail-basis" value={basis} onChange={(e) => setBasis(e.target.value as TailBasis)}>
+              <option value="AEP">AEP</option>
+              <option value="OEP">OEP</option>
+            </select>
+            <select
+              aria-label="Loss statistic"
+              title="Exceedance is the loss at the return period. TVaR is the average beyond it."
+              data-testid="deal-loss-statistic"
+              value={statistic}
+              onChange={(e) => setStatistic(e.target.value as LossStatistic)}
+            >
+              <option value="exceedance">Exceedance</option>
+              <option value="tvar">TVaR</option>
             </select>
             <select aria-label="EP split" data-testid="deal-dimension" value={dimension} onChange={(e) => setDimension(e.target.value as EpDimension)}>
               <option value="TOTAL">Programme</option>
@@ -397,11 +402,11 @@ export function DealAnalytics({
               <option value="REGION_PERIL">Peril by region</option>
             </select>
           </div>
-          <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 0 }} data-testid="deal-solver-note">
+          <p className="deal-note" data-testid="deal-solver-note">
             {data.solverNote} {shown.primary.note}
           </p>
 
-          <div className="grid-kpi" style={{ marginBottom: 12 }}>
+          <div className="grid-kpi">
             <div className="kpi">
               <div className="kpi-label">Expected profit</div>
               <div className="kpi-val">{fmtMoneyM(shown.primary.pack.expectedProfit, 2)}</div>
@@ -438,39 +443,45 @@ export function DealAnalytics({
             </div>
           </div>
 
-          <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>{shown.primary.label} exceedance</div>
-          <PortfolioEpChart
-            epCurve={shown.primary.pack.epCurve}
-            comparisonEpCurve={shown.comparison?.epCurve}
-            slices={slicesFor(shown.primary.pack, dimension)}
-            dimension={dimension}
-            metric={metricFor(basis)}
-            primaryLabel={view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
-            comparisonLabel={view === 'ADJUSTED' ? 'Unadjusted' : 'Adjusted'}
-            currency={data.currency}
-            pairMeasures
-          />
-
-          <div style={{ fontWeight: 600, fontSize: 12, margin: '14px 0 6px' }} data-testid="deal-marginal">
-            {horizon === 'current' ? 'Current' : 'Planned'} book, with this deal and without it
-            {' · '}
-            {netting === 'net' ? 'net' : 'gross'}
-            {' · '}
-            {share === 'full' ? '100%' : 'at the line'}
-            {' · '}
-            adjusted and unadjusted, AEP and OEP
+          <div className="deal-charts">
+            <section>
+              <div className="deal-chart-title">
+                {shown.primary.label} {basis} {statisticLabel(statistic)}
+              </div>
+              <PortfolioEpChart
+                epCurve={shown.primary.pack.epCurve}
+                slices={slicesFor(shown.primary.pack, dimension)}
+                dimension={dimension}
+                metric={metricFor(basis, statistic)}
+                primaryLabel={view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
+                currency={data.currency}
+                pairMeasures
+                compact
+              />
+            </section>
+            <section>
+              <div className="deal-chart-title" data-testid="deal-marginal">
+                With and without
+                {' · '}
+                {view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
+                {' · '}
+                {basis} {statisticLabel(statistic)}
+              </div>
+              <div data-testid="deal-marginal-chart">
+                <PortfolioCompareEpChart
+                  epDeltas={shown.marginal.epDeltas}
+                  labelA="With deal"
+                  labelB="Without deal"
+                  curveMode="matched"
+                  views={shown.marginalViews}
+                  metric={metricFor(basis, statistic)}
+                  currency={data.currency}
+                  compact
+                />
+              </div>
+            </section>
           </div>
-          <div data-testid="deal-marginal-chart">
-            <PortfolioCompareEpChart
-              epDeltas={shown.marginal.epDeltas}
-              labelA="With deal"
-              labelB="Without deal"
-              curveMode="matched"
-              views={shown.marginalViews}
-              currency={data.currency}
-            />
-          </div>
-          <div className="table-wrap" style={{ marginTop: 8 }}>
+          <div className="table-wrap">
             <table className="dense-table" data-testid="deal-marginal-table">
               <thead>
                 <tr>
@@ -511,16 +522,12 @@ export function DealAnalytics({
             lineBasisLabel={data.lineBasisLabel}
           />
           {data.limitations.length > 0 && (
-            <ul style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 0 }}>
+            <ul className="deal-limits">
               {data.limitations.map((line) => (
                 <li key={line}>{line}</li>
               ))}
             </ul>
           )}
-          <p style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Written {fmtPct(data.writtenLine * 100, 1)} · signed {fmtPct(data.signedLine * 100, 1)}
-            {data.estimatedSignedLine != null ? ` · estimated signed ${fmtPct(data.estimatedSignedLine * 100, 1)}` : ''}
-          </p>
         </>
       )}
     </div>

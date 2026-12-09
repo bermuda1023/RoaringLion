@@ -104,13 +104,21 @@ function viewRole(label: string, index: number): 'primary' | 'comparison' {
   return index === 0 ? 'primary' : 'comparison';
 }
 
-function legendGridTop(names: string[], width: number, showEveryName: boolean): number {
-  if (!showEveryName) return width < 520 ? 64 : 36;
+function measureFor(metric: EpMetricKey): (typeof MATCHED_MEASURES)[number] {
+  return MATCHED_MEASURES.find((item) => item.field === metric) ?? MATCHED_MEASURES[0];
+}
+
+function publishSeries(el: HTMLDivElement, series: echarts.SeriesOption[]) {
+  el.dataset.series = series.map((item) => String(item.name ?? '')).join('|');
+}
+
+function legendGridTop(names: string[], width: number, showEveryName: boolean, compact = false): number {
+  if (!showEveryName && !compact) return width < 520 ? 64 : 36;
   const longest = names.reduce((max, name) => Math.max(max, name.length), 8);
-  const itemWidth = longest * 6.6 + 44;
+  const itemWidth = longest * (compact ? 6.1 : 6.6) + (compact ? 32 : 44);
   const perRow = Math.max(1, Math.floor(Math.max(width - 8, itemWidth) / itemWidth));
   const rows = Math.ceil(Math.max(names.length, 1) / perRow);
-  return 14 + rows * 22;
+  return (compact ? 6 : 14) + rows * (compact ? 16 : 22);
 }
 
 const SPLIT_PALETTE = [chartTheme.brass, chartTheme.blue, chartTheme.positive, chartTheme.negative, chartTheme.violet, chartTheme.teal, chartTheme.cyan, chartTheme.slate];
@@ -126,6 +134,7 @@ export function PortfolioEpChart({
   comparisonLabel = 'Without Hedges',
   currency = 'USD',
   pairMeasures = false,
+  compact = false,
 }: {
   epCurve: PortfolioEpPoint[];
   comparisonEpCurve?: PortfolioEpPoint[] | null;
@@ -136,52 +145,38 @@ export function PortfolioEpChart({
   primaryLabel?: string;
   comparisonLabel?: string;
   currency?: string;
-  /** Draw exceedance and TVaR for the same bases: AEP and OEP, and the comparison view when one is passed. */
+  /** Programme total: draw only `metric`, in the color for that view. The page dropdowns choose the view and the basis. */
   pairMeasures?: boolean;
+  /** Tighter axis margins for a short chart. Does not change which series are drawn. */
+  compact?: boolean;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!ref.current) return;
     const chart = echarts.init(ref.current);
-    const isNarrow = ref.current.clientWidth < 520;
+    const isNarrow = ref.current.clientWidth < (compact ? 420 : 520);
 
     const series: echarts.SeriesOption[] = [];
     const matchedTotal = pairMeasures && dimension === 'TOTAL';
     const axisReturnPeriods = matchedTotal
-      ? sharedReturnPeriods([epCurve, comparisonEpCurve ?? []])
+      ? sharedReturnPeriods([epCurve])
       : epCurve.map((p) => p.returnPeriod);
     const rps = axisReturnPeriods.map((rp) => `1-in-${Math.round(rp)}`);
 
     if (matchedTotal) {
+      const measure = measureFor(metric);
       const primaryRole = viewRole(primaryLabel, 0);
-      const comparisonRole = viewRole(comparisonLabel, 1);
-      for (const measure of MATCHED_MEASURES) {
-        series.push(
-          lossLine(
-            `${primaryLabel} ${measure.label}`,
-            axisReturnPeriods.map((rp) => pointAt(epCurve, rp)?.[measure.field] ?? null),
-            MEASURE_COLOR[primaryRole][measure.field],
-            measure.symbol,
-            measure.tvar ? 'dotted' : 'solid',
-            measure.tvar ? 2 : measure.field === 'oep' ? 2.2 : 2.5,
-          ),
-        );
-      }
-      if (comparisonEpCurve && comparisonEpCurve.length > 0) {
-        for (const measure of MATCHED_MEASURES) {
-          series.push(
-            lossLine(
-              `${comparisonLabel} ${measure.label}`,
-              axisReturnPeriods.map((rp) => pointAt(comparisonEpCurve, rp)?.[measure.field] ?? null),
-              MEASURE_COLOR[comparisonRole][measure.field],
-              'none',
-              'dashed',
-              1.8,
-            ),
-          );
-        }
-      }
+      series.push(
+        lossLine(
+          `${primaryLabel} ${measure.label}`,
+          axisReturnPeriods.map((rp) => pointAt(epCurve, rp)?.[measure.field] ?? null),
+          MEASURE_COLOR[primaryRole][measure.field],
+          measure.symbol,
+          measure.tvar ? 'dotted' : 'solid',
+          measure.tvar ? 2 : measure.field === 'oep' ? 2.2 : 2.5,
+        ),
+      );
     } else if (dimension === 'TOTAL') {
       series.push(
         {
@@ -283,11 +278,12 @@ export function PortfolioEpChart({
       backgroundColor: 'transparent',
       legend: {
         type: matchedTotal ? 'plain' : 'scroll',
+        selectedMode: matchedTotal ? false : true,
         top: 0,
         left: 0,
         right: 8,
-        itemGap: 10,
-        textStyle: { color: chartTheme.text, fontSize: 12 },
+        itemGap: compact ? 8 : 10,
+        textStyle: { color: chartTheme.text, fontSize: compact ? 11 : 12 },
       },
       tooltip: {
         trigger: 'axis',
@@ -298,37 +294,46 @@ export function PortfolioEpChart({
         formatter: (params: unknown) => formatAxisTooltip(params, currency),
       },
       grid: {
-        left: isNarrow ? 58 : 72,
-        right: 16,
-        top: legendGridTop(series.map((item) => String(item.name ?? '')), ref.current.clientWidth, matchedTotal),
-        bottom: 42,
+        left: compact ? 46 : isNarrow ? 58 : 72,
+        right: compact ? 8 : 16,
+        top: legendGridTop(series.map((item) => String(item.name ?? '')), ref.current.clientWidth, matchedTotal, compact),
+        bottom: compact ? 26 : 42,
       },
       xAxis: {
         type: 'category',
         data: rps,
         name: 'Return Period',
         nameLocation: 'middle',
-        nameGap: 26,
-        axisLabel: { color: chartTheme.text, fontSize: 11 },
+        nameGap: compact ? 16 : 26,
+        axisLabel: { color: chartTheme.text, fontSize: compact ? 10 : 11 },
         axisLine: { lineStyle: { color: chartTheme.axis } },
       },
       yAxis: {
         type: 'value',
-        name: dimension === 'TOTAL' || selectedSliceKey ? `Loss (${currency} M)` : `${METRIC_LABELS[metric]} (${currency} M)`,
+        name: compact
+          ? ''
+          : dimension === 'TOTAL' || selectedSliceKey
+            ? `Loss (${currency} M)`
+            : `${METRIC_LABELS[metric]} (${currency} M)`,
         nameLocation: 'middle',
-        nameGap: isNarrow ? 38 : 50,
-        nameTextStyle: { color: chartTheme.text, fontSize: 12 },
-        axisLabel: { color: chartTheme.text, formatter: currencyAxisLabel(currency) },
+        nameGap: compact ? 8 : isNarrow ? 38 : 50,
+        nameTextStyle: { color: chartTheme.text, fontSize: compact ? 11 : 12 },
+        axisLabel: { color: chartTheme.text, fontSize: compact ? 10 : 12, formatter: currencyAxisLabel(currency) },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },
       series,
     });
+    publishSeries(ref.current, series);
 
     const names = series.map((item) => String(item.name ?? ''));
     const onResize = () => {
       const width = ref.current?.clientWidth ?? 0;
       chart.setOption({
-        grid: { left: width < 520 ? 58 : 72, top: legendGridTop(names, width, matchedTotal) },
+        grid: {
+          left: compact ? 46 : width < 520 ? 58 : 72,
+          top: legendGridTop(names, width, matchedTotal, compact),
+          bottom: compact ? 26 : 42,
+        },
       });
       chart.resize();
     };
@@ -340,12 +345,12 @@ export function PortfolioEpChart({
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [epCurve, comparisonEpCurve, slices, dimension, metric, selectedSliceKey, primaryLabel, comparisonLabel, currency, pairMeasures]);
+  }, [epCurve, comparisonEpCurve, slices, dimension, metric, selectedSliceKey, primaryLabel, comparisonLabel, currency, pairMeasures, compact]);
 
   return (
     <div
       ref={ref}
-      className={pairMeasures && dimension === 'TOTAL' ? 'chart-box chart-box-matched' : 'chart-box'}
+      className="chart-box"
       data-testid="portfolio-ep-chart"
     />
   );
@@ -375,33 +380,33 @@ function matchedCompareSeries(
   labelB: string,
   views: MatchedEpView[],
   axis: number[],
+  metric: EpMetricKey,
 ): echarts.SeriesOption[] {
+  const measure = measureFor(metric);
   const series: echarts.SeriesOption[] = [];
   views.forEach((view, index) => {
     const role = viewRole(view.label, index);
     const viewName = view.label ? `${view.label} ` : '';
-    for (const measure of MATCHED_MEASURES) {
-      const sides = DELTA_SIDE[measure.field];
-      const color = MEASURE_COLOR[role][measure.field];
-      series.push(
-        lossLine(
-          `${labelA} · ${viewName}${measure.label}`,
-          axis.map((rp) => deltaValue(pointAt(view.epDeltas, rp), sides.withDeal)),
-          color,
-          measure.symbol,
-          measure.tvar ? 'dotted' : 'solid',
-          measure.tvar ? 2 : 2.4,
-        ),
-        lossLine(
-          `${labelB} · ${viewName}${measure.label}`,
-          axis.map((rp) => deltaValue(pointAt(view.epDeltas, rp), sides.withoutDeal)),
-          color,
-          'none',
-          'dashed',
-          1.8,
-        ),
-      );
-    }
+    const sides = DELTA_SIDE[measure.field];
+    const color = MEASURE_COLOR[role][measure.field];
+    series.push(
+      lossLine(
+        `${labelA} · ${viewName}${measure.label}`,
+        axis.map((rp) => deltaValue(pointAt(view.epDeltas, rp), sides.withDeal)),
+        color,
+        measure.symbol,
+        measure.tvar ? 'dotted' : 'solid',
+        measure.tvar ? 2 : 2.4,
+      ),
+      lossLine(
+        `${labelB} · ${viewName}${measure.label}`,
+        axis.map((rp) => deltaValue(pointAt(view.epDeltas, rp), sides.withoutDeal)),
+        color,
+        'none',
+        'dashed',
+        1.8,
+      ),
+    );
   });
   return series;
 }
@@ -412,22 +417,28 @@ export function PortfolioCompareEpChart({
   labelB,
   curveMode = 'oep_aep',
   views,
+  metric = 'aep',
   currency = 'USD',
+  compact = false,
 }: {
   epDeltas: EpDeltaPoint[];
   labelA: string;
   labelB: string;
   curveMode?: CompareCurveMode;
-  /** With and without, for each matched measure, on every view passed. */
+  /** With and without for each view. Matched mode draws only `metric`. */
   views?: MatchedEpView[] | null;
+  /** Matched mode draws this measure for with and without. Other modes ignore it. Defaults to AEP. */
+  metric?: EpMetricKey;
   currency?: string;
+  /** Tighter axis margins for a short chart. Does not change which series are drawn. */
+  compact?: boolean;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!ref.current) return;
     const chart = echarts.init(ref.current);
-    const isNarrow = ref.current.clientWidth < 520;
+    const isNarrow = ref.current.clientWidth < (compact ? 420 : 520);
     const matchedViews =
       curveMode === 'matched' ? (views && views.length > 0 ? views : [{ label: '', epDeltas }]) : null;
     const axisReturnPeriods = matchedViews
@@ -437,7 +448,7 @@ export function PortfolioCompareEpChart({
 
     const series: echarts.SeriesOption[] = [];
     if (matchedViews) {
-      series.push(...matchedCompareSeries(labelA, labelB, matchedViews, axisReturnPeriods));
+      series.push(...matchedCompareSeries(labelA, labelB, matchedViews, axisReturnPeriods, metric));
     } else if (curveMode === 'oep_aep') {
       series.push(
         {
@@ -561,11 +572,12 @@ export function PortfolioCompareEpChart({
       backgroundColor: 'transparent',
       legend: {
         type: matchedViews ? 'plain' : 'scroll',
+        selectedMode: matchedViews ? false : true,
         top: 0,
         left: 0,
         right: 8,
-        itemGap: 10,
-        textStyle: { color: chartTheme.text, fontSize: 12 },
+        itemGap: compact ? 8 : 10,
+        textStyle: { color: chartTheme.text, fontSize: compact ? 11 : 12 },
       },
       tooltip: {
         trigger: 'axis',
@@ -576,37 +588,42 @@ export function PortfolioCompareEpChart({
         formatter: (params: unknown) => formatAxisTooltip(params, currency),
       },
       grid: {
-        left: isNarrow ? 58 : 72,
-        right: 16,
-        top: legendGridTop(series.map((item) => String(item.name ?? '')), ref.current.clientWidth, Boolean(matchedViews)),
-        bottom: 42,
+        left: compact ? 46 : isNarrow ? 58 : 72,
+        right: compact ? 8 : 16,
+        top: legendGridTop(series.map((item) => String(item.name ?? '')), ref.current.clientWidth, Boolean(matchedViews), compact),
+        bottom: compact ? 26 : 42,
       },
       xAxis: {
         type: 'category',
         data: rps,
         name: 'Return Period',
         nameLocation: 'middle',
-        nameGap: 26,
-        axisLabel: { color: chartTheme.text, fontSize: 11 },
+        nameGap: compact ? 16 : 26,
+        axisLabel: { color: chartTheme.text, fontSize: compact ? 10 : 11 },
         axisLine: { lineStyle: { color: chartTheme.axis } },
       },
       yAxis: {
         type: 'value',
-        name: `Loss (${currency} M)`,
+        name: compact ? '' : `Loss (${currency} M)`,
         nameLocation: 'middle',
-        nameGap: isNarrow ? 38 : 50,
-        nameTextStyle: { color: chartTheme.text, fontSize: 12 },
-        axisLabel: { color: chartTheme.text, formatter: currencyAxisLabel(currency) },
+        nameGap: compact ? 8 : isNarrow ? 38 : 50,
+        nameTextStyle: { color: chartTheme.text, fontSize: compact ? 11 : 12 },
+        axisLabel: { color: chartTheme.text, fontSize: compact ? 10 : 12, formatter: currencyAxisLabel(currency) },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },
       series,
     });
+    publishSeries(ref.current, series);
 
     const names = series.map((item) => String(item.name ?? ''));
     const onResize = () => {
       const width = ref.current?.clientWidth ?? 0;
       chart.setOption({
-        grid: { left: width < 520 ? 58 : 72, top: legendGridTop(names, width, Boolean(matchedViews)) },
+        grid: {
+          left: compact ? 46 : width < 520 ? 58 : 72,
+          top: legendGridTop(names, width, Boolean(matchedViews), compact),
+          bottom: compact ? 26 : 42,
+        },
       });
       chart.resize();
     };
@@ -618,12 +635,12 @@ export function PortfolioCompareEpChart({
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [epDeltas, labelA, labelB, curveMode, views, currency]);
+  }, [epDeltas, labelA, labelB, curveMode, views, metric, currency, compact]);
 
   return (
     <div
       ref={ref}
-      className={curveMode === 'matched' ? 'chart-box chart-box-matched' : 'chart-box'}
+      className="chart-box"
       data-testid="portfolio-compare-ep-chart"
     />
   );
