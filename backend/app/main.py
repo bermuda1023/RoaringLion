@@ -14,15 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.db.database import init_engine
-from app.engine.deal_analytics import build_deal_analytics, tail_basis_view
 from app.engine.ilw import evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
-from app.engine.pricing_link import extract_rollup_layers
 from app.engine.slice_runner import (
     evaluate_deterministic_run,
-    evaluate_portfolio_comparison,
-    evaluate_portfolio_hedge_comparison,
-    evaluate_portfolio_rollup,
-    evaluate_programme_dag,
     validate_dag_acyclic,
 )
 from app.models.deal_analytics import DealAnalyticsResponse, TailBasisView, TailViewRequest
@@ -66,6 +60,15 @@ from app.services.contracts import (
     enrich_layers_with_loss_ratio,
 )
 from app.services.graph_templates import GraphTemplate, build_graph_templates
+from app.services.calc_dispatch import (
+    dispatch_bound_gross_loss,
+    dispatch_deal_analytics,
+    dispatch_portfolio_comparison,
+    dispatch_portfolio_hedge_comparison,
+    dispatch_portfolio_rollup,
+    dispatch_programme_dag,
+    dispatch_tail_basis,
+)
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
 from app.services.portfolio_snapshot import (
@@ -137,6 +140,12 @@ def _sync_memory_aliases() -> None:
         PROGRAMMES[c.programme_id] = contract_to_programme_deal(c)
 
 
+def _book_snapshot() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
+    """Every saved programme, for a UNL snapshot rebuilt on the worker. No location rows."""
+    deals = [contract_to_programme_deal(c) for c in CONTRACT_STORE.list_contracts()]
+    return deals, {deal.programme_id: deal for deal in deals}
+
+
 def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
     all_contracts = CONTRACT_STORE.list_contracts()
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
@@ -146,23 +155,7 @@ def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
         if c.status == ProgrammeStatus.BOUND and c.direction == ContractDirection.ASSUMED and c.structure != StructureType.ILW
     ]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
-    ann_by_prog: dict[str, dict[str, np.ndarray]] = {}
-    rip_by_prog: dict[str, dict[str, np.ndarray]] = {}
-    for prog in bound:
-        _, vecs = evaluate_programme_dag(
-            prog,
-            yelt,
-            LineageRegistry(persist=False),
-            views=[view],
-            compute_metrics=False,
-            need_events=False,
-        )
-        ann_by_prog[prog.programme_id] = vecs["annual"][view.value]
-        rip_by_prog[prog.programme_id] = vecs["rip"][view.value]
-    total = np.zeros(yelt.num_trials, dtype=np.float64)
-    for entry in extract_rollup_layers(bound, ann_by_prog, rip_by_prog, all_programmes=all_deals):
-        total += entry.loss_vec
-    return total
+    return dispatch_bound_gross_loss(bound=bound, yelt=yelt, view=view, all_deals=all_deals)
 
 
 @app.get("/api/health")
@@ -417,13 +410,16 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
     try:
-        return build_deal_analytics(
+        return dispatch_deal_analytics(
             subject=all_deals[programme_id],
             book=list(all_deals.values()),
             yelt=yelt,
             industry_yelt=ind_yelt,
             all_programmes=all_deals,
             portfolio_unl_resolver=_make_portfolio_unl_resolver(exclude_programme_id=programme_id),
+            unl_snapshot_loader=_book_snapshot,
+            unl_yelt=yelt,
+            exclude_programme_id=programme_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -442,7 +438,7 @@ def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
     try:
-        return tail_basis_view(
+        return dispatch_tail_basis(
             programmes=all_deals,
             yelt=yelt,
             industry_yelt=ind_yelt,
@@ -450,6 +446,8 @@ def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
             shares=shares,
             include_in_force_hedges=req.include_in_force_hedges,
             view=view,
+            unl_snapshot_loader=_book_snapshot,
+            unl_yelt=yelt,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -482,7 +480,13 @@ def _make_portfolio_unl_resolver(*, exclude_programme_id: str | None = None):
     return _resolve
 
 
-def _evaluate_contract(c: ContractFull, lineage: LineageRegistry, views: list[ViewOfRisk] | None = None):
+def _evaluate_contract(
+    c: ContractFull,
+    lineage: LineageRegistry,
+    views: list[ViewOfRisk] | None = None,
+    *,
+    event_node_ids: list[str] | None = None,
+):
     prog = contract_to_programme_deal(c)
     yelt = SIM_STORE.get_yelt(prog.sim_set_id)
     ind_sim_id = _ind_yelt.sim_set_id
@@ -501,7 +505,7 @@ def _evaluate_contract(c: ContractFull, lineage: LineageRegistry, views: list[Vi
     links = resolve_pricing_links(prog.graph, c, CONTRACT_STORE.get_contract)
     unl_resolver = _make_portfolio_unl_resolver(exclude_programme_id=c.programme_id)
     try:
-        resp, vecs = evaluate_programme_dag(
+        resp, vecs = dispatch_programme_dag(
             prog,
             yelt,
             lineage,
@@ -509,6 +513,11 @@ def _evaluate_contract(c: ContractFull, lineage: LineageRegistry, views: list[Vi
             industry_yelt=ind_yelt,
             pricing_links=links,
             portfolio_unl_resolver=unl_resolver,
+            unl_snapshot_loader=_book_snapshot,
+            unl_yelt=SIM_STORE.get_yelt(_base_yelt.sim_set_id),
+            exclude_programme_id=c.programme_id,
+            return_vectors=event_node_ids is not None,
+            event_node_ids=event_node_ids,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -522,7 +531,12 @@ def _node_yelt(programme_id: str, node_id: str, view: ViewOfRisk, *, sim_set_id:
     node = next((n for n in c.graph.nodes if n.node_id == node_id), None)
     if node is None:
         raise HTTPException(status_code=404, detail="Node not found on the saved graph; save the graph first")
-    _, vecs, yelt = _evaluate_contract(c, LineageRegistry(persist=False), views=[view])
+    _, vecs, yelt = _evaluate_contract(
+        c,
+        LineageRegistry(persist=False),
+        views=[view],
+        event_node_ids=[node_id],
+    )
     table = node_yelt_table(
         yelt,
         vecs["events"][view.value][node_id],
@@ -702,7 +716,7 @@ def get_portfolio_rollup(
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
     try:
-        return evaluate_portfolio_rollup(
+        return dispatch_portfolio_rollup(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=bound,
@@ -714,6 +728,8 @@ def get_portfolio_rollup(
             industry_yelt=ind_yelt,
             portfolio_unl_resolver=_make_portfolio_unl_resolver(),
             include_hedges=include_hedges,
+            unl_snapshot_loader=_book_snapshot,
+            unl_yelt=yelt,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -730,7 +746,7 @@ def get_portfolio_comparison(
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
     try:
-        return evaluate_portfolio_hedge_comparison(
+        return dispatch_portfolio_hedge_comparison(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=bound,
@@ -741,6 +757,8 @@ def get_portfolio_comparison(
             all_programmes=all_deals,
             industry_yelt=ind_yelt,
             portfolio_unl_resolver=_make_portfolio_unl_resolver(),
+            unl_snapshot_loader=_book_snapshot,
+            unl_yelt=yelt,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -785,7 +803,7 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
     try:
-        return evaluate_portfolio_rollup(
+        return dispatch_portfolio_rollup(
             portfolio_id="slice-rollup",
             portfolio_name=req.portfolio_name,
             programmes=[contract_to_programme_deal(c) for c in selected],
@@ -797,6 +815,8 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
             industry_yelt=ind_yelt,
             portfolio_unl_resolver=_make_portfolio_unl_resolver(),
             include_hedges=req.include_hedges,
+            unl_snapshot_loader=_book_snapshot,
+            unl_yelt=yelt,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1032,7 +1052,7 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
     try:
-        return evaluate_portfolio_comparison(
+        return dispatch_portfolio_comparison(
             label_a=req.portfolio_a.label,
             programmes_a=progs_a,
             view_a=req.portfolio_a.view,
@@ -1048,6 +1068,8 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
             all_programmes=all_deals,
             industry_yelt=ind_yelt,
             portfolio_unl_resolver=_make_portfolio_unl_resolver(),
+            unl_snapshot_loader=_book_snapshot,
+            unl_yelt=yelt,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

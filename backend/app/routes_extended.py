@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.adapters.cat_models import CatModelOrchestrator, ModelRunJob, ModelRunRequest
 from app.adapters.exposure_eclipse import BoundDealSyncEvent, ExposureEclipseClient, ExposureProgrammeRef
-from app.engine.allocation import RetroAllocationRequest, RetroAllocationResponse, compute_gross_net_retro_allocation
+from app.engine.allocation import RetroAllocationRequest, RetroAllocationResponse
 from app.engine.backtest_scenario import (
     BacktestMatrixRequest,
     BacktestMatrixResponse,
@@ -69,12 +69,16 @@ from app.engine.pricing_periods_fx import (
     SeasonalEarningResponse,
     TechnicalPricingRequest,
     TechnicalPricingResponse,
-    compare_model_versions,
     compute_seasonal_earning,
     compute_technical_pricing,
     convert_currency,
 )
-from app.engine.slice_runner import evaluate_portfolio_rollup, evaluate_programme_dag
+from app.services.calc_dispatch import (
+    dispatch_gross_net_allocation,
+    dispatch_model_change,
+    dispatch_portfolio_rollup,
+    dispatch_programme_dag,
+)
 from app.engine.synthetic import SyntheticLossRequest, generate_synthetic_freq_sev
 from app.models.common import CamelModel
 from app.models.domain import DeterministicRunResponse, ProgrammeDeal
@@ -242,6 +246,10 @@ def create_extended_router(
             contract_to_programme_deal(c)
             for c in contract_store.list_contracts(status=ProgrammeStatus.BOUND)
         ]
+
+    def _load_book_deals():
+        deals = [contract_to_programme_deal(c) for c in contract_store.list_contracts()]
+        return deals, {deal.programme_id: deal for deal in deals}
 
     def _make_unl_resolver(*, exclude_programme_id: str | None = None):
         cache: dict[tuple[str, str], tuple] = {}
@@ -634,7 +642,13 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Programme not found")
         prog = contract_to_programme_deal(c)
         yelt = sim_store.get_yelt(prog.sim_set_id)
-        dag_res, _ = evaluate_programme_dag(prog, yelt, LineageRegistry(persist=False), views=[ViewOfRisk.ADJUSTED])
+        dag_res, _ = dispatch_programme_dag(
+            prog,
+            yelt,
+            LineageRegistry(persist=False),
+            views=[ViewOfRisk.ADJUSTED],
+            return_vectors=False,
+        )
         mod_el = sum(
             m.el for m in dag_res.views["ADJUSTED"]
             if m.node_type.value in ("OCC_XL", "AGG_XL", "QUOTA_SHARE", "AGG_QUOTA_SHARE", "SURPLUS_SHARE", "CASCADING_TOWER")
@@ -719,7 +733,7 @@ def create_extended_router(
     @router.post("/api/allocation/gross-net", response_model=RetroAllocationResponse)
     def run_gross_net_allocation(req: RetroAllocationRequest) -> RetroAllocationResponse:
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        return compute_gross_net_retro_allocation(
+        return dispatch_gross_net_allocation(
             req=req,
             programmes=_bound_deals(),
             yelt=sim_store.get_yelt(base_sim_id),
@@ -844,6 +858,7 @@ def create_extended_router(
                 base_sim_id=base_sim_id,
                 ind_sim_id=ind_sim_id,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                unl_snapshot_loader=_load_optimizer_unl_deals,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1317,7 +1332,7 @@ def create_extended_router(
             new_yelt = sim_store.get_yelt(payload.newSimSetId)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return compare_model_versions(
+        return dispatch_model_change(
             contract_to_programme_deal(c),
             old_yelt,
             new_yelt,
@@ -1391,11 +1406,12 @@ def create_extended_router(
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> PlainTextResponse:
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        rollup = evaluate_portfolio_rollup(
+        yelt = sim_store.get_yelt(base_sim_id)
+        rollup = dispatch_portfolio_rollup(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=_bound_all_deals(),
-            yelt=sim_store.get_yelt(base_sim_id),
+            yelt=yelt,
             view=view,
             total_capital=total_capital,
             lineage=lineage,
@@ -1403,6 +1419,8 @@ def create_extended_router(
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             portfolio_unl_resolver=_make_unl_resolver(),
             include_hedges=include_hedges,
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=yelt,
         )
         csv_body = build_portfolio_csv(rollup)
         return PlainTextResponse(
@@ -1418,11 +1436,12 @@ def create_extended_router(
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> HTMLResponse:
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        rollup = evaluate_portfolio_rollup(
+        yelt = sim_store.get_yelt(base_sim_id)
+        rollup = dispatch_portfolio_rollup(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=_bound_all_deals(),
-            yelt=sim_store.get_yelt(base_sim_id),
+            yelt=yelt,
             view=view,
             total_capital=total_capital,
             lineage=lineage,
@@ -1430,6 +1449,8 @@ def create_extended_router(
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             portfolio_unl_resolver=_make_unl_resolver(),
             include_hedges=include_hedges,
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=yelt,
         )
         return HTMLResponse(content=build_portfolio_tearsheet_html(rollup))
 
@@ -1440,13 +1461,17 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Programme not found")
         prog = contract_to_programme_deal(c)
         links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
-        dag_eval, _ = evaluate_programme_dag(
+        dag_eval, _ = dispatch_programme_dag(
             prog,
             sim_store.get_yelt(prog.sim_set_id),
             lineage,
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             pricing_links=links,
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=sim_store.get_yelt(base_sim_id),
+            exclude_programme_id=c.programme_id,
+            return_vectors=False,
         )
         return HTMLResponse(content=build_programme_tearsheet_html(prog, dag_eval))
 
@@ -1479,13 +1504,17 @@ def create_extended_router(
         prog = contract_to_programme_deal(c)
         yelt = sim_store.get_yelt(prog.sim_set_id)
         pricing_links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
-        dag_eval, current_vectors = evaluate_programme_dag(
+        dag_eval, current_vectors = dispatch_programme_dag(
             prog,
             yelt,
             LineageRegistry(persist=False),
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             pricing_links=pricing_links,
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=sim_store.get_yelt(base_sim_id),
+            exclude_programme_id=c.programme_id,
+            return_vectors=False,
         )
         del current_vectors
         del yelt
@@ -1544,7 +1573,7 @@ def create_extended_router(
             prior_prog = contract_to_programme_deal(prior_c)
             prior_yelt = sim_store.get_yelt(prior_prog.sim_set_id)
             prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
-            prior_eval, prior_vectors = evaluate_programme_dag(
+            prior_eval, prior_vectors = dispatch_programme_dag(
                 prior_prog,
                 prior_yelt,
                 LineageRegistry(persist=False),
@@ -1552,6 +1581,10 @@ def create_extended_router(
                 pricing_links=prior_links,
                 portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=prior_c.programme_id),
                 need_events=False,
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=sim_store.get_yelt(base_sim_id),
+                exclude_programme_id=prior_c.programme_id,
+                return_vectors=False,
             )
             prior_views = prior_eval.views
             prior_layers = contract_layers(prior_c, all_contracts=all_contracts)
