@@ -16,8 +16,8 @@ from typing import Any
 import httpx
 from pydantic import Field
 
-from app.db.models import IntakeDraftRecord, UwMemoRecord
-from app.db.session import session_scope
+from app.db.database import get_session
+from app.db.models import SubmissionDraftRecord, UwMemoRecord
 from app.models.common import CamelModel
 
 
@@ -45,7 +45,7 @@ class UwMemoSaveRequest(CamelModel):
 
 
 def load_uw_memo(programme_id: str) -> UwMemoResponse:
-    with session_scope() as session:
+    with get_session() as session:
         row = session.get(UwMemoRecord, programme_id)
         if row is None:
             return UwMemoResponse(programme_id=programme_id)
@@ -76,7 +76,7 @@ def save_uw_memo(
     updated_by: str = "Underwriter",
 ) -> UwMemoResponse:
     now = datetime.now(timezone.utc)
-    with session_scope() as session:
+    with get_session() as session:
         row = session.get(UwMemoRecord, programme_id)
         if row is None:
             row = UwMemoRecord(programme_id=programme_id)
@@ -87,7 +87,7 @@ def save_uw_memo(
             row.sources_json = json.dumps(sources_used)
         row.updated_by = updated_by
         row.updated_at = now
-        session.flush()
+        session.commit()
         srcs = json.loads(row.sources_json or "[]")
         return UwMemoResponse(
             programme_id=programme_id,
@@ -102,17 +102,20 @@ def save_uw_memo(
 def _gather_submission_excerpts(programme_id: str) -> list[str]:
     excerpts: list[str] = []
     try:
-        with session_scope() as session:
+        with get_session() as session:
             rows = (
-                session.query(IntakeDraftRecord)
-                .filter(IntakeDraftRecord.programme_id == programme_id)
-                .order_by(IntakeDraftRecord.created_at.desc())
+                session.query(SubmissionDraftRecord)
+                .filter(
+                    (SubmissionDraftRecord.target_programme_id == programme_id)
+                    | (SubmissionDraftRecord.confirmed_programme_id == programme_id)
+                )
+                .order_by(SubmissionDraftRecord.created_at.desc())
                 .limit(5)
                 .all()
             )
             for r in rows:
-                txt = (r.raw_text or "").strip()
-                if txt:
+                txt = (r.extracted_json or "").strip()
+                if txt and txt != "{}":
                     excerpts.append(f"[{r.source_filename or r.draft_id}]: {txt[:1200]}")
     except Exception:
         pass

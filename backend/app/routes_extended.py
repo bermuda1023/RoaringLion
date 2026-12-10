@@ -110,7 +110,7 @@ from app.services.calc_dispatch import (
 )
 from app.engine.synthetic import SyntheticLossRequest, generate_synthetic_freq_sev
 from app.models.common import CamelModel
-from app.models.domain import DeterministicRunResponse, ProgrammeDeal
+from app.models.domain import BreadcrumbStep, DeterministicRunResponse, ProgrammeDeal, UpliftRule
 from app.db.database import get_session
 from app.models.enums import (
     ContractDirection,

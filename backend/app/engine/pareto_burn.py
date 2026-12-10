@@ -14,8 +14,8 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import Field
 
+from app.db.database import get_session
 from app.db.models import LayerElBlendRecord, LayerPerilElFitRecord
-from app.db.session import session_scope
 from app.models.common import CamelModel
 
 
@@ -319,7 +319,7 @@ def fit_pareto_burn_model(req: ParetoFitRequest) -> ParetoFitResponse:
 
 
 def load_layer_el_blends(programme_id: str) -> list[LayerElBlendItem]:
-    with session_scope() as session:
+    with get_session() as session:
         rows = (
             session.query(LayerElBlendRecord)
             .filter(LayerElBlendRecord.programme_id == programme_id)
@@ -341,7 +341,7 @@ def load_layer_el_blends(programme_id: str) -> list[LayerElBlendItem]:
 
 def save_layer_el_blends(programme_id: str, blends: list[LayerElBlendItem]) -> list[LayerElBlendItem]:
     now = datetime.now(timezone.utc)
-    with session_scope() as session:
+    with get_session() as session:
         for b in blends:
             total = float(b.cat_model_weight) + float(b.hist_burn_weight) + float(b.pareto_weight)
             if total > 1e-6:
@@ -362,12 +362,12 @@ def save_layer_el_blends(programme_id: str, blends: list[LayerElBlendItem]) -> l
             row.pareto_el_m = b.pareto_el_m
             row.pareto_model = b.pareto_model
             row.updated_at = now
-        session.flush()
+        session.commit()
     return load_layer_el_blends(programme_id)
 
 
 def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
-    with session_scope() as session:
+    with get_session() as session:
         rows = (
             session.query(LayerPerilElFitRecord)
             .filter(LayerPerilElFitRecord.programme_id == programme_id)
@@ -391,7 +391,7 @@ def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
 
 def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) -> list[LayerPerilElFitItem]:
     now = datetime.now(timezone.utc)
-    with session_scope() as session:
+    with get_session() as session:
         for f in fits:
             peril_u = f.peril.strip().upper() or "ALL"
             total = float(f.cat_model_weight) + float(f.hist_burn_weight) + float(f.pareto_weight)
@@ -418,5 +418,5 @@ def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) ->
             row.hist_burn_weight = round(w_hist, 4)
             row.pareto_weight = round(w_par, 4)
             row.updated_at = now
-        session.flush()
+        session.commit()
     return load_layer_peril_fits(programme_id)
