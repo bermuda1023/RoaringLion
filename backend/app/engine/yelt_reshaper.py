@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 import numpy as np
@@ -39,12 +39,18 @@ class ReshapeCurveRow(CamelModel):
     after_aep: float
 
 
+FrequencyMode = Literal["POISSON", "NEGATIVE_BINOMIAL", "YEAR_BLOCK"]
+
+
 class YeltReshapeRequest(CamelModel):
     sim_set_id: str
     region_peril_key: str = "ALL"
     severity_factor: float = Field(default=1.0, ge=0.1, le=10.0)
     frequency_factor: float = Field(default=1.0, ge=0.1, le=5.0)
+    frequency_mode: FrequencyMode = "POISSON"
+    clustering_dispersion: float = Field(default=2.5, ge=1.0, le=20.0)
     oep_targets: list[OepTargetPoint] = Field(default_factory=list)
+    aep_targets: list[OepTargetPoint] = Field(default_factory=list)
     seed: int = Field(default=2027, ge=0, le=2_147_483_647)
     save_as_name: str | None = None
 
@@ -54,10 +60,15 @@ class YeltReshapeResponse(CamelModel):
     region_peril_key: str
     is_industry_catalog: bool = False
     unit_label: str = "$M"
+    frequency_mode: str = "POISSON"
     before_aal: float
     after_aal: float
     before_events: int
     after_events: int
+    before_multi_event_yr_pct: float = 0.0
+    after_multi_event_yr_pct: float = 0.0
+    before_aep_oep_10yr: float = 1.0
+    after_aep_oep_10yr: float = 1.0
     curve: list[ReshapeCurveRow] = Field(default_factory=list)
     saved_sim_set_id: str | None = None
     saved_name: str | None = None
@@ -136,13 +147,24 @@ def _rp_value(vec: np.ndarray, rp: float) -> float:
     return float(part[n - k])
 
 
+def _multi_event_yr_pct(trial_ids: np.ndarray, num_trials: int) -> float:
+    if trial_ids.size == 0 or num_trials <= 0:
+        return 0.0
+    t_idx = trial_ids.astype(np.int64) - 1
+    valid = (t_idx >= 0) & (t_idx < num_trials)
+    if not np.any(valid):
+        return 0.0
+    counts = np.bincount(t_idx[valid], minlength=num_trials)
+    return float(np.sum(counts >= 2)) / float(num_trials) * 100.0
+
+
 def reshape_yelt_curve(
     yelt: YeltTable,
     req: YeltReshapeRequest,
     *,
     is_industry: bool = False,
 ) -> tuple[YeltTable, YeltReshapeResponse]:
-    """Deterministically skew/reshape a YELT by severity, frequency, and/or two-way OEP targets."""
+    """Deterministically skew/reshape a YELT by severity, frequency (Poisson / NegBin / Year-Block), and two-way OEP/AEP targets."""
     rng = np.random.default_rng(int(req.seed))
     n_trials = max(1, int(yelt.num_trials))
     rp_filter = _matching_rp_ids(req.region_peril_key)
@@ -162,6 +184,10 @@ def reshape_yelt_curve(
     before_oep_vec, before_aep_vec = _oep_aep_by_trial(t_ids[before_mask], losses[before_mask], n_trials)
     before_aal = float(np.sum(losses[before_mask])) / float(n_trials)
     before_events = int(np.sum(before_mask))
+    before_multi_pct = _multi_event_yr_pct(t_ids[before_mask], n_trials)
+    before_oep_10 = _rp_value(before_oep_vec, 10)
+    before_aep_10 = _rp_value(before_aep_vec, 10)
+    before_aep_oep_10 = (before_aep_10 / before_oep_10) if before_oep_10 > 1e-9 else 1.0
 
     notes: list[str] = []
 
@@ -172,20 +198,95 @@ def reshape_yelt_curve(
         notes.append(f"Applied {req.severity_factor:.2f}× severity multiplier to {req.region_peril_key}.")
 
     # 2. Frequency scaling on matching region-peril events
+    #    - POISSON: independent uniform trial injection / event-level thinning
+    #    - NEGATIVE_BINOMIAL: Gamma-Poisson clustered injection (overdispersed active burst years)
+    #    - YEAR_BLOCK: clones/drops entire active season blocks, preserving intra-year clustering & correlation
+    freq_mode = req.frequency_mode or "POISSON"
     if abs(req.frequency_factor - 1.0) > 1e-6:
         m_idx = np.flatnonzero(_mask(rp_ids))
         if m_idx.size > 0:
-            if req.frequency_factor > 1.0:
+            if freq_mode == "YEAR_BLOCK":
+                m_trials = t_ids[m_idx]
+                sort_t = np.argsort(m_trials, kind="mergesort")
+                sorted_idx = m_idx[sort_t]
+                sorted_trials = m_trials[sort_t]
+                active_trials, starts, counts = np.unique(sorted_trials, return_index=True, return_counts=True)
+                if req.frequency_factor > 1.0 and active_trials.size > 0:
+                    extra_blocks = int(round((req.frequency_factor - 1.0) * active_trials.size))
+                    if extra_blocks > 0:
+                        active_flag = np.zeros(n_trials, dtype=bool)
+                        active_flag[active_trials.astype(np.int64) - 1] = True
+                        quiet_trials = (np.flatnonzero(~active_flag) + 1).astype(np.uint32)
+                        n_fill = min(extra_blocks, int(quiet_trials.size))
+                        dest_parts: list[np.ndarray] = []
+                        if n_fill > 0:
+                            dest_parts.append(rng.choice(quiet_trials, size=n_fill, replace=False).astype(np.uint32))
+                        rem = extra_blocks - n_fill
+                        if rem > 0:
+                            dest_parts.append(rng.integers(1, n_trials + 1, size=rem, dtype=np.uint32))
+                        dest_trials = np.concatenate(dest_parts)
+                        donor_pos = rng.integers(0, active_trials.size, size=dest_trials.size)
+                        add_t_list: list[np.ndarray] = []
+                        add_idx_list: list[np.ndarray] = []
+                        for dt, dp in zip(dest_trials, donor_pos):
+                            st = int(starts[dp])
+                            cnt = int(counts[dp])
+                            block = sorted_idx[st : st + cnt]
+                            add_idx_list.append(block)
+                            add_t_list.append(np.full(cnt, dt, dtype=np.uint32))
+                        if add_idx_list:
+                            chosen = np.concatenate(add_idx_list)
+                            new_trials = np.concatenate(add_t_list)
+                            t_ids = np.concatenate([t_ids, new_trials])
+                            e_ids = np.concatenate([e_ids, e_ids[chosen]])
+                            days = np.concatenate([days, days[chosen]])
+                            rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
+                            losses = np.concatenate([losses, losses[chosen]])
+                            notes.append(
+                                f"Year-Block Resampling ({req.frequency_factor:.2f}×): cloned {extra_blocks:,} active seasons ({chosen.size:,} events), preserving intra-year correlation."
+                            )
+                elif req.frequency_factor < 1.0 and active_trials.size > 0:
+                    n_drop_yrs = int(round((1.0 - req.frequency_factor) * active_trials.size))
+                    if n_drop_yrs > 0:
+                        drop_yrs = rng.choice(active_trials, size=min(n_drop_yrs, int(active_trials.size)), replace=False)
+                        keep_mask = ~(_mask(rp_ids) & np.isin(t_ids, drop_yrs))
+                        n_drop = int(np.sum(~keep_mask))
+                        t_ids, e_ids, days, rp_ids, losses = (
+                            t_ids[keep_mask],
+                            e_ids[keep_mask],
+                            days[keep_mask],
+                            rp_ids[keep_mask],
+                            losses[keep_mask],
+                        )
+                        notes.append(
+                            f"Year-Block Resampling ({req.frequency_factor:.2f}×): cleared {n_drop_yrs:,} active seasons ({n_drop:,} events)."
+                        )
+            elif req.frequency_factor > 1.0:
                 n_add = int(round((req.frequency_factor - 1.0) * m_idx.size))
                 if n_add > 0:
                     chosen = rng.choice(m_idx, size=n_add, replace=True)
-                    new_trials = rng.integers(1, n_trials + 1, size=n_add, dtype=np.uint32)
+                    if freq_mode == "NEGATIVE_BINOMIAL" and req.clustering_dispersion > 1.01:
+                        mu_add = float(n_add) / float(n_trials)
+                        # Exact Gamma-Poisson mixture: Var(N_add)/E[N_add] = 1 + mu_add / k = dispersion
+                        gamma_k = max(0.02, min(100.0, mu_add / max(float(req.clustering_dispersion) - 1.0, 0.05)))
+                        weights = rng.gamma(shape=gamma_k, scale=1.0, size=n_trials)
+                        w_sum = float(np.sum(weights))
+                        if w_sum > 0.0 and np.isfinite(w_sum):
+                            probs = weights / w_sum
+                            new_trials = (rng.choice(n_trials, size=n_add, replace=True, p=probs) + 1).astype(np.uint32)
+                        else:
+                            new_trials = rng.integers(1, n_trials + 1, size=n_add, dtype=np.uint32)
+                        notes.append(
+                            f"Clustered NegBin ({req.frequency_factor:.2f}×, D={req.clustering_dispersion:.1f}): injected {n_add:,} events into bursty active years."
+                        )
+                    else:
+                        new_trials = rng.integers(1, n_trials + 1, size=n_add, dtype=np.uint32)
+                        notes.append(f"Injected {n_add:,} cloned events ({req.frequency_factor:.2f}× Poisson frequency).")
                     t_ids = np.concatenate([t_ids, new_trials])
                     e_ids = np.concatenate([e_ids, e_ids[chosen]])
                     days = np.concatenate([days, days[chosen]])
                     rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
                     losses = np.concatenate([losses, losses[chosen]])
-                    notes.append(f"Injected {n_add:,} cloned events ({req.frequency_factor:.2f}× frequency).")
             else:
                 keep_prob = float(req.frequency_factor)
                 keep_mask = np.ones(losses.shape[0], dtype=bool)
@@ -255,6 +356,95 @@ def reshape_yelt_curve(
                     )
             window_high = window_low
 
+    # 4. Two-way top-down AEP curve-shaping (built for Aggregate XL: boosts active years first so multi-event erosion drives AEP)
+    if req.aep_targets:
+        ordered_aep = sorted(req.aep_targets, key=lambda p: p.target_loss, reverse=True)
+        aep_high = float("inf")
+        for pt in ordered_aep:
+            aep_low = float(pt.target_loss)
+            target_prob = 1.0 / float(pt.return_period)
+            m = _mask(rp_ids)
+            m_idx = np.flatnonzero(m)
+            if m_idx.size == 0:
+                continue
+            _, cur_aep = _oep_aep_by_trial(t_ids[m], losses[m], n_trials)
+            cur_count = int(np.sum(cur_aep > aep_low))
+            target_count = int(round(target_prob * n_trials))
+            delta = target_count - cur_count
+
+            if delta > 0:
+                # Prioritize already-active years below aep_low so adding a 2nd/3rd event crosses the AEP threshold naturally
+                partial_yrs = (np.flatnonzero((cur_aep > 0.0) & (cur_aep <= aep_low)) + 1).astype(np.uint32)
+                zero_yrs = (np.flatnonzero(cur_aep <= 0.0) + 1).astype(np.uint32)
+                rng.shuffle(partial_yrs)
+                rng.shuffle(zero_yrs)
+                cand_yrs = np.concatenate([partial_yrs, zero_yrs])
+                n_inj = min(delta, int(cand_yrs.size))
+                if n_inj > 0:
+                    picked_yrs = cand_yrs[:n_inj]
+                    m_losses = losses[m_idx]
+                    s_ord = np.argsort(m_losses)
+                    s_idx = m_idx[s_ord]
+                    s_vals = m_losses[s_ord]
+                    n_pool = int(s_vals.size)
+                    top_start = max(0, int(n_pool * 0.75))
+
+                    inj_t: list[int] = []
+                    inj_ev: list[int] = []
+                    for yr in picked_yrs:
+                        a0 = float(cur_aep[int(yr) - 1])
+                        gap = max(1e-6, aep_low - a0)
+                        upper = (aep_high - a0) if np.isfinite(aep_high) else float("inf")
+                        lo_pos = int(np.searchsorted(s_vals, gap, side="right"))
+                        hi_pos = int(np.searchsorted(s_vals, upper, side="right")) if np.isfinite(upper) else n_pool
+                        if hi_pos > lo_pos:
+                            pick = int(s_idx[rng.integers(lo_pos, hi_pos)])
+                            inj_t.append(int(yr))
+                            inj_ev.append(pick)
+                        elif lo_pos < n_pool:
+                            pick = int(s_idx[rng.integers(lo_pos, n_pool)])
+                            inj_t.append(int(yr))
+                            inj_ev.append(pick)
+                        else:
+                            # Single event is smaller than gap: stack top-quartile events until aggregate exceeds aep_low
+                            acc = a0
+                            for _ in range(4):
+                                pick = int(s_idx[rng.integers(top_start, n_pool)])
+                                inj_t.append(int(yr))
+                                inj_ev.append(pick)
+                                acc += float(losses[pick])
+                                if acc > aep_low:
+                                    break
+                    if inj_ev:
+                        ev_arr = np.asarray(inj_ev, dtype=np.int64)
+                        t_arr = np.asarray(inj_t, dtype=np.uint32)
+                        t_ids = np.concatenate([t_ids, t_arr])
+                        e_ids = np.concatenate([e_ids, e_ids[ev_arr]])
+                        days = np.concatenate([days, days[ev_arr]])
+                        rp_ids = np.concatenate([rp_ids, rp_ids[ev_arr]])
+                        losses = np.concatenate([losses, losses[ev_arr]])
+                        notes.append(
+                            f"AEP 1-in-{pt.return_period:g}yr ({aep_low:g}): boosted {n_inj:,} years (+{ev_arr.size:,} events)."
+                        )
+            elif delta < 0:
+                n_thin = -delta
+                cand_yrs = (np.flatnonzero((cur_aep > aep_low) & (cur_aep <= aep_high)) + 1).astype(np.uint32)
+                if cand_yrs.size > 0:
+                    n_rm_yrs = min(n_thin, int(cand_yrs.size))
+                    rm_yrs = rng.choice(cand_yrs, size=n_rm_yrs, replace=False)
+                    keep_mask = ~(m & np.isin(t_ids, rm_yrs))
+                    t_ids, e_ids, days, rp_ids, losses = (
+                        t_ids[keep_mask],
+                        e_ids[keep_mask],
+                        days[keep_mask],
+                        rp_ids[keep_mask],
+                        losses[keep_mask],
+                    )
+                    notes.append(
+                        f"AEP 1-in-{pt.return_period:g}yr ({aep_low:g}): thinned {n_rm_yrs:,} excess aggregate years."
+                    )
+            aep_high = aep_low
+
     # Sort by (trial_id, day_of_year, event_id) for canonical Rust kernel ordering
     order = np.lexsort((e_ids, days, t_ids))
     t_ids = np.ascontiguousarray(t_ids[order], dtype=np.uint32)
@@ -267,6 +457,10 @@ def reshape_yelt_curve(
     after_oep_vec, after_aep_vec = _oep_aep_by_trial(t_ids[after_mask], losses[after_mask], n_trials)
     after_aal = float(np.sum(losses[after_mask])) / float(n_trials)
     after_events = int(np.sum(after_mask))
+    after_multi_pct = _multi_event_yr_pct(t_ids[after_mask], n_trials)
+    after_oep_10 = _rp_value(after_oep_vec, 10)
+    after_aep_10 = _rp_value(after_aep_vec, 10)
+    after_aep_oep_10 = (after_aep_10 / after_oep_10) if after_oep_10 > 1e-9 else 1.0
 
     curve_rows = [
         ReshapeCurveRow(
@@ -287,7 +481,10 @@ def reshape_yelt_curve(
             "rp": req.region_peril_key,
             "sev": req.severity_factor,
             "freq": req.frequency_factor,
-            "targets": [p.model_dump() for p in req.oep_targets],
+            "freq_mode": freq_mode,
+            "disp": req.clustering_dispersion,
+            "oep_targets": [p.model_dump() for p in req.oep_targets],
+            "aep_targets": [p.model_dump() for p in req.aep_targets],
             "seed": req.seed,
             "after_events": after_events,
             "after_aal": round(after_aal, 4),
@@ -313,10 +510,15 @@ def reshape_yelt_curve(
         region_peril_key=req.region_peril_key,
         is_industry_catalog=is_industry,
         unit_label="$B" if is_industry else "$M",
+        frequency_mode=freq_mode,
         before_aal=round(before_aal, 4),
         after_aal=round(after_aal, 4),
         before_events=before_events,
         after_events=after_events,
+        before_multi_event_yr_pct=round(before_multi_pct, 2),
+        after_multi_event_yr_pct=round(after_multi_pct, 2),
+        before_aep_oep_10yr=round(before_aep_oep_10, 3),
+        after_aep_oep_10yr=round(after_aep_oep_10, 3),
         curve=curve_rows,
         notes=notes,
     )

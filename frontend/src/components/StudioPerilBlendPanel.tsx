@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, fetchJson, postJson } from '../api/client';
 import { chartTheme } from './chartTheme';
+import { CurveShiftingMethodology } from './CurveShiftingMethodology';
 import type { GraphSpec, NodeViewMetrics, ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
@@ -267,6 +268,7 @@ export function StudioPerilBlendPanel({
   }, [programme.regionPerils, savedModels]);
 
   const [selectedPeril, setSelectedPeril] = useState<string>('');
+  const [showMethod, setShowMethod] = useState(false);
   const [weights, setWeights] = useState<Record<string, { cat: number; burn: number; pareto: number }>>({});
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
@@ -438,8 +440,16 @@ export function StudioPerilBlendPanel({
 
   if (graphLayers.length === 0) return null;
 
+  if (showMethod) {
+    return (
+      <div className="card" data-testid="studio-peril-blend-panel" style={{ marginTop: 12 }}>
+        <CurveShiftingMethodology onClose={() => setShowMethod(false)} />
+      </div>
+    );
+  }
+
   return (
-    <div className="panel" data-testid="studio-peril-blend-panel" style={{ marginTop: 12 }}>
+    <div className="card" data-testid="studio-peril-blend-panel" style={{ marginTop: 12 }}>
       <div
         style={{
           display: 'flex',
@@ -484,6 +494,15 @@ export function StudioPerilBlendPanel({
             onClick={() => setSkewOpen((v) => !v)}
           >
             {skewOpen ? 'Close Adjusted View Shaper' : `Skew Adjusted View (${selectedPeril || 'Peril'})…`}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setShowMethod(true)}
+            title="How severity uplifts, Poisson vs Clustered Negative Binomial frequency, Year-Block resampling, and OEP/AEP targeting work"
+            style={{ fontSize: 11, padding: '3px 9px', color: 'var(--text-muted)' }}
+          >
+            Method
           </button>
         </div>
       </div>
