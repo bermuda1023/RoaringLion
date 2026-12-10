@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 
@@ -250,6 +250,7 @@ def create_extended_router(
     base_sim_id: str,
     ind_sim_id: str,
     cat_orch: CatModelOrchestrator | None = None,
+    on_contracts_changed: Callable[[], None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     claims_svc = ClaimsService()
@@ -1913,7 +1914,18 @@ def create_extended_router(
         if req.apply_to_uplift_set:
             from app.models.domain import UpliftRule
 
-            target_rps = [rp for rp in matched_rps if rp in (c.region_perils or matched_rps)] or matched_rps[:1] or ["ALL"]
+            # Only region-perils that actually exist on the programme's loss source may carry uplift rows.
+            source_pairs = contract_store.uplift_source_pairs(programme_id)
+            target_rps = [rp for rp in matched_rps if rp in source_pairs]
+            if not target_rps:
+                available = ", ".join(sorted(source_pairs)) or "none"
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"No {req.peril.upper()} region-perils on this programme's loss source to skew. "
+                        f"Available: {available}."
+                    ),
+                )
             existing_rules = [r for r in c.uplift_set.rules if r.region_peril_key not in target_rps]
             new_rules = list(existing_rules)
             if not req.reset_to_unadjusted and curve_pts:
@@ -1925,7 +1937,14 @@ def create_extended_router(
                             curve_points=curve_pts,
                         )
                     )
-            contract_store.update_uplift_set(programme_id, c.uplift_set.name, new_rules, lineage)
+            try:
+                updated = contract_store.update_uplifts(programme_id, new_rules)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Contract not found")
+            if on_contracts_changed is not None:
+                on_contracts_changed()
             applied = True
         return CalibrateUpliftResponse(
             programme_id=programme_id,

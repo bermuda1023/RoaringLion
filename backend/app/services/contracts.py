@@ -2513,6 +2513,15 @@ class ContractStore:
             db.refresh(rec)
             return _record_to_full(rec)
 
+    def uplift_source_pairs(self, programme_id: str) -> set[str]:
+        """Region-peril keys an UpliftRule may target on this programme's loss source(s)."""
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            if not rec:
+                return set()
+            graph = GraphSpec(**json.loads(rec.graph_json))
+            return set(programme_source_pairs(graph, _sim_loss_files(db), rec.sim_set_id))
+
     def update_uplifts(self, programme_id: str, rules: list[UpliftRule]) -> ContractFull | None:
         with get_session() as db:
             rec = db.get(ContractRecord, programme_id)

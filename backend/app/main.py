@@ -1128,6 +1128,7 @@ app.include_router(
         base_sim_id=_base_yelt.sim_set_id,
         ind_sim_id=_ind_yelt.sim_set_id,
         cat_orch=CAT_ORCH,
+        on_contracts_changed=_sync_memory_aliases,
     )
 )
 
