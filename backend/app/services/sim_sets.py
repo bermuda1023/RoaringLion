@@ -412,10 +412,11 @@ class SimSetStore:
         *,
         breadcrumb: list[BreadcrumbStep],
         parameters: dict,
+        is_industry: bool = False,
     ) -> SimSetDetail:
-        """Persist a YELT produced by a graph node so it can be priced, exported or reused like any sim set."""
+        """Persist a YELT produced by a graph node or curve reshaper so it can be priced, exported or reused like any sim set."""
         with get_session() as db:
-            rec = self._persist(db, table, SimSetFormat.DERIVED, is_industry=False)
+            rec = self._persist(db, table, SimSetFormat.DERIVED, is_industry=is_industry)
             db.commit()
         aal = round(float(table.losses.sum()) / max(table.num_trials, 1), 4)
         manifest = lineage.record_manifest(
@@ -440,7 +441,7 @@ class SimSetStore:
             loss_files=_loss_file_models(rec),
             content_hash=rec.content_hash,
             parquet_path=rec.parquet_path,
-            is_industry_catalog=False,
+            is_industry_catalog=is_industry,
             expected_annual_loss=aal,
             manifest=manifest,
         )

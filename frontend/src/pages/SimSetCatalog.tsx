@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { api } from '../api/client';
+import { SimSetReshaperCard } from '../components/SimSetReshaperCard';
 import { SortableTh } from '../components/SortableTh';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
@@ -122,6 +123,8 @@ export function SimSetCatalog() {
           </tbody>
         </table></div>
       </div>
+
+      <SimSetReshaperCard simSets={simSetsQ.data ?? []} />
 
       <div className="card">
         <div className="card-title">

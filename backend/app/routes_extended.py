@@ -44,6 +44,14 @@ from app.engine.pareto_burn import (
     save_layer_el_blends,
     save_layer_peril_fits,
 )
+from app.engine.yelt_reshaper import (
+    CalibrateUpliftRequest,
+    CalibrateUpliftResponse,
+    YeltReshapeRequest,
+    YeltReshapeResponse,
+    calibrate_uplift_curve,
+    reshape_yelt_curve,
+)
 from app.services.uw_memo import (
     UwMemoResponse,
     UwMemoSaveRequest,
@@ -1858,5 +1866,67 @@ def create_extended_router(
                 total_100 = round(float(lyr.expected_loss) / share, 4)
             out.append(LayerPerilCatElRow(layer_id=lyr.node_id, total_cat_el_100_m=total_100, by_peril=by_peril))
         return out
+
+    # ── Two-Way Seeded YELT Curve Reshaper & Experience Uplift Calibration ──
+    @router.post("/api/sim-sets/reshape", response_model=YeltReshapeResponse)
+    def post_reshape_sim_set(req: YeltReshapeRequest) -> YeltReshapeResponse:
+        sim_detail = next((s for s in sim_store.list_sim_sets() if s.sim_set_id == req.sim_set_id), None)
+        if sim_detail is None:
+            raise HTTPException(status_code=404, detail=f"Simulation Set {req.sim_set_id} not found")
+        yelt = sim_store.get_yelt(req.sim_set_id)
+        new_table, resp = reshape_yelt_curve(yelt, req, is_industry=bool(sim_detail.is_industry_catalog))
+        if req.save_as_name and req.save_as_name.strip():
+            saved = sim_store.register_derived(
+                new_table,
+                lineage,
+                breadcrumb=[
+                    BreadcrumbStep(
+                        entity_type="SIM_SET",
+                        entity_id=sim_detail.sim_set_id,
+                        label=sim_detail.name,
+                        content_hash=sim_detail.content_hash,
+                    )
+                ],
+                parameters=req.model_dump(),
+                is_industry=bool(sim_detail.is_industry_catalog),
+            )
+            resp.saved_sim_set_id = saved.sim_set_id
+            resp.saved_name = saved.name
+        return resp
+
+    @router.post("/api/programmes/{programme_id}/calibrate-uplift", response_model=CalibrateUpliftResponse)
+    def post_calibrate_programme_uplift(programme_id: str, req: CalibrateUpliftRequest) -> CalibrateUpliftResponse:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        prog = contract_to_programme_deal(c)
+        yelt = sim_store.get_yelt(prog.sim_set_id)
+        matched_rps, curve_pts = calibrate_uplift_curve(yelt, req.peril, req.target_rp_curve, req.blend_weight_pct)
+        applied = False
+        if req.apply_to_uplift_set and curve_pts:
+            from app.models.domain import UpliftRule
+
+            target_rps = [rp for rp in matched_rps if rp in (c.region_perils or matched_rps)] or matched_rps[:1] or ["ALL"]
+            existing_rules = [r for r in c.uplift_set.rules if r.region_peril_key not in target_rps]
+            new_rules = list(existing_rules)
+            for rp_key in target_rps:
+                new_rules.append(
+                    UpliftRule(
+                        region_peril_key=rp_key,
+                        flat_severity_factor=1.0,
+                        severity_curve=curve_pts,
+                    )
+                )
+            contract_store.update_uplift_set(programme_id, c.uplift_set.name, new_rules, lineage)
+            applied = True
+        return CalibrateUpliftResponse(
+            programme_id=programme_id,
+            peril=req.peril.upper(),
+            matched_region_perils=matched_rps,
+            blend_weight_pct=req.blend_weight_pct,
+            curve_points=curve_pts,
+            applied=applied,
+            note="Piecewise severity curve saved to programme Adjusted View (UpliftSet) — flows into Structuring Studio, Portfolio Returns, Euler Co-TVaR, and Optimizer.",
+        )
 
     return router
