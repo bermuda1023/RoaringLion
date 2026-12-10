@@ -122,7 +122,9 @@ def _integrate_survival(surv_fn: Any, a: float, b: float, steps: int = 256) -> f
         return 0.0
     xs = np.linspace(a, b, steps + 1)
     ys = np.array([max(0.0, min(1.0, float(surv_fn(float(x))))) for x in xs], dtype=np.float64)
-    return float(np.trapz(ys, xs))
+    # np.trapz was removed in NumPy 2.0 (renamed np.trapezoid); support both.
+    trap = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    return float(trap(ys, xs))
 
 
 def fit_pareto_burn_model(req: ParetoFitRequest) -> ParetoFitResponse:
@@ -185,8 +187,10 @@ def fit_pareto_burn_model(req: ParetoFitRequest) -> ParetoFitResponse:
         mean_y = float(np.mean(ys))
         if n >= 3:
             ranks = np.arange(n, dtype=np.float64)
-            t1 = float(np.mean(ys * (1.0 - (ranks + 0.35) / float(n))))
-            denom = max(mean_y - t1, 1e-6)
+            # a1 = (1/n) sum (1 - p_j) y_(j), plotting position p_j = (j - 0.35)/n, j = 1..n ascending
+            t1 = float(np.mean(ys * (1.0 - (ranks + 0.65) / float(n))))
+            # Hosking & Wallis (1987): xi = 2 - a0 / (a0 - 2 a1)
+            denom = max(mean_y - 2.0 * t1, 1e-6)
             xi_est = 2.0 - mean_y / denom
             xi = max(-0.25, min(0.75, xi_est))
             sigma = max(1e-4, mean_y * (1.0 - xi))
@@ -216,14 +220,18 @@ def fit_pareto_burn_model(req: ParetoFitRequest) -> ParetoFitResponse:
         mu = float(np.mean(logs))
         sigma = max(0.05, float(np.std(logs, ddof=1)) if n > 1 else 0.5)
 
+        # Peaks-over-threshold: condition the lognormal on X >= u so S(u) = 1 and the
+        # return-period curve is monotonic from the threshold upwards.
+        s_u = max(1e-12, 1.0 - _norm_cdf((math.log(max(u, 1e-9)) - mu) / sigma))
+
         def surv(x: float) -> float:
-            if x <= 1e-9:
+            if x <= u:
                 return 1.0
-            return 1.0 - _norm_cdf((math.log(x) - mu) / sigma)  # type: ignore[operator]
+            return min(1.0, (1.0 - _norm_cdf((math.log(x) - mu) / sigma)) / s_u)  # type: ignore[operator]
 
         def inv_surv(p: float) -> float:
             # Bisection for quantile
-            lo, hi = 1e-4, max(exc[-1] * 25.0, 1000.0)
+            lo, hi = u, max(exc[-1] * 25.0, 1000.0)
             for _ in range(48):
                 mid = 0.5 * (lo + hi)
                 if surv(mid) > p:

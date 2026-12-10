@@ -342,8 +342,9 @@ function fitParetoLocal(
     const ys = exc.map((x) => x - u);
     const meanY = ys.reduce((s, y) => s + y, 0) / Math.max(1, n);
     if (n >= 3) {
-      const t1 = ys.reduce((s, y, idx) => s + y * (1 - (idx + 0.35) / n), 0) / n;
-      xi = Math.max(-0.25, Math.min(0.75, 2 - meanY / Math.max(meanY - t1, 1e-6)));
+      // Hosking & Wallis (1987) PWM: a1 = (1/n) sum (1 - p_j) y_(j), p_j = (j - 0.35)/n; xi = 2 - a0/(a0 - 2 a1)
+      const t1 = ys.reduce((s, y, idx) => s + y * (1 - (idx + 0.65) / n), 0) / n;
+      xi = Math.max(-0.25, Math.min(0.75, 2 - meanY / Math.max(meanY - 2 * t1, 1e-6)));
     } else {
       xi = 0.25;
     }
@@ -376,9 +377,12 @@ function fitParetoLocal(
       const y = 1 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * Math.exp(-x * x);
       return sign * y;
     };
-    surv = (x) => (x <= 1e-9 ? 1 : 0.5 * (1 - erf((Math.log(x) - muVal) / (sigVal * Math.SQRT2))));
+    // Peaks-over-threshold: condition on X >= u so S(u) = 1 and the RP curve is monotonic.
+    const rawSurv = (x: number) => 0.5 * (1 - erf((Math.log(Math.max(x, 1e-9)) - muVal) / (sigVal * Math.SQRT2)));
+    const sU = Math.max(1e-12, rawSurv(u));
+    surv = (x) => (x <= u ? 1 : Math.min(1, rawSurv(x) / sU));
     invSurv = (p) => {
-      let lo = 1e-4;
+      let lo = u;
       let hi = Math.max((exc[n - 1] ?? 100) * 25, 1000);
       for (let i = 0; i < 48; i += 1) {
         const mid = 0.5 * (lo + hi);

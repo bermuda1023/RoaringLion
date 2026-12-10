@@ -82,7 +82,11 @@ export function evalPerilModelOnLayer(
   } else if (model.modelFamily === 'LOGNORMAL' && model.mu != null && model.sigma != null) {
     const mu = model.mu;
     const sig = Math.max(0.05, model.sigma);
-    surv = (x) => (x <= 1e-9 ? 1 : 0.5 * (1 - erfApprox((Math.log(x) - mu) / (sig * Math.SQRT2))));
+    const rawSurv = (x: number) =>
+      0.5 * (1 - erfApprox((Math.log(Math.max(x, 1e-9)) - mu) / (sig * Math.SQRT2)));
+    const sU = Math.max(1e-12, rawSurv(u));
+    // Conditioned on X >= u (peaks-over-threshold), matching the backend fit.
+    surv = (x) => (x <= u ? 1 : Math.min(1, rawSurv(x) / sU));
   } else {
     return { histBurnEl100, paretoEl100: 0 };
   }
