@@ -975,20 +975,52 @@ def _rounded_ep_points(rows: list[dict[str, Any]]) -> list[PortfolioEpPoint]:
     ]
 
 
+def _resolve_prog_yelt(
+    prog: ProgrammeDeal,
+    default_yelt: YeltTable,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
+) -> YeltTable:
+    """Return the programme's own Simulation Set when it differs from default_yelt and shares num_trials."""
+    if not yelt_by_sim_id:
+        return default_yelt
+    custom = yelt_by_sim_id.get(prog.sim_set_id)
+    if custom is not None and custom.num_trials == default_yelt.num_trials:
+        return custom
+    return default_yelt
+
+
 def _compute_portfolio_ep_splits(
     port_events: np.ndarray,
     yelt: YeltTable,
+    extra_event_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[list[PortfolioEpPoint], list[PortfolioEpSlice], list[PortfolioEpSlice], list[PortfolioEpSlice]]:
     """OEP, AEP, and the region and peril splits, computed in the Rust kernel.
 
     One call reduces the event stream. Occurrence is the largest event in the trial.
     Aggregate is the full-year sum. The same `compute_ep_stats` routine supplies VaR and TVaR.
     """
+    if extra_event_chunks:
+        ev_parts = [np.ascontiguousarray(port_events, dtype=np.float64)]
+        tr_parts = [np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)]
+        rp_parts = [np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)]
+        for ev_c, tr_c, rp_c in extra_event_chunks:
+            if len(ev_c):
+                ev_parts.append(np.ascontiguousarray(ev_c, dtype=np.float64))
+                tr_parts.append(np.ascontiguousarray(tr_c, dtype=np.uint32))
+                rp_parts.append(np.ascontiguousarray(rp_c, dtype=np.int32))
+        all_events = np.ascontiguousarray(np.concatenate(ev_parts), dtype=np.float64)
+        all_trials = np.ascontiguousarray(np.concatenate(tr_parts), dtype=np.uint32)
+        all_rps = np.ascontiguousarray(np.concatenate(rp_parts), dtype=np.int32)
+    else:
+        all_events = np.ascontiguousarray(port_events, dtype=np.float64)
+        all_trials = np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)
+        all_rps = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
+
     raw = json.loads(
         rle.portfolio_ep_splits(
-            np.ascontiguousarray(port_events, dtype=np.float64),
-            np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32),
-            np.ascontiguousarray(yelt.rp_ids, dtype=np.int32),
+            all_events,
+            all_trials,
+            all_rps,
             int(yelt.num_trials),
             PORTFOLIO_EP_RETURN_PERIODS,
             list(REGION_PERILS),
@@ -1047,6 +1079,7 @@ def evaluate_portfolio_rollup(
     industry_yelt: YeltTable | None = None,
     portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
     include_hedges: bool = True,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> PortfolioRollupResponse:
     """Roll up bound programmes/layers into a fund portfolio with ROC/IRR CDF and Euler Co-TVaR.
 
@@ -1101,29 +1134,48 @@ def evaluate_portfolio_rollup(
     deferred_progs: list[ProgrammeDeal] = []
     port_rip = np.zeros(yelt.num_trials, dtype=np.float64)
     port_events = np.zeros(len(yelt.losses), dtype=np.float64)
+    extra_event_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    prog_yelt_map: dict[str, YeltTable] = {}
     _empty_f64 = np.empty(0, dtype=np.float64)
 
-    def _accumulate_entry_event(entry: Any, ev_map: dict[str, np.ndarray]) -> None:
+    def _accumulate_entry_event(
+        entry: Any,
+        ev_map: dict[str, np.ndarray],
+        prog_yelt: YeltTable = yelt,
+    ) -> None:
         ev_nid = getattr(entry, "event_node_id", None)
         if not ev_nid or ev_nid not in ev_map:
             return
         ev = ev_map[ev_nid]
-        if len(ev) != len(port_events):
-            return
         mult = (-1.0 if entry.is_hedge else 1.0) * float(getattr(entry, "event_scale", 1.0))
-        if abs(mult - 1.0) < 1e-12:
-            np.add(port_events, ev, out=port_events)
-        elif abs(mult + 1.0) < 1e-12:
-            np.subtract(port_events, ev, out=port_events)
-        elif abs(mult) > 1e-12:
-            np.add(port_events, ev * mult, out=port_events)
+        if abs(mult) <= 1e-12:
+            return
+        if prog_yelt is yelt and len(ev) == len(port_events):
+            if abs(mult - 1.0) < 1e-12:
+                np.add(port_events, ev, out=port_events)
+            elif abs(mult + 1.0) < 1e-12:
+                np.subtract(port_events, ev, out=port_events)
+            else:
+                np.add(port_events, ev * mult, out=port_events)
+        elif len(ev) == len(prog_yelt.trial_ids):
+            nz = np.flatnonzero(np.abs(ev) > 1e-12)
+            if nz.size > 0:
+                extra_event_chunks.append(
+                    (
+                        np.ascontiguousarray(ev[nz] * mult, dtype=np.float64),
+                        prog_yelt.trial_ids[nz],
+                        prog_yelt.rp_ids[nz],
+                    )
+                )
 
     def _collect_prog(
         prog: ProgrammeDeal,
         ann_map: dict[str, np.ndarray],
         rip_map: dict[str, np.ndarray],
         ev_map: dict[str, np.ndarray],
+        prog_yelt: YeltTable = yelt,
     ) -> None:
+        prog_yelt_map[prog.programme_id] = prog_yelt
         if prog.programme_id in cross_ids:
             deferred_progs.append(prog)
             ann_by_prog[prog.programme_id] = ann_map
@@ -1145,15 +1197,16 @@ def evaluate_portfolio_rollup(
                     else:
                         np.add(port_rip, e.rip_vec, out=port_rip)
                     e.rip_vec = _empty_f64
-                _accumulate_entry_event(e, ev_map)
+                _accumulate_entry_event(e, ev_map, prog_yelt)
             ev_map.clear()
             streamed_entries.extend(local)
 
     # Evaluate long programmes first so any UNL retro hedge can snapshot our own UNL book
     for prog in long_progs:
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
         _, vecs = evaluate_programme_dag(
             prog,
-            yelt,
+            prog_yelt,
             internal_lineage,
             views=[view],
             industry_yelt=industry_yelt,
@@ -1161,7 +1214,7 @@ def evaluate_portfolio_rollup(
             need_events=False,
             need_rollup_events=True,
         )
-        _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value])
+        _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value], prog_yelt)
         del vecs
         breadcrumbs.append(
             BreadcrumbStep(
@@ -1192,9 +1245,10 @@ def evaluate_portfolio_rollup(
         return fallback_unl_cache[key]
 
     for prog in hedge_progs:
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
         dag_resp, vecs = evaluate_programme_dag(
             prog,
-            yelt,
+            prog_yelt,
             internal_lineage,
             views=[view],
             industry_yelt=industry_yelt,
@@ -1203,7 +1257,7 @@ def evaluate_portfolio_rollup(
             need_events=False,
             need_rollup_events=True,
         )
-        _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value])
+        _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value], prog_yelt)
         del vecs
         for k, h in dag_resp.manifest.input_hashes.items():
             if k.startswith("portfolio_snapshot:"):
@@ -1233,7 +1287,7 @@ def evaluate_portfolio_rollup(
         for e in deferred_entries:
             src_pid = getattr(e, "source_programme_id", "") or e.programme_id
             if src_pid in ev_by_prog:
-                _accumulate_entry_event(e, ev_by_prog[src_pid])
+                _accumulate_entry_event(e, ev_by_prog[src_pid], prog_yelt_map.get(src_pid, yelt))
         entries.extend(deferred_entries)
     ann_by_prog.clear()
     rip_by_prog.clear()
@@ -1296,8 +1350,13 @@ def evaluate_portfolio_rollup(
         np.ascontiguousarray(layer_matrix, dtype=np.float64), 250.0
     )
     del layer_matrix
-    ep_curve, ep_by_region, ep_by_peril, ep_by_region_peril = _compute_portfolio_ep_splits(port_events, yelt)
+    ep_curve, ep_by_region, ep_by_peril, ep_by_region_peril = _compute_portfolio_ep_splits(
+        port_events,
+        yelt,
+        extra_event_chunks=extra_event_chunks or None,
+    )
     del port_events
+    extra_event_chunks.clear()
     _trim_memory()
     cotvar_sum_diff = abs(float(np.sum(co_tvars)) - float(port_tvar_250))
 

@@ -422,6 +422,8 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     if operation == "portfolio_rollup":
         yelt = decode_yelt(payload["yelt"])
+        raw_map = payload.get("yelt_by_sim_id") or {}
+        yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_map.items()} if raw_map else None
 
         def _run(lineage: LineageRegistry):
             return evaluate_portfolio_rollup(
@@ -436,6 +438,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 industry_yelt=_load_yelt(payload.get("industry_yelt")),
                 portfolio_unl_resolver=_resolver_from_payload(payload, yelt),
                 include_hedges=bool(payload.get("include_hedges", True)),
+                yelt_by_sim_id=yelt_by_sim_id,
             )
 
         result, manifests = _capture(_run)
@@ -521,6 +524,8 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     if operation == "deal_analytics":
         yelt = decode_yelt(payload["yelt"])
+        raw_map = payload.get("yelt_by_sim_id") or {}
+        yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_map.items()} if raw_map else None
         result = build_deal_analytics(
             subject=ProgrammeDeal.model_validate(payload["subject"]),
             book=_load_deals(payload["book"]),
@@ -528,11 +533,14 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
             industry_yelt=_load_yelt(payload.get("industry_yelt")),
             all_programmes=_load_deal_map(payload.get("all_programmes")) or {},
             portfolio_unl_resolver=_resolver_from_payload(payload, yelt),
+            yelt_by_sim_id=yelt_by_sim_id,
         )
         return {"operation": operation, "result": result.model_dump(mode="json"), "manifests": []}
 
     if operation == "tail_basis":
         yelt = decode_yelt(payload["yelt"])
+        raw_map = payload.get("yelt_by_sim_id") or {}
+        yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_map.items()} if raw_map else None
         shares = {
             (item["programme_id"], item["layer_id"]): float(item["share"])
             for item in payload["shares"]
@@ -545,6 +553,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
             shares=shares,
             include_in_force_hedges=bool(payload["include_in_force_hedges"]),
             view=ViewOfRisk(payload["view"]),
+            yelt_by_sim_id=yelt_by_sim_id,
         )
         return {"operation": operation, "result": result.model_dump(mode="json"), "manifests": []}
 
@@ -647,6 +656,7 @@ def dispatch_portfolio_rollup(
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> PortfolioRollupResponse:
     def run_local() -> PortfolioRollupResponse:
@@ -662,6 +672,7 @@ def dispatch_portfolio_rollup(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -671,6 +682,7 @@ def dispatch_portfolio_rollup(
             "portfolio_name": portfolio_name,
             "programmes": _dump_deals(programmes),
             "yelt": encode_yelt(yelt, is_industry=False),
+            "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
             "view": view.value,
             "total_capital": total_capital,
             "all_programmes": _dump_deal_map(all_programmes),
@@ -891,6 +903,7 @@ def dispatch_deal_analytics(
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> DealAnalyticsResponse:
     def run_local() -> DealAnalyticsResponse:
@@ -901,6 +914,7 @@ def dispatch_deal_analytics(
             industry_yelt=industry_yelt,
             all_programmes=all_programmes,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -909,6 +923,7 @@ def dispatch_deal_analytics(
             "subject": subject.model_dump(mode="json"),
             "book": _dump_deals(book),
             "yelt": encode_yelt(yelt, is_industry=False),
+            "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "all_programmes": _dump_deal_map(all_programmes),
             **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id),
@@ -932,6 +947,7 @@ def dispatch_tail_basis(
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> TailBasisView:
     def run_local() -> TailBasisView:
@@ -943,6 +959,7 @@ def dispatch_tail_basis(
             shares=shares,
             include_in_force_hedges=include_in_force_hedges,
             view=view,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -950,6 +967,7 @@ def dispatch_tail_basis(
             "operation": "tail_basis",
             "programmes": _dump_deal_map(programmes),
             "yelt": encode_yelt(yelt, is_industry=False),
+            "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "shares": [
                 {"programme_id": programme_id, "layer_id": layer_id, "share": share}

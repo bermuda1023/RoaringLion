@@ -47,6 +47,7 @@ from app.engine.pareto_burn import (
 from app.engine.yelt_reshaper import (
     CalibrateUpliftRequest,
     CalibrateUpliftResponse,
+    ProgrammeYeltReshapeRequest,
     YeltReshapeRequest,
     YeltReshapeResponse,
     calibrate_uplift_curve,
@@ -130,6 +131,7 @@ from app.models.phase1 import (
     ContractFull,
     ContractNoteCreate,
     ContractNoteOut,
+    ContractUpdate,
     LinkPriorRequest,
     ProgrammeProfile,
     RenewalChainRow,
@@ -1959,5 +1961,81 @@ def create_extended_router(
             applied=applied,
             note="Reset peril uplift to Unadjusted (1.0×)." if req.reset_to_unadjusted else "Piecewise severity curve previewed/applied to programme Adjusted View (UpliftSet) — flows into Structuring Studio, Deal Analytics, Portfolio Returns, Euler Co-TVaR, and Optimizer.",
         )
+
+    @router.post("/api/programmes/{programme_id}/reshape-yelt", response_model=YeltReshapeResponse)
+    def post_reshape_programme_yelt(programme_id: str, req: ProgrammeYeltReshapeRequest) -> YeltReshapeResponse:
+        """Deal-scoped non-destructive YELT reshape (severity, Poisson / NegBin / Year-Block frequency, OEP & AEP targets).
+
+        When applyToProgramme=True, registers a derived Simulation Set and attaches it ONLY to this
+        programme's sim_set_id so every other deal in the portfolio remains untouched and rolls up cleanly.
+        """
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        prog = contract_to_programme_deal(c)
+        src_sim_id = prog.sim_set_id or base_sim_id
+        sim_detail = next((s for s in sim_store.list_sim_sets() if s.sim_set_id == src_sim_id), None)
+        yelt = sim_store.get_yelt(src_sim_id)
+        rp_key = (req.region_peril_key or "ALL").strip() or "ALL"
+        save_label = (
+            f"{c.cedent_name} — {c.programme_name} ({rp_key} · {req.frequency_mode})"
+            if req.apply_to_programme
+            else None
+        )
+        full_req = YeltReshapeRequest(
+            sim_set_id=src_sim_id,
+            region_peril_key=rp_key,
+            severity_factor=req.severity_factor,
+            frequency_factor=req.frequency_factor,
+            frequency_mode=req.frequency_mode,
+            clustering_dispersion=req.clustering_dispersion,
+            oep_targets=req.oep_targets,
+            aep_targets=req.aep_targets,
+            seed=req.seed,
+            save_as_name=save_label,
+        )
+        new_table, resp = reshape_yelt_curve(
+            yelt,
+            full_req,
+            is_industry=bool(sim_detail.is_industry_catalog) if sim_detail else False,
+        )
+        if req.apply_to_programme:
+            saved = sim_store.register_derived(
+                new_table,
+                lineage,
+                breadcrumb=[
+                    BreadcrumbStep(
+                        entity_type="SIM_SET",
+                        entity_id=yelt.sim_set_id,
+                        label=yelt.name,
+                        content_hash=yelt.content_hash,
+                    ),
+                    BreadcrumbStep(
+                        entity_type="PROGRAMME",
+                        entity_id=c.programme_id,
+                        label=f"{c.cedent_name} — {c.programme_name}",
+                        content_hash=c.content_hash,
+                    ),
+                ],
+                parameters=full_req.model_dump(),
+                is_industry=False,
+            )
+            contract_store.update_contract(programme_id, ContractUpdate(sim_set_id=saved.sim_set_id))
+            if on_contracts_changed is not None:
+                on_contracts_changed()
+            resp.saved_sim_set_id = saved.sim_set_id
+            resp.saved_name = saved.name
+        return resp
+
+    @router.post("/api/programmes/{programme_id}/reset-yelt")
+    def post_reset_programme_yelt(programme_id: str) -> dict[str, str]:
+        """Reset only this programme's Simulation Set back to the default base vendor YELT."""
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        contract_store.update_contract(programme_id, ContractUpdate(sim_set_id=base_sim_id))
+        if on_contracts_changed is not None:
+            on_contracts_changed()
+        return {"programmeId": programme_id, "simSetId": base_sim_id}
 
     return router

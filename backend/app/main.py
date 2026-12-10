@@ -399,6 +399,19 @@ def evaluate_programme(programme_id: str) -> DagEvalResponse:
     return resp
 
 
+def _custom_yelts_for_deals(deals: list[ProgrammeDeal], base_sim_id: str) -> dict[str, YeltTable]:
+    """Load any deal-specific Simulation Sets (e.g. per-programme reshaped YELTs) distinct from base_sim_id."""
+    out: dict[str, YeltTable] = {}
+    for d in deals:
+        sid = d.sim_set_id
+        if sid and sid != base_sim_id and sid not in out:
+            try:
+                out[sid] = SIM_STORE.get_yelt(sid)
+            except KeyError:
+                pass
+    return out
+
+
 @app.get("/api/programmes/{programme_id}/deal-analytics", response_model=DealAnalyticsResponse)
 def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
     """Programme EP and marginal impact. Aggregates and existing trials only."""
@@ -409,6 +422,7 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
     all_deals = {row.programme_id: contract_to_programme_deal(row) for row in all_contracts}
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     try:
         return dispatch_deal_analytics(
             subject=all_deals[programme_id],
@@ -420,6 +434,7 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
             exclude_programme_id=programme_id,
+            yelt_by_sim_id=custom_yelts or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -437,6 +452,7 @@ def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
     shares = {(layer.programme_id, layer.layer_id): layer.share for layer in req.layers}
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     try:
         return dispatch_tail_basis(
             programmes=all_deals,
@@ -448,6 +464,7 @@ def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
             view=view,
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
+            yelt_by_sim_id=custom_yelts or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -715,6 +732,7 @@ def get_portfolio_rollup(
     bound = [all_deals[c.programme_id] for c in all_contracts if c.status == ProgrammeStatus.BOUND]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     try:
         return dispatch_portfolio_rollup(
             portfolio_id="fund-main-j27",
@@ -730,6 +748,7 @@ def get_portfolio_rollup(
             include_hedges=include_hedges,
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
+            yelt_by_sim_id=custom_yelts or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

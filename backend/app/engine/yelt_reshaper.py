@@ -55,6 +55,18 @@ class YeltReshapeRequest(CamelModel):
     save_as_name: str | None = None
 
 
+class ProgrammeYeltReshapeRequest(CamelModel):
+    region_peril_key: str = "ALL"
+    severity_factor: float = Field(default=1.0, ge=0.1, le=10.0)
+    frequency_factor: float = Field(default=1.0, ge=0.1, le=5.0)
+    frequency_mode: FrequencyMode = "POISSON"
+    clustering_dispersion: float = Field(default=2.5, ge=1.0, le=20.0)
+    oep_targets: list[OepTargetPoint] = Field(default_factory=list)
+    aep_targets: list[OepTargetPoint] = Field(default_factory=list)
+    seed: int = Field(default=2027, ge=0, le=2_147_483_647)
+    apply_to_programme: bool = False
+
+
 class YeltReshapeResponse(CamelModel):
     sim_set_id: str
     region_peril_key: str
