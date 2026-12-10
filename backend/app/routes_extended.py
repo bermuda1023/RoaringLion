@@ -1840,7 +1840,7 @@ def create_extended_router(
         )
         ev_map = (vectors or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
         num_trials = max(1, int(yelt.num_trials))
-        rp_ids = yelt.region_peril_ids
+        rp_ids = yelt.rp_ids
         all_contracts = contract_store.list_contracts()
         layers = contract_layers(c, all_contracts=all_contracts)
         out: list[LayerPerilCatElRow] = []

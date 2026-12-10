@@ -148,9 +148,9 @@ def reshape_yelt_curve(
     rp_filter = _matching_rp_ids(req.region_peril_key)
 
     t_ids = np.asarray(yelt.trial_ids, dtype=np.uint32).copy()
-    e_ids = np.asarray(yelt.event_ids, dtype=np.uint32).copy()
+    e_ids = np.asarray(yelt.event_ids, dtype=np.uint64).copy()
     days = np.asarray(yelt.day_of_year, dtype=np.uint16).copy()
-    rp_ids = np.asarray(yelt.region_peril_ids, dtype=np.int32).copy()
+    rp_ids = np.asarray(yelt.rp_ids, dtype=np.int32).copy()
     losses = np.asarray(yelt.losses, dtype=np.float64).copy()
 
     def _mask(r_arr: np.ndarray) -> np.ndarray:
@@ -255,9 +255,13 @@ def reshape_yelt_curve(
                     )
             window_high = window_low
 
-    # Sort by (trial_id, day_of_year) for canonical Rust kernel ordering
-    order = np.lexsort((days, t_ids))
-    t_ids, e_ids, days, rp_ids, losses = t_ids[order], e_ids[order], days[order], rp_ids[order], losses[order]
+    # Sort by (trial_id, day_of_year, event_id) for canonical Rust kernel ordering
+    order = np.lexsort((e_ids, days, t_ids))
+    t_ids = np.ascontiguousarray(t_ids[order], dtype=np.uint32)
+    e_ids = np.ascontiguousarray(e_ids[order], dtype=np.uint64)
+    days = np.ascontiguousarray(days[order], dtype=np.uint16)
+    rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
+    losses = np.ascontiguousarray(losses[order], dtype=np.float64)
 
     after_mask = _mask(rp_ids)
     after_oep_vec, after_aep_vec = _oep_aep_by_trial(t_ids[after_mask], losses[after_mask], n_trials)
@@ -299,7 +303,7 @@ def reshape_yelt_curve(
         trial_ids=t_ids,
         event_ids=e_ids,
         day_of_year=days,
-        region_peril_ids=rp_ids,
+        rp_ids=rp_ids,
         losses=losses,
         content_hash=new_hash,
     )
@@ -362,11 +366,11 @@ def calibrate_uplift_curve(
         mask = np.ones(yelt.losses.shape[0], dtype=bool)
     else:
         matched_rps = [REGION_PERILS[i] for i in sorted(rp_filter) if 0 <= i < len(REGION_PERILS)]
-        mask = np.isin(yelt.region_peril_ids, list(rp_filter))
+        mask = np.isin(yelt.rp_ids, list(rp_filter))
 
     n_trials = max(1, int(yelt.num_trials))
     t_sub = yelt.trial_ids[mask]
-    rp_sub = yelt.region_peril_ids[mask]
+    rp_sub = yelt.rp_ids[mask]
     l_unadj = np.asarray(yelt.losses[mask], dtype=np.float64)
 
     unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials)
