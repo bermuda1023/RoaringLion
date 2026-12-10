@@ -1901,22 +1901,30 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Contract not found")
         prog = contract_to_programme_deal(c)
         yelt = sim_store.get_yelt(prog.sim_set_id)
-        matched_rps, curve_pts = calibrate_uplift_curve(yelt, req.peril, req.target_rp_curve, req.blend_weight_pct)
+        matched_rps, curve_pts, ep_rows, u_aal, c_aal, p_aal = calibrate_uplift_curve(
+            yelt,
+            req.peril,
+            req.target_rp_curve,
+            req.blend_weight_pct,
+            current_rules=list(c.uplift_set.rules),
+            reset_to_unadjusted=req.reset_to_unadjusted,
+        )
         applied = False
-        if req.apply_to_uplift_set and curve_pts:
+        if req.apply_to_uplift_set:
             from app.models.domain import UpliftRule
 
             target_rps = [rp for rp in matched_rps if rp in (c.region_perils or matched_rps)] or matched_rps[:1] or ["ALL"]
             existing_rules = [r for r in c.uplift_set.rules if r.region_peril_key not in target_rps]
             new_rules = list(existing_rules)
-            for rp_key in target_rps:
-                new_rules.append(
-                    UpliftRule(
-                        region_peril_key=rp_key,
-                        flat_severity_factor=1.0,
-                        curve_points=curve_pts,
+            if not req.reset_to_unadjusted and curve_pts:
+                for rp_key in target_rps:
+                    new_rules.append(
+                        UpliftRule(
+                            region_peril_key=rp_key,
+                            flat_severity_factor=1.0,
+                            curve_points=curve_pts,
+                        )
                     )
-                )
             contract_store.update_uplift_set(programme_id, c.uplift_set.name, new_rules, lineage)
             applied = True
         return CalibrateUpliftResponse(
@@ -1925,8 +1933,12 @@ def create_extended_router(
             matched_region_perils=matched_rps,
             blend_weight_pct=req.blend_weight_pct,
             curve_points=curve_pts,
+            ep_preview=ep_rows,
+            unadjusted_aal=u_aal,
+            current_adjusted_aal=c_aal,
+            proposed_adjusted_aal=p_aal,
             applied=applied,
-            note="Piecewise severity curve saved to programme Adjusted View (UpliftSet) — flows into Structuring Studio, Portfolio Returns, Euler Co-TVaR, and Optimizer.",
+            note="Reset peril uplift to Unadjusted (1.0×)." if req.reset_to_unadjusted else "Piecewise severity curve previewed/applied to programme Adjusted View (UpliftSet) — flows into Structuring Studio, Deal Analytics, Portfolio Returns, Euler Co-TVaR, and Optimizer.",
         )
 
     return router

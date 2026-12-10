@@ -69,7 +69,19 @@ class CalibrateUpliftRequest(CamelModel):
     peril: str
     target_rp_curve: list[OepTargetPoint] = Field(default_factory=list)
     blend_weight_pct: float = Field(default=50.0, ge=0.0, le=100.0)
-    apply_to_uplift_set: bool = True
+    apply_to_uplift_set: bool = False
+    reset_to_unadjusted: bool = False
+
+
+class CalibrateEpRow(CamelModel):
+    return_period: int
+    unadjusted_oep: float
+    current_adjusted_oep: float
+    proposed_adjusted_oep: float
+    target_oep: float | None = None
+    unadjusted_aep: float
+    current_adjusted_aep: float
+    proposed_adjusted_aep: float
 
 
 class CalibrateUpliftResponse(CamelModel):
@@ -78,6 +90,10 @@ class CalibrateUpliftResponse(CamelModel):
     matched_region_perils: list[str] = Field(default_factory=list)
     blend_weight_pct: float
     curve_points: list[CurvePoint] = Field(default_factory=list)
+    ep_preview: list[CalibrateEpRow] = Field(default_factory=list)
+    unadjusted_aal: float = 0.0
+    current_adjusted_aal: float = 0.0
+    proposed_adjusted_aal: float = 0.0
     applied: bool = False
     note: str = ""
 
@@ -303,13 +319,43 @@ def reshape_yelt_curve(
     return new_table, resp
 
 
+def _interpolate_curve_vec(losses: np.ndarray, pts: list[CurvePoint]) -> np.ndarray:
+    if not pts or losses.size == 0:
+        return np.ones_like(losses, dtype=np.float64)
+    xs = np.array([float(p.loss_threshold) for p in pts], dtype=np.float64)
+    ys = np.array([float(p.factor) for p in pts], dtype=np.float64)
+    return np.interp(losses, xs, ys)
+
+
+def _apply_rules_preview(losses: np.ndarray, rp_ids: np.ndarray, rules: list[Any]) -> np.ndarray:
+    out = losses.astype(np.float64).copy()
+    for r in rules:
+        key = str(getattr(r, "region_peril_key", "ALL") or "ALL").upper()
+        if key == "ALL":
+            mask = out > 0
+        else:
+            rp_set = _matching_rp_ids(key)
+            mask = (out > 0) & np.isin(rp_ids, list(rp_set or set()))
+        if not np.any(mask):
+            continue
+        flat = float(getattr(r, "flat_severity_factor", 1.0) or 1.0)
+        add = float(getattr(r, "additive_load", 0.0) or 0.0)
+        c_pts = list(getattr(r, "curve_points", None) or [])
+        cf = _interpolate_curve_vec(out[mask], c_pts)
+        out[mask] = np.maximum(0.0, out[mask] * flat * cf + add)
+    return out
+
+
 def calibrate_uplift_curve(
     yelt: YeltTable,
     peril: str,
     target_rp_curve: list[OepTargetPoint],
     blend_weight_pct: float,
-) -> tuple[list[str], list[CurvePoint]]:
-    """Compute piecewise severity CurvePoint[] mapping unadjusted peril OEP onto blended target OEP."""
+    *,
+    current_rules: list[Any] | None = None,
+    reset_to_unadjusted: bool = False,
+) -> tuple[list[str], list[CurvePoint], list[CalibrateEpRow], float, float, float]:
+    """Compute piecewise severity CurvePoint[] + full before/current/proposed EP preview."""
     rp_filter = _matching_rp_ids(peril)
     if rp_filter is None:
         matched_rps = list(REGION_PERILS)
@@ -318,23 +364,57 @@ def calibrate_uplift_curve(
         matched_rps = [REGION_PERILS[i] for i in sorted(rp_filter) if 0 <= i < len(REGION_PERILS)]
         mask = np.isin(yelt.region_peril_ids, list(rp_filter))
 
-    oep_vec, _ = _oep_aep_by_trial(yelt.trial_ids[mask], yelt.losses[mask], max(1, int(yelt.num_trials)))
+    n_trials = max(1, int(yelt.num_trials))
+    t_sub = yelt.trial_ids[mask]
+    rp_sub = yelt.region_peril_ids[mask]
+    l_unadj = np.asarray(yelt.losses[mask], dtype=np.float64)
+
+    unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials)
+    unadj_aal = float(np.sum(l_unadj)) / float(n_trials)
+
+    l_cur = _apply_rules_preview(l_unadj, rp_sub, list(current_rules or []))
+    cur_oep_vec, cur_aep_vec = _oep_aep_by_trial(t_sub, l_cur, n_trials)
+    cur_aal = float(np.sum(l_cur)) / float(n_trials)
+
     w = max(0.0, min(1.0, float(blend_weight_pct) / 100.0))
+    target_by_rp = {int(round(p.return_period)): float(p.target_loss) for p in target_rp_curve}
 
-    raw_pts: list[tuple[float, float]] = []
-    for pt in sorted(target_rp_curve, key=lambda p: p.return_period):
-        model_val = _rp_value(oep_vec, pt.return_period)
-        if model_val <= 1e-4:
-            continue
-        target_val = (1.0 - w) * model_val + w * float(pt.target_loss)
-        factor = max(0.2, min(5.0, target_val / model_val))
-        raw_pts.append((round(model_val, 3), round(factor, 4)))
-
-    # Deduplicate strictly increasing loss_threshold
     dedup: list[CurvePoint] = []
-    seen_thr: set[float] = set()
-    for thr, fac in sorted(raw_pts, key=lambda x: x[0]):
-        if thr not in seen_thr:
-            seen_thr.add(thr)
-            dedup.append(CurvePoint(loss_threshold=thr, factor=fac))
-    return matched_rps, dedup
+    if not reset_to_unadjusted:
+        raw_pts: list[tuple[float, float]] = []
+        for pt in sorted(target_rp_curve, key=lambda p: p.return_period):
+            model_val = _rp_value(unadj_oep_vec, pt.return_period)
+            if model_val <= 1e-4:
+                continue
+            target_val = (1.0 - w) * model_val + w * float(pt.target_loss)
+            factor = max(0.2, min(5.0, target_val / model_val))
+            raw_pts.append((round(model_val, 3), round(factor, 4)))
+
+        seen_thr: set[float] = set()
+        for thr, fac in sorted(raw_pts, key=lambda x: x[0]):
+            if thr not in seen_thr:
+                seen_thr.add(thr)
+                dedup.append(CurvePoint(loss_threshold=thr, factor=fac))
+
+    if reset_to_unadjusted or not dedup:
+        l_prop = l_unadj.copy()
+    else:
+        cf = _interpolate_curve_vec(l_unadj, dedup)
+        l_prop = np.maximum(0.0, l_unadj * cf)
+    prop_oep_vec, prop_aep_vec = _oep_aep_by_trial(t_sub, l_prop, n_trials)
+    prop_aal = float(np.sum(l_prop)) / float(n_trials)
+
+    ep_rows = [
+        CalibrateEpRow(
+            return_period=rp,
+            unadjusted_oep=round(_rp_value(unadj_oep_vec, rp), 3),
+            current_adjusted_oep=round(_rp_value(cur_oep_vec, rp), 3),
+            proposed_adjusted_oep=round(_rp_value(prop_oep_vec, rp), 3),
+            target_oep=round(target_by_rp[rp], 3) if rp in target_by_rp else None,
+            unadjusted_aep=round(_rp_value(unadj_aep_vec, rp), 3),
+            current_adjusted_aep=round(_rp_value(cur_aep_vec, rp), 3),
+            proposed_adjusted_aep=round(_rp_value(prop_aep_vec, rp), 3),
+        )
+        for rp in RESHA_RPS
+    ]
+    return matched_rps, dedup, ep_rows, round(unadj_aal, 4), round(cur_aal, 4), round(prop_aal, 4)

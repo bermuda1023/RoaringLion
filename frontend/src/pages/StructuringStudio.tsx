@@ -174,6 +174,7 @@ export function StructuringStudio({
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['contracts'] });
     qc.invalidateQueries({ queryKey: ['dagEval'] });
+    qc.invalidateQueries({ queryKey: ['deal-analytics'] });
     qc.invalidateQueries({ queryKey: ['portfolio'] });
     qc.invalidateQueries({ queryKey: ['staleness'] });
     qc.invalidateQueries({ queryKey: ['contractLayers'] });
@@ -267,6 +268,9 @@ export function StructuringStudio({
       setUpliftDirty(false);
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['contractLayers'] });
+      qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['staleness'] });
     },
