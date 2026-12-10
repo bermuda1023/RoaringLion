@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
-import { fetchJson } from '../api/client';
+import { api, fetchJson, postJson } from '../api/client';
 import type { GraphSpec, NodeViewMetrics, ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
@@ -109,6 +109,98 @@ export function StudioPerilBlendPanel({
     onSuccess: (res) => {
       qc.setQueryData(['programmePerilModels', programmeId], res);
       setSaveMsg('Per-peril EL blend weights saved (100% basis).');
+    },
+  });
+
+  const skewAdjustedMut = useMutation({
+    mutationFn: async () => {
+      if (!activeModel) throw new Error('Save a peril parametrization in Burn & Claims first');
+      const expWeightPct = Math.max(0, Math.min(100, Math.round(((activeW.burn + activeW.pareto) / wSum) * 100)));
+      // Build target RP curve from the saved parametrization
+      const u = Math.max(0.1, activeModel.thresholdM);
+      const lam = Math.max(1e-6, activeModel.annualFrequencyLambda);
+      const targetRpCurve = [2, 5, 10, 25, 50, 100, 250].map((rp) => {
+        const ts = -Math.log(1 - 1 / rp) / lam;
+        let sev = u;
+        if (ts < 1) {
+          if (activeModel.modelFamily === 'PARETO' && activeModel.alpha) {
+            sev = u * Math.max(ts, 1e-9) ** (-1 / activeModel.alpha);
+          } else if (activeModel.modelFamily === 'GPD' && activeModel.xi != null && activeModel.sigma != null) {
+            sev = Math.abs(activeModel.xi) < 1e-6
+              ? u - activeModel.sigma * Math.log(Math.max(ts, 1e-9))
+              : u + (activeModel.sigma / activeModel.xi) * (Math.max(ts, 1e-9) ** -activeModel.xi - 1);
+          } else {
+            sev = u * (1 + Math.log(rp));
+          }
+        }
+        if (activeModel.tailCapM != null) sev = Math.min(sev, activeModel.tailCapM);
+        return { returnPeriod: rp, targetLoss: Number(sev.toFixed(3)) };
+      });
+
+      try {
+        await postJson(`/api/programmes/${encodeURIComponent(programmeId)}/calibrate-uplift`, {
+          programmeId,
+          peril: selectedPeril,
+          targetRpCurve,
+          blendWeightPct: expWeightPct > 0 ? expWeightPct : 50,
+          applyToUpliftSet: true,
+        });
+        return { mode: 'piecewise' as const, weight: expWeightPct > 0 ? expWeightPct : 50 };
+      } catch (err) {
+        const msg = String((err as Error)?.message ?? '');
+        if (!/not found|404/i.test(msg)) throw err;
+        // Fallback to live PUT /api/programmes/{id}/uplifts using calibrated flat severity ratio
+        let sumCat = 0;
+        let sumBlend = 0;
+        for (const node of graphLayers) {
+          const p = node.params ?? {};
+          const att = numParam(p.occAttachment ?? p.aggAttachment ?? p.trigger ?? 0);
+          const lim = numParam(p.occLimit ?? p.aggLimit ?? p.limit ?? 0);
+          const reinst = p.reinstatements != null && p.reinstatements !== '' ? Number(p.reinstatements) : null;
+          const catRow = perilCatByLayer.get(node.nodeId);
+          const catEl = catRow
+            ? (selectedPeril && selectedPeril !== 'ALL' ? (catRow.byPeril[selectedPeril] ?? 0) : catRow.totalCatEl100M)
+            : adjById[node.nodeId]
+              ? adjById[node.nodeId].el / (numParam(p.placedShare) > 1e-6 ? numParam(p.placedShare) : 1)
+              : 0;
+          const ev = evalPerilModelOnLayer(activeModel, att, lim, reinst);
+          const bEl = (activeW.cat * catEl + activeW.burn * ev.histBurnEl100 + activeW.pareto * ev.paretoEl100) / wSum;
+          sumCat += catEl;
+          sumBlend += bEl;
+        }
+        const ratio = sumCat > 1e-6 ? Math.max(0.2, Math.min(5.0, sumBlend / sumCat)) : 1.0;
+        const matchedRps = (programme.regionPerils ?? []).filter(
+          (rp) => selectedPeril === 'ALL' || rp.toUpperCase().endsWith(`-${selectedPeril}`),
+        );
+        const targetRps = matchedRps.length > 0 ? matchedRps : ['ALL'];
+        const existingRules = (programme.upliftSet?.rules ?? []).filter(
+          (r) => !targetRps.includes(r.regionPerilKey),
+        );
+        const nextRules = [
+          ...existingRules,
+          ...targetRps.map((rpKey) => ({
+            regionPerilKey: rpKey,
+            growthFactor: Number(ratio.toFixed(3)),
+            itvLoad: 1.0,
+            leLoad: 1.0,
+            flatSeverityFactor: Number(ratio.toFixed(3)),
+            curvePoints: [],
+            additiveLoad: 0.0,
+          })),
+        ];
+        await api.updateUplifts(programmeId, nextRules);
+        return { mode: 'flat' as const, factor: Number(ratio.toFixed(3)) };
+      }
+    },
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
+      setSaveMsg(
+        res.mode === 'piecewise'
+          ? `Applied ${res.weight}% ${selectedPeril} piecewise severity curve to Adjusted View UpliftSet — DAG, rollups & Optimizer updated.`
+          : `Applied ${res.factor}× ${selectedPeril} calibrated severity factor to Adjusted View UpliftSet — DAG, rollups & Optimizer updated.`,
+      );
     },
   });
 
@@ -254,6 +346,16 @@ export function StudioPerilBlendPanel({
               type="button"
               className="btn btn-ghost"
               style={{ fontSize: 11, padding: '4px 8px' }}
+              title="Skew this programme's Adjusted View (UpliftSet) toward the current blended experience curve so correlated rollups & Optimizer reflect it."
+              disabled={skewAdjustedMut.isPending}
+              onClick={() => skewAdjustedMut.mutate()}
+            >
+              {skewAdjustedMut.isPending ? 'Applying…' : 'Skew Adjusted View'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ fontSize: 11, padding: '4px 8px' }}
               disabled={saveWeightsMut.isPending}
               onClick={() => {
                 const next = { ...weights, [selectedPeril]: { cat: 100, burn: 0, pareto: 0 } };
@@ -272,6 +374,7 @@ export function StudioPerilBlendPanel({
       )}
 
       {saveMsg && <div className="success-banner" style={{ marginBottom: 8 }}>{saveMsg}</div>}
+      {skewAdjustedMut.isError && <div className="error-banner" style={{ marginBottom: 8 }}>{String((skewAdjustedMut.error as Error).message)}</div>}
 
       {activeModel && (
       <div className="table-wrap">

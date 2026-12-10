@@ -1914,7 +1914,7 @@ def create_extended_router(
                     UpliftRule(
                         region_peril_key=rp_key,
                         flat_severity_factor=1.0,
-                        severity_curve=curve_pts,
+                        curve_points=curve_pts,
                     )
                 )
             contract_store.update_uplift_set(programme_id, c.uplift_set.name, new_rules, lineage)

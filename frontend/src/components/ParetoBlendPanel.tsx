@@ -260,7 +260,6 @@ export function ParetoBlendPanel({
   const [thresholdStr, setThresholdStr] = useState('');
   const [tailCapStr, setTailCapStr] = useState('');
   const [fitResult, setFitResult] = useState<ParetoFitResponse | null>(null);
-  const [calibrateBlendPct, setCalibrateBlendPct] = useState<number>(50);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
   const hasScopeFlags = useMemo(() => events.some((e) => e.included === true), [events]);
@@ -615,33 +614,6 @@ function fitParetoLocal(
     },
   });
 
-  const calibrateUpliftMut = useMutation({
-    mutationFn: () => {
-      if (!fitResult) throw new Error('Fit a curve first');
-      return postJson<{ applied: boolean; curvePoints: Array<{ lossThreshold: number; factor: number }>; note: string }>(
-        `/api/programmes/${encodeURIComponent(programmeId)}/calibrate-uplift`,
-        {
-          programmeId,
-          peril: (selectedPeril || 'ALL').toUpperCase(),
-          targetRpCurve: fitResult.returnPeriodCurve.map((p) => ({
-            returnPeriod: p.returnPeriod,
-            targetLoss: p.severityM,
-          })),
-          blendWeightPct: calibrateBlendPct,
-          applyToUpliftSet: true,
-        },
-      );
-    },
-    onSuccess: (res) => {
-      qc.invalidateQueries({ queryKey: ['programmes'] });
-      qc.invalidateQueries({ queryKey: ['dagEval'] });
-      qc.invalidateQueries({ queryKey: ['portfolio'] });
-      setSaveMsg(
-        `Applied ${calibrateBlendPct}% ${selectedPeril} ${fitResult?.modelFamily ?? 'Pareto'} piecewise severity curve (${res.curvePoints.length} points) to Programme Adjusted View UpliftSet — rollups, Euler Co-TVaR, and Optimizer now reflect this view.`,
-      );
-    },
-  });
-
   return (
     <div className="panel" data-testid="pareto-blend-panel" style={{ marginTop: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
@@ -754,7 +726,6 @@ function fitParetoLocal(
 
       {fitMut.isError && <div className="error-banner">{String((fitMut.error as Error).message)}</div>}
       {saveFittedMut.isError && <div className="error-banner">{String((saveFittedMut.error as Error).message)}</div>}
-      {calibrateUpliftMut.isError && <div className="error-banner">{String((calibrateUpliftMut.error as Error).message)}</div>}
       {saveMsg && <div className="success-banner" style={{ marginBottom: 8 }}>{saveMsg}</div>}
       {savedPerilSummary.length > 0 && (
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8, fontSize: 11 }}>
@@ -828,37 +799,14 @@ function fitParetoLocal(
                 <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent-soft)' }}>
                   Fitted Layer Expected Losses — 100% Basis ({fitResult.modelFamily} · Peril: {selectedPeril})
                 </span>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-muted)' }}>
-                    Skew Weight %
-                    <input
-                      type="number"
-                      min={5}
-                      max={100}
-                      step={5}
-                      value={calibrateBlendPct}
-                      onChange={(e) => setCalibrateBlendPct(Math.max(5, Math.min(100, Number(e.target.value) || 50)))}
-                      style={{ width: 56, textAlign: 'right', fontSize: 11 }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    title="Calibrate piecewise severity curve on this programme's Adjusted View (UpliftSet) so correlated portfolio rollups & optimizer reflect this experience view."
-                    onClick={() => calibrateUpliftMut.mutate()}
-                    disabled={calibrateUpliftMut.isPending}
-                  >
-                    {calibrateUpliftMut.isPending ? 'Calibrating…' : 'Skew Adjusted View (Uplift Curve)'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => saveFittedMut.mutate()}
-                    disabled={saveFittedMut.isPending}
-                  >
-                    {saveFittedMut.isPending ? 'Saving…' : `Save ${selectedPeril} Fitted ELs to Structuring Studio`}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => saveFittedMut.mutate()}
+                  disabled={saveFittedMut.isPending}
+                >
+                  {saveFittedMut.isPending ? 'Saving…' : `Save ${selectedPeril} Parametrization to Structuring Studio`}
+                </button>
               </div>
               <div className="table-wrap">
                 <table className="dense-table">
