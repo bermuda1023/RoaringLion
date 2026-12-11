@@ -417,7 +417,37 @@ export function CurveShiftingMethodology({ onClose }: { onClose?: () => void }) 
       </section>
 
       <section className="method-lecture">
-        <h2>5. Quick Guide — Which Method Should I Use?</h2>
+        <h2>5. Key Parameters: Seed, Dispersion (D) &amp; Portfolio Rollups</h2>
+        <ul style={{ margin: '6px 0 10px 18px', fontSize: 13, lineHeight: 1.55 }}>
+          <li>
+            <strong>Seed (e.g. <code>2027</code>):</strong> the starting number for the random number generator that picks
+            which catalog events to clone and which simulated years (<code>1…N</code>) receive them. Same settings + same
+            seed always produce the <strong>exact same YELT, EL, and TVaR</strong> for full auditability. Change the seed
+            only if you want a fresh random draw to check sensitivity to simulation noise; otherwise leave it at <code>2027</code>.
+          </li>
+          <li>
+            <strong>Dispersion (D, e.g. <code>2.5</code> — Clustered NegBin only):</strong> controls how tightly added
+            events cluster into active burst seasons (the variance-to-mean ratio <code>D = Var(N) / E[N]</code>).
+            It does <em>not</em> change average event frequency or ground-up AAL—only how events group across years:
+            <code> D = 1.0</code> is pure independent Poisson; <code>D = 2.0–3.5</code> produces realistic clustered
+            SCS, wildfire, or active hurricane seasons (recommended starting range for Aggregate XL); <code>D = 5.0+</code> creates
+            extreme boom-or-bust seasons.
+          </li>
+          <li>
+            <strong>Rolling Up Modified Deals With the Rest of the Book:</strong> <em>All</em> curve-shifting modes
+            (Severity Uplift, Poisson, Clustered NegBin, Year-Block, and OEP/AEP Targets) roll up cleanly with every
+            unmodified deal in Portfolio Returns, Deal Analytics, Euler Co-TVaR, and the Optimizer without breaking
+            anything—every trial <code>1…N</code> stays aligned across the book. In all modes, the deal’s original
+            events keep their exact original trial &amp; event IDs (preserving correlation with other deals). Only newly
+            cloned events in Poisson/NegBin land in new random years on that deal (making the added events slightly more
+            diversifying at the portfolio tail); use <strong>Year-Block Resampling</strong> on a shared Simulation Set
+            only when you want whole reshaped seasons to stay 100% synchronized across multiple deals simultaneously.
+          </li>
+        </ul>
+      </section>
+
+      <section className="method-lecture">
+        <h2>6. Quick Guide — Which Method Should I Use?</h2>
         <div className="table-wrap">
           <table className="dense-table">
             <thead>
