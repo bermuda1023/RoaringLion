@@ -136,7 +136,26 @@ function burnTargetsFromModel(model: FittedPerilModel): Record<number, number> {
   return out;
 }
 
-function SkewEpPreviewChart({ rows, peril }: { rows: CalibrateEpRow[]; peril: string }) {
+interface UnifiedEpRow {
+  returnPeriod: number;
+  beforeOep: number;
+  currentOep?: number;
+  afterOep: number;
+  beforeAep: number;
+  afterAep: number;
+  targetOep?: number | null;
+  targetAep?: number | null;
+}
+
+function SkewEpPreviewChart({
+  rows,
+  peril,
+  seriesMode,
+}: {
+  rows: UnifiedEpRow[];
+  peril: string;
+  seriesMode: 'BOTH' | 'OEP' | 'AEP';
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -150,9 +169,91 @@ function SkewEpPreviewChart({ rows, peril }: { rows: CalibrateEpRow[]; peril: st
       return;
     }
 
-    const targetPts = rows
+    const oepTargetPts = rows
       .filter((r) => r.targetOep != null && r.targetOep > 0)
       .map((r) => [r.returnPeriod, r.targetOep]);
+    const aepTargetPts = rows
+      .filter((r) => r.targetAep != null && r.targetAep > 0)
+      .map((r) => [r.returnPeriod, r.targetAep]);
+    const hasCurrentOep = rows.some((r) => r.currentOep != null && Math.abs(r.currentOep - r.beforeOep) > 1e-3);
+
+    const series: echarts.SeriesOption[] = [];
+    if (seriesMode === 'BOTH' || seriesMode === 'OEP') {
+      series.push(
+        {
+          name: 'Original OEP',
+          type: 'line',
+          smooth: true,
+          lineStyle: { color: '#94a3b8', width: 2, type: 'dashed' },
+          itemStyle: { color: '#94a3b8' },
+          data: rows.map((r) => [r.returnPeriod, r.beforeOep]),
+        },
+        ...(hasCurrentOep
+          ? [
+              {
+                name: 'Current Adj OEP',
+                type: 'line' as const,
+                smooth: true,
+                lineStyle: { color: '#e8a84a', width: 1.8 },
+                itemStyle: { color: '#e8a84a' },
+                data: rows.map((r) => [r.returnPeriod, r.currentOep ?? r.beforeOep]),
+              },
+            ]
+          : []),
+        {
+          name: 'Proposed OEP',
+          type: 'line',
+          smooth: true,
+          lineStyle: { color: '#0f766e', width: 2.5 },
+          itemStyle: { color: '#0f766e' },
+          data: rows.map((r) => [r.returnPeriod, r.afterOep]),
+        },
+        ...(oepTargetPts.length > 0
+          ? [
+              {
+                name: 'OEP Targets',
+                type: 'scatter' as const,
+                symbolSize: 8,
+                itemStyle: { color: '#10b981', borderColor: '#fff', borderWidth: 1 },
+                data: oepTargetPts,
+              },
+            ]
+          : []),
+      );
+    }
+
+    if (seriesMode === 'BOTH' || seriesMode === 'AEP') {
+      series.push(
+        {
+          name: 'Original AEP',
+          type: 'line',
+          smooth: true,
+          lineStyle: { color: '#cbd5e1', width: 2, type: 'dotted' },
+          itemStyle: { color: '#64748b' },
+          data: rows.map((r) => [r.returnPeriod, r.beforeAep]),
+        },
+        {
+          name: 'Proposed AEP',
+          type: 'line',
+          smooth: true,
+          lineStyle: { color: '#1d4ed8', width: 2.6 },
+          itemStyle: { color: '#1d4ed8' },
+          data: rows.map((r) => [r.returnPeriod, r.afterAep]),
+        },
+        ...(aepTargetPts.length > 0
+          ? [
+              {
+                name: 'AEP Targets',
+                type: 'scatter' as const,
+                symbol: 'diamond',
+                symbolSize: 9,
+                itemStyle: { color: '#4f46e5', borderColor: '#fff', borderWidth: 1 },
+                data: aepTargetPts,
+              },
+            ]
+          : []),
+      );
+    }
 
     chart.setOption({
       backgroundColor: 'transparent',
@@ -176,48 +277,12 @@ function SkewEpPreviewChart({ rows, peril }: { rows: CalibrateEpRow[]; peril: st
       },
       yAxis: {
         type: 'value',
-        name: `${peril} Ground-Up OEP ($M)`,
+        name: `${peril} Ground-Up Loss ($M)`,
         nameTextStyle: { color: chartTheme.text, fontSize: 10 },
         axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `$${v}M` },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },
-      series: [
-        {
-          name: 'Unadjusted Cat Model',
-          type: 'line',
-          smooth: true,
-          lineStyle: { color: '#94a3b8', width: 2, type: 'dashed' },
-          itemStyle: { color: '#94a3b8' },
-          data: rows.map((r) => [r.returnPeriod, r.unadjustedOep]),
-        },
-        {
-          name: 'Current Adjusted View',
-          type: 'line',
-          smooth: true,
-          lineStyle: { color: '#e8a84a', width: 2 },
-          itemStyle: { color: '#e8a84a' },
-          data: rows.map((r) => [r.returnPeriod, r.currentAdjustedOep]),
-        },
-        {
-          name: 'Proposed Skewed Adjusted',
-          type: 'line',
-          smooth: true,
-          lineStyle: { color: '#0284c7', width: 2.8 },
-          itemStyle: { color: '#0284c7' },
-          data: rows.map((r) => [r.returnPeriod, r.proposedAdjustedOep]),
-        },
-        ...(targetPts.length > 0
-          ? [
-              {
-                name: 'Target Points',
-                type: 'scatter' as const,
-                symbolSize: 8,
-                itemStyle: { color: '#10b981', borderColor: '#fff', borderWidth: 1 },
-                data: targetPts,
-              },
-            ]
-          : []),
-      ],
+      series,
     });
 
     const onResize = () => chart?.resize();
@@ -226,9 +291,9 @@ function SkewEpPreviewChart({ rows, peril }: { rows: CalibrateEpRow[]; peril: st
       window.removeEventListener('resize', onResize);
       chart?.dispose();
     };
-  }, [rows, peril]);
+  }, [rows, peril, seriesMode]);
 
-  return <div ref={ref} data-testid="skew-ep-preview-chart" style={{ width: '100%', height: 250, marginBottom: 10 }} />;
+  return <div ref={ref} data-testid="skew-ep-preview-chart" style={{ width: '100%', height: 255, marginBottom: 10 }} />;
 }
 
 export function StudioPerilBlendPanel({
@@ -297,14 +362,13 @@ export function StudioPerilBlendPanel({
 
   const [selectedPeril, setSelectedPeril] = useState<string>('');
   const [showMethod, setShowMethod] = useState(false);
-  const [shaperTab, setShaperTab] = useState<'SEVERITY' | 'YELT'>('SEVERITY');
-  const [yeltRpKey, setYeltRpKey] = useState<string>('ALL');
+  const [chartSeriesMode, setChartSeriesMode] = useState<'BOTH' | 'OEP' | 'AEP'>('BOTH');
+  const [yeltRpKey, setYeltRpKey] = useState<string>('');
   const [yeltSev, setYeltSev] = useState<string>('1.0');
   const [yeltFreq, setYeltFreq] = useState<string>('1.0');
   const [yeltFreqMode, setYeltFreqMode] = useState<DealFreqMode>('NEGATIVE_BINOMIAL');
   const [yeltDispersion, setYeltDispersion] = useState<string>('2.5');
   const [yeltSeed, setYeltSeed] = useState<string>('2027');
-  const [yeltOepTargets, setYeltOepTargets] = useState<Array<{ rp: string; loss: string }>>([]);
   const [yeltAepTargets, setYeltAepTargets] = useState<Array<{ rp: string; loss: string }>>([]);
   const [yeltPreview, setYeltPreview] = useState<DealYeltReshapeResponse | null>(null);
   const [weights, setWeights] = useState<Record<string, { cat: number; burn: number; pareto: number }>>({});
@@ -492,24 +556,39 @@ export function StudioPerilBlendPanel({
           t.targetLoss >= 0,
       );
 
+  const parsedAepTargets = useMemo(
+    () => parseTargetList(yeltAepTargets),
+    [yeltAepTargets],
+  );
+
+  const sevNum = Number(yeltSev) || 1.0;
+  const freqNum = Number(yeltFreq) || 1.0;
+  const usesDealYeltMode =
+    Math.abs(freqNum - 1.0) > 1e-4 ||
+    Math.abs(sevNum - 1.0) > 1e-4 ||
+    parsedAepTargets.length > 0;
+
+  const effectiveScopeKey = yeltRpKey || selectedPeril || 'ALL';
+
   const dealReshapeMut = useMutation({
     mutationFn: (applyToProgramme: boolean) =>
       postJson<DealYeltReshapeResponse>(
         `/api/programmes/${encodeURIComponent(programmeId)}/reshape-yelt`,
         {
-          regionPerilKey: yeltRpKey || selectedPeril || 'ALL',
-          severityFactor: Number(yeltSev) || 1.0,
-          frequencyFactor: Number(yeltFreq) || 1.0,
+          regionPerilKey: effectiveScopeKey,
+          severityFactor: sevNum,
+          frequencyFactor: freqNum,
           frequencyMode: yeltFreqMode,
           clusteringDispersion: Number(yeltDispersion) || 2.5,
-          oepTargets: parseTargetList(yeltOepTargets),
-          aepTargets: parseTargetList(yeltAepTargets),
+          oepTargets: parsedTargetCurve,
+          aepTargets: parsedAepTargets,
           seed: Number(yeltSeed) || 2027,
           applyToProgramme,
         },
       ),
     onSuccess: (res, apply) => {
       setYeltPreview(res);
+      setPreviewData(null);
       if (apply) {
         invalidateProgrammeAnalytics();
         setSaveMsg(
@@ -531,6 +610,66 @@ export function StudioPerilBlendPanel({
       setSaveMsg(`Reset this programme's modeling back to base Simulation Set (${res.simSetId}).`);
     },
   });
+
+  const unifiedPreviewRows: UnifiedEpRow[] = useMemo(() => {
+    if (yeltPreview && yeltPreview.curve.length > 0) {
+      const oepMap = new Map(parsedTargetCurve.map((p) => [Math.round(p.returnPeriod), p.targetLoss]));
+      const aepMap = new Map(parsedAepTargets.map((p) => [Math.round(p.returnPeriod), p.targetLoss]));
+      return yeltPreview.curve.map((r) => ({
+        returnPeriod: r.returnPeriod,
+        beforeOep: r.beforeOep,
+        afterOep: r.afterOep,
+        beforeAep: r.beforeAep,
+        afterAep: r.afterAep,
+        targetOep: oepMap.get(r.returnPeriod) ?? null,
+        targetAep: aepMap.get(r.returnPeriod) ?? null,
+      }));
+    }
+    if (previewData && previewData.epPreview.length > 0) {
+      return previewData.epPreview.map((r) => ({
+        returnPeriod: r.returnPeriod,
+        beforeOep: r.unadjustedOep,
+        currentOep: r.currentAdjustedOep,
+        afterOep: r.proposedAdjustedOep,
+        beforeAep: r.unadjustedAep,
+        afterAep: r.proposedAdjustedAep,
+        targetOep: r.targetOep,
+        targetAep: null,
+      }));
+    }
+    return [];
+  }, [yeltPreview, previewData, parsedTargetCurve, parsedAepTargets]);
+
+  const isPreviewPending = runCalibrateMut.isPending || dealReshapeMut.isPending;
+
+  const handleUnifiedPreview = () => {
+    if (usesDealYeltMode) {
+      dealReshapeMut.mutate(false);
+    } else {
+      setYeltPreview(null);
+      runCalibrateMut.mutate({ apply: false });
+    }
+  };
+
+  const handleUnifiedApply = () => {
+    if (usesDealYeltMode) {
+      dealReshapeMut.mutate(true);
+    } else {
+      setYeltPreview(null);
+      runCalibrateMut.mutate({ apply: true });
+    }
+  };
+
+  const handleUnifiedReset = () => {
+    setYeltSev('1.0');
+    setYeltFreq('1.0');
+    setYeltAepTargets([]);
+    setYeltPreview(null);
+    runCalibrateMut.mutate({ apply: true, reset: true });
+    if (programme.simSetId?.startsWith('sim-reshaped-')) {
+      resetYeltMut.mutate();
+    }
+  };
 
   const graphLayers = useMemo(
     () =>
@@ -626,7 +765,7 @@ export function StudioPerilBlendPanel({
         </div>
       )}
 
-      {/* Decoupled Interactive Adjusted View Curve Shaper (Preview Full EP Curve Before Committing) */}
+      {/* Unified Interactive Adjusted View Curve Shaper (Severity, Frequency, Clustering, OEP & AEP Targets + Visual EP Graph) */}
       {skewOpen && (
         <div
           data-testid="adjusted-view-skew-workbench"
@@ -638,55 +777,27 @@ export function StudioPerilBlendPanel({
             marginBottom: 12,
           }}
         >
+          {/* Top header: title, Deal YELT status, and quick curve-mimic presets */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10, paddingBottom: 8, borderBottom: '1px solid var(--border)' }}>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <button
-                type="button"
-                className={`tab ${shaperTab === 'SEVERITY' ? 'active' : ''}`}
-                onClick={() => setShaperTab('SEVERITY')}
-                title="Fast piecewise severity multiplier on existing events (UpliftSet). Best for Occurrence XL."
-              >
-                Severity Curve (UpliftSet)
-              </button>
-              <button
-                type="button"
-                className={`tab ${shaperTab === 'YELT' ? 'active' : ''}`}
-                onClick={() => {
-                  setShaperTab('YELT');
-                  if (yeltRpKey === 'ALL' && selectedPeril) setYeltRpKey(selectedPeril);
-                }}
-                title="Deal-specific Frequency scaling, Clustered Negative Binomial bursts, Year-Block resampling, and AEP/OEP targets — modifies ONLY this programme while rolling up with unmodified deals."
-              >
-                Frequency, Clustering &amp; AEP (Deal YELT)
-              </button>
-            </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 11, color: 'var(--text-muted)' }}>
-              <span>
-                Deal YELT: <code>{programme.simSetId}</code>
-              </span>
-              {programme.simSetId?.startsWith('sim-reshaped-') && (
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  style={{ fontSize: 10.5, padding: '2px 8px' }}
-                  disabled={resetYeltMut.isPending}
-                  onClick={() => resetYeltMut.mutate()}
-                >
-                  {resetYeltMut.isPending ? 'Resetting…' : 'Reset to Base YELT'}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {shaperTab === 'SEVERITY' && (
-          <>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
             <div>
-              <strong style={{ fontSize: 12, color: 'var(--accent-soft)' }}>
-                Skew Adjusted View EP Curve — Peril: {selectedPeril || 'ALL'}
+              <strong style={{ fontSize: 12.5, color: 'var(--accent-soft)' }}>
+                Deal Curve Shaper (Severity, Frequency &amp; Clustering) — {effectiveScopeKey}
               </strong>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                Choose a target to mimic or edit individual return-period OEP losses ($M), preview the full EP impact below, then commit to the programme&apos;s UpliftSet.
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 2 }}>
+                <span>
+                  Deal YELT: <code>{programme.simSetId}</code>
+                </span>
+                {programme.simSetId?.startsWith('sim-reshaped-') && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: 10.5, padding: '1px 7px' }}
+                    disabled={resetYeltMut.isPending}
+                    onClick={() => resetYeltMut.mutate()}
+                  >
+                    {resetYeltMut.isPending ? 'Resetting…' : 'Reset to Base YELT'}
+                  </button>
+                )}
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -694,7 +805,7 @@ export function StudioPerilBlendPanel({
                 type="button"
                 className={`tab ${mimicMode === 'PARETO' ? 'active' : ''}`}
                 disabled={!activeModel}
-                title={activeModel ? `Mimic saved ${activeModel.modelFamily} curve` : 'Save a Pareto/GPD fit in Burn & Claims first'}
+                title={activeModel ? `Populate OEP targets from saved ${activeModel.modelFamily} curve` : 'Save a Pareto/GPD fit in Burn & Claims first'}
                 onClick={() => setMimicMode('PARETO')}
               >
                 Mimic {activeModel ? activeModel.modelFamily : 'Pareto'}
@@ -712,13 +823,106 @@ export function StudioPerilBlendPanel({
                 className={`tab ${mimicMode === 'CUSTOM' ? 'active' : ''}`}
                 onClick={() => setMimicMode('CUSTOM')}
               >
-                Custom RP Targets
+                Custom Targets
               </button>
             </div>
           </div>
 
+          {/* Row 1: Severity, Frequency, Clustering & Scope controls all in one place */}
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 10 }}>
-            {mimicMode !== 'CUSTOM' && (
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+              Scope / Region-Peril
+              <select
+                aria-label="Deal Region-Peril"
+                value={yeltRpKey || selectedPeril || 'ALL'}
+                onChange={(e) => setYeltRpKey(e.target.value)}
+                style={{ minWidth: 136 }}
+              >
+                <option value="ALL">ALL Region-Perils</option>
+                {availablePerils.map((p) => (
+                  <option key={`p-${p}`} value={p}>
+                    Peril: {p}
+                  </option>
+                ))}
+                {(programme.regionPerils ?? []).map((rp) => (
+                  <option key={`rp-${rp}`} value={rp}>
+                    {rp}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label
+              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}
+              title="Flat severity multiplier on matching events (1.0 = unchanged)."
+            >
+              Severity ×
+              <input
+                aria-label="Deal Severity Multiplier"
+                type="number"
+                step="0.05"
+                min="0.1"
+                max="10"
+                value={yeltSev}
+                onChange={(e) => setYeltSev(e.target.value)}
+                style={{ width: 68 }}
+              />
+            </label>
+
+            <label
+              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}
+              title="Annual event frequency multiplier (>1 clones real events; <1 thins events). Key driver for Aggregate XL."
+            >
+              Frequency ×
+              <input
+                aria-label="Deal Frequency Multiplier"
+                type="number"
+                step="0.05"
+                min="0.1"
+                max="5"
+                value={yeltFreq}
+                onChange={(e) => setYeltFreq(e.target.value)}
+                style={{ width: 68 }}
+              />
+            </label>
+
+            <label
+              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}
+              title="Poisson: independent random years. Clustered NegBin: bursty active seasons (ideal for SCS/wildfire aggregates). Year-Block: clones whole active seasons, preserving correlation."
+            >
+              Frequency Mode
+              <select
+                aria-label="Deal Frequency Mode"
+                value={yeltFreqMode}
+                onChange={(e) => setYeltFreqMode(e.target.value as DealFreqMode)}
+                style={{ minWidth: 158 }}
+              >
+                <option value="POISSON">Uniform (Poisson)</option>
+                <option value="NEGATIVE_BINOMIAL">Clustered (NegBin)</option>
+                <option value="YEAR_BLOCK">Year-Block Resampling</option>
+              </select>
+            </label>
+
+            {yeltFreqMode === 'NEGATIVE_BINOMIAL' && (
+              <label
+                style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}
+                title="Variance-to-Mean ratio D = Var(N)/E[N]. 1.0 = Poisson; 2.5–4.0 = clustered burst seasons."
+              >
+                Dispersion (D)
+                <input
+                  aria-label="Deal Clustering Dispersion"
+                  type="number"
+                  step="0.25"
+                  min="1.0"
+                  max="20"
+                  value={yeltDispersion}
+                  onChange={(e) => setYeltDispersion(e.target.value)}
+                  style={{ width: 68 }}
+                />
+              </label>
+            )}
+
+            {mimicMode !== 'CUSTOM' && !usesDealYeltMode && (
               <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
                 Pull Toward Target ({skewStrengthPct}%)
                 <input
@@ -728,13 +932,31 @@ export function StudioPerilBlendPanel({
                   step={5}
                   value={skewStrengthPct}
                   onChange={(e) => setSkewStrengthPct(Number(e.target.value))}
-                  style={{ width: 150 }}
+                  style={{ width: 120 }}
                 />
               </label>
             )}
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+              Seed
+              <input
+                type="number"
+                step="1"
+                value={yeltSeed}
+                onChange={(e) => setYeltSeed(e.target.value)}
+                style={{ width: 68 }}
+              />
+            </label>
+          </div>
+
+          {/* Row 2: OEP Return-Period Targets ($M) + AEP Targets ($M) */}
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 8 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600, paddingBottom: 6 }}>
+              OEP Targets ($M):
+            </span>
             {EDITABLE_RPS.map((rp) => (
               <label key={rp} style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10.5, color: 'var(--text-muted)' }}>
-                1-in-{rp}yr ($M)
+                1-in-{rp}yr
                 <input
                   type="number"
                   step="1"
@@ -745,304 +967,192 @@ export function StudioPerilBlendPanel({
                     setCustomTargets((prev) => ({ ...prev, [rp]: v }));
                     setMimicMode('CUSTOM');
                   }}
-                  style={{ width: 76, textAlign: 'right', fontSize: 11 }}
+                  style={{ width: 70, textAlign: 'right', fontSize: 11 }}
                 />
               </label>
             ))}
             <button
               type="button"
-              className="btn"
-              style={{ fontSize: 11, padding: '5px 10px' }}
-              disabled={runCalibrateMut.isPending}
-              onClick={() => runCalibrateMut.mutate({ apply: false })}
+              className="btn btn-ghost"
+              style={{ fontSize: 11, padding: '4px 9px' }}
+              title="Add Aggregate Exceedance Probability (AEP) target points for Aggregate XL deals."
+              onClick={() =>
+                setYeltAepTargets((prev) => [
+                  ...prev,
+                  { rp: prev.length === 0 ? '5' : prev.length === 1 ? '10' : '25', loss: '' },
+                ])
+              }
             >
-              {runCalibrateMut.isPending ? 'Updating…' : 'Preview Full EP Curve'}
+              + Add AEP Target
             </button>
           </div>
 
-          {previewData && previewData.epPreview.length > 0 && (
-            <>
-              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 11, marginBottom: 8, padding: '6px 10px', borderRadius: 6, background: 'var(--surface)' }}>
-                <span>Unadjusted AAL: <b>{fmtMoneyM(previewData.unadjustedAal, 2)}</b></span>
-                <span>Current Adjusted AAL: <b>{fmtMoneyM(previewData.currentAdjustedAal, 2)}</b></span>
-                <span>
-                  Proposed Adjusted AAL:{' '}
-                  <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(previewData.proposedAdjustedAal, 2)}</b>
-                </span>
-                {previewData.curvePoints.length > 0 && (
-                  <span style={{ color: 'var(--text-muted)' }}>
-                    Piecewise factors:{' '}
-                    {previewData.curvePoints.map((c) => `${fmtMoneyM(c.lossThreshold, 0)}→${c.factor.toFixed(2)}×`).join(', ')}
-                  </span>
-                )}
+          {yeltAepTargets.length > 0 && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
+              <span style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>AEP Targets ($M):</span>
+              {yeltAepTargets.map((t, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    display: 'inline-flex',
+                    gap: 4,
+                    alignItems: 'center',
+                    background: 'var(--surface-1)',
+                    padding: '3px 6px',
+                    borderRadius: 6,
+                    border: '1px solid rgba(29,78,216,0.28)',
+                  }}
+                >
+                  <span style={{ fontSize: 11 }}>1-in-</span>
+                  <input
+                    type="number"
+                    aria-label={`Deal AEP target ${idx + 1} return period`}
+                    value={t.rp}
+                    onChange={(e) =>
+                      setYeltAepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, rp: e.target.value } : r)))
+                    }
+                    style={{ width: 48, fontSize: 11 }}
+                  />
+                  <span style={{ fontSize: 11 }}>yr →</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    aria-label={`Deal AEP target ${idx + 1} loss`}
+                    placeholder="$M"
+                    value={t.loss}
+                    onChange={(e) =>
+                      setYeltAepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, loss: e.target.value } : r)))
+                    }
+                    style={{ width: 64, fontSize: 11 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ padding: '1px 5px', fontSize: 10 }}
+                    onClick={() => setYeltAepTargets((prev) => prev.filter((_, j) => j !== idx))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Row 3: Unified Preview, Apply & Reset Action Bar */}
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={isPreviewPending}
+              onClick={handleUnifiedPreview}
+            >
+              {isPreviewPending ? 'Updating Preview…' : 'Preview Full EP Curve'}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={isPreviewPending || (!usesDealYeltMode && parsedTargetCurve.length === 0)}
+              onClick={handleUnifiedApply}
+            >
+              {isPreviewPending
+                ? 'Applying…'
+                : usesDealYeltMode
+                  ? `Apply to This Programme Only (Deal YELT · ${effectiveScopeKey})`
+                  : `Apply Severity Curve to Adjusted View (${selectedPeril || 'ALL'})`}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={isPreviewPending || resetYeltMut.isPending}
+              onClick={handleUnifiedReset}
+            >
+              Reset {selectedPeril || 'Deal'} to Unadjusted
+            </button>
+            <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+              {usesDealYeltMode
+                ? 'Saves a deal-specific YELT (frequency/clustering/AEP) for this programme only — rolls up cleanly with unmodified deals.'
+                : 'Updates UpliftSet severity curve — set Frequency × or add an AEP Target above to reshape this deal’s YELT.'}
+            </span>
+          </div>
+
+          {/* Visual EP Graph + Diagnostics Strip + Summary Table */}
+          {unifiedPreviewRows.length > 0 && (
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 11, marginBottom: 8, padding: '7px 10px', borderRadius: 6, background: 'var(--surface-1)', border: '1px solid var(--border)' }}>
+                <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
+                  {yeltPreview ? (
+                    <>
+                      <span>AAL: <b>{fmtNum(yeltPreview.beforeAal, 2)} {yeltPreview.unitLabel}</b> → <b style={{ color: 'var(--accent)' }}>{fmtNum(yeltPreview.afterAal, 2)} {yeltPreview.unitLabel}</b></span>
+                      <span>Events ({yeltPreview.regionPerilKey}): <b>{fmtInt(yeltPreview.beforeEvents)}</b> → <b>{fmtInt(yeltPreview.afterEvents)}</b></span>
+                      {yeltPreview.beforeMultiEventYrPct != null && yeltPreview.afterMultiEventYrPct != null && (
+                        <span>Multi-Event Yrs (≥2): <b>{fmtNum(yeltPreview.beforeMultiEventYrPct, 1)}%</b> → <b style={{ color: '#1d4ed8' }}>{fmtNum(yeltPreview.afterMultiEventYrPct, 1)}%</b></span>
+                      )}
+                      {yeltPreview.beforeAepOep10yr != null && yeltPreview.afterAepOep10yr != null && (
+                        <span>10yr AEP/OEP: <b>{fmtNum(yeltPreview.beforeAepOep10yr, 2)}×</b> → <b style={{ color: '#1d4ed8' }}>{fmtNum(yeltPreview.afterAepOep10yr, 2)}×</b></span>
+                      )}
+                    </>
+                  ) : previewData ? (
+                    <>
+                      <span>Unadjusted AAL: <b>{fmtMoneyM(previewData.unadjustedAal, 2)}</b></span>
+                      <span>Current Adj AAL: <b>{fmtMoneyM(previewData.currentAdjustedAal, 2)}</b></span>
+                      <span>Proposed Adj AAL: <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(previewData.proposedAdjustedAal, 2)}</b></span>
+                      {previewData.curvePoints.length > 0 && (
+                        <span style={{ color: 'var(--text-muted)' }}>
+                          Factors: {previewData.curvePoints.map((c) => `${fmtMoneyM(c.lossThreshold, 0)}→${c.factor.toFixed(2)}×`).join(', ')}
+                        </span>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {(['BOTH', 'OEP', 'AEP'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={chartSeriesMode === m ? 'btn' : 'btn btn-ghost'}
+                      style={{ fontSize: 10.5, padding: '2px 7px' }}
+                      onClick={() => setChartSeriesMode(m)}
+                    >
+                      {m === 'BOTH' ? 'OEP & AEP' : `${m} Only`}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <SkewEpPreviewChart rows={previewData.epPreview} peril={selectedPeril || 'ALL'} />
+              <SkewEpPreviewChart
+                rows={unifiedPreviewRows}
+                peril={effectiveScopeKey}
+                seriesMode={chartSeriesMode}
+              />
 
-              <div className="table-wrap" style={{ marginBottom: 10 }}>
+              <div className="table-wrap">
                 <table className="dense-table">
                   <thead>
                     <tr>
                       <th>Return Period</th>
-                      <th className="num">Unadjusted OEP</th>
-                      <th className="num">Current Adj OEP</th>
-                      <th className="num">Proposed Adj OEP</th>
-                      <th className="num">Unadjusted AEP</th>
-                      <th className="num">Proposed Adj AEP</th>
+                      <th className="num">Original OEP</th>
+                      <th className="num">Proposed OEP</th>
+                      <th className="num">Original AEP</th>
+                      <th className="num">Proposed AEP</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {previewData.epPreview.map((r) => (
+                    {unifiedPreviewRows.map((r) => (
                       <tr key={r.returnPeriod}>
                         <td>1-in-{r.returnPeriod} yr</td>
-                        <td className="num">{fmtMoneyM(r.unadjustedOep, 2)}</td>
-                        <td className="num">{fmtMoneyM(r.currentAdjustedOep, 2)}</td>
-                        <td className="num" style={{ fontWeight: 600, color: 'var(--accent)' }}>
-                          {fmtMoneyM(r.proposedAdjustedOep, 2)}
+                        <td className="num">{fmtMoneyM(r.beforeOep, 2)}</td>
+                        <td className="num" style={{ fontWeight: 600, color: '#0f766e' }}>
+                          {fmtMoneyM(r.afterOep, 2)}
                         </td>
-                        <td className="num">{fmtMoneyM(r.unadjustedAep, 2)}</td>
-                        <td className="num">{fmtMoneyM(r.proposedAdjustedAep, 2)}</td>
+                        <td className="num">{fmtMoneyM(r.beforeAep, 2)}</td>
+                        <td className="num" style={{ fontWeight: 600, color: '#1d4ed8' }}>
+                          {fmtMoneyM(r.afterAep, 2)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            </>
-          )}
-
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={runCalibrateMut.isPending || parsedTargetCurve.length === 0}
-              onClick={() => runCalibrateMut.mutate({ apply: true })}
-            >
-              {runCalibrateMut.isPending ? 'Applying…' : `Apply Skew to Adjusted View (${selectedPeril})`}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              disabled={runCalibrateMut.isPending}
-              onClick={() => runCalibrateMut.mutate({ apply: true, reset: true })}
-            >
-              Reset {selectedPeril} to Unadjusted (1.0×)
-            </button>
-            <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-              Updates UpliftSet directly — propagates to Structuring Studio, Deal Analytics, Portfolio Returns &amp; Optimizer.
-            </span>
-          </div>
-          </>
-          )}
-
-          {shaperTab === 'YELT' && (
-            <div data-testid="deal-yelt-reshaper-panel">
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
-                Modify <strong>only this deal&apos;s</strong> event modeling (frequency, Negative Binomial clustering, Year-Block resampling, and OEP/AEP targets). All other deals stay on their own modeling and continue rolling up together in Portfolio Returns &amp; Deal Analytics.
-              </div>
-
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 10 }}>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-                  Peril / Region-Peril
-                  <select
-                    aria-label="Deal Region-Peril"
-                    value={yeltRpKey}
-                    onChange={(e) => setYeltRpKey(e.target.value)}
-                    style={{ minWidth: 140 }}
-                  >
-                    <option value="ALL">ALL Region-Perils</option>
-                    {availablePerils.map((p) => (
-                      <option key={`p-${p}`} value={p}>
-                        Peril: {p}
-                      </option>
-                    ))}
-                    {(programme.regionPerils ?? []).map((rp) => (
-                      <option key={`rp-${rp}`} value={rp}>
-                        {rp}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-                  Severity ×
-                  <input
-                    type="number"
-                    step="0.05"
-                    min="0.1"
-                    max="10"
-                    value={yeltSev}
-                    onChange={(e) => setYeltSev(e.target.value)}
-                    style={{ width: 70 }}
-                  />
-                </label>
-
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-                  Frequency ×
-                  <input
-                    aria-label="Deal Frequency Multiplier"
-                    type="number"
-                    step="0.05"
-                    min="0.1"
-                    max="5"
-                    value={yeltFreq}
-                    onChange={(e) => setYeltFreq(e.target.value)}
-                    style={{ width: 70 }}
-                  />
-                </label>
-
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-                  Frequency Mode
-                  <select
-                    aria-label="Deal Frequency Mode"
-                    value={yeltFreqMode}
-                    onChange={(e) => setYeltFreqMode(e.target.value as DealFreqMode)}
-                    style={{ minWidth: 162 }}
-                  >
-                    <option value="POISSON">Uniform (Poisson)</option>
-                    <option value="NEGATIVE_BINOMIAL">Clustered (NegBin)</option>
-                    <option value="YEAR_BLOCK">Year-Block Resampling</option>
-                  </select>
-                </label>
-
-                {yeltFreqMode === 'NEGATIVE_BINOMIAL' && (
-                  <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-                    Dispersion (D)
-                    <input
-                      aria-label="Deal Clustering Dispersion"
-                      type="number"
-                      step="0.25"
-                      min="1.0"
-                      max="20"
-                      value={yeltDispersion}
-                      onChange={(e) => setYeltDispersion(e.target.value)}
-                      style={{ width: 72 }}
-                    />
-                  </label>
-                )}
-
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-                  Seed
-                  <input
-                    type="number"
-                    step="1"
-                    value={yeltSeed}
-                    onChange={(e) => setYeltSeed(e.target.value)}
-                    style={{ width: 70 }}
-                  />
-                </label>
-              </div>
-
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() =>
-                    setYeltOepTargets((prev) => [
-                      ...prev,
-                      { rp: prev.length === 0 ? '10' : prev.length === 1 ? '50' : '100', loss: '' },
-                    ])
-                  }
-                >
-                  + Add OEP Target
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() =>
-                    setYeltAepTargets((prev) => [
-                      ...prev,
-                      { rp: prev.length === 0 ? '5' : prev.length === 1 ? '10' : '25', loss: '' },
-                    ])
-                  }
-                >
-                  + Add AEP Target
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  disabled={dealReshapeMut.isPending}
-                  onClick={() => dealReshapeMut.mutate(false)}
-                >
-                  {dealReshapeMut.isPending ? 'Simulating…' : 'Preview Deal YELT Shift'}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={dealReshapeMut.isPending}
-                  onClick={() => dealReshapeMut.mutate(true)}
-                >
-                  {dealReshapeMut.isPending ? 'Applying…' : 'Apply to This Programme Only'}
-                </button>
-              </div>
-
-              {yeltOepTargets.length > 0 && (
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600 }}>OEP Targets ($M):</span>
-                  {yeltOepTargets.map((t, idx) => (
-                    <div key={idx} style={{ display: 'inline-flex', gap: 4, alignItems: 'center', background: 'var(--surface-1)', padding: '3px 6px', borderRadius: 6, border: '1px solid var(--border)' }}>
-                      <span style={{ fontSize: 11 }}>1-in-</span>
-                      <input type="number" value={t.rp} onChange={(e) => setYeltOepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, rp: e.target.value } : r)))} style={{ width: 48, fontSize: 11 }} />
-                      <span style={{ fontSize: 11 }}>yr →</span>
-                      <input type="number" step="0.5" placeholder="$M" value={t.loss} onChange={(e) => setYeltOepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, loss: e.target.value } : r)))} style={{ width: 64, fontSize: 11 }} />
-                      <button type="button" className="btn btn-ghost" style={{ padding: '1px 5px', fontSize: 10 }} onClick={() => setYeltOepTargets((prev) => prev.filter((_, j) => j !== idx))}>×</button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {yeltAepTargets.length > 0 && (
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
-                  <span style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>AEP Targets ($M):</span>
-                  {yeltAepTargets.map((t, idx) => (
-                    <div key={idx} style={{ display: 'inline-flex', gap: 4, alignItems: 'center', background: 'var(--surface-1)', padding: '3px 6px', borderRadius: 6, border: '1px solid rgba(29,78,216,0.28)' }}>
-                      <span style={{ fontSize: 11 }}>1-in-</span>
-                      <input type="number" value={t.rp} onChange={(e) => setYeltAepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, rp: e.target.value } : r)))} style={{ width: 48, fontSize: 11 }} />
-                      <span style={{ fontSize: 11 }}>yr →</span>
-                      <input type="number" step="0.5" placeholder="$M" value={t.loss} onChange={(e) => setYeltAepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, loss: e.target.value } : r)))} style={{ width: 64, fontSize: 11 }} />
-                      <button type="button" className="btn btn-ghost" style={{ padding: '1px 5px', fontSize: 10 }} onClick={() => setYeltAepTargets((prev) => prev.filter((_, j) => j !== idx))}>×</button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {yeltPreview && (
-                <div style={{ marginTop: 8 }}>
-                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 11.5, marginBottom: 8, padding: '7px 10px', borderRadius: 6, background: 'var(--surface-1)', border: '1px solid var(--border)' }}>
-                    <span>AAL: <b>{fmtNum(yeltPreview.beforeAal, 3)} {yeltPreview.unitLabel}</b> → <b style={{ color: 'var(--accent)' }}>{fmtNum(yeltPreview.afterAal, 3)} {yeltPreview.unitLabel}</b></span>
-                    <span>Events ({yeltPreview.regionPerilKey}): <b>{fmtInt(yeltPreview.beforeEvents)}</b> → <b>{fmtInt(yeltPreview.afterEvents)}</b></span>
-                    {yeltPreview.beforeMultiEventYrPct != null && yeltPreview.afterMultiEventYrPct != null && (
-                      <span>Multi-Event Yrs (≥2): <b>{fmtNum(yeltPreview.beforeMultiEventYrPct, 1)}%</b> → <b style={{ color: '#1d4ed8' }}>{fmtNum(yeltPreview.afterMultiEventYrPct, 1)}%</b></span>
-                    )}
-                    {yeltPreview.beforeAepOep10yr != null && yeltPreview.afterAepOep10yr != null && (
-                      <span>10yr AEP/OEP: <b>{fmtNum(yeltPreview.beforeAepOep10yr, 2)}×</b> → <b style={{ color: '#1d4ed8' }}>{fmtNum(yeltPreview.afterAepOep10yr, 2)}×</b></span>
-                    )}
-                  </div>
-                  <div className="table-wrap">
-                    <table className="dense-table">
-                      <thead>
-                        <tr>
-                          <th>Return Period</th>
-                          <th className="num">Original OEP ({yeltPreview.unitLabel})</th>
-                          <th className="num">Reshaped OEP ({yeltPreview.unitLabel})</th>
-                          <th className="num">Original AEP ({yeltPreview.unitLabel})</th>
-                          <th className="num">Reshaped AEP ({yeltPreview.unitLabel})</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {yeltPreview.curve.map((r) => (
-                          <tr key={r.returnPeriod}>
-                            <td>1-in-{r.returnPeriod} yr</td>
-                            <td className="num">{fmtNum(r.beforeOep, 2)}</td>
-                            <td className="num" style={{ fontWeight: 600, color: '#0f766e' }}>{fmtNum(r.afterOep, 2)}</td>
-                            <td className="num">{fmtNum(r.beforeAep, 2)}</td>
-                            <td className="num" style={{ fontWeight: 600, color: '#1d4ed8' }}>{fmtNum(r.afterAep, 2)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
             </div>
           )}
         </div>
