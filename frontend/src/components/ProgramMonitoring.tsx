@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
+import { api } from '../api/client';
 import {
   canAcceptNote,
   canFlagRerun,
@@ -8,7 +9,9 @@ import {
   flagStanding,
   folderSource,
   formatCheckedAt,
+  houseBaseFromCatalog,
   programMonitoringApi,
+  rerunResult,
   reviewStanding,
   type ChangeItem,
   type ProgramChange,
@@ -57,6 +60,14 @@ function sourceHealthLine(name: string, source: ProgramWatchSource | null, idleD
 
 function ItemLine({ item }: { item: ChangeItem }) {
   const written = item.applied ? 'Written' : 'Not written';
+  if (item.key === 'modellingClarification') {
+    return (
+      <li>
+        {item.label}. {KIND_LABEL[item.kind] ?? item.kind}. {written}. {item.incoming}
+        {item.reason ? ` ${item.reason}` : ''}
+      </li>
+    );
+  }
   const movement = item.current || item.incoming ? ` ${item.current || 'empty'} to ${item.incoming || 'empty'}.` : '';
   return (
     <li>
@@ -68,9 +79,11 @@ function ItemLine({ item }: { item: ChangeItem }) {
 
 function ChangeCard({
   change,
+  houseBase,
   onChanged,
 }: {
   change: ProgramChange;
+  houseBase: string | null;
   onChanged: (change: ProgramChange) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -82,6 +95,26 @@ function ChangeCard({
 
   const replaceNote = (note: ProgramChangeNote) => {
     onChanged({ ...change, notes: change.notes.map((item) => (item.noteId === note.noteId ? note : item)) });
+  };
+
+  const optIn = async () => {
+    if (!houseBase) return;
+    setBusy('opt-in');
+    setMessage(null);
+    try {
+      const result = await programMonitoringApi.optInRerun(change.changeId, houseBase);
+      if (!result.ok) {
+        setMessage(result.message);
+        return;
+      }
+      onChanged(result.value);
+      const recorded = rerunResult(result.value);
+      setMessage(recorded ?? 'Opt-in recorded.');
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'The opt-in could not be sent.');
+    } finally {
+      setBusy(null);
+    }
   };
 
   const flag = async () => {
@@ -158,6 +191,10 @@ function ChangeCard({
           <dt>Execution</dt>
           <dd data-testid="change-execution">{executionStanding(change)}</dd>
         </div>
+        <div>
+          <dt>Result</dt>
+          <dd data-testid="rerun-result">{rerunResult(change) ?? 'No opt-in has been sent.'}</dd>
+        </div>
       </dl>
       <p className="inbox-note">{change.termsChanged ? 'The server reports that financial terms changed.' : 'Financial terms were not changed.'}</p>
       {change.appliedFields.length > 0 && <p className="inbox-note">Written fields: {change.appliedFields.join(', ')}.</p>}
@@ -197,6 +234,24 @@ function ChangeCard({
           )}
         </div>
       ))}
+      {!change.jobLaunched && !change.rerun.launched && (
+        <div className="inbox-watch-row">
+          <button
+            type="button"
+            className="btn secondary"
+            data-testid="opt-in-rerun"
+            disabled={busy !== null || !houseBase}
+            onClick={() => void optIn()}
+          >
+            {busy === 'opt-in' ? 'Sending opt-in…' : 'Opt in with the house base'}
+          </button>
+          <p className="inbox-note">
+            {houseBase
+              ? `House base ${houseBase}. The submission file is not the loss curve. A flag does not start this run.`
+              : 'The house base is not in the catalog, so this run is not sent.'}
+          </p>
+        </div>
+      )}
       {canFlagRerun(change) && (
         <div className="inbox-watch-row">
           <button type="button" className="btn secondary" data-testid="flag-rerun" disabled={busy !== null} onClick={() => void flag()}>
@@ -238,6 +293,14 @@ export function ProgramMonitoring({
     refetchInterval: false,
     refetchOnWindowFocus: false,
   });
+
+  const simSetsQ = useQuery({
+    queryKey: ['simSets'],
+    queryFn: () => api.listSimSets(),
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+  });
+  const houseBase = houseBaseFromCatalog(simSetsQ.data ?? []);
 
   const changesQ = useQuery({
     queryKey: ['programChanges', programmeId],
@@ -341,7 +404,9 @@ export function ProgramMonitoring({
       }
       await qc.invalidateQueries({ queryKey: ['programWatchStatus'] });
       const live = result.value.liveMail ? 'The server reports live mail is on.' : 'Live mail is off.';
-      setSaveMsg(`Checked once. ${result.value.filesPickedUp} files picked up, ${result.value.foldersScanned} folder programmes scanned. ${live} No model job was started.`);
+      setSaveMsg(
+        `Checked once. ${result.value.filesPickedUp} files picked up, ${result.value.foldersScanned} folder programmes scanned, ${result.value.changesAssessed} changes recorded. ${live} No model job was started.`,
+      );
     } catch (err) {
       setSaveMsg(err instanceof Error ? err.message : 'The source check failed.');
     } finally {
@@ -459,10 +524,10 @@ export function ProgramMonitoring({
         )}
       </ul>
 
-      <h2 className="inbox-intake-heading">Changes</h2>
+      <h2 className="inbox-intake-heading">Program history</h2>
       <div data-testid="program-changes">
         {!programmeId ? (
-          <p className="inbox-note">Choose a program to see its changes.</p>
+          <p className="inbox-note">Choose a program to see its history.</p>
         ) : changesQ.isLoading ? (
           <p className="inbox-note">Loading changes.</p>
         ) : changesQ.isError ? (
@@ -472,13 +537,15 @@ export function ProgramMonitoring({
         ) : changesQ.data?.available === false ? (
           <p className="inbox-note">{changesQ.data.message}</p>
         ) : (changesQ.data?.changes.length ?? 0) === 0 ? (
-          <p className="inbox-note">No changes recorded for this program.</p>
+          <p className="inbox-note">No history recorded for this program.</p>
         ) : (
           <>
-            <p className="inbox-note">Review, a flag, and a model job are separate. A flag does not start a job.</p>
-            <ul className="inbox-changes">
+            <p className="inbox-note">Review, a flag, and a model job are separate. A flag does not start a job. An opt-in uses the house base and records a refusal when the gates do not pass.</p>
+            <ul className="inbox-changes" data-testid="program-history">
               {changesQ.data?.available === true &&
-                changesQ.data.changes.map((change) => <ChangeCard key={change.changeId} change={change} onChanged={replaceChange} />)}
+                changesQ.data.changes.map((change) => (
+                  <ChangeCard key={change.changeId} change={change} houseBase={houseBase} onChanged={replaceChange} />
+                ))}
             </ul>
           </>
         )}

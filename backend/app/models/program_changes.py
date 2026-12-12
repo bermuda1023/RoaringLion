@@ -26,7 +26,16 @@ ChangeItemKind = Literal[
     "MODELLING_TREATMENT",
     "MODEL_INPUT",
 ]
-RerunState = Literal["REVIEW", "FLAGGED", "BLOCKED", "NOT_APPLICABLE"]
+RerunState = Literal[
+    "REVIEW",
+    "FLAGGED",
+    "BLOCKED",
+    "NOT_APPLICABLE",
+    "REFUSED",
+    "FAILED",
+    "EXECUTED",
+    "DUPLICATE",
+]
 ChangeNoteStatus = Literal["PENDING_REVIEW", "ACCEPTED", "DISMISSED"]
 
 
@@ -46,6 +55,8 @@ class RerunFlag(CamelModel):
     enabled: bool = False
     launched: bool = False
     valid: bool = False
+    opt_in: bool = False
+    refusal_code: str | None = None
     reason: str = ""
     machinery: str | None = None
     entry_point: str | None = None
@@ -111,3 +122,10 @@ class AssessReadyResult(CamelModel):
 
 class AcceptChangeNoteRequest(CamelModel):
     author: str = Field(default="Underwriter", max_length=100)
+
+
+class OptInRerunRequest(CamelModel):
+    """A flagged label is not enough. ``optIn`` must be true."""
+
+    opt_in: bool = False
+    base_sim_set_id: str | None = Field(default=None, max_length=80)

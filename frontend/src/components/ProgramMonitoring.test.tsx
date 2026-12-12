@@ -2,8 +2,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { api } from '../api/client';
 import { intakeApi } from '../api/intake';
-import { programMonitoringApi, type ProgramChange, type ProgramWatchStatus } from '../api/programMonitoring';
+import { programMonitoringApi, HOUSE_BASE_SIM_SET_ID, type ProgramChange, type ProgramWatchStatus } from '../api/programMonitoring';
 import { ProgramMonitoring } from './ProgramMonitoring';
 import { SubmissionsInbox } from '../pages/SubmissionsInbox';
 
@@ -38,7 +39,15 @@ const idleStatus: ProgramWatchStatus = {
   maxDraftsPerTick: 20,
 };
 
-function renderMonitor() {
+function mockCatalog(includeHouse = true) {
+  vi.spyOn(api, 'listSimSets').mockResolvedValue([
+    ...(includeHouse ? [{ simSetId: HOUSE_BASE_SIM_SET_ID, isIndustryCatalog: false }] : []),
+    { simSetId: 'ind-synth-cat-v1-100k', isIndustryCatalog: true },
+  ] as Awaited<ReturnType<typeof api.listSimSets>>);
+}
+
+function renderMonitor(includeHouse = true) {
+  mockCatalog(includeHouse);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
@@ -94,6 +103,8 @@ function makeChange(overrides: Partial<ProgramChange> = {}): ProgramChange {
       enabled: false,
       launched: false,
       valid: true,
+      optIn: false,
+      refusalCode: null,
       reason: 'Review the model input change. No job was launched.',
       machinery: 'app.services.cat_model_recipes.execute_programme_recipe',
       entryPoint: 'execute_programme_recipe',
@@ -190,6 +201,10 @@ describe('ProgramMonitoring', () => {
     expect(screen.getByTestId('change-execution').textContent).toBe('No job was launched.');
     expect(card.textContent).toContain('Loss source');
     expect(card.textContent).toContain('Inception');
+    expect(card.textContent).toContain('2027-01-01');
+    expect(screen.getByRole('heading', { name: 'Program history' })).toBeTruthy();
+    expect(screen.getByTestId('program-history')).toBeTruthy();
+    expect(screen.getByTestId('rerun-result').textContent).toBe('No opt-in has been sent.');
     expect(card.textContent).toContain('Modelling decisions');
     expect(card.textContent).toContain('Not written');
     expect(card.textContent).toContain('Financial terms were not changed.');
@@ -204,6 +219,51 @@ describe('ProgramMonitoring', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Add note to programme' }));
     await waitFor(() => expect(accept).toHaveBeenCalledWith('pcn-1'));
+  });
+
+  it('opts in with the house base and shows a refusal without launching a job', async () => {
+    vi.spyOn(programMonitoringApi, 'getStatus').mockResolvedValue({ available: true, status: idleStatus });
+    vi.spyOn(programMonitoringApi, 'listChanges').mockResolvedValue({ available: true, changes: [makeChange()] });
+    const optIn = vi.spyOn(programMonitoringApi, 'optInRerun').mockResolvedValue({
+      ok: true,
+      value: makeChange({
+        rerun: {
+          ...makeChange().rerun,
+          state: 'REFUSED',
+          optIn: true,
+          launched: false,
+          refusalCode: 'NOT_APPLIED',
+          reason: 'The confirmed submission sim set is not already on the programme.',
+        },
+      }),
+    });
+
+    renderMonitor();
+    fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
+    const button = await screen.findByTestId('opt-in-rerun');
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    expect(button.parentElement?.textContent).toContain(HOUSE_BASE_SIM_SET_ID);
+    expect(button.parentElement?.textContent).not.toContain('ind-synth-cat-v1-100k');
+    fireEvent.click(button);
+    await waitFor(() => expect(optIn).toHaveBeenCalledWith('pch-1', HOUSE_BASE_SIM_SET_ID));
+    await waitFor(() => expect(screen.getByTestId('rerun-result').textContent).toContain('Refused.'));
+    expect(screen.getByTestId('rerun-result').textContent).toContain('NOT_APPLIED');
+    expect(screen.getByTestId('change-execution').textContent).toBe('No job was launched.');
+    expect(screen.getByTestId('change-flag').textContent).not.toMatch(/launched/i);
+  });
+
+  it('does not send an opt-in when the house base is absent from the catalog', async () => {
+    vi.spyOn(programMonitoringApi, 'getStatus').mockResolvedValue({ available: true, status: idleStatus });
+    vi.spyOn(programMonitoringApi, 'listChanges').mockResolvedValue({ available: true, changes: [makeChange()] });
+    const optIn = vi.spyOn(programMonitoringApi, 'optInRerun');
+
+    renderMonitor(false);
+    fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
+    const button = await screen.findByTestId('opt-in-rerun');
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(button.parentElement?.textContent).toContain('not sent');
+    fireEvent.click(button);
+    expect(optIn).not.toHaveBeenCalled();
   });
 
   it('keeps a suggested match in review and does not offer to add the note', async () => {
@@ -269,6 +329,7 @@ describe('ProgramMonitoring', () => {
 
 describe('SubmissionsInbox queue grouping', () => {
   it('tells the reviewer to confirm each file in an arrival on its own', async () => {
+    mockCatalog();
     vi.spyOn(programMonitoringApi, 'getStatus').mockResolvedValue({ available: false, reason: 'missing' });
     vi.spyOn(intakeApi, 'getStatus').mockResolvedValue({
       email: { connected: false, inboxAddress: null, provider: 'NONE', message: 'Not connected.' },

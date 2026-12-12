@@ -12,7 +12,7 @@ export type ChangeOutcome =
   | 'IGNORED_DISCARDED'
   | 'PROGRAMME_NOT_FOUND';
 export type ChangeItemKind = 'INFORMATIONAL' | 'TERMS_REVIEW' | 'FINANCIAL_REVIEW' | 'MODELLING_TREATMENT' | 'MODEL_INPUT';
-export type RerunState = 'REVIEW' | 'FLAGGED' | 'BLOCKED' | 'NOT_APPLICABLE';
+export type RerunState = 'REVIEW' | 'FLAGGED' | 'BLOCKED' | 'NOT_APPLICABLE' | 'REFUSED' | 'FAILED' | 'EXECUTED' | 'DUPLICATE';
 export type ChangeNoteStatus = 'PENDING_REVIEW' | 'ACCEPTED' | 'DISMISSED';
 
 export interface ProgramWatchSource {
@@ -45,6 +45,7 @@ export interface ProgramWatchTick {
   filesPickedUp: number;
   pendingEvents: number;
   confirmedEvents: number;
+  changesAssessed: number;
   liveMail: boolean;
 }
 
@@ -64,6 +65,8 @@ export interface RerunFlag {
   enabled: boolean;
   launched: boolean;
   valid: boolean;
+  optIn: boolean;
+  refusalCode: string | null;
   reason: string;
   machinery: string | null;
   entryPoint: string | null;
@@ -124,7 +127,15 @@ export type ChangeLoad =
 export type MutationResult<T> = { ok: true; value: T } | { ok: false; missing: boolean; message: string };
 
 const ITEM_KINDS: ChangeItemKind[] = ['INFORMATIONAL', 'TERMS_REVIEW', 'FINANCIAL_REVIEW', 'MODELLING_TREATMENT', 'MODEL_INPUT'];
-const RERUN_STATES: RerunState[] = ['REVIEW', 'FLAGGED', 'BLOCKED', 'NOT_APPLICABLE'];
+const RERUN_STATES: RerunState[] = ['REVIEW', 'FLAGGED', 'BLOCKED', 'NOT_APPLICABLE', 'REFUSED', 'FAILED', 'EXECUTED', 'DUPLICATE'];
+
+/** House curve the existing recipe execute route already uses. */
+export const HOUSE_BASE_SIM_SET_ID = 'sim-synth-cat-v1-100k';
+
+export function houseBaseFromCatalog(sets: { simSetId: string; isIndustryCatalog?: boolean }[]): string | null {
+  const house = sets.find((set) => set.simSetId === HOUSE_BASE_SIM_SET_ID && set.isIndustryCatalog !== true);
+  return house ? HOUSE_BASE_SIM_SET_ID : null;
+}
 const NOTE_STATUSES: ChangeNoteStatus[] = ['PENDING_REVIEW', 'ACCEPTED', 'DISMISSED'];
 const AUTHORITIES: LinkAuthority[] = ['SUGGESTED', 'CONFIRMED_CHOICE', 'AMBIGUOUS', 'UNRESOLVED', 'DISCARDED'];
 const OUTCOMES: ChangeOutcome[] = ['CHANGED', 'UNCHANGED', 'DUPLICATE', 'IGNORED_AMBIGUOUS', 'IGNORED_UNRESOLVED', 'IGNORED_DISCARDED', 'PROGRAMME_NOT_FOUND'];
@@ -226,6 +237,7 @@ export function readWatchTick(body: unknown): ProgramWatchTick {
     filesPickedUp: num('filesPickedUp'),
     pendingEvents: num('pendingEvents'),
     confirmedEvents: num('confirmedEvents'),
+    changesAssessed: num('changesAssessed'),
     liveMail: row.liveMail === true,
   };
 }
@@ -253,6 +265,8 @@ function readRerun(value: unknown): RerunFlag {
     enabled: row.enabled === true,
     launched: row.launched === true,
     valid: row.valid === true,
+    optIn: row.optIn === true,
+    refusalCode: asNullableString(row.refusalCode),
     reason: asString(row.reason),
     machinery: asNullableString(row.machinery),
     entryPoint: asNullableString(row.entryPoint),
@@ -378,10 +392,28 @@ export function flagStanding(change: ProgramChange): string {
   }
 }
 
-/** Execution is only a launched job. A flag is never execution. */
+/** Execution is only a launched job. A flag and a refusal are never execution. */
 export function executionStanding(change: ProgramChange): string {
   if (change.jobLaunched || change.rerun.launched) return 'A model job was launched.';
   return 'No job was launched.';
+}
+
+/** Opt-in result, including a refusal. Absent until an opt-in has been recorded. */
+export function rerunResult(change: ProgramChange): string | null {
+  const code = change.rerun.refusalCode ? `${change.rerun.refusalCode}. ` : '';
+  const reason = change.rerun.reason ? `${change.rerun.reason}` : '';
+  switch (change.rerun.state) {
+    case 'REFUSED':
+      return `Refused. ${code}${reason}`.trim();
+    case 'FAILED':
+      return `Failed. ${code}${reason}`.trim();
+    case 'DUPLICATE':
+      return `Already recorded. ${code}${reason}`.trim();
+    case 'EXECUTED':
+      return reason || 'The stored recipe ran on the house base.';
+    default:
+      return null;
+  }
 }
 
 export function canFlagRerun(change: ProgramChange): boolean {
@@ -444,6 +476,20 @@ export const programMonitoringApi = {
     const res = await requestJson(`/api/program-changes?programmeId=${encodeURIComponent(programmeId)}`);
     if (res.status !== 200) return unavailable(res.status, res.message);
     return { available: true, changes: readProgramChanges(res.body) };
+  },
+
+  optInRerun: async (changeId: string, baseSimSetId: string): Promise<MutationResult<ProgramChange>> => {
+    if (baseSimSetId !== HOUSE_BASE_SIM_SET_ID) {
+      return { ok: false, missing: false, message: 'The house base is not available, so the run was not sent.' };
+    }
+    const res = await requestJson(`/api/program-changes/${encodeURIComponent(changeId)}/rerun`, {
+      method: 'POST',
+      body: JSON.stringify({ optIn: true, baseSimSetId: HOUSE_BASE_SIM_SET_ID }),
+    });
+    if (res.status !== 200) return mutationError(res.status, res.message);
+    const change = readProgramChange(res.body);
+    if (!change) return { ok: false, missing: false, message: 'The server did not return the opt-in result.' };
+    return { ok: true, value: change };
   },
 
   flagRerun: async (draftId: string): Promise<MutationResult<ProgramChange>> => {
