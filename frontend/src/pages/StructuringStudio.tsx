@@ -12,11 +12,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { DealAnalytics } from '../components/DealAnalytics';
 import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
+import { StudioPerilBlendPanel } from '../components/StudioPerilBlendPanel';
 import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
@@ -29,7 +31,7 @@ import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } fr
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
-import { CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
+import { attachedPricingOutputs, CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
 import {
   isAutoLabel,
   LABEL_META_KEYS,
@@ -174,6 +176,7 @@ export function StructuringStudio({
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['contracts'] });
     qc.invalidateQueries({ queryKey: ['dagEval'] });
+    qc.invalidateQueries({ queryKey: ['deal-analytics'] });
     qc.invalidateQueries({ queryKey: ['portfolio'] });
     qc.invalidateQueries({ queryKey: ['staleness'] });
     qc.invalidateQueries({ queryKey: ['contractLayers'] });
@@ -267,6 +270,9 @@ export function StructuringStudio({
       setUpliftDirty(false);
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['contractLayers'] });
+      qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['staleness'] });
     },
@@ -329,7 +335,9 @@ export function StructuringStudio({
             </div>
             {u && a && (
               <div style={{ fontSize: 10, opacity: 0.9, marginTop: 3, fontWeight: 400 }}>
-                Unadj: {fmtMoneyM(u.el)} | Adj: {fmtMoneyM(a.el)}
+                {n.nodeType === 'INDUSTRY_INDEX_SOURCE'
+                  ? `Unadj: ${fmtMoneyB(u.el)} | Adj: ${fmtMoneyB(a.el)}`
+                  : `Unadj: ${fmtMoneyM(u.el)} | Adj: ${fmtMoneyM(a.el)}`}
               </div>
             )}
           </div>
@@ -526,6 +534,7 @@ export function StructuringStudio({
 
   return (
     <>
+      <AiAgentBar agentRole="STRUCTURING_COPILOT" programmeId={selectedProg.programmeId} />
       <div className="card">
         <div className="card-title">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -886,6 +895,8 @@ export function StructuringStudio({
                     graph={draftGraph}
                     adjusted={adjById[selectedNode.nodeId]}
                     unadjusted={unadjById[selectedNode.nodeId]}
+                    allProgrammes={allProgrammes}
+                    onParams={(params) => updateSelectedNode((n) => withParams(n, params))}
                   />
                 )}
                 {selectedNode.nodeType === 'REGION_PERIL_FILTER' && (() => {
@@ -1039,11 +1050,16 @@ export function StructuringStudio({
 
                 {LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (() => {
                   const premium = layerPremiumViaPricing(draftGraph, selectedNode.nodeId);
+                  const outputs = attachedPricingOutputs(draftGraph, selectedNode.nodeId);
                   return (
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Premium from pricing output
+                      Commercial terms (via Pricing Output{outputs.length > 1 ? 's' : ''})
                       <div style={{ marginTop: 3, color: 'var(--text)' }}>
-                        {premium?.amount == null ? 'No pricing output attached' : fmtMoneyM(premium.amount, 2)}
+                        {outputs.length > 1
+                          ? `${outputs.length} Pricing Outputs attached (${outputs.map((o) => o.label).join(', ')})`
+                          : premium?.amount == null
+                            ? 'No pricing output attached — attach a Pricing Output node for premium, lines & brokerage'
+                            : fmtMoneyM(premium.amount, 2)}
                       </div>
                     </div>
                   );
@@ -1281,7 +1297,7 @@ export function StructuringStudio({
               {(templatesQ.data ?? [])
                 .filter((tpl) => tpl.source === 'BLANK')
                 .map((tpl) => (
-                  <button key={tpl.templateId} className="palette-item" onClick={() => placeTemplate(tpl)}>
+                  <button key={tpl.templateId} className="palette-item" data-node-type={tpl.nodeType} onClick={() => placeTemplate(tpl)}>
                     <span className="palette-cat">{tpl.category}</span>
                     <span className="palette-label">{tpl.label}</span>
                   </button>
@@ -1343,6 +1359,7 @@ export function StructuringStudio({
           </thead>
           <tbody>
             {sortedStatRows.map(({ u, a, deltaPct, tvar250, layerCode }) => {
+              const fmtLoss = u.nodeType === 'INDUSTRY_INDEX_SOURCE' ? fmtMoneyB : fmtMoneyM;
               return (
                 <tr key={u.nodeId} data-testid="node-stat-row" data-node-type={u.nodeType} onClick={() => setSelectedNodeId(u.nodeId)} style={{ cursor: 'pointer' }}>
                   <td style={{ fontWeight: u.nodeId === selectedNodeId ? 700 : 400 }}>
@@ -1350,14 +1367,14 @@ export function StructuringStudio({
                     {u.nodeLabel}
                   </td>
                   <td style={{ color: 'var(--text-muted)' }}>{u.nodeType}</td>
-                  <td className="num">{fmtMoneyM(u.el, 3)}</td>
-                  <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(a.el, 3)}</td>
+                  <td className="num">{fmtLoss(u.el, 3)}</td>
+                  <td className="num" style={{ fontWeight: 600 }}>{fmtLoss(a.el, 3)}</td>
                   <td className="num" style={{ color: deltaPct > 0 ? 'var(--warning)' : 'var(--text-muted)' }}>
                     {fmtPct(deltaPct, 1, { signed: true })}
                   </td>
-                  <td className="num">{fmtMoneyM(a.sd, 3)}</td>
+                  <td className="num">{fmtLoss(a.sd, 3)}</td>
                   <td className="num">{fmtMoneyM(a.expectedRip, 3)}</td>
-                  <td className="num">{fmtMoneyM(tvar250, 2)}</td>
+                  <td className="num">{fmtLoss(tvar250, 2)}</td>
                   <td className="num">{fmtRatioPct(a.elr, 1)}</td>
                 </tr>
               );
@@ -1374,6 +1391,7 @@ export function StructuringStudio({
           </tbody>
         </table></div>
       </div>
+      <StudioPerilBlendPanel programme={selectedProg} draftGraph={draftGraph} adjById={adjById} />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
     </>
   );

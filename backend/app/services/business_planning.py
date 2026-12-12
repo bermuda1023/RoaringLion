@@ -18,7 +18,7 @@ from pydantic import Field
 from app.db.database import get_session
 from app.db.models import BusinessPlanRecord
 from app.engine.sim_generator import YeltTable
-from app.engine.slice_runner import evaluate_portfolio_comparison
+from app.services.calc_dispatch import dispatch_portfolio_comparison
 from app.models.common import CamelModel
 from app.models.domain import PortfolioCompareResponse, ProgrammeDeal
 from app.models.enums import (
@@ -497,10 +497,18 @@ def _project_existing_deal(
             if active_layers
             else proj_deal_signed
         )
+        proj_lim_1x = sum(lr.projected_limit_1x_m for lr in active_layers)
+        proj_prem_1x = sum(
+            (lr.projected_our_premium_m / lr.projected_share)
+            if lr.projected_share > 1e-6
+            else (lr.projected_limit_1x_m * lr.projected_rol_pct / 100.0)
+            for lr in active_layers
+        )
         projected.signed_line = round(avg_share, 6)
-        projected.limit = round(proj_our_limit, 6)
-        projected.deposit_premium = round(proj_our_prem, 6)
-        projected.rol = round(proj_our_prem / proj_our_limit, 6) if proj_our_limit > 1e-9 else 0.0
+        # Keep ProgrammeDeal.limit & deposit_premium on 100% treaty basis (collateral_required stays signed share)
+        projected.limit = round(proj_lim_1x if active_layers else proj_our_limit, 6)
+        projected.deposit_premium = round(proj_prem_1x if active_layers else proj_our_prem, 6)
+        projected.rol = round(proj_prem_1x / proj_lim_1x, 6) if proj_lim_1x > 1e-9 else (round(proj_our_prem / proj_our_limit, 6) if proj_our_limit > 1e-9 else 0.0)
         projected.collateral_required = round(
             proj_our_prem if projected.is_hedge else max(0.0, proj_our_limit - proj_our_prem),
             6,
@@ -866,6 +874,7 @@ def evaluate_business_plan(
     base_sim_id: str,
     ind_sim_id: str,
     portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
 ) -> BusinessPlanEvaluateResponse:
     snapshot_deals, proforma_deals, rows, counts, proforma_lookup = build_business_plan_portfolios(
         spec,
@@ -874,7 +883,7 @@ def evaluate_business_plan(
         ind_sim_id=ind_sim_id,
     )
 
-    comparison = evaluate_portfolio_comparison(
+    comparison = dispatch_portfolio_comparison(
         label_a=f"Pro-Forma ({spec.target_date})",
         programmes_a=proforma_deals,
         view_a=spec.view,
@@ -890,6 +899,8 @@ def evaluate_business_plan(
         all_programmes=proforma_lookup,
         industry_yelt=ind_yelt,
         portfolio_unl_resolver=portfolio_unl_resolver,
+        unl_snapshot_loader=unl_snapshot_loader,
+        unl_yelt=yelt,
     )
 
     return BusinessPlanEvaluateResponse(
@@ -994,3 +1005,276 @@ class BusinessPlanStore:
             db.delete(rec)
             db.commit()
             return True
+
+
+class PlanPortfolioKpiPack(CamelModel):
+    label: str
+    deal_count: int
+    gross_premium_m: float
+    net_premium_m: float
+    expected_loss_m: float
+    expected_profit_m: float
+    mean_roc_pct: float
+    deployed_capital_m: float
+    oep_100_m: float
+    aep_100_m: float
+    tvar_250_m: float
+
+
+class PlanEpDriftPoint(CamelModel):
+    return_period: float
+    bound_aep: float
+    pipeline_aep: float
+    planned_aep: float
+    bound_oep: float
+    planned_oep: float
+
+
+class PlanDealDriftRow(CamelModel):
+    programme_id: str
+    cedent_name: str
+    programme_name: str
+    current_status: str
+    planned_disposition: str
+    current_signed_pct: float
+    planned_signed_pct: float
+    current_our_gwp_m: float
+    planned_our_gwp_m: float
+    delta_gwp_m: float
+    current_rol_pct: float
+    planned_rol_pct: float
+    drift_tag: str  # ON_TRACK | UNDER_LINE | OVER_LINE | PIPELINE_PENDING | HYPOTHETICAL_TARGET | UNPLANNED_BOUND
+
+
+class BusinessPlanVarianceResponse(CamelModel):
+    plan_id: str | None = None
+    plan_name: str
+    target_date: str
+    gwp_achieved_pct: float
+    profit_achieved_pct: float
+    tvar_utilization_vs_plan_pct: float
+    current_bound: PlanPortfolioKpiPack
+    bound_plus_pipeline: PlanPortfolioKpiPack
+    planned_target: PlanPortfolioKpiPack
+    ep_curve: list[PlanEpDriftPoint] = Field(default_factory=list)
+    deal_rows: list[PlanDealDriftRow] = Field(default_factory=list)
+
+
+def evaluate_current_vs_planned_variance(
+    *,
+    plan_store: BusinessPlanStore,
+    contract_store: ContractStore,
+    yelt: YeltTable,
+    industry_yelt: YeltTable | None,
+    plan_id: str | None = None,
+    total_capital_m: float = 450.0,
+    view: ViewOfRisk = ViewOfRisk.ADJUSTED,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
+) -> BusinessPlanVarianceResponse:
+    """Compare Current Live Bound Book and Bound+Pipeline against a Target Business Plan."""
+    plan_out: BusinessPlanOut | None = None
+    if plan_id:
+        plan_out = plan_store.get_plan(plan_id)
+    if plan_out is None:
+        plans = plan_store.list_plans()
+        if plans:
+            plan_out = plan_store.get_plan(plans[0].plan_id)
+
+    if plan_out is not None:
+        eff_spec = plan_out.spec
+        eff_plan_id: str | None = plan_out.plan_id
+        eff_plan_name = plan_out.name
+    else:
+        eff_spec = BusinessPlanSpec(
+            snapshot_date="2027-01-01",
+            target_date="2027-07-01",
+            view=view,
+            baseline_capital_m=total_capital_m,
+            target_capital_m=total_capital_m,
+            cohort_rules=[
+                MarketCohortRule(
+                    rule_id="default-rate-up",
+                    label="Default +5% Renewal Rate Target",
+                    rate_change_pct=5.0,
+                    line_scale_factor=1.05,
+                )
+            ],
+        )
+        eff_plan_id = None
+        eff_plan_name = "Indicative +5% Renewal Target Plan (Unsaved Default)"
+
+    cap = float(eff_spec.target_capital_m or total_capital_m or 450.0)
+    plan_eval = evaluate_business_plan(
+        spec=eff_spec,
+        contract_store=contract_store,
+        yelt=yelt,
+        industry_yelt=industry_yelt,
+        lineage=LineageRegistry(persist=False),
+    )
+
+    all_contracts = contract_store.list_contracts()
+    all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
+    bound_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS}
+    pipe_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.FIRM_ORDER, ProgrammeStatus.QUOTED}
+
+    bound_deals = [all_deals[c.programme_id] for c in all_contracts if c.status in bound_statuses]
+    pipe_deals = [all_deals[c.programme_id] for c in all_contracts if c.status in pipe_statuses]
+
+    temp_lin = LineageRegistry(persist=False)
+    roll_bound = evaluate_portfolio_rollup(
+        portfolio_id="var-bound",
+        portfolio_name="Current Bound Book",
+        programmes=bound_deals,
+        yelt=yelt,
+        view=view,
+        total_capital=cap,
+        lineage=temp_lin,
+        all_programmes=all_deals,
+        industry_yelt=industry_yelt,
+        yelt_by_sim_id=yelt_by_sim_id,
+    )
+    roll_pipe = evaluate_portfolio_rollup(
+        portfolio_id="var-pipe",
+        portfolio_name="Bound + Pipeline",
+        programmes=pipe_deals,
+        yelt=yelt,
+        view=view,
+        total_capital=cap,
+        lineage=temp_lin,
+        all_programmes=all_deals,
+        industry_yelt=industry_yelt,
+        yelt_by_sim_id=yelt_by_sim_id,
+    )
+    roll_plan = plan_eval.projected_rollup
+
+    def _ep_val(pts: list[Any], rp: float, attr: str) -> float:
+        pt = next((p for p in pts if abs(float(p.return_period) - rp) < 0.1), None)
+        return round(float(getattr(pt, attr, 0.0)), 3) if pt is not None else 0.0
+
+    def _pack(lbl: str, count: int, r: Any) -> PlanPortfolioKpiPack:
+        net_p = float(r.net_premium if getattr(r, "net_premium", None) is not None else r.gross_premium)
+        prof = float(getattr(r, "expected_net_profit", getattr(r, "expected_profit", 0.0)))
+        el = float(getattr(r, "expected_net_loss", getattr(r, "expected_loss", 0.0)))
+        return PlanPortfolioKpiPack(
+            label=lbl,
+            deal_count=count,
+            gross_premium_m=round(float(r.gross_premium), 3),
+            net_premium_m=round(net_p, 3),
+            expected_loss_m=round(el, 3),
+            expected_profit_m=round(prof, 3),
+            mean_roc_pct=round(float(r.mean_roc_pct), 2),
+            deployed_capital_m=round(float(r.deployed_collateral), 3),
+            oep_100_m=_ep_val(r.ep_curve, 100.0, "oep"),
+            aep_100_m=_ep_val(r.ep_curve, 100.0, "aep"),
+            tvar_250_m=round(float(r.portfolio_tvar_250), 3),
+        )
+
+    pack_bound = _pack("Current Bound", len(bound_deals), roll_bound)
+    pack_pipe = _pack("Bound + Pipeline", len(pipe_deals), roll_pipe)
+    planned_active_deals = [d for d in plan_eval.deals if d.disposition != "NON_RENEW"]
+    pack_plan = _pack(eff_plan_name, len(planned_active_deals), roll_plan)
+
+    ep_pts: list[PlanEpDriftPoint] = []
+    for rp in (10.0, 25.0, 50.0, 100.0, 250.0, 500.0):
+        ep_pts.append(
+            PlanEpDriftPoint(
+                return_period=rp,
+                bound_aep=_ep_val(roll_bound.ep_curve, rp, "aep"),
+                pipeline_aep=_ep_val(roll_pipe.ep_curve, rp, "aep"),
+                planned_aep=_ep_val(roll_plan.ep_curve, rp, "aep"),
+                bound_oep=_ep_val(roll_bound.ep_curve, rp, "oep"),
+                planned_oep=_ep_val(roll_plan.ep_curve, rp, "oep"),
+            )
+        )
+
+    plan_by_id = {d.programme_id: d for d in plan_eval.deals}
+    live_by_id = {c.programme_id: c for c in all_contracts if not is_hedge_direction(c.direction)}
+    all_pids = list(dict.fromkeys([*plan_by_id.keys(), *live_by_id.keys()]))
+
+    drift_rows: list[PlanDealDriftRow] = []
+    for pid in all_pids:
+        pd = plan_by_id.get(pid)
+        lc = live_by_id.get(pid)
+        if pd is not None and pd.is_hypothetical:
+            drift_rows.append(
+                PlanDealDriftRow(
+                    programme_id=pid,
+                    cedent_name=pd.cedent_name,
+                    programme_name=pd.programme_name,
+                    current_status="NOT_IN_CMS",
+                    planned_disposition=pd.disposition,
+                    current_signed_pct=0.0,
+                    planned_signed_pct=round(pd.projected_signed_line * 100.0, 2),
+                    current_our_gwp_m=0.0,
+                    planned_our_gwp_m=round(pd.projected_our_gwp_m, 3),
+                    delta_gwp_m=round(-pd.projected_our_gwp_m, 3),
+                    current_rol_pct=0.0,
+                    planned_rol_pct=round(pd.projected_rol_pct, 2),
+                    drift_tag="HYPOTHETICAL_TARGET",
+                )
+            )
+            continue
+
+        if lc is None:
+            continue
+        if lc.status in (ProgrammeStatus.DECLINED, ProgrammeStatus.NTU, ProgrammeStatus.EXPIRED) and pd is None:
+            continue
+
+        is_bound = lc.status in bound_statuses
+        cur_share = float(lc.signed_line or 0.0) if is_bound else 0.0
+        cur_gwp = float(lc.deposit_premium) * cur_share
+        cur_rol = float(lc.rol or 0.0) * 100.0
+
+        p_disp = pd.disposition if pd else "UNPLANNED"
+        p_share = float(pd.projected_signed_line) if (pd and pd.disposition != "NON_RENEW") else 0.0
+        p_gwp = float(pd.projected_our_gwp_m) if (pd and pd.disposition != "NON_RENEW") else 0.0
+        p_rol = float(pd.projected_rol_pct) if pd else cur_rol
+
+        if not is_bound and p_gwp > 1e-6:
+            tag = "PIPELINE_PENDING"
+        elif is_bound and pd is None:
+            tag = "UNPLANNED_BOUND"
+        elif abs(cur_share - p_share) <= 0.005:
+            tag = "ON_TRACK"
+        elif cur_share < p_share:
+            tag = "UNDER_LINE"
+        else:
+            tag = "OVER_LINE"
+
+        drift_rows.append(
+            PlanDealDriftRow(
+                programme_id=pid,
+                cedent_name=lc.cedent_name,
+                programme_name=lc.programme_name,
+                current_status=lc.status.value,
+                planned_disposition=p_disp,
+                current_signed_pct=round(cur_share * 100.0, 2),
+                planned_signed_pct=round(p_share * 100.0, 2),
+                current_our_gwp_m=round(cur_gwp, 3),
+                planned_our_gwp_m=round(p_gwp, 3),
+                delta_gwp_m=round(cur_gwp - p_gwp, 3),
+                current_rol_pct=round(cur_rol, 2),
+                planned_rol_pct=round(p_rol, 2),
+                drift_tag=tag,
+            )
+        )
+
+    drift_rows.sort(key=lambda r: -abs(r.delta_gwp_m))
+    gwp_ach = (pack_bound.gross_premium_m / pack_plan.gross_premium_m * 100.0) if pack_plan.gross_premium_m > 1e-6 else 100.0
+    prof_ach = (pack_bound.expected_profit_m / pack_plan.expected_profit_m * 100.0) if pack_plan.expected_profit_m > 1e-6 else 100.0
+    tvar_ach = (pack_bound.tvar_250_m / pack_plan.tvar_250_m * 100.0) if pack_plan.tvar_250_m > 1e-6 else 100.0
+
+    return BusinessPlanVarianceResponse(
+        plan_id=eff_plan_id,
+        plan_name=eff_plan_name,
+        target_date=eff_spec.target_date,
+        gwp_achieved_pct=round(gwp_ach, 1),
+        profit_achieved_pct=round(prof_ach, 1),
+        tvar_utilization_vs_plan_pct=round(tvar_ach, 1),
+        current_bound=pack_bound,
+        bound_plus_pipeline=pack_pipe,
+        planned_target=pack_plan,
+        ep_curve=ep_pts,
+        deal_rows=drift_rows,
+    )
+

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { businessPlanningApi } from '../api/businessPlanning';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { type CompareCurveMode, PortfolioCompareEpChart } from '../components/PortfolioEpChart';
 import { SortableTh } from '../components/SortableTh';
 import type {
@@ -18,7 +19,7 @@ import type { EpSplitDeltaRow, ViewOfRisk } from '../types/contracts';
 import { fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
-const REGION_CHOICES = ['ALL', 'US-FL', 'US-TX', 'US-CA', 'US-SE', 'US-NE', 'US-MW', 'EU-DE', 'JP'];
+const REGION_CHOICES = ['ALL', 'US', 'US-FL', 'US-TX', 'US-CA', 'US-SE', 'US-NE', 'US-MW', 'EU-DE', 'JP'];
 const PERIL_CHOICES = ['ALL', 'WS', 'EQ', 'CS', 'WF', 'FL', 'CY'];
 const REGION_PERIL_CHOICES = [
   'US-FL-WS',
@@ -140,7 +141,6 @@ export function BusinessPlanning({
 
   const evalMut = useMutation({
     mutationFn: (nextSpec: BusinessPlanSpec) => businessPlanningApi.evaluatePlan(nextSpec),
-    onSuccess: () => setDirty(false),
   });
 
   const loadedPlanRef = useRef<string | null>(null);
@@ -515,6 +515,7 @@ export function BusinessPlanning({
       </div>
 
       {/* Snapshot & Target Pro-Forma Date Bar */}
+      <AiAgentBar agentRole="PORTFOLIO_PLAN_ANALYST" planId={selectedPlanId} />
       <div className="card">
         <div className="card-title">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

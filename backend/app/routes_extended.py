@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 
@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.adapters.cat_models import CatModelOrchestrator, ModelRunJob, ModelRunRequest
 from app.adapters.exposure_eclipse import BoundDealSyncEvent, ExposureEclipseClient, ExposureProgrammeRef
-from app.engine.allocation import RetroAllocationRequest, RetroAllocationResponse, compute_gross_net_retro_allocation
+from app.engine.allocation import RetroAllocationRequest, RetroAllocationResponse
 from app.engine.backtest_scenario import (
     BacktestMatrixRequest,
     BacktestMatrixResponse,
@@ -29,6 +29,61 @@ from app.engine.burn_cost import (
     BurnCostResponse,
     evaluate_burning_cost,
     resolve_as_if_events,
+)
+from app.engine.pareto_burn import (
+    LayerElBlendItem,
+    LayerElBlendSaveRequest,
+    LayerPerilCatElRow,
+    LayerPerilElFitItem,
+    LayerPerilElFitSaveRequest,
+    ParetoFitRequest,
+    ParetoFitResponse,
+    fit_pareto_burn_model,
+    load_layer_el_blends,
+    load_layer_peril_fits,
+    save_layer_el_blends,
+    save_layer_peril_fits,
+)
+from app.engine.yelt_reshaper import (
+    CalibrateUpliftRequest,
+    CalibrateUpliftResponse,
+    ProgrammeYeltReshapeRequest,
+    YeltReshapeRequest,
+    YeltReshapeResponse,
+    calibrate_uplift_curve,
+    reshape_yelt_curve,
+)
+from app.services.uw_memo import (
+    UwMemoResponse,
+    UwMemoSaveRequest,
+    draft_ai_uw_memo,
+    load_uw_memo,
+    save_uw_memo,
+)
+from app.services.llm_router import (
+    AiAgentRunRequest,
+    AiAgentRunResponse,
+    AiSettingsOut,
+    AiSettingsUpdateRequest,
+    get_ai_settings,
+    run_embedded_ai_agent,
+    save_ai_settings,
+)
+from app.services.cat_model_recipes import (
+    BookRevaluationRequest,
+    BookRevaluationResponse,
+    ExecuteRecipeRequest,
+    ExposureDatabaseOut,
+    ExposureDatabaseUpsertRequest,
+    ProgrammeModelRecipeOut,
+    ProgrammeModelRecipeSaveRequest,
+    ensure_exposure_databases_seeded,
+    execute_programme_recipe,
+    get_or_init_programme_recipe,
+    lock_programme_recipe_at_bind,
+    run_book_model_revaluation,
+    save_programme_recipe,
+    upsert_exposure_database,
 )
 from app.engine.sim_generator import REGION_PERILS
 from app.services.as_if_burn import load_as_if_burn_events, save_as_if_burn_events
@@ -69,15 +124,19 @@ from app.engine.pricing_periods_fx import (
     SeasonalEarningResponse,
     TechnicalPricingRequest,
     TechnicalPricingResponse,
-    compare_model_versions,
     compute_seasonal_earning,
     compute_technical_pricing,
     convert_currency,
 )
-from app.engine.slice_runner import evaluate_portfolio_rollup, evaluate_programme_dag
+from app.services.calc_dispatch import (
+    dispatch_gross_net_allocation,
+    dispatch_model_change,
+    dispatch_portfolio_rollup,
+    dispatch_programme_dag,
+)
 from app.engine.synthetic import SyntheticLossRequest, generate_synthetic_freq_sev
 from app.models.common import CamelModel
-from app.models.domain import DeterministicRunResponse, ProgrammeDeal
+from app.models.domain import BreadcrumbStep, DeterministicRunResponse, ProgrammeDeal, UpliftRule
 from app.db.database import get_session
 from app.models.enums import (
     ContractDirection,
@@ -97,6 +156,7 @@ from app.models.phase1 import (
     ContractFull,
     ContractNoteCreate,
     ContractNoteOut,
+    ContractUpdate,
     LinkPriorRequest,
     ProgrammeProfile,
     RenewalChainRow,
@@ -110,6 +170,8 @@ from app.services.business_planning import (
     BusinessPlanSpec,
     BusinessPlanStore,
     BusinessPlanSummary,
+    BusinessPlanVarianceResponse,
+    evaluate_current_vs_planned_variance,
     BusinessPlanWrite,
     build_business_plan_portfolios,
     evaluate_business_plan,
@@ -217,6 +279,7 @@ def create_extended_router(
     base_sim_id: str,
     ind_sim_id: str,
     cat_orch: CatModelOrchestrator | None = None,
+    on_contracts_changed: Callable[[], None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     claims_svc = ClaimsService()
@@ -242,6 +305,10 @@ def create_extended_router(
             contract_to_programme_deal(c)
             for c in contract_store.list_contracts(status=ProgrammeStatus.BOUND)
         ]
+
+    def _load_book_deals():
+        deals = [contract_to_programme_deal(c) for c in contract_store.list_contracts()]
+        return deals, {deal.programme_id: deal for deal in deals}
 
     def _make_unl_resolver(*, exclude_programme_id: str | None = None):
         cache: dict[tuple[str, str], tuple] = {}
@@ -634,7 +701,13 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Programme not found")
         prog = contract_to_programme_deal(c)
         yelt = sim_store.get_yelt(prog.sim_set_id)
-        dag_res, _ = evaluate_programme_dag(prog, yelt, LineageRegistry(persist=False), views=[ViewOfRisk.ADJUSTED])
+        dag_res, _ = dispatch_programme_dag(
+            prog,
+            yelt,
+            LineageRegistry(persist=False),
+            views=[ViewOfRisk.ADJUSTED],
+            return_vectors=False,
+        )
         mod_el = sum(
             m.el for m in dag_res.views["ADJUSTED"]
             if m.node_type.value in ("OCC_XL", "AGG_XL", "QUOTA_SHARE", "AGG_QUOTA_SHARE", "SURPLUS_SHARE", "CASCADING_TOWER")
@@ -719,7 +792,7 @@ def create_extended_router(
     @router.post("/api/allocation/gross-net", response_model=RetroAllocationResponse)
     def run_gross_net_allocation(req: RetroAllocationRequest) -> RetroAllocationResponse:
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        return compute_gross_net_retro_allocation(
+        return dispatch_gross_net_allocation(
             req=req,
             programmes=_bound_deals(),
             yelt=sim_store.get_yelt(base_sim_id),
@@ -844,6 +917,7 @@ def create_extended_router(
                 base_sim_id=base_sim_id,
                 ind_sim_id=ind_sim_id,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                unl_snapshot_loader=_load_optimizer_unl_deals,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1317,7 +1391,7 @@ def create_extended_router(
             new_yelt = sim_store.get_yelt(payload.newSimSetId)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return compare_model_versions(
+        return dispatch_model_change(
             contract_to_programme_deal(c),
             old_yelt,
             new_yelt,
@@ -1391,11 +1465,12 @@ def create_extended_router(
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> PlainTextResponse:
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        rollup = evaluate_portfolio_rollup(
+        yelt = sim_store.get_yelt(base_sim_id)
+        rollup = dispatch_portfolio_rollup(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=_bound_all_deals(),
-            yelt=sim_store.get_yelt(base_sim_id),
+            yelt=yelt,
             view=view,
             total_capital=total_capital,
             lineage=lineage,
@@ -1403,6 +1478,8 @@ def create_extended_router(
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             portfolio_unl_resolver=_make_unl_resolver(),
             include_hedges=include_hedges,
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=yelt,
         )
         csv_body = build_portfolio_csv(rollup)
         return PlainTextResponse(
@@ -1418,11 +1495,12 @@ def create_extended_router(
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> HTMLResponse:
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        rollup = evaluate_portfolio_rollup(
+        yelt = sim_store.get_yelt(base_sim_id)
+        rollup = dispatch_portfolio_rollup(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=_bound_all_deals(),
-            yelt=sim_store.get_yelt(base_sim_id),
+            yelt=yelt,
             view=view,
             total_capital=total_capital,
             lineage=lineage,
@@ -1430,6 +1508,8 @@ def create_extended_router(
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             portfolio_unl_resolver=_make_unl_resolver(),
             include_hedges=include_hedges,
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=yelt,
         )
         return HTMLResponse(content=build_portfolio_tearsheet_html(rollup))
 
@@ -1440,13 +1520,17 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Programme not found")
         prog = contract_to_programme_deal(c)
         links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
-        dag_eval, _ = evaluate_programme_dag(
+        dag_eval, _ = dispatch_programme_dag(
             prog,
             sim_store.get_yelt(prog.sim_set_id),
             lineage,
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             pricing_links=links,
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=sim_store.get_yelt(base_sim_id),
+            exclude_programme_id=c.programme_id,
+            return_vectors=False,
         )
         return HTMLResponse(content=build_programme_tearsheet_html(prog, dag_eval))
 
@@ -1479,13 +1563,17 @@ def create_extended_router(
         prog = contract_to_programme_deal(c)
         yelt = sim_store.get_yelt(prog.sim_set_id)
         pricing_links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
-        dag_eval, current_vectors = evaluate_programme_dag(
+        dag_eval, current_vectors = dispatch_programme_dag(
             prog,
             yelt,
             LineageRegistry(persist=False),
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             pricing_links=pricing_links,
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=sim_store.get_yelt(base_sim_id),
+            exclude_programme_id=c.programme_id,
+            return_vectors=False,
         )
         del current_vectors
         del yelt
@@ -1544,7 +1632,7 @@ def create_extended_router(
             prior_prog = contract_to_programme_deal(prior_c)
             prior_yelt = sim_store.get_yelt(prior_prog.sim_set_id)
             prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
-            prior_eval, prior_vectors = evaluate_programme_dag(
+            prior_eval, prior_vectors = dispatch_programme_dag(
                 prior_prog,
                 prior_yelt,
                 LineageRegistry(persist=False),
@@ -1552,6 +1640,10 @@ def create_extended_router(
                 pricing_links=prior_links,
                 portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=prior_c.programme_id),
                 need_events=False,
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=sim_store.get_yelt(base_sim_id),
+                exclude_programme_id=prior_c.programme_id,
+                return_vectors=False,
             )
             prior_views = prior_eval.views
             prior_layers = contract_layers(prior_c, all_contracts=all_contracts)
@@ -1650,5 +1742,440 @@ def create_extended_router(
         if not out:
             raise HTTPException(status_code=404, detail="Contract not found")
         return out
+
+    # ── Structured AI Underwriting Memo ──
+    @router.get("/api/programmes/{programme_id}/uw-memo", response_model=UwMemoResponse)
+    def get_uw_memo(programme_id: str) -> UwMemoResponse:
+        if not contract_store.get_contract(programme_id):
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return load_uw_memo(programme_id)
+
+    @router.put("/api/programmes/{programme_id}/uw-memo", response_model=UwMemoResponse)
+    def put_uw_memo(programme_id: str, payload: UwMemoSaveRequest) -> UwMemoResponse:
+        if not contract_store.get_contract(programme_id):
+            raise HTTPException(status_code=404, detail="Contract not found")
+        res = save_uw_memo(programme_id, payload.sections, provider="MANUAL", updated_by=payload.updated_by)
+        contract_store.advance_workflow_stage(programme_id, "NOTES_DONE")
+        return res
+
+    @router.post("/api/programmes/{programme_id}/uw-memo/draft-ai", response_model=UwMemoResponse)
+    def post_draft_ai_uw_memo(programme_id: str) -> UwMemoResponse:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        all_contracts = contract_store.list_contracts()
+        layers = contract_layers(c, all_contracts=all_contracts)
+        prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
+        burn_events = [e.model_dump(by_alias=True) for e in load_as_if_burn_events(programme_id)]
+
+        # Gather pricing & EP summary from DAG evaluation (enriching layer EL & Loss Ratios)
+        ep_summary: dict[str, float] = {}
+        try:
+            from app.services.contracts import enrich_layers_with_loss_ratio
+
+            prog = contract_to_programme_deal(c)
+            yelt = sim_store.get_yelt(prog.sim_set_id)
+            links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
+            dag_eval, _ = dispatch_programme_dag(
+                prog,
+                yelt,
+                LineageRegistry(persist=False),
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                pricing_links=links,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+                need_events=False,
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=sim_store.get_yelt(base_sim_id),
+                exclude_programme_id=c.programme_id,
+                return_vectors=False,
+            )
+            adj_nodes = dag_eval.views.get(ViewOfRisk.ADJUSTED) or []
+            layers = enrich_layers_with_loss_ratio(layers, adj_nodes, c.programme_id)
+            layer_node_ids = {l.node_id for l in layers}
+            for n in adj_nodes:
+                if n.node_id not in layer_node_ids:
+                    continue
+                for ep in (n.ep_points or []):
+                    if ep.return_period in (10, 50, 100, 250):
+                        key = str(int(ep.return_period))
+                        ep_summary[key] = round(ep_summary.get(key, 0.0) + float(ep.tvar or ep.var or 0.0), 3)
+        except Exception:
+            pass
+
+        ctx = {
+            "programmeId": c.programme_id,
+            "cedentName": c.cedent_name,
+            "programmeName": c.programme_name,
+            "underwritingYear": c.treaty_year,
+            "status": c.status.value,
+            "limitM": c.limit,
+            "depositPremiumM": c.deposit_premium,
+            "rolPct": round((c.rol or 0.0) * 100.0, 2),
+            "rarcPct": float(getattr(c.profile, "rarc_total_pct", 0.0) or 0.0) if hasattr(c, "profile") else 0.0,
+            "writtenLinePct": round((c.written_line or 0.0) * 100.0, 2),
+            "estimatedSignedLinePct": round(c.estimated_signed_line * 100.0, 2) if c.estimated_signed_line is not None else None,
+            "signedLinePct": round((c.signed_line or 0.0) * 100.0, 2),
+            "regionPerils": getattr(c, "region_perils", []),
+            "layers": [l.model_dump(by_alias=True) for l in layers],
+            "prior": (
+                {
+                    "programmeId": prior_c.programme_id,
+                    "programmeName": prior_c.programme_name,
+                    "underwritingYear": prior_c.treaty_year,
+                    "limitM": prior_c.limit,
+                    "depositPremiumM": prior_c.deposit_premium,
+                }
+                if prior_c
+                else None
+            ),
+            "burnEvents": burn_events,
+            "epSummary": ep_summary,
+        }
+        return draft_ai_uw_memo(programme_id, ctx)
+
+    # ── Experience Rating: Pareto / GPD Curve Fitting & Optional Per-Layer EL Blending ──
+    @router.post("/api/burn-cost/fit-pareto", response_model=ParetoFitResponse)
+    def post_fit_pareto_burn(req: ParetoFitRequest) -> ParetoFitResponse:
+        return fit_pareto_burn_model(req)
+
+    @router.get("/api/programmes/{programme_id}/el-blends", response_model=list[LayerElBlendItem])
+    def get_layer_el_blends(programme_id: str) -> list[LayerElBlendItem]:
+        return load_layer_el_blends(programme_id)
+
+    @router.put("/api/programmes/{programme_id}/el-blends", response_model=list[LayerElBlendItem])
+    def put_layer_el_blends(programme_id: str, payload: LayerElBlendSaveRequest) -> list[LayerElBlendItem]:
+        return save_layer_el_blends(programme_id, payload.blends)
+
+    @router.get("/api/programmes/{programme_id}/peril-el-fits", response_model=list[LayerPerilElFitItem])
+    def get_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
+        return load_layer_peril_fits(programme_id)
+
+    @router.put("/api/programmes/{programme_id}/peril-el-fits", response_model=list[LayerPerilElFitItem])
+    def put_layer_peril_fits(programme_id: str, payload: LayerPerilElFitSaveRequest) -> list[LayerPerilElFitItem]:
+        return save_layer_peril_fits(programme_id, payload.fits)
+
+    @router.get("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
+    def get_layer_peril_cat_el(programme_id: str) -> list[LayerPerilCatElRow]:
+        """Exact 100%-basis Adjusted Cat Model EL broken down by peril (WS, EQ, CS, WF, etc.) per layer."""
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        prog = contract_to_programme_deal(c)
+        yelt = sim_store.get_yelt(prog.sim_set_id)
+        links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
+        dag_eval, vectors = dispatch_programme_dag(
+            prog,
+            yelt,
+            LineageRegistry(persist=False),
+            industry_yelt=sim_store.get_yelt(ind_sim_id),
+            pricing_links=links,
+            portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
+            need_events=True,
+            unl_snapshot_loader=_load_book_deals,
+            unl_yelt=sim_store.get_yelt(base_sim_id),
+            exclude_programme_id=c.programme_id,
+            return_vectors=True,
+        )
+        ev_map = (vectors or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
+        num_trials = max(1, int(yelt.num_trials))
+        rp_ids = yelt.rp_ids
+        all_contracts = contract_store.list_contracts()
+        layers = contract_layers(c, all_contracts=all_contracts)
+        out: list[LayerPerilCatElRow] = []
+        for lyr in layers:
+            ev = ev_map.get(lyr.node_id)
+            share = float(lyr.signed_line) if (lyr.signed_line and lyr.signed_line > 1e-6) else 1.0
+            by_peril: dict[str, float] = {}
+            total_100 = 0.0
+            if ev is not None and len(ev) == len(rp_ids):
+                ev_arr = np.asarray(ev, dtype=np.float64)
+                nz = np.flatnonzero(ev_arr > 1e-12)
+                if nz.size > 0:
+                    for rp_idx in np.unique(rp_ids[nz]):
+                        if 0 <= int(rp_idx) < len(REGION_PERILS):
+                            peril_code = REGION_PERILS[int(rp_idx)].rsplit("-", 1)[-1].upper()
+                        else:
+                            peril_code = "OTHER"
+                        mask = rp_ids[nz] == rp_idx
+                        el_100 = float(np.sum(ev_arr[nz[mask]])) / float(num_trials) / share
+                        by_peril[peril_code] = round(by_peril.get(peril_code, 0.0) + el_100, 4)
+                    total_100 = round(sum(by_peril.values()), 4)
+            elif lyr.expected_loss is not None:
+                total_100 = round(float(lyr.expected_loss) / share, 4)
+            out.append(LayerPerilCatElRow(layer_id=lyr.node_id, total_cat_el_100_m=total_100, by_peril=by_peril))
+        return out
+
+    # ── Two-Way Seeded YELT Curve Reshaper & Experience Uplift Calibration ──
+    @router.post("/api/sim-sets/reshape", response_model=YeltReshapeResponse)
+    def post_reshape_sim_set(req: YeltReshapeRequest) -> YeltReshapeResponse:
+        sim_detail = next((s for s in sim_store.list_sim_sets() if s.sim_set_id == req.sim_set_id), None)
+        if sim_detail is None:
+            raise HTTPException(status_code=404, detail=f"Simulation Set {req.sim_set_id} not found")
+        yelt = sim_store.get_yelt(req.sim_set_id)
+        new_table, resp = reshape_yelt_curve(yelt, req, is_industry=bool(sim_detail.is_industry_catalog))
+        if req.save_as_name and req.save_as_name.strip():
+            saved = sim_store.register_derived(
+                new_table,
+                lineage,
+                breadcrumb=[
+                    BreadcrumbStep(
+                        entity_type="SIM_SET",
+                        entity_id=sim_detail.sim_set_id,
+                        label=sim_detail.name,
+                        content_hash=sim_detail.content_hash,
+                    )
+                ],
+                parameters=req.model_dump(),
+                is_industry=bool(sim_detail.is_industry_catalog),
+            )
+            resp.saved_sim_set_id = saved.sim_set_id
+            resp.saved_name = saved.name
+        return resp
+
+    @router.post("/api/programmes/{programme_id}/calibrate-uplift", response_model=CalibrateUpliftResponse)
+    def post_calibrate_programme_uplift(programme_id: str, req: CalibrateUpliftRequest) -> CalibrateUpliftResponse:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        prog = contract_to_programme_deal(c)
+        yelt = sim_store.get_yelt(prog.sim_set_id)
+        matched_rps, curve_pts, ep_rows, u_aal, c_aal, p_aal = calibrate_uplift_curve(
+            yelt,
+            req.peril,
+            req.target_rp_curve,
+            req.blend_weight_pct,
+            current_rules=list(c.uplift_set.rules),
+            reset_to_unadjusted=req.reset_to_unadjusted,
+        )
+        applied = False
+        if req.apply_to_uplift_set:
+            from app.models.domain import UpliftRule
+
+            # Only region-perils that actually exist on the programme's loss source may carry uplift rows.
+            source_pairs = contract_store.uplift_source_pairs(programme_id)
+            target_rps = [rp for rp in matched_rps if rp in source_pairs]
+            if not target_rps:
+                available = ", ".join(sorted(source_pairs)) or "none"
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"No {req.peril.upper()} region-perils on this programme's loss source to skew. "
+                        f"Available: {available}."
+                    ),
+                )
+            existing_rules = [r for r in c.uplift_set.rules if r.region_peril_key not in target_rps]
+            new_rules = list(existing_rules)
+            if not req.reset_to_unadjusted and curve_pts:
+                for rp_key in target_rps:
+                    new_rules.append(
+                        UpliftRule(
+                            region_peril_key=rp_key,
+                            flat_severity_factor=1.0,
+                            curve_points=curve_pts,
+                        )
+                    )
+            try:
+                updated = contract_store.update_uplifts(programme_id, new_rules)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Contract not found")
+            if on_contracts_changed is not None:
+                on_contracts_changed()
+            applied = True
+        return CalibrateUpliftResponse(
+            programme_id=programme_id,
+            peril=req.peril.upper(),
+            matched_region_perils=matched_rps,
+            blend_weight_pct=req.blend_weight_pct,
+            curve_points=curve_pts,
+            ep_preview=ep_rows,
+            unadjusted_aal=u_aal,
+            current_adjusted_aal=c_aal,
+            proposed_adjusted_aal=p_aal,
+            applied=applied,
+            note="Reset peril uplift to Unadjusted (1.0×)." if req.reset_to_unadjusted else "Piecewise severity curve previewed/applied to programme Adjusted View (UpliftSet) — flows into Structuring Studio, Deal Analytics, Portfolio Returns, Euler Co-TVaR, and Optimizer.",
+        )
+
+    @router.post("/api/programmes/{programme_id}/reshape-yelt", response_model=YeltReshapeResponse)
+    def post_reshape_programme_yelt(programme_id: str, req: ProgrammeYeltReshapeRequest) -> YeltReshapeResponse:
+        """Deal-scoped non-destructive YELT reshape (severity, Poisson / NegBin / Year-Block frequency, OEP & AEP targets).
+
+        When applyToProgramme=True, registers a derived Simulation Set and attaches it ONLY to this
+        programme's sim_set_id so every other deal in the portfolio remains untouched and rolls up cleanly.
+        """
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        prog = contract_to_programme_deal(c)
+        src_sim_id = prog.sim_set_id or base_sim_id
+        sim_detail = next((s for s in sim_store.list_sim_sets() if s.sim_set_id == src_sim_id), None)
+        yelt = sim_store.get_yelt(src_sim_id)
+        rp_key = (req.region_peril_key or "ALL").strip() or "ALL"
+        save_label = (
+            f"{c.cedent_name} — {c.programme_name} ({rp_key} · {req.frequency_mode})"
+            if req.apply_to_programme
+            else None
+        )
+        full_req = YeltReshapeRequest(
+            sim_set_id=src_sim_id,
+            region_peril_key=rp_key,
+            severity_factor=req.severity_factor,
+            frequency_factor=req.frequency_factor,
+            frequency_mode=req.frequency_mode,
+            clustering_dispersion=req.clustering_dispersion,
+            oep_targets=req.oep_targets,
+            aep_targets=req.aep_targets,
+            seed=req.seed,
+            save_as_name=save_label,
+        )
+        new_table, resp = reshape_yelt_curve(
+            yelt,
+            full_req,
+            is_industry=bool(sim_detail.is_industry_catalog) if sim_detail else False,
+        )
+        if req.apply_to_programme:
+            saved = sim_store.register_derived(
+                new_table,
+                lineage,
+                breadcrumb=[
+                    BreadcrumbStep(
+                        entity_type="SIM_SET",
+                        entity_id=yelt.sim_set_id,
+                        label=yelt.name,
+                        content_hash=yelt.content_hash,
+                    ),
+                    BreadcrumbStep(
+                        entity_type="PROGRAMME",
+                        entity_id=c.programme_id,
+                        label=f"{c.cedent_name} — {c.programme_name}",
+                        content_hash=c.content_hash,
+                    ),
+                ],
+                parameters=full_req.model_dump(),
+                is_industry=False,
+            )
+            contract_store.update_contract(programme_id, ContractUpdate(sim_set_id=saved.sim_set_id))
+            if on_contracts_changed is not None:
+                on_contracts_changed()
+            resp.saved_sim_set_id = saved.sim_set_id
+            resp.saved_name = saved.name
+        return resp
+
+    @router.post("/api/programmes/{programme_id}/reset-yelt")
+    def post_reset_programme_yelt(programme_id: str) -> dict[str, str]:
+        """Reset only this programme's Simulation Set back to the default base vendor YELT."""
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        contract_store.update_contract(programme_id, ContractUpdate(sim_set_id=base_sim_id))
+        if on_contracts_changed is not None:
+            on_contracts_changed()
+        return {"programmeId": programme_id, "simSetId": base_sim_id}
+
+    # ── EDM / CEDE Multi-Portfolio x Peril Cat-Modeling Recipes & Book-Wide Model Revaluation ──
+    @router.get("/api/cat-models/exposure-dbs", response_model=list[ExposureDatabaseOut])
+    def get_cat_exposure_databases() -> list[ExposureDatabaseOut]:
+        return ensure_exposure_databases_seeded(contract_store.list_contracts())
+
+    @router.post("/api/cat-models/exposure-dbs", response_model=ExposureDatabaseOut)
+    def post_cat_exposure_database(req: ExposureDatabaseUpsertRequest) -> ExposureDatabaseOut:
+        return upsert_exposure_database(req)
+
+    @router.get("/api/programmes/{programme_id}/model-recipe", response_model=ProgrammeModelRecipeOut)
+    def get_programme_model_recipe(programme_id: str) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return get_or_init_programme_recipe(c, contract_store.list_contracts(), lineage=lineage)
+
+    @router.put("/api/programmes/{programme_id}/model-recipe", response_model=ProgrammeModelRecipeOut)
+    def put_programme_model_recipe(programme_id: str, req: ProgrammeModelRecipeSaveRequest) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return save_programme_recipe(c, req, contract_store.list_contracts())
+
+    @router.post("/api/programmes/{programme_id}/model-recipe/execute", response_model=ProgrammeModelRecipeOut)
+    def post_execute_programme_model_recipe(
+        programme_id: str,
+        req: ExecuteRecipeRequest | None = None,
+    ) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        out_recipe = execute_programme_recipe(
+            c,
+            req or ExecuteRecipeRequest(),
+            contract_store=contract_store,
+            sim_store=sim_store,
+            lineage=lineage,
+            base_sim_id=base_sim_id,
+            on_contracts_changed=on_contracts_changed,
+        )
+        contract_store.advance_workflow_stage(programme_id, "MODELING_BACK")
+        return out_recipe
+
+    @router.post("/api/programmes/{programme_id}/model-recipe/lock", response_model=ProgrammeModelRecipeOut)
+    def post_lock_programme_model_recipe(programme_id: str) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return lock_programme_recipe_at_bind(c, contract_store.list_contracts(), lineage)
+
+    @router.post("/api/cat-models/book-revaluation", response_model=BookRevaluationResponse)
+    def post_book_model_revaluation(req: BookRevaluationRequest) -> BookRevaluationResponse:
+        return run_book_model_revaluation(
+            req,
+            contract_store=contract_store,
+            sim_store=sim_store,
+            lineage=lineage,
+            base_sim_id=base_sim_id,
+            ind_sim_id=ind_sim_id,
+        )
+
+    @router.get("/api/business-plans-variance", response_model=BusinessPlanVarianceResponse)
+    def get_business_plan_live_variance(
+        plan_id: str | None = Query(default=None, alias="planId"),
+        total_capital_m: float = Query(default=450.0, alias="totalCapital", gt=0),
+        view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
+    ) -> BusinessPlanVarianceResponse:
+        base_yelt = sim_store.get_yelt(base_sim_id)
+        ind_yelt = sim_store.get_yelt(ind_sim_id)
+        custom_yelts: dict[str, Any] = {}
+        for c in contract_store.list_contracts():
+            if c.sim_set_id and c.sim_set_id != base_sim_id and c.sim_set_id not in custom_yelts:
+                try:
+                    custom_yelts[c.sim_set_id] = sim_store.get_yelt(c.sim_set_id)
+                except KeyError:
+                    pass
+        return evaluate_current_vs_planned_variance(
+            plan_store=plan_store,
+            contract_store=contract_store,
+            yelt=base_yelt,
+            industry_yelt=ind_yelt,
+            plan_id=plan_id,
+            total_capital_m=total_capital_m,
+            view=view,
+            yelt_by_sim_id=custom_yelts or None,
+        )
+
+    # ── LLM-Agnostic Provider Settings & Embedded Workflow AI Agents ──
+    @router.get("/api/ai/settings", response_model=AiSettingsOut)
+    def get_desk_ai_settings() -> AiSettingsOut:
+        return get_ai_settings()
+
+    @router.put("/api/ai/settings", response_model=AiSettingsOut)
+    def put_desk_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
+        return save_ai_settings(req)
+
+    @router.post("/api/ai/agent-run", response_model=AiAgentRunResponse)
+    def post_run_ai_agent(req: AiAgentRunRequest) -> AiAgentRunResponse:
+        return run_embedded_ai_agent(
+            req,
+            contract_store=contract_store,
+            plan_store=plan_store,
+            lineage=lineage,
+        )
 
     return router

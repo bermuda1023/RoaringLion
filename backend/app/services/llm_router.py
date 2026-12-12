@@ -1,0 +1,612 @@
+"""LLM-Agnostic Provider Router & Embedded Domain AI Agents.
+
+Supports OpenAI, Anthropic Claude, Google Gemini, and any OpenAI-compatible endpoint
+(Local Ollama, vLLM, LiteLLM, Azure OpenAI, enterprise gateways) via httpx, with runtime
+Desk AI Settings stored in SQLite/Postgres and a deterministic actuarial synthesis fallback
+when no external API key is configured.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from typing import Any, Literal
+
+import httpx
+from pydantic import Field
+
+from app.db.database import get_session
+from app.db.models import DeskPreferenceRecord, SubmissionDraftRecord
+from app.models.common import CamelModel
+from app.models.domain import BreadcrumbStep
+from app.models.enums import ProgrammeStatus, is_hedge_direction
+from app.services.as_if_burn import load_as_if_burn_events
+from app.services.business_planning import BusinessPlanStore
+from app.services.cat_model_recipes import get_or_init_programme_recipe
+from app.services.contracts import ContractStore, contract_layers
+from app.services.lineage import LineageRegistry
+
+AiProviderType = Literal["AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "OPENAI_COMPATIBLE"]
+AutomationMode = Literal["COPILOT", "AUTO_PIPELINE"]
+AgentRole = Literal[
+    "SUBMISSIONS_INTAKE",
+    "CAT_MODEL_QC",
+    "BURN_CURVE_ADVISOR",
+    "STRUCTURING_COPILOT",
+    "DEAL_DOSSIER_ANALYST",
+    "PORTFOLIO_PLAN_ANALYST",
+]
+
+AI_SETTINGS_PREF_KEY = "ai_provider_settings"
+
+DEFAULT_MODELS: dict[str, str] = {
+    "OPENAI": "gpt-4o",
+    "ANTHROPIC": "claude-sonnet-4-20250514",
+    "GEMINI": "gemini-2.5-flash",
+    "OPENAI_COMPATIBLE": "llama3.1:70b",
+}
+
+
+class AiSettingsOut(CamelModel):
+    provider: AiProviderType = "AUTO"
+    model: str = ""
+    base_url: str = ""
+    has_api_key: bool = False
+    masked_api_key: str = ""
+    automation_mode: AutomationMode = "COPILOT"
+    active_resolved_provider: str = "DATA_SYNTHESIS"
+
+
+class AiSettingsUpdateRequest(CamelModel):
+    provider: AiProviderType = "AUTO"
+    model: str = ""
+    base_url: str = ""
+    api_key: str | None = None  # None = keep existing stored key; "" = clear stored key
+    automation_mode: AutomationMode = "COPILOT"
+
+
+class AgentActionItem(CamelModel):
+    title: str
+    detail: str
+    priority: Literal["HIGH", "MEDIUM", "INFO"] = "MEDIUM"
+
+
+class AiAgentRunRequest(CamelModel):
+    agent_role: AgentRole
+    programme_id: str | None = None
+    plan_id: str | None = None
+    user_prompt: str = ""
+
+
+class AiAgentRunResponse(CamelModel):
+    agent_role: AgentRole
+    programme_id: str | None = None
+    headline: str
+    summary: str
+    risk_flags: list[str] = Field(default_factory=list)
+    recommendations: list[AgentActionItem] = Field(default_factory=list)
+    provider_used: str
+    model_used: str
+    manifest_id: str | None = None
+    generated_at: str
+
+
+def _mask_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "••••"
+    return f"{k[:4]}…{k[-4:]}"
+
+
+def _load_raw_ai_settings() -> dict[str, Any]:
+    with get_session() as db:
+        rec = db.get(DeskPreferenceRecord, AI_SETTINGS_PREF_KEY)
+        if rec and rec.value_json:
+            try:
+                data = json.loads(rec.value_json)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str, str, str]:
+    """Return (provider, model, api_key, base_url). Falls back to DATA_SYNTHESIS if unconfigured."""
+    cfg = raw if raw is not None else _load_raw_ai_settings()
+    pref_prov = str(cfg.get("provider") or os.environ.get("ROARING_LION_AI_PROVIDER") or "AUTO").upper()
+    pref_model = str(cfg.get("model") or os.environ.get("ROARING_LION_AI_MODEL") or "").strip()
+    pref_url = str(cfg.get("base_url") or os.environ.get("ROARING_LION_AI_BASE_URL") or "").strip()
+    stored_key = str(cfg.get("api_key") or "").strip()
+
+    openai_key = stored_key if pref_prov == "OPENAI" and stored_key else (os.environ.get("ROARING_LION_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+    anth_key = stored_key if pref_prov == "ANTHROPIC" and stored_key else (os.environ.get("ROARING_LION_ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+    gem_key = stored_key if pref_prov == "GEMINI" and stored_key else (os.environ.get("ROARING_LION_GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
+    if pref_prov == "OPENAI_COMPATIBLE" and pref_url:
+        return "OPENAI_COMPATIBLE", (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]), (stored_key or "local"), pref_url
+    if pref_prov == "OPENAI" and (stored_key or openai_key):
+        return "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), (stored_key or openai_key), (pref_url or "https://api.openai.com/v1")
+    if pref_prov == "ANTHROPIC" and (stored_key or anth_key):
+        return "ANTHROPIC", (pref_model or DEFAULT_MODELS["ANTHROPIC"]), (stored_key or anth_key), "https://api.anthropic.com"
+    if pref_prov == "GEMINI" and (stored_key or gem_key):
+        return "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), (stored_key or gem_key), "https://generativelanguage.googleapis.com"
+
+    # AUTO resolution across configured environment keys
+    if gem_key:
+        return "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), gem_key, "https://generativelanguage.googleapis.com"
+    if anth_key:
+        return "ANTHROPIC", (pref_model or DEFAULT_MODELS["ANTHROPIC"]), anth_key, "https://api.anthropic.com"
+    if openai_key:
+        return "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), openai_key, "https://api.openai.com/v1"
+    if pref_url:
+        return "OPENAI_COMPATIBLE", (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]), (stored_key or "local"), pref_url
+
+    return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
+
+
+def get_ai_settings() -> AiSettingsOut:
+    raw = _load_raw_ai_settings()
+    resolved_prov, _, resolved_key, _ = resolve_active_provider(raw)
+    stored_key = str(raw.get("api_key") or "").strip()
+    eff_key = stored_key or resolved_key
+    prov_val = str(raw.get("provider") or "AUTO").upper()
+    if prov_val not in ("AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "OPENAI_COMPATIBLE"):
+        prov_val = "AUTO"
+    mode_val = str(raw.get("automation_mode") or "COPILOT").upper()
+    return AiSettingsOut(
+        provider=prov_val,  # type: ignore[arg-type]
+        model=str(raw.get("model") or ""),
+        base_url=str(raw.get("base_url") or ""),
+        has_api_key=bool(eff_key),
+        masked_api_key=_mask_key(eff_key),
+        automation_mode="AUTO_PIPELINE" if mode_val == "AUTO_PIPELINE" else "COPILOT",
+        active_resolved_provider=resolved_prov,
+    )
+
+
+def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
+    raw = _load_raw_ai_settings()
+    raw["provider"] = req.provider
+    raw["model"] = req.model.strip()
+    raw["base_url"] = req.base_url.strip()
+    raw["automation_mode"] = req.automation_mode
+    if req.api_key is not None:
+        raw["api_key"] = req.api_key.strip()
+
+    with get_session() as db:
+        rec = db.get(DeskPreferenceRecord, AI_SETTINGS_PREF_KEY)
+        if rec is None:
+            rec = DeskPreferenceRecord(pref_key=AI_SETTINGS_PREF_KEY)
+            db.add(rec)
+        rec.value_json = json.dumps(raw)
+        rec.updated_at = datetime.now(timezone.utc)
+        db.commit()
+    return get_ai_settings()
+
+
+def complete_json_agnostic(
+    *,
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    timeout_s: float = 22.0,
+) -> tuple[dict[str, Any] | None, str, str]:
+    """Call whichever LLM provider is configured and parse structured JSON output."""
+    prov, model, api_key, base_url = resolve_active_provider()
+    if prov == "DATA_SYNTHESIS":
+        return None, prov, model
+
+    user_str = json.dumps(user_payload, default=str)
+    try:
+        if prov in ("OPENAI", "OPENAI_COMPATIBLE"):
+            url = f"{base_url.rstrip('/')}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            if api_key and api_key != "local":
+                headers["Authorization"] = f"Bearer {api_key}"
+            body: dict[str, Any] = {
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    {"role": "system", "content": system_prompt + " Respond strictly with valid JSON."},
+                    {"role": "user", "content": user_str},
+                ],
+            }
+            if prov == "OPENAI":
+                body["response_format"] = {"type": "json_object"}
+            resp = httpx.post(url, headers=headers, json=body, timeout=timeout_s)
+            if resp.status_code == 200:
+                txt = resp.json()["choices"][0]["message"]["content"]
+                return _extract_json_dict(txt), prov, model
+
+        elif prov == "ANTHROPIC":
+            resp = httpx.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "max_tokens": 1800,
+                    "system": system_prompt + " Respond strictly with a raw JSON object (no markdown fences).",
+                    "messages": [{"role": "user", "content": user_str}],
+                },
+                timeout=timeout_s,
+            )
+            if resp.status_code == 200:
+                txt = resp.json()["content"][0]["text"]
+                return _extract_json_dict(txt), prov, model
+
+        elif prov == "GEMINI":
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            resp = httpx.post(
+                url,
+                headers={"Content-Type": "application/json"},
+                json={
+                    "systemInstruction": {"parts": [{"text": system_prompt + " Return strictly valid JSON."}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_str}]}],
+                    "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+                },
+                timeout=timeout_s,
+            )
+            if resp.status_code == 200:
+                candidates = resp.json().get("candidates") or []
+                if candidates:
+                    txt = candidates[0]["content"]["parts"][0]["text"]
+                    return _extract_json_dict(txt), prov, model
+    except Exception:
+        pass
+
+    return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
+
+
+def _extract_json_dict(text: str) -> dict[str, Any] | None:
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return None
+    return None
+
+
+def _gather_agent_context(
+    req: AiAgentRunRequest,
+    contract_store: ContractStore,
+    plan_store: BusinessPlanStore,
+) -> dict[str, Any]:
+    all_contracts = contract_store.list_contracts()
+    ctx: dict[str, Any] = {
+        "agentRole": req.agent_role,
+        "userPrompt": req.user_prompt,
+        "bookTotalDeals": len(all_contracts),
+        "boundDeals": sum(1 for c in all_contracts if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)),
+    }
+    if req.programme_id:
+        c = contract_store.get_contract(req.programme_id)
+        if c:
+            layers = contract_layers(c, all_contracts=all_contracts)
+            recipe = get_or_init_programme_recipe(c, all_contracts)
+            burns = load_as_if_burn_events(c.programme_id)
+            ctx["programme"] = {
+                "programmeId": c.programme_id,
+                "cedentName": c.cedent_name,
+                "programmeName": c.programme_name,
+                "status": c.status.value,
+                "structure": c.structure.value,
+                "limitM": c.limit,
+                "attachmentM": c.attachment,
+                "depositPremiumM": c.deposit_premium,
+                "rolPct": round((c.rol or 0.0) * 100.0, 2),
+                "signedLinePct": round((c.signed_line or 0.0) * 100.0, 2),
+                "writtenLinePct": round((c.written_line or 0.0) * 100.0, 2),
+                "perils": [p.value for p in c.perils],
+                "regionPerils": c.region_perils,
+                "simSetId": c.sim_set_id,
+                "upliftRuleCount": len(c.uplift_set.rules),
+                "layerCount": len(layers),
+                "layers": [
+                    {
+                        "code": l.layer_code,
+                        "name": l.label,
+                        "type": l.node_type,
+                        "limitM": l.limit,
+                        "attM": l.attachment,
+                        "rolPct": round((l.rol or 0.0) * 100.0, 2),
+                    }
+                    for l in layers
+                ],
+                "catRecipeStatus": recipe.status,
+                "catPerilRuns": [r.model_dump() for r in recipe.peril_runs],
+                "burnEventCount": len(burns),
+                "maxHistBurnM": max((float(b.trended_ground_up_m or 0.0) for b in burns), default=0.0),
+            }
+
+    if req.agent_role == "SUBMISSIONS_INTAKE":
+        with get_session() as db:
+            drafts = (
+                db.query(SubmissionDraftRecord)
+                .order_by(SubmissionDraftRecord.created_at.desc())
+                .limit(8)
+                .all()
+            )
+            ctx["recentDrafts"] = [
+                {
+                    "draftId": d.draft_id,
+                    "filename": d.source_filename,
+                    "status": d.status,
+                    "confidence": round(float(d.overall_confidence or 0.0) * 100.0, 1),
+                }
+                for d in drafts
+            ]
+
+    if req.agent_role == "PORTFOLIO_PLAN_ANALYST":
+        plans = plan_store.list_plans()
+        ctx["savedPlans"] = [{"planId": p.plan_id, "name": p.name, "targetDate": p.target_date} for p in plans[:5]]
+        bound_gwp = sum(
+            float(c.deposit_premium) * float(c.signed_line or 0.0)
+            for c in all_contracts
+            if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS) and not is_hedge_direction(c.direction)
+        )
+        pipe_gwp = sum(
+            float(c.deposit_premium) * float(c.written_line or c.signed_line or 0.1)
+            for c in all_contracts
+            if c.status in (ProgrammeStatus.QUOTED, ProgrammeStatus.FIRM_ORDER) and not is_hedge_direction(c.direction)
+        )
+        ctx["boundOurGwpM"] = round(bound_gwp, 2)
+        ctx["pipelineOurGwpM"] = round(pipe_gwp, 2)
+
+    return ctx
+
+
+def _deterministic_agent_fallback(req: AiAgentRunRequest, ctx: dict[str, Any]) -> dict[str, Any]:
+    p = ctx.get("programme") or {}
+    pname = f"{p.get('cedentName', 'Book')} — {p.get('programmeName', '')}".strip(" —")
+    role = req.agent_role
+
+    if role == "SUBMISSIONS_INTAKE":
+        drafts = ctx.get("recentDrafts") or []
+        pending = [d for d in drafts if d.get("status") == "PENDING_REVIEW"]
+        low_conf = [d for d in pending if float(d.get("confidence") or 0) < 75]
+        return {
+            "headline": f"Intake Queue Audit: {len(pending)} pending draft(s) ready for triage",
+            "summary": (
+                f"Scanned {len(drafts)} recent submission artifact(s). "
+                + (
+                    f"{len(low_conf)} draft(s) have extraction confidence below 75% and should have attachment/hours-clause fields verified before Confirm."
+                    if low_conf
+                    else "All pending drafts scored high extraction confidence and have sketched DAG towers ready to confirm into CMS."
+                )
+            ),
+            "riskFlags": [f"Verify hours clause & loss-history currency on {d['filename']}" for d in low_conf[:3]],
+            "recommendations": [
+                {
+                    "title": "Save Draft Edits Before Switching",
+                    "detail": "Review extracted layer ROLs & reinstatements, click Save Draft, then Confirm Draft into CMS.",
+                    "priority": "HIGH" if pending else "INFO",
+                },
+                {
+                    "title": "Link Renewal Chain Automatically",
+                    "detail": "Attach renewal SOVs/loss runs to existing cedents so YoY RARC and exposure deltas populate immediately.",
+                    "priority": "MEDIUM",
+                },
+            ],
+        }
+
+    if role == "CAT_MODEL_QC":
+        runs = p.get("catPerilRuns") or []
+        perils = p.get("perils") or ["WS"]
+        status = p.get("catRecipeStatus") or "DRAFT"
+        return {
+            "headline": f"Cat Modeling & EDM/CEDE Recipe QC — {pname} ({status})",
+            "summary": (
+                f"Deal covers {', '.join(perils)} across {len(runs)} configured Peril × Portfolio run(s). "
+                + (
+                    "Bind Snapshot is LOCKED with cryptographic lineage hashes — ready for repeatable book-wide model-update reruns."
+                    if status == "LOCKED_AT_BIND"
+                    else "Recipe is currently in DRAFT; verify split-portfolio mapping (e.g. Portfolios 1–3 for Hurricane, Portfolio 4 for Inland SCS) before binding."
+                )
+            ),
+            "riskFlags": (
+                ["Secondary peril (CS/WF) present: confirm roof-age / hail-deductible schedule in Portfolio 4 and Demand Surge ON."]
+                if any(x in perils for x in ("CS", "WF"))
+                else []
+            ),
+            "recommendations": [
+                {
+                    "title": "Test Warm-SST & Model Version Sensitivity",
+                    "detail": "Run Book-Wide Model Revaluation (v23.0 → v24.0 + Medium-Term Warm SST) to measure 1-in-250 TVaR sensitivity before signing.",
+                    "priority": "HIGH",
+                },
+                {
+                    "title": "Lock Recipe Snapshot at Bind",
+                    "detail": "Binding the deal freezes exact EDM/CEDE portfolio IDs and settings so Exposure Map and model upgrades stay 100% repeatable.",
+                    "priority": "MEDIUM",
+                },
+            ],
+        }
+
+    if role == "BURN_CURVE_ADVISOR":
+        b_cnt = int(p.get("burnEventCount") or 0)
+        max_b = float(p.get("maxHistBurnM") or 0.0)
+        att = float(p.get("attachmentM") or 0.0)
+        is_agg = p.get("structure") == "AGG_XL"
+        return {
+            "headline": f"Experience & Tail-Curve Advisor — {pname} ({b_cnt} historical events)",
+            "summary": (
+                f"Largest trended historical event is ${max_b:.1f}M against a ${att:.1f}M programme attachment. "
+                + (
+                    "Because this is an Aggregate XL structure, verify multi-event annual clustering rather than relying solely on single-event Pareto severity."
+                    if is_agg
+                    else "Compare Type-I Pareto vs. Hosking–Wallis GPD above the lowest layer attachment and inspect KS goodness-of-fit before blending."
+                )
+            ),
+            "riskFlags": (
+                ["Aggregate structure detected: vendor cat models frequently understate SCS/wildfire annual event counts."]
+                if is_agg
+                else []
+            ),
+            "recommendations": [
+                {
+                    "title": "Apply Exposure & Inflation Trending First",
+                    "detail": "Ensure historical losses are trended to current TIV + 3.5–4.5% social/claims inflation before fitting GPD or Pareto.",
+                    "priority": "HIGH",
+                },
+                {
+                    "title": "Use Clustered NegBin + AEP Targets if Model Lacks Frequency",
+                    "detail": "In Structuring Studio → Skew Adjusted View, set Frequency Mode to Clustered (NegBin, D=2.5–3.0) so burst seasons erode aggregate retention realistically.",
+                    "priority": "HIGH" if is_agg else "MEDIUM",
+                },
+            ],
+        }
+
+    if role == "STRUCTURING_COPILOT":
+        l_cnt = int(p.get("layerCount") or 0)
+        rol = float(p.get("rolPct") or 0.0)
+        sim_id = str(p.get("simSetId") or "")
+        is_custom_yelt = sim_id.startswith("sim-reshaped-") or sim_id.startswith("sim-recipe-")
+        return {
+            "headline": f"Structuring & Curve-Shaper Co-Pilot — {pname} ({l_cnt} layers · {rol:.1f}% avg ROL)",
+            "summary": (
+                f"Active Deal YELT is `{sim_id}` ({'deal-specific modified modeling' if is_custom_yelt else 'standard base vendor YELT'}) "
+                f"with {p.get('upliftRuleCount', 0)} Adjusted View uplift rule(s). Layer nodes remain pure structural primitives so multi-year Pricing Output nodes can compare renewals cleanly."
+            ),
+            "riskFlags": (
+                ["ROL below 8% on catastrophe excess layer — check tail Co-TVaR margin in Deal Analytics."]
+                if 0 < rol < 8.0
+                else []
+            ),
+            "recommendations": [
+                {
+                    "title": "Check Standalone vs. Marginal Co-TVaR in Deal Analytics",
+                    "detail": "Verify whether the deal diversifies the peak US-FL-WS tail or adds concentrated 1-in-250 AEP TVaR.",
+                    "priority": "HIGH",
+                },
+                {
+                    "title": "Preview Unified OEP & AEP Curve Before Committing Skew",
+                    "detail": "Use Severity Curve (UpliftSet) for Occurrence XL severity tweaks, or Frequency × (NegBin) + AEP Targets for Aggregate XL.",
+                    "priority": "MEDIUM",
+                },
+            ],
+        }
+
+    if role == "PORTFOLIO_PLAN_ANALYST":
+        b_gwp = float(ctx.get("boundOurGwpM") or 0.0)
+        p_gwp = float(ctx.get("pipelineOurGwpM") or 0.0)
+        return {
+            "headline": f"Portfolio & Business Plan Drift Analyst — ${b_gwp:.1f}M Bound + ${p_gwp:.1f}M Pipeline",
+            "summary": (
+                f"Live book holds {ctx.get('boundDeals', 0)} bound programmes (${b_gwp:.1f}M our-share GWP) with ${p_gwp:.1f}M in active quoted/firm-order pipeline. "
+                "Use Current vs. Planned (Live Drift) to monitor GWP achievement and 1-in-250 TVaR consumption against your pinned Target Plan."
+            ),
+            "riskFlags": [],
+            "recommendations": [
+                {
+                    "title": "Pin Your Approved Target Business Plan",
+                    "detail": "Open Portfolio Returns → Current vs. Planned (Live Drift) and pin your target plan to track deal-by-deal line variances.",
+                    "priority": "HIGH",
+                },
+                {
+                    "title": "Run Joint Inwards + Outwards Optimizer on Remaining Headroom",
+                    "detail": "Solve the Charnes–Cooper Sharpe / RoC frontier to size open pipeline lines alongside UNL retro and binary ILW hedges.",
+                    "priority": "MEDIUM",
+                },
+            ],
+        }
+
+    # DEAL_DOSSIER_ANALYST
+    return {
+        "headline": f"Underwriting Sign-Off Analyst — {pname} ({p.get('status', 'REVIEW')})",
+        "summary": (
+            f"${float(p.get('limitM') or 0):.1f}M limit at {float(p.get('rolPct') or 0):.1f}% ROL "
+            f"({float(p.get('writtenLinePct') or 0):.1f}% written / {float(p.get('signedLinePct') or 0):.1f}% signed). "
+            "Ready to synthesize deal documents, EDM/CEDE exposure movements, historical burns, and EP curves into the 6-section Underwriting Memo."
+        ),
+        "riskFlags": [],
+        "recommendations": [
+            {
+                "title": "Generate / Refresh 6-Section AI Underwriting Memo",
+                "detail": "Open Underwriting Notes in the Deal Dossier to draft or update the full sign-off memo.",
+                "priority": "HIGH",
+            },
+            {
+                "title": "Confirm EDM Portfolio Recipe Before Binding",
+                "detail": "Ensure Cat Modeling Peril × Portfolio settings are saved so Bind automatically freezes the repeatable breadcrumb snapshot.",
+                "priority": "MEDIUM",
+            },
+        ],
+    }
+
+
+def run_embedded_ai_agent(
+    req: AiAgentRunRequest,
+    *,
+    contract_store: ContractStore,
+    plan_store: BusinessPlanStore,
+    lineage: LineageRegistry,
+) -> AiAgentRunResponse:
+    ctx = _gather_agent_context(req, contract_store, plan_store)
+    system_prompt = (
+        "You are an expert catastrophe reinsurance actuary and underwriting co-pilot embedded inside RoaringLion. "
+        "Given the live JSON context (and any user question in userPrompt), return a JSON object with keys: "
+        "headline (concise string), summary (2-4 crisp data-grounded sentences), "
+        "riskFlags (array of 0-4 short strings), and recommendations (array of 2-3 objects with "
+        "title, detail, and priority in ['HIGH','MEDIUM','INFO'])."
+    )
+    llm_json, prov, model = complete_json_agnostic(system_prompt=system_prompt, user_payload=ctx)
+    data = llm_json if (llm_json and "headline" in llm_json and "summary" in llm_json) else _deterministic_agent_fallback(req, ctx)
+
+    recs_raw = data.get("recommendations") or []
+    recs: list[AgentActionItem] = []
+    for item in recs_raw[:4]:
+        if isinstance(item, dict):
+            pr = str(item.get("priority") or "MEDIUM").upper()
+            recs.append(
+                AgentActionItem(
+                    title=str(item.get("title") or "Action"),
+                    detail=str(item.get("detail") or ""),
+                    priority=pr if pr in ("HIGH", "MEDIUM", "INFO") else "MEDIUM",  # type: ignore[arg-type]
+                )
+            )
+
+    flags = [str(x) for x in (data.get("riskFlags") or []) if str(x).strip()][:5]
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    manifest = lineage.record_manifest(
+        run_type="AI_AGENT_RUN",
+        input_hashes={"agent_role": req.agent_role, "programme_id": req.programme_id or "BOOK"},
+        parameters={"agent_role": req.agent_role, "provider": prov, "model": model, "user_prompt": req.user_prompt},
+        output_payload={"headline": str(data.get("headline") or "")},
+        breadcrumb=[
+            BreadcrumbStep(
+                entity_type="AI_AGENT",
+                entity_id=f"{req.agent_role}:{prov}",
+                label=f"{req.agent_role} ({prov} · {model})",
+            )
+        ],
+    )
+
+    return AiAgentRunResponse(
+        agent_role=req.agent_role,
+        programme_id=req.programme_id,
+        headline=str(data.get("headline") or f"{req.agent_role} Analysis"),
+        summary=str(data.get("summary") or ""),
+        risk_flags=flags,
+        recommendations=recs,
+        provider_used=prov,
+        model_used=model,
+        manifest_id=manifest.manifest_id,
+        generated_at=now_iso,
+    )

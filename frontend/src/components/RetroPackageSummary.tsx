@@ -655,7 +655,7 @@ export function FrontierRetroStackPanel({
           }}
         >
           <div
-            className="panel"
+            className="card"
             style={{
               width: 'min(640px, 100%)',
               maxHeight: '85vh',

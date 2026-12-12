@@ -551,8 +551,11 @@ describe('PortfolioOptimizer deal status selection', () => {
     vi.clearAllMocks();
   });
 
-  it('opens the methodology note beside the optimizer steps', async () => {
-    const methodBtn = screen.getByRole('button', { name: '4. Methodology' });
+  it('opens the method notes from the side, outside the optimizer steps', async () => {
+    const methodBtn = screen.getByRole('button', { name: 'Method' });
+    const steps = screen.getByRole('group', { name: 'Optimizer steps' });
+    expect(steps.contains(methodBtn)).toBe(false);
+    expect(methodBtn.className).toContain('method-side');
     expect(methodBtn.className).not.toContain('active');
     fireEvent.click(methodBtn);
     expect(methodBtn.className).toContain('active');

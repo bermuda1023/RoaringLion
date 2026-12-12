@@ -597,7 +597,10 @@ def evaluate_burning_cost(
                     ceded_loss=round(ceded_by_id.get(e["eventId"], 0.0), 4),
                 )
             )
-        bc_rate = (res.total_ceded / programme.limit) * 100.0 if programme.limit > 0 else 0.0
+        # evaluate_deterministic_run outputs ceded losses on our placed/signed share; match limit basis
+        eff_share = float(programme.signed_line) if (programme.signed_line and programme.signed_line > 1e-6) else 1.0
+        eff_limit_m = programme.limit * eff_share
+        bc_rate = (res.total_ceded / eff_limit_m) * 100.0 if eff_limit_m > 0 else 0.0
         yearly_rows.append(
             YearlyBurnRow(
                 year=yr,
@@ -615,7 +618,9 @@ def evaluate_burning_cost(
     num_years = max(1, len(yearly_rows))
     avg_burn = sum(ceded_list) / num_years
     ex_largest = (sum(ceded_list) - max(ceded_list)) / max(1, num_years - 1) if num_years > 1 else avg_burn
-    bc_rate_avg = (avg_burn / programme.limit) * 100.0 if programme.limit > 0 else 0.0
+    eff_share_all = float(programme.signed_line) if (programme.signed_line and programme.signed_line > 1e-6) else 1.0
+    eff_limit_all = programme.limit * eff_share_all
+    bc_rate_avg = (avg_burn / eff_limit_all) * 100.0 if eff_limit_all > 0 else 0.0
 
     mod_el = req.modelled_el if req.modelled_el is not None else modelled_el_override
     blended = None
@@ -623,8 +628,8 @@ def evaluate_burning_cost(
     if mod_el is not None:
         w = max(0.0, min(1.0, req.credibility_weight_burn))
         blended = w * avg_burn + (1.0 - w) * mod_el
-        # Indicative technical ROL = blended EL * 1.45 risk/expense load / limit
-        rec_rol = ((blended * 1.45) / programme.limit) * 100.0 if programme.limit > 0 else None
+        # Indicative technical ROL = blended EL * 1.45 risk/expense load / signed limit
+        rec_rol = ((blended * 1.45) / eff_limit_all) * 100.0 if eff_limit_all > 0 else None
 
     manifest = lineage.record_manifest(
         run_type="BURN_COST",

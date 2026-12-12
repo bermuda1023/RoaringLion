@@ -17,6 +17,34 @@ export const LAYER_COLUMN_X = 600;
 export const LAYER_ROW_GAP = 140;
 export const SUGGESTED_FROM_PARAM = 'suggestedFrom';
 
+/** Cascading is a tower structure, not a layer type. A suggested layer is saved as occurrence XL. */
+const NOT_A_LAYER_TYPE = new Set(['CASCADING', 'CASCADING_TOWER']);
+
+export function savedLayerFromSuggestion(
+  nodeType: string,
+  params: Record<string, unknown>,
+  label: string,
+): { nodeType: string; params: Record<string, unknown>; label: string } {
+  if (!NOT_A_LAYER_TYPE.has(nodeType)) return { nodeType, params, label };
+  const saved: Record<string, unknown> = { ...params };
+  const rawLayers = Array.isArray(saved.layers) ? saved.layers : [];
+  delete saved.layers;
+  const first = rawLayers.find((item) => item && typeof item === 'object') as Record<string, unknown> | undefined;
+  if (first && (saved.occLimit == null || saved.occLimit === '')) {
+    saved.occLimit = first.occLimit;
+    saved.occAttachment = first.occAttachment;
+    saved.occFranchise = first.occFranchise ?? 0;
+    if ('reinstatements' in first) saved.reinstatements = first.reinstatements;
+    if ('ripRate' in first) saved.ripRate = first.ripRate;
+    if (first.depositPremium != null && first.depositPremium !== '') saved.depositPremium = first.depositPremium;
+    if (first.placedShare != null && first.placedShare !== '') saved.placedShare = first.placedShare;
+  }
+  const stored = typeof saved.labelName === 'string' ? saved.labelName : '';
+  if (!stored || /cascad/i.test(stored)) saved.labelName = 'Cat XL';
+  const cleanLabel = /cascad/i.test(label) ? 'Cat XL' : label;
+  return { nodeType: 'OCC_XL', params: saved, label: smartLabel('OCC_XL', saved, String(saved.labelName || cleanLabel)) };
+}
+
 export interface CmsLayerPlacement {
   graph: GraphSpec;
   selectedNodeId: string;
@@ -135,7 +163,8 @@ export function applyCmsLayerSuggestion(
   options?: { claimedElsewhere?: Set<string>; idFactory?: IdFactory; programmeId?: string },
 ): CmsLayerPlacement {
   const pricing = template.pricingOutput;
-  if (!pricing || template.source !== 'CMS' || !isLayer(template.nodeType)) {
+  const suggested = savedLayerFromSuggestion(template.nodeType, template.params, template.label);
+  if (!pricing || template.source !== 'CMS' || (!isLayer(template.nodeType) && !isLayer(suggested.nodeType))) {
     throw new Error('Only a CMS layer suggestion with a pricing output can be placed on the canvas');
   }
 
@@ -202,11 +231,12 @@ export function applyCmsLayerSuggestion(
   };
 
   const addLayer = (nodeId: string, params: Record<string, unknown>, position: { x: number; y: number }): GraphNodeSpec => {
-    const layerParams = programmeId ? { ...params, programmeId } : params;
+    const saved = savedLayerFromSuggestion(template.nodeType, params, template.label);
+    const layerParams = programmeId ? { ...saved.params, programmeId } : saved.params;
     const node: GraphNodeSpec = {
       nodeId,
-      nodeType: template.nodeType,
-      label: smartLabel(template.nodeType, layerParams, template.label),
+      nodeType: saved.nodeType,
+      label: smartLabel(saved.nodeType, layerParams, saved.label),
       params: layerParams,
       position,
     };

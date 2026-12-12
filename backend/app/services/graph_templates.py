@@ -20,7 +20,7 @@ from app.models.common import CamelModel
 from app.models.domain import GraphEdgeSpec, GraphNodeSpec, GraphSpec
 from app.models.enums import NodeType, StructureType
 from app.models.phase1 import ContractFull, ContractLayer
-from app.services.contracts import _next_layer_code, contract_layers
+from app.services.contracts import _next_layer_code, _ordinal_name, contract_layers
 from app.services.node_labels import smart_label
 from app.services.pricing_bind import ALREADY_BOUND
 
@@ -43,6 +43,10 @@ LAYER_NODE_TYPES = frozenset({
     "CASCADING_TOWER",
     "ILW_OPTION",
 })
+
+# Cascading is a tower structure you build on the canvas. It is not a layer type,
+# so a suggested or saved CMS layer is never stored as one.
+_NOT_A_LAYER_TYPE = frozenset({"CASCADING", "CASCADING_TOWER"})
 
 class GraphTemplateOffset(CamelModel):
     x: float = PRICING_OFFSET_X
@@ -213,12 +217,174 @@ def _cms_layer_template(
     )
 
 
+def _node_type_value(node: GraphNodeSpec | None) -> str:
+    if node is None:
+        return ""
+    return str(getattr(node.node_type, "value", node.node_type))
+
+
+def _is_cascading_tower(node: GraphNodeSpec | None, layer: ContractLayer) -> bool:
+    return _node_type_value(node) == NodeType.CASCADING_TOWER.value or layer.node_type == NodeType.CASCADING_TOWER.value
+
+
+def _tower_tranches(node: GraphNodeSpec | None) -> list[dict[str, Any]]:
+    if node is None:
+        return []
+    raw = node.params.get("layers") or []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def _blank_term(raw: Any) -> bool:
+    """Blank the same way the tower reader does: None or a whitespace string."""
+    return raw is None or (isinstance(raw, str) and raw.strip() == "")
+
+
+def _copied_reinstatements(tranche: dict[str, Any]) -> Any:
+    """Match the cascading tower's reinstatement read.
+
+    A missing key prices as no reinstatement. A present blank prices as
+    unlimited, and an occurrence layer prices that same blank as unlimited.
+    """
+    if "reinstatements" not in tranche:
+        return 0.0
+    raw = tranche["reinstatements"]
+    if _blank_term(raw):
+        return None
+    return raw
+
+
+def _copied_rip_rate(tranche: dict[str, Any]) -> Any:
+    """A missing or blank ripRate prices at 0 on the tower."""
+    raw = tranche.get("ripRate")
+    if _blank_term(raw):
+        return 0.0
+    return raw
+
+
+def _occurrence_params(
+    tranche: dict[str, Any],
+    *,
+    layer_code: str,
+    name: str,
+    node: GraphNodeSpec | None,
+    layer: ContractLayer,
+) -> dict[str, Any]:
+    """Occurrence terms for one tranche. The cascading tower stays a structure node."""
+    parent = node.params if node is not None else {}
+    params: dict[str, Any] = {
+        "layerCode": layer_code,
+        "labelName": name,
+        "occLimit": tranche.get("occLimit", layer.limit),
+        "occAttachment": tranche.get("occAttachment", layer.attachment),
+        "occFranchise": 0.0 if tranche.get("occFranchise") in (None, "") else tranche.get("occFranchise", 0.0),
+        "reinstatements": _copied_reinstatements(tranche),
+        "ripRate": _copied_rip_rate(tranche),
+        "depositPremium": 0.0 if tranche.get("depositPremium") in (None, "") else tranche.get("depositPremium", 0.0),
+        "placedShare": tranche.get("placedShare", parent.get("placedShare", layer.signed_line)),
+    }
+    written = parent.get("writtenLine", layer.written_line)
+    if written is not None:
+        params["writtenLine"] = written
+    brokerage = parent.get("brokeragePct", layer.brokerage_pct)
+    if brokerage is not None:
+        params["brokeragePct"] = brokerage
+    rarc = parent.get("rarcPct", layer.rarc_pct)
+    if rarc is not None:
+        params["rarcPct"] = rarc
+    return params
+
+
+def cms_saved_layer(node_type: str, params: dict[str, Any], label: str) -> tuple[str, dict[str, Any], str]:
+    """Persist a CMS suggestion as a real layer type.
+
+    A cascading tower is only the blank-canvas structure used to assemble a
+    Florida-style tower. Accepting a suggestion must not save that structure
+    as the layer.
+    """
+    if node_type not in _NOT_A_LAYER_TYPE:
+        return node_type, params, label
+    saved = dict(params)
+    raw_layers = saved.pop("layers", None) or []
+    first = next((item for item in raw_layers if isinstance(item, dict)), None)
+    if first is not None and saved.get("occLimit") in (None, ""):
+        saved["occLimit"] = first.get("occLimit")
+        saved["occAttachment"] = first.get("occAttachment")
+        saved["occFranchise"] = 0.0 if first.get("occFranchise") in (None, "") else first.get("occFranchise", 0.0)
+        if "reinstatements" in first:
+            saved["reinstatements"] = first.get("reinstatements")
+        if "ripRate" in first:
+            saved["ripRate"] = first.get("ripRate")
+        if first.get("depositPremium") not in (None, ""):
+            saved["depositPremium"] = first.get("depositPremium")
+        if first.get("placedShare") not in (None, ""):
+            saved["placedShare"] = first.get("placedShare")
+    stored_name = saved.get("labelName")
+    if not isinstance(stored_name, str) or "cascad" in stored_name.lower():
+        saved["labelName"] = "Cat XL"
+    clean_label = "Cat XL" if "cascad" in (label or "").lower() else label
+    return "OCC_XL", saved, smart_label("OCC_XL", saved, saved["labelName"] or clean_label)
+
+
+def _cms_layer_suggestions(
+    contract: ContractFull,
+    layer: ContractLayer,
+    node: GraphNodeSpec | None,
+    taken_codes: set[str],
+    *,
+    template_id: str,
+    category_for_code: Callable[[str], str],
+    placement: Literal["EXISTING_LAYER", "NEW_COPY"],
+) -> list[GraphTemplate]:
+    """One suggestion per contracted layer. A cascading tower contributes its tranches as occurrence XL."""
+    if not _is_cascading_tower(node, layer):
+        return [_cms_layer_template(
+            contract,
+            layer,
+            node,
+            template_id=template_id,
+            category=category_for_code(layer.layer_code),
+            placement=placement,
+        )]
+    tranches = _tower_tranches(node)
+    if not tranches:
+        tranches = [{
+            "occLimit": layer.limit if layer.limit is not None else contract.limit,
+            "occAttachment": layer.attachment if layer.attachment is not None else contract.attachment,
+            "occFranchise": 0.0,
+            "reinstatements": layer.reinstatements if layer.reinstatements is not None else 1.0,
+            "ripRate": layer.rip_rate if layer.rip_rate is not None else 1.0,
+            "depositPremium": layer.deposit_premium,
+            "placedShare": layer.signed_line,
+        }]
+    suggestions: list[GraphTemplate] = []
+    for index, tranche in enumerate(tranches):
+        code = _next_layer_code(taken_codes)
+        taken_codes.add(code.lower())
+        name = _ordinal_name(index + 1, "OCC_XL")
+        params = _occurrence_params(tranche, layer_code=code, name=name, node=node, layer=layer)
+        suggestions.append(GraphTemplate(
+            template_id=f"{template_id}-occ-{index + 1}",
+            layer_code=code,
+            contract_id=contract.programme_id,
+            category=category_for_code(code),
+            source="CMS",
+            label=smart_label("OCC_XL", params, name),
+            node_type="OCC_XL",
+            params=params,
+            placement="NEW_COPY",
+            pricing_output=_pricing_output(contract, code, name, None),
+        ))
+    return suggestions
+
+
 def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
+    # CASCADING is not a layer type. A programme with that structure and no
+    # layer node yet still suggests an occurrence layer. The tower itself is
+    # the blank-canvas node.
     struct_node = {
         StructureType.OCC_XL: "OCC_XL",
         StructureType.AGG_XL: "AGG_XL",
         StructureType.QUOTA_SHARE: "AGG_QUOTA_SHARE",
-        StructureType.CASCADING: "CASCADING_TOWER",
         StructureType.ILW: "ILW_OPTION",
     }.get(contract.structure, "OCC_XL")
     if struct_node == "AGG_XL":
@@ -342,13 +508,16 @@ def build_graph_templates(
         layers = contract_layers(contract)
         nodes_by_id = {n.node_id: n for n in contract.graph.nodes}
         if layers:
+            taken_codes = {str(layer.layer_code or "").strip().lower() for layer in layers}
+            taken_codes.discard("")
             for layer in layers:
-                templates.append(_cms_layer_template(
+                templates.extend(_cms_layer_suggestions(
                     contract,
                     layer,
                     nodes_by_id.get(layer.node_id),
+                    taken_codes,
                     template_id=f"cms-layer-{contract.programme_id}-{layer.node_id}",
-                    category=f"CMS Layer · {layer.layer_code}",
+                    category_for_code=lambda code: f"CMS Layer · {code}",
                     placement="EXISTING_LAYER",
                 ))
         else:
@@ -363,19 +532,23 @@ def build_graph_templates(
                 params={"regionPerils": list(contract.region_perils)},
             ))
         if prior is not None:
+            prior_layers = contract_layers(prior)
             prior_nodes = {n.node_id: n for n in prior.graph.nodes}
-            for layer in contract_layers(prior):
-                suggestion = _cms_layer_template(
+            prior_codes = {str(layer.layer_code or "").strip().lower() for layer in prior_layers}
+            prior_codes.discard("")
+            for layer in prior_layers:
+                for suggestion in _cms_layer_suggestions(
                     prior,
                     layer,
                     prior_nodes.get(layer.node_id),
+                    prior_codes,
                     template_id=f"cms-prior-{prior.programme_id}-{layer.node_id}",
-                    category=f"Prior UY ({prior.treaty_year}) · {layer.layer_code}",
+                    category_for_code=lambda code, year=prior.treaty_year: f"Prior UY ({year}) · {code}",
                     placement="NEW_COPY",
-                )
-                if (prior.programme_id, layer.node_id) in bound:
-                    suggestion = suggestion.model_copy(update={"pricing_output": None, "pricing_bound": True})
-                templates.append(suggestion)
+                ):
+                    if suggestion.layer_node_id and (prior.programme_id, suggestion.layer_node_id) in bound:
+                        suggestion = suggestion.model_copy(update={"pricing_output": None, "pricing_bound": True})
+                    templates.append(suggestion)
     templates.extend(_blank_templates())
     return templates
 
@@ -401,7 +574,8 @@ def apply_cms_layer_suggestion(
       collide with this programme's nodes. A second click selects the copy.
     """
     pricing = template.pricing_output
-    if pricing is None or template.source != "CMS" or template.node_type not in LAYER_NODE_TYPES:
+    suggested_type, _, _ = cms_saved_layer(template.node_type, dict(template.params), template.label)
+    if pricing is None or template.source != "CMS" or suggested_type not in LAYER_NODE_TYPES:
         raise ValueError("Only a CMS layer suggestion with a pricing output can be placed on the canvas")
 
     g = graph.model_copy(deep=True)
@@ -468,11 +642,12 @@ def apply_cms_layer_suggestion(
         return node
 
     def add_layer(node_id: str, params: dict[str, Any], position: dict[str, float]) -> GraphNodeSpec:
+        node_type, saved_params, saved_label = cms_saved_layer(template.node_type, params, template.label)
         node = GraphNodeSpec(
             node_id=node_id,
-            node_type=NodeType(template.node_type),
-            label=smart_label(template.node_type, params, template.label),
-            params=params,
+            node_type=NodeType(node_type),
+            label=smart_label(node_type, saved_params, saved_label),
+            params=saved_params,
             position=position,
         )
         g.nodes.append(node)

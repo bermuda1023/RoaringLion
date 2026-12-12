@@ -2,6 +2,8 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { type EpDimension, type EpMetricKey, PortfolioEpChart } from '../components/PortfolioEpChart';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
+import { PlanVarianceTrackerCard } from '../components/PlanVarianceTrackerCard';
 import { PortfolioTimelineCompare } from '../components/PortfolioTimelineCompare';
 import { RocCdfChart } from '../components/RocCdfChart';
 import { SortableTh } from '../components/SortableTh';
@@ -16,7 +18,7 @@ import { fmtCents, fmtMoneyM, fmtPct, fmtPts } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export type HedgeDisplayMode = 'with' | 'without' | 'compare';
-export type PortfolioSubTab = 'live' | 'compare';
+export type PortfolioSubTab = 'live' | 'compare' | 'variance';
 
 const RETURN_PERIOD_ORDER = [10, 25, 50, 100, 250, 500, 1000];
 
@@ -41,6 +43,7 @@ export function PortfolioReturnsView({
   subTab: controlledSubTab,
   onChangeSubTab,
   refreshKey,
+  initialComparePlanId,
 }: {
   data: PortfolioHedgeComparisonResponse;
   portfolioView: ViewOfRisk;
@@ -51,6 +54,7 @@ export function PortfolioReturnsView({
   subTab?: PortfolioSubTab;
   onChangeSubTab?: (next: PortfolioSubTab) => void;
   refreshKey?: number | string;
+  initialComparePlanId?: string | null;
 }) {
   const [subTab, setSubTabState] = useState<PortfolioSubTab>(controlledSubTab ?? initialSubTab);
   const subTabRef = useRef(subTab);
@@ -234,6 +238,7 @@ export function PortfolioReturnsView({
 
   return (
     <>
+      <AiAgentBar agentRole="PORTFOLIO_PLAN_ANALYST" />
       <div className="tabs" role="tablist" aria-label="Portfolio analysis sections" style={{ marginBottom: 14 }}>
         <button
           type="button"
@@ -253,9 +258,24 @@ export function PortfolioReturnsView({
         >
           Compare Portfolios (YoY &amp; Plan)
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'variance'}
+          className={`tab ${subTab === 'variance' ? 'active' : ''}`}
+          onClick={() => setSubTab('variance')}
+        >
+          Current vs. Planned (Live Drift)
+        </button>
       </div>
 
-      {subTab === 'compare' ? (
+      {subTab === 'variance' ? (
+        <PlanVarianceTrackerCard
+          totalCapital={totalCapital}
+          portfolioView={portfolioView}
+          initialPlanId={initialComparePlanId}
+        />
+      ) : subTab === 'compare' ? (
         <PortfolioTimelineCompare
           defaultCapital={totalCapital}
           defaultView={portfolioView}
@@ -973,6 +993,7 @@ export function PortfolioReturns({
   subTab,
   onChangeSubTab,
   refreshKey,
+  initialComparePlanId,
 }: {
   portfolioView: ViewOfRisk;
   onChangeView: (v: ViewOfRisk) => void;
@@ -981,6 +1002,7 @@ export function PortfolioReturns({
   subTab?: PortfolioSubTab;
   onChangeSubTab?: (next: PortfolioSubTab) => void;
   refreshKey?: number | string;
+  initialComparePlanId?: string | null;
 }) {
   const compQ = useQuery({
     queryKey: ['portfolio', portfolioView, totalCapital, refreshKey],
@@ -1008,6 +1030,7 @@ export function PortfolioReturns({
       subTab={subTab}
       onChangeSubTab={onChangeSubTab}
       refreshKey={refreshKey}
+      initialComparePlanId={initialComparePlanId}
     />
   );
 }

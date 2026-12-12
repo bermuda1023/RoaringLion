@@ -605,7 +605,7 @@
 }
 
 .rl-breadcrumb-dark .rl-breadcrumb-step.active {
-  color: #1c1408;
+  color: #ffffff;
   background: var(--accent);
 }
 

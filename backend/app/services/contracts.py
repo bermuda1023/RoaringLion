@@ -939,7 +939,7 @@ def graph_layers(
             continue
         p = node.params
         limit_key, attach_key = _LAYER_TYPES[node.node_type]
-        editable = ["layerCode", "label", "depositPremium", "writtenLine", "signedLine", "brokeragePct", "rarcPct"]
+        editable = ["layerCode", "label", "depositPremium", "writtenLine", "estimatedSignedLine", "signedLine", "brokeragePct", "rarcPct"]
         if node.node_type == NodeType.CASCADING_TOWER:
             subs = p.get("layers", []) or []
             limit = sum(_opt_float(l.get("occLimit")) or 0.0 for l in subs) or None
@@ -965,6 +965,7 @@ def graph_layers(
         if raw_written is None:
             raw_written = _opt_float(p.get("authorizedLine"))
         written = raw_written if raw_written is not None else max(default_written, signed)
+        est_signed = _opt_float(p.get("estimatedSignedLine"))
         brokerage_val = _opt_float(p.get("brokeragePct"))
         brokerage = default_brokerage if brokerage_val is None else brokerage_val
         rarc_pct = _opt_float(p.get("rarcPct"))
@@ -986,6 +987,7 @@ def graph_layers(
                 reinstatements=_opt_float(p.get("reinstatements")) if node.node_type == NodeType.OCC_XL else None,
                 rip_rate=_opt_float(p.get("ripRate")) if node.node_type == NodeType.OCC_XL else None,
                 written_line=written,
+                estimated_signed_line=est_signed,
                 signed_line=signed,
                 our_limit=round(limit * signed, 6) if limit else None,
                 our_premium=round(our_premium, 6),
@@ -1596,6 +1598,11 @@ def apply_layer_updates(graph: GraphSpec, updates: list[ContractLayerUpdate]) ->
                 p["placedShare"] = u.signed_line
         if u.written_line is not None:
             p["writtenLine"] = u.written_line
+        if "estimated_signed_line" in u.model_fields_set:
+            if u.estimated_signed_line is None:
+                p.pop("estimatedSignedLine", None)
+            else:
+                p["estimatedSignedLine"] = u.estimated_signed_line
         if u.brokerage_pct is not None:
             p["brokeragePct"] = u.brokerage_pct
         if "rarc_pct" in u.model_fields_set:
@@ -2566,33 +2573,110 @@ class ContractStore:
             lineage.add_link(prog_id, graph.graph_id, LinkType.USES_STRUCTURE)
         return full
 
-    def delete_contract(self, programme_id: str) -> list[str] | None:
-        """Delete a non-bound programme while permanently retiring its issued identifiers."""
+    def delete_contract(
+        self,
+        programme_id: str,
+        *,
+        purge_completely: bool = False,
+        force_bound: bool = False,
+    ) -> list[str] | None:
+        """Delete a programme, cascading child records and either retiring or completely purging its identifiers."""
+        from app.db.models import (
+            AsIfBurnEventRecord,
+            CatModelRunRecord,
+            ClaimRecord,
+            ClaimVersionRecord,
+            ContractNoteRecord,
+            DeskPreferenceRecord,
+            ExposureSyncEventRecord,
+            IssuedProgrammeIdRecord,
+            LayerElBlendRecord,
+            LayerPerilElFitRecord,
+            ProgrammeModelRecipeRecord,
+            UwMemoRecord,
+            WatchedIngestionRecord,
+        )
+
         with get_session() as db:
             rec = db.get(ContractRecord, programme_id)
             if not rec:
                 return None
-            if rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value):
+            if rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value) and not force_bound:
                 raise ValueError(f"Cannot delete bound live-book programme '{programme_id}'")
             now = datetime.now(timezone.utc)
-            retired: list[str] = [rec.programme_id]
-            _register_issued_identifier(
-                db,
-                id_kind="PROGRAMME_ID",
-                identifier=rec.programme_id,
-                programme_id=rec.programme_id,
-                retired_at=now,
-                allow_existing_owner=True,
-            )
             ucode = _extract_unique_code(rec.profile_json)
-            if ucode:
-                _retire_unique_code_if_unowned_or_owned(
+            retired: list[str] = []
+            if purge_completely:
+                db.query(IssuedProgrammeIdRecord).filter(
+                    IssuedProgrammeIdRecord.programme_id == programme_id
+                ).delete(synchronize_session=False)
+                if ucode:
+                    db.query(IssuedProgrammeIdRecord).filter(
+                        IssuedProgrammeIdRecord.identifier == ucode
+                    ).delete(synchronize_session=False)
+            else:
+                retired.append(rec.programme_id)
+                _register_issued_identifier(
                     db,
-                    unique_code=ucode,
+                    id_kind="PROGRAMME_ID",
+                    identifier=rec.programme_id,
                     programme_id=rec.programme_id,
                     retired_at=now,
+                    allow_existing_owner=True,
                 )
-                retired.append(ucode)
+                if ucode:
+                    _retire_unique_code_if_unowned_or_owned(
+                        db,
+                        unique_code=ucode,
+                        programme_id=rec.programme_id,
+                        retired_at=now,
+                    )
+                    retired.append(ucode)
+
+            # Cascade child tables referencing programme_id
+            claim_ids = [
+                cid for (cid,) in db.query(ClaimRecord.claim_id).filter(ClaimRecord.programme_id == programme_id).all()
+            ]
+            if claim_ids:
+                db.query(ClaimVersionRecord).filter(ClaimVersionRecord.claim_id.in_(claim_ids)).delete(
+                    synchronize_session=False
+                )
+                db.query(ClaimRecord).filter(ClaimRecord.programme_id == programme_id).delete(synchronize_session=False)
+            for child_cls in (
+                ContractNoteRecord,
+                AsIfBurnEventRecord,
+                WatchedIngestionRecord,
+                CatModelRunRecord,
+                ExposureSyncEventRecord,
+                UwMemoRecord,
+                LayerElBlendRecord,
+                LayerPerilElFitRecord,
+                ProgrammeModelRecipeRecord,
+            ):
+                db.query(child_cls).filter(child_cls.programme_id == programme_id).delete(synchronize_session=False)
+            db.query(DeskPreferenceRecord).filter(
+                DeskPreferenceRecord.pref_key.like(f"%::{programme_id}")
+            ).delete(synchronize_session=False)
+
+            # Unlink prior_contract_id & cross-programme PRICING_OUTPUT references on sibling deals
+            for other in db.query(ContractRecord).filter(ContractRecord.programme_id != programme_id).all():
+                if other.prior_contract_id == programme_id:
+                    other.prior_contract_id = None
+                if programme_id in (other.graph_json or ""):
+                    try:
+                        g_raw = json.loads(other.graph_json)
+                        changed_g = False
+                        for node in g_raw.get("nodes") or []:
+                            params = node.get("params") or {}
+                            if params.get("contractId") == programme_id:
+                                params["contractId"] = ""
+                                params["layerId"] = ""
+                                changed_g = True
+                        if changed_g:
+                            other.graph_json = json.dumps(g_raw)
+                    except Exception:
+                        pass
+
             db.delete(rec)
             db.commit()
             return retired
@@ -2620,6 +2704,7 @@ class ContractStore:
             else:
                 data.pop("is_hedge", None)
 
+            explicit_stage = data.pop("workflow_stage", None)
             for k, v in data.items():
                 if k == "custom_tags":
                     rec.custom_tags_json = json.dumps(v)
@@ -2672,6 +2757,23 @@ class ContractStore:
                 all_contracts_for_bind = [_record_to_full(r) for r in db.query(ContractRecord).all()]
                 current_graph = GraphSpec(**json.loads(rec.graph_json))
                 validate_layers_have_pricing_outputs_for_bind(rec.programme_id, current_graph, all_contracts_for_bind)
+
+            # Persist explicit workflow_stage or auto-advance on commercial status transition
+            if explicit_stage is not None or "status" in data:
+                try:
+                    prof_obj = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
+                except Exception:
+                    prof_obj = ProgrammeProfile()
+                if explicit_stage is not None:
+                    prof_obj.workflow_stage = str(explicit_stage).strip().upper()
+                elif not prof_obj.workflow_stage or prof_obj.workflow_stage != "BOUND_BOOKED":
+                    if rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value):
+                        prof_obj.workflow_stage = "BOUND_BOOKED"
+                    elif rec.status == ProgrammeStatus.FIRM_ORDER.value:
+                        prof_obj.workflow_stage = "FOT_RECEIVED"
+                    elif rec.status == ProgrammeStatus.QUOTED.value and not prof_obj.workflow_stage:
+                        prof_obj.workflow_stage = "WAITING_FOR_FOT"
+                rec.profile_json = prof_obj.model_dump_json()
 
             cur_dir = ContractDirection(rec.direction)
             cur_struct = StructureType(rec.structure)
@@ -2792,6 +2894,48 @@ class ContractStore:
                 raise ValueError(f"Programme unique code for '{rec.programme_id}' is already in use") from exc
             db.refresh(rec)
             return _record_to_full(rec)
+
+    def advance_workflow_stage(self, programme_id: str, target_stage: str, *, only_if_earlier: bool = True) -> None:
+        """Advance a deal's operational workflow stage without bumping version/content_hash."""
+        order = {
+            "SUBMISSION_IN": 0,
+            "EXPOSURE_QC": 1,
+            "MODELING_SENT": 2,
+            "MODELING_BACK": 3,
+            "BURN_PARETO_READY": 4,
+            "PRICING_COMPLETE": 5,
+            "NOTES_DONE": 6,
+            "WAITING_FOR_FOT": 7,
+            "FOT_RECEIVED": 8,
+            "READY_TO_BIND": 9,
+            "BOUND_BOOKED": 10,
+        }
+        tgt = (target_stage or "").strip().upper()
+        if tgt not in order:
+            return
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            if not rec:
+                return
+            try:
+                prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
+            except Exception:
+                prof = ProgrammeProfile()
+            cur_idx = order.get((prof.workflow_stage or "").upper(), -1)
+            if only_if_earlier and cur_idx >= order[tgt]:
+                return
+            prof.workflow_stage = tgt
+            rec.profile_json = prof.model_dump_json()
+            db.commit()
+
+    def uplift_source_pairs(self, programme_id: str) -> set[str]:
+        """Region-peril keys an UpliftRule may target on this programme's loss source(s)."""
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            if not rec:
+                return set()
+            graph = GraphSpec(**json.loads(rec.graph_json))
+            return set(programme_source_pairs(graph, _sim_loss_files(db), rec.sim_set_id))
 
     def update_uplifts(self, programme_id: str, rules: list[UpliftRule]) -> ContractFull | None:
         with get_session() as db:

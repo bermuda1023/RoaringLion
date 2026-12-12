@@ -86,13 +86,14 @@ function RetroLayerLink({
 
 function PurchaseRow({ row, share }: { row: RetroCoverRow; share: ShareBasis }) {
   const href = layerViewHref(row.programmeId);
+  const programmeName = row.programmeName.trim();
   const cost = amountAt(share, row.costFull, row.costLine);
   const added = share === 'full' ? row.addedElFull : row.addedElLine;
   const body = (
     <>
       <div className="retro-buy-identity">
         <span className="retro-buy-name">{row.layerName}</span>
-        <span className="retro-buy-programme">{row.programmeName}</span>
+        {programmeName ? <span className="retro-buy-programme">{programmeName}</span> : null}
       </div>
       <div className="retro-buy-fact">
         <div className="retro-buy-label">Cost</div>
@@ -116,8 +117,8 @@ function PurchaseRow({ row, share }: { row: RetroCoverRow; share: ShareBasis }) 
         target="_blank"
         rel="noopener"
         data-testid={`retro-cover-link-${row.layerId}`}
-        aria-label={`Open ${row.layerName} in a new window`}
-        title={`Open ${row.layerName} in a new window`}
+        aria-label={`Open ${row.layerName} on ${programmeName || row.programmeId}`}
+        title={`Open ${programmeName || row.programmeId} in a new window`}
       >
         {body}
       </a>

@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { SortableTh } from '../components/SortableTh';
 import {
   intakeApi,
@@ -283,9 +285,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [claimNo, setClaimNo] = useState('');
   const [claimEvent, setClaimEvent] = useState('');
   const [claimLoss, setClaimLoss] = useState<number | ''>('');
+  const [claimDate, setClaimDate] = useState('2027-09-05');
+  const [claimRp, setClaimRp] = useState('');
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [burnSubTab, setBurnSubTab] = useState<'burn' | 'pareto' | 'claims'>('burn');
   const [extractSort, setExtractSort] = useState<TableSort | null>(null);
   const [exposureSort, setExposureSort] = useState<TableSort | null>(null);
   const [burnSort, setBurnSort] = useState<TableSort | null>(null);
@@ -515,13 +520,15 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           : `${safeYr}-09-01T12:00:00Z`;
         const activePcs = idx in pcsOverrides ? pcsOverrides[idx] : r.pcsMatch ?? null;
         const pcsTag = activePcs ? ` · ${activePcs.pcsSerial} (${activePcs.eventName})` : '';
+        const overrideVal = parseOverrideInput(overrideLosses[idx] ?? '');
+        const effectiveLossM = overrideVal !== undefined ? overrideVal : r.amountM;
         return {
           claimNo: r.claimNo || stableClaimKey(r, safeYr),
           programmeId: programme.programmeId,
           eventName: r.description,
           occurrenceDatetime: occ,
           regionPerilKey: r.regionPerilKey || defaultRp,
-          groundUpLoss: r.amountM,
+          groundUpLoss: effectiveLossM,
           status: r.status || 'ESTIMATE',
           currency: r.currency || programme.currency || 'USD',
           note: `Extracted from ${r.sourceFilename}${r.perilCause ? ` (${r.perilCause})` : ''}${pcsTag}`,
@@ -551,8 +558,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         claimNo,
         programmeId: programme.programmeId,
         eventName: claimEvent,
-        occurrenceDatetime: '2027-09-05T12:00:00Z',
-        regionPerilKey: defaultRp,
+        occurrenceDatetime: `${(claimDate || '2027-09-05').slice(0, 10)}T12:00:00Z`,
+        regionPerilKey: claimRp || defaultRp,
         groundUpLoss: claimLoss,
         status: 'CASE_RESERVE',
         note: 'Initial cedent bordereaux advice',
@@ -849,13 +856,95 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     (k) => parseOverrideInput(overrideLosses[Number(k)]) !== undefined,
   ).length;
 
+  const paretoEvents = useMemo(() => {
+    const rows = Array.isArray(bc?.eventRows) ? (bc.eventRows as BurnEventResult[]) : [];
+    if (rows.length > 0) {
+      return rows
+        .map((e) => ({
+          year: e.year,
+          eventName: e.eventName,
+          peril: (e.peril || 'ALL').toUpperCase(),
+          regionPeril: e.region && e.peril ? `${e.region}-${e.peril}` : e.peril || 'ALL',
+          lossM: Number(e.trendedGroundUp ?? e.rawGroundUp ?? 0),
+          included: Boolean(e.structureIncluded),
+        }))
+        .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+    }
+    if ((pullResult?.claims?.length ?? 0) > 0) {
+      return (pullResult?.claims ?? [])
+        .map((c) => {
+          const rp = c.regionPerilKey || 'US-FL-WS';
+          const peril = rp.split('-').pop() || 'WS';
+          return {
+            year: c.year ?? 2024,
+            eventName: c.description || c.claimNo || 'Claim',
+            peril: peril.toUpperCase(),
+            regionPeril: rp,
+            lossM: Number(c.amountM ?? 0),
+          };
+        })
+        .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+    }
+    if (manualEvents.length > 0) {
+      return manualEvents
+        .map((m) => ({
+          year: m.year,
+          eventName: m.eventName,
+          peril: (m.peril || 'WS').toUpperCase(),
+          regionPeril: m.region && m.peril ? `${m.region}-${m.peril}` : m.peril || 'WS',
+          lossM: Number(m.groundUp || 0),
+        }))
+        .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+    }
+    return (claimsQ.data ?? [])
+      .map((c) => {
+        const rp = c.regionPerilKey || 'US-FL-WS';
+        const peril = rp.split('-').pop() || 'WS';
+        return {
+          year: Number(String(c.eventName).match(/\b(19|20)\d{2}\b/)?.[0] ?? 2024),
+          eventName: c.eventName,
+          peril: peril.toUpperCase(),
+          regionPeril: rp,
+          lossM: Number(c.latestGroundUpLoss ?? 0),
+        };
+      })
+      .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
+  }, [bc, pullResult, manualEvents, claimsQ.data]);
+
   return (
     <div data-testid={`burn-claims-${programme.programmeId}`}>
+      <AiAgentBar agentRole="BURN_CURVE_ADVISOR" programmeId={programme.programmeId} />
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+        <button
+          type="button"
+          className={`tab ${burnSubTab === 'burn' ? 'active' : ''}`}
+          onClick={() => setBurnSubTab('burn')}
+        >
+          Historical Burn &amp; Trending
+        </button>
+        <button
+          type="button"
+          className={`tab ${burnSubTab === 'pareto' ? 'active' : ''}`}
+          onClick={() => setBurnSubTab('pareto')}
+        >
+          Pareto / GPD Curve Fitting ({paretoEvents.length})
+        </button>
+        <button
+          type="button"
+          className={`tab ${burnSubTab === 'claims' ? 'active' : ''}`}
+          onClick={() => setBurnSubTab('claims')}
+        >
+          Live Claims Ledger ({claimsQ.data?.length ?? 0})
+        </button>
+      </div>
+
       {activeError && (
         <div className="error-banner">{String((activeError as Error).message)}</div>
       )}
       {importNotice && <div className="success-banner">{importNotice}</div>}
 
+      {burnSubTab === 'burn' && (
+        <>
       {/* 1. Submission Claims & Client Loss Upload + PCS Mapping & Override Loss */}
       <div className="panel" style={{ marginBottom: 14 }}>
         <div
@@ -1718,8 +1807,21 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           </>
         )}
       </div>
+        </>
+      )}
 
-      {/* 4. Deal Claims Ledger */}
+      {burnSubTab === 'pareto' && (
+        <ParetoBlendPanel
+          programmeId={programme.programmeId}
+          events={paretoEvents}
+          numYears={Math.max(1, endYear - startYear + 1)}
+          onRunBurn={() => burnMut.mutate({})}
+          burnPending={burnMut.isPending}
+        />
+      )}
+
+      {burnSubTab === 'claims' && (
+      /* 4. Deal Claims Ledger */
       <div className="panel">
         <div
           style={{
@@ -1753,6 +1855,27 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             placeholder="Event Name"
             style={{ width: 180 }}
           />
+          <input
+            type="date"
+            aria-label="Claim occurrence date"
+            value={claimDate}
+            onChange={(e) => setClaimDate(e.target.value)}
+            style={{ width: 132 }}
+          />
+          <select
+            aria-label="Claim region peril"
+            value={claimRp || defaultRp}
+            onChange={(e) => setClaimRp(e.target.value)}
+            style={{ width: 120 }}
+          >
+            {[defaultRp, ...(programme.regionPerils ?? [])]
+              .filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i)
+              .map((rp) => (
+                <option key={rp} value={rp}>
+                  {rp}
+                </option>
+              ))}
+          </select>
           <input
             type="number"
             aria-label="Claim ground-up loss"
@@ -1832,6 +1955,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

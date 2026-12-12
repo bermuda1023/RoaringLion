@@ -7,6 +7,7 @@ import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
 import { SortableTh } from './components/SortableTh';
 import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
+import { BurnAndClaims } from './pages/BurnAndClaims';
 import { BusinessPlanning } from './pages/BusinessPlanning';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
 import { ContractManager, type DossierTab } from './pages/ContractManager';
@@ -37,6 +38,7 @@ const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: st
       { key: 'cms', label: 'Contracts', icon: 'ledger' },
       { key: 'submissions', label: 'Submissions', icon: 'inbox' },
       { key: 'exposure', label: 'Exposure & Map', icon: 'globe' },
+      { key: 'burn', label: 'Burn & Claims', icon: 'branch' },
       { key: 'dag', label: 'Structuring Studio', icon: 'graph' },
     ],
   },
@@ -66,6 +68,7 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   cms: { title: 'Contract Management', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, burn & claims, and renewal history' },
   submissions: { title: 'Submission Intake', subtitle: 'Drop-in, Email, and Watched Folder intake — draft review before writing to CMS' },
   exposure: { title: 'Exposure & Impact', subtitle: 'Maps, TIV analytics, HURDAT2 & parametric wind fields, live recon hunters, and deal/book stress testing' },
+  burn: { title: 'Burn, Claims & Experience Rating', subtitle: 'Historical claims, PCS matching, exposure trending, Pareto/GPD curve fitting, and optional per-layer EL blending' },
   dag: { title: 'Structuring Studio', subtitle: 'Build layer structures and review loss statistics' },
   portfolio: { title: 'Portfolio Returns', subtitle: 'Live EP curves, return-period analytics, timeline comparisons, and capital allocation' },
   planning: { title: 'Business Planning', subtitle: 'Project a point-in-time book snapshot to a target pro-forma date with renewal roll-forwards, market rate changes, line scaling, and layer edits' },
@@ -252,9 +255,35 @@ export function App() {
       return next;
     });
   };
-  const [portfolioView, setPortfolioView] = useState<ViewOfRisk>('ADJUSTED');
-  const [totalCapital, setTotalCapital] = useState<number>(450);
+  const [portfolioView, setPortfolioViewState] = useState<ViewOfRisk>('ADJUSTED');
+  const [totalCapital, setTotalCapitalState] = useState<number>(450);
   const [optimizerPlanId, setOptimizerPlanId] = useState<string | null>(null);
+  const [comparePlanId, setComparePlanId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchPreference<{ totalCapital?: number; portfolioView?: ViewOfRisk }>('desk-context').then((saved) => {
+      if (!active || !saved) return;
+      if (typeof saved.totalCapital === 'number' && Number.isFinite(saved.totalCapital) && saved.totalCapital > 0) {
+        setTotalCapitalState(saved.totalCapital);
+      }
+      if (saved.portfolioView === 'ADJUSTED' || saved.portfolioView === 'UNADJUSTED') {
+        setPortfolioViewState(saved.portfolioView);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const setPortfolioView = (next: ViewOfRisk) => {
+    setPortfolioViewState(next);
+    void persistPreference('desk-context', { totalCapital, portfolioView: next });
+  };
+  const setTotalCapital = (next: number) => {
+    setTotalCapitalState(next);
+    void persistPreference('desk-context', { totalCapital: next, portfolioView });
+  };
 
   const qc = useQueryClient();
   const programmesQ = useQuery({ queryKey: ['programmes'], queryFn: api.listProgrammes });
@@ -314,7 +343,7 @@ export function App() {
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
   const statusLabel = healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline';
 
-  const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'dag', 'exposure'];
+  const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'burn', 'dag', 'exposure'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
 
   // Exposure swaps out the Kraken menu entirely: its own rail takes the sidebar slot and
@@ -374,7 +403,7 @@ export function App() {
                   className={`nav-item ${tab === item.key ? 'active' : ''}`}
                   onClick={() => setTab(item.key)}
                   aria-current={tab === item.key ? 'page' : undefined}
-                  title={navCollapsed ? item.label : undefined}
+                  title={`${item.label} — ${PAGE_INFO[item.key].subtitle}`}
                 >
                   <NavIcon name={item.icon} />
                   <span className="nav-label">{item.label}</span>
@@ -476,6 +505,53 @@ export function App() {
           />
         )}
 
+        {tab === 'burn' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {!selectedProg ? (
+              <ProgrammeSearchChooser
+                programmes={programmesQ.data ?? []}
+                onSelect={(id) => commitNav({ tab: 'burn', sessionProgrammeId: id, subView: null })}
+              />
+            ) : (
+              <>
+                <div
+                  className="panel"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    padding: '8px 12px',
+                  }}
+                >
+                  <div style={{ fontSize: 12 }}>
+                    <strong>{selectedProg.cedentName}</strong> · {selectedProg.programmeName}{' '}
+                    <span className="badge" style={{ marginLeft: 6 }}>{selectedProg.status}</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => commitNav({ tab: 'burn', sessionProgrammeId: null, subView: null })}
+                    >
+                      Switch Programme
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => commitNav({ tab: 'dag', sessionProgrammeId: selectedProg.programmeId, subView: null })}
+                    >
+                      Open in Structuring Studio →
+                    </button>
+                  </div>
+                </div>
+                <BurnAndClaims programme={selectedProg} />
+              </>
+            )}
+          </div>
+        )}
+
         {tab === 'planning' && (
           <BusinessPlanning
             totalCapital={totalCapital}
@@ -486,8 +562,9 @@ export function App() {
               setOptimizerPlanId(planId);
               commitNav({ tab: 'optimizer', subView: null });
             }}
-            onOpenInCompare={() => {
-              commitNav({ tab: 'portfolio', subView: 'compare' });
+            onOpenInCompare={(planId) => {
+              setComparePlanId(planId);
+              commitNav({ tab: 'portfolio', subView: 'variance' });
             }}
           />
         )}
@@ -548,6 +625,7 @@ export function App() {
             subTab={((subView as PortfolioSubTab | null) ?? 'live')}
             onChangeSubTab={(next) => commitNav({ subView: next === 'live' ? null : next })}
             refreshKey={selectedProg?.upliftSet.version}
+            initialComparePlanId={comparePlanId}
           />
         )}
 

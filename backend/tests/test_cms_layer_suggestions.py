@@ -7,12 +7,13 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models.enums import NodeType
-from app.models.phase1 import ContractFull
+from app.models.phase1 import ContractFull, ContractLayer
 from app.models.domain import GraphNodeSpec, GraphSpec
 from app.services.graph_templates import (
     BLANK_CANVAS_X,
     GraphTemplate,
     GraphTemplatePricingOutput,
+    _occurrence_params,
     apply_cms_layer_suggestion,
     build_graph_templates,
     in_blank_canvas,
@@ -404,3 +405,133 @@ def test_click_or_drag_places_the_suggestion_already_joined():
         assert not in_blank_canvas(layer.position)
         assert not in_blank_canvas(px.position)
         assert not (BLANK_CANVAS_X[0] <= px.position["x"] <= BLANK_CANVAS_X[1] and 80 <= px.position["y"] <= 260)
+
+
+def test_cascading_programme_suggests_occurrence_layers_and_keeps_the_tower():
+    """Cascading is the tower structure. Suggested layers are occurrence XL, and the tower node stays."""
+    tpls = _templates("prog-syn-003")
+    suggested = [t for t in tpls if t.get("source") == "CMS" and t.get("pricingOutput")]
+    assert len(suggested) == 3
+    assert {t["nodeType"] for t in suggested} == {"OCC_XL"}
+    for tpl in suggested:
+        assert "cascad" not in tpl["nodeType"].lower()
+        assert "cascad" not in tpl["label"].lower()
+        assert "layers" not in tpl["params"]
+    blank = next(t for t in tpls if t["templateId"] == "blank-cascading")
+    assert blank["source"] == "BLANK"
+    assert blank["nodeType"] == "CASCADING_TOWER"
+    assert blank["label"] == "Cascading Tower"
+
+    prog = client.get("/api/programmes/prog-syn-003")
+    assert prog.status_code == 200, prog.text
+    tower = next(n for n in prog.json()["graph"]["nodes"] if n["nodeType"] == "CASCADING_TOWER")
+    assert len(tower["params"]["layers"]) == 3
+
+    placed = apply_cms_layer_suggestion(
+        GraphSpec.model_validate(prog.json()["graph"]),
+        GraphTemplate.model_validate(suggested[0]),
+        id_factory=_ids("casc"),
+    )
+    added = next(n for n in placed.graph.nodes if n.node_id == placed.layer_node_id)
+    assert added.node_type == NodeType.OCC_XL
+    assert "cascad" not in added.label.lower()
+    assert "layers" not in added.params
+    still = next(n for n in placed.graph.nodes if n.node_type == NodeType.CASCADING_TOWER)
+    assert len(still.params["layers"]) == 3
+    assert still.node_id == tower["nodeId"]
+
+
+def test_blank_tranche_terms_match_how_the_tower_prices_them():
+    """A suggested occurrence layer keeps the tower's blank reinstatement terms.
+
+    The tower prices a present blank reinstatement as unlimited and a missing
+    or blank rip rate as 0. Explicit numbers stay as written.
+    """
+    layer = ContractLayer(
+        node_id="tower-1",
+        label="Tower",
+        node_type="CASCADING_TOWER",
+        written_line=1.0,
+        signed_line=1.0,
+        limit=30,
+        attachment=50,
+    )
+
+    def copied(tranche: dict) -> dict:
+        return _occurrence_params(tranche, layer_code="L1", name="1st Cat XL", node=None, layer=layer)
+
+    blank = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": None, "ripRate": ""})
+    assert blank["reinstatements"] is None
+    assert blank["ripRate"] == 0.0
+
+    whitespace = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": "  ", "ripRate": " "})
+    assert whitespace["reinstatements"] is None
+    assert whitespace["ripRate"] == 0.0
+
+    missing = copied({"occLimit": 30, "occAttachment": 50})
+    assert missing["reinstatements"] == 0.0
+    assert missing["ripRate"] == 0.0
+
+    explicit = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": 1, "ripRate": 1.0})
+    assert explicit["reinstatements"] == 1
+    assert explicit["ripRate"] == 1.0
+
+    none_reinstated = copied({"occLimit": 30, "occAttachment": 50, "reinstatements": 0, "ripRate": 0})
+    assert none_reinstated["reinstatements"] == 0
+    assert none_reinstated["ripRate"] == 0
+
+
+def test_empty_cascading_suggestion_is_saved_as_occurrence_xl():
+    """Accepting a suggestion must not land an empty cascading tower."""
+    tpl = GraphTemplate(
+        template_id="cms-layer-empty-tower",
+        category="CMS Layer · L1",
+        source="CMS",
+        label="CASCADING_TOWER",
+        node_type="CASCADING_TOWER",
+        params={
+            "layerCode": "L1",
+            "labelName": "CASCADING_TOWER",
+            "layers": [],
+            "occLimit": 25,
+            "occAttachment": 40,
+            "depositPremium": 5,
+            "placedShare": 1,
+        },
+        placement="NEW_COPY",
+        pricing_output=GraphTemplatePricingOutput(params={"contractId": "prog-x", "labelName": "Pricing"}),
+    )
+    placed = apply_cms_layer_suggestion(
+        GraphSpec(graph_id="g", name="g", nodes=[], edges=[]),
+        tpl,
+        id_factory=_ids("empty-tower"),
+    )
+    layer = next(n for n in placed.graph.nodes if n.node_id == placed.layer_node_id)
+    assert layer.node_type == NodeType.OCC_XL
+    assert layer.params.get("occLimit") == 25
+    assert "layers" not in layer.params
+    assert "cascad" not in layer.label.lower()
+
+
+def test_cascading_structure_without_a_layer_node_suggests_occurrence_xl():
+    c = _create("NoLayerCascade")
+    pid = c["programmeId"]
+    updated = client.put(f"/api/contracts/{pid}", json={"structure": "CASCADING"})
+    assert updated.status_code == 200, updated.text
+    graph = updated.json()["graph"]
+    drop = {
+        n["nodeId"]
+        for n in graph["nodes"]
+        if n["nodeType"] in {"OCC_XL", "AGG_XL", "QUOTA_SHARE", "AGG_QUOTA_SHARE", "SURPLUS_SHARE", "CASCADING_TOWER", "ILW_OPTION", "PRICING_OUTPUT"}
+    }
+    graph["nodes"] = [n for n in graph["nodes"] if n["nodeId"] not in drop]
+    graph["edges"] = [e for e in graph["edges"] if e["source"] not in drop and e["target"] not in drop]
+    saved = client.put(f"/api/programmes/{pid}/graph", json=graph)
+    assert saved.status_code == 200, saved.text
+    tpls = _templates(pid)
+    suggested = [t for t in tpls if t.get("source") == "CMS" and t.get("pricingOutput")]
+    assert len(suggested) == 1
+    assert suggested[0]["nodeType"] == "OCC_XL"
+    assert suggested[0]["params"].get("occLimit") == 40
+    assert "layers" not in suggested[0]["params"]
+    assert next(t["nodeType"] for t in tpls if t["templateId"] == "blank-cascading") == "CASCADING_TOWER"

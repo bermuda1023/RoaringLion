@@ -2,6 +2,7 @@ export type TabKey =
   | 'cms'
   | 'submissions'
   | 'exposure'
+  | 'burn'
   | 'simsets'
   | 'dag'
   | 'portfolio'
@@ -13,7 +14,7 @@ export type TabKey =
 
 export type DossierSubTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 export type ExposureSubView = 'deal' | 'portfolio';
-export type PortfolioSubView = 'live' | 'compare';
+export type PortfolioSubView = 'live' | 'compare' | 'variance';
 export type OptimizerSubView = 'config' | 'results' | 'portfolio' | 'method';
 
 export interface AppRoute {
@@ -25,6 +26,7 @@ export interface AppRoute {
 export const CANONICAL_TAB_SLUG: Record<TabKey, string> = {
   dag: 'structuring',
   exposure: 'exposuremap',
+  burn: 'burn',
   cms: 'contracts',
   modelsops: 'models',
   submissions: 'submissions',
@@ -49,6 +51,12 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   exposure: { tab: 'exposure' },
   map: { tab: 'exposure' },
   deterministic: { tab: 'exposure' },
+
+  // Burn & Claims / Experience Rating Workbench
+  burn: { tab: 'burn' },
+  'burn-claims': { tab: 'burn' },
+  experience: { tab: 'burn' },
+  pareto: { tab: 'burn' },
 
   // Contracts & Deal Dossier
   contracts: { tab: 'cms' },
@@ -101,11 +109,11 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   lineage: { tab: 'benchmarks' },
 };
 
-const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'cms', 'modelsops', 'submissions']);
+const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops', 'submissions']);
 
 const DOSSIER_SUB_TABS = new Set<string>(['profile', 'layers', 'notes', 'pricing', 'burnclaims', 'exposure', 'intake']);
 const EXPOSURE_SUB_VIEWS = new Set<string>(['deal', 'portfolio']);
-const PORTFOLIO_SUB_VIEWS = new Set<string>(['live', 'compare']);
+const PORTFOLIO_SUB_VIEWS = new Set<string>(['live', 'compare', 'variance']);
 const OPTIMIZER_SUB_VIEWS = new Set<string>(['config', 'results', 'portfolio', 'method']);
 
 export function isProgrammeScopedTab(tab: TabKey): boolean {

@@ -1,0 +1,430 @@
+"""Experience Rating: Pareto / GPD / Lognormal Severity Fitting & Optional Per-Layer EL Blending.
+
+Fits analytical severity distributions + Poisson frequency to trended historical claims and
+evaluates exact expected layer losses through the programme's layer tower.
+Blending into Loss Ratios is strictly optional per layer and defaults to 100% Cat Model.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import math
+from typing import Any, Literal
+
+import numpy as np
+from pydantic import Field
+
+from app.db.database import get_session
+from app.db.models import LayerElBlendRecord, LayerPerilElFitRecord
+from app.models.common import CamelModel
+
+
+CurveFamily = Literal["PARETO", "GPD", "LOGNORMAL"]
+
+
+class ParetoLayerInput(CamelModel):
+    layer_id: str
+    layer_code: str = ""
+    label: str = ""
+    attachment: float = 0.0
+    limit: float = 0.0
+    deposit_premium: float = 0.0
+    modeled_el: float | None = None
+    hist_burn_el: float | None = None
+
+
+class ParetoFitRequest(CamelModel):
+    programme_id: str
+    trended_losses: list[float] = Field(default_factory=list)
+    num_years: int = Field(default=15, ge=1, le=200)
+    threshold_m: float | None = Field(default=None, ge=0.0)
+    model_family: CurveFamily = "PARETO"
+    tail_cap_m: float | None = Field(default=None, gt=0.0)
+    layers: list[ParetoLayerInput] = Field(default_factory=list)
+
+
+class ParetoRpPoint(CamelModel):
+    return_period: int
+    severity_m: float
+
+
+class ParetoLayerResult(CamelModel):
+    layer_id: str
+    layer_code: str
+    label: str
+    attachment: float
+    limit: float
+    modeled_el_m: float | None = None
+    hist_burn_el_m: float | None = None
+    pareto_el_m: float
+    pareto_lr_pct: float | None = None
+
+
+class ParetoFitResponse(CamelModel):
+    programme_id: str
+    model_family: CurveFamily
+    threshold_m: float
+    n_exceedances: int
+    num_years: int
+    annual_frequency_lambda: float
+    alpha: float | None = None
+    xi: float | None = None
+    sigma: float | None = None
+    mu: float | None = None
+    ks_stat: float
+    return_period_curve: list[ParetoRpPoint] = Field(default_factory=list)
+    layers: list[ParetoLayerResult] = Field(default_factory=list)
+    note: str = ""
+
+
+class LayerElBlendItem(CamelModel):
+    layer_id: str
+    cat_model_weight: float = Field(default=1.0, ge=0.0, le=1.0)
+    hist_burn_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    pareto_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    hist_burn_el_m: float | None = None
+    pareto_el_m: float | None = None
+    pareto_model: str | None = None
+
+
+class LayerElBlendSaveRequest(CamelModel):
+    blends: list[LayerElBlendItem] = Field(default_factory=list)
+
+
+class LayerPerilElFitItem(CamelModel):
+    layer_id: str
+    peril: str
+    cat_model_el_100_m: float | None = None
+    hist_burn_el_100_m: float | None = None
+    pareto_el_100_m: float | None = None
+    pareto_model: str | None = None
+    cat_model_weight: float = Field(default=1.0, ge=0.0, le=1.0)
+    hist_burn_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    pareto_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class LayerPerilElFitSaveRequest(CamelModel):
+    fits: list[LayerPerilElFitItem] = Field(default_factory=list)
+
+
+class LayerPerilCatElRow(CamelModel):
+    layer_id: str
+    total_cat_el_100_m: float
+    by_peril: dict[str, float] = Field(default_factory=dict)
+
+
+def _norm_cdf(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _integrate_survival(surv_fn: Any, a: float, b: float, steps: int = 256) -> float:
+    if b <= a + 1e-12:
+        return 0.0
+    xs = np.linspace(a, b, steps + 1)
+    ys = np.array([max(0.0, min(1.0, float(surv_fn(float(x))))) for x in xs], dtype=np.float64)
+    # np.trapz was removed in NumPy 2.0 (renamed np.trapezoid); support both.
+    trap = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    return float(trap(ys, xs))
+
+
+def fit_pareto_burn_model(req: ParetoFitRequest) -> ParetoFitResponse:
+    pos = sorted(float(x) for x in req.trended_losses if float(x) > 1e-9)
+    if not pos:
+        return ParetoFitResponse(
+            programme_id=req.programme_id,
+            model_family=req.model_family,
+            threshold_m=float(req.threshold_m or 0.0),
+            n_exceedances=0,
+            num_years=req.num_years,
+            annual_frequency_lambda=0.0,
+            ks_stat=0.0,
+            layers=[
+                ParetoLayerResult(
+                    layer_id=l.layer_id,
+                    layer_code=l.layer_code,
+                    label=l.label,
+                    attachment=l.attachment,
+                    limit=l.limit,
+                    modeled_el_m=l.modeled_el,
+                    hist_burn_el_m=l.hist_burn_el,
+                    pareto_el_m=0.0,
+                    pareto_lr_pct=0.0 if l.deposit_premium > 1e-6 else None,
+                )
+                for l in req.layers
+            ],
+            note="No positive trended claim events available to fit a curve.",
+        )
+
+    u = float(req.threshold_m) if (req.threshold_m is not None and req.threshold_m > 0) else max(0.1, pos[0] * 0.95)
+    exc = [x for x in pos if x >= u]
+    if len(exc) < 2:
+        u = max(0.1, pos[0] * 0.95)
+        exc = list(pos)
+    n = len(exc)
+    lam = n / float(req.num_years)
+    cap = float(req.tail_cap_m) if req.tail_cap_m is not None else None
+
+    alpha: float | None = None
+    xi: float | None = None
+    sigma: float | None = None
+    mu: float | None = None
+
+    if req.model_family == "PARETO":
+        log_sum = sum(math.log(max(x / u, 1.0 + 1e-9)) for x in exc)
+        alpha = max(1.05, min(8.0, n / max(log_sum, 1e-6)))
+
+        def surv(x: float) -> float:
+            if x <= u:
+                return 1.0
+            return (u / x) ** alpha  # type: ignore[operator]
+
+        def inv_surv(p: float) -> float:
+            return u * (max(p, 1e-9) ** (-1.0 / alpha))  # type: ignore[operator]
+
+    elif req.model_family == "GPD":
+        # Probability-Weighted Moments (Hosking & Wallis) for Generalized Pareto above threshold u
+        ys = np.array([x - u for x in exc], dtype=np.float64)
+        mean_y = float(np.mean(ys))
+        if n >= 3:
+            ranks = np.arange(n, dtype=np.float64)
+            # a1 = (1/n) sum (1 - p_j) y_(j), plotting position p_j = (j - 0.35)/n, j = 1..n ascending
+            t1 = float(np.mean(ys * (1.0 - (ranks + 0.65) / float(n))))
+            # Hosking & Wallis (1987): xi = 2 - a0 / (a0 - 2 a1)
+            denom = max(mean_y - 2.0 * t1, 1e-6)
+            xi_est = 2.0 - mean_y / denom
+            xi = max(-0.25, min(0.75, xi_est))
+            sigma = max(1e-4, mean_y * (1.0 - xi))
+        else:
+            xi = 0.25
+            sigma = max(1e-4, mean_y * (1.0 - xi))
+
+        def surv(x: float) -> float:
+            if x <= u:
+                return 1.0
+            y = x - u
+            if abs(xi) < 1e-6:  # type: ignore[arg-type]
+                return math.exp(-y / sigma)  # type: ignore[operator]
+            arg = 1.0 + (xi * y) / sigma  # type: ignore[operator]
+            if arg <= 0.0:
+                return 0.0
+            return arg ** (-1.0 / xi)  # type: ignore[operator]
+
+        def inv_surv(p: float) -> float:
+            p_c = max(p, 1e-9)
+            if abs(xi) < 1e-6:  # type: ignore[arg-type]
+                return u - sigma * math.log(p_c)  # type: ignore[operator]
+            return u + (sigma / xi) * (p_c ** (-xi) - 1.0)  # type: ignore[operator]
+
+    else:  # LOGNORMAL
+        logs = np.log(np.array(exc, dtype=np.float64))
+        mu = float(np.mean(logs))
+        sigma = max(0.05, float(np.std(logs, ddof=1)) if n > 1 else 0.5)
+
+        # Peaks-over-threshold: condition the lognormal on X >= u so S(u) = 1 and the
+        # return-period curve is monotonic from the threshold upwards.
+        s_u = max(1e-12, 1.0 - _norm_cdf((math.log(max(u, 1e-9)) - mu) / sigma))
+
+        def surv(x: float) -> float:
+            if x <= u:
+                return 1.0
+            return min(1.0, (1.0 - _norm_cdf((math.log(x) - mu) / sigma)) / s_u)  # type: ignore[operator]
+
+        def inv_surv(p: float) -> float:
+            # Bisection for quantile
+            lo, hi = u, max(exc[-1] * 25.0, 1000.0)
+            for _ in range(48):
+                mid = 0.5 * (lo + hi)
+                if surv(mid) > p:
+                    lo = mid
+                else:
+                    hi = mid
+            return 0.5 * (lo + hi)
+
+    # Goodness-of-fit Kolmogorov-Smirnov statistic on exceedances
+    ks_vals = []
+    for idx, x in enumerate(exc):
+        emp_cdf = (idx + 1) / float(n)
+        emp_cdf_prev = idx / float(n)
+        model_cdf = 1.0 - surv(x)
+        ks_vals.append(max(abs(emp_cdf - model_cdf), abs(model_cdf - emp_cdf_prev)))
+    ks_stat = round(max(ks_vals) if ks_vals else 0.0, 4)
+
+    # Return-period ground-up severity curve: 1 - exp(-lam * S(x)) = 1/RP => S(x) = -ln(1 - 1/RP)/lam
+    rp_curve: list[ParetoRpPoint] = []
+    for rp in (2, 5, 10, 25, 50, 100, 250):
+        target_s = -math.log(1.0 - 1.0 / float(rp)) / max(lam, 1e-9)
+        if target_s >= 1.0:
+            sev = u
+        else:
+            sev = inv_surv(target_s)
+        if cap is not None:
+            sev = min(sev, cap)
+        rp_curve.append(ParetoRpPoint(return_period=rp, severity_m=round(sev, 3)))
+
+    # Analytical expected layer loss through each layer in the tower
+    layer_out: list[ParetoLayerResult] = []
+    for l in req.layers:
+        a = max(0.0, float(l.attachment))
+        lim = max(0.0, float(l.limit))
+        b = a + lim
+        if cap is not None:
+            b = min(b, cap)
+        if b <= a + 1e-9:
+            exp_sev = 0.0
+        elif req.model_family == "PARETO" and alpha is not None:
+            below_u = max(0.0, min(b, u) - a)
+            hi_a = max(a, u)
+            hi_b = max(b, u)
+            if hi_b > hi_a + 1e-9:
+                if abs(alpha - 1.0) > 1e-6:
+                    above_u = (u ** alpha) / (alpha - 1.0) * (hi_a ** (1.0 - alpha) - hi_b ** (1.0 - alpha))
+                else:
+                    above_u = u * math.log(hi_b / hi_a)
+            else:
+                above_u = 0.0
+            exp_sev = below_u + above_u
+        else:
+            exp_sev = _integrate_survival(surv, a, b)
+
+        pareto_el = round(lam * exp_sev, 4)
+        # Exact 100%-basis empirical Historical Burn EL from the same peril's trended losses
+        hist_burn_el = (
+            l.hist_burn_el
+            if l.hist_burn_el is not None
+            else round(sum(min(max(x - a, 0.0), lim) for x in pos) / float(max(1, req.num_years)), 4)
+        )
+        lr_pct = round((pareto_el / l.deposit_premium) * 100.0, 2) if l.deposit_premium > 1e-6 else None
+        layer_out.append(
+            ParetoLayerResult(
+                layer_id=l.layer_id,
+                layer_code=l.layer_code,
+                label=l.label,
+                attachment=round(a, 3),
+                limit=round(lim, 3),
+                modeled_el_m=l.modeled_el,
+                hist_burn_el_m=hist_burn_el,
+                pareto_el_m=pareto_el,
+                pareto_lr_pct=lr_pct,
+            )
+        )
+
+    return ParetoFitResponse(
+        programme_id=req.programme_id,
+        model_family=req.model_family,
+        threshold_m=round(u, 3),
+        n_exceedances=n,
+        num_years=req.num_years,
+        annual_frequency_lambda=round(lam, 4),
+        alpha=round(alpha, 4) if alpha is not None else None,
+        xi=round(xi, 4) if xi is not None else None,
+        sigma=round(sigma, 4) if sigma is not None else None,
+        mu=round(mu, 4) if mu is not None else None,
+        ks_stat=ks_stat,
+        return_period_curve=rp_curve,
+        layers=layer_out,
+        note="Analytical Pareto/GPD expected losses feed optional per-layer Loss Ratio blending; correlated portfolio EP/TVaR rollups remain on the 100k cat YELT.",
+    )
+
+
+def load_layer_el_blends(programme_id: str) -> list[LayerElBlendItem]:
+    with get_session() as session:
+        rows = (
+            session.query(LayerElBlendRecord)
+            .filter(LayerElBlendRecord.programme_id == programme_id)
+            .all()
+        )
+        return [
+            LayerElBlendItem(
+                layer_id=r.layer_id,
+                cat_model_weight=float(r.cat_model_weight),
+                hist_burn_weight=float(r.hist_burn_weight),
+                pareto_weight=float(r.pareto_weight),
+                hist_burn_el_m=r.hist_burn_el_m,
+                pareto_el_m=r.pareto_el_m,
+                pareto_model=r.pareto_model,
+            )
+            for r in rows
+        ]
+
+
+def save_layer_el_blends(programme_id: str, blends: list[LayerElBlendItem]) -> list[LayerElBlendItem]:
+    now = datetime.now(timezone.utc)
+    with get_session() as session:
+        for b in blends:
+            total = float(b.cat_model_weight) + float(b.hist_burn_weight) + float(b.pareto_weight)
+            if total > 1e-6:
+                w_cat = float(b.cat_model_weight) / total
+                w_hist = float(b.hist_burn_weight) / total
+                w_par = float(b.pareto_weight) / total
+            else:
+                w_cat, w_hist, w_par = 1.0, 0.0, 0.0
+            pk = f"{programme_id}::{b.layer_id}"
+            row = session.get(LayerElBlendRecord, pk)
+            if row is None:
+                row = LayerElBlendRecord(id=pk, programme_id=programme_id, layer_id=b.layer_id)
+                session.add(row)
+            row.cat_model_weight = round(w_cat, 4)
+            row.hist_burn_weight = round(w_hist, 4)
+            row.pareto_weight = round(w_par, 4)
+            row.hist_burn_el_m = b.hist_burn_el_m
+            row.pareto_el_m = b.pareto_el_m
+            row.pareto_model = b.pareto_model
+            row.updated_at = now
+        session.commit()
+    return load_layer_el_blends(programme_id)
+
+
+def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
+    with get_session() as session:
+        rows = (
+            session.query(LayerPerilElFitRecord)
+            .filter(LayerPerilElFitRecord.programme_id == programme_id)
+            .all()
+        )
+        return [
+            LayerPerilElFitItem(
+                layer_id=r.layer_id,
+                peril=r.peril,
+                cat_model_el_100_m=r.cat_model_el_100_m,
+                hist_burn_el_100_m=r.hist_burn_el_100_m,
+                pareto_el_100_m=r.pareto_el_100_m,
+                pareto_model=r.pareto_model,
+                cat_model_weight=float(r.cat_model_weight),
+                hist_burn_weight=float(r.hist_burn_weight),
+                pareto_weight=float(r.pareto_weight),
+            )
+            for r in rows
+        ]
+
+
+def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) -> list[LayerPerilElFitItem]:
+    now = datetime.now(timezone.utc)
+    with get_session() as session:
+        for f in fits:
+            peril_u = f.peril.strip().upper() or "ALL"
+            total = float(f.cat_model_weight) + float(f.hist_burn_weight) + float(f.pareto_weight)
+            if total > 1e-6:
+                w_cat = float(f.cat_model_weight) / total
+                w_hist = float(f.hist_burn_weight) / total
+                w_par = float(f.pareto_weight) / total
+            else:
+                w_cat, w_hist, w_par = 1.0, 0.0, 0.0
+            pk = f"{programme_id}::{f.layer_id}::{peril_u}"
+            row = session.get(LayerPerilElFitRecord, pk)
+            if row is None:
+                row = LayerPerilElFitRecord(id=pk, programme_id=programme_id, layer_id=f.layer_id, peril=peril_u)
+                session.add(row)
+            if f.cat_model_el_100_m is not None:
+                row.cat_model_el_100_m = f.cat_model_el_100_m
+            if f.hist_burn_el_100_m is not None:
+                row.hist_burn_el_100_m = f.hist_burn_el_100_m
+            if f.pareto_el_100_m is not None:
+                row.pareto_el_100_m = f.pareto_el_100_m
+            if f.pareto_model is not None:
+                row.pareto_model = f.pareto_model
+            row.cat_model_weight = round(w_cat, 4)
+            row.hist_burn_weight = round(w_hist, 4)
+            row.pareto_weight = round(w_par, 4)
+            row.updated_at = now
+        session.commit()
+    return load_layer_peril_fits(programme_id)

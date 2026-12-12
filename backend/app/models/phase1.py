@@ -61,6 +61,7 @@ class ProgrammeProfile(CamelModel):
     trading_unit: str = "N.A. Property"
     planning_class: str = "Property CAT"
     new_or_renewal: str = "RENEWAL"  # NEW | RENEWAL
+    workflow_stage: str = ""  # SUBMISSION_IN | EXPOSURE_QC | MODELING_SENT | MODELING_BACK | BURN_PARETO_READY | PRICING_COMPLETE | NOTES_DONE | WAITING_FOR_FOT | FOT_RECEIVED | READY_TO_BIND | BOUND_BOOKED
     is_multi_year: bool = False
     written_date: str | None = None
     external_file_path: str | None = None
@@ -164,6 +165,7 @@ class ContractLayer(CamelModel):
     reinstatements: float | None = None
     rip_rate: float | None = None
     written_line: float
+    estimated_signed_line: float | None = None
     signed_line: float
     our_limit: float | None = None
     our_premium: float = 0.0
@@ -199,6 +201,7 @@ class ContractLayerUpdate(CamelModel):
     rip_rate: float | None = None
     rol: float | None = None
     written_line: float | None = None
+    estimated_signed_line: float | None = None
     signed_line: float | None = None
     brokerage_pct: float | None = None
     rarc_pct: float | None = None
@@ -220,6 +223,7 @@ class ContractLayerSpec(CamelModel):
     trigger_type: IlwTriggerType | None = None
     exhaustion: float | None = Field(default=None, gt=0)
     written_line: float | None = Field(default=None, ge=0, le=1)
+    estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     signed_line: float | None = Field(default=None, ge=0, le=1)
     brokerage_pct: float | None = Field(default=None, ge=0, le=0.9)
     rarc_pct: float | None = Field(default=None, ge=-100.0, le=500.0, allow_inf_nan=False)
@@ -367,6 +371,7 @@ class ContractUpdate(CamelModel):
     watched_folder: str | None = None
     prior_contract_id: str | None = None
     chain_id: str | None = None
+    workflow_stage: str | None = None
     profile: ProgrammeProfile | None = None
 
     @field_validator("inception_date")

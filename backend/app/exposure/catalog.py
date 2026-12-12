@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.models.common import CamelModel
+from app.models.enums import is_hedge_direction
 from app.models.phase1 import ContractFull
 
 
@@ -845,7 +846,13 @@ def build_portfolio_exposure_rollup(
     cedent_set: set[str] | None = {c.strip().lower() for c in cedents if c.strip()} if cedents else None
 
     for c in contracts:
-        if statuses and c.status.value not in statuses:
+        # Exclude outbound retro hedges from primary client TIV rollup, and exclude retired/dead contracts unless explicitly requested
+        if is_hedge_direction(c.direction):
+            continue
+        if statuses:
+            if c.status.value not in statuses:
+                continue
+        elif c.status.value in ("EXPIRED", "DECLINED", "NTU"):
             continue
         if office_set and c.office.upper() not in office_set:
             continue

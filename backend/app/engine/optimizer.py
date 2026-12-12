@@ -1331,8 +1331,9 @@ def _build_vectors(
                     occ_total = placed_occ
                 loss_1x = ann_total
                 rip_1x = sum(entry.expected_rip for entry in p_entries) * scale
-                prem_1x = p.deposit_premium * scale
-                lim_1x = p.limit * scale
+                # p.deposit_premium and p.limit on ProgrammeDeal are already 100% market basis
+                prem_1x = float(p.deposit_premium)
+                lim_1x = float(p.limit)
                 cap_1x = sum(deployed_capital_m(entry.limit, entry.premium, is_hedge=entry.is_hedge) for entry in p_entries) * scale
             el_1x = float(np.mean(loss_1x))
             p_dir = p.direction.value if hasattr(p.direction, "value") else str(p.direction)
@@ -4380,8 +4381,15 @@ def _solve_max_sharpe_qp(
     # 5. Region-Peril Caps
     for cap in req.region_peril_caps:
         matching = [
-            i for i, it in enumerate(items)
-            if not is_hedge_direction(it["direction"]) and cap.region_peril in it["region_perils"]
+            i
+            for i, it in enumerate(items)
+            if not is_hedge_direction(it["direction"])
+            and layer_in_scope(
+                list(it["region_perils"]),
+                peril=cap.peril,
+                region=cap.region,
+                region_peril_key=cap.region_peril_key,
+            )
         ]
         if matching:
             _add_row(
@@ -4805,7 +4813,7 @@ def compute_efficient_frontier(
     if not any(not is_hedge_direction(it["direction"]) for it in items):
         raise ValueError(NO_DEALS_MESSAGE)
 
-    tail_idx = _tail_index_for(mat, occ_mat, req=layer_req)
+    tail_idx = _tail_index_for(mat, occ_mat, req=req)
     tail_mat = mat[:, tail_idx]
 
     def _shadow_hurdles(diags_list: list[ConstraintDiagnostic]) -> dict[str, float | int | None]:
@@ -5482,7 +5490,7 @@ def explore_efficient_frontier(
             manifest=manifest,
         )
 
-    tail_idx = _tail_index_for(mat, occ_mat, req=layer_req)
+    tail_idx = _tail_index_for(mat, occ_mat, req=req)
     tail_mat = mat[:, tail_idx]
 
     def _shadow_hurdles(diags_list: list[ConstraintDiagnostic]) -> dict[str, float | int | None]:

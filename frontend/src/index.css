@@ -570,9 +570,9 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 .table-fit td:nth-child(2) .cell-input { width: 11rem !important; max-width: 14rem; }
 
-/* Layer strip uses the same fit-to-content columns as the deal list.
-   Inputs keep a fixed width so Limit xs att and W / S / Br sit side by side.
-   The wrapper scrolls when the desk is narrower than that row. */
+/* Layer strip keeps limit, premium, and line inputs side by side.
+   Headings stack on two short lines so the words fit the input width.
+   The wrapper scrolls only when the desk is narrower than that row. */
 .layer-terms { overflow-x: auto; max-width: 100%; min-width: 0; }
 .dossier-expand-cell .layer-terms { width: 0; min-width: 100%; }
 .layer-terms:not(.has-custom-widths) > table {
@@ -584,7 +584,7 @@ select { min-width: 0; text-overflow: ellipsis; }
 .layer-terms.has-custom-widths > table { table-layout: fixed; width: 100%; min-width: 0; }
 .layer-terms th, .layer-terms td {
   white-space: nowrap;
-  padding: 3px 4px;
+  padding: 2px 3px;
   font-size: 11px;
   vertical-align: middle;
 }
@@ -598,12 +598,16 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 .layer-terms th {
   overflow: visible;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.15;
   letter-spacing: 0;
   vertical-align: bottom;
 }
-.layer-terms thead th .th-sort { white-space: nowrap; line-height: 1.15; }
+.layer-terms thead th .th-sort {
+  white-space: normal;
+  align-items: flex-end;
+  line-height: 1.15;
+}
 .layer-terms tr.layer-detail td,
 .layer-terms tr.total-row td { overflow: visible; white-space: normal; }
 .layer-terms tr.layer-detail td {
@@ -630,7 +634,7 @@ select { min-width: 0; text-overflow: ellipsis; }
   position: relative;
   cursor: grab;
   user-select: none;
-  padding-right: 7px;
+  padding-right: 5px;
 }
 .layer-terms .layer-col-th.th-drag-over {
   box-shadow: inset 2px 0 0 var(--accent);
@@ -642,9 +646,20 @@ select { min-width: 0; text-overflow: ellipsis; }
   min-width: 0;
 }
 .layer-terms .layer-th-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  overflow: visible;
+  text-overflow: unset;
+  white-space: normal;
+  line-height: 1.15;
+}
+.layer-terms th.num .layer-th-label {
+  align-items: flex-end;
+  text-align: right;
+}
+.layer-terms .layer-th-line {
+  display: block;
 }
 .layer-terms .col-move-controls {
   position: absolute;
@@ -693,9 +708,9 @@ select { min-width: 0; text-overflow: ellipsis; }
    terms line cannot push Limit, premium, and line inputs sideways.
    A resized table uses fixed columns, so the name still follows that width. */
 .layer-terms:not(.has-custom-widths) .layer-name-cell {
-  width: 9rem;
-  min-width: 9rem;
-  max-width: 9rem;
+  width: 8rem;
+  min-width: 8rem;
+  max-width: 8rem;
 }
 .layer-terms .layer-name-input {
   text-overflow: ellipsis;
@@ -703,12 +718,17 @@ select { min-width: 0; text-overflow: ellipsis; }
   white-space: nowrap;
 }
 .layer-terms .cell-input, .layer-terms select.cell-input {
-  width: 4rem !important;
+  width: 3.3rem !important;
   max-width: 100%;
   min-width: 0;
   height: 22px;
   padding: 0 3px;
   font-size: 11px;
+}
+.layer-terms .cell-input.mono {
+  width: 2.6rem !important;
+  min-width: 2.6rem;
+  max-width: 2.6rem;
 }
 .layer-terms input[type='number'] {
   -moz-appearance: textfield;
@@ -719,7 +739,7 @@ select { min-width: 0; text-overflow: ellipsis; }
   -webkit-appearance: none;
   margin: 0;
 }
-.layer-terms select.cell-input { width: 4.4rem !important; }
+.layer-terms select.cell-input { width: 3.4rem !important; }
 .layer-terms .layer-name-input {
   width: 100% !important;
   max-width: 100%;
@@ -728,14 +748,14 @@ select { min-width: 0; text-overflow: ellipsis; }
 .layer-cluster {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   min-width: max-content;
 }
 .layer-cluster > .cell-input {
   flex: 0 0 auto;
-  width: 3.6rem !important;
-  min-width: 3.6rem;
-  max-width: 3.6rem;
+  width: 3.3rem !important;
+  min-width: 3.3rem;
+  max-width: 3.3rem;
 }
 .layer-cluster > span:not(.sep) {
   flex: 0 0 auto;
@@ -790,6 +810,13 @@ select { min-width: 0; text-overflow: ellipsis; }
   color: var(--text-muted);
 }
 .layer-detail-grid b { font-size: 12px; color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.layer-roll-note {
+  margin: 8px 0 0;
+  max-width: 78ch;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
 
 .dense-table { table-layout: fixed; width: 100%; min-width: 0; }
 .table-wrap:has(> .dense-table) { overflow-x: hidden; }
@@ -1266,50 +1293,101 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
   line-height: 1.45;
   color: var(--text);
 }
+.optimizer-titlebar {
+  justify-content: flex-start;
+  width: 100%;
+  align-items: center;
+}
+.optimizer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.optimizer-flow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.method-side {
+  margin-left: auto;
+  flex: 0 0 auto;
+  height: 34px;
+  padding: 0 12px 0 14px;
+  border: 0;
+  border-left: 1px solid var(--border-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--accent-soft);
+  font: inherit;
+  font-weight: 600;
+  font-size: var(--text-ui);
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+}
+.method-side:hover { color: var(--text-strong); }
+.method-side.active {
+  color: var(--text-strong);
+  background: var(--accent-bg);
+}
 .method-note {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  max-width: 100%;
+  gap: 28px;
+  max-width: 68ch;
 }
 .method-note h2,
 .method-note h3 {
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-weight: 650;
+  letter-spacing: -0.03em;
   color: var(--text-strong);
-  margin: 0 0 8px;
+  margin: 0 0 10px;
 }
 .method-note h2 { font-size: var(--fs-heading); }
 .method-note h3 {
-  font-size: var(--text-body);
-  margin-top: 12px;
+  font-size: var(--fs-body);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 16px 0 8px;
 }
 .method-note p,
-.method-note li {
-  font-size: var(--text-body);
+.method-note li,
+.method-note figcaption {
+  font-size: var(--fs-body);
   line-height: 1.55;
   color: var(--text);
-  max-width: 72ch;
+  max-width: 65ch;
 }
-.method-note p { margin: 0 0 8px; }
+.method-note p { margin: 0 0 10px; }
 .method-note p:last-child,
 .method-note ul:last-child,
 .method-note ol:last-child { margin-bottom: 0; }
 .method-note ul,
 .method-note ol {
-  margin: 0 0 8px;
+  margin: 0 0 10px;
   padding-left: 1.25em;
 }
-.method-note li { margin-bottom: 6px; }
+.method-note li { margin-bottom: 8px; }
 .method-note li:last-child { margin-bottom: 0; }
-.method-note .table-wrap { margin: 4px 0 12px; overflow-x: visible; }
-.method-note .method-table { table-layout: fixed; width: 100%; white-space: normal; }
-.method-note .method-table th,
-.method-note .method-table td {
-  white-space: normal;
-  overflow-wrap: anywhere;
-  vertical-align: top;
+.method-formula {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-strong);
 }
+.method-figure {
+  margin: 4px 0 12px;
+  max-width: 440px;
+}
+.method-figure svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.method-figure figcaption { margin: 8px 0 0; }
 .baseline-chip {
   display: inline-flex;
   flex-wrap: wrap;

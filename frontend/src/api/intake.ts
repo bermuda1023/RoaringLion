@@ -269,6 +269,13 @@ export const intakeApi = {
   confirmDraft: (draftId: string, body: SubmissionConfirmRequest = {}) =>
     postJson<SubmissionConfirmResponse>(`/api/intake/drafts/${draftId}/confirm`, body),
 
+  updateDraft: (draftId: string, extracted: IntakeExtractedData) =>
+    fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ extracted }),
+    }),
+
   discardDraft: (draftId: string) =>
     postJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/discard`, {}),
 

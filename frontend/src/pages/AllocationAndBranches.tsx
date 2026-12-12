@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { fetchJson, postJson } from '../api/client';
+import { api, fetchJson, postJson } from '../api/client';
 import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
 import { SortableTh } from '../components/SortableTh';
 import { fmtMoneyM, fmtPct } from '../utils/format';
@@ -15,13 +15,20 @@ import {
 export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: number }) {
   const qc = useQueryClient();
   const [allocMethod, setAllocMethod] = useState('TAIL_RELIEF_COTVAR');
+  const [retroRp, setRetroRp] = useState('US-FL-WS');
+  const [retroTriggerBn, setRetroTriggerBn] = useState(40);
   const [retroLimit, setRetroLimit] = useState(25);
   const [branchName, setBranchName] = useState('');
-  const [farmersShare, setFarmersShare] = useState(0.5);
+  const [branchProgId, setBranchProgId] = useState('');
+  const [branchShare, setBranchShare] = useState(0.5);
+  const [stressRp, setStressRp] = useState('US-FL-WS');
   const [targetRoc, setTargetRoc] = useState(0.0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [allocSort, setAllocSort] = useState<TableSort | null>(null);
   const onAllocSort = (column: string) => setAllocSort((current) => toggleSort(current, column));
+  const programmesQ = useQuery({ queryKey: ['programmes'], queryFn: () => api.listProgrammes() });
+  const scenariosQ = useQuery({ queryKey: ['scenarios'], queryFn: () => fetchJson<any[]>('/api/scenarios') });
+  const activeBranchProgId = branchProgId || programmesQ.data?.[0]?.programmeId || 'prog-farmers-us-27';
   const curvesKey = ['retro-market-curves', RETRO_BOOK_ID] as const;
   const curvesQ = useQuery({
     queryKey: curvesKey,
@@ -51,8 +58,8 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
         view: 'ADJUSTED',
         totalCapital,
         allocationMethod: allocMethod,
-        retroIlwRegionPerils: ['US-FL-WS'],
-        retroIlwTriggerBn: 40,
+        retroIlwRegionPerils: [retroRp],
+        retroIlwTriggerBn: retroTriggerBn,
         retroIlwLimitM: retroLimit,
         retroIlwRol: 0.2,
       }),
@@ -67,7 +74,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
     mutationFn: () =>
       postJson<any>('/api/branches', {
         name: branchName,
-        signedLineOverrides: { 'prog-farmers-us-27': farmersShare },
+        signedLineOverrides: { [activeBranchProgId]: branchShare },
       }),
     onSuccess: (br) => {
       qc.invalidateQueries({ queryKey: ['branches'] });
@@ -94,12 +101,13 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
   const reverseMut = useMutation({
     mutationFn: () =>
       postJson<any>('/api/scenarios/reverse-stress', {
-        name: `Reverse Stress ROC <= ${targetRoc}%`,
+        name: `Reverse Stress (${stressRp}) ROC <= ${targetRoc}%`,
         targetRocPct: targetRoc,
         totalCapital,
-        seedRegionPeril: 'US-FL-WS',
+        seedRegionPeril: stressRp,
         baseGroundUpM: 100,
       }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['scenarios'] }),
   });
 
   useEffect(() => {
@@ -144,15 +152,33 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
       <div className="card">
         <div className="card-title">
           <span>Retro Allocation & Fund Waterfall</span>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <select value={allocMethod} onChange={(e) => setAllocMethod(e.target.value)}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <select
+              value={allocMethod}
+              onChange={(e) => setAllocMethod(e.target.value)}
+              title="Method for allocating retro cost & recovery back to individual inwards layers."
+            >
               <option value="TAIL_RELIEF_COTVAR">Tail Relief (Co-TVaR)</option>
               <option value="EXPECTED_RECOVERY">Expected Recovery Share</option>
               <option value="HYBRID_RECOVERY_TAIL">Hybrid (70% Tail / 30% Rec)</option>
             </select>
-            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              Retro ILW Limit ($M)
-              <input type="number" value={retroLimit} onChange={(e) => setRetroLimit(Number(e.target.value))} style={{ width: 65, marginLeft: 4 }} />
+            <select
+              aria-label="Retro ILW region-peril"
+              value={retroRp}
+              onChange={(e) => setRetroRp(e.target.value)}
+              title="Industry-index region-peril for the indicative retro ILW waterfall."
+            >
+              {['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-CA-EQ', 'US-CA-WF', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
+                <option key={rp} value={rp}>{rp}</option>
+              ))}
+            </select>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }} title="Industry loss trigger in $B.">
+              Trigger ($B)
+              <input type="number" value={retroTriggerBn} onChange={(e) => setRetroTriggerBn(Number(e.target.value))} style={{ width: 58, marginLeft: 4 }} />
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }} title="Retro ILW limit in $M.">
+              Limit ($M)
+              <input type="number" value={retroLimit} onChange={(e) => setRetroLimit(Number(e.target.value))} style={{ width: 60, marginLeft: 4 }} />
             </label>
             <button className="btn" onClick={() => allocMut.mutate()}>
               Compute Gross vs Net
@@ -169,29 +195,29 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
         {alloc && (
           <>
             <div className="grid-kpi">
-              <div className="kpi">
+              <div className="kpi" title="Expected Return on Fund Capital before outwards retrocession costs and recoveries.">
                 <div className="kpi-label">Gross Mean ROC</div>
                 <div className="kpi-val">{fmtPct(alloc.waterfall.grossMeanRocPct, 2)}</div>
               </div>
-              <div className="kpi">
+              <div className="kpi" title="Expected Return on Fund Capital after outwards retrocession premiums and recoveries.">
                 <div className="kpi-label">Net Mean ROC</div>
                 <div className="kpi-val">{fmtPct(alloc.waterfall.netMeanRocPct, 2)}</div>
               </div>
-              <div className="kpi">
+              <div className="kpi" title="Effective investor IRR accounting for expected trapped collateral drag.">
                 <div className="kpi-label">Net Effective IRR</div>
                 <div className="kpi-val" style={{ color: 'var(--accent)' }}>{fmtPct(alloc.waterfall.netEffectiveIrrPct, 2)}</div>
               </div>
-              <div className="kpi">
+              <div className="kpi" title="Expected collateral locked beyond expiry due to loss development buffers.">
                 <div className="kpi-label">Exp Trapped Collat</div>
                 <div className="kpi-val">{fmtMoneyM(alloc.waterfall.expectedTrappedCollateral, 2)}</div>
               </div>
-              <div className="kpi">
+              <div className="kpi" title="Portfolio 1-in-250 AEP Tail Value at Risk before and after the retro hedge.">
                 <div className="kpi-label">Gross → Net TVaR 250</div>
                 <div className="kpi-val" style={{ color: 'var(--positive)' }}>
                   {fmtMoneyM(alloc.waterfall.grossTvar250, 1)} → {fmtMoneyM(alloc.waterfall.netTvar250, 1)}
                 </div>
               </div>
-              <div className="kpi">
+              <div className="kpi" title="Numerical conservation check verifying allocated layer retro costs sum exactly to total retro premium.">
                 <div className="kpi-label">Retro Conservation Err</div>
                 <div className="kpi-val">{alloc.retroCostConservationError.toExponential(1)}</div>
               </div>
@@ -258,22 +284,35 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
           <div className="card-title">
             <span>Portfolio Branches & Backtest · 1990–2025</span>
           </div>
-          <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap', alignItems: 'center' }}>
             <input
               value={branchName}
               autoComplete="off"
               placeholder="Branch name"
               onChange={(e) => setBranchName(e.target.value)}
-              style={{ width: 160 }}
+              style={{ width: 150 }}
             />
-            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              Farmers Share (%)
+            <select
+              aria-label="Branch target programme"
+              value={activeBranchProgId}
+              onChange={(e) => setBranchProgId(e.target.value)}
+              style={{ maxWidth: 200 }}
+              title="Select any programme in the book to override its signed line in a what-if branch."
+            >
+              {(programmesQ.data ?? []).map((p) => (
+                <option key={p.programmeId} value={p.programmeId}>
+                  {p.cedentName} — {p.programmeName}
+                </option>
+              ))}
+            </select>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }} title="What-if signed share (%) for the selected programme.">
+              Share (%)
               <input
                 type="number"
                 step="5"
-                value={Number((farmersShare * 100).toFixed(1))}
-                onChange={(e) => setFarmersShare(Number(e.target.value) / 100)}
-                style={{ width: 65, marginLeft: 4 }}
+                value={Number((branchShare * 100).toFixed(1))}
+                onChange={(e) => setBranchShare(Number(e.target.value) / 100)}
+                style={{ width: 62, marginLeft: 4 }}
               />
             </label>
             <button className="btn" disabled={!branchName.trim() || createBranchMut.isPending} onClick={() => createBranchMut.mutate()}>
@@ -301,8 +340,29 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
               | Worst Year: <strong>{btMut.data.worstYearBaseline}</strong> ({btMut.data.worstYearRocPct}%)
             </div>
           )}
-          <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-faint)' }}>
-            Saved branches: {branchesQ.data?.length ?? 0}
+          <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-muted)' }}>
+            Saved branches ({branchesQ.data?.length ?? 0}):{' '}
+            {(branchesQ.data ?? []).length === 0 ? (
+              <span>None yet.</span>
+            ) : (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                {(branchesQ.data ?? []).slice(0, 8).map((br: any) => (
+                  <button
+                    key={br.branchId}
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: 10.5, padding: '2px 8px' }}
+                    title="Click to run Diff & Historical Backtest on this saved branch."
+                    onClick={() => {
+                      diffMut.mutate(br.branchId);
+                      btMut.mutate(br.branchId);
+                    }}
+                  >
+                    {br.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -310,8 +370,18 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
           <div className="card-title">
             <span>Reverse Stress Testing</span>
           </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10 }}>
-            <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
+            <select
+              aria-label="Reverse stress seed region-peril"
+              value={stressRp}
+              onChange={(e) => setStressRp(e.target.value)}
+              title="Region-peril event to scale up until the fund breaches the target ROC."
+            >
+              {['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-CA-EQ', 'US-CA-WF', 'US-MW-CS', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
+                <option key={rp} value={rp}>{rp}</option>
+              ))}
+            </select>
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }} title="Target fund Return on Capital (%) threshold to breach.">
               Target Breach ROC (%)
               <input type="number" step="5" value={targetRoc} onChange={(e) => setTargetRoc(Number(e.target.value))} style={{ width: 70, marginLeft: 4 }} />
             </label>
@@ -320,16 +390,22 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
             </button>
           </div>
           {reverseMut.data && (
-            <div style={{ padding: 10, background: 'var(--surface-sunken)', borderRadius: 6, fontSize: 12 }}>
+            <div style={{ padding: 10, background: 'var(--surface-sunken)', borderRadius: 6, fontSize: 12, marginBottom: 8 }}>
               <div>
                 <span className="badge">{reverseMut.data.scenario.provenanceTag}</span>{' '}
                 <strong>{reverseMut.data.scenario.name}</strong>
               </div>
               <div style={{ marginTop: 6, color: 'var(--accent-soft)' }}>
-                Required FL Ground-Up Loss: <strong>${reverseMut.data.requiredGroundUpM.toFixed(2)}m</strong> (×
+                Required {stressRp} Ground-Up Loss: <strong>${reverseMut.data.requiredGroundUpM.toFixed(2)}m</strong> (×
                 {reverseMut.data.requiredMultiplier}) → Fund Loss ${reverseMut.data.resultingPortfolioLossM.toFixed(2)}m →
                 ROC <strong>{reverseMut.data.resultingRocPct}%</strong>
               </div>
+            </div>
+          )}
+          {(scenariosQ.data?.length ?? 0) > 0 && (
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Saved scenarios ({scenariosQ.data?.length}):{' '}
+              {(scenariosQ.data ?? []).slice(0, 5).map((s: any) => s.name).join(' · ')}
             </div>
           )}
         </div>

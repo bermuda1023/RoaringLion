@@ -12,7 +12,10 @@ export type LayerColumnId =
 
 export interface LayerColumnDef {
   id: LayerColumnId;
+  /** Full heading, also the accessible name for move and resize controls. */
   label: string;
+  /** Stacked heading lines. Defaults to a single line of `label`. */
+  labelLines?: readonly string[];
   title: string;
   defaultWidth: number;
   minWidth: number;
@@ -47,31 +50,35 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   },
   {
     id: 'xs',
-    label: 'Limit xs att',
-    title: 'Limit and attachment, $M at 100%',
+    label: 'Limit xs attachment',
+    labelLines: ['Limit xs', 'attachment'],
+    title: 'Limit and attachment, $ millions at 100%',
     defaultWidth: 156,
     minWidth: 140,
     maxWidth: 240,
   },
   {
     id: 'price',
-    label: 'Prem / ROL',
-    title: 'Deposit premium $M at 100%, and rate on line',
+    label: 'Premium / ROL',
+    labelLines: ['Premium', '/ ROL'],
+    title: 'Deposit premium, $ millions at 100%, and rate on line',
     defaultWidth: 140,
     minWidth: 124,
     maxWidth: 220,
   },
   {
     id: 'lines',
-    label: 'W / S / Br',
-    title: 'Written and signed line, and brokerage, percent',
+    label: 'Written / Signed / Brokerage',
+    labelLines: ['Written / Signed', '/ Brokerage'],
+    title: 'Written line, signed line, and brokerage, percent',
     defaultWidth: 196,
     minWidth: 180,
     maxWidth: 280,
   },
   {
     id: 'rarc',
-    label: 'RARC %',
+    label: 'Rate change',
+    labelLines: ['Rate', 'change'],
     title: 'Risk-adjusted rate change for this layer, percent',
     defaultWidth: 68,
     minWidth: 48,
@@ -80,8 +87,9 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   },
   {
     id: 'lr',
-    label: 'Loss Ratio',
-    title: 'Read-only modelled Loss Ratio from linked Pricing Output: Adjusted EL / (Deposit Premium + Expected RIP)',
+    label: 'Loss ratio',
+    labelLines: ['Loss', 'ratio'],
+    title: 'Modelled loss ratio: adjusted expected loss divided by deposit premium plus expected reinstatement premium',
     defaultWidth: 64,
     minWidth: 52,
     maxWidth: 120,
@@ -89,8 +97,9 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   },
   {
     id: 'el',
-    label: 'EL / Adq',
-    title: 'Linked Pricing Output metrics: Adjusted Expected Loss ($M) and Rate Adequacy %',
+    label: 'EL / adequacy',
+    labelLines: ['EL /', 'adequacy'],
+    title: 'Adjusted expected loss, $ millions, and rate adequacy',
     defaultWidth: 72,
     minWidth: 64,
     maxWidth: 160,
@@ -98,8 +107,9 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   },
   {
     id: 'ours',
-    label: 'Ours',
-    title: 'Our limit, premium and premium net of brokerage',
+    label: 'Our share',
+    labelLines: ['Our', 'share'],
+    title: 'Our limit, our premium, and our premium after brokerage',
     defaultWidth: 64,
     minWidth: 56,
     maxWidth: 140,

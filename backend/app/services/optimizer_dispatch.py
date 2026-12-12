@@ -38,6 +38,7 @@ from app.engine.sim_generator import YeltTable, generate_synthetic_sim_set
 from app.models.domain import ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk
 from app.services.lineage import LineageRegistry
+from app.services.loss_files import bind_sim_loss_files, load_sim_loss_files, reset_sim_loss_files
 from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
 from app.services.sim_sets import build_aligned_industry_catalog
 
@@ -242,6 +243,7 @@ def build_optimizer_payload(
         "yelt": encode_yelt(yelt, is_industry=False),
         "ind_yelt": encode_yelt(ind_yelt, is_industry=True),
         "num_points": num_points,
+        "sim_loss_files": load_sim_loss_files(),
     }
     if unl_snapshot_deals is not None:
         payload["unl_snapshot_deals"] = [p.model_dump(mode="json") for p in unl_snapshot_deals]
@@ -282,6 +284,16 @@ def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     Runs inside the Modal CPU container (and can be called directly in unit tests).
     """
+    catalog = payload.get("sim_loss_files")
+    token = bind_sim_loss_files(catalog) if isinstance(catalog, dict) else None
+    try:
+        return _execute_optimizer_payload_inner(payload)
+    finally:
+        if token is not None:
+            reset_sim_loss_files(token)
+
+
+def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
     operation: OptimizerOperation = payload["operation"]
     req = OptimizerRequest.model_validate(payload["req"])
     programmes = [ProgrammeDeal.model_validate(p) for p in payload["programmes"]]

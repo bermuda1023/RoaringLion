@@ -9,6 +9,7 @@ import {
 import { SortableTh } from '../components/SortableTh';
 import { SubmissionDropZone } from '../components/SubmissionDropZone';
 import { SubmissionReviewCard } from '../components/SubmissionReviewCard';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 const DOOR_BADGE: Record<string, string> = {
@@ -98,6 +99,7 @@ export function SubmissionsInbox({
 
   return (
     <div className="inbox-stack" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <AiAgentBar agentRole="SUBMISSIONS_INTAKE" />
       {actionMsg && (
         <div
           role="status"

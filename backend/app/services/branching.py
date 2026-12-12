@@ -13,7 +13,7 @@ from pydantic import model_validator
 from app.db.database import get_session
 from app.db.models import PortfolioBranchRecord
 from app.engine.sim_generator import YeltTable
-from app.engine.slice_runner import evaluate_portfolio_rollup
+from app.services.calc_dispatch import dispatch_portfolio_rollup
 from app.models.common import CamelModel
 from app.models.domain import ProgrammeDeal
 from app.models.enums import LinkType, ViewOfRisk
@@ -145,7 +145,7 @@ class BranchService:
         total_capital: float,
         lineage: LineageRegistry,
     ) -> BranchDiffResponse:
-        base_res = evaluate_portfolio_rollup(
+        base_res = dispatch_portfolio_rollup(
             portfolio_id=branch.parent_portfolio_id,
             portfolio_name="Bound Baseline",
             programmes=baseline_programmes,
@@ -155,7 +155,7 @@ class BranchService:
             lineage=lineage,
         )
         branch_progs = apply_branch_overrides(baseline_programmes, branch)
-        br_res = evaluate_portfolio_rollup(
+        br_res = dispatch_portfolio_rollup(
             portfolio_id=branch.branch_id,
             portfolio_name=branch.name,
             programmes=branch_progs,

@@ -1,4 +1,4 @@
-"""Modal CPU compute app for offloading heavy RoaringLion optimizer & frontier runs.
+"""Modal CPU compute app for optimizer, frontier, portfolio roll-up, and layer calc jobs.
 
 Deploy once with a Modal account configured:
     modal deploy backend/app/modal_app.py
@@ -6,9 +6,10 @@ Deploy once with a Modal account configured:
 Smoke-test ephemerally during local development:
     modal run backend/app/modal_app.py
 
-This module is intentionally never imported on the FastAPI request path; the API
-dispatches to it lazily via `modal.Function.from_name(...)` only when Modal
-credentials (`MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`) are configured.
+This module is intentionally never imported on the FastAPI request path. The API
+calls the optimizer worker when both Modal token variables are set. Programme
+evaluation, deal analytics, and portfolio roll-ups stay in the API process
+unless ``MODAL_PAGE_CALC`` is also set.
 """
 
 from __future__ import annotations
@@ -46,6 +47,11 @@ MEMORY_MIB = 16384
 # A joint frontier prices every $5m cover and may solve an integer programme at
 # each point. Each solve stops at 120 seconds. The worker allows two hours for the job.
 TIMEOUT_SECONDS = 7200
+# One container stays running so the next solve, roll-up, or layer calc does not
+# wait for a cold start. The scaledown window keeps an idle container up between
+# jobs as well; min_containers is what stops the last container from exiting.
+MIN_CONTAINERS = 1
+SCALEDOWN_WINDOW_SECONDS = 600
 
 # Exact pin, same as backend/pyproject.toml. The worker imports the ORM
 # (optimizer_dispatch -> lineage -> app.db). sqlalchemy.orm.context then
@@ -104,17 +110,31 @@ optimizer_image = (
 )
 
 
-@app.function(
-    image=optimizer_image,
-    cpu=CPU_CORES,
-    memory=MEMORY_MIB,
-    timeout=TIMEOUT_SECONDS,
-)
+def _worker_limits() -> dict[str, Any]:
+    return {
+        "image": optimizer_image,
+        "cpu": CPU_CORES,
+        "memory": MEMORY_MIB,
+        "timeout": TIMEOUT_SECONDS,
+        "min_containers": MIN_CONTAINERS,
+        "scaledown_window": SCALEDOWN_WINDOW_SECONDS,
+    }
+
+
+@app.function(**_worker_limits())
 def run_optimizer_job(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute a serialized optimizer or efficient-frontier job on Modal CPU cores."""
     from app.services.optimizer_dispatch import execute_optimizer_payload
 
     return execute_optimizer_payload(payload)
+
+
+@app.function(**_worker_limits())
+def run_calc_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute a serialized roll-up or programme-layer calculation on Modal CPU cores."""
+    from app.services.calc_dispatch import execute_calc_payload
+
+    return execute_calc_payload(payload)
 
 
 @app.local_entrypoint()

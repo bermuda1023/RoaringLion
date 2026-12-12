@@ -23,6 +23,7 @@ from app.engine.pricing_link import LAYER_NODE_TYPES, extract_rollup_layers, gra
 from app.engine.sim_generator import RP_TO_ID, YeltTable
 from app.engine.slice_runner import (
     _compute_portfolio_ep_splits,
+    _resolve_prog_yelt,
     evaluate_programme_dag,
 )
 from app.models.deal_analytics import (
@@ -159,6 +160,7 @@ class _Bucket:
     hedge_recovery: float = 0.0
     hedge_rip: float = 0.0
     covers: list[tuple[set[str], float, bool]] = field(default_factory=list)
+    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
 
     def profit(self) -> float:
         assumed = self.assumed_premium + self.assumed_rip - self.assumed_el
@@ -170,18 +172,36 @@ def _empty_bucket(n_events: int) -> _Bucket:
     return _Bucket(events=np.zeros(n_events, dtype=np.float64))
 
 
-def _accumulate_entry(bucket: _Bucket, entry, ev_map: dict[str, np.ndarray]) -> None:
+def _accumulate_entry(
+    bucket: _Bucket,
+    entry,
+    ev_map: dict[str, np.ndarray],
+    prog_yelt: YeltTable | None = None,
+    base_yelt: YeltTable | None = None,
+) -> None:
     ev_nid = getattr(entry, "event_node_id", None)
     if ev_nid and ev_nid in ev_map:
         mult = (-1.0 if entry.is_hedge else 1.0) * float(getattr(entry, "event_scale", 1.0))
         ev = ev_map[ev_nid]
-        if len(ev) == len(bucket.events) and abs(mult) > 1e-12:
-            if abs(mult - 1.0) < 1e-12:
-                np.add(bucket.events, ev, out=bucket.events)
-            elif abs(mult + 1.0) < 1e-12:
-                np.subtract(bucket.events, ev, out=bucket.events)
-            else:
-                np.add(bucket.events, ev * mult, out=bucket.events)
+        if abs(mult) > 1e-12:
+            same_stream = (prog_yelt is None or base_yelt is None or prog_yelt is base_yelt) and len(ev) == len(bucket.events)
+            if same_stream:
+                if abs(mult - 1.0) < 1e-12:
+                    np.add(bucket.events, ev, out=bucket.events)
+                elif abs(mult + 1.0) < 1e-12:
+                    np.subtract(bucket.events, ev, out=bucket.events)
+                else:
+                    np.add(bucket.events, ev * mult, out=bucket.events)
+            elif prog_yelt is not None and len(ev) == len(prog_yelt.trial_ids):
+                nz = np.flatnonzero(np.abs(ev) > 1e-12)
+                if nz.size > 0:
+                    bucket.extra_chunks.append(
+                        (
+                            np.ascontiguousarray(ev[nz] * mult, dtype=np.float64),
+                            prog_yelt.trial_ids[nz],
+                            prog_yelt.rp_ids[nz],
+                        )
+                    )
     if entry.is_hedge:
         bucket.hedge_premium += float(entry.premium)
         bucket.hedge_recovery += float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
@@ -219,7 +239,11 @@ def _pack_from_events(
 
 
 def _pack_from_bucket(bucket: _Bucket, yelt: YeltTable) -> EpPack:
-    curve, by_region, by_peril, by_rp = _compute_portfolio_ep_splits(bucket.events, yelt)
+    curve, by_region, by_peril, by_rp = _compute_portfolio_ep_splits(
+        bucket.events,
+        yelt,
+        extra_event_chunks=bucket.extra_chunks or None,
+    )
     return EpPack(
         ep_curve=curve,
         ep_by_region=by_region,
@@ -271,6 +295,7 @@ def _combine(left: _Bucket, right: _Bucket) -> _Bucket:
         hedge_recovery=left.hedge_recovery + right.hedge_recovery,
         hedge_rip=left.hedge_rip + right.hedge_rip,
         covers=[*left.covers, *right.covers],
+        extra_chunks=[*left.extra_chunks, *right.extra_chunks],
     )
 
 
@@ -494,12 +519,17 @@ def _retro_cover(entry, prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal]) 
     el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
     premium = abs(float(entry.premium))
     rate = (premium / el) if el > 1e-9 and premium > 1e-9 else None
-    on_this_programme = any(candidate is node for candidate in prog.graph.nodes)
+    # The layers page is the contract that holds this node. A pricing-output link
+    # prices that node from the programme being walked, which is a different contract.
+    if any(candidate is node for candidate in prog.graph.nodes):
+        owner = prog
+    else:
+        owner = catalog.get(entry.programme_id) or prog
     return _RetroCover(
         layer_id=str(entry.layer_id),
         layer_name=str(entry.layer_name),
-        programme_id=prog.programme_id if on_this_programme else str(entry.programme_id),
-        programme_name=prog.programme_name,
+        programme_id=owner.programme_id,
+        programme_name=owner.programme_name,
         kind=kind,
         params_json=params_json,
         region_ids=_region_ids(prog),
@@ -566,10 +596,13 @@ def build_deal_analytics(
     industry_yelt: YeltTable | None,
     all_programmes: dict[str, ProgrammeDeal],
     portfolio_unl_resolver: Callable | None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> DealAnalyticsResponse:
     """Programme EP, with/without portfolio impact, and the upcoming retro purchase."""
     n_events = len(yelt.losses)
     n_trials = yelt.num_trials
+    subject_yelt = _resolve_prog_yelt(subject, yelt, yelt_by_sim_id)
+    n_subject_events = len(subject_yelt.losses)
     basis, basis_label = participation_basis(_status(subject), subject.estimated_signed_line)
     limitations = [
         "Curves are read from the existing year-event trials. The location table is not loaded.",
@@ -584,7 +617,7 @@ def build_deal_analytics(
     subject_nodes = {node.node_id: node for node in subject.graph.nodes}
 
     _, subject_vecs = _eval_both(
-        subject, yelt, industry_yelt, portfolio_unl_resolver, need_events=True
+        subject, subject_yelt, industry_yelt, portfolio_unl_resolver, need_events=True
     )
     nodes_by_view: dict[str, list[NodeEp]] = {view.value: [] for view in _VIEWS}
     programme_full: dict[str, EpPack] = {}
@@ -602,7 +635,7 @@ def build_deal_analytics(
             if kind is None or node.node_id not in ev_map:
                 continue
             ev = ev_map[node.node_id]
-            if len(ev) != n_events:
+            if len(ev) != n_subject_events:
                 continue
             if kind == "LAYER":
                 placed = _placed_share(node, subject.signed_line)
@@ -624,11 +657,11 @@ def build_deal_analytics(
                 el_line = el_1x * line_share
                 note = "This layer at 100% of its limit, and at the line held on the deal."
                 node_full = _pack_from_events(
-                    ev_full, yelt, premium=prem_used, rip=rip_used, el=el_1x, is_hedge=subject_hedge
+                    ev_full, subject_yelt, premium=prem_used, rip=rip_used, el=el_1x, is_hedge=subject_hedge
                 )
                 node_line = _pack_from_events(
                     ev_line,
-                    yelt,
+                    subject_yelt,
                     premium=prem_used * line_share,
                     rip=rip_used * line_share,
                     el=el_line,
@@ -644,9 +677,9 @@ def build_deal_analytics(
                     if kind == "SOURCE"
                     else "What comes out of this filter. The line multiplies that stream by the deal line."
                 )
-                node_full = _pack_from_events(ev, yelt, premium=0.0, rip=0.0, el=el_stream, is_hedge=False)
+                node_full = _pack_from_events(ev, subject_yelt, premium=0.0, rip=0.0, el=el_stream, is_hedge=False)
                 node_line = _pack_from_events(
-                    ev_line, yelt, premium=0.0, rip=0.0, el=el_stream * line_share, is_hedge=False
+                    ev_line, subject_yelt, premium=0.0, rip=0.0, el=el_stream * line_share, is_hedge=False
                 )
                 del ev_line
             nodes_by_view[key].append(
@@ -661,8 +694,8 @@ def build_deal_analytics(
                 )
             )
 
-        curve_full = np.zeros(n_events, dtype=np.float64)
-        curve_line = np.zeros(n_events, dtype=np.float64)
+        curve_full = np.zeros(n_subject_events, dtype=np.float64)
+        curve_line = np.zeros(n_subject_events, dtype=np.float64)
         prem_full = prem_line = rip_full = rip_line = el_full = el_line = 0.0
         entries = _rollup_for(
             subject,
@@ -673,7 +706,7 @@ def build_deal_analytics(
             exclude_source=None,
         )
         for entry in entries:
-            full_ev = _full_events(entry, ev_map, n_events)
+            full_ev = _full_events(entry, ev_map, n_subject_events)
             if full_ev is None:
                 limitations.append(_zero_share_note(str(entry.layer_name)))
                 continue
@@ -708,15 +741,37 @@ def build_deal_analytics(
                 )
             )
         programme_full[key] = _pack_from_events(
-            curve_full, yelt, premium=prem_full, rip=rip_full, el=el_full, is_hedge=subject_hedge
+            curve_full, subject_yelt, premium=prem_full, rip=rip_full, el=el_full, is_hedge=subject_hedge
         )
         programme_line[key] = _pack_from_events(
-            curve_line, yelt, premium=prem_line, rip=rip_line, el=el_line, is_hedge=subject_hedge
+            curve_line, subject_yelt, premium=prem_line, rip=rip_line, el=el_line, is_hedge=subject_hedge
         )
         full_bucket = _empty_bucket(n_events)
         line_bucket = _empty_bucket(n_events)
-        full_bucket.events = np.negative(curve_full) if subject_hedge else curve_full
-        line_bucket.events = np.negative(curve_line) if subject_hedge else curve_line
+        signed_full = np.negative(curve_full) if subject_hedge else curve_full
+        signed_line = np.negative(curve_line) if subject_hedge else curve_line
+        if subject_yelt is yelt and n_subject_events == n_events:
+            full_bucket.events = signed_full
+            line_bucket.events = signed_line
+        else:
+            nz_f = np.flatnonzero(np.abs(signed_full) > 1e-12)
+            if nz_f.size > 0:
+                full_bucket.extra_chunks.append(
+                    (
+                        np.ascontiguousarray(signed_full[nz_f], dtype=np.float64),
+                        subject_yelt.trial_ids[nz_f],
+                        subject_yelt.rp_ids[nz_f],
+                    )
+                )
+            nz_l = np.flatnonzero(np.abs(signed_line) > 1e-12)
+            if nz_l.size > 0:
+                line_bucket.extra_chunks.append(
+                    (
+                        np.ascontiguousarray(signed_line[nz_l], dtype=np.float64),
+                        subject_yelt.trial_ids[nz_l],
+                        subject_yelt.rp_ids[nz_l],
+                    )
+                )
         if subject_hedge:
             full_bucket.hedge_premium = prem_full
             full_bucket.hedge_recovery = el_full
@@ -758,7 +813,8 @@ def build_deal_analytics(
         bound = status in _BOUND
         if not bound:
             prog = _retarget(prog, lambda node, p=prog: _layer_line_share(node, p))
-        _, vecs = _eval_both(prog, yelt, industry_yelt, portfolio_unl_resolver, need_events=False)
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
+        _, vecs = _eval_both(prog, prog_yelt, industry_yelt, portfolio_unl_resolver, need_events=False)
         open_retro = (
             hedge
             and not bound
@@ -782,7 +838,7 @@ def build_deal_analytics(
                 else ("current_gross" if bound else "planned_gross")
             ]
             for entry in entries:
-                _accumulate_entry(bucket, entry, ev_map)
+                _accumulate_entry(bucket, entry, ev_map, prog_yelt, yelt)
                 if open_retro:
                     cover = _retro_cover(entry, prog, all_programmes)
                     if cover is not None:
@@ -828,8 +884,17 @@ def build_deal_analytics(
             for stream in streams[key]:
                 signed_full = np.negative(stream.full) if subject_hedge else stream.full
                 signed_line = np.negative(stream.line) if subject_hedge else stream.line
-                layer_full = [_added_el(base_events, signed_full, cover, yelt, mean) for cover, mean in zip(covers, means)]
-                layer_line = [_added_el(base_events, signed_line, cover, yelt, mean) for cover, mean in zip(covers, means)]
+                same_len = len(signed_full) == len(base_events)
+                layer_full = (
+                    [_added_el(base_events, signed_full, cover, yelt, mean) for cover, mean in zip(covers, means)]
+                    if same_len
+                    else [0.0 for _ in covers]
+                )
+                layer_line = (
+                    [_added_el(base_events, signed_line, cover, yelt, mean) for cover, mean in zip(covers, means)]
+                    if same_len
+                    else [0.0 for _ in covers]
+                )
                 layer_cost_full = _priced(layer_full, covers)
                 layer_cost_line = _priced(layer_line, covers)
                 layer_rows.append(
@@ -905,6 +970,7 @@ def tail_basis_view(
     shares: dict[tuple[str, str], float],
     include_in_force_hedges: bool,
     view: ViewOfRisk,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> TailBasisView:
     """EP curve of one solved share vector. The solver's matrix is not rebuilt."""
     clones = {pid: prog.model_copy(deep=True) for pid, prog in programmes.items()}
@@ -933,9 +999,10 @@ def tail_basis_view(
     bucket = _empty_bucket(len(yelt.losses))
     for pid in touched:
         prog = clones[pid]
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
         _, vecs = evaluate_programme_dag(
             prog,
-            yelt,
+            prog_yelt,
             LineageRegistry(persist=False),
             views=[view],
             industry_yelt=industry_yelt,
@@ -955,7 +1022,7 @@ def tail_basis_view(
         )
         ev_map = vecs["events"][key]
         for entry in entries:
-            _accumulate_entry(bucket, entry, ev_map)
+            _accumulate_entry(bucket, entry, ev_map, prog_yelt, yelt)
         ev_map.clear()
         del vecs, entries
 

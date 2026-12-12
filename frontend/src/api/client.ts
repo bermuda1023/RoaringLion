@@ -23,6 +23,7 @@ export interface ProgrammeProfile {
   tradingUnit: string;
   planningClass: string;
   newOrRenewal: string;
+  workflowStage?: string;
   isMultiYear: boolean;
   writtenDate?: string | null;
   externalFilePath?: string | null;
@@ -267,6 +268,13 @@ export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> 
 export function postJson<T>(url: string, body?: unknown): Promise<T> {
   return fetchJson<T>(url, {
     method: 'POST',
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+}
+
+export function putJson<T>(url: string, body?: unknown): Promise<T> {
+  return fetchJson<T>(url, {
+    method: 'PUT',
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 }

@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { apiUrl, fetchJson, postJson } from '../api/client';
 import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
-import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ViewOfRisk } from '../types/contracts';
-import { fmtInt, fmtMoneyM, fmtRatioPct } from '../utils/format';
+import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ProgrammeDeal, ViewOfRisk } from '../types/contracts';
+import { fmtInt, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 type Params = Record<string, unknown>;
@@ -154,16 +154,304 @@ export function YeltOutputPanel({
   );
 }
 
+function PricingOutputLinkSelectors({
+  node,
+  contractId,
+  layerNodeId,
+  allProgrammes,
+  onParams,
+  modeledEl,
+  premium100,
+}: {
+  node: GraphNodeSpec;
+  contractId: string;
+  layerNodeId: string;
+  allProgrammes: readonly ProgrammeDeal[];
+  onParams: (params: Params) => void;
+  modeledEl?: number;
+  premium100?: number;
+}) {
+  const qc = useQueryClient();
+  const targetLayersQ = useQuery({
+    queryKey: ['contractLayers', contractId],
+    queryFn: () =>
+      fetchJson<
+        Array<{
+          nodeId: string;
+          layerId?: string;
+          layerCode?: string;
+          label: string;
+        }>
+      >(`/api/contracts/${encodeURIComponent(contractId)}/layers`),
+    enabled: Boolean(contractId),
+    staleTime: 30_000,
+  });
+  const targetLayers = Array.isArray(targetLayersQ.data) ? targetLayersQ.data : [];
+
+  const perilFitsQ = useQuery({
+    queryKey: ['layerPerilFits', contractId],
+    queryFn: async () => {
+      try {
+        const res = await fetchJson<
+          Array<{
+            layerId: string;
+            peril: string;
+            catModelEl100M: number | null;
+            histBurnEl100M: number | null;
+            paretoEl100M: number | null;
+            paretoModel: string | null;
+            catModelWeight: number;
+            histBurnWeight: number;
+            paretoWeight: number;
+          }>
+        >(`/api/programmes/${encodeURIComponent(contractId)}/peril-el-fits`);
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: Boolean(contractId && layerNodeId),
+    staleTime: 30_000,
+  });
+
+  const layerPerilFits = (perilFitsQ.data ?? []).filter((f) => f.layerId === layerNodeId);
+  const [perilWeights, setPerilWeights] = useState<Record<string, { cat: number; burn: number; pareto: number }>>({});
+  const [blendMsg, setBlendMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const next: Record<string, { cat: number; burn: number; pareto: number }> = {};
+    for (const f of layerPerilFits) {
+      next[f.peril] = {
+        cat: Math.round(f.catModelWeight * 100),
+        burn: Math.round(f.histBurnWeight * 100),
+        pareto: Math.round(f.paretoWeight * 100),
+      };
+    }
+    setPerilWeights(next);
+    setBlendMsg(null);
+  }, [contractId, layerNodeId, perilFitsQ.data]);
+
+  const savePerilBlendsMut = useMutation({
+    mutationFn: (weightsMap: Record<string, { cat: number; burn: number; pareto: number }>) => {
+      const payload = layerPerilFits.map((f) => {
+        const w = weightsMap[f.peril] ?? { cat: 100, burn: 0, pareto: 0 };
+        return {
+          ...f,
+          catModelWeight: w.cat / 100,
+          histBurnWeight: w.burn / 100,
+          paretoWeight: w.pareto / 100,
+        };
+      });
+      return fetchJson(`/api/programmes/${encodeURIComponent(contractId)}/peril-el-fits`, {
+        method: 'PUT',
+        body: JSON.stringify({ fits: payload }),
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['layerPerilFits', contractId] });
+      setBlendMsg('Per-peril 100%-basis EL blends saved.');
+    },
+  });
+
+  const totalBlended100 = layerPerilFits.reduce((sum, f) => {
+    const w = perilWeights[f.peril] ?? { cat: 100, burn: 0, pareto: 0 };
+    const ws = Math.max(1, w.cat + w.burn + w.pareto);
+    const el100 =
+      (w.cat * (f.catModelEl100M ?? 0) +
+        w.burn * (f.histBurnEl100M ?? 0) +
+        w.pareto * (f.paretoEl100M ?? 0)) /
+      ws;
+    return sum + el100;
+  }, 0);
+  const blendedLr = premium100 && premium100 > 1e-6 && layerPerilFits.length > 0 ? totalBlended100 / premium100 : null;
+
+  return (
+    <>
+      <label style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+        Linked CMS Programme (any year)
+        <select
+          aria-label="Linked CMS programme"
+          value={contractId}
+          onChange={(e) => {
+            const nextCid = e.target.value;
+            onParams({
+              ...node.params,
+              contractId: nextCid,
+              layerNodeId: '',
+              unlinked: !nextCid,
+            });
+          }}
+          style={{ fontSize: 11 }}
+        >
+          <option value="">— Unlinked —</option>
+          {allProgrammes.map((p) => (
+            <option key={p.programmeId} value={p.programmeId}>
+              {p.cedentName} · {p.programmeName} ({p.status})
+            </option>
+          ))}
+        </select>
+      </label>
+      <label style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+        Linked CMS Layer ID
+        <select
+          aria-label="Linked CMS layer"
+          value={layerNodeId}
+          disabled={!contractId}
+          onChange={(e) => {
+            const nextLid = e.target.value;
+            const chosen = targetLayers.find((l) => (l.layerId || l.nodeId) === nextLid || l.nodeId === nextLid);
+            onParams({
+              ...node.params,
+              layerNodeId: nextLid,
+              linkedLabel: chosen ? `${chosen.layerCode ? `${chosen.layerCode} · ` : ''}${chosen.label}` : '',
+              unlinked: !contractId,
+            });
+          }}
+          style={{ fontSize: 11 }}
+        >
+          <option value="">— Pick layer —</option>
+          {targetLayers.map((l) => {
+            const id = l.nodeId;
+            return (
+              <option key={id} value={id}>
+                {l.layerCode ? `${l.layerCode} · ` : ''}{l.label}
+              </option>
+            );
+          })}
+          {layerNodeId && !targetLayers.some((l) => l.nodeId === layerNodeId) && (
+            <option value={layerNodeId}>{layerNodeId}</option>
+          )}
+        </select>
+      </label>
+
+      {contractId && layerNodeId && (
+        <div
+          data-testid="pricing-output-el-blend"
+          style={{
+            padding: '8px',
+            borderRadius: 6,
+            background: 'var(--surface)',
+            border: '1px solid var(--border-strong)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            fontSize: 11,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ color: 'var(--accent-soft)' }}>Per-Peril EL Blending (100% Basis)</strong>
+            <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Default 100% Cat</span>
+          </div>
+          {layerPerilFits.length === 0 ? (
+            <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+              100% Cat Model ({modeledEl != null ? fmtMoneyM(modeledEl, 2) : '—'}). Fit and save one or more perils in Burn &amp; Claims to blend Cat Model, Burn, and Pareto on a 100% basis.
+            </div>
+          ) : (
+            <>
+              {layerPerilFits.map((f) => {
+                const w = perilWeights[f.peril] ?? { cat: 100, burn: 0, pareto: 0 };
+                const ws = Math.max(1, w.cat + w.burn + w.pareto);
+                const pEl =
+                  (w.cat * (f.catModelEl100M ?? 0) +
+                    w.burn * (f.histBurnEl100M ?? 0) +
+                    w.pareto * (f.paretoEl100M ?? 0)) /
+                  ws;
+                return (
+                  <div
+                    key={f.peril}
+                    style={{
+                      padding: '5px 6px',
+                      borderRadius: 4,
+                      background: 'var(--surface-2)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10 }}>
+                      <strong>{f.peril} ({f.paretoModel || 'Pareto'})</strong>
+                      <span style={{ color: 'var(--accent)', fontWeight: 600 }}>{fmtMoneyM(pEl, 2)}</span>
+                    </div>
+                    <div style={{ fontSize: 9.5, color: 'var(--text-muted)' }}>
+                      100%: Cat {f.catModelEl100M != null ? fmtMoneyM(f.catModelEl100M, 2) : '—'} · Burn {f.histBurnEl100M != null ? fmtMoneyM(f.histBurnEl100M, 2) : '—'} · Fit {f.paretoEl100M != null ? fmtMoneyM(f.paretoEl100M, 2) : '—'}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
+                      {(['cat', 'burn', 'pareto'] as const).map((k) => (
+                        <label key={k} style={{ display: 'flex', flexDirection: 'column', gap: 1, fontSize: 9.5, color: 'var(--text-muted)' }}>
+                          {k === 'cat' ? 'Cat %' : k === 'burn' ? 'Burn %' : 'Pareto %'}
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={w[k]}
+                            onChange={(e) => {
+                              const n = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                              setPerilWeights((prev) => ({ ...prev, [f.peril]: { ...w, [k]: n } }));
+                              setBlendMsg(null);
+                            }}
+                            style={{ width: '100%', textAlign: 'right', fontSize: 10.5 }}
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+              <div style={{ fontSize: 10.5 }}>
+                Total Blended EL (100%): <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(totalBlended100, 2)}</b>
+                {blendedLr != null && <> · LR <b>{fmtRatioPct(blendedLr, 1)}</b></>}
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: 10, padding: '3px 8px' }}
+                  disabled={savePerilBlendsMut.isPending}
+                  onClick={() => savePerilBlendsMut.mutate(perilWeights)}
+                >
+                  {savePerilBlendsMut.isPending ? 'Saving…' : 'Save Peril Blends'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: 10, padding: '3px 8px' }}
+                  disabled={savePerilBlendsMut.isPending}
+                  onClick={() => {
+                    const reset: Record<string, { cat: number; burn: number; pareto: number }> = {};
+                    layerPerilFits.forEach((f) => {
+                      reset[f.peril] = { cat: 100, burn: 0, pareto: 0 };
+                    });
+                    setPerilWeights(reset);
+                    savePerilBlendsMut.mutate(reset);
+                  }}
+                >
+                  100% Cat
+                </button>
+              </div>
+              {blendMsg && <div style={{ fontSize: 10, color: 'var(--positive)' }}>{blendMsg}</div>}
+            </>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function PricingOutputPanel({
   node,
   graph,
   adjusted,
   unadjusted,
+  allProgrammes,
+  onParams,
 }: {
   node: GraphNodeSpec;
   graph: GraphSpec;
   adjusted?: NodeViewMetrics;
   unadjusted?: NodeViewMetrics;
+  allProgrammes?: readonly ProgrammeDeal[];
+  onParams?: (params: Params) => void;
 }) {
   const contractId = typeof node.params.contractId === 'string' ? node.params.contractId : '';
   const layerNodeId = typeof node.params.layerNodeId === 'string' ? node.params.layerNodeId : '';
@@ -172,6 +460,8 @@ export function PricingOutputPanel({
     .map((edge) => graph.nodes.find((item) => item.nodeId === edge.source))
     .find((item): item is GraphNodeSpec => Boolean(item));
   const isHedge = Boolean(adjusted?.pricing?.isHedge ?? unadjusted?.pricing?.isHedge);
+  const pricing = adjusted?.pricing ?? unadjusted?.pricing;
+
   const fact = (metrics: NodeViewMetrics | undefined, label: string) => (
     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
       {label}
@@ -184,27 +474,58 @@ export function PricingOutputPanel({
   );
   return (
     <div data-testid="pricing-output-panel" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <span className={`badge ${isHedge ? 'badge-hedge' : 'badge-long'}`}>
           {isHedge ? 'Hedge (Ceded)' : 'Long (Assumed)'}
+        </span>
+        <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+          Commercial terms &amp; contract link
         </span>
       </div>
       <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
         Identity
         <div className="mono" style={{ color: 'var(--text)' }}>{node.nodeId}</div>
       </div>
-      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-        CMS contract
-        <div className="mono" style={{ color: 'var(--text)' }}>{contractId || 'Not linked'}</div>
-      </div>
-      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-        CMS layer
-        <div className="mono" style={{ color: 'var(--text)' }}>{layerNodeId || 'Not linked'}</div>
-      </div>
+
+      {onParams && allProgrammes && allProgrammes.length > 0 ? (
+        <PricingOutputLinkSelectors
+          node={node}
+          contractId={contractId}
+          layerNodeId={layerNodeId}
+          allProgrammes={allProgrammes}
+          onParams={onParams}
+          modeledEl={adjusted?.el ?? unadjusted?.el}
+          premium100={pricing?.premium}
+        />
+      ) : (
+        <>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            CMS contract
+            <div className="mono" style={{ color: 'var(--text)' }}>{contractId || 'Not linked'}</div>
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            CMS layer
+            <div className="mono" style={{ color: 'var(--text)' }}>{layerNodeId || 'Not linked'}</div>
+          </div>
+        </>
+      )}
+
       <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
         Attached graph layer
         <div style={{ color: 'var(--text)' }}>{feeder ? feeder.label : 'Not connected'}</div>
       </div>
+
+      {pricing && (
+        <div className="econ-grid" style={{ marginTop: 2 }}>
+          <Kv k="100% Prem" v={fmtMoneyM(pricing.premium, 2)} />
+          <Kv k="Written" v={fmtPct((pricing.writtenLine ?? 0) * 100, 1)} />
+          <Kv k="Signed" v={fmtPct((pricing.signedLine ?? 0) * 100, 1)} />
+          <Kv k="Brokerage" v={fmtPct((pricing.brokeragePct ?? 0) * 100, 1)} />
+          <Kv k="Our Prem" v={fmtMoneyM(pricing.ourPremium, 2)} />
+          <Kv k="Exp Profit" v={fmtMoneyM(pricing.expectedProfit, 2)} tone={pricing.expectedProfit >= 0 ? 'pos' : 'neg'} />
+        </div>
+      )}
+
       {fact(adjusted, 'Adjusted')}
       {fact(unadjusted, 'Unadjusted')}
     </div>
