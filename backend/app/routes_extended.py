@@ -1754,7 +1754,9 @@ def create_extended_router(
     def put_uw_memo(programme_id: str, payload: UwMemoSaveRequest) -> UwMemoResponse:
         if not contract_store.get_contract(programme_id):
             raise HTTPException(status_code=404, detail="Contract not found")
-        return save_uw_memo(programme_id, payload.sections, provider="MANUAL", updated_by=payload.updated_by)
+        res = save_uw_memo(programme_id, payload.sections, provider="MANUAL", updated_by=payload.updated_by)
+        contract_store.advance_workflow_stage(programme_id, "NOTES_DONE")
+        return res
 
     @router.post("/api/programmes/{programme_id}/uw-memo/draft-ai", response_model=UwMemoResponse)
     def post_draft_ai_uw_memo(programme_id: str) -> UwMemoResponse:
@@ -2102,7 +2104,7 @@ def create_extended_router(
         c = contract_store.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Contract not found")
-        return execute_programme_recipe(
+        out_recipe = execute_programme_recipe(
             c,
             req or ExecuteRecipeRequest(),
             contract_store=contract_store,
@@ -2111,6 +2113,8 @@ def create_extended_router(
             base_sim_id=base_sim_id,
             on_contracts_changed=on_contracts_changed,
         )
+        contract_store.advance_workflow_stage(programme_id, "MODELING_BACK")
+        return out_recipe
 
     @router.post("/api/programmes/{programme_id}/model-recipe/lock", response_model=ProgrammeModelRecipeOut)
     def post_lock_programme_model_recipe(programme_id: str) -> ProgrammeModelRecipeOut:

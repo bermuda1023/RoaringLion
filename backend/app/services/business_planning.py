@@ -498,7 +498,12 @@ def _project_existing_deal(
             else proj_deal_signed
         )
         proj_lim_1x = sum(lr.projected_limit_1x_m for lr in active_layers)
-        proj_prem_1x = sum(lr.projected_deposit_1x_m for lr in active_layers)
+        proj_prem_1x = sum(
+            (lr.projected_our_premium_m / lr.projected_share)
+            if lr.projected_share > 1e-6
+            else (lr.projected_limit_1x_m * lr.projected_rol_pct / 100.0)
+            for lr in active_layers
+        )
         projected.signed_line = round(avg_share, 6)
         # Keep ProgrammeDeal.limit & deposit_premium on 100% treaty basis (collateral_required stays signed share)
         projected.limit = round(proj_lim_1x if active_layers else proj_our_limit, 6)

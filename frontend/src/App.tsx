@@ -403,7 +403,7 @@ export function App() {
                   className={`nav-item ${tab === item.key ? 'active' : ''}`}
                   onClick={() => setTab(item.key)}
                   aria-current={tab === item.key ? 'page' : undefined}
-                  title={navCollapsed ? item.label : undefined}
+                  title={`${item.label} — ${PAGE_INFO[item.key].subtitle}`}
                 >
                   <NavIcon name={item.icon} />
                   <span className="nav-label">{item.label}</span>

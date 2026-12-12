@@ -61,6 +61,7 @@ class ProgrammeProfile(CamelModel):
     trading_unit: str = "N.A. Property"
     planning_class: str = "Property CAT"
     new_or_renewal: str = "RENEWAL"  # NEW | RENEWAL
+    workflow_stage: str = ""  # SUBMISSION_IN | EXPOSURE_QC | MODELING_SENT | MODELING_BACK | BURN_PARETO_READY | PRICING_COMPLETE | NOTES_DONE | WAITING_FOR_FOT | FOT_RECEIVED | READY_TO_BIND | BOUND_BOOKED
     is_multi_year: bool = False
     written_date: str | None = None
     external_file_path: str | None = None
@@ -370,6 +371,7 @@ class ContractUpdate(CamelModel):
     watched_folder: str | None = None
     prior_contract_id: str | None = None
     chain_id: str | None = None
+    workflow_stage: str | None = None
     profile: ProgrammeProfile | None = None
 
     @field_validator("inception_date")

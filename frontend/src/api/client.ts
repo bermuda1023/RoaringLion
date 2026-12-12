@@ -23,6 +23,7 @@ export interface ProgrammeProfile {
   tradingUnit: string;
   planningClass: string;
   newOrRenewal: string;
+  workflowStage?: string;
   isMultiYear: boolean;
   writtenDate?: string | null;
   externalFilePath?: string | null;

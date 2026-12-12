@@ -1,0 +1,33 @@
+api:
+  image: ghcr.io/bermuda1023/roaringlion-api:latest
+  replicas: 2
+  port: 8000
+  rayonThreads: "4"
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+
+web:
+  image: ghcr.io/bermuda1023/roaringlion-web:latest
+  replicas: 2
+  port: 80
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+secrets:
+  existingSecretName: "roaringlion-secrets"
+
+ingress:
+  enabled: true
+  className: "nginx"
+  host: "roaringlion.example.com"
+  tlsSecretName: "roaringlion-tls"

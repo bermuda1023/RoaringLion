@@ -55,6 +55,34 @@ const contractTypeLabel = (c: { structure?: string; instrument?: string; isHedge
   return 'UNL';
 };
 
+export const WORKFLOW_STAGES: Array<{ value: string; label: string; tip: string }> = [
+  { value: 'SUBMISSION_IN', label: 'Submission In', tip: 'Broker pack / slip received and logged.' },
+  { value: 'EXPOSURE_QC', label: 'Exposure QC', tip: 'Scrubbing SOV, loss runs, and EDM/CEDE portfolios.' },
+  { value: 'MODELING_SENT', label: 'Sent to Modeling', tip: 'Queued with cat modeling team / RMS or AIR job running.' },
+  { value: 'MODELING_BACK', label: 'Modeling Back', tip: 'Cat model YELT & EP results returned and loaded.' },
+  { value: 'BURN_PARETO_READY', label: 'Burn / Pareto Ready', tip: 'Historical burn trended and Pareto/GPD tail curves fitted.' },
+  { value: 'PRICING_COMPLETE', label: 'Pricing Complete', tip: 'DAG layers, technical pricing, and curve skews finalized.' },
+  { value: 'NOTES_DONE', label: 'UW Notes Done', tip: '6-section Underwriting Committee memo completed.' },
+  { value: 'WAITING_FOR_FOT', label: 'Waiting for FOT', tip: 'Indicative quote out; Firm Order Terms / final pricing not in yet.' },
+  { value: 'FOT_RECEIVED', label: 'FOT Received', tip: 'Firm Order Terms received; awaiting line sign-off.' },
+  { value: 'READY_TO_BIND', label: 'Ready to Bind', tip: 'Authorised line placed; awaiting final signed line & lock.' },
+  { value: 'BOUND_BOOKED', label: 'Bound & Booked', tip: 'Bound live in book with locked EDM/CEDE modeling snapshot.' },
+];
+
+const WORKFLOW_STAGE_LABELS: Record<string, string> = Object.fromEntries(
+  WORKFLOW_STAGES.map((s) => [s.value, s.label]),
+);
+
+function effectiveWorkflowStage(c: ContractFull): string {
+  const saved = (c.profile?.workflowStage || '').trim().toUpperCase();
+  if (saved && saved in WORKFLOW_STAGE_LABELS) return saved;
+  const st = String(c.status || '').toUpperCase();
+  if (st === 'BOUND' || st === 'BOUND_FOR_OPS') return 'BOUND_BOOKED';
+  if (st === 'FIRM_ORDER') return 'FOT_RECEIVED';
+  if (st === 'QUOTED') return 'WAITING_FOR_FOT';
+  return 'SUBMISSION_IN';
+}
+
 // Numeric filters are entered in the units shown: percentages as 0–100, money in $M.
 const LEDGER_COLUMNS: LedgerColumn[] = [
   { key: 'code', label: 'Code', title: 'Unique code', kind: 'text', get: (c) => c.profile?.uniqueCode || c.programmeId },
@@ -71,7 +99,8 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
     get: (c) => `${c.inceptionDate ?? ''} ${c.expiryDate ?? ''}`.trim(),
   },
   { key: 'uw', label: 'UW', title: 'Underwriter and office', kind: 'text', get: (c) => `${c.underwriter} (${c.office})` },
-  { key: 'status', label: 'Status', kind: 'select', get: (c) => String(c.status) },
+  { key: 'status', label: 'Status', title: 'Commercial contract status (drives portfolio rollups & capital)', kind: 'select', get: (c) => String(c.status) },
+  { key: 'stage', label: 'Stage', title: 'Operational underwriting workflow stage (e.g. Sent to Modeling, Modeling Back, Waiting for FOT)', kind: 'select', get: (c) => WORKFLOW_STAGE_LABELS[effectiveWorkflowStage(c)] ?? effectiveWorkflowStage(c) },
   { key: 'written', label: 'Written', title: 'Written line, percent', kind: 'num', get: (c) => c.writtenLine * 100 },
   {
     key: 'estimated',
@@ -371,6 +400,7 @@ export function ContractManager({
 
   const selectOptionsByCol: Record<string, string[]> = {
     status: Array.from(new Set((contractsQ.data ?? []).map((c) => String(c.status)))).sort(),
+    stage: WORKFLOW_STAGES.map((s) => s.label),
     dir: ['Long', 'Hedge'],
     type: ['UNL', 'ILW', 'Retro UNL'],
   };
@@ -577,6 +607,15 @@ export function ContractManager({
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
+      qc.invalidateQueries({ queryKey: ['contractDossier'] });
+    },
+  });
+
+  const stageMut = useMutation({
+    mutationFn: ({ id, workflowStage }: { id: string; workflowStage: string }) =>
+      api.updateContract(id, { workflowStage }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['contractDossier'] });
     },
   });
@@ -1014,12 +1053,68 @@ export function ContractManager({
           </div>
         )}
 
+        {/* Operational Workflow Stage Queue Filter Strip */}
+        {(contractsQ.data?.length ?? 0) > 0 && (() => {
+          const counts: Record<string, number> = {};
+          for (const item of contractsQ.data ?? []) {
+            const st = effectiveWorkflowStage(item);
+            counts[st] = (counts[st] ?? 0) + 1;
+          }
+          const activeStageFilter = colFilters.stage ?? '';
+          return (
+            <div
+              data-testid="workflow-stage-filter-bar"
+              style={{
+                display: 'flex',
+                gap: 6,
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                marginBottom: 10,
+                padding: '6px 8px',
+                borderRadius: 6,
+                background: 'var(--surface-2)',
+              }}
+            >
+              <span
+                style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginRight: 2 }}
+                title="Filter deals by operational desk workflow stage (separate from commercial Status)."
+              >
+                Workflow Queue:
+              </span>
+              <button
+                type="button"
+                className={!activeStageFilter ? 'btn' : 'btn btn-ghost'}
+                style={{ fontSize: 10.5, padding: '2px 8px' }}
+                onClick={() => setColFilters((f) => ({ ...f, stage: '' }))}
+              >
+                All ({contractsQ.data?.length ?? 0})
+              </button>
+              {WORKFLOW_STAGES.filter((s) => (counts[s.value] ?? 0) > 0).map((s) => {
+                const isOn = activeStageFilter === s.label;
+                return (
+                  <button
+                    key={s.value}
+                    type="button"
+                    className={isOn ? 'btn' : 'btn btn-ghost'}
+                    style={{ fontSize: 10.5, padding: '2px 8px' }}
+                    title={s.tip}
+                    onClick={() => setColFilters((f) => ({ ...f, stage: isOn ? '' : s.label }))}
+                  >
+                    {s.label} ({counts[s.value]})
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
+
         <div className="table-wrap">
           <table className="ledger-table dense-table" data-testid="deal-list">
             <colgroup>
               <col className="fit" />
               <col className="grow" />
               <col className="grow" />
+              <col className="fit" />
               <col className="fit" />
               <col className="fit" />
               <col className="fit" />
@@ -1143,6 +1238,27 @@ export function ContractManager({
                     </td>
                     <td>
                       <span className={`badge status-${String(c.status).toLowerCase()}`}>{c.status}</span>
+                    </td>
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <select
+                        aria-label={`Workflow stage for ${c.programmeName}`}
+                        value={effectiveWorkflowStage(c)}
+                        disabled={stageMut.isPending}
+                        title={
+                          WORKFLOW_STAGES.find((s) => s.value === effectiveWorkflowStage(c))?.tip ??
+                          'Operational underwriting workflow stage'
+                        }
+                        onChange={(e) =>
+                          stageMut.mutate({ id: c.programmeId, workflowStage: e.target.value })
+                        }
+                        style={{ fontSize: 10.5, padding: '2px 4px', maxWidth: 132 }}
+                      >
+                        {WORKFLOW_STAGES.map((st) => (
+                          <option key={st.value} value={st.value}>
+                            {st.label}
+                          </option>
+                        ))}
+                      </select>
                     </td>
                     <td className="num">{fmtRatioPct(c.writtenLine, 1)}</td>
                     <td className="num" onClick={(e) => e.stopPropagation()}>
@@ -1425,7 +1541,7 @@ export function ContractManager({
                 Our GWP: {fmtMoneyM(d.contract.depositPremium * (d.contract.signedLine || d.contract.writtenLine || 0), 2)}
               </div>
             </div>
-            <div className="kpi">
+            <div className="kpi" title="Rate on Line (Deposit Premium / Limit) alongside Adjusted Expected Loss Ratio (EL / Premium).">
               <div className="kpi-label">ROL / Loss Ratio</div>
               <div className="kpi-val">
                 {fmtRatioPct(d.contract.rol, 1)}
@@ -1433,19 +1549,19 @@ export function ContractManager({
                 {programmeLossRatio != null ? fmtRatioPct(programmeLossRatio, 1) : '—'}
               </div>
             </div>
-            <div className="kpi">
+            <div className="kpi" title="Risk-Adjusted Rate Change vs. prior underwriting year, accounting for exposure growth, inflation, and layer structure changes.">
               <div className="kpi-label">Risk-Adj Rate Change (RARC)</div>
               <div className="kpi-val" style={{ color: programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
                 {fmtPct(programmeRarc, 2, { signed: true })}
               </div>
             </div>
-            <div className="kpi">
+            <div className="kpi" title="Adjusted View Expected Annual Loss (AAL) on our signed/placed share across all priced layers.">
               <div className="kpi-label">Modelled EL (Adj)</div>
               <div className="kpi-val" style={{ color: 'var(--accent)' }}>
                 {fmtMoneyM(totalAdjEl, 2)}
               </div>
             </div>
-            <div className="kpi">
+            <div className="kpi" title="Our final Signed Line (%) vs. initial Written / Authorised Line (%) on this treaty.">
               <div className="kpi-label">Signed / Written</div>
               <div className="kpi-val">
                 {fmtRatioPct(d.contract.signedLine, 1)} / {fmtRatioPct(d.contract.writtenLine, 1)}

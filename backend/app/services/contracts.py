@@ -2425,6 +2425,7 @@ class ContractStore:
             else:
                 data.pop("is_hedge", None)
 
+            explicit_stage = data.pop("workflow_stage", None)
             for k, v in data.items():
                 if k == "custom_tags":
                     rec.custom_tags_json = json.dumps(v)
@@ -2477,6 +2478,23 @@ class ContractStore:
                 all_contracts_for_bind = [_record_to_full(r) for r in db.query(ContractRecord).all()]
                 current_graph = GraphSpec(**json.loads(rec.graph_json))
                 validate_layers_have_pricing_outputs_for_bind(rec.programme_id, current_graph, all_contracts_for_bind)
+
+            # Persist explicit workflow_stage or auto-advance on commercial status transition
+            if explicit_stage is not None or "status" in data:
+                try:
+                    prof_obj = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
+                except Exception:
+                    prof_obj = ProgrammeProfile()
+                if explicit_stage is not None:
+                    prof_obj.workflow_stage = str(explicit_stage).strip().upper()
+                elif not prof_obj.workflow_stage or prof_obj.workflow_stage != "BOUND_BOOKED":
+                    if rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value):
+                        prof_obj.workflow_stage = "BOUND_BOOKED"
+                    elif rec.status == ProgrammeStatus.FIRM_ORDER.value:
+                        prof_obj.workflow_stage = "FOT_RECEIVED"
+                    elif rec.status == ProgrammeStatus.QUOTED.value and not prof_obj.workflow_stage:
+                        prof_obj.workflow_stage = "WAITING_FOR_FOT"
+                rec.profile_json = prof_obj.model_dump_json()
 
             cur_dir = ContractDirection(rec.direction)
             cur_struct = StructureType(rec.structure)
@@ -2589,6 +2607,39 @@ class ContractStore:
                 raise ValueError(f"Programme unique code for '{rec.programme_id}' is already in use") from exc
             db.refresh(rec)
             return _record_to_full(rec)
+
+    def advance_workflow_stage(self, programme_id: str, target_stage: str, *, only_if_earlier: bool = True) -> None:
+        """Advance a deal's operational workflow stage without bumping version/content_hash."""
+        order = {
+            "SUBMISSION_IN": 0,
+            "EXPOSURE_QC": 1,
+            "MODELING_SENT": 2,
+            "MODELING_BACK": 3,
+            "BURN_PARETO_READY": 4,
+            "PRICING_COMPLETE": 5,
+            "NOTES_DONE": 6,
+            "WAITING_FOR_FOT": 7,
+            "FOT_RECEIVED": 8,
+            "READY_TO_BIND": 9,
+            "BOUND_BOOKED": 10,
+        }
+        tgt = (target_stage or "").strip().upper()
+        if tgt not in order:
+            return
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            if not rec:
+                return
+            try:
+                prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
+            except Exception:
+                prof = ProgrammeProfile()
+            cur_idx = order.get((prof.workflow_stage or "").upper(), -1)
+            if only_if_earlier and cur_idx >= order[tgt]:
+                return
+            prof.workflow_stage = tgt
+            rec.profile_json = prof.model_dump_json()
+            db.commit()
 
     def uplift_source_pairs(self, programme_id: str) -> set[str]:
         """Region-peril keys an UpliftRule may target on this programme's loss source(s)."""
