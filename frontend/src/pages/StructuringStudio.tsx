@@ -30,6 +30,7 @@ import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } fr
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
+import '../styles/workbench-scope.css';
 import { attachedPricingOutputs, CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
 import {
   isAutoLabel,
@@ -64,19 +65,20 @@ function evaluatesLikeSaved(draft: GraphSpec, saved: GraphSpec, nodeId: string, 
 
 function nodeStyle(nodeType: string, selected: boolean): React.CSSProperties {
   const accent = nodeAccent(nodeType);
-  const edgeColor = selected ? 'var(--accent)' : 'var(--border-strong)';
+  const edgeColor = selected ? 'var(--wb-navy, #0c2340)' : 'var(--border)';
   return {
     borderRadius: 8,
     padding: '8px 12px',
     fontSize: 11,
     fontWeight: 500,
+    fontFamily: "var(--font, 'IBM Plex Sans', system-ui, sans-serif)",
     color: 'var(--text)',
-    background: 'var(--surface-2)',
+    background: 'var(--surface)',
     borderTop: `1px solid ${edgeColor}`,
     borderRight: `1px solid ${edgeColor}`,
     borderBottom: `1px solid ${edgeColor}`,
     borderLeft: `3px solid ${accent}`,
-    boxShadow: selected ? '0 0 0 3px rgba(232, 168, 74, 0.22)' : '0 8px 18px rgba(0, 0, 0, 0.32)',
+    boxShadow: selected ? '0 0 0 2px var(--wb-navy, #0c2340)' : 'none',
     minWidth: 185,
     textAlign: 'left',
   };
@@ -526,7 +528,7 @@ export function StructuringStudio({
   }), nodeScope);
 
   return (
-    <>
+    <div className="wb-scope studio-work" data-testid="structuring-studio">
       <AiAgentBar agentRole="STRUCTURING_COPILOT" programmeId={selectedProg.programmeId} />
       <div className="card">
         <div className="card-title">
@@ -625,7 +627,7 @@ export function StructuringStudio({
 
         <div className={`studio-layout${selectedNode || selectedEdge ? ' has-inspector' : ''}`}>
           {(selectedNode || selectedEdge) && (
-          <div className="studio-panel panel" data-testid="node-inspector" style={{ padding: 10 }}>
+          <div className="studio-panel panel" data-testid="node-inspector">
             <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8, color: 'var(--text-muted)' }}>
               Properties
             </div>
@@ -1026,7 +1028,7 @@ export function StructuringStudio({
                           Connect a loss source that has loss files. This filter only offers the regions and perils on those files.
                         </div>
                       )}
-                      <div style={{ fontSize: 10, color: 'var(--teal)', background: 'var(--surface)', border: '1px solid var(--border-strong)', borderRadius: 4, padding: '5px 7px' }}>
+                      <div style={{ fontSize: 10, color: 'var(--text-muted)', background: 'transparent', border: '1px solid var(--border)', borderRadius: 4, padding: '5px 7px' }}>
                         {matchNone
                           ? 'Filter: matches nothing'
                           : selZones.length === 0 && selPerils.length === 0 && selRps.length === 0
@@ -1261,8 +1263,8 @@ export function StructuringStudio({
           </div>
 
           {/* Right Rail: CMS Suggestions & Blank-Canvas Node Palette */}
-          <div className="panel studio-palette" style={{ padding: 10 }}>
-            <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8, color: 'var(--teal)' }}>
+          <div className="panel studio-palette">
+            <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8, color: 'var(--text-muted)' }}>
               Suggested from CMS
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 }}>
@@ -1388,6 +1390,6 @@ export function StructuringStudio({
       </div>
       <StudioPerilBlendPanel programme={selectedProg} draftGraph={draftGraph} adjById={adjById} />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
-    </>
+    </div>
   );
 }

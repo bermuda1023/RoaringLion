@@ -1533,3 +1533,81 @@ describe('Exposure Eclipse county hurricane impact + sidebar swap', () => {
     expect(screen.getByTestId('ee-geo-mix-stories').textContent).toContain('$245m');
   });
 });
+
+describe('Exposure workbench rollout', () => {
+  it('keeps the map in the center, paints actions navy, and does not request a location table', async () => {
+    const urls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      urls.push(url);
+      if (url.includes('/api/exposure/presets')) {
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/exposure/programmes/prog-fl')) {
+        return new Response(
+          JSON.stringify({
+            programmeId: 'prog-fl',
+            exposureEclipseProgrammeId: 'ee-prog-fl',
+            cedentId: 'ced-fl',
+            cedentName: 'Florida Mutual',
+            programmeName: 'FL Wind XL',
+            treatyYear: 2027,
+            office: 'BDA',
+            status: 'BOUND',
+            structure: 'OCC_XL',
+            currency: 'USD',
+            serverName: 'BERMUDA-SQL01',
+            edmDatabaseName: 'EDM_FL_2027',
+            ertStatus: 'ERT_READY',
+            totalTivM: 10000,
+            priorTivM: null,
+            yoyTivChangePct: null,
+            locationCount: 25000,
+            limitM: 50,
+            attachmentM: 80,
+            signedLine: 1,
+            regionPerils: ['US-FL-WS'],
+            perils: ['WS'],
+            granularTivM: { 'US-FL-WS': 10000 },
+            segmentTivM: {},
+            linkedEdmDatabaseName: null,
+            linkedViaCatModelJob: null,
+            geographies: [],
+            constructionMix: {},
+            distanceToCoastMix: {},
+            layers: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench
+          programmes={[{ programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' }] as never}
+          selectedProgId="prog-fl"
+          onSelectProgramme={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const workspace = await screen.findByTestId('exposure-eclipse-workspace');
+    expect(workspace.className).toContain('wb-scope');
+    expect(workspace.className).toContain('ee-workspace');
+
+    const map = document.querySelector('.ee-map-stage');
+    expect(map).toBeTruthy();
+    expect(map?.closest('.ee-center')).toBeTruthy();
+
+    const primary = screen.getByRole('button', { name: 'Deal Exposure & Layer Calc' });
+    expect(primary.className).toContain('ee-btn-primary');
+    primary.focus();
+    expect(document.activeElement).toBe(primary);
+
+    await waitFor(() => expect(urls.some((url) => url.includes('/api/exposure/programmes/prog-fl'))).toBe(true));
+    expect(urls.some((url) => /\/locations\b|location-table|location_rows/i.test(url))).toBe(false);
+  });
+});

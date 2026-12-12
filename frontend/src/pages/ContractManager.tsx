@@ -11,6 +11,7 @@ import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { ProgrammeRateChange, type RateChangeComparison } from '../components/ProgrammeRateChange';
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
+import '../styles/kraken-workflows.css';
 import { unlinkedLayersForBind } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -117,6 +118,11 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   { key: 'rol', label: 'ROL', title: 'Rate on line, percent', kind: 'num', get: (c) => c.rol * 100 },
   { key: 'rarc', label: 'RARC', title: 'Risk-adjusted rate change', kind: 'num', get: (c) => c.profile?.rarcTotalPct ?? 0 },
 ];
+
+/** Identifiers stay on so a filtered book can still be named. */
+const LEDGER_PINNED = new Set(['code', 'cedent', 'programme']);
+/** What fits a laptop desk without clipping the direction menu or the underwriter. */
+const LEDGER_DEFAULT = new Set(['code', 'cedent', 'programme', 'dir', 'type', 'status', 'uw', 'limit']);
 
 interface NewDealLayer {
   layerCode: string;
@@ -258,6 +264,7 @@ export function ContractManager({
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
   const [colFilters, setColFilters] = useState<Record<string, string>>({});
+  const [shownCols, setShownCols] = useState<Set<string>>(() => new Set(LEDGER_DEFAULT));
   const [sort, setSort] = useState<TableSort | null>({ column: 'code', dir: 'asc' });
   const onLedgerSort = (column: string) => setSort((current) => toggleSort(current, column));
   const [uySort, setUySort] = useState<TableSort | null>(null);
@@ -397,6 +404,19 @@ export function ContractManager({
       qc.invalidateQueries({ queryKey: ['programmes'] });
     }
   }, [contractsQ.data, activeId, qc]);
+
+  const visibleLedgerColumns = LEDGER_COLUMNS.filter((col) => shownCols.has(col.key));
+  const ledgerExpanded = LEDGER_COLUMNS.some((col) => shownCols.has(col.key) && !LEDGER_DEFAULT.has(col.key));
+  const ledgerColSpan = visibleLedgerColumns.length + 1;
+  const toggleLedgerColumn = (key: string) => {
+    if (LEDGER_PINNED.has(key)) return;
+    setShownCols((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const selectOptionsByCol: Record<string, string[]> = {
     status: Array.from(new Set((contractsQ.data ?? []).map((c) => String(c.status)))).sort(),
@@ -763,7 +783,7 @@ export function ContractManager({
 
   return (
     <>
-      <div className="card">
+      <div className="card kraken-ledger">
         <div className="card-title">
           <span>
             Programme Ledger
@@ -1070,9 +1090,6 @@ export function ContractManager({
                 flexWrap: 'wrap',
                 alignItems: 'center',
                 marginBottom: 10,
-                padding: '6px 8px',
-                borderRadius: 6,
-                background: 'var(--surface-2)',
               }}
             >
               <span
@@ -1108,33 +1125,37 @@ export function ContractManager({
           );
         })()}
 
+        <details className="ledger-columns">
+          <summary>More columns</summary>
+          <div className="ledger-column-list" role="group" aria-label="Ledger columns">
+            {LEDGER_COLUMNS.map((col) => {
+              const pinned = LEDGER_PINNED.has(col.key);
+              return (
+                <label key={col.key}>
+                  <input
+                    type="checkbox"
+                    checked={shownCols.has(col.key)}
+                    disabled={pinned}
+                    onChange={() => toggleLedgerColumn(col.key)}
+                  />
+                  {col.label}
+                </label>
+              );
+            })}
+          </div>
+        </details>
+
         <div className="table-wrap">
-          <table className="ledger-table dense-table" data-testid="deal-list">
+          <table className={`ledger-table dense-table${ledgerExpanded ? ' ledger-expanded' : ''}`} data-testid="deal-list">
             <colgroup>
-              <col className="fit" />
-              <col className="grow" />
-              <col className="grow" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
-              <col className="fit" />
+              {visibleLedgerColumns.map((col) => (
+                <col key={col.key} className={`col-${col.key}`} />
+              ))}
+              <col className="col-actions" />
             </colgroup>
             <thead>
               <tr>
-                {LEDGER_COLUMNS.map((col) => (
+                {visibleLedgerColumns.map((col) => (
                   <SortableTh
                     key={col.key}
                     column={col.key}
@@ -1151,8 +1172,8 @@ export function ContractManager({
                 </SortableTh>
               </tr>
               <tr className="filter-row">
-                {LEDGER_COLUMNS.map((col) => (
-                  <th key={col.key}>
+                {visibleLedgerColumns.map((col) => (
+                  <th key={col.key} data-col={col.key}>
                     {col.kind === 'select' ? (
                       <select
                         className="col-filter"
@@ -1170,6 +1191,7 @@ export function ContractManager({
                     ) : (
                       <input
                         className="col-filter"
+                        aria-label={`Filter ${col.label}`}
                         placeholder={col.kind === 'num' ? '> < a-b' : 'Filter'}
                         title={col.kind === 'num' ? 'e.g. >50, <=20, 10-30 or an exact value' : 'Contains…'}
                         value={colFilters[col.key] ?? ''}
@@ -1179,13 +1201,13 @@ export function ContractManager({
                     )}
                   </th>
                 ))}
-                <th />
+                <th data-col="actions" />
               </tr>
             </thead>
             <tbody>
               {visibleContracts.length === 0 && (
                 <tr>
-                  <td colSpan={LEDGER_COLUMNS.length + 1} className="empty-cell">
+                  <td colSpan={ledgerColSpan} className="empty-cell">
                     No programmes match these filters.
                   </td>
                 </tr>
@@ -1208,136 +1230,188 @@ export function ContractManager({
                     onClick={() => setActiveId((prev) => (prev === c.programmeId ? null : c.programmeId))}
                     className={isSelected ? 'row-selected' : undefined}
                     style={{ cursor: 'pointer' }}
+                    aria-expanded={isSelected}
                   >
-                    <td className="mono" style={{ color: 'var(--accent-soft)' }}>
-                      <span className="row-chevron" aria-hidden="true">{isSelected ? '▾' : '▸'}</span>
-                      <button
-                        type="button"
-                        aria-expanded={isSelected}
-                        aria-label={`${isSelected ? 'Close' : 'Open'} dossier for ${c.profile?.uniqueCode || c.programmeId}`}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setActiveId((prev) => (prev === c.programmeId ? null : c.programmeId));
-                        }}
-                        style={{ background: 'none', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: 'pointer' }}
-                      >
-                        {c.profile?.uniqueCode || c.programmeId}
-                      </button>
-                    </td>
-                    <td style={{ fontWeight: 600 }} title={c.cedentName}>{c.cedentName}</td>
-                    <td title={c.programmeName}>{c.programmeName}</td>
-                    <td>
-                      <span className="dir-text">{hedge ? 'Hedge' : 'Long'}</span>
-                    </td>
-                    <td>
-                      <span className={`badge ${typeLbl === 'ILW' ? 'badge-ilw' : ''}`}>
-                        {typeLbl}
-                      </span>
-                    </td>
-                    <td>{c.renewalPeriod}</td>
-                    <td
-                      className="mono"
-                      style={{ fontSize: 10, lineHeight: 1.25, color: 'var(--text-muted)' }}
-                      title={`Inception: ${c.inceptionDate || '—'} · Expiry: ${c.expiryDate || '—'}`}
-                    >
-                      <div>{c.inceptionDate || '—'}</div>
-                      <div>{c.expiryDate || '—'}</div>
-                    </td>
-                    <td style={{ color: 'var(--text-muted)' }} title={`${c.underwriter} (${c.office})`}>
-                      {c.underwriter} ({c.office})
-                    </td>
-                    <td>
-                      <span className={`badge status-${String(c.status).toLowerCase()}`}>{c.status}</span>
-                    </td>
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <select
-                        aria-label={`Workflow stage for ${c.programmeName}`}
-                        value={effectiveWorkflowStage(c)}
-                        disabled={stageMut.isPending}
-                        title={
-                          WORKFLOW_STAGES.find((s) => s.value === effectiveWorkflowStage(c))?.tip ??
-                          'Operational underwriting workflow stage'
-                        }
-                        onChange={(e) =>
-                          stageMut.mutate({ id: c.programmeId, workflowStage: e.target.value })
-                        }
-                        style={{ fontSize: 10.5, padding: '2px 4px', maxWidth: 132 }}
-                      >
-                        {WORKFLOW_STAGES.map((st) => (
-                          <option key={st.value} value={st.value}>
-                            {st.label}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td className="num">{fmtRatioPct(c.writtenLine, 1)}</td>
-                    <td className="num" onClick={(e) => e.stopPropagation()}>
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        step={0.1}
-                        inputMode="decimal"
-                        className="cell-input ledger-line-input"
-                        aria-label={`Estimated signed percent for ${c.cedentName}`}
-                        data-testid={`estimated-signed-${c.programmeId}`}
-                        placeholder="—"
-                        title={
-                          c.estimatedSignedLine != null
-                            ? 'Estimated signed line saved on this contract'
-                            : isBoundDeal(String(c.status))
-                              ? 'Unset. This bound deal keeps the signed line.'
-                              : 'Unset. This deal uses the written line until an estimated signed line is saved.'
-                        }
-                        value={estimatedDrafts[c.programmeId] ?? linePercentText(c.estimatedSignedLine)}
-                        disabled={saveEstimatedMut.isPending && saveEstimatedMut.variables?.id === c.programmeId}
-                        onChange={(e) => setEstimatedDrafts((drafts) => ({ ...drafts, [c.programmeId]: e.target.value }))}
-                        onBlur={() => {
-                          if (!(c.programmeId in estimatedDrafts)) return;
-                          const parsed = parseEstimatedSignedPercent(estimatedDrafts[c.programmeId]);
-                          if (!parsed.ok) {
-                            setEstimatedDrafts((drafts) => {
-                              const next = { ...drafts };
-                              delete next[c.programmeId];
-                              return next;
-                            });
-                            return;
-                          }
-                          const current = c.estimatedSignedLine ?? null;
-                          const nextValue = parsed.value;
-                          const unchanged =
-                            current == null
-                              ? nextValue == null
-                              : nextValue != null && Math.abs(current - nextValue) < 1e-6;
-                          if (unchanged) {
-                            setEstimatedDrafts((drafts) => {
-                              const next = { ...drafts };
-                              delete next[c.programmeId];
-                              return next;
-                            });
-                            return;
-                          }
-                          saveEstimatedMut.mutate({ id: c.programmeId, value: nextValue });
-                        }}
-                      />
-                    </td>
-                    <td className="num">{fmtRatioPct(c.signedLine, 1)}</td>
-                    <td className="num" data-testid={`brokerage-${c.programmeId}`} title="Saved brokerage">
-                      {fmtRatioPct(c.brokeragePct, 1)}
-                    </td>
-                    <td className="num">{layerCount(c)}</td>
-                    <td className="num">{fmtMoneyM(c.limit, 1)}</td>
-                    <td className="num">{fmtMoneyM(c.depositPremium, 2)}</td>
-                    <td className="num">{fmtRatioPct(c.rol, 2)}</td>
-                    <td className="num" style={{ color: rarc >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
-                      {fmtPct(rarc, 1, { signed: true })}
-                    </td>
-                    <td className="num" onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
+                    {visibleLedgerColumns.map((col) => {
+                      switch (col.key) {
+                        case 'code':
+                          return (
+                            <td key={col.key} data-col={col.key} className="mono" style={{ color: 'var(--accent-soft)' }}>
+                              <span className="row-chevron" aria-hidden="true">{isSelected ? '▾' : '▸'}</span>
+                              <button
+                                type="button"
+                                aria-expanded={isSelected}
+                                aria-label={`${isSelected ? 'Close' : 'Open'} dossier for ${c.profile?.uniqueCode || c.programmeId}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setActiveId((prev) => (prev === c.programmeId ? null : c.programmeId));
+                                }}
+                                style={{ background: 'none', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: 'pointer' }}
+                              >
+                                {c.profile?.uniqueCode || c.programmeId}
+                              </button>
+                            </td>
+                          );
+                        case 'cedent':
+                          return (
+                            <td key={col.key} data-col={col.key} style={{ fontWeight: 600 }} title={c.cedentName}>
+                              <span className="ledger-clip">{c.cedentName}</span>
+                            </td>
+                          );
+                        case 'programme':
+                          return (
+                            <td key={col.key} data-col={col.key} title={c.programmeName}>
+                              <span className="ledger-clip">{c.programmeName}</span>
+                            </td>
+                          );
+                        case 'dir':
+                          return (
+                            <td key={col.key} data-col={col.key}>
+                              <span className="dir-text">{hedge ? 'Hedge' : 'Long'}</span>
+                            </td>
+                          );
+                        case 'type':
+                          return (
+                            <td key={col.key} data-col={col.key}>
+                              <span className={`badge ${typeLbl === 'ILW' ? 'badge-ilw' : ''}`}>{typeLbl}</span>
+                            </td>
+                          );
+                        case 'period':
+                          return <td key={col.key} data-col={col.key}>{c.renewalPeriod}</td>;
+                        case 'term':
+                          return (
+                            <td
+                              key={col.key}
+                              data-col={col.key}
+                              className="mono"
+                              title={`Inception: ${c.inceptionDate || '—'} · Expiry: ${c.expiryDate || '—'}`}
+                            >
+                              <div>{c.inceptionDate || '—'}</div>
+                              <div>{c.expiryDate || '—'}</div>
+                            </td>
+                          );
+                        case 'uw':
+                          return (
+                            <td key={col.key} data-col={col.key} className="ledger-uw" title={`${c.underwriter} (${c.office})`}>
+                              <span className="ledger-uw-name">{c.underwriter}</span>
+                              <span className="ledger-uw-office">{c.office}</span>
+                            </td>
+                          );
+                        case 'status':
+                          return (
+                            <td key={col.key} data-col={col.key}>
+                              <span className={`badge status-${String(c.status).toLowerCase()}`}>{c.status}</span>
+                            </td>
+                          );
+                        case 'stage':
+                          return (
+                            <td key={col.key} data-col={col.key} onClick={(e) => e.stopPropagation()}>
+                              <select
+                                aria-label={`Workflow stage for ${c.programmeName}`}
+                                value={effectiveWorkflowStage(c)}
+                                disabled={stageMut.isPending}
+                                title={
+                                  WORKFLOW_STAGES.find((s) => s.value === effectiveWorkflowStage(c))?.tip ??
+                                  'Operational underwriting workflow stage'
+                                }
+                                onChange={(e) =>
+                                  stageMut.mutate({ id: c.programmeId, workflowStage: e.target.value })
+                                }
+                              >
+                                {WORKFLOW_STAGES.map((st) => (
+                                  <option key={st.value} value={st.value}>
+                                    {st.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                          );
+                        case 'written':
+                          return <td key={col.key} data-col={col.key} className="num">{fmtRatioPct(c.writtenLine, 1)}</td>;
+                        case 'estimated':
+                          return (
+                            <td key={col.key} data-col={col.key} className="num" onClick={(e) => e.stopPropagation()}>
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step={0.1}
+                                inputMode="decimal"
+                                className="cell-input ledger-line-input"
+                                aria-label={`Estimated signed percent for ${c.cedentName}`}
+                                data-testid={`estimated-signed-${c.programmeId}`}
+                                placeholder="—"
+                                title={
+                                  c.estimatedSignedLine != null
+                                    ? 'Estimated signed line saved on this contract'
+                                    : isBoundDeal(String(c.status))
+                                      ? 'Unset. This bound deal keeps the signed line.'
+                                      : 'Unset. This deal uses the written line until an estimated signed line is saved.'
+                                }
+                                value={estimatedDrafts[c.programmeId] ?? linePercentText(c.estimatedSignedLine)}
+                                disabled={saveEstimatedMut.isPending && saveEstimatedMut.variables?.id === c.programmeId}
+                                onChange={(e) => setEstimatedDrafts((drafts) => ({ ...drafts, [c.programmeId]: e.target.value }))}
+                                onBlur={() => {
+                                  if (!(c.programmeId in estimatedDrafts)) return;
+                                  const parsed = parseEstimatedSignedPercent(estimatedDrafts[c.programmeId]);
+                                  if (!parsed.ok) {
+                                    setEstimatedDrafts((drafts) => {
+                                      const next = { ...drafts };
+                                      delete next[c.programmeId];
+                                      return next;
+                                    });
+                                    return;
+                                  }
+                                  const current = c.estimatedSignedLine ?? null;
+                                  const nextValue = parsed.value;
+                                  const unchanged =
+                                    current == null
+                                      ? nextValue == null
+                                      : nextValue != null && Math.abs(current - nextValue) < 1e-6;
+                                  if (unchanged) {
+                                    setEstimatedDrafts((drafts) => {
+                                      const next = { ...drafts };
+                                      delete next[c.programmeId];
+                                      return next;
+                                    });
+                                    return;
+                                  }
+                                  saveEstimatedMut.mutate({ id: c.programmeId, value: nextValue });
+                                }}
+                              />
+                            </td>
+                          );
+                        case 'signed':
+                          return <td key={col.key} data-col={col.key} className="num">{fmtRatioPct(c.signedLine, 1)}</td>;
+                        case 'brokerage':
+                          return (
+                            <td key={col.key} data-col={col.key} className="num" data-testid={`brokerage-${c.programmeId}`} title="Saved brokerage">
+                              {fmtRatioPct(c.brokeragePct, 1)}
+                            </td>
+                          );
+                        case 'layers':
+                          return <td key={col.key} data-col={col.key} className="num">{layerCount(c)}</td>;
+                        case 'limit':
+                          return <td key={col.key} data-col={col.key} className="num">{fmtMoneyM(c.limit, 1)}</td>;
+                        case 'prem':
+                          return <td key={col.key} data-col={col.key} className="num">{fmtMoneyM(c.depositPremium, 2)}</td>;
+                        case 'rol':
+                          return <td key={col.key} data-col={col.key} className="num">{fmtRatioPct(c.rol, 2)}</td>;
+                        case 'rarc':
+                          return (
+                            <td key={col.key} data-col={col.key} className="num" style={{ color: rarc >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
+                              {fmtPct(rarc, 1, { signed: true })}
+                            </td>
+                          );
+                        default:
+                          return <td key={col.key} data-col={col.key} />;
+                      }
+                    })}
+                    <td className="num" data-col="actions" onClick={(e) => e.stopPropagation()}>
+                      <div className="ledger-actions">
                         {c.status !== 'BOUND' && (
                           <button
                             className="btn"
-                            style={{ height: 24, padding: '0 7px', fontSize: 11 }}
                             disabled={Boolean(bindBlockedReason) || bindMut.isPending}
                             title={bindBlockedReason ?? `Bind ${c.cedentName} — ${c.programmeName} to live book`}
                             onClick={() => {
@@ -1352,7 +1426,6 @@ export function ContractManager({
                         )}
                         <button
                           className="btn btn-ghost"
-                          style={{ height: 24, padding: '0 7px', fontSize: 11 }}
                           onClick={() => onSelectProgramme(c.programmeId)}
                         >
                           Open DAG
@@ -1362,7 +1435,7 @@ export function ContractManager({
                   </tr>
                   {isSelected && (
                     <tr className="dossier-expand-row" data-testid={`dossier-row-${c.programmeId}`}>
-                      <td colSpan={LEDGER_COLUMNS.length + 1} className="dossier-expand-cell">
+                      <td colSpan={ledgerColSpan} className="dossier-expand-cell">
                         {dossierQ.isPending && (!d || d.contract.programmeId !== c.programmeId) ? (
                           <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>Loading programme dossier…</div>
                         ) : d && draftProfile && d.contract.programmeId === c.programmeId ? (

@@ -53,6 +53,7 @@ import {
   type DamageModel,
   type SshwsAssumptions,
 } from '../utils/hurricaneLoss';
+import '../styles/workbench-scope.css';
 import '../styles/exposure-eclipse.css';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
@@ -1859,7 +1860,7 @@ export function ExposureEclipseWorkbench({
     portPerils.length + portRegions.length + portOffices.length + (portCedent ? 1 : 0) + (portSearch.trim() ? 1 : 0);
 
   return (
-    <div className={`ee-workspace ${embedded ? 'ee-embedded' : ''}`} data-testid="exposure-eclipse-workspace">
+    <div className={`wb-scope ee-workspace ${embedded ? 'ee-embedded' : ''}`} data-testid="exposure-eclipse-workspace">
       <div className="ee-body" ref={bodyRef}>
         {/* LEFT RAIL: replaces the Kraken navigation while on Exposure, with a way back */}
         {!leftOpen ? (
@@ -2768,7 +2769,7 @@ export function ExposureEclipseWorkbench({
                   {stressResult && (
                     <>
                       {' '}· Net Book Loss:{' '}
-                      <strong style={{ color: '#f5b301' }}>{fmtMoneyM(stressResult.summary.netBookLossM, 1)}</strong> (
+                      <strong style={{ color: '#5eead4' }}>{fmtMoneyM(stressResult.summary.netBookLossM, 1)}</strong> (
                       {stressResult.summary.programmesImpacted} impacted)
                     </>
                   )}
@@ -2792,7 +2793,7 @@ export function ExposureEclipseWorkbench({
                   {activeOverlayImpact.hasOverlap ? (
                     <>
                       Estimated Exposed TIV:{' '}
-                      <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
+                      <strong style={{ color: '#5eead4' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
                       {Math.round(activeOverlayImpact.exposedFraction * 100)}% of {detail?.cedentName})
                     </>
                   ) : (
@@ -4494,7 +4495,7 @@ export function ExposureEclipseWorkbench({
                                 <span><strong>{fmtMoneyM(v, v >= 10 ? 0 : 1)}</strong> <span style={{ color: 'var(--ee-ink-500)', fontSize: 10 }}>({pct.toFixed(0)}%)</span></span>
                               </div>
                               <div style={{ height: 5, background: 'var(--ee-ink-100)', borderRadius: 3, overflow: 'hidden', marginTop: 2 }}>
-                                <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: on ? '#d97706' : 'var(--ee-brand-500)' }} />
+                                <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: on ? '#0f766e' : 'var(--ee-brand-400)' }} />
                               </div>
                             </div>
                           );

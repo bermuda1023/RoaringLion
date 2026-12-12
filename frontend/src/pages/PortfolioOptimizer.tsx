@@ -27,6 +27,7 @@ import {
   type RocMetricType,
 } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import '../styles/kraken-workflows.css';
 import { formatReinstatements, industryTriggerBnFromLabel, structureFromLabel, structureNameFromLabel } from '../utils/nodeLabels';
 import {
   CONSTRAINT_PERILS,
@@ -1465,7 +1466,7 @@ export function PortfolioOptimizer({
 
   return (
     <>
-      <div className="card">
+      <div className="card kraken-optimizer">
         <div className="card-title optimizer-titlebar">
           <div className="optimizer-title">
             <span>Frontier Explorer</span>
@@ -2656,7 +2657,18 @@ export function PortfolioOptimizer({
             {data && activePoint && (
               <>
                 <div className="decision-lead">
-                  <h2 className="decision-title">{objectivePeakLabel(objective)}</h2>
+                  <div className="decision-head">
+                    <div className="decision-objective">
+                      <p className="decision-kicker">Active objective</p>
+                      <h2 className="decision-title">{objectivePeakLabel(objective)}</h2>
+                    </div>
+                    {peakPoint && (
+                      <p className="decision-result" data-testid="recommended-result">
+                        <span className="decision-result-kicker">Recommended</span>
+                        <span className="decision-result-value">{objectivePeakDetail(objective, peakPoint.metrics)}</span>
+                      </p>
+                    )}
+                  </div>
                   <p className="decision-rec">
                     {peakPoint
                       ? `Recommendation is point ${peakPoint.pointIndex + 1} of ${data.frontier.length}, ${objectivePeakDetail(objective, peakPoint.metrics)}.`
@@ -2664,22 +2676,9 @@ export function PortfolioOptimizer({
                   </p>
                 </div>
                 {/* Interactive Frontier Scrubber + Quick Actions */}
-                <div
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: 10,
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    background: 'var(--surface-sunken)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: 6,
-                    padding: '8px 12px',
-                    marginBottom: 12,
-                  }}
-                >
+                <div className="frontier-scrub">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--warning)' }}>
+                    <span className="frontier-point">
                       Point #{activePoint.pointIndex + 1} / {data.frontier.length}
                     </span>
                     <input
@@ -2759,7 +2758,10 @@ export function PortfolioOptimizer({
                     data-testid="expected-return-kpi"
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">Expected return ($M)</span>
+                      <span className="kpi-label">
+                        <span>Expected return ($M)</span>
+                        <span className="kpi-denom">underwriting profit, $M</span>
+                      </span>
                       {(highlight === 'profit' || highlight === 'collateral') && isAtPeak && (
                         <span className="kpi-peak-tag">Peak</span>
                       )}
@@ -2780,7 +2782,10 @@ export function PortfolioOptimizer({
                   </div>
                   <div className={`kpi${highlight === 'tvar' ? ' kpi-highlight kpi-lead' : ''}`} data-testid="tail-tvar-kpi">
                     <div className="kpi-label-row">
-                      <span className="kpi-label">{oepReadout ? '1-in-250 OEP TVaR ($M)' : '1-in-250 AEP TVaR ($M)'}</span>
+                      <span className="kpi-label">
+                        <span>{oepReadout ? '1-in-250 OEP TVaR ($M)' : '1-in-250 AEP TVaR ($M)'}</span>
+                        <span className="kpi-denom">{oepReadout ? 'occurrence tail loss, $M' : 'aggregate tail loss, $M'}</span>
+                      </span>
                       {highlight === 'tvar' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val" style={{ color: 'var(--accent)' }}>
@@ -2799,7 +2804,10 @@ export function PortfolioOptimizer({
                     title={`Return / TVaR 1-in-100: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar100'))}`}
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">{oepReadout ? 'Ret / OEP TVaR 100' : 'Ret / TVaR 100'}</span>
+                      <span className="kpi-label">
+                        <span>{oepReadout ? 'Ret / OEP TVaR 100' : 'Ret / TVaR 100'}</span>
+                        <span className="kpi-denom">{oepReadout ? 'per $ of 1-in-100 OEP TVaR' : 'per $ of 1-in-100 TVaR'}</span>
+                      </span>
                       {highlight === 'returnToTvar100' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
@@ -2812,7 +2820,10 @@ export function PortfolioOptimizer({
                     title={`Return / TVaR 1-in-250: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar250'))}`}
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">{oepReadout ? 'Ret / OEP TVaR 250' : 'Ret / TVaR 250'}</span>
+                      <span className="kpi-label">
+                        <span>{oepReadout ? 'Ret / OEP TVaR 250' : 'Ret / TVaR 250'}</span>
+                        <span className="kpi-denom">{oepReadout ? 'per $ of 1-in-250 OEP TVaR' : 'per $ of 1-in-250 TVaR'}</span>
+                      </span>
                       {highlight === 'returnToTvar250' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val" style={collateralObjective ? undefined : { color: 'var(--positive)' }}>
@@ -2825,7 +2836,10 @@ export function PortfolioOptimizer({
                     title={`Return / TVaR 1-in-1000: ${formatRatioDual(getRatioValue(activePoint.metrics, 'returnToTvar1000'))}`}
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">{oepReadout ? 'Ret / OEP TVaR 1000' : 'Ret / TVaR 1000'}</span>
+                      <span className="kpi-label">
+                        <span>{oepReadout ? 'Ret / OEP TVaR 1000' : 'Ret / TVaR 1000'}</span>
+                        <span className="kpi-denom">{oepReadout ? 'per $ of 1-in-1000 OEP TVaR' : 'per $ of 1-in-1000 TVaR'}</span>
+                      </span>
                       {highlight === 'returnToTvar1000' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
@@ -2838,7 +2852,10 @@ export function PortfolioOptimizer({
                     title={`Sharpe: expected underwriting profit ÷ std dev of annual profit · EL / Capital ${fmtRatioPct(activePoint.metrics.elCapitalRatio, 1)}`}
                   >
                     <div className="kpi-label-row">
-                      <span className="kpi-label">Ret / Std Dev</span>
+                      <span className="kpi-label">
+                        <span>Ret / Std Dev</span>
+                        <span className="kpi-denom">per $ of profit std dev</span>
+                      </span>
                       {highlight === 'returnToStdDev' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
@@ -2852,24 +2869,8 @@ export function PortfolioOptimizer({
                   activePoint.tail100ShadowPricePct != null ||
                   activePoint.capitalShadowPricePct != null ||
                   activePoint.scenariosEvaluated != null) && (
-                  <div
-                    data-testid="shadow-hurdle-strip"
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      gap: 14,
-                      alignItems: 'center',
-                      padding: '8px 12px',
-                      marginBottom: 12,
-                      borderRadius: 8,
-                      background: 'var(--surface-2)',
-                      border: '1px solid var(--surface-3)',
-                      fontSize: 12,
-                    }}
-                  >
-                    <strong style={{ color: 'var(--text-muted)', fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.4 }}>
-                      Marginal Hurdle Rates (LP Duals)
-                    </strong>
+                  <div className="hurdle-strip" data-testid="shadow-hurdle-strip">
+                    <strong>Marginal Hurdle Rates (LP Duals)</strong>
                     {activePoint.tail250ShadowPricePct != null && (
                       <span title="Marginal expected profit per $1 of 1-in-250 TVaR. Any new deal must earn above this hurdle (or retro must cost less than this) to improve the frontier.">
                         1-in-250 TVaR Hurdle: <b>{fmtPct(activePoint.tail250ShadowPricePct, 2)}</b>

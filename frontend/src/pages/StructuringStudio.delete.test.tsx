@@ -415,3 +415,42 @@ describe('StructuringStudio node delete', () => {
     expect(sent.nodes[0].params.layerCode).toBe('');
   });
 });
+
+describe('StructuringStudio workbench chrome', () => {
+  it('keeps the canvas in front of a quiet inspector and rings a selected node in navy', async () => {
+    class ResizeObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', ResizeObserver);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <StructuringStudio selectedProg={programme} onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const root = await screen.findByTestId('structuring-studio');
+    expect(root.className).toContain('wb-scope');
+    expect(root.className).toContain('studio-work');
+
+    const save = screen.getByRole('button', { name: 'Save & Re-Price DAG' });
+    expect(save.className).toBe('btn');
+    save.focus();
+    expect(document.activeElement).toBe(save);
+
+    const canvas = document.querySelector('.studio-canvas');
+    expect(canvas).toBeTruthy();
+    fireEvent.click(screen.getByText('Annual Agg XL'));
+    const inspector = screen.getByTestId('node-inspector');
+    expect(inspector.className).toContain('studio-panel');
+    expect(root.contains(canvas)).toBe(true);
+    expect(document.querySelector('.studio-layout')).toBeTruthy();
+
+    const painted = canvas?.innerHTML ?? '';
+    expect(painted).not.toContain('232, 168, 74');
+    expect(painted).toContain('--wb-navy');
+  });
+});

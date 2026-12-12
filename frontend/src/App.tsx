@@ -337,7 +337,7 @@ export function App() {
   const staleMap = Object.fromEntries((stalenessQ.data ?? []).map((s) => [s.manifestId, s]));
 
   const page = PAGE_INFO[tab];
-  const navGroup = NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Desk';
+  const navGroup = NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Platform';
   const apiUp = healthQ.isSuccess;
   const compute = healthQ.data?.optimizerCompute;
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
@@ -380,7 +380,7 @@ export function App() {
           <div className="brand-mark">K</div>
           <div className="brand-text">
             <div className="brand-name">Kraken</div>
-            <div className="brand-sub">Catastrophe reinsurance desk</div>
+            <div className="brand-sub">Reinsurance platform</div>
           </div>
           <button
             type="button"
@@ -422,7 +422,6 @@ export function App() {
               </span>
             )}
           </div>
-          <div className="nav-label">Simulation &amp; portfolio engine</div>
           <div className="nav-label sidebar-credit">Built by Anfossi Capital</div>
         </div>
       </aside>
@@ -430,20 +429,26 @@ export function App() {
       <div className="app-main">
         <header className="page-header">
           <div className="page-heading">
+            {isWorkflowTab ? (
+              <ProgrammeBreadcrumb
+                current={tab as WorkflowTab}
+                programmeId={selectedProg?.programmeId ?? selectedProgId}
+                cedentName={selectedProg?.cedentName}
+                programmeName={selectedProg?.programmeName}
+                status={selectedProg?.status}
+                onNavigate={(next) => navigateWorkflowTab(next)}
+              />
+            ) : (
+              <nav className="crumb" aria-label="Breadcrumb">
+                <span>{navGroup}</span>
+                <span className="crumb-sep" aria-hidden="true">/</span>
+                <span aria-current="page">{page.title}</span>
+              </nav>
+            )}
             <h1 className="page-title">{page.title}</h1>
             <p className="page-subtitle">{page.subtitle}</p>
-            <nav className="crumb" aria-label="Breadcrumb">
-              <span>{navGroup}</span>
-              <span className="crumb-sep" aria-hidden="true">/</span>
-              <span aria-current="page">{page.title}</span>
-            </nav>
           </div>
           <div className="page-meta">
-            {selectedProg && ['dag', 'exposure'].includes(tab) && (
-              <span className="meta-chip">
-                Programme <strong>{selectedProg.cedentName}</strong>
-              </span>
-            )}
             <span className="meta-chip">
               Programmes <strong>{programmesQ.data?.length ?? '—'}</strong>
             </span>
@@ -451,16 +456,6 @@ export function App() {
         </header>
 
       <main className="main">
-        {isWorkflowTab && (
-          <ProgrammeBreadcrumb
-            current={tab as WorkflowTab}
-            programmeId={selectedProg?.programmeId ?? selectedProgId}
-            cedentName={selectedProg?.cedentName}
-            programmeName={selectedProg?.programmeName}
-            status={selectedProg?.status}
-            onNavigate={(next) => navigateWorkflowTab(next)}
-          />
-        )}
         {programmesQ.isError && (
           <div className="error-banner">
             <strong>Backend API unreachable</strong> ({API_BASE || '/api'}):{' '}
@@ -514,37 +509,21 @@ export function App() {
               />
             ) : (
               <>
-                <div
-                  className="panel"
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: 10,
-                    flexWrap: 'wrap',
-                    padding: '8px 12px',
-                  }}
-                >
-                  <div style={{ fontSize: 12 }}>
-                    <strong>{selectedProg.cedentName}</strong> · {selectedProg.programmeName}{' '}
-                    <span className="badge" style={{ marginLeft: 6 }}>{selectedProg.status}</span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      onClick={() => commitNav({ tab: 'burn', sessionProgrammeId: null, subView: null })}
-                    >
-                      Switch Programme
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      onClick={() => commitNav({ tab: 'dag', sessionProgrammeId: selectedProg.programmeId, subView: null })}
-                    >
-                      Open in Structuring Studio →
-                    </button>
-                  </div>
+                <div className="page-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => commitNav({ tab: 'burn', sessionProgrammeId: null, subView: null })}
+                  >
+                    Switch Programme
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => commitNav({ tab: 'dag', sessionProgrammeId: selectedProg.programmeId, subView: null })}
+                  >
+                    Open in Structuring Studio
+                  </button>
                 </div>
                 <BurnAndClaims programme={selectedProg} />
               </>

@@ -459,57 +459,69 @@ export function PortfolioReturnsView({
             </div>
 
             {mode === 'compare' && (
-              <div style={{ marginBottom: 14 }} data-testid="hedge-comparison-table">
-                <div style={{ fontWeight: 600, marginBottom: 8 }}>
-                  With Hedges vs Without Hedges (Long-Only) Comparison
+              <section className="hedge-compare" data-testid="hedge-comparison-table" aria-label="With hedges against the long-only book">
+                <div className="hedge-compare-head">
+                  <h2>With hedges against the long-only book</h2>
+                  <div className="hedge-compare-sort" role="group" aria-label="Sort comparison">
+                    {(
+                      [
+                        ['metric', 'Metric'],
+                        ['gross', 'Without Hedges (Long Only)'],
+                        ['net', 'With Hedges (Net)'],
+                        ['delta', 'Hedge Impact (Δ)'],
+                      ] as const
+                    ).map(([column, label]) => {
+                      const active = comparisonSort?.column === column;
+                      return (
+                        <button
+                          key={column}
+                          type="button"
+                          className={active ? 'active' : undefined}
+                          aria-pressed={active}
+                          onClick={() => onComparisonSort(column)}
+                        >
+                          {label}
+                          {active ? (comparisonSort?.dir === 'asc' ? ' ▲' : ' ▼') : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="table-wrap">
-                  <table className="dense-table">
-                    <thead>
-                      <tr>
-                        <SortableTh column="metric" sort={comparisonSort} onSort={onComparisonSort}>Portfolio Metric</SortableTh>
-                        <SortableTh column="gross" sort={comparisonSort} onSort={onComparisonSort} className="num">Without Hedges (Long Only)</SortableTh>
-                        <SortableTh column="net" sort={comparisonSort} onSort={onComparisonSort} className="num">With Hedges (Net)</SortableTh>
-                        <SortableTh column="delta" sort={comparisonSort} onSort={onComparisonSort} className="num">Hedge Impact (Δ)</SortableTh>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sortBy(comparisonRows, comparisonSort, (r, column) => {
-                        switch (column) {
-                          case 'metric':
-                            return r.label;
-                          case 'gross':
-                            return r.grossN;
-                          case 'net':
-                            return r.netN;
-                          case 'delta':
-                            return r.deltaN;
-                          default:
-                            return null;
-                        }
-                      }).map((r) => (
-                        <tr key={r.label}>
-                          <td style={{ fontWeight: r.label.includes('TVaR') || r.label === 'Mean ROC' ? 600 : 400 }}>
-                            {r.label}
-                          </td>
-                          <td className="num">{r.gross}</td>
-                          <td className="num" style={{ fontWeight: 600 }}>
-                            {r.net}
-                          </td>
-                          <td
-                            className={`num ${
-                              r.good == null ? '' : r.good ? 'delta-pos' : 'delta-neg'
-                            }`}
-                            style={{ fontWeight: 600 }}
-                          >
-                            {r.delta}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <div className="hedge-compare-grid">
+                  {sortBy(comparisonRows, comparisonSort, (r, column) => {
+                    switch (column) {
+                      case 'metric':
+                        return r.label;
+                      case 'gross':
+                        return r.grossN;
+                      case 'net':
+                        return r.netN;
+                      case 'delta':
+                        return r.deltaN;
+                      default:
+                        return null;
+                    }
+                  }).map((r) => (
+                    <article key={r.label} className="hedge-compare-card">
+                      <h3>{r.label}</h3>
+                      <dl>
+                        <div>
+                          <dt>Long only</dt>
+                          <dd>{r.gross}</dd>
+                        </div>
+                        <div>
+                          <dt>Net</dt>
+                          <dd>{r.net}</dd>
+                        </div>
+                        <div>
+                          <dt>Impact</dt>
+                          <dd className={r.good == null ? undefined : r.good ? 'delta-pos' : 'delta-neg'}>{r.delta}</dd>
+                        </div>
+                      </dl>
+                    </article>
+                  ))}
                 </div>
-              </div>
+              </section>
             )}
           </div>
 
