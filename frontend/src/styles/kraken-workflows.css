@@ -323,9 +323,28 @@
 }
 
 /* Default laptop columns stay in the page flow so the header can stick.
-   Extra columns still scroll inside the wrap. */
+   Extra columns still scroll inside the wrap. Below a laptop the same
+   columns keep their width and scroll instead of collapsing the names. */
 .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) {
   overflow: visible;
+}
+
+@media (max-width: 1180px) {
+  .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) {
+    overflow-x: auto;
+  }
+
+  .kraken-ledger .ledger-table.dense-table:not(.ledger-expanded) {
+    min-width: 58rem;
+  }
+
+  .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) .ledger-table thead tr:first-child th {
+    top: 0;
+  }
+
+  .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) .ledger-table thead .filter-row th {
+    top: 1.75rem;
+  }
 }
 
 .kraken-ledger .ledger-table thead tr:first-child th {
