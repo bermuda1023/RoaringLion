@@ -1445,7 +1445,11 @@ class SubmissionIntakeService:
             raw_attachments=raw_attachments,
         )
 
-    def poll_email_inbox(self, max_messages: int = 20) -> EmailPollResult:
+    def poll_email_inbox(
+        self,
+        max_messages: int = 20,
+        on_message: Callable[..., None] | None = None,
+    ) -> EmailPollResult:
         """Poll configured IMAP inbox if credentials exist; otherwise report disconnected cleanly.
 
         Uses verified TLS (`ssl.create_default_context()`), fetches with `BODY.PEEK[]` so
@@ -1656,16 +1660,28 @@ class SubmissionIntakeService:
                     elif not raw_attachments and f"email:{msg_id}:body" in already_ingested_keys:
                         created = []
                     else:
+                        body_text = "\n".join(body_parts)
                         created = self._ingest_email_parts(
                             message_id=msg_id,
                             sender=sender,
                             subject=subject,
-                            body_text="\n".join(body_parts),
+                            body_text=body_text,
                             raw_attachments=raw_attachments,
                             rejected_attachments=rejected_attachments,
                             has_existing_attachments=already_stored_attachments > 0,
                             quarantine_bad_attachments=True,
                         )
+                        if on_message is not None and created:
+                            try:
+                                on_message(
+                                    message_id=msg_id,
+                                    subject=subject,
+                                    body_text=body_text,
+                                    attachments=[(name, payload) for _idx, name, payload in raw_attachments],
+                                    drafts=created,
+                                )
+                            except Exception:
+                                logger.exception("Email message hook failed")
                 except Exception as exc:
                     if _is_deterministic_content_error(exc):
                         # Quarantine deterministically invalid content (corrupt file, YELT/ELT cap, bad base64, etc.)

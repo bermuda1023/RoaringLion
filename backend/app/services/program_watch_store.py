@@ -70,6 +70,18 @@ class ProgramWatchCursorRecord(Base):
     stamp: Mapped[str] = mapped_column(String(40), default="")
 
 
+class ProgramWatchRejectionRecord(Base):
+    """Fingerprint of a user file that failed intake. The file itself is not moved or edited."""
+
+    __tablename__ = "program_watch_rejections"
+
+    fingerprint: Mapped[str] = mapped_column(String(480), primary_key=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    filename: Mapped[str] = mapped_column(String(300), default="")
+    detail: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 def ensure_program_watch_schema() -> None:
     """Create monitor tables on the already-open engine. Does not migrate intake columns."""
     from app.db.database import get_session, init_engine

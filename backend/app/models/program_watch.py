@@ -31,15 +31,32 @@ class ProgramWatchSourceOut(CamelModel):
     last_tick_at: datetime | None = None
 
 
-class ProgramWatchStatus(CamelModel):
-    """Monitor status. `live_mail` stays false: this process does not open a mailbox."""
+class ProgramWatchRejectionOut(CamelModel):
+    fingerprint: str
+    programme_id: str
+    filename: str = ""
+    detail: str = ""
+    created_at: datetime
 
+
+class ProgramWatchStatus(CamelModel):
+    """Monitor status. Credentials are not on this model.
+
+    `scheduler_opt_in` is the deployment flag. Enabling a source does not set it
+    and does not start a recipe rerun. `live_mail` means the next tick will call
+    the existing IMAP poll because the email source is enabled and credentials
+    are configured. It does not mean a socket is open.
+    """
+
+    scheduler_opt_in: bool = False
     scheduler_active: bool = False
+    scheduler_interval_seconds: float = 0
     live_mail: bool = False
     credentials_configured: bool = False
     inbox_address: str | None = None
     provider: str = "NONE"
     email_enabled: bool = False
+    synthetic_enabled: bool = False
     sources: list[ProgramWatchSourceOut] = []
     max_messages_per_tick: int
     max_drafts_per_tick: int
@@ -69,10 +86,12 @@ class ProgramWatchTickResult(CamelModel):
     email_retried: int = 0
     folders_scanned: int = 0
     files_picked_up: int = 0
+    files_rejected: int = 0
     pending_events: int = 0
     confirmed_events: int = 0
     changes_assessed: int = 0
     live_mail: bool = False
+    busy: bool = False
 
 
 class ProgramWatchQueueResult(CamelModel):
