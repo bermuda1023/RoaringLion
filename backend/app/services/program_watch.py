@@ -1,17 +1,21 @@
 """Opt-in programme email and folder monitor.
 
-Reuses SubmissionIntakeService ingest, scan, and the intake idempotency keys in
-`watched_ingestions`. Does not open IMAP, does not start a timer, and does not
-confirm drafts or write programme terms.
+Reuses SubmissionIntakeService ingest and the intake idempotency keys in
+`watched_ingestions`. IMAP is the existing poll, and only when the email source
+is enabled and credentials are configured. The periodic runner stays off until
+`ROARING_LION_PROGRAM_WATCH_SCHEDULER` is set. Enabling a source does not start
+that runner and does not opt into a recipe rerun.
 
 There is no draft-created callback. A tick reads `submission_drafts` for new
 pending rows and for confirmed rows, and records one event per intake key.
+A failed user file is left where it is. Its fingerprint is stored separately.
 """
 
 from __future__ import annotations
 
 import gc
 import hashlib
+import imaplib
 import json
 import logging
 import os
@@ -27,10 +31,11 @@ from sqlalchemy.orm import load_only
 
 from app.db.database import get_data_dir, get_session
 from app.db.models import SubmissionDraftRecord, WatchedIngestionRecord
-from app.models.intake import EmailMessageInput, IntakeDoor, IntakeDraftStatus
+from app.models.intake import EmailMessageInput, IntakeDoor, IntakeDraftStatus, IntakeMatchStatus
 from app.models.program_watch import (
     ProgramWatchEventOut,
     ProgramWatchQueueResult,
+    ProgramWatchRejectionOut,
     ProgramWatchSourceOut,
     ProgramWatchStatus,
     ProgramWatchTickResult,
@@ -41,9 +46,15 @@ from app.services.intake import (
     PayloadTooLargeError,
     SubmissionIntakeService,
     SUPPORTED_INTAKE_EXTS,
+    _read_regular_file_nofollow,
     _safe_lstat_regular_in_root,
     get_submissions_folder_root,
     resolve_safe_watched_folder,
+)
+from app.services.program_watch_scheduler import (
+    ProgramWatchRunner,
+    deployment_opt_in,
+    synthetic_enabled,
 )
 from app.services.intake_parsers import MAX_UPLOAD_MB
 from app.services.lineage import LineageRegistry
@@ -51,6 +62,7 @@ from app.services.program_watch_store import (
     ProgramWatchCursorRecord,
     ProgramWatchEmailTextRecord,
     ProgramWatchEventRecord,
+    ProgramWatchRejectionRecord,
     ProgramWatchRetryRecord,
     ProgramWatchSourceRecord,
     ensure_program_watch_schema,
@@ -62,6 +74,7 @@ logger = logging.getLogger(__name__)
 
 MAX_EMAIL_MESSAGES_PER_TICK = 5
 MAX_FOLDER_PROGRAMMES_PER_TICK = 1
+MAX_FOLDER_FILES_PER_TICK = 8
 MAX_DRAFTS_PER_TICK = 20
 MAX_EMAIL_EXCERPT_CHARS = 2_000
 MAX_RETRY_ATTEMPTS = 5
@@ -141,6 +154,8 @@ class ProgramWatchService:
             on_cms_mutated=on_cms_mutated,
         )
         self.contract_store = contract_store
+        self._runner = ProgramWatchRunner(self)
+        self._excerpt_events_this_tick = 0
 
     # ── configuration ──
 
@@ -148,17 +163,34 @@ class ProgramWatchService:
         email = self.intake.get_email_status()
         sources = self.list_sources()
         email_row = next((s for s in sources if s.source_id == "email"), None)
+        email_enabled = bool(email_row and email_row.enabled)
         return ProgramWatchStatus(
-            scheduler_active=False,
-            live_mail=False,
+            scheduler_opt_in=deployment_opt_in(),
+            scheduler_active=self._runner.running(),
+            scheduler_interval_seconds=self._runner.interval_seconds if self._runner.running() else 0,
+            live_mail=bool(email.connected and email_enabled),
             credentials_configured=bool(email.connected),
             inbox_address=email.inbox_address,
             provider=email.provider if email.connected else "NONE",
-            email_enabled=bool(email_row and email_row.enabled),
+            email_enabled=email_enabled,
+            synthetic_enabled=synthetic_enabled(),
             sources=sources,
             max_messages_per_tick=MAX_EMAIL_MESSAGES_PER_TICK,
             max_drafts_per_tick=MAX_DRAFTS_PER_TICK,
         )
+
+    def start_scheduler(self, *, interval_seconds: float | None = None) -> bool:
+        """Start the single runner. Enabling a source does not call this."""
+        return self._runner.start(interval_seconds=interval_seconds)
+
+    def start_scheduler_if_deployed(self) -> bool:
+        """Start only when the deployment flag is set. Source enablement is not that flag."""
+        if not deployment_opt_in():
+            return False
+        return self.start_scheduler()
+
+    def stop_scheduler(self, timeout: float = 5.0) -> None:
+        self._runner.stop(timeout=timeout)
 
     def list_sources(self) -> list[ProgramWatchSourceOut]:
         self._ensure_email_source()
@@ -245,33 +277,95 @@ class ProgramWatchService:
     # ── tick ──
 
     def tick(self) -> ProgramWatchTickResult:
-        """One bounded pass. Never calls poll_email_inbox."""
+        """One bounded pass. Overlaps are skipped so only one tick runs."""
+        if not self._runner.try_lock(1):
+            return ProgramWatchTickResult(busy=True)
+        try:
+            return self._tick_once()
+        finally:
+            self._runner.unlock()
+
+    def _tick_once(self) -> ProgramWatchTickResult:
+        self._excerpt_events_this_tick = 0
         result = ProgramWatchTickResult()
         try:
-            processed, failed, retried = self._drain_email_spool()
+            processed, failed, retried, live = self._poll_mailbox()
+            if synthetic_enabled():
+                spool_processed, spool_failed, spool_retried = self._drain_email_spool()
+                processed += spool_processed
+                failed += spool_failed
+                retried += spool_retried
             result.email_processed = processed
             result.email_failed = failed
             result.email_retried = retried
+            result.live_mail = live
         except Exception:
-            logger.exception("Email spool pass failed")
-            self._mark_source("email", "ERROR", "Email spool pass failed.")
+            logger.exception("Email pass failed")
+            self._mark_source("email", "ERROR", "Email pass failed.")
         try:
-            scanned, picked = self._scan_one_folder()
+            scanned, picked, rejected = self._scan_one_folder()
             result.folders_scanned = scanned
             result.files_picked_up = picked
+            result.files_rejected = rejected
         except Exception:
             logger.exception("Folder pass failed")
         try:
-            result.pending_events = self._emit_pending()
+            result.pending_events = self._emit_pending() + self._excerpt_events_this_tick
             result.confirmed_events = self._emit_confirmed()
         except Exception:
             logger.exception("Draft event pass failed")
+        # Email excerpt events for this tick are already committed, one message
+        # at a time. Assessment runs only after that, so every message in the
+        # tick is visible together.
         result.changes_assessed = self._assess_changes()
         gc.collect()
         return result
 
-    def _drain_email_spool(self) -> tuple[int, int, int]:
+    def _poll_mailbox(self) -> tuple[int, int, int, bool]:
+        """Call the existing IMAP poll when the email source is on and credentials exist."""
         if not self._source_enabled("email"):
+            return 0, 0, 0, False
+        email = self.intake.get_email_status()
+        if not email.connected:
+            return 0, 0, 0, False
+        try:
+            polled = self.intake.poll_email_inbox(
+                max_messages=MAX_EMAIL_MESSAGES_PER_TICK,
+                on_message=self._remember_imap_message,
+            )
+        except (OSError, OperationalError, imaplib.IMAP4.error) as exc:
+            self._schedule_retry("email:imap", str(exc))
+            self._mark_source("email", "RETRY", str(exc))
+            return 0, 0, 1, False
+        self._clear_retry("email:imap")
+        if polled.processed_count:
+            self._mark_source("email", "IDLE", "")
+        return polled.processed_count, 0, 0, bool(polled.connected)
+
+    def _remember_imap_message(
+        self,
+        *,
+        message_id: str,
+        subject: str,
+        body_text: str,
+        attachments: list[tuple[str, bytes]],
+        drafts: list,
+    ) -> None:
+        """Store commentary and commit the excerpt event before the next message.
+
+        Intake calls this after each message is ingested, including when one poll
+        returns several messages. Assessment runs only after those commits.
+        """
+        body_only = not attachments
+        excerpt = "" if body_only else (relevant_email_text(subject, body_text, attachments) or "")
+        group_id = next((d.group_id for d in drafts if getattr(d, "group_id", None)), None)
+        group_id = group_id or self.intake._email_group_id(message_id)
+        self._store_email_text(group_id, subject=subject, excerpt=excerpt, body_only=body_only)
+        self._commit_excerpt_events(drafts)
+        del attachments
+
+    def _drain_email_spool(self) -> tuple[int, int, int]:
+        if not synthetic_enabled() or not self._source_enabled("email"):
             return 0, 0, 0
         now = utcnow()
         paths = sorted(self._spool_dir().glob("*.queued.json"))[: MAX_EMAIL_MESSAGES_PER_TICK * 2]
@@ -319,42 +413,112 @@ class ProgramWatchService:
         del attachments
         drafts = self.intake.ingest_email_message(msg)
         group_id = next((d.group_id for d in drafts if d.group_id), None)
-        del drafts
         if group_id:
             self._store_email_text(group_id, subject=msg.subject, excerpt=excerpt or "", body_only=body_only)
+        self._commit_excerpt_events(drafts)
+        del drafts
         path.unlink(missing_ok=True)
         gc.collect()
 
-    def _scan_one_folder(self) -> tuple[int, int]:
+    def _scan_one_folder(self) -> tuple[int, int, int]:
         enabled = self._enabled_folder_programme_ids()
         if not enabled:
-            return 0, 0
+            return 0, 0, 0
         programme_id = self._next_folder_programme(enabled)
         source_id = f"folder:{programme_id}"
         contract = self.contract_store.get_contract(programme_id)
         if contract is None or not contract.watched_folder:
             self._mark_source(source_id, "ERROR", "Programme has no watched folder.")
             self._remember_folder_cursor(programme_id)
-            return 1, 0
+            return 1, 0, 0
         try:
-            scanned = self.intake.scan_watched_folders(programme_id=programme_id)
-        except (PayloadTooLargeError, ValueError) as exc:
-            moved = self._quarantine_next_pending_file(programme_id)
-            detail = f"{moved}: {exc}" if moved else str(exc)
-            self._mark_source(source_id, "ERROR", detail[:500])
-            self._remember_folder_cursor(programme_id)
-            return 1, 0
+            picked, rejected = self._ingest_folder_files(programme_id, contract.watched_folder)
         except (OSError, OperationalError) as exc:
             self._schedule_retry(source_id, str(exc))
             self._mark_source(source_id, "RETRY", str(exc))
-            return 0, 0
-        picked = scanned.picked_up_count
-        del scanned
+            return 0, 0, 0
         self._clear_retry(source_id)
-        self._mark_source(source_id, "IDLE", "")
+        if rejected and picked == 0:
+            self._mark_source(source_id, "ERROR", "A file failed intake and was left in place.")
+        else:
+            self._mark_source(source_id, "IDLE", "")
         self._remember_folder_cursor(programme_id)
         gc.collect()
-        return 1, picked
+        return 1, picked, rejected
+
+    def _ingest_folder_files(self, programme_id: str, watched_folder: str) -> tuple[int, int]:
+        """Ingest new files with the intake folder key. A failure does not touch the file."""
+        cleaned, folder = resolve_safe_watched_folder(watched_folder)
+        root = get_submissions_folder_root()
+        if not folder.is_dir():
+            return 0, 0
+        known = self._known_folder_keys(programme_id)
+        rejected = self._rejected_fingerprints(programme_id)
+        scan_token = uuid.uuid4().hex[:12]
+        group_id = "grp-folder-" + hashlib.sha256(f"{programme_id}:{scan_token}".encode()).hexdigest()[:16]
+        picked = 0
+        rejected_now = 0
+        examined = 0
+        for path in sorted(folder.iterdir()):
+            if examined >= MAX_FOLDER_FILES_PER_TICK:
+                break
+            if path.name.startswith(".") or path.suffix.lower() not in SUPPORTED_INTAKE_EXTS:
+                continue
+            st = _safe_lstat_regular_in_root(path, root)
+            if st is None or st.st_size > MAX_UPLOAD_BYTES:
+                continue
+            ext_key = f"folder:{programme_id}:{path.name}:{st.st_mtime_ns}:{st.st_size}"
+            if ext_key in known or ext_key in rejected:
+                continue
+            examined += 1
+            read_res = _read_regular_file_nofollow(path, root, MAX_UPLOAD_BYTES)
+            if read_res is None:
+                continue
+            raw, _st_after = read_res
+            try:
+                draft = self.intake.ingest_file(
+                    raw_bytes=raw,
+                    filename=path.name,
+                    door=IntakeDoor.FOLDER,
+                    source_ref=f"{cleaned}/{path.name}",
+                    target_programme_id=programme_id,
+                    dedup_key=ext_key,
+                    group_id=group_id,
+                    group_label=cleaned[:300],
+                    match_status=IntakeMatchStatus.EXPLICIT.value,
+                    skip_auto_match=True,
+                    explicit_programme_id=programme_id,
+                )
+            except (OSError, OperationalError):
+                raise
+            except Exception as exc:
+                self._record_rejection(ext_key, programme_id, path.name, str(exc))
+                rejected.add(ext_key)
+                rejected_now += 1
+                continue
+            known.add(ext_key)
+            picked += 1
+            del draft
+            del raw
+        return picked, rejected_now
+
+    def list_rejections(self, *, programme_id: str | None = None, limit: int = 50) -> list[ProgramWatchRejectionOut]:
+        limit = max(1, min(limit, 100))
+        with get_session() as db:
+            q = db.query(ProgramWatchRejectionRecord)
+            if programme_id:
+                q = q.filter(ProgramWatchRejectionRecord.programme_id == programme_id)
+            rows = q.order_by(ProgramWatchRejectionRecord.created_at.desc()).limit(limit).all()
+            return [
+                ProgramWatchRejectionOut(
+                    fingerprint=row.fingerprint,
+                    programme_id=row.programme_id,
+                    filename=row.filename or "",
+                    detail=row.detail or "",
+                    created_at=row.created_at,
+                )
+                for row in rows
+            ]
 
     def _assess_changes(self) -> int:
         """Call change assessment. A failed call leaves the cursor where it was.
@@ -593,6 +757,41 @@ class ProgramWatchService:
         )
         return row.external_key if row else None
 
+    def _commit_excerpt_events(self, drafts: list) -> None:
+        """Commit one pending event per draft before the caller continues.
+
+        Each draft uses its own transaction, so an earlier message in the same
+        tick stays committed if a later one fails.
+        """
+        for draft in drafts:
+            draft_id = getattr(draft, "draft_id", None)
+            if not draft_id or draft_id == "QUARANTINED":
+                continue
+            with get_session() as db:
+                rec = db.get(SubmissionDraftRecord, draft_id)
+                if rec is None or rec.door != IntakeDoor.EMAIL.value:
+                    continue
+                key = self._canonical_key(db, draft_id)
+                if not key:
+                    continue
+                text_row = self._text_row(db, rec.group_id)
+                include_text = bool(
+                    text_row
+                    and text_row.excerpt
+                    and not text_row.body_only
+                    and key == self._earliest_group_key(db, rec.group_id)
+                )
+                if self._insert_event(
+                    db,
+                    key=key,
+                    kind="DRAFT_PENDING",
+                    rec=rec,
+                    email_text=text_row.excerpt if include_text and text_row else "",
+                    body_only=bool(text_row and text_row.body_only),
+                    programme_id=rec.target_programme_id,
+                ):
+                    self._excerpt_events_this_tick += 1
+
     def _text_row(self, db, group_id: str | None) -> ProgramWatchEmailTextRecord | None:
         if not group_id:
             return None
@@ -615,42 +814,45 @@ class ProgramWatchService:
                 except IntegrityError:
                     db.rollback()
 
-    def _quarantine_next_pending_file(self, programme_id: str) -> str | None:
-        contract = self.contract_store.get_contract(programme_id)
-        if contract is None or not contract.watched_folder:
-            return None
-        try:
-            _cleaned, folder = resolve_safe_watched_folder(contract.watched_folder)
-        except ValueError:
-            return None
-        root = get_submissions_folder_root()
-        if not folder.is_dir():
-            return None
+    def _known_folder_keys(self, programme_id: str) -> set[str]:
+        prefix = f"folder:{programme_id}:"
         safe_id = programme_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        prefix = f"folder:{safe_id}:"
+        like_prefix = f"folder:{safe_id}:"
         with get_session() as db:
-            known = {
+            return {
                 r.external_key
                 for r in db.query(WatchedIngestionRecord.external_key)
-                .filter(WatchedIngestionRecord.external_key.like(prefix + "%", escape="\\"))
+                .filter(WatchedIngestionRecord.external_key.like(like_prefix + "%", escape="\\"))
                 .all()
-                if r.external_key.startswith(f"folder:{programme_id}:")
+                if r.external_key.startswith(prefix)
             }
-        for path in sorted(folder.iterdir()):
-            if path.name.startswith(".") or path.suffix.lower() not in SUPPORTED_INTAKE_EXTS:
-                continue
-            st = _safe_lstat_regular_in_root(path, root)
-            if st is None or st.st_size > MAX_UPLOAD_BYTES:
-                continue
-            key = f"folder:{programme_id}:{path.name}:{st.st_mtime_ns}:{st.st_size}"
-            if key in known:
-                continue
-            rejected = folder / ".program_watch_rejected"
-            rejected.mkdir(exist_ok=True)
-            target = rejected / path.name
-            os.replace(path, target)
-            return path.name
-        return None
+
+    def _rejected_fingerprints(self, programme_id: str) -> set[str]:
+        with get_session() as db:
+            rows = (
+                db.query(ProgramWatchRejectionRecord.fingerprint)
+                .filter(ProgramWatchRejectionRecord.programme_id == programme_id)
+                .all()
+            )
+            return {row.fingerprint for row in rows}
+
+    def _record_rejection(self, fingerprint: str, programme_id: str, filename: str, detail: str) -> None:
+        with get_session() as db:
+            if db.get(ProgramWatchRejectionRecord, fingerprint[:480]) is not None:
+                return
+            db.add(
+                ProgramWatchRejectionRecord(
+                    fingerprint=fingerprint[:480],
+                    programme_id=programme_id,
+                    filename=(filename or "")[:300],
+                    detail=(detail or "")[:500],
+                    created_at=utcnow(),
+                )
+            )
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
 
     def _ensure_email_source(self) -> None:
         with get_session() as db:

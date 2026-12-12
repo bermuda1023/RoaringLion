@@ -13,15 +13,23 @@ from fastapi.testclient import TestClient
 
 import app.db.database as dbmod
 from app.db.database import get_session, init_engine
-from app.db.models import ContractNoteRecord, ContractRecord, ProgrammeModelRecipeRecord, SubmissionDraftRecord
+from app.db.models import (
+    ContractNoteRecord,
+    ContractRecord,
+    ProgrammeModelRecipeRecord,
+    SimSetRecord,
+    SubmissionDraftRecord,
+)
 from app.models.intake import IntakeExtractedData, IntakeLayerDraft, YearlyExposureFactor
 from app.routes_program_changes import create_program_changes_router
+from app.services import program_changes
 from app.services.program_changes import (
     accept_change_note,
     assess_intake_draft,
     assess_ready_drafts,
     dismiss_change_note,
     list_program_changes,
+    opt_in_recipe_rerun,
 )
 
 _FROZEN = (
@@ -58,17 +66,54 @@ def isolated_db(tmp_path):
         dbmod._SessionLocal = original_session
 
 
+def _imported_modules(node: ast.AST) -> list[str]:
+    imported: list[str] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Import):
+            imported.extend(alias.name for alias in child.names)
+        elif isinstance(child, ast.ImportFrom) and child.module:
+            imported.append(child.module)
+    return imported
+
+
+def _banned_import(name: str) -> bool:
+    return "exposure" in name or "cat_model" in name or name.endswith(".main")
+
+
 def test_change_assessment_does_not_import_location_or_recipe_modules():
     root = Path(__file__).resolve().parents[1] / "app"
-    for rel in ("services/program_changes.py", "routes_program_changes.py", "db/program_changes.py", "models/program_changes.py"):
+    service = ast.parse((root / "services/program_changes.py").read_text())
+    executor = next(
+        node for node in service.body if isinstance(node, ast.FunctionDef) and node.name == "_default_recipe_executor"
+    )
+    assert _imported_modules(executor) == [
+        "app.services.cat_model_recipes",
+        "app.services.contracts",
+        "app.services.lineage",
+        "app.services.sim_sets",
+    ]
+    attached_false = False
+    for child in ast.walk(executor):
+        if not isinstance(child, ast.Call) or not isinstance(child.func, ast.Name):
+            continue
+        assert child.func.id not in {
+            "run_book_model_revaluation",
+            "get_or_init_programme_recipe",
+            "ensure_exposure_databases_seeded",
+        }
+        if child.func.id == "ExecuteRecipeRequest":
+            attached_false = any(
+                kw.arg == "attach_to_programme" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in child.keywords
+            )
+    assert attached_false
+    for node in service.body:
+        if node is executor:
+            continue
+        assert not any(_banned_import(name) for name in _imported_modules(node))
+    for rel in ("routes_program_changes.py", "db/program_changes.py", "models/program_changes.py"):
         tree = ast.parse((root / rel).read_text())
-        imported: list[str] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.append(node.module)
-        assert not any("exposure" in name or "cat_model" in name or name.endswith(".main") for name in imported)
+        assert not any(_banned_import(name) for name in _imported_modules(tree))
 
 
 def _add_contract(
@@ -271,6 +316,8 @@ def test_explicit_upload_and_resolved_confirm_are_choices_and_leave_terms(isolat
     assert "profile.external_file_path" in dropped.applied_fields
     assert dropped.rerun.state == "NOT_APPLICABLE"
     assert dropped.rerun.launched is False
+    assert dropped.notes
+    assert "Modelling:" not in dropped.notes[0].body
     after = _fingerprint("prog-apex")
     assert after["cols"] == before["cols"]
     assert after["profile"]["unique_code"] == "APEX-27"
@@ -444,6 +491,16 @@ def test_model_input_is_flagged_only_when_enabled_and_never_launched(isolated_db
     assert review.rerun.entry_point == "execute_programme_recipe"
     assert set(review.rerun.model_input_keys) == {"simSetId", "exposureTivM"}
     assert review.job_launched is False
+    note = review.notes[0].body
+    assert "Modelling:" in note
+    assert "sim-base" in note and "sim-vendor-update" in note
+    assert "submission.yelt" in note
+    assert "programme_model_recipes.peril_exposure_tiv" in note
+    assert "1250" in note
+    assert "Location rows were not read" in note
+    assert "flagged label does not start" in note
+    assert "bind snapshot is locked" in note
+    assert "folder/apex.csv" in note
     flagged = assess_intake_draft("draft-yelt", enable_rerun=True)
     assert flagged.change_id == review.change_id
     assert flagged.rerun.state == "FLAGGED"
@@ -546,3 +603,250 @@ def test_router_lists_history_and_does_not_rewrite_human_notes(isolated_db):
 
     batch = assess_ready_drafts(enable_rerun=False, limit=20)
     assert all(change.job_launched is False and change.rerun.launched is False for change in batch.changes)
+
+
+def _add_sim(sim_id: str, *, trials: int = 100, events: int = 10, currency: str = "USD") -> None:
+    with get_session() as db:
+        db.add(
+            SimSetRecord(
+                sim_set_id=sim_id,
+                name=sim_id,
+                event_catalog_id="catalog-synth",
+                num_trials=trials,
+                total_events=events,
+                currency=currency,
+                parquet_path=f"synthetic/{sim_id}.parquet",
+                content_hash=f"hash-{sim_id}",
+            )
+        )
+        db.commit()
+
+
+def test_opt_in_rerun_uses_mocked_executor_only_after_gates(isolated_db):
+    calls: list[tuple[str, str]] = []
+    mode = {"raise": False}
+
+    def spy(programme_id: str, base_sim_set_id: str) -> dict[str, str]:
+        calls.append((programme_id, base_sim_set_id))
+        if mode["raise"]:
+            raise RuntimeError("synthetic")
+        return {"simSetId": "sim-derived", "recipeHash": "recipe-hash"}
+
+    original = program_changes._recipe_executor
+    program_changes._recipe_executor = spy
+    try:
+        _add_contract("prog-run", sim_set_id="sim-base")
+        runs = _add_recipe("prog-run", status="DRAFT", tiv=1000.0)
+        _add_draft(
+            "draft-run",
+            programme_id="prog-run",
+            match_status="EXPLICIT",
+            door="DROP_IN",
+            file_type="YELT",
+            sim_set_id="sim-applied",
+            source_ref="drop/apex.yelt",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                currency="USD",
+                field_confidence={"regionPerils": 0.95},
+                exposure_history=[YearlyExposureFactor(year=2026, tiv_m=1000.0, currency="USD")],
+            ),
+        )
+        before = _fingerprint("prog-run")
+        flagged = assess_intake_draft("draft-run", enable_rerun=True)
+        assert flagged.rerun.state == "FLAGGED"
+        assert flagged.rerun.launched is False
+        assert flagged.job_launched is False
+        assert calls == []
+        note = flagged.notes[0].body
+        assert "Modelling:" in note
+        assert "sim-base" in note and "sim-applied" in note
+        assert "submission.yelt" in note
+        assert "Location rows were not read" in note
+        assert "flagged label does not start" in note
+        assert "drop/apex.yelt" in note
+
+        with pytest.raises(ValueError, match="flagged label"):
+            opt_in_recipe_rerun(flagged.change_id, opt_in=False, base_sim_set_id="sim-house")
+        early = opt_in_recipe_rerun(flagged.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert early.rerun.state == "REFUSED"
+        assert early.rerun.refusal_code == "NOT_APPLIED"
+        assert early.rerun.launched is False
+        assert early.job_launched is False
+        assert calls == []
+
+        with get_session() as db:
+            contract = db.get(ContractRecord, "prog-run")
+            assert contract is not None
+            contract.sim_set_id = "sim-applied"
+            db.commit()
+        _add_sim("sim-applied", trials=200_000)
+        _add_sim("sim-house", trials=100)
+        over = opt_in_recipe_rerun(flagged.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert over.rerun.refusal_code == "OVER_BUDGET"
+        assert calls == []
+        with get_session() as db:
+            applied = db.get(SimSetRecord, "sim-applied")
+            assert applied is not None
+            applied.num_trials = 100
+            recipe = db.get(ProgrammeModelRecipeRecord, "prog-run")
+            assert recipe is not None
+            recipe.status = "LOCKED_AT_BIND"
+            recipe.bound_snapshot_json = json.dumps({"recipe_hash": "stale-hash", "sim_set_id": "sim-applied"})
+            db.commit()
+        stale = opt_in_recipe_rerun(flagged.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert stale.rerun.refusal_code == "STALE_RECIPE"
+        assert "stale" in stale.rerun.reason.lower()
+        assert calls == []
+        with get_session() as db:
+            recipe = db.get(ProgrammeModelRecipeRecord, "prog-run")
+            assert recipe is not None
+            recipe.status = "DRAFT"
+            recipe.bound_snapshot_json = None
+            db.commit()
+
+        unset = opt_in_recipe_rerun(flagged.change_id, opt_in=True, base_sim_set_id=None)
+        assert unset.rerun.refusal_code == "BASE_SIM_UNSET"
+        scaled = opt_in_recipe_rerun(flagged.change_id, opt_in=True, base_sim_set_id="sim-applied")
+        assert scaled.rerun.refusal_code == "SUBMISSION_FILE_AS_BASE"
+        assert calls == []
+
+        mode["raise"] = True
+        failed = opt_in_recipe_rerun(flagged.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert failed.rerun.state == "FAILED"
+        assert failed.rerun.launched is False
+        assert failed.job_launched is False
+        assert failed.rerun.reason.startswith("Recipe execution failed (RuntimeError)")
+        assert calls == [("prog-run", "sim-house")]
+        mode["raise"] = False
+
+        app = FastAPI()
+        app.include_router(create_program_changes_router())
+        client = TestClient(app)
+        refused = client.post(
+            f"/api/program-changes/{flagged.change_id}/rerun",
+            json={"optIn": False, "baseSimSetId": "sim-house"},
+        )
+        assert refused.status_code == 422
+        assert "flagged label" in refused.json()["detail"]
+        missing = client.post(
+            "/api/program-changes/missing-change/rerun",
+            json={"optIn": True, "baseSimSetId": "sim-house"},
+        )
+        assert missing.status_code == 404
+        ran = client.post(
+            f"/api/program-changes/{flagged.change_id}/rerun",
+            json={"optIn": True, "baseSimSetId": "sim-house"},
+        )
+        assert ran.status_code == 200, ran.text
+        body = ran.json()
+        assert body["rerun"]["state"] == "EXECUTED"
+        assert body["rerun"]["launched"] is True
+        assert body["rerun"]["optIn"] is True
+        assert body["rerun"]["refusalCode"] is None
+        assert body["jobLaunched"] is True
+        assert body["termsChanged"] is False
+        assert calls == [("prog-run", "sim-house"), ("prog-run", "sim-house")]
+        again = client.post(
+            f"/api/program-changes/{flagged.change_id}/rerun",
+            json={"optIn": True, "baseSimSetId": "sim-house"},
+        )
+        assert again.status_code == 200, again.text
+        assert again.json()["rerun"]["state"] == "DUPLICATE"
+        assert again.json()["rerun"]["refusalCode"] == "DUPLICATE"
+        assert again.json()["rerun"]["launched"] is False
+        assert again.json()["jobLaunched"] is False
+        assert calls == [("prog-run", "sim-house"), ("prog-run", "sim-house")]
+
+        after = _fingerprint("prog-run")
+        assert after["cols"]["sim_set_id"] == "sim-applied"
+        assert after["cols"]["status"] == before["cols"]["status"]
+        assert after["cols"]["limit"] == before["cols"]["limit"]
+        assert after["cols"]["deposit_premium"] == before["cols"]["deposit_premium"]
+        assert after["cols"]["perils_json"] == before["cols"]["perils_json"]
+        assert after["recipe_runs"] == runs
+        assert after["recipe_status"] == "DRAFT"
+        assert after["recipe_tiv"] == before["recipe_tiv"]
+        assert ("note-human-prog-run", "Human: do not overwrite this slip note.", "Lead Underwriter") in after["notes"]
+        accepted = accept_change_note(flagged.notes[0].note_id, author="Reviewer")
+        assert accepted.body == note
+        assert "Modelling:" in accepted.body
+        assert "submission.yelt" in accepted.body
+        stored = _fingerprint("prog-run")
+        assert accepted.body in {row[1] for row in stored["notes"]}
+        assert ("note-human-prog-run", "Human: do not overwrite this slip note.", "Lead Underwriter") in stored["notes"]
+
+        _add_contract("prog-tiv", sim_set_id="sim-base")
+        _add_recipe("prog-tiv", tiv=1000.0)
+        _add_draft(
+            "draft-tiv",
+            programme_id="prog-tiv",
+            match_status="EXPLICIT",
+            file_type="EXCEL",
+            source_ref="slip/apex.xlsx",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                currency="USD",
+                field_confidence={"regionPerils": 0.95},
+                exposure_history=[YearlyExposureFactor(year=2026, tiv_m=1250.0, currency="USD")],
+            ),
+        )
+        tiv_only = assess_intake_draft("draft-tiv", enable_rerun=True)
+        assert any(item.key == "exposureTivM" and item.kind == "MODEL_INPUT" for item in tiv_only.items)
+        tiv_refused = opt_in_recipe_rerun(tiv_only.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert tiv_refused.rerun.refusal_code == "NOT_APPLIED"
+        assert "portfolio weights" in tiv_refused.rerun.reason
+        assert "Modelling:" in tiv_only.notes[0].body
+        assert "programme_model_recipes.peril_exposure_tiv" in tiv_only.notes[0].body
+
+        _add_contract("prog-suggest")
+        _add_recipe("prog-suggest")
+        _add_draft(
+            "draft-suggest",
+            programme_id="prog-suggest",
+            match_status="MATCHED",
+            file_type="YELT",
+            sim_set_id="sim-other",
+        )
+        suggestion = assess_intake_draft("draft-suggest", enable_rerun=True)
+        blocked = opt_in_recipe_rerun(suggestion.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert blocked.rerun.refusal_code == "NOT_CONFIRMED"
+        assert blocked.rerun.launched is False
+
+        _add_contract("prog-legacy", sim_set_id="sim-base")
+        _add_recipe("prog-legacy")
+        _add_draft(
+            "draft-legacy",
+            programme_id="prog-legacy",
+            match_status="",
+            file_type="YELT",
+            sim_set_id="sim-legacy",
+        )
+        legacy = assess_intake_draft("draft-legacy", enable_rerun=True)
+        assert legacy.link_authority == "CONFIRMED_CHOICE"
+        inferred = opt_in_recipe_rerun(legacy.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert inferred.rerun.refusal_code == "INFERRED_MATCH"
+        assert inferred.rerun.launched is False
+
+        _add_contract("prog-same", path="Email from broker: same")
+        _add_draft(
+            "draft-quiet",
+            programme_id="prog-same",
+            match_status="EXPLICIT",
+            source_ref="Email from broker: same",
+            file_type="TEXT",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                field_confidence={"regionPerils": 0.2},
+            ),
+        )
+        quiet = assess_intake_draft("draft-quiet", enable_rerun=True)
+        assert quiet.outcome == "UNCHANGED"
+        immaterial = opt_in_recipe_rerun(quiet.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert immaterial.rerun.refusal_code == "NOT_MATERIAL"
+        assert calls == [("prog-run", "sim-house"), ("prog-run", "sim-house")]
+    finally:
+        program_changes._recipe_executor = original

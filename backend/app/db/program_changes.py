@@ -84,6 +84,24 @@ class ProgramChangeFieldWriteRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+class ProgramChangeRerunRecord(Base):
+    """One opt-in execution for a programme, recipe hash, and applied sim set.
+
+    A successful key is not executed again. Assessment never inserts this row.
+    """
+
+    __tablename__ = "program_change_reruns"
+
+    rerun_key: Mapped[str] = mapped_column(String(220), primary_key=True)
+    change_id: Mapped[str] = mapped_column(String(40), index=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    state: Mapped[str] = mapped_column(String(20), default="RUNNING")
+    base_sim_set_id: Mapped[str] = mapped_column(String(80), default="")
+    detail: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
 def ensure_program_change_tables() -> None:
     """Create the change-assessment tables on the current engine if they are missing."""
     from app.db import database as dbmod
@@ -94,3 +112,4 @@ def ensure_program_change_tables() -> None:
     ProgramChangeRecord.__table__.create(bind=bind, checkfirst=True)
     ProgramChangeNoteRecord.__table__.create(bind=bind, checkfirst=True)
     ProgramChangeFieldWriteRecord.__table__.create(bind=bind, checkfirst=True)
+    ProgramChangeRerunRecord.__table__.create(bind=bind, checkfirst=True)

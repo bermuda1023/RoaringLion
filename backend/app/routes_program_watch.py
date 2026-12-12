@@ -1,4 +1,10 @@
-"""HTTP surface for opt-in programme monitoring. Ticks are manual; nothing here dials IMAP."""
+"""HTTP surface for programme monitoring.
+
+The periodic runner starts only when the deployment flag is set. This router
+does not dial IMAP itself. A tick calls the existing intake poll when the email
+source is enabled and credentials are configured. The synthetic door is off
+unless the test flag is set.
+"""
 
 from __future__ import annotations
 
@@ -10,11 +16,13 @@ from app.models.intake import EmailMessageInput
 from app.models.program_watch import (
     ProgramWatchEventOut,
     ProgramWatchQueueResult,
+    ProgramWatchRejectionOut,
     ProgramWatchSourceOut,
     ProgramWatchSourceUpdate,
     ProgramWatchStatus,
     ProgramWatchTickResult,
 )
+from app.services.program_watch_scheduler import synthetic_enabled
 from app.services.contracts import ContractStore
 from app.services.intake import PayloadTooLargeError
 from app.services.lineage import LineageRegistry
@@ -29,7 +37,7 @@ def create_program_watch_router(
     lineage: LineageRegistry,
     base_sim_id: str,
     on_cms_mutated: Callable[[], None] | None = None,
-) -> APIRouter:
+) -> tuple[APIRouter, ProgramWatchService]:
     router = APIRouter(prefix="/api/program-watch", tags=["program-watch"])
     svc = ProgramWatchService(
         contract_store=contract_store,
@@ -72,9 +80,18 @@ def create_program_watch_router(
             raise HTTPException(status_code=422, detail="kind must be DRAFT_PENDING or DRAFT_CONFIRMED.")
         return svc.list_events(kind=kind, programme_id=programme_id, limit=limit)
 
+    @router.get("/rejections", response_model=list[ProgramWatchRejectionOut])
+    def list_rejections(
+        programme_id: str | None = Query(default=None, alias="programmeId"),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> list[ProgramWatchRejectionOut]:
+        return svc.list_rejections(programme_id=programme_id, limit=limit)
+
     @router.post("/synthetic/email", response_model=ProgramWatchQueueResult)
     def queue_synthetic_email(body: EmailMessageInput) -> ProgramWatchQueueResult:
-        """Queue a fixture message on local disk. Does not connect to a mailbox."""
+        """Queue a fixture message. Disabled unless the test flag is set."""
+        if not synthetic_enabled():
+            raise HTTPException(status_code=404, detail="Synthetic email is disabled.")
         try:
             return svc.queue_synthetic_email(body)
         except PayloadTooLargeError as exc:
@@ -82,4 +99,4 @@ def create_program_watch_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    return router
+    return router, svc

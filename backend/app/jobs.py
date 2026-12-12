@@ -1,8 +1,10 @@
 """Startup registration for programme monitoring and change assessment.
 
-Monitoring runs only on `POST /api/program-watch/tick`. That tick does not open
-a mailbox. Change assessment is mounted here and called from the tick. It does
-not register itself and does not start a thread.
+The watch runner starts only when `ROARING_LION_PROGRAM_WATCH_SCHEDULER` is set.
+Enabling a source does not start it. A tick calls the existing IMAP poll when
+that source is enabled and credentials are configured. Change assessment is
+mounted here. The tick calls `assess_ready_drafts` with rerun flagging off and
+does not call `opt_in_recipe_rerun`.
 """
 
 from __future__ import annotations
@@ -34,15 +36,18 @@ def register_background_jobs(
     app.state.lineage = lineage
     app.state.base_sim_id = base_sim_id
     app.state.on_cms_mutated = on_cms_mutated
-    app.include_router(
-        create_program_watch_router(
-            contract_store=contract_store,
-            sim_store=sim_store,
-            lineage=lineage,
-            base_sim_id=base_sim_id,
-            on_cms_mutated=on_cms_mutated,
-        )
+    router, watch = create_program_watch_router(
+        contract_store=contract_store,
+        sim_store=sim_store,
+        lineage=lineage,
+        base_sim_id=base_sim_id,
+        on_cms_mutated=on_cms_mutated,
     )
+    app.state.program_watch = watch
+    app.include_router(router)
+    if watch.start_scheduler_if_deployed():
+        logger.info("Programme watch scheduler started.")
+    app.on_event("shutdown")(watch.stop_scheduler)
     _register_program_changes(app)
 
 

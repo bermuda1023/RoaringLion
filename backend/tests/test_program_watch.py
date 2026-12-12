@@ -1,11 +1,13 @@
-"""Synthetic programme-watch ticks. No mailbox and no scheduler thread."""
+"""Programme-watch ticks. IMAP is mocked. The scheduler starts only in tests that opt in."""
 
 from __future__ import annotations
 
 import base64
 import threading
+import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.db.database import get_data_dir, get_session
@@ -15,6 +17,16 @@ from app.services.intake import SubmissionIntakeService
 from app.services import program_watch as watch_mod
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _watch_flags(monkeypatch):
+    monkeypatch.setenv("ROARING_LION_PROGRAM_WATCH_SYNTHETIC", "1")
+    monkeypatch.delenv("ROARING_LION_PROGRAM_WATCH_SCHEDULER", raising=False)
+    yield
+    watch = getattr(client.app.state, "program_watch", None)
+    if watch is not None:
+        watch.stop_scheduler(timeout=2)
 
 
 def _b64(text: str) -> str:
@@ -51,6 +63,7 @@ def test_status_is_inactive_and_hides_credentials(monkeypatch):
     res = client.get("/api/program-watch/status")
     assert res.status_code == 200, res.text
     body = res.json()
+    assert body["schedulerOptIn"] is False
     assert body["schedulerActive"] is False
     assert body["liveMail"] is False
     assert body["credentialsConfigured"] is True
@@ -403,3 +416,246 @@ def test_unknown_programme_and_missing_message_id_are_rejected():
         json={"sender": "broker@example.test", "subject": "No id", "bodyText": "x", "attachments": []},
     )
     assert no_id.status_code == 422
+
+
+def test_synthetic_email_is_absent_without_the_flag(monkeypatch):
+    monkeypatch.delenv("ROARING_LION_PROGRAM_WATCH_SYNTHETIC", raising=False)
+    missing = client.post(
+        "/api/program-watch/synthetic/email",
+        json={
+            "messageId": "msg-hidden",
+            "sender": "broker@example.test",
+            "subject": "Hidden",
+            "bodyText": "Hidden",
+            "attachments": [],
+        },
+    )
+    assert missing.status_code == 404
+
+
+def test_every_message_excerpt_event_is_committed_before_assessment(monkeypatch):
+    """Several messages in one tick each have a committed excerpt event before assessment runs."""
+    from app.services import program_changes as changes
+    from app.services.program_watch_store import ProgramWatchEventRecord
+
+    snapshots: list[dict[str, str]] = []
+    real = changes.assess_ready_drafts
+
+    def spy(**kwargs):
+        with get_session() as db:
+            rows = db.query(ProgramWatchEventRecord).all()
+        snapshots.append({row.idempotency_key: row.email_text or "" for row in rows})
+        return real(**kwargs)
+
+    monkeypatch.setattr(changes, "assess_ready_drafts", spy)
+    client.put("/api/program-watch/sources/email", json={"enabled": True})
+    alpha = "Watch excerpt alpha: raise the occurrence retention."
+    beta = "Watch excerpt beta: hold the ceded commission."
+    for message_id, sentence in (("msg-order-1", alpha), ("msg-order-2", beta)):
+        queued = client.post(
+            "/api/program-watch/synthetic/email",
+            json={
+                "messageId": message_id,
+                "sender": "broker@example.test",
+                "subject": f"prog-farmers-us-27 {message_id}",
+                "bodyText": f"prog-farmers-us-27\n{sentence}",
+                "attachments": [{"filename": "slip.txt", "contentBase64": _b64("schedule rows only")}],
+            },
+        )
+        assert queued.status_code == 200, queued.text
+    tick = client.post("/api/program-watch/tick")
+    assert tick.status_code == 200, tick.text
+    assert snapshots, "assessment did not run"
+    for snap in snapshots:
+        assert alpha in snap.get("email:msg-order-1:att:0:slip.txt", "")
+        assert beta in snap.get("email:msg-order-2:att:0:slip.txt", "")
+
+
+def test_mocked_imap_commits_each_excerpt_before_assessment(monkeypatch):
+    import socket
+    from email.message import EmailMessage
+
+    import app.services.intake as intake_mod
+    from app.services import program_changes as changes
+    from app.services.program_watch_store import ProgramWatchEventRecord
+
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("live socket")),
+    )
+    alpha = "Watch excerpt alpha from imap."
+    beta = "Watch excerpt beta from imap."
+    raws: dict[bytes, bytes] = {}
+    for num, sentence, message_id in (
+        (b"1", alpha, "imap-order-1"),
+        (b"2", beta, "imap-order-2"),
+    ):
+        message = EmailMessage()
+        message["Message-ID"] = f"<{message_id}@test>"
+        message["From"] = "broker@example.test"
+        message["Subject"] = f"prog-farmers-us-27 {message_id}"
+        message.set_content(f"prog-farmers-us-27\n{sentence}\n")
+        message.add_attachment(b"schedule rows only\n", maintype="text", subtype="plain", filename="slip.txt")
+        raws[num] = message.as_bytes()
+
+    class FakeIMAP:
+        def __init__(self, host, port, ssl_context=None):
+            self.host = host
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, user, password):
+            return ("OK", [b"ok"])
+
+        def select(self, mailbox):
+            return ("OK", [b"2"])
+
+        def search(self, charset, criterion):
+            assert criterion == "UNSEEN"
+            return ("OK", [b"1 2"])
+
+        def fetch(self, num, cmd):
+            if "RFC822.SIZE" in cmd:
+                return ("OK", [f"{num.decode()} (RFC822.SIZE {len(raws[num])})".encode()])
+            return ("OK", [(b"1 (BODY[] {10})", raws[num])])
+
+        def store(self, num, op, flags):
+            return ("OK", [b"ok"])
+
+    monkeypatch.setattr(intake_mod.imaplib, "IMAP4_SSL", FakeIMAP)
+    snapshots: list[dict[str, str]] = []
+    real = changes.assess_ready_drafts
+
+    def spy(**kwargs):
+        with get_session() as db:
+            rows = db.query(ProgramWatchEventRecord).all()
+        snapshots.append({row.idempotency_key: row.email_text or "" for row in rows})
+        return real(**kwargs)
+
+    monkeypatch.setattr(changes, "assess_ready_drafts", spy)
+    monkeypatch.setenv("ROARING_LION_EMAIL_IMAP_HOST", "imap.example.test")
+    monkeypatch.setenv("ROARING_LION_EMAIL_USERNAME", "submissions@example.test")
+    monkeypatch.setenv("ROARING_LION_EMAIL_PASSWORD", "secret")
+    monkeypatch.setenv("ROARING_LION_SUBMISSIONS_EMAIL", "submissions@example.test")
+    client.put("/api/program-watch/sources/email", json={"enabled": True})
+    tick = client.post("/api/program-watch/tick")
+    assert tick.status_code == 200, tick.text
+    assert tick.json()["liveMail"] is True
+    assert tick.json()["emailProcessed"] >= 2
+    assert snapshots
+    for snap in snapshots:
+        joined = "\n".join(snap.values())
+        assert alpha in joined
+        assert beta in joined
+    from app.db.program_changes import ProgramChangeRerunRecord
+
+    with get_session() as db:
+        assert db.query(ProgramChangeRerunRecord).count() == 0
+
+
+def test_failed_folder_file_stays_in_place(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ROARING_LION_SUBMISSIONS_FOLDER_ROOT", str(tmp_path / "root"))
+    programme_id = "prog-eurowind-27"
+    assert client.put(
+        f"/api/intake/programmes/{programme_id}/watched-folder",
+        json={"watchedFolder": "euro-2027"},
+    ).status_code == 200
+    assert client.put(f"/api/program-watch/sources/folders/{programme_id}", json={"enabled": True}).status_code == 200
+    folder = tmp_path / "root" / "euro-2027"
+    folder.mkdir(parents=True, exist_ok=True)
+    bad = folder / "bad.xlsx"
+    good = folder / "note.txt"
+    bad_bytes = b"this is not a workbook"
+    bad.write_bytes(bad_bytes)
+    good.write_text("Euro wind folder note\n", encoding="utf-8")
+    modified = bad.stat().st_mtime_ns
+    tick = client.post("/api/program-watch/tick")
+    assert tick.status_code == 200, tick.text
+    assert bad.read_bytes() == bad_bytes
+    assert bad.stat().st_mtime_ns == modified
+    assert good.read_text(encoding="utf-8") == "Euro wind folder note\n"
+    assert not (folder / ".program_watch_rejected").exists()
+    rejected = client.get("/api/program-watch/rejections", params={"programmeId": programme_id}).json()
+    assert any(
+        row["filename"] == "bad.xlsx" and row["fingerprint"].startswith(f"folder:{programme_id}:bad.xlsx:")
+        for row in rejected
+    )
+    assert any(
+        ev["sourceFilename"] == "note.txt" and ev["programmeId"] == programme_id for ev in _events("DRAFT_PENDING")
+    )
+    client.put(f"/api/program-watch/sources/folders/{programme_id}", json={"enabled": False})
+    client.put(f"/api/intake/programmes/{programme_id}/watched-folder", json={"watchedFolder": None})
+
+
+def test_scheduler_stays_off_until_deployment_opt_in_and_ticks_on_a_mock(monkeypatch):
+    import socket
+
+    import app.services.intake as intake_mod
+    from app.db.program_changes import ProgramChangeRerunRecord
+    from app.models.intake import EmailPollResult
+
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("live socket")),
+    )
+    monkeypatch.setattr(
+        intake_mod.imaplib,
+        "IMAP4_SSL",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("live imap")),
+    )
+    calls = {"n": 0}
+
+    def fake_poll(self, max_messages=20, on_message=None):
+        calls["n"] += 1
+        return EmailPollResult(
+            connected=True,
+            inbox_address="submissions@example.test",
+            processed_count=0,
+            skipped_count=0,
+            drafts=[],
+        )
+
+    monkeypatch.setattr(SubmissionIntakeService, "poll_email_inbox", fake_poll)
+    svc = client.app.state.program_watch
+    with get_session() as db:
+        reruns_before = db.query(ProgramChangeRerunRecord).count()
+    assert svc.start_scheduler_if_deployed() is False
+    client.put("/api/program-watch/sources/email", json={"enabled": True})
+    with get_session() as db:
+        assert db.query(ProgramChangeRerunRecord).count() == reruns_before
+    quiet = client.get("/api/program-watch/status").json()
+    assert quiet["schedulerOptIn"] is False
+    assert quiet["schedulerActive"] is False
+    assert not any(thread.name == "program-watch" for thread in threading.enumerate())
+
+    monkeypatch.setenv("ROARING_LION_EMAIL_IMAP_HOST", "imap.example.test")
+    monkeypatch.setenv("ROARING_LION_EMAIL_USERNAME", "submissions@example.test")
+    monkeypatch.setenv("ROARING_LION_EMAIL_PASSWORD", "secret")
+    monkeypatch.setenv("ROARING_LION_SUBMISSIONS_EMAIL", "submissions@example.test")
+    armed = client.get("/api/program-watch/status").json()
+    assert armed["liveMail"] is True
+    assert armed["schedulerActive"] is False
+
+    assert svc.start_scheduler(interval_seconds=0.05) is True
+    assert svc.start_scheduler(interval_seconds=0.05) is False
+    assert len([thread for thread in threading.enumerate() if thread.name == "program-watch"]) == 1
+    deadline = time.time() + 2
+    while calls["n"] < 2 and time.time() < deadline:
+        time.sleep(0.02)
+    assert calls["n"] >= 2
+    svc.stop_scheduler(timeout=2)
+    assert svc._runner.running() is False
+    stopped = calls["n"]
+    time.sleep(0.25)
+    assert calls["n"] == stopped
+
+    monkeypatch.setenv("ROARING_LION_PROGRAM_WATCH_SCHEDULER", "1")
+    assert svc.start_scheduler_if_deployed() is True
+    assert client.get("/api/program-watch/status").json()["schedulerOptIn"] is True
+    svc.stop_scheduler(timeout=2)

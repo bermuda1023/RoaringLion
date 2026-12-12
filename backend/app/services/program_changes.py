@@ -8,7 +8,10 @@ diff is stored for review and nothing on the programme is written. ``EXPLICIT``
 (manual upload, watched folder, or a reviewer patch) and a ``CONFIRMED`` draft
 are confirmed choices. Confirmed choices may fill an empty source path and may
 add a reviewable note. They do not bind, do not change financial terms, and do
-not launch a model job. Ambiguous and unresolved drafts are ignored.
+not launch a model job. ``enable_rerun`` only sets a FLAGGED label. The model
+run is a separate opt-in, and only for a confirmed choice whose material inputs
+are already on the programme and still valid. Ambiguous and unresolved drafts
+are ignored.
 """
 
 from __future__ import annotations
@@ -23,11 +26,19 @@ from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
-from app.db.models import ContractNoteRecord, ContractRecord, ProgrammeModelRecipeRecord, SubmissionDraftRecord
+from app.db.models import (
+    ContractNoteRecord,
+    ContractRecord,
+    LineageManifestRecord,
+    ProgrammeModelRecipeRecord,
+    SimSetRecord,
+    SubmissionDraftRecord,
+)
 from app.db.program_changes import (
     ProgramChangeFieldWriteRecord,
     ProgramChangeNoteRecord,
     ProgramChangeRecord,
+    ProgramChangeRerunRecord,
     ensure_program_change_tables,
 )
 from app.models.intake import IntakeExtractedData, IntakeFileKind, IntakeMatchStatus
@@ -43,6 +54,10 @@ _EXTERNAL_PATH = "profile.external_file_path"
 _PATH_JSON_KEY = "external_file_path"
 _STATED_CONFIDENCE = 0.8
 _MONEY_TOLERANCE = 0.01
+_MATERIAL_TIV_FRACTION = 0.01
+_MAX_RERUN_TRIALS = 100_000
+_MAX_RERUN_EVENTS = 500_000
+_MAX_RECIPE_RUNS = 12
 _NOTE_BODY_LIMIT = 4000
 _RECIPE_ENTRY = "execute_programme_recipe"
 _RECIPE_MACHINERY = "app.services.cat_model_recipes.execute_programme_recipe"
@@ -97,7 +112,7 @@ def assess_ready_drafts(
     timestamp, or any newer timestamp, so a full page can move and a later
     confirmation is not left behind. A failed call is the caller's concern:
     this function commits the page or raises before returning. The assessment
-    row does not duplicate.
+    row does not duplicate. ``enable_rerun`` does not execute a recipe.
     """
     ensure_program_change_tables()
     capped = max(1, min(int(limit), 200))
@@ -217,6 +232,206 @@ def dismiss_change_note(note_id: str) -> ProgramChangeNoteOut:
         return _note_out(note, change)
 
 
+def opt_in_recipe_rerun(
+    change_id: str,
+    *,
+    opt_in: bool = False,
+    base_sim_set_id: str | None = None,
+) -> ProgramChangeOut:
+    """Run the stored recipe only when this call opts in and every gate passes.
+
+    Assessment and a FLAGGED label do not call this. The executor is the existing
+    ``execute_programme_recipe`` with ``attach_to_programme`` false. It is not
+    called for a suggestion, a stale recipe, an unapplied file, or a duplicate key.
+    """
+    if not opt_in:
+        raise ValueError("optIn must be true. A flagged label does not start modelling.")
+    ensure_program_change_tables()
+    with get_session() as db:
+        change = db.get(ProgramChangeRecord, change_id)
+        if change is None:
+            raise KeyError(f"Change not found: {change_id}")
+        out = _opt_in_loaded(db, change, base_sim_set_id=(base_sim_set_id or "").strip())
+        db.commit()
+        return out
+
+
+def _opt_in_loaded(db, change: ProgramChangeRecord, *, base_sim_set_id: str) -> ProgramChangeOut:
+    items = [ChangeItem(**item) for item in json.loads(change.items_json or "[]")]
+    draft = db.get(SubmissionDraftRecord, change.draft_id)
+    contract = db.get(ContractRecord, change.programme_id) if change.programme_id else None
+    recipe = db.get(ProgrammeModelRecipeRecord, change.programme_id) if change.programme_id else None
+    refusal = _rerun_refusal(change, draft, contract, recipe, items, base_sim_set_id, db)
+    if refusal is not None:
+        code, reason = refusal
+        if code == "DUPLICATE":
+            flag = _stored_rerun(change, items, state="DUPLICATE", reason=reason, code="DUPLICATE", launched=False)
+        else:
+            flag = _stored_rerun(change, items, state="REFUSED", reason=reason, code=code, launched=False)
+        change.rerun_json = flag.model_dump_json()
+        change.updated_at = _utcnow()
+        db.flush()
+        return _to_out(db, change)
+
+    assert contract is not None and recipe is not None
+    applied_sim = contract.sim_set_id
+    rerun_key = f"{contract.programme_id}:{recipe.content_hash}:{applied_sim}"
+    existing = db.get(ProgramChangeRerunRecord, rerun_key)
+    if existing is not None and existing.state == "EXECUTED":
+        flag = _stored_rerun(
+            change,
+            items,
+            state="DUPLICATE",
+            reason="This recipe hash and applied sim set were already executed. The executor was not called again.",
+            code="DUPLICATE",
+            launched=False,
+        )
+        change.rerun_json = flag.model_dump_json()
+        change.updated_at = _utcnow()
+        db.flush()
+        return _to_out(db, change)
+    if existing is not None and existing.state == "RUNNING":
+        flag = _stored_rerun(
+            change,
+            items,
+            state="REFUSED",
+            reason="An opt-in run for this recipe and sim set is already in progress.",
+            code="IN_FLIGHT",
+            launched=False,
+        )
+        change.rerun_json = flag.model_dump_json()
+        change.updated_at = _utcnow()
+        db.flush()
+        return _to_out(db, change)
+
+    if existing is None:
+        existing = ProgramChangeRerunRecord(
+            rerun_key=rerun_key,
+            change_id=change.change_id,
+            programme_id=contract.programme_id,
+            state="RUNNING",
+            base_sim_set_id=base_sim_set_id,
+        )
+        db.add(existing)
+    else:
+        existing.state = "RUNNING"
+        existing.change_id = change.change_id
+        existing.base_sim_set_id = base_sim_set_id
+        existing.detail = ""
+        existing.updated_at = _utcnow()
+    savepoint = db.begin_nested()
+    try:
+        db.flush()
+        savepoint.commit()
+    except IntegrityError:
+        savepoint.rollback()
+        flag = _stored_rerun(
+            change,
+            items,
+            state="REFUSED",
+            reason="An opt-in run for this recipe and sim set is already in progress.",
+            code="IN_FLIGHT",
+            launched=False,
+        )
+        change.rerun_json = flag.model_dump_json()
+        change.updated_at = _utcnow()
+        db.flush()
+        return _to_out(db, change)
+
+    frozen = {name: getattr(contract, name) for name in _FROZEN_COLUMNS}
+    note_bodies = [
+        (row.note_id, row.body)
+        for row in db.query(ContractNoteRecord).filter(ContractNoteRecord.programme_id == contract.programme_id).all()
+    ]
+    try:
+        payload = _recipe_executor(contract.programme_id, base_sim_set_id)
+    except Exception as exc:
+        existing.state = "FAILED"
+        existing.detail = type(exc).__name__
+        existing.updated_at = _utcnow()
+        flag = _stored_rerun(
+            change,
+            items,
+            state="FAILED",
+            reason=f"Recipe execution failed ({type(exc).__name__}). It was not retried.",
+            code="FAILED",
+            launched=False,
+        )
+        change.rerun_json = flag.model_dump_json()
+        change.updated_at = _utcnow()
+        db.flush()
+        return _to_out(db, change)
+
+    db.expire(contract)
+    db.refresh(contract)
+    notes_now = [
+        (row.note_id, row.body)
+        for row in db.query(ContractNoteRecord).filter(ContractNoteRecord.programme_id == contract.programme_id).all()
+    ]
+    terms_moved = any(getattr(contract, name) != value for name, value in frozen.items()) or notes_now != note_bodies
+    if terms_moved:
+        existing.state = "FAILED"
+        existing.detail = "TERMS_CHANGED"
+        existing.updated_at = _utcnow()
+        flag = _stored_rerun(
+            change,
+            items,
+            state="FAILED",
+            reason="The executor changed programme terms or an existing note. The run is not treated as successful.",
+            code="FAILED",
+            launched=False,
+        )
+    else:
+        produced = ""
+        if isinstance(payload, dict):
+            produced = str(payload.get("simSetId") or payload.get("sim_set_id") or "")
+        existing.state = "EXECUTED"
+        existing.detail = produced[:80]
+        existing.updated_at = _utcnow()
+        flag = _stored_rerun(
+            change,
+            items,
+            state="EXECUTED",
+            reason=(
+                "Stored peril recipe was executed with attachToProgramme false. "
+                "The applied programme sim set was not replaced. The submission file was not the loss curve."
+            ),
+            code=None,
+            launched=True,
+        )
+    change.rerun_json = flag.model_dump_json()
+    change.updated_at = _utcnow()
+    db.flush()
+    return _to_out(db, change)
+
+
+def _recipe_executor(programme_id: str, base_sim_set_id: str) -> dict[str, str]:
+    return _default_recipe_executor(programme_id, base_sim_set_id)
+
+
+def _default_recipe_executor(programme_id: str, base_sim_set_id: str) -> dict[str, str]:
+    """Existing recipe execute. Does not attach the synthetic curve onto the programme."""
+    from app.services.cat_model_recipes import ExecuteRecipeRequest, execute_programme_recipe
+    from app.services.contracts import ContractStore
+    from app.services.lineage import LineageRegistry
+    from app.services.sim_sets import SimSetStore
+
+    store = ContractStore()
+    contract = store.get_contract(programme_id)
+    if contract is None:
+        raise KeyError(f"Programme not found: {programme_id}")
+    recipe = execute_programme_recipe(
+        contract,
+        ExecuteRecipeRequest(attach_to_programme=False),
+        contract_store=store,
+        sim_store=SimSetStore(),
+        lineage=LineageRegistry(persist=True),
+        base_sim_id=base_sim_set_id,
+        on_contracts_changed=None,
+    )
+    return {"simSetId": recipe.composite_sim_set_id or "", "recipeHash": recipe.content_hash}
+
+
 def _assess_loaded(db, draft: SubmissionDraftRecord, *, enable_rerun: bool) -> ProgramChangeOut:
     extracted = _load_extracted(draft.extracted_json)
     authority, programme_id, outcome = _classify(draft)
@@ -315,7 +530,7 @@ def _assess_loaded(db, draft: SubmissionDraftRecord, *, enable_rerun: bool) -> P
         applied=applied,
     )
     if outcome_value == "CHANGED":
-        note = _draft_note(row, contract, items, authority)
+        note = _draft_note(row, contract, items, authority, recipe)
         db.add(note)
     return _insert_change(db, row)
 
@@ -574,8 +789,20 @@ def _tiv_item(
             source="submission.exposureHistory",
             reason="Currencies differ or one is blank, so this TIV is not a model-input change.",
         )
-    if abs(incoming - prior) <= _MONEY_TOLERANCE:
+    delta = abs(incoming - prior)
+    fraction = delta / prior if prior else 1.0
+    if delta <= _MONEY_TOLERANCE:
         return None
+    if fraction < _MATERIAL_TIV_FRACTION:
+        return ChangeItem(
+            key="exposureTivM",
+            kind="INFORMATIONAL",
+            label="Exposure TIV",
+            current=prior,
+            incoming=round(incoming, 4),
+            source="programme_model_recipes.peril_exposure_tiv",
+            reason="TIV change is under 1% and is not a material model input. Location rows are not read.",
+        )
     return ChangeItem(
         key="exposureTivM",
         kind="MODEL_INPUT",
@@ -654,7 +881,7 @@ def _maybe_upgrade_rerun(db, row: ProgramChangeRecord, *, enable_rerun: bool) ->
             "state": "FLAGGED",
             "enabled": True,
             "launched": False,
-            "reason": "Model input change is flagged. No job was launched.",
+            "reason": "Flagged only. A flagged label does not start modelling.",
         }
     )
     row.rerun_json = upgraded.model_dump_json()
@@ -698,7 +925,7 @@ def _rerun_flag(
             enabled=False,
             launched=False,
             valid=True,
-            reason="Rerun flagging is off. Review the model input change. No job was launched.",
+            reason="Rerun flagging is off. A flagged label does not start modelling.",
             machinery=_RECIPE_MACHINERY,
             entry_point=_RECIPE_ENTRY,
             programme_id=programme_id,
@@ -709,7 +936,7 @@ def _rerun_flag(
         enabled=True,
         launched=False,
         valid=True,
-        reason="Model input change is flagged. No job was launched.",
+        reason="Flagged only. A flagged label does not start modelling.",
         machinery=_RECIPE_MACHINERY,
         entry_point=_RECIPE_ENTRY,
         programme_id=programme_id,
@@ -729,23 +956,286 @@ def _blocked_or_idle(authority: str, *, enable_rerun: bool, valid: bool, keys: l
     )
 
 
+def _modelling_lines(
+    items: list[ChangeItem],
+    contract: ContractRecord,
+    recipe: ProgrammeModelRecipeRecord | None,
+) -> list[str]:
+    """Substantive modelling text for the reviewable note. A file path is not enough."""
+    model_items = [item for item in items if item.kind in {"MODEL_INPUT", "MODELLING_TREATMENT"}]
+    if not model_items:
+        return []
+    lines = [
+        (
+            "Modelling: this assessment did not change the programme sim set, peril recipe, "
+            "or bind snapshot, and it did not start a model run. A flagged label does not start modelling."
+        ),
+        "Modelling: Location rows were not read, and no location table was loaded.",
+    ]
+    for item in model_items:
+        if item.kind == "MODEL_INPUT" and item.key == "simSetId":
+            lines.append(
+                "Modelling: the programme sim set is "
+                f"{contract.sim_set_id} and the confirmed submission sim set is {item.incoming}. "
+                f"Source {item.source}. The submission file is not executed by a flagged label."
+            )
+        elif item.kind == "MODEL_INPUT" and item.key == "exposureTivM":
+            lines.append(
+                "Modelling: recipe peril TIV sums to "
+                f"{item.current} and the confirmed submission TIV is {item.incoming}. "
+                f"Source {item.source}. TIV is not written onto the recipe and is not a portfolio weight."
+            )
+        else:
+            lines.append(
+                f"Modelling: {item.label} is a treatment difference, current {item.current}, "
+                f"incoming {item.incoming}. Source {item.source}. Treatment is not applied."
+            )
+    if recipe is not None and recipe.status == "LOCKED_AT_BIND":
+        lines.append(
+            "Modelling: the bind snapshot is locked. Peril runs and the snapshot hash are not edited."
+        )
+    return lines
+
+
+def _stored_rerun(
+    change: ProgramChangeRecord,
+    items: list[ChangeItem],
+    *,
+    state: str,
+    reason: str,
+    code: str | None,
+    launched: bool,
+) -> RerunFlag:
+    keys = [item.key for item in items if item.kind in {"MODEL_INPUT", "MODELLING_TREATMENT"}]
+    return RerunFlag(
+        state=state,  # type: ignore[arg-type]
+        enabled=True,
+        launched=launched,
+        valid=state == "EXECUTED",
+        opt_in=True,
+        refusal_code=code,
+        reason=reason,
+        machinery=_RECIPE_MACHINERY,
+        entry_point=_RECIPE_ENTRY,
+        programme_id=change.programme_id,
+        model_input_keys=keys,
+    )
+
+
+def _rerun_refusal(
+    change: ProgramChangeRecord,
+    draft: SubmissionDraftRecord | None,
+    contract: ContractRecord | None,
+    recipe: ProgrammeModelRecipeRecord | None,
+    items: list[ChangeItem],
+    base_sim_set_id: str,
+    db,
+) -> tuple[str, str] | None:
+    """Return a refusal code, or None when the existing executor may be called."""
+    if draft is None or contract is None:
+        return "NOT_CONFIRMED", "The confirmed programme or draft is no longer present."
+    match_status = (draft.match_status or "").strip()
+    if not match_status:
+        return "INFERRED_MATCH", "An empty or inferred match is not a confirmed choice and cannot start a run."
+    confirmed_choice = change.link_authority == "CONFIRMED_CHOICE" and (
+        match_status == "EXPLICIT" or draft.status == "CONFIRMED"
+    )
+    if not confirmed_choice:
+        return "NOT_CONFIRMED", "Only a confirmed programme choice can opt in. A suggestion cannot start a run."
+    if change.outcome != "CHANGED":
+        return "NOT_MATERIAL", "An unchanged, duplicate, or ignored assessment is not a model run."
+
+    model_items = [item for item in items if item.kind in {"MODEL_INPUT", "MODELLING_TREATMENT"}]
+    if not model_items:
+        return "NOT_MATERIAL", "No material model input or modelling treatment was recorded."
+
+    sim_item = next((item for item in model_items if item.key == "simSetId"), None)
+    tiv_item = next((item for item in items if item.key == "exposureTivM" and item.kind == "MODEL_INPUT"), None)
+    treatment = [item for item in model_items if item.kind == "MODELLING_TREATMENT"]
+    executable = sim_item is not None or bool(treatment)
+    if tiv_item is not None and not executable:
+        return (
+            "NOT_APPLIED",
+            "TIV was not written onto the recipe. execute_programme_recipe does not take a submission TIV, "
+            "and this module will not invent portfolio weights.",
+        )
+    if not executable:
+        return "NOT_MATERIAL", "No applied sim-set or peril-treatment change is available to execute."
+
+    if sim_item is not None and str(contract.sim_set_id) != str(sim_item.incoming):
+        return (
+            "NOT_APPLIED",
+            "The confirmed sim set is not the programme sim set. File arrival and assessment do not apply it.",
+        )
+    if treatment and recipe is None:
+        return "NOT_APPLIED", "The peril treatment is not on a stored recipe. A recipe will not be synthesized."
+    if recipe is not None:
+        for item in treatment:
+            if item.key == "perils" and sorted(_json_str_list(contract.perils_json)) != sorted(_csv_tokens(item.incoming)):
+                return "NOT_APPLIED", "Programme perils do not yet equal the confirmed treatment."
+            if item.key == "recipePerils" and sorted(_recipe_perils(recipe)) != sorted(_csv_tokens(item.incoming)):
+                return "NOT_APPLIED", "Stored recipe perils do not yet equal the confirmed treatment."
+            if item.key == "regionPerils" and sorted(_json_str_list(contract.region_perils_json)) != sorted(
+                _csv_tokens(item.incoming)
+            ):
+                return "NOT_APPLIED", "Programme region perils do not yet equal the confirmed treatment."
+    if tiv_item is not None:
+        current_tiv = _stored_tiv_sum(recipe)
+        if current_tiv is None or abs(current_tiv - float(tiv_item.incoming)) > _MONEY_TOLERANCE:
+            return (
+                "NOT_APPLIED",
+                "Recipe peril TIV still differs from the confirmed submission TIV. "
+                "TIV is not written here and is not passed to execute_programme_recipe.",
+            )
+
+    applied_sim = contract.sim_set_id
+    sim_row = db.get(SimSetRecord, applied_sim)
+    budget = _sim_budget(sim_row, "Applied sim set")
+    if budget is not None:
+        return budget
+    if sim_row is not None and (sim_row.currency or "").upper() != (contract.currency or "").upper():
+        return "NOT_VALIDATED", "Applied sim set currency does not match the programme."
+
+    if recipe is None:
+        return "STALE_RECIPE", "No stored recipe exists. A recipe will not be synthesized for this run."
+    runs = _recipe_runs(recipe)
+    if not runs or len(runs) > _MAX_RECIPE_RUNS:
+        return "STALE_RECIPE", "Stored recipe peril runs are missing or over the run budget. Nothing was synthesized."
+    if not (recipe.content_hash or "").strip():
+        return "STALE_RECIPE", "Stored recipe has no content hash, so staleness cannot be checked."
+    stale = _recipe_is_stale(recipe, contract, db)
+    if stale is not None:
+        return stale
+
+    if not base_sim_set_id:
+        return (
+            "BASE_SIM_UNSET",
+            "No house base sim set was supplied. This module will not guess the house curve "
+            "and will not scale the submission file.",
+        )
+    if base_sim_set_id == applied_sim:
+        return (
+            "SUBMISSION_FILE_AS_BASE",
+            "The applied submission sim set cannot be the loss curve. execute_programme_recipe would scale it.",
+        )
+    base_row = db.get(SimSetRecord, base_sim_set_id)
+    base_budget = _sim_budget(base_row, "House base sim set")
+    if base_budget is not None:
+        return base_budget
+    if (base_row.currency or "").upper() != (contract.currency or "").upper():
+        return "NOT_VALIDATED", "House base sim set currency does not match the programme."
+    return None
+
+
+def _sim_budget(row: SimSetRecord | None, label: str) -> tuple[str, str] | None:
+    if row is None or not (row.content_hash or "").strip():
+        return "NOT_VALIDATED", f"{label} is not a catalogued sim set with a content hash."
+    trials = int(row.num_trials or 0)
+    events = int(row.total_events or 0)
+    if trials <= 0 or events < 0:
+        return "NOT_VALIDATED", f"{label} has no usable trial count."
+    if trials > _MAX_RERUN_TRIALS or events > _MAX_RERUN_EVENTS:
+        return "OVER_BUDGET", f"{label} exceeds the rerun budget of {_MAX_RERUN_TRIALS} trials."
+    return None
+
+
+def _recipe_is_stale(recipe: ProgrammeModelRecipeRecord, contract: ContractRecord, db) -> tuple[str, str] | None:
+    if recipe.status == "LOCKED_AT_BIND":
+        snapshot = _json_obj(recipe.bound_snapshot_json)
+        if snapshot is None:
+            return "STALE_RECIPE", "Locked recipe has no bind snapshot, so the stored hash cannot be checked."
+        snapshot_hash = str(snapshot.get("recipe_hash") or snapshot.get("recipeHash") or "")
+        if snapshot_hash != recipe.content_hash:
+            return "STALE_RECIPE", "Bind snapshot hash does not match the stored recipe hash. The stale recipe was not run."
+        snapshot_sim = str(snapshot.get("sim_set_id") or snapshot.get("simSetId") or "")
+        if snapshot_sim and snapshot_sim != contract.sim_set_id:
+            return "STALE_RECIPE", "Bind snapshot sim set does not match the applied programme sim set."
+    manifest_id = (recipe.manifest_id or "").strip()
+    if not manifest_id:
+        return None
+    manifest = db.get(LineageManifestRecord, manifest_id)
+    if manifest is None:
+        return "STALE_RECIPE", "Recipe lineage manifest is missing, so the stored run cannot be checked."
+    hashes = _json_obj(manifest.input_hashes_json) or {}
+    recorded = str(hashes.get("recipe") or "")
+    if not recorded:
+        return "STALE_RECIPE", "Lineage manifest does not name this recipe hash."
+    if recorded != recipe.content_hash:
+        return None
+    if (recipe.composite_sim_set_id or "").strip():
+        return "DUPLICATE", "Lineage already records an execution of this recipe hash."
+    return None
+
+
+def _json_obj(raw: str | None) -> dict | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _json_str_list(raw: str | None) -> list[str]:
+    try:
+        data = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(part).strip() for part in data if str(part).strip()]
+
+
+def _csv_tokens(value: object) -> list[str]:
+    return [part.strip() for part in str(value or "").split(",") if part.strip()]
+
+
+def _stored_tiv_sum(recipe: ProgrammeModelRecipeRecord | None) -> float | None:
+    if recipe is None:
+        return None
+    try:
+        stored = json.loads(recipe.peril_exposure_tiv_json or "{}")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(stored, dict) or not stored:
+        return None
+    numbers = [float(value) for value in stored.values() if isinstance(value, (int, float))]
+    if not numbers:
+        return None
+    return round(sum(numbers), 4)
+
+
+def _recipe_runs(recipe: ProgrammeModelRecipeRecord | None) -> list[dict]:
+    if recipe is None:
+        return []
+    try:
+        runs = json.loads(recipe.peril_runs_json or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(runs, list):
+        return []
+    return [run for run in runs if isinstance(run, dict)]
+
+
 def _draft_note(
     change: ProgramChangeRecord,
     contract: ContractRecord,
     items: list[ChangeItem],
     authority: str,
+    recipe: ProgrammeModelRecipeRecord | None,
 ) -> ProgramChangeNoteRecord:
     if authority == "SUGGESTED":
         head = "Unverified match suggestion. Nothing on the programme was changed."
     else:
         head = "Confirmed programme choice. Financial terms were not changed."
-    lines = [
-        head,
-        (
-            f"Source {change.door} {change.source_filename} ({change.source_hash}) "
-            f"draft {change.draft_id}."
-        ),
-    ]
+    lines = [head, *_modelling_lines(items, contract, recipe)]
+    source_line = (
+        f"Source {change.door} {change.source_filename} ({change.source_hash}) draft {change.draft_id}."
+    )
+    if (change.source_ref or "").strip():
+        source_line = f"{source_line} Reference {change.source_ref}."
+    lines.append(source_line)
     for item in items:
         lines.append(
             f"- {item.label}: {item.incoming} versus {item.current}. {item.reason} Source {item.source}."
@@ -844,7 +1334,8 @@ def _to_out(db, row: ProgramChangeRecord) -> ProgramChangeOut:
     )
     items = [ChangeItem(**item) for item in json.loads(row.items_json or "[]")]
     rerun = RerunFlag(**json.loads(row.rerun_json or "{}"))
-    rerun.launched = False
+    if rerun.state != "EXECUTED":
+        rerun.launched = False
     return ProgramChangeOut(
         change_id=row.change_id,
         programme_id=row.programme_id,
@@ -864,7 +1355,7 @@ def _to_out(db, row: ProgramChangeRecord) -> ProgramChangeOut:
         items=items,
         applied_fields=json.loads(row.applied_json or "[]"),
         terms_changed=False,
-        job_launched=False,
+        job_launched=rerun.launched,
         rerun=rerun,
         notes=[_note_out(note, row) for note in notes],
         created_at=row.created_at,

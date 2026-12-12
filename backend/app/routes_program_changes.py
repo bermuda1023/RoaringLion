@@ -13,6 +13,7 @@ from app.models.program_changes import (
     AssessDraftRequest,
     AssessReadyRequest,
     AssessReadyResult,
+    OptInRerunRequest,
     ProgramChangeNoteOut,
     ProgramChangeOut,
 )
@@ -59,6 +60,19 @@ def create_program_changes_router() -> APIRouter:
         if found is None:
             raise HTTPException(status_code=404, detail=f"Change not found: {change_id}")
         return found.notes
+
+    @router.post("/{change_id}/rerun", response_model=ProgramChangeOut)
+    def opt_in_rerun(change_id: str, payload: OptInRerunRequest) -> ProgramChangeOut:
+        try:
+            return program_changes.opt_in_recipe_rerun(
+                change_id,
+                opt_in=payload.opt_in,
+                base_sim_set_id=payload.base_sim_set_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/notes/{note_id}/accept", response_model=ProgramChangeNoteOut)
     def accept_note(note_id: str, payload: AcceptChangeNoteRequest | None = None) -> ProgramChangeNoteOut:
