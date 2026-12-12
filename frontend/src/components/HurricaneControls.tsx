@@ -249,11 +249,11 @@ export function HurricaneControls({
                     cursor: 'pointer',
                     padding: '0 4px',
                     borderRadius: 3,
-                    fontSize: 9.5,
-                    fontWeight: 700,
+                    fontSize: 13,
+                    fontWeight: 600,
                     color: on ? '#fff' : 'var(--ee-ink-600)',
-                    background: on ? '#d97706' : 'transparent',
-                    border: `1px solid ${on ? '#d97706' : 'var(--ee-ink-300)'}`,
+                    background: on ? '#0f766e' : 'transparent',
+                    border: `1px solid ${on ? '#0f766e' : 'var(--ee-ink-300)'}`,
                   }}
                 >
                   {code}
