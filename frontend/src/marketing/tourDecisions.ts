@@ -1,77 +1,219 @@
 /**
- * Synthetic decisions for the homepage tour.
- * Figures are illustrative. They are not a client book and they are not the kernel.
+ * Synthetic tour figures. Every displayed return is profit divided by the
+ * 1-in-250 tail, and every change is the difference of those derived values.
+ * This is not a client book and it is not the kernel.
  */
 
 export type TourScene = 'structuring' | 'portfolio' | 'optimizer';
-
 export type OptimizerAim = 'profit' | 'tail' | 'collateral';
 
-export interface OptimizerRow {
+/** Fund accounting and the hedge that changes it. USD millions. */
+export const BOOK_INPUTS = {
+  inwardsPremium: 80,
+  expectedLoss: 28.9,
+  grossTvar250: 171,
+  hedgePremium: 8.3,
+  /** Cap on the loss the hedge takes. It binds from the 1-in-100 and through the tail. */
+  tailCap: 31,
+  capAttachment: 90,
+} as const;
+
+const CURVE_PERIODS = [10, 25, 50, 100, 250, 500] as const;
+
+/** Share of the 1-in-250 tail at each return period. The 250 weight is 1. */
+const TAIL_WEIGHT: Record<(typeof CURVE_PERIODS)[number], number> = {
+  10: 0.18,
+  25: 0.3,
+  50: 0.42,
+  100: 0.72,
+  250: 1,
+  500: 1.28,
+};
+
+export interface BookSide {
+  id: 'gross' | 'net';
+  label: string;
+  profit: number;
+  tvar250: number;
+  /** Expected profit / 1-in-250 TVaR. */
+  returnOnTail: number;
+}
+
+export interface BookResult {
+  gross: BookSide;
+  net: BookSide;
+  hedgePremium: number;
+  profitChange: number;
+  tailChange: number;
+  /** Percentage points, net minus gross. */
+  returnLiftPoints: number;
+}
+
+export function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function returnOnTail(profit: number, tvar250: number): number {
+  return tvar250 > 0 ? profit / tvar250 : 0;
+}
+
+export function bookResult(): BookResult {
+  const grossProfit = BOOK_INPUTS.inwardsPremium - BOOK_INPUTS.expectedLoss;
+  const netProfit = grossProfit - BOOK_INPUTS.hedgePremium;
+  const netTvar = BOOK_INPUTS.grossTvar250 - BOOK_INPUTS.tailCap;
+  const grossReturn = returnOnTail(grossProfit, BOOK_INPUTS.grossTvar250);
+  const netReturn = returnOnTail(netProfit, netTvar);
+  return {
+    gross: { id: 'gross', label: 'Without hedges', profit: grossProfit, tvar250: BOOK_INPUTS.grossTvar250, returnOnTail: grossReturn },
+    net: { id: 'net', label: 'With hedges', profit: netProfit, tvar250: netTvar, returnOnTail: netReturn },
+    hedgePremium: BOOK_INPUTS.hedgePremium,
+    profitChange: netProfit - grossProfit,
+    tailChange: netTvar - BOOK_INPUTS.grossTvar250,
+    returnLiftPoints: round1(netReturn * 100) - round1(grossReturn * 100),
+  };
+}
+
+export function grossTail(period: number): number {
+  const weight = TAIL_WEIGHT[period as (typeof CURVE_PERIODS)[number]] ?? 1;
+  return BOOK_INPUTS.grossTvar250 * weight;
+}
+
+/** Hedge recovery at one loss. The cap binds once the loss clears the attachment by the cap. */
+export function hedgeRecovery(loss: number): number {
+  return Math.min(BOOK_INPUTS.tailCap, Math.max(0, loss - BOOK_INPUTS.capAttachment));
+}
+
+export function netTail(period: number): number {
+  const gross = grossTail(period);
+  return gross - hedgeRecovery(gross);
+}
+
+export interface EpDelta {
+  returnPeriod: number;
+  probability: number;
+  oepA: number;
+  oepB: number;
+  deltaOep: number;
+  oepTvarA: number;
+  oepTvarB: number;
+  deltaOepTvar: number;
+  aepA: number;
+  aepB: number;
+  deltaAep: number;
+  aepTvarA: number;
+  aepTvarB: number;
+  deltaAepTvar: number;
+}
+
+/** A is with hedges, B is without. The plotted 1-in-250 AEP TVaR is the tail in the return. */
+export function portfolioCurve(): EpDelta[] {
+  return CURVE_PERIODS.map((period) => {
+    const gross = grossTail(period);
+    const net = netTail(period);
+    const oepB = gross * 0.74;
+    const oepA = net * 0.74;
+    const aepB = gross * 0.86;
+    const aepA = net * 0.86;
+    return {
+      returnPeriod: period,
+      probability: 1 / period,
+      oepA,
+      oepB,
+      deltaOep: oepA - oepB,
+      oepTvarA: net,
+      oepTvarB: gross,
+      deltaOepTvar: net - gross,
+      aepA,
+      aepB,
+      deltaAep: aepA - aepB,
+      aepTvarA: net,
+      aepTvarB: gross,
+      deltaAepTvar: net - gross,
+    };
+  });
+}
+
+export function portfolioDecision(): string {
+  const book = bookResult();
+  const from = round1(book.gross.returnOnTail * 100).toFixed(1);
+  const to = round1(book.net.returnOnTail * 100).toFixed(1);
+  const lift = book.returnLiftPoints.toFixed(1);
+  const saved = Math.abs(book.tailChange);
+  return `Buy the hedge. Return on the 1-in-250 tail rises ${lift} points, from ${from} percent to ${to} percent, and the tail falls ${saved} million against ${book.hedgePremium.toFixed(1)} million of premium.`;
+}
+
+/** Participation in one synthetic layer. Shares are fractions of the limit. */
+export const OPTIMIZER_MODEL = {
+  limit: 160,
+  premiumAtFull: 68,
+  expectedLossAtFull: 20,
+  lossExponent: 1.15,
+  fixedExpense: 1.2,
+  tailBase: 16,
+  tailLoad: 152,
+  tailExponent: 1.3,
+  collateralBase: 55,
+  collateralLoad: 260,
+  collateralExponent: 1.4,
+  signedLine: 100,
+} as const;
+
+export interface OptimizerPoint {
   line: number;
+  share: number;
+  premium: number;
+  expectedLoss: number;
   profit: number;
   tail: number;
   perTail: number;
   collateral: number;
+  collateralReturn: number;
 }
 
-export const OPTIMIZER_ROWS: readonly OptimizerRow[] = [
-  { line: 20, profit: 14.2, tail: 48, perTail: 0.296, collateral: 9.1 },
-  { line: 45, profit: 27.4, tail: 79, perTail: 0.347, collateral: 11.4 },
-  { line: 60, profit: 33.1, tail: 102, perTail: 0.325, collateral: 12.6 },
-  { line: 100, profit: 46.0, tail: 168, perTail: 0.274, collateral: 10.2 },
-];
-
-export const OPTIMIZER_AIMS: readonly { id: OptimizerAim; label: string; pick: number; because: string }[] = [
-  {
-    id: 'profit',
-    label: 'Expected profit',
-    pick: 100,
-    because: 'Expected profit keeps rising through a full line, so the recommendation matches the signed 100 percent.',
-  },
-  {
-    id: 'tail',
-    label: 'Profit per 1-in-250 tail',
-    pick: 45,
-    because: 'Profit per unit of 1-in-250 tail peaks at 45 percent. The signed line stays 100 percent until you change it.',
-  },
-  {
-    id: 'collateral',
-    label: 'Return on collateral',
-    pick: 60,
-    because: 'Return on trust collateral peaks at 60 percent of the limit. Taking the rest of the line dilutes it.',
-  },
-];
-
-export interface PortfolioSide {
-  id: 'gross' | 'net';
-  label: string;
-  tvar: number;
-  returnOnTail: number;
-  profit: number;
+export function evaluateLine(line: number): OptimizerPoint {
+  const share = line / 100;
+  const model = OPTIMIZER_MODEL;
+  const premium = model.premiumAtFull * share;
+  const expectedLoss = model.expectedLossAtFull * Math.pow(share, model.lossExponent);
+  const profit = premium - expectedLoss - model.fixedExpense;
+  const tail = model.tailBase + model.tailLoad * Math.pow(share, model.tailExponent);
+  const collateral = model.collateralBase + model.collateralLoad * Math.pow(share, model.collateralExponent);
+  return {
+    line,
+    share,
+    premium,
+    expectedLoss,
+    profit,
+    tail,
+    perTail: returnOnTail(profit, tail),
+    collateral,
+    collateralReturn: returnOnTail(profit, collateral),
+  };
 }
 
-/** A fictional book. Net is the same book after one synthetic hedge. */
-export const PORTFOLIO: readonly PortfolioSide[] = [
-  { id: 'gross', label: 'Without hedges', tvar: 171, returnOnTail: 34.8, profit: 51.1 },
-  { id: 'net', label: 'With hedges', tvar: 140, returnOnTail: 36.4, profit: 42.8 },
+export function optimizerGrid(): OptimizerPoint[] {
+  const points: OptimizerPoint[] = [];
+  for (let line = 8; line <= 100; line += 1) points.push(evaluateLine(line));
+  return points;
+}
+
+export function peakLine(aim: OptimizerAim, points = optimizerGrid()): OptimizerPoint {
+  const score = (point: OptimizerPoint) => {
+    if (aim === 'profit') return point.profit;
+    if (aim === 'tail') return point.perTail;
+    return point.collateralReturn;
+  };
+  return points.reduce((best, point) => (score(point) > score(best) ? point : best));
+}
+
+export const OPTIMIZER_AIMS: readonly { id: OptimizerAim; label: string }[] = [
+  { id: 'profit', label: 'Expected profit' },
+  { id: 'tail', label: 'Profit per 1-in-250 tail' },
+  { id: 'collateral', label: 'Return on collateral' },
 ];
 
-export const HEDGE_PREMIUM = 8.3;
-
-export const PORTFOLIO_CURVE: readonly { period: number; gross: number; net: number }[] = [
-  { period: 10, gross: 22, net: 22 },
-  { period: 25, gross: 41, net: 38 },
-  { period: 50, gross: 68, net: 58 },
-  { period: 100, gross: 112, net: 96 },
-  { period: 250, gross: 171, net: 140 },
-  { period: 500, gross: 240, net: 198 },
-];
-
-export function portfolioDecision(): string {
-  const gross = PORTFOLIO[0];
-  const net = PORTFOLIO[1];
-  const lift = (net.returnOnTail - gross.returnOnTail).toFixed(1);
-  const saved = gross.tvar - net.tvar;
-  return `Buy the hedge. Return on 1-in-250 tail rises ${lift} points and the tail falls ${saved} million, against ${HEDGE_PREMIUM.toFixed(1)} million of premium.`;
+export function optimizerDecision(aim: OptimizerAim): string {
+  const pick = peakLine(aim);
+  const signed = OPTIMIZER_MODEL.signedLine;
+  return `Recommend ${pick.line} percent of the ${OPTIMIZER_MODEL.limit} million limit. Expected profit ${pick.profit.toFixed(1)} million and 1-in-250 tail ${pick.tail.toFixed(1)} million. The signed line stays ${signed} percent.`;
 }

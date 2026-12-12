@@ -1,13 +1,24 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { PERILS, formatMillions, formatPercent, quoteLayer, type LayerQuote } from './syntheticBook';
+import { Background, Position, ReactFlow, ReactFlowProvider, useReactFlow, type Edge, type Node } from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
+import { ParetoFrontierChart, type FrontierExplorerPoint, type PortfolioMetricsSnapshot } from '../components/OptimizerCharts';
+import { PortfolioCompareEpChart } from '../components/PortfolioEpChart';
+import { nodeAccent } from '../utils/nodeAccent';
+import { PERILS, formatMillions, formatPercent, quoteLayer, severityFactor } from './syntheticBook';
 import {
-  HEDGE_PREMIUM,
   OPTIMIZER_AIMS,
-  OPTIMIZER_ROWS,
-  PORTFOLIO,
-  PORTFOLIO_CURVE,
+  OPTIMIZER_MODEL,
+  BOOK_INPUTS,
+  bookResult,
+  evaluateLine,
+  round1,
+  optimizerDecision,
+  optimizerGrid,
+  peakLine,
+  portfolioCurve,
   portfolioDecision,
   type OptimizerAim,
+  type OptimizerPoint,
   type TourScene,
 } from './tourDecisions';
 
@@ -21,6 +32,20 @@ const WIND = PERILS[0];
 
 function money(value: number): string {
   return `${formatMillions(value)} million`;
+}
+
+function useZoom(key: string, reduced: boolean): boolean {
+  const [zoomed, setZoomed] = useState(false);
+  useEffect(() => {
+    if (reduced) {
+      setZoomed(false);
+      return undefined;
+    }
+    setZoomed(false);
+    const timer = window.setTimeout(() => setZoomed(true), 850);
+    return () => window.clearTimeout(timer);
+  }, [key, reduced]);
+  return zoomed;
 }
 
 export function PlatformTour({ reduced }: { reduced: boolean }) {
@@ -52,28 +77,13 @@ export function PlatformTour({ reduced }: { reduced: boolean }) {
         const index = SCENES.findIndex((item) => item.id === current);
         return SCENES[(index + 1) % SCENES.length].id;
       });
-    }, 7000);
+    }, 8000);
     return () => window.clearInterval(timer);
   }, [paused, reduced]);
 
-  const unadjusted = quoteLayer(WIND, 40, 160, 'UNADJUSTED');
-  const adjusted = quoteLayer(WIND, 40, 160, 'ADJUSTED');
-  const quote = view === 'ADJUSTED' ? adjusted : unadjusted;
-  const aimSpec = OPTIMIZER_AIMS.find((item) => item.id === aim) ?? OPTIMIZER_AIMS[1];
-  const chosen = OPTIMIZER_ROWS.find((row) => row.line === aimSpec.pick) ?? OPTIMIZER_ROWS[1];
-
-  const structuring = (
-    <StructuringPanel
-      view={view}
-      onView={setView}
-      unadjusted={unadjusted}
-      adjusted={adjusted}
-    />
-  );
-  const portfolio = <PortfolioPanel book={book} onBook={setBook} />;
-  const optimizer = (
-    <OptimizerPanel aim={aim} onAim={setAim} because={aimSpec.because} chosenLine={chosen.line} chosenProfit={chosen.profit} />
-  );
+  const structuring = <StructuringStage view={view} onView={setView} reduced={reduced} />;
+  const portfolio = <PortfolioStage book={book} onBook={setBook} reduced={reduced} />;
+  const optimizer = <OptimizerStage aim={aim} onAim={setAim} reduced={reduced} />;
   const active = scene === 'structuring' ? structuring : scene === 'portfolio' ? portfolio : optimizer;
 
   if (reduced) {
@@ -116,14 +126,7 @@ export function PlatformTour({ reduced }: { reduced: boolean }) {
           );
         })}
       </div>
-      <div
-        id={`${baseId}-panel`}
-        role="tabpanel"
-        aria-labelledby={`tour-${scene}`}
-        className="tour-panel"
-        data-scene={scene}
-        key={scene}
-      >
+      <div id={`${baseId}-panel`} role="tabpanel" aria-labelledby={`tour-${scene}`} className="tour-panel" data-scene={scene} key={scene}>
         {active}
       </div>
     </section>
@@ -162,29 +165,57 @@ function Bench({
   );
 }
 
-function payLabel(loss: number): string {
-  return loss >= 159.95 ? 'Exhausted' : money(loss);
+function nodeChrome(nodeType: string, selected: boolean, quiet: boolean): React.CSSProperties {
+  const accent = nodeAccent(nodeType);
+  const edge = selected ? '#0c2340' : 'var(--border-strong)';
+  return {
+    borderRadius: 8,
+    padding: '8px 12px',
+    fontSize: 13,
+    fontWeight: selected ? 600 : 500,
+    fontFamily: '"IBM Plex Sans", system-ui, sans-serif',
+    color: 'var(--text)',
+    background: selected ? '#d9e6f5' : 'var(--surface-2)',
+    borderTop: `2px solid ${edge}`,
+    borderRight: `2px solid ${edge}`,
+    borderBottom: `2px solid ${edge}`,
+    borderLeft: `4px solid ${accent}`,
+    boxShadow: selected ? '0 0 0 4px rgba(23, 55, 98, 0.28)' : '0 8px 18px rgba(12, 35, 64, 0.08)',
+    opacity: quiet ? 0.4 : 1,
+    transition: 'opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1)',
+    width: 208,
+    textAlign: 'left',
+  };
 }
 
-function StructuringPanel({
+function StructuringStage({
   view,
   onView,
-  unadjusted,
-  adjusted,
+  reduced,
 }: {
   view: 'UNADJUSTED' | 'ADJUSTED';
   onView: (view: 'UNADJUSTED' | 'ADJUSTED') => void;
-  unadjusted: LayerQuote;
-  adjusted: LayerQuote;
+  reduced: boolean;
 }) {
-  const quote = view === 'ADJUSTED' ? adjusted : unadjusted;
-  const quoted = view === 'ADJUSTED' ? 'adjusted' : 'unadjusted';
+  const quote = quoteLayer(WIND, 40, 160, view);
+  const named = view === 'ADJUSTED' ? 'adjusted' : 'unadjusted';
+  const [stop, setStop] = useState(reduced ? 2 : 0);
+  useEffect(() => {
+    if (reduced) {
+      setStop(2);
+      return undefined;
+    }
+    setStop(0);
+    const timers = GRAPH_STOPS.map((_, index) => window.setTimeout(() => setStop(index), 500 + index * 1100));
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [reduced, view]);
+  const focus = GRAPH_STOPS[stop] ?? 'occ';
   return (
     <Bench
       section="Structuring"
       crumb="Underwriting / Structuring Studio"
       title="Structuring Studio"
-      decision={`Quote Northwater Wind occurrence XL on the ${quoted} catalogue. Expected loss ${money(quote.expectedLoss)}, rate on line ${formatPercent(quote.rateOnLine)}.`}
+      decision={`Quote Northwater Wind occurrence XL on the ${named} catalogue. Expected loss ${money(quote.expectedLoss)}, rate on line ${formatPercent(quote.rateOnLine)}.`}
     >
       <div className="bench-controls" role="group" aria-label="View of risk">
         {(['UNADJUSTED', 'ADJUSTED'] as const).map((option) => (
@@ -193,57 +224,153 @@ function StructuringPanel({
           </button>
         ))}
       </div>
-      <table className="bench-table">
-        <caption>Occurrence layer, 40 million attachment, 160 million limit, one reinstatement.</caption>
-        <thead>
-          <tr>
-            <th scope="col">Figure</th>
-            <th scope="col">Unadjusted</th>
-            <th scope="col">Adjusted</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <th scope="row">Expected loss</th>
-            <td className={view === 'UNADJUSTED' ? 'is-quoted' : undefined}>{money(unadjusted.expectedLoss)}</td>
-            <td className={view === 'ADJUSTED' ? 'is-quoted' : undefined}>{money(adjusted.expectedLoss)}</td>
-          </tr>
-          <tr>
-            <th scope="row">Rate on line</th>
-            <td className={view === 'UNADJUSTED' ? 'is-quoted' : undefined}>{formatPercent(unadjusted.rateOnLine)}</td>
-            <td className={view === 'ADJUSTED' ? 'is-quoted' : undefined}>{formatPercent(adjusted.rateOnLine)}</td>
-          </tr>
-          <tr>
-            <th scope="row">1-in-100</th>
-            <td className={view === 'UNADJUSTED' ? 'is-quoted' : undefined}>{payLabel(unadjusted.lossAt100)}</td>
-            <td className={view === 'ADJUSTED' ? 'is-quoted' : undefined}>{payLabel(adjusted.lossAt100)}</td>
-          </tr>
-          <tr>
-            <th scope="row">1-in-250</th>
-            <td className={view === 'UNADJUSTED' ? 'is-quoted' : undefined}>{payLabel(unadjusted.lossAt250)}</td>
-            <td className={view === 'ADJUSTED' ? 'is-quoted' : undefined}>{payLabel(adjusted.lossAt250)}</td>
-          </tr>
-        </tbody>
-      </table>
+      <p className="graph-step" aria-live="polite">{GRAPH_STEP[focus]}</p>
+      <div className="tour-graph">
+        <ReactFlowProvider>
+          <StructuringCanvas view={view} reduced={reduced} focus={focus} />
+        </ReactFlowProvider>
+      </div>
       <p className="bench-note">
         Adjusted multiplies ground-up loss by growth 1.08, insurance-to-value 1.05, and loss-adjustment expense 1.04.
-        The severity factor is 1.179. The layer terms do not change.
+        The severity factor is {severityFactor('ADJUSTED').toFixed(3)}. The layer terms do not change.
       </p>
     </Bench>
   );
 }
 
-function PortfolioPanel({ book, onBook }: { book: 'gross' | 'net'; onBook: (book: 'gross' | 'net') => void }) {
-  const gross = PORTFOLIO[0];
-  const net = PORTFOLIO[1];
-  const peak = Math.max(...PORTFOLIO_CURVE.map((point) => point.gross));
-  const pathFor = (key: 'gross' | 'net') =>
-    PORTFOLIO_CURVE.map((point, index) => {
-      const x = 28 + (index / (PORTFOLIO_CURVE.length - 1)) * 250;
-      const y = 132 - (point[key] / peak) * 108;
-      return `${index === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
-    }).join(' ');
+const GRAPH_STOPS = ['src', 'uplift', 'occ', 'quote'] as const;
 
+const GRAPH_STEP: Record<(typeof GRAPH_STOPS)[number], string> = {
+  src: 'Following the ground-up severity',
+  uplift: 'Following the severity loads',
+  occ: 'Following the occurrence layer',
+  quote: 'Following the pricing output',
+};
+
+function StructuringCanvas({
+  view,
+  reduced,
+  focus,
+}: {
+  view: 'UNADJUSTED' | 'ADJUSTED';
+  reduced: boolean;
+  focus: string;
+}) {
+  const unadjusted = quoteLayer(WIND, 40, 160, 'UNADJUSTED');
+  const adjusted = quoteLayer(WIND, 40, 160, 'ADJUSTED');
+  const quiet = (id: string) => !reduced && focus !== id;
+  const figure = (unadj: string, adj: string) => (
+    <div style={{ marginTop: 4, fontWeight: 400 }}>
+      <span style={{ fontWeight: view === 'UNADJUSTED' ? 700 : 500 }}>Unadj {unadj}</span>
+      <span> · </span>
+      <span style={{ fontWeight: view === 'ADJUSTED' ? 700 : 500 }}>Adj {adj}</span>
+    </div>
+  );
+  const nodes: Node[] = [
+    {
+      id: 'src',
+      type: 'input',
+      sourcePosition: Position.Right,
+      position: { x: 16, y: 118 },
+      style: nodeChrome('LOSS_SOURCE', focus === 'src', quiet('src')),
+      data: { label: <div><div>Northwater Wind</div><div style={{ marginTop: 4, fontWeight: 400 }}>Ground-up severity</div></div> },
+    },
+    {
+      id: 'uplift',
+      sourcePosition: Position.Right,
+      targetPosition: Position.Left,
+      position: { x: 290, y: 28 },
+      style: nodeChrome('UPLIFT', focus === 'uplift', quiet('uplift')),
+      data: { label: <div><div>Growth, ITV, LAE</div>{figure('1.000', severityFactor('ADJUSTED').toFixed(3))}</div> },
+    },
+    {
+      id: 'occ',
+      sourcePosition: Position.Right,
+      targetPosition: Position.Left,
+      position: { x: 290, y: 196 },
+      style: nodeChrome('OCC_XL', focus === 'occ', quiet('occ')),
+      data: {
+        label: (
+          <div>
+            <div>Occurrence XL 160 xs 40</div>
+            {figure(money(unadjusted.expectedLoss), money(adjusted.expectedLoss))}
+          </div>
+        ),
+      },
+    },
+    {
+      id: 'quote',
+      type: 'output',
+      targetPosition: Position.Left,
+      position: { x: 580, y: 118 },
+      style: nodeChrome('PRICING_OUTPUT', focus === 'quote', quiet('quote')),
+      data: {
+        label: (
+          <div>
+            <div>Pricing output</div>
+            {figure(formatPercent(unadjusted.rateOnLine), formatPercent(adjusted.rateOnLine))}
+          </div>
+        ),
+      },
+    },
+  ];
+  const edges: Edge[] = [
+    { id: 'e1', source: 'src', target: 'uplift', label: 'adjusted', style: { stroke: view === 'ADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'ADJUSTED' ? 2.5 : 1.5 } },
+    { id: 'e2', source: 'uplift', target: 'occ', style: { stroke: view === 'ADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'ADJUSTED' ? 2.5 : 1.5 } },
+    { id: 'e3', source: 'src', target: 'occ', label: 'unadjusted', style: { stroke: view === 'UNADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'UNADJUSTED' ? 2.5 : 1.5 } },
+    { id: 'e4', source: 'occ', target: 'quote', style: { stroke: 'var(--accent)', strokeWidth: 2.5 } },
+  ];
+  return (
+    <ReactFlow
+      nodes={nodes}
+      edges={edges}
+      fitView
+      fitViewOptions={{ padding: 0.22, minZoom: 0.15, maxZoom: 1.25 }}
+      minZoom={0.15}
+      maxZoom={1.25}
+      nodesDraggable={false}
+      nodesConnectable={false}
+      elementsSelectable={false}
+      panOnDrag={false}
+      zoomOnScroll={false}
+      zoomOnPinch={false}
+      zoomOnDoubleClick={false}
+      proOptions={{ hideAttribution: true }}
+      aria-label="Structuring graph for a synthetic occurrence layer"
+    >
+      <Background color="#c5d4e0" gap={22} />
+      <GraphGuide reduced={reduced} />
+    </ReactFlow>
+  );
+}
+
+function GraphGuide({ reduced }: { reduced: boolean }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const fit = (duration: number) => {
+      void fitView({ padding: 0.28, duration });
+    };
+    const frame = window.requestAnimationFrame(() => fit(reduced ? 0 : 640));
+    const later = window.setTimeout(() => fit(0), 420);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(later);
+    };
+  }, [reduced, fitView]);
+  return null;
+}
+
+function PortfolioStage({
+  book,
+  onBook,
+  reduced,
+}: {
+  book: 'gross' | 'net';
+  onBook: (book: 'gross' | 'net') => void;
+  reduced: boolean;
+}) {
+  const result = bookResult();
+  const zoomed = useZoom(book, reduced);
   return (
     <Bench
       section="Portfolio"
@@ -252,81 +379,59 @@ function PortfolioPanel({ book, onBook }: { book: 'gross' | 'net'; onBook: (book
       decision={portfolioDecision()}
     >
       <div className="bench-controls" role="group" aria-label="Book view">
-        {PORTFOLIO.map((side) => (
+        {([result.gross, result.net]).map((side) => (
           <button key={side.id} type="button" aria-pressed={book === side.id} onClick={() => onBook(side.id)}>
             {side.label}
           </button>
         ))}
       </div>
-      <div className="bench-split">
-      <table className="bench-table">
-        <caption>Northwater 2027, synthetic book. Tail return is expected profit divided by 1-in-250 TVaR.</caption>
-        <thead>
-          <tr>
-            <th scope="col">Figure</th>
-            <th scope="col">Without hedges</th>
-            <th scope="col">With hedges</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <th scope="row">1-in-250 TVaR</th>
-            <td className={book === 'gross' ? 'is-quoted' : undefined}>{money(gross.tvar)}</td>
-            <td className={book === 'net' ? 'is-quoted' : undefined}>{money(net.tvar)}</td>
-          </tr>
-          <tr>
-            <th scope="row">Return on that tail</th>
-            <td className={book === 'gross' ? 'is-quoted' : undefined}>{gross.returnOnTail.toFixed(1)} percent</td>
-            <td className={book === 'net' ? 'is-quoted' : undefined}>{net.returnOnTail.toFixed(1)} percent</td>
-          </tr>
-          <tr>
-            <th scope="row">Expected profit</th>
-            <td>{money(gross.profit)}</td>
-            <td>{money(net.profit)}</td>
-          </tr>
-          <tr>
-            <th scope="row">Hedge premium</th>
-            <td>0</td>
-            <td>{money(HEDGE_PREMIUM)}</td>
-          </tr>
-        </tbody>
-      </table>
-      <div>
-      <svg className="tail-chart" viewBox="0 0 300 148" role="img" aria-label="Occurrence loss by return period. Navy is without hedges. Teal is with hedges.">
-        <path className={book === 'gross' ? 'is-focus' : undefined} d={pathFor('gross')} fill="none" stroke="#0c2340" strokeWidth="2.5" />
-        <path className={book === 'net' ? 'is-focus' : undefined} d={pathFor('net')} fill="none" stroke="#0f766e" strokeWidth="2.5" />
-      </svg>
-      <div className="chart-ticks" aria-hidden="true">
-        {PORTFOLIO_CURVE.map((point) => (
-          <span key={point.period}>{point.period}</span>
-        ))}
+      <div className={zoomed ? 'tour-lens is-guided' : 'tour-lens'}>
+        <PortfolioCompareEpChart
+          epDeltas={portfolioCurve()}
+          labelA="With hedges"
+          labelB="Without hedges"
+          curveMode="aep_tvar"
+          currency="USD"
+        />
+        <span className="tail-marker" aria-hidden="true" />
       </div>
-      <p className="bench-note">Return period, 1 in N. Losses in USD millions. Navy is without hedges. Teal is with hedges.</p>
-      </div>
-      </div>
+      <p className="bench-note">
+        Northwater 2027. Return is expected profit divided by the 1-in-250 AEP TVaR on this chart:
+        {' '}{roundLabel(result.gross)} without hedges, {roundLabel(result.net)} with hedges.
+        Profit falls by the premium. The cap takes {BOOK_INPUTS.tailCap} million off the tail from the 1-in-100 outward.
+      </p>
     </Bench>
   );
 }
 
-function OptimizerPanel({
+function roundLabel(side: { profit: number; tvar250: number; returnOnTail: number }): string {
+  return `${side.profit.toFixed(1)} / ${side.tvar250} is ${round1(side.returnOnTail * 100).toFixed(1)} percent`;
+}
+
+function OptimizerStage({
   aim,
   onAim,
-  because,
-  chosenLine,
-  chosenProfit,
+  reduced,
 }: {
   aim: OptimizerAim;
   onAim: (aim: OptimizerAim) => void;
-  because: string;
-  chosenLine: number;
-  chosenProfit: number;
+  reduced: boolean;
 }) {
+  const built = buildFrontier(aim);
+  const [picked, setPicked] = useState<number | null>(null);
+  useEffect(() => setPicked(null), [aim]);
+  const selected = picked ?? built.selected;
+  const point = built.rows[selected] ?? built.rows[built.selected];
+  const recommendation = peakLine(aim);
+  const decision = picked == null
+    ? optimizerDecision(aim)
+    : `Inspecting ${point.line} percent. Expected profit ${point.profit.toFixed(1)} million, return on the 1-in-250 tail ${(point.perTail * 100).toFixed(1)} percent. The recommendation stays ${recommendation.line} percent, and the signed line stays ${OPTIMIZER_MODEL.signedLine} percent.`;
   return (
     <Bench
       section="Optimizer"
-      crumb="Optimizer / Results"
+      crumb="Optimizer / Frontier"
       title="Optimizer"
-      decision={`Recommend ${chosenLine} percent of the 160 million limit, about ${money((160 * chosenLine) / 100)} of limit. Expected profit ${money(chosenProfit)}.`}
+      decision={decision}
     >
       <div className="bench-controls" role="group" aria-label="Objective">
         {OPTIMIZER_AIMS.map((item) => (
@@ -335,30 +440,86 @@ function OptimizerPanel({
           </button>
         ))}
       </div>
-      <table className="bench-table">
-        <caption>Synthetic frontier for one occurrence layer. The signed line is 100 percent and is not rewritten.</caption>
-        <thead>
-          <tr>
-            <th scope="col">Line</th>
-            <th scope="col">Profit</th>
-            <th scope="col">1-in-250 tail</th>
-            <th scope="col">Profit per tail</th>
-            <th scope="col">Collateral return</th>
-          </tr>
-        </thead>
-        <tbody>
-          {OPTIMIZER_ROWS.map((row) => (
-            <tr key={row.line} className={row.line === chosenLine ? 'is-pick' : undefined}>
-              <th scope="row">{row.line} percent</th>
-              <td>{money(row.profit)}</td>
-              <td>{money(row.tail)}</td>
-              <td>{row.perTail.toFixed(3)}</td>
-              <td>{row.collateral.toFixed(1)} percent</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <p className="bench-note">{because}</p>
+      <div className="tour-lens">
+        <div>
+          <ParetoFrontierChart
+            initial={built.initial}
+            frontier={built.points}
+            selectedIndex={selected}
+            xKey={built.xKey}
+            yKey={built.yKey}
+            showTangent={aim === 'profit'}
+            markedPeak={built.points[built.selected]}
+            markedPeakLabel={OPTIMIZER_AIMS.find((item) => item.id === aim)?.label}
+            onSelectPoint={setPicked}
+          />
+        </div>
+      </div>
+      <p className="bench-note">
+        Each point is a line from 8 to 100 percent of the {OPTIMIZER_MODEL.limit} million limit.
+        Profit, tail, and collateral come from one participation model, and the star is the peak of the objective.
+        The diamond is the signed {OPTIMIZER_MODEL.signedLine} percent line.
+      </p>
     </Bench>
   );
+}
+
+function snapshot(point: OptimizerPoint): PortfolioMetricsSnapshot {
+  const ratio = point.perTail;
+  return {
+    expectedProfitM: point.profit,
+    meanRocPct: point.collateralReturn * 100,
+    returnOnCollateralPct: point.collateralReturn * 100,
+    deployedCollateralM: point.collateral,
+    grossPremiumM: point.premium,
+    netPremiumM: point.premium,
+    expectedLossM: point.expectedLoss,
+    elCapitalRatio: point.collateral > 0 ? point.expectedLoss / point.collateral : 0,
+    riskRewardRatio: ratio,
+    returnToTvar100: point.profit / (point.tail * 0.68),
+    returnToTvar250: ratio,
+    returnToTvar500: point.profit / (point.tail * 1.22),
+    returnToTvar1000: point.profit / (point.tail * 1.4),
+    tvar50M: point.tail * 0.42,
+    tvar100M: point.tail * 0.68,
+    tvar250M: point.tail,
+    tvar500M: point.tail * 1.22,
+    tvar1000M: point.tail * 1.4,
+    var100M: point.tail * 0.5,
+    var250M: point.tail * 0.74,
+  };
+}
+
+function buildFrontier(aim: OptimizerAim): {
+  points: FrontierExplorerPoint[];
+  rows: OptimizerPoint[];
+  selected: number;
+  initial: PortfolioMetricsSnapshot;
+  xKey: 'tvar250M' | 'deployedCollateralM';
+  yKey: 'expectedProfitM' | 'returnToTvar250' | 'returnOnCollateralPct';
+} {
+  const lines: number[] = [];
+  for (let line = 12; line <= 100; line += 4) lines.push(line);
+  const peak = peakLine(aim, optimizerGrid()).line;
+  if (!lines.includes(peak)) lines.push(peak);
+  lines.sort((a, b) => a - b);
+  const rows = lines.map((line) => evaluateLine(line));
+  const points: FrontierExplorerPoint[] = rows.map((row, index) => ({
+    pointIndex: index,
+    targetTvar250M: row.tail,
+    status: 'Optimal',
+    solver: 'synthetic',
+    metrics: snapshot(row),
+    layers: [],
+    constraints: [],
+    returnPeriodContributions: [],
+  }));
+  return {
+    points,
+    rows,
+    selected: rows.findIndex((row) => row.line === peak),
+    initial: snapshot(evaluateLine(OPTIMIZER_MODEL.signedLine)),
+    xKey: aim === 'collateral' ? 'deployedCollateralM' : 'tvar250M',
+    yKey: aim === 'profit' ? 'expectedProfitM' : aim === 'tail' ? 'returnToTvar250' : 'returnOnCollateralPct',
+  };
 }

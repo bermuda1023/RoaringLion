@@ -41,10 +41,18 @@ export function MarketingHome() {
     theme?.setAttribute('content', '#e4edf3');
     const previousBody = document.body.style.backgroundColor;
     document.body.style.backgroundColor = '#e4edf3';
+    return () => {
+      document.documentElement.classList.remove('kraken-marketing');
+      if (previousTheme) theme?.setAttribute('content', previousTheme);
+      document.body.style.backgroundColor = previousBody;
+    };
+  }, []);
+
+  useEffect(() => {
     const scrollHash = () => {
       const hash = window.location.hash.replace('#', '').toLowerCase();
       const target = hash === 'desk' ? 'platform' : hash;
-      if (target) document.getElementById(target)?.scrollIntoView();
+      if (target) document.getElementById(target)?.scrollIntoView({ block: 'start' });
     };
     scrollHash();
     const frame = window.requestAnimationFrame(scrollHash);
@@ -52,11 +60,8 @@ export function MarketingHome() {
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener('hashchange', scrollHash);
-      document.documentElement.classList.remove('kraken-marketing');
-      if (previousTheme) theme?.setAttribute('content', previousTheme);
-      document.body.style.backgroundColor = previousBody;
     };
-  }, []);
+  }, [reduced]);
 
   useEffect(() => {
     const onScroll = () => {

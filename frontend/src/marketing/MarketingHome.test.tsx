@@ -20,8 +20,40 @@ describe('MarketingHome', () => {
   beforeEach(() => {
     installMatchMedia(false);
     vi.stubGlobal('fetch', vi.fn());
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
     vi.spyOn(Storage.prototype, 'setItem');
-    HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = (() => ({
+      canvas: document.createElement('canvas'),
+      clearRect() {},
+      fillRect() {},
+      getImageData: () => ({ data: [] }),
+      putImageData() {},
+      createImageData: () => [],
+      setTransform() {},
+      drawImage() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      closePath() {},
+      stroke() {},
+      translate() {},
+      scale() {},
+      rotate() {},
+      arc() {},
+      fill() {},
+      rect() {},
+      clip() {},
+      fillText() {},
+      strokeText() {},
+      measureText: () => ({ width: 0 }),
+      transform() {},
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
   });
 
   afterEach(() => {
