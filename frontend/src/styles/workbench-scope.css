@@ -137,6 +137,60 @@
   border-top: 1px solid var(--border);
 }
 
+.inbox-watch-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg);
+}
+
+.inbox-history-head,
+.inbox-history-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.2fr) minmax(0, 1.35fr) minmax(9.5rem, 0.95fr) auto;
+  gap: 8px 12px;
+  align-items: center;
+}
+
+.inbox-history-head {
+  padding: 0 2px 4px;
+  font-size: var(--fs-sm);
+  font-weight: 650;
+  color: var(--text-strong);
+}
+
+.inbox-history {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 280px;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+}
+
+.inbox-history-row {
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.inbox-history-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-history-row .btn {
+  justify-self: end;
+}
+
+.inbox-history-detail {
+  padding: 2px 2px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
 .inbox-standing {
   margin: 6px 0 0;
 }

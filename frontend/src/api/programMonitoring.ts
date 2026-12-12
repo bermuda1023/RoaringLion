@@ -422,6 +422,64 @@ export function executionStanding(change: ProgramChange): string {
   return 'No job was launched.';
 }
 
+const DOOR_LABEL: Record<string, string> = {
+  DROP_IN: 'Drop-in',
+  EMAIL: 'Email',
+  FOLDER: 'Watched folder',
+};
+
+/** Newest recorded change first. A missing time sorts after a real one. */
+export function newestChanges(changes: ProgramChange[]): ProgramChange[] {
+  return [...changes].sort((a, b) => {
+    const at = Date.parse(a.createdAt);
+    const bt = Date.parse(b.createdAt);
+    const aTime = Number.isNaN(at) ? 0 : at;
+    const bTime = Number.isNaN(bt) ? 0 : bt;
+    if (bTime !== aTime) return bTime - aTime;
+    return b.changeId.localeCompare(a.changeId);
+  });
+}
+
+/** Door and file name. Hashes, ids, and group keys stay out of the summary. */
+export function historySource(change: ProgramChange): string {
+  const door = DOOR_LABEL[change.door] ?? 'Source not recorded';
+  return change.sourceFilename ? `${door}, ${change.sourceFilename}` : door;
+}
+
+/** Labels only. Paths, incoming wording, ids, and note text stay in the opened row. */
+export function historyWhatChanged(change: ProgramChange): string {
+  if (change.outcome === 'DUPLICATE' || change.rerun.state === 'DUPLICATE') return 'Same content already assessed';
+  const labels = [
+    ...new Set(
+      change.items
+        .filter((item) => item.key !== 'profile.external_file_path')
+        .map((item) => item.label)
+        .filter(Boolean),
+    ),
+  ];
+  if (labels.length === 0) {
+    if (change.termsChanged) return 'Financial terms';
+    if (change.outcome === 'CHANGED') return 'Recorded change';
+    return 'No term change';
+  }
+  const shown = labels.slice(0, 3);
+  const extra = labels.length - shown.length;
+  return extra > 0 ? `${shown.join(', ')}, and ${extra} more` : shown.join(', ');
+}
+
+/** One next step. Review text, refusal codes, and job machinery stay in the opened row. */
+export function historyAction(change: ProgramChange): string {
+  if (change.jobLaunched || change.rerun.launched) return 'Job launched';
+  if (change.rerun.state === 'REFUSED') return 'Refused';
+  if (change.rerun.state === 'FAILED') return 'Failed';
+  if (change.outcome === 'DUPLICATE' || change.rerun.state === 'DUPLICATE') return 'Already recorded';
+  if (change.rerun.state === 'FLAGGED') return 'Flagged for later';
+  if (change.linkAuthority === 'SUGGESTED' || change.suggestionVerified !== true) return 'Suggestion only';
+  if (change.notes.some((note) => note.status === 'PENDING_REVIEW')) return 'Review the note';
+  if (change.rerun.state === 'REVIEW') return 'Review';
+  return 'No action';
+}
+
 /** Opt-in result, including a refusal. Absent until an opt-in has been recorded. */
 export function rerunResult(change: ProgramChange): string | null {
   const code = change.rerun.refusalCode ? `${change.rerun.refusalCode}. ` : '';

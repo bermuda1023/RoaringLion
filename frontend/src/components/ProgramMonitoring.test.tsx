@@ -78,6 +78,16 @@ function makeChange(overrides: Partial<ProgramChange> = {}): ProgramChange {
     detail: 'Confirmed programme choice. Financial terms were not changed.',
     items: [
       {
+        key: 'profile.external_file_path',
+        kind: 'INFORMATIONAL',
+        label: 'External file path',
+        current: '',
+        incoming: '/tmp/rl-watch/submissions/apex.xlsx',
+        applied: false,
+        source: 'submission:draft-1',
+        reason: 'Path stays out of the summary.',
+      },
+      {
         key: 'simSetId',
         kind: 'MODEL_INPUT',
         label: 'Loss source',
@@ -198,16 +208,26 @@ describe('ProgramMonitoring', () => {
     renderMonitor();
     fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
 
-    const card = await screen.findByTestId('program-change');
-    expect(card.textContent).toContain('Review');
+    const summary = await screen.findByTestId('change-summary');
+    expect(summary.textContent).toContain('Email, apex.xlsx');
+    expect(summary.textContent).toContain('Pelican Bay Assurance, Gulf 2027');
+    expect(summary.textContent).toContain('Loss source, Inception');
+    expect(summary.textContent).toContain('Review the note');
+    expect(summary.textContent).not.toContain('External file path');
+    expect(summary.textContent).not.toContain('/tmp/rl-watch');
+    expect(summary.textContent).not.toContain('2027-01-01');
+    expect(summary.textContent).not.toContain('sim-base');
+    expect(summary.textContent).not.toContain('hash');
+    expect(summary.textContent).not.toContain('Broker named');
+    expect(screen.queryByTestId('change-flag')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Program history' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+    const card = screen.getByTestId('program-change');
     expect(card.textContent).toContain('Needs a person to review the model input and the note.');
     expect(screen.getByTestId('change-flag').textContent).toBe('Not flagged.');
     expect(screen.getByTestId('change-execution').textContent).toBe('No job was launched.');
-    expect(card.textContent).toContain('Loss source');
-    expect(card.textContent).toContain('Inception');
     expect(card.textContent).toContain('2027-01-01');
-    expect(screen.getByRole('heading', { name: 'Program history' })).toBeTruthy();
-    expect(screen.getByTestId('program-history')).toBeTruthy();
     expect(screen.getByTestId('rerun-result').textContent).toBe('No opt-in has been sent.');
     expect(card.textContent).toContain('Modelling decisions');
     expect(card.textContent).toContain('Not written');
@@ -223,6 +243,35 @@ describe('ProgramMonitoring', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Add note to programme' }));
     await waitFor(() => expect(accept).toHaveBeenCalledWith('pcn-1'));
+  });
+
+  it('shows the newest change first and leaves older raw values closed', async () => {
+    vi.spyOn(programMonitoringApi, 'getStatus').mockResolvedValue({ available: true, status: idleStatus });
+    vi.spyOn(programMonitoringApi, 'listChanges').mockResolvedValue({
+      available: true,
+      changes: [
+        makeChange({ changeId: 'pch-old', sourceFilename: 'older.xlsx', createdAt: '2026-12-01T09:00:00Z' }),
+        makeChange({
+          changeId: 'pch-new',
+          sourceFilename: 'newer.csv',
+          createdAt: '2026-12-12T15:00:00Z',
+          outcome: 'DUPLICATE',
+          items: [],
+          notes: [],
+          rerun: { ...makeChange().rerun, state: 'DUPLICATE', valid: false },
+        }),
+      ],
+    });
+
+    renderMonitor();
+    fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
+    const rows = await screen.findAllByTestId('change-summary');
+    expect(rows[0].textContent).toContain('Email, newer.csv');
+    expect(rows[0].textContent).toContain('Same content already assessed');
+    expect(rows[0].textContent).toContain('Already recorded');
+    expect(rows[1].textContent).toContain('Email, older.xlsx');
+    expect(rows[0].textContent).not.toContain('pch-new');
+    expect(screen.queryByText('2027-01-01')).toBeNull();
   });
 
   it('shows a running scheduler when the server says it is active', async () => {
@@ -266,6 +315,7 @@ describe('ProgramMonitoring', () => {
 
     renderMonitor();
     fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }));
     const button = await screen.findByTestId('opt-in-rerun');
     await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
     expect(button.parentElement?.textContent).toContain(HOUSE_BASE_SIM_SET_ID);
@@ -285,6 +335,7 @@ describe('ProgramMonitoring', () => {
 
     renderMonitor(false);
     fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }));
     const button = await screen.findByTestId('opt-in-rerun');
     expect((button as HTMLButtonElement).disabled).toBe(true);
     expect(button.parentElement?.textContent).toContain('not sent');
@@ -308,7 +359,11 @@ describe('ProgramMonitoring', () => {
 
     renderMonitor();
     fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
-    const card = await screen.findByTestId('program-change');
+    const summary = await screen.findByTestId('change-summary');
+    expect(summary.textContent).toContain('Suggestion only');
+    expect(summary.textContent).not.toContain('only a suggestion');
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+    const card = screen.getByTestId('program-change');
     expect(card.textContent).toContain('only a suggestion');
     expect(screen.getByTestId('change-flag').textContent).toContain('Cannot be flagged');
     expect(screen.getByTestId('change-execution').textContent).toBe('No job was launched.');
@@ -330,7 +385,10 @@ describe('ProgramMonitoring', () => {
 
     renderMonitor();
     fireEvent.change(screen.getByLabelText('Program to watch'), { target: { value: 'prog-gulf' } });
-    await screen.findByTestId('program-change');
+    const summary = await screen.findByTestId('change-summary');
+    expect(summary.textContent).toContain('Job launched');
+    expect(summary.textContent).not.toContain('A model job was launched.');
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
     expect(screen.getByTestId('change-flag').textContent).toContain('Marked for a later run');
     expect(screen.getByTestId('change-execution').textContent).toBe('A model job was launched.');
     expect(screen.queryByTestId('flag-rerun')).toBeNull();

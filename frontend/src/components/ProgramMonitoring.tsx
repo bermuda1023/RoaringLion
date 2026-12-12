@@ -9,7 +9,11 @@ import {
   flagStanding,
   folderSource,
   formatCheckedAt,
+  historyAction,
+  historySource,
+  historyWhatChanged,
   houseBaseFromCatalog,
+  newestChanges,
   programMonitoringApi,
   rerunResult,
   reviewStanding,
@@ -26,12 +30,6 @@ export interface WatchProgrammeOption {
   cedentName: string;
   programmeName: string;
 }
-
-const DOOR_LABEL: Record<string, string> = {
-  DROP_IN: 'Drop-in',
-  EMAIL: 'Email',
-  FOLDER: 'Watched folder',
-};
 
 const KIND_LABEL: Record<string, string> = {
   INFORMATIONAL: 'Information',
@@ -80,16 +78,19 @@ function ItemLine({ item }: { item: ChangeItem }) {
 
 function ChangeCard({
   change,
+  programLabel,
   houseBase,
   onChanged,
 }: {
   change: ProgramChange;
+  programLabel: string;
   houseBase: string | null;
   onChanged: (change: ProgramChange) => void;
 }) {
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const source = `${DOOR_LABEL[change.door] ?? (change.door || 'Source not recorded')}${change.sourceFilename ? `, ${change.sourceFilename}` : ''}`;
+  const detailId = `change-detail-${change.changeId}`;
   const sections = change.items.length > 0 ? change.items.map((item) => item.label).join(', ') : 'No sections recorded';
   const modelling = change.items.filter((item) => item.kind === 'MODELLING_TREATMENT' || item.kind === 'MODEL_INPUT');
   const otherItems = change.items.filter((item) => item.kind !== 'MODELLING_TREATMENT' && item.kind !== 'MODEL_INPUT');
@@ -174,8 +175,25 @@ function ChangeCard({
 
   return (
     <li data-testid="program-change">
+      <div className="inbox-history-row" data-testid="change-summary">
+        <span title={historySource(change)}>{historySource(change)}</span>
+        <span title={programLabel}>{programLabel}</span>
+        <span title={historyWhatChanged(change)}>{historyWhatChanged(change)}</span>
+        <span data-testid="change-action">{historyAction(change)}</span>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          aria-expanded={open}
+          aria-controls={detailId}
+          onClick={() => setOpen((current) => !current)}
+        >
+          {open ? 'Hide' : 'Details'}
+        </button>
+      </div>
+      {open && (
+        <div className="inbox-history-detail" id={detailId}>
       <p>
-        {formatCheckedAt(change.createdAt)}. Source: {source}. Sections: {sections}.
+        {formatCheckedAt(change.createdAt)}. Sections: {sections}.
       </p>
       {change.detail && <p className="inbox-note">{change.detail}</p>}
       {change.groupId && <p className="inbox-note">This file shares an arrival group. The other files stay as they are.</p>}
@@ -262,6 +280,8 @@ function ChangeCard({
         </div>
       )}
       {message && <p className="inbox-note">{message}</p>}
+        </div>
+      )}
     </li>
   );
 }
@@ -428,9 +448,13 @@ export function ProgramMonitoring({
   };
 
   const standing = status ? watchStatusSentence(status) : '';
+  const selectedProgramme = programmes.find((item) => item.programmeId === programmeId);
+  const programLabel = selectedProgramme ? programmeLabel(selectedProgramme) : 'This program';
+  const history = changesQ.data?.available === true ? newestChanges(changesQ.data.changes) : [];
 
   return (
     <section className="inbox-monitor" aria-label="Program watch" data-testid="program-watch">
+      <div className="inbox-watch-controls">
       <h2 className="inbox-intake-heading">Program watch</h2>
       <div className="inbox-watch-row">
         <label>
@@ -523,6 +547,7 @@ export function ProgramMonitoring({
           </>
         )}
       </ul>
+      </div>
 
       <h2 className="inbox-intake-heading">Program history</h2>
       <div data-testid="program-changes">
@@ -540,12 +565,24 @@ export function ProgramMonitoring({
           <p className="inbox-note">No history recorded for this program.</p>
         ) : (
           <>
-            <p className="inbox-note">Review, a flag, and a model job are separate. A flag does not start a job. An opt-in uses the house base and records a refusal when the gates do not pass.</p>
-            <ul className="inbox-changes" data-testid="program-history">
-              {changesQ.data?.available === true &&
-                changesQ.data.changes.map((change) => (
-                  <ChangeCard key={change.changeId} change={change} houseBase={houseBase} onChanged={replaceChange} />
-                ))}
+            <p className="inbox-note">Newest first. Open a row for the review, the flag, and the result. A flag does not start a job.</p>
+            <div className="inbox-history-head" aria-hidden="true">
+              <span>Source</span>
+              <span>Program</span>
+              <span>What changed</span>
+              <span>Action</span>
+              <span />
+            </div>
+            <ul className="inbox-history" data-testid="program-history">
+              {history.map((change) => (
+                <ChangeCard
+                  key={change.changeId}
+                  change={change}
+                  programLabel={programLabel}
+                  houseBase={houseBase}
+                  onChanged={replaceChange}
+                />
+              ))}
             </ul>
           </>
         )}
