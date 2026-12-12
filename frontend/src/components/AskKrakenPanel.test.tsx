@@ -44,6 +44,8 @@ const COMPARISON = {
       prior: 91.7,
       delta: 8.3,
       deltaPct: 9.1364,
+      currentCurrency: 'USD',
+      priorCurrency: 'USD',
       source: 'contract.limit',
     },
   ],
@@ -92,11 +94,17 @@ function generation(state: string, draftId: string | null) {
   };
 }
 
-function renderPanel(open = true) {
+function renderPanel(open = true, onOpenSettings: () => void = () => undefined) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <AskKrakenPanel open={open} onOpenChange={() => undefined} programme={PROGRAMME} onOpenSource={() => undefined} />
+      <AskKrakenPanel
+        open={open}
+        onOpenChange={() => undefined}
+        onOpenSettings={onOpenSettings}
+        programme={PROGRAMME}
+        onOpenSource={() => undefined}
+      />
     </QueryClientProvider>,
   );
 }
@@ -219,7 +227,21 @@ describe('Ask Kraken panel', () => {
     expect(accepts.some((call) => String(call[0]).includes('aid-new'))).toBe(false);
   });
 
-  it('omits section maps when saving provider settings and sends every section mode', async () => {
+  it('opens AI settings from the panel without a provider form in the drawer', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings')) return json(SETTINGS);
+      if (url.includes('/api/ai/generations') || url.includes('/api/ai/drafts')) return json([]);
+      return json({});
+    });
+    const onOpenSettings = vi.fn();
+    renderPanel(true, onOpenSettings);
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('button', { name: 'Save AI settings' })).toBeNull();
+  });
+
+  it('sends every section mode when the open section changes', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/ai/settings')) return json(SETTINGS);
@@ -228,17 +250,9 @@ describe('Ask Kraken panel', () => {
     });
 
     renderPanel();
-    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Save AI settings' }));
-    await waitFor(() => expect(puts(fetchSpy).length).toBe(1));
-    const providerBody = puts(fetchSpy)[0] as Record<string, unknown>;
-    expect(providerBody).not.toHaveProperty('sectionModes');
-    expect(providerBody).not.toHaveProperty('sectionInstructions');
-    expect(providerBody.apiKey).toBeNull();
-
     fireEvent.click(await screen.findByRole('radio', { name: 'Manual' }));
-    await waitFor(() => expect(puts(fetchSpy).length).toBe(2));
-    const modeBody = puts(fetchSpy)[1] as { sectionModes: Record<string, string>; sectionInstructions?: unknown };
+    await waitFor(() => expect(puts(fetchSpy).length).toBe(1));
+    const modeBody = puts(fetchSpy)[0] as { sectionModes: Record<string, string>; sectionInstructions?: unknown };
     expect(Object.keys(modeBody.sectionModes).sort()).toEqual([
       'EXECUTIVE_SUMMARY',
       'EXPOSURE_TIV',
@@ -269,7 +283,13 @@ describe('Ask Kraken panel', () => {
           sourcedFallback: true,
           providerUsed: 'DATA_SYNTHESIS',
           modelUsed: '',
-          sources: [{ id: 'contract.limit', label: 'Limit' }],
+          sources: [
+            {
+              id: 'contract.limit',
+              label: 'Limit',
+              detail: 'Limit: USD 50m versus USD 40m. Change USD 10m (25%). Source contract.limit.',
+            },
+          ],
           comparison: COMPARISON,
           generatedAt: '2026-12-12T13:00:00+00:00',
           wroteNote: false,
@@ -283,7 +303,11 @@ describe('Ask Kraken panel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Ask' }));
     expect(await screen.findByTestId('ask-fallback')).toBeTruthy();
     expect(screen.getByTestId('ask-answer').textContent).toContain('Sourced fallback. No provider response was available.');
-    expect(screen.getByText(/change\s+\+9\.1364%/)).toBeTruthy();
+    expect(screen.getByTestId('ask-source-detail').textContent).toContain(
+      'Limit: USD 50m versus USD 40m. Change USD 10m (25%). Source contract.limit.',
+    );
+    expect(screen.getByText('USD 100m')).toBeTruthy();
+    expect(screen.getByText(/relative\s+\+9\.1364%/)).toBeTruthy();
   });
 
   it('keeps an imported instruction local until it is saved', async () => {

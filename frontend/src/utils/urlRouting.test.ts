@@ -143,6 +143,7 @@ describe('urlRouting', () => {
     expect(buildAppPath({ tab: 'submissions', programmeId: 'prog-farmers-us-27', subView: null })).toBe(
       '/prog-farmers-us-27/submissions',
     );
+    expect(buildAppPath({ tab: 'aisettings', programmeId: 'prog-farmers-us-27', subView: null })).toBe('/ai-settings');
   });
 
   it('keeps legacy submission and contract links, and accepts the Programs alias', () => {
@@ -173,6 +174,10 @@ describe('urlRouting', () => {
     expect(parseAppLocation({ pathname: '/prog-farmers-us-27/programs/pricing', hash: '' })).toEqual({
       route: { tab: 'cms', programmeId: 'prog-farmers-us-27', subView: 'pricing' },
       redirectTo: '/prog-farmers-us-27/contracts/pricing',
+    });
+    expect(parseAppLocation({ pathname: '/ai-settings', hash: '' })).toEqual({
+      route: { tab: 'aisettings', programmeId: null, subView: null },
+      redirectTo: null,
     });
   });
 });

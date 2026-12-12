@@ -1,15 +1,17 @@
 import { destinationForSource } from '../ai/sourceLinks';
-import { formatQuantity, formatServerDeltaPct } from '../ai/formatComparison';
+import { formatMeasuredValue, formatMillion, formatRateChange, formatServerDeltaPct, isRateMeasure } from '../ai/formatComparison';
 import type { AiSource, ComparisonMetric, RenewalComparison, StateChange } from '../ai/types';
 
-function moneySide(metric: ComparisonMetric, side: 'current' | 'prior'): string {
+function sideValue(metric: ComparisonMetric, side: 'current' | 'prior'): string {
   const value = side === 'current' ? metric.current : metric.prior;
   const currency = side === 'current' ? metric.currentCurrency : metric.priorCurrency;
-  if (value == null) return 'Missing';
-  const quantity = formatQuantity(value);
-  if (metric.kind === 'MONEY') return currency ? `${quantity} ${currency}` : quantity;
-  if (metric.unit === 'PCT' || metric.kind === 'RATE') return `${quantity}%`;
-  return quantity;
+  return formatMeasuredValue(value, metric.kind, metric.unit, currency);
+}
+
+function deltaValue(metric: ComparisonMetric): string {
+  if (metric.delta == null) return 'not available';
+  if (isRateMeasure(metric.kind, metric.unit)) return formatRateChange(metric.delta);
+  return formatMeasuredValue(metric.delta, metric.kind, metric.unit, metric.currentCurrency ?? metric.priorCurrency);
 }
 
 function MetricRow({
@@ -32,10 +34,10 @@ function MetricRow({
         )}
       </div>
       <div className="ask-metric-values">
-        <span>{moneySide(metric, 'current')}</span>
-        <span>prior {moneySide(metric, 'prior')}</span>
-        <span>change {metric.delta == null ? 'not available' : formatQuantity(metric.delta)}</span>
-        <span>change {formatServerDeltaPct(metric.deltaPct)}</span>
+        <span>{sideValue(metric, 'current')}</span>
+        <span>prior {sideValue(metric, 'prior')}</span>
+        <span>change {deltaValue(metric)}</span>
+        {isRateMeasure(metric.kind, metric.unit) ? null : <span>relative {formatServerDeltaPct(metric.deltaPct)}</span>}
       </div>
       {metric.unavailableReason ? <p className="ask-muted">{metric.unavailableReason}</p> : null}
     </div>
@@ -62,10 +64,10 @@ function StateRow({
         )}
       </div>
       <div className="ask-metric-values">
-        <span>{row.currentTivM == null ? 'Missing' : `${formatQuantity(row.currentTivM)} ${row.currentCurrency ?? ''}`.trim()}</span>
-        <span>prior {row.priorTivM == null ? 'Missing' : `${formatQuantity(row.priorTivM)} ${row.priorCurrency ?? ''}`.trim()}</span>
-        <span>change {row.deltaTivM == null ? 'not available' : formatQuantity(row.deltaTivM)}</span>
-        <span>change {formatServerDeltaPct(row.deltaPct)}</span>
+        <span>{formatMillion(row.currentTivM, row.currentCurrency)}</span>
+        <span>prior {formatMillion(row.priorTivM, row.priorCurrency)}</span>
+        <span>change {row.deltaTivM == null ? 'not available' : formatMillion(row.deltaTivM, row.currentCurrency ?? row.priorCurrency)}</span>
+        <span>relative {formatServerDeltaPct(row.deltaPct)}</span>
       </div>
       {row.unavailableReason ? <p className="ask-muted">{row.unavailableReason}</p> : null}
     </div>
@@ -93,7 +95,12 @@ export function SourceList({
             ) : (
               <span>{source.label}</span>
             )}
-            {source.detail ? <span className="ask-muted"> {source.detail}</span> : null}
+            {source.detail ? (
+              <span className="ask-muted" data-testid="ask-source-detail">
+                {' '}
+                {source.detail}
+              </span>
+            ) : null}
           </li>
         );
       })}

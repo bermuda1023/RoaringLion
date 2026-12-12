@@ -3,7 +3,7 @@ import { draftsToLoad, finishedGenerations, nextGenerationPollDelay } from './ge
 import { acceptWouldSaveDisplayed, applyPending } from './reviewQueue';
 import { completeSectionModes } from './sections';
 import { destinationForSource } from './sourceLinks';
-import { formatServerDeltaPct } from './formatComparison';
+import { formatMeasuredValue, formatMillion, formatRateChange, formatRateLevel, formatServerDeltaPct } from './formatComparison';
 import type { AiGeneration, NoteDraft } from './types';
 
 function generation(overrides: Partial<AiGeneration> & Pick<AiGeneration, 'generationId' | 'state'>): AiGeneration {
@@ -89,5 +89,9 @@ describe('settings and sources', () => {
     expect(destinationForSource('note:note-9')?.noteId).toBe('note-9');
     expect(formatServerDeltaPct(9.1364)).toBe('+9.1364%');
     expect(formatServerDeltaPct(null)).toBe('not available');
+    expect(formatMillion(50, 'USD')).toBe('USD 50m');
+    expect(formatRateLevel(18)).toBe('18%');
+    expect(formatRateChange(-2)).toBe('-2 percentage points');
+    expect(formatMeasuredValue(50, 'MONEY', 'M', 'USD')).toBe('USD 50m');
   });
 });

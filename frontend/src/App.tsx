@@ -12,6 +12,7 @@ import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
 import { BusinessPlanning } from './pages/BusinessPlanning';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
+import { AiSettingsPage } from './pages/AiSettingsPage';
 import { ContractManager, type DossierTab } from './pages/ContractManager';
 import { ExposureEclipseWorkbench } from './pages/ExposureEclipseWorkbench';
 import { PortfolioOptimizer, type OptimizerSubTab } from './pages/PortfolioOptimizer';
@@ -83,6 +84,7 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   simsets: { title: 'Simulation Sets', subtitle: 'Event loss tables and synthetic catalogues' },
   modelsops: { title: 'Models & Operations', subtitle: 'Model jobs, exposure sync, and fund ops' },
   benchmarks: { title: 'Audit & Benchmarks', subtitle: 'Run history, freshness, and performance' },
+  aisettings: { title: 'AI settings', subtitle: 'Provider, section modes, and Markdown instructions' },
 };
 
 interface NavState {
@@ -129,6 +131,7 @@ export function App() {
   const [manifestSort, setManifestSort] = useState<TableSort | null>(null);
   const onManifestSort = (column: string) => setManifestSort((current) => toggleSort(current, column));
 
+  const aiSettingsReturn = useRef<NavState | null>(null);
   const navRef = useRef<NavState & { pushedInCurrentTick: boolean }>({
     tab: initialParsed.route.tab,
     sessionProgrammeId: initialParsed.route.programmeId,
@@ -181,6 +184,33 @@ export function App() {
         });
       }
     }
+  };
+
+  const openAiSettings = () => {
+    const prev = navRef.current;
+    if (prev.tab !== 'aisettings') {
+      aiSettingsReturn.current = {
+        tab: prev.tab,
+        sessionProgrammeId: prev.sessionProgrammeId,
+        dossierId: prev.dossierId,
+        subView: prev.subView,
+      };
+    }
+    commitNav({ tab: 'aisettings', subView: null });
+  };
+
+  const closeAiSettings = () => {
+    const back = aiSettingsReturn.current;
+    if (back && back.tab !== 'aisettings') {
+      commitNav({
+        tab: back.tab,
+        sessionProgrammeId: back.sessionProgrammeId,
+        dossierId: back.dossierId,
+        subView: back.subView,
+      });
+      return;
+    }
+    commitNav({ tab: 'cms', subView: null });
   };
 
   const setTab = (next: TabKey) => {
@@ -328,7 +358,14 @@ export function App() {
   const selectedProgId = openProgrammeId(programmesQ.data, sessionProgrammeId);
   const pendingUrlProgId = programmesQ.isPending && sessionProgrammeId ? sessionProgrammeId : '';
   const selectedProg = programmesQ.data?.find((p) => p.programmeId === selectedProgId);
-  const titleProgId = tab === 'cms' ? dossierId : isProgrammeScopedTab(tab) ? selectedProgId || pendingUrlProgId : '';
+  const titleProgId =
+    tab === 'cms'
+      ? dossierId
+      : tab === 'aisettings'
+        ? sessionProgrammeId || dossierId || ''
+        : isProgrammeScopedTab(tab)
+          ? selectedProgId || pendingUrlProgId
+          : '';
   const titleProg = titleProgId ? programmesQ.data?.find((p) => p.programmeId === titleProgId) : undefined;
 
   useEffect(() => {
@@ -345,7 +382,8 @@ export function App() {
   const staleMap = Object.fromEntries((stalenessQ.data ?? []).map((s) => [s.manifestId, s]));
 
   const page = PAGE_INFO[tab];
-  const navGroup = NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Platform';
+  const navGroup =
+    tab === 'aisettings' ? 'Ask Kraken' : NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Platform';
   const apiUp = healthQ.isSuccess;
   const compute = healthQ.data?.optimizerCompute;
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
@@ -390,6 +428,7 @@ export function App() {
     <AskKrakenPanel
       open={askOpen}
       onOpenChange={setAskOpen}
+      onOpenSettings={openAiSettings}
       programme={askProgramme}
       onOpenSource={(destination) => {
         if (askProgramme) openAskSource(destination, askProgramme.programmeId);
@@ -518,6 +557,8 @@ export function App() {
             <code>VITE_API_BASE_URL</code> in Vercel Project Settings, then redeploy.
           </div>
         )}
+        {tab === 'aisettings' && <AiSettingsPage onBack={closeAiSettings} />}
+
         {tab === 'cms' && (
           <ContractManager
             expectedCount={programmesQ.data?.length}

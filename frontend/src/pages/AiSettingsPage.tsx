@@ -1,0 +1,226 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
+import { getAiSettings, saveProviderSettings, saveSectionInstructions, saveSectionModes } from '../ai/deskApi';
+import { SECTIONS, instructionsAfterEdit, type SectionKey, type SectionMode } from '../ai/sections';
+import type { AiSettings } from '../ai/types';
+import '../styles/ask-kraken.css';
+
+const MODE_OPTIONS: { value: SectionMode; label: string }[] = [
+  { value: 'OFF', label: 'Off' },
+  { value: 'MANUAL', label: 'Manual' },
+  { value: 'DRAFT_ON_RENEWAL', label: 'Draft on renewal' },
+];
+
+export function AiSettingsPage({ onBack }: { onBack: () => void }) {
+  const qc = useQueryClient();
+  const settingsQ = useQuery({ queryKey: ['ai-settings'], queryFn: getAiSettings });
+  const settings = settingsQ.data ?? null;
+  const [provider, setProvider] = useState<AiSettings['provider']>('AUTO');
+  const [model, setModel] = useState('');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [automationMode, setAutomationMode] = useState<AiSettings['automationMode']>('COPILOT');
+  const [instructions, setInstructions] = useState<Partial<Record<SectionKey, string>>>({});
+  const [dirty, setDirty] = useState<Partial<Record<SectionKey, boolean>>>({});
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!settings) return;
+    setProvider(settings.provider);
+    setModel(settings.model);
+    setBaseUrl(settings.baseUrl);
+    setAutomationMode(settings.automationMode);
+    setInstructions((current) => {
+      const next = { ...settings.sectionInstructions };
+      for (const section of SECTIONS) {
+        if (dirtyRef.current[section.key]) next[section.key] = current[section.key] ?? '';
+      }
+      return next;
+    });
+  }, [settings]);
+
+  const onSaveProvider = async () => {
+    if (!settings) return;
+    setBusy('provider');
+    setError(null);
+    try {
+      await saveProviderSettings(settings, { provider, model, baseUrl, automationMode, apiKey });
+      setApiKey('');
+      void qc.invalidateQueries({ queryKey: ['ai-settings'] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onMode = async (section: SectionKey, nextMode: SectionMode) => {
+    if (!settings) return;
+    setError(null);
+    try {
+      await saveSectionModes(settings, { ...settings.sectionModes, [section]: nextMode });
+      void qc.invalidateQueries({ queryKey: ['ai-settings'] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const onSaveInstruction = async (section: SectionKey) => {
+    if (!settings) return;
+    const text = instructions[section] ?? '';
+    if (text.trim().length > 2000) {
+      setError('An instruction can be at most 2000 characters.');
+      return;
+    }
+    setBusy(section);
+    setError(null);
+    try {
+      await saveSectionInstructions(settings, instructionsAfterEdit(settings.sectionInstructions, section, text));
+      setDirty((current) => ({ ...current, [section]: false }));
+      void qc.invalidateQueries({ queryKey: ['ai-settings'] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onImport = async (section: SectionKey, file: File | undefined) => {
+    if (!file) return;
+    const text = typeof file.text === 'function' ? await file.text() : await new Response(file).text();
+    setDirty((current) => ({ ...current, [section]: true }));
+    setInstructions((current) => ({ ...current, [section]: text }));
+    if (text.trim().length > 2000) setError('That Markdown file is longer than 2000 characters. Shorten it before saving.');
+    else setError(null);
+  };
+
+  return (
+    <div className="ai-settings" data-testid="ai-settings-page">
+      <div className="ask-actions">
+        <button type="button" className="btn btn-ghost" onClick={onBack}>
+          Back
+        </button>
+      </div>
+      <h2>AI settings</h2>
+      <p className="ask-muted">Provider choices stay separate from section modes. A blank API key keeps the saved key.</p>
+      {settingsQ.isError ? <div className="error-banner">{String((settingsQ.error as Error).message)}</div> : null}
+      {error ? <div className="error-banner">{error}</div> : null}
+      {settings ? (
+        <>
+          <section className="ai-section" aria-label="Provider">
+            <h3>Provider</h3>
+            <label className="ask-field">
+              Provider
+              <select aria-label="Provider" value={provider} onChange={(event) => setProvider(event.target.value as AiSettings['provider'])}>
+                <option value="AUTO">Auto-detect</option>
+                <option value="GEMINI">Google Gemini</option>
+                <option value="ANTHROPIC">Anthropic Claude</option>
+                <option value="OPENAI">OpenAI</option>
+                <option value="OPENAI_COMPATIBLE">OpenAI-compatible (Ollama or vLLM)</option>
+              </select>
+            </label>
+            <label className="ask-field">
+              Model
+              <input aria-label="Model" value={model} onChange={(event) => setModel(event.target.value)} />
+            </label>
+            {provider === 'OPENAI_COMPATIBLE' ? (
+              <label className="ask-field">
+                Endpoint base URL
+                <input aria-label="Endpoint base URL" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} />
+              </label>
+            ) : null}
+            <label className="ask-field">
+              API key {settings.maskedApiKey ? `(${settings.maskedApiKey})` : ''}
+              <input
+                aria-label="API key"
+                type="password"
+                value={apiKey}
+                placeholder={settings.hasApiKey ? 'Leave blank to keep the saved key' : 'Paste provider API key'}
+                onChange={(event) => setApiKey(event.target.value)}
+              />
+            </label>
+            <div className="ask-seg" role="radiogroup" aria-label="Automation">
+              {(['COPILOT', 'AUTO_PIPELINE'] as const).map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  role="radio"
+                  aria-checked={automationMode === item}
+                  onClick={() => setAutomationMode(item)}
+                >
+                  {item === 'COPILOT' ? 'Co-pilot' : 'Auto-pipeline'}
+                </button>
+              ))}
+            </div>
+            <button type="button" className="btn" disabled={busy === 'provider'} onClick={() => void onSaveProvider()}>
+              Save AI settings
+            </button>
+            <p className="ask-muted">Saving the provider does not change section modes or instructions.</p>
+          </section>
+          <div className="ai-settings-grid">
+            {SECTIONS.map((section) => {
+              const mode = settings.sectionModes[section.key] ?? 'OFF';
+              return (
+                <section key={section.key} className="ai-section" aria-label={section.label} data-testid={`ai-section-${section.key}`}>
+                  <h3>{section.label}</h3>
+                  <p className="ask-muted">{section.savesAs}</p>
+                  <div className="ask-seg" role="radiogroup" aria-label={`${section.label} mode`}>
+                    {MODE_OPTIONS.map((item) => (
+                      <button
+                        key={item.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={mode === item.value}
+                        onClick={() => void onMode(section.key, item.value)}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                  <label className="ask-field">
+                    Instruction
+                    <textarea
+                      aria-label={`${section.label} instruction`}
+                      rows={2}
+                      value={instructions[section.key] ?? ''}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setDirty((current) => ({ ...current, [section.key]: true }));
+                        setInstructions((current) => ({ ...current, [section.key]: value }));
+                      }}
+                    />
+                  </label>
+                  <div className="ask-actions">
+                    <label className="btn btn-ghost">
+                      Import Markdown
+                      <input
+                        aria-label={`Import Markdown for ${section.label}`}
+                        type="file"
+                        accept=".md,.markdown,.txt,text/markdown"
+                        hidden
+                        onChange={(event) => void onImport(section.key, event.target.files?.[0])}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      disabled={busy === section.key}
+                      onClick={() => void onSaveInstruction(section.key)}
+                    >
+                      Save instruction
+                    </button>
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <p>Loading AI settings.</p>
+      )}
+    </div>
+  );
+}

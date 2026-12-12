@@ -10,7 +10,8 @@ export type TabKey =
   | 'allocation'
   | 'optimizer'
   | 'modelsops'
-  | 'benchmarks';
+  | 'benchmarks'
+  | 'aisettings';
 
 export type DossierSubTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 export type ExposureSubView = 'deal' | 'portfolio';
@@ -36,6 +37,7 @@ export const CANONICAL_TAB_SLUG: Record<TabKey, string> = {
   allocation: 'retro',
   simsets: 'simulations',
   benchmarks: 'audit',
+  aisettings: 'ai-settings',
 };
 
 const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
@@ -109,6 +111,9 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   audit: { tab: 'benchmarks' },
   benchmarks: { tab: 'benchmarks' },
   lineage: { tab: 'benchmarks' },
+
+  // Ask Kraken settings. Not a programme page and not part of Contracts or Submissions.
+  'ai-settings': { tab: 'aisettings' },
 };
 
 const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops']);

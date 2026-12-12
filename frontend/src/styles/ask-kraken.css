@@ -1,18 +1,16 @@
-.app-shell.ask-closed { --ask-w: 44px; }
-.app-shell.ask-open { --ask-w: 336px; }
-.app-shell.ask-closed .app-main,
-.app-shell.ask-open .app-main {
-  margin-right: var(--ask-w);
-  transition: margin-right 180ms var(--ease-out);
+.app-shell.ask-closed .app-main { padding-right: 44px; }
+.app-shell.ask-open .app-main { padding-right: 336px; }
+.app-shell.ask-open .main,
+.app-shell.ask-closed .main {
+  overflow-x: auto;
 }
-
+.app-shell.ask-open .table-wrap:has(> .ledger-table) { overflow-x: auto; }
+.app-shell.ask-open .table-wrap > table.ledger-table.dense-table:not(.ledger-expanded) {
+  min-width: 73rem;
+}
 .exposure-frame { min-height: 100vh; }
-.exposure-frame.ask-closed { --ask-w: 44px; }
-.exposure-frame.ask-open { --ask-w: 336px; }
-.exposure-frame .ee-workspace {
-  width: calc(100% - var(--ask-w));
-  transition: width 180ms var(--ease-out);
-}
+.exposure-frame.ask-closed .ee-workspace { width: calc(100% - 44px); }
+.exposure-frame.ask-open .ee-workspace { width: calc(100% - 336px); }
 
 .ask-panel {
   position: fixed;
@@ -20,7 +18,7 @@
   right: 0;
   z-index: 35;
   height: 100vh;
-  width: var(--ask-w, 44px);
+  width: 44px;
   background: var(--surface);
   border-left: 1px solid var(--border-strong);
   color: var(--text);
@@ -168,12 +166,33 @@
 .ask-layer { margin-top: 8px; }
 .ask-comparison h3 { margin-top: 4px; }
 
+.ai-settings { max-width: 920px; display: flex; flex-direction: column; gap: 16px; }
+.ai-settings h2 { margin: 0; font-size: var(--fs-heading); font-weight: 650; }
+.ai-settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.ai-section {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--surface);
+}
+.ai-section h3 { margin: 0; font-size: var(--fs-body); }
+@media (max-width: 900px) {
+  .ai-settings-grid { grid-template-columns: 1fr; }
+}
+
 @media (max-width: 900px) {
   .app-shell.ask-closed .app-main,
   .app-shell.ask-open .app-main,
-  .exposure-frame .ee-workspace {
-    margin-right: 0;
+  .exposure-frame.ask-closed .ee-workspace,
+  .exposure-frame.ask-open .ee-workspace {
+    padding-right: 0;
     width: 100%;
+  }
+  .app-shell.ask-open .table-wrap > table.ledger-table.dense-table:not(.ledger-expanded) {
+    min-width: 0;
   }
   .ask-panel {
     top: auto;
@@ -195,9 +214,5 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .app-shell.ask-closed .app-main,
-  .app-shell.ask-open .app-main,
-  .exposure-frame .ee-workspace {
-    transition: none;
-  }
+  .ask-panel { transition: none; }
 }
