@@ -50,7 +50,7 @@ export interface UnlinkedLayerInfo {
 export function unlinkedLayersForBind(
   programmeId: string,
   graph: GraphSpec | null | undefined,
-  allContracts?: { programmeId: string; graph?: GraphSpec | null }[],
+  allContracts?: readonly { programmeId: string; graph?: GraphSpec | null }[],
 ): UnlinkedLayerInfo[] {
   if (!graph) return [];
   const layerNodes = graph.nodes.filter((n) => LAYER_NODE_TYPE_SET.has(n.nodeType));
