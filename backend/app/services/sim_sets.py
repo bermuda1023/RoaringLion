@@ -273,10 +273,21 @@ class SimSetStore:
         trial_ids = df[trial_col].cast(pl.UInt32).to_numpy()
         event_ids = df[event_col].cast(pl.UInt64).to_numpy()
         losses = df[loss_col].cast(pl.Float64).to_numpy()
-        if day_col and day_col in df.columns:
-            days = df[day_col].cast(pl.UInt16).to_numpy()
-        else:
-            days = np.full(len(losses), 240, dtype=np.uint16)
+        if trial_ids.size and (int(trial_ids.min()) < 1 or int(trial_ids.max()) > int(num_trials)):
+            raise ValueError(
+                f"trial_id values must be between 1 and num_trials ({int(num_trials):,})."
+            )
+        day_name = day_col if day_col and day_col in df.columns else None
+        if day_name is None:
+            for candidate in ("day_of_year", "day", "doy"):
+                if candidate in df.columns:
+                    day_name = candidate
+                    break
+        if day_name is None:
+            raise ValueError("A day_of_year column is required (1–365). A missing day is not filled in.")
+        days = df[day_name].cast(pl.UInt16).to_numpy()
+        if days.size and (int(days.min()) < 1 or int(days.max()) > 365):
+            raise ValueError("day_of_year must be between 1 and 365.")
 
         declared_region = (region or "").strip()
         declared_peril = (peril or "").strip()
@@ -284,11 +295,16 @@ class SimSetStore:
         if declared and not (region_peril_col and region_peril_col in df.columns):
             default_region_peril = f"{declared_region}-{declared_peril}"
         if region_peril_col and region_peril_col in df.columns and not declared:
-            rp_strs = df[region_peril_col].cast(pl.Utf8).to_list()
-            rp_ids = np.array([RP_TO_ID.get(s, 0) for s in rp_strs], dtype=np.int32)
-            file_keys = [str(s) for s in rp_strs if s]
+            rp_strs = [str(s) for s in df[region_peril_col].cast(pl.Utf8).to_list()]
+            unknown = sorted({s for s in rp_strs if s not in RP_TO_ID})
+            if unknown:
+                raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown[:8])}.")
+            rp_ids = np.array([RP_TO_ID[s] for s in rp_strs], dtype=np.int32)
+            file_keys = [s for s in rp_strs if s]
         else:
-            rp_ids = np.full(len(losses), RP_TO_ID.get(default_region_peril, 0), dtype=np.int32)
+            if default_region_peril not in RP_TO_ID:
+                raise ValueError(f"Unknown region-peril code '{default_region_peril}'.")
+            rp_ids = np.full(len(losses), RP_TO_ID[default_region_peril], dtype=np.int32)
             file_keys = [default_region_peril]
 
         order = np.lexsort((event_ids, days, trial_ids))

@@ -538,8 +538,6 @@ def _evaluate_contract(
         ind_yelt = SIM_STORE.get_yelt(ind_sim_id)
     except KeyError:
         ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    if any(n.node_type.value == "INDUSTRY_INDEX_SOURCE" for n in prog.graph.nodes) and len(ind_yelt.losses) != len(yelt.losses):
-        yelt = ind_yelt
     links = resolve_pricing_links(prog.graph, c, CONTRACT_STORE.get_contract)
     unl_resolver = _make_portfolio_unl_resolver(exclude_programme_id=c.programme_id)
     try:

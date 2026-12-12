@@ -214,10 +214,12 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
         # Estimate num_trials by streaming just the trial column without loading full file into polars yet
         max_trial = 0
         default_rp = "US-FL-WS"
+        truncated = False
         text_stream = io.StringIO(raw_bytes.decode("utf-8-sig", errors="replace"))
         dict_reader = csv.DictReader(text_stream)
         for idx, row in enumerate(dict_reader):
             if idx >= 200_000:
+                truncated = True
                 break
             try:
                 t_val = int(float(row.get(trial_col) or 0))
@@ -234,6 +236,11 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
             if idx == 0 and rp_col and row.get(rp_col):
                 default_rp = str(row[rp_col]).strip()
         num_trials = max(max_trial, 100) if max_trial >= MIN_YELT_TRIALS else 10_000
+        if truncated:
+            raise ValueError(
+                "This CSV has more than 200,000 rows. The trial count is not taken from a partial read. "
+                "Upload a parquet catalogue or a shorter file."
+            )
         if not (MIN_YELT_TRIALS <= num_trials <= MAX_YELT_TRIALS):
             raise ValueError(
                 f"YELT CSV num_trials ({num_trials:,}) must be between {MIN_YELT_TRIALS} and {MAX_YELT_TRIALS:,}."
@@ -328,11 +335,18 @@ def _safe_float(val: Any, default: float | None = 0.0) -> float | None:
 
 
 def _to_millions(raw: Any) -> float | None:
-    if raw is None:
+    """Parse a submission amount into $M, on the same scale as the claims extractor.
+
+    A bare number is dollars. Millions, billions, or thousands apply only when the
+    cell says so (20m, 1.5bn, 250k).
+    """
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
         v = float(raw)
-        return round(v / 1_000_000.0, 4) if abs(v) >= 100_000 else round(v, 4)
+        if v != v:
+            return None
+        return round(v / 1_000_000.0, 4)
     s = str(raw).strip().replace(",", "")
     if not s:
         return None
@@ -347,7 +361,7 @@ def _to_millions(raw: Any) -> float | None:
         return round(num / 1000.0, 4)
     if unit in ("m", "mm", "mn", "million"):
         return round(num, 4)
-    return round(num / 1_000_000.0, 4) if abs(num) >= 100_000 else round(num, 4)
+    return round(num / 1_000_000.0, 4)
 
 
 def _to_fraction(raw: Any, default: float | None = None) -> float | None:
@@ -782,8 +796,11 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                         name = str(vals[name_idx]).strip() if name_idx is not None and name_idx < len(vals) and vals[name_idx] else f"Layer {idx} ({lim:g}M xs {att:g}M)"
                         prem = _to_millions(vals[prem_idx]) if prem_idx is not None and prem_idx < len(vals) else None
                         rol = _to_fraction(vals[rol_idx], None) if rol_idx is not None and rol_idx < len(vals) else None
-                        share = _to_fraction(vals[line_idx], 1.0) if line_idx is not None and line_idx < len(vals) else 1.0
+                        line_stated = line_idx is not None and line_idx < len(vals) and vals[line_idx] not in (None, "")
+                        share = _to_fraction(vals[line_idx], 1.0) if line_stated else 1.0
                         share = min(1.0, max(0.0, share or 1.0))
+                        if not line_stated:
+                            name = f"{name} — line not stated"
                         if (prem is None or prem == 0.0) and rol is not None:
                             prem = round(lim * rol, 4)
                         elif rol is None and prem and lim > 0:
@@ -802,7 +819,7 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                                 rol=rol,
                                 written_line=share,
                                 signed_line=share,
-                                confidence=0.93,
+                                confidence=0.93 if line_stated else 0.45,
                             )
                         )
                     continue

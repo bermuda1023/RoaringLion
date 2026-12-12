@@ -13,7 +13,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
-from app.db.models import ContractNoteRecord, ContractRecord, IssuedProgrammeIdRecord, SimSetRecord
+from app.db.models import ContractNoteRecord, ContractRecord, DeskPreferenceRecord, IssuedProgrammeIdRecord, SimSetRecord
 from app.engine.pricing_link import deployed_capital_m
 from app.models.domain import (
     GraphEdgeSpec,
@@ -696,6 +696,36 @@ def remove_layer_from_graph(graph: GraphSpec, node_id: str, *, programme_id: str
                 n.params = p
 
 
+def _uplift_from_stored_json(raw: str | None, programme_id: str) -> UpliftSet:
+    """The column default `{}` still loads. Anything else that is not an uplift set is left unread."""
+    text = (raw or "").strip()
+    if text in ("", "{}"):
+        return UpliftSet(uplift_set_id=f"upl-{programme_id}", name="Unspecified")
+    data = json.loads(text)
+    if isinstance(data, dict) and (
+        (data.get("upliftSetId") and data.get("name")) or (data.get("uplift_set_id") and data.get("name"))
+    ):
+        return UpliftSet(**data)
+    raise ValueError(f"Programme {programme_id} has an uplift set that cannot be read.")
+
+
+def _graph_from_stored_json(raw: str | None, programme_id: str, programme_name: str) -> GraphSpec:
+    text = (raw or "").strip()
+    if text in ("", "{}"):
+        return GraphSpec(
+            graph_id=f"graph-{programme_id}",
+            name=programme_name or programme_id,
+            nodes=[],
+            edges=[],
+        )
+    data = json.loads(text)
+    if isinstance(data, dict) and (
+        (data.get("graphId") or data.get("graph_id")) and "nodes" in data and "edges" in data
+    ):
+        return GraphSpec(**data)
+    raise ValueError(f"Programme {programme_id} has a graph that cannot be read.")
+
+
 def _record_to_full(r: ContractRecord) -> ContractFull:
     direction = ContractDirection(r.direction)
     return ContractFull(
@@ -739,8 +769,8 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         region_perils=json.loads(r.region_perils_json),
         perils=[PerilCode(p) for p in json.loads(r.perils_json)],
         custom_tags=json.loads(r.custom_tags_json),
-        uplift_set=UpliftSet(**json.loads(r.uplift_set_json)),
-        graph=GraphSpec(**json.loads(r.graph_json)),
+        uplift_set=_uplift_from_stored_json(r.uplift_set_json, r.programme_id),
+        graph=_graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name),
         ilw_spec=json.loads(r.ilw_spec_json) if r.ilw_spec_json else None,
         profile=ProgrammeProfile(**json.loads(r.profile_json)) if r.profile_json else ProgrammeProfile(),
         version=r.version,
@@ -1222,7 +1252,11 @@ def validate_pricing_links_one_to_one(
             if not t_layers:
                 continue
             wanted = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
-            t_layer = next((l for l in t_layers if l.node_id == wanted), t_layers[0])
+            if not wanted:
+                continue
+            t_layer = next((l for l in t_layers if l.node_id == wanted), None)
+            if t_layer is None:
+                continue
             other_claims[(cid, t_layer.node_id)] = (owner_code, px.label)
 
     seen_in_graph: dict[tuple[str, str], str] = {}
@@ -1247,8 +1281,10 @@ def validate_pricing_links_one_to_one(
                 )
             px.params = {**px.params, "layerNodeId": t_layer.node_id, "layerId": t_layer.node_id}
         else:
-            t_layer = t_layers[0]
-            px.params = {**px.params, "layerNodeId": t_layer.node_id, "layerId": t_layer.node_id}
+            raise ValueError(
+                f"Pricing Output '{px.label}' names contract '{target.profile.unique_code or cid}' "
+                "but not which layer. Choose the layer before saving."
+            )
 
         key = (cid, t_layer.node_id)
         layer_desc = f"{t_layer.layer_code} ({t_layer.name or t_layer.label})" if t_layer.layer_code else (t_layer.name or t_layer.label)
@@ -1429,7 +1465,7 @@ class ContractStore:
             existing_ids = {r[0] for r in db.query(ContractRecord.programme_id).all()}
             if existing_ids:
                 # Top up legacy 6-contract dev databases once without overriding user-modified books.
-                if existing_ids.issubset(_LEGACY_CORE_SEED_IDS):
+                if existing_ids.issubset(_LEGACY_CORE_SEED_IDS) and db.get(DeskPreferenceRecord, "synthetic_book_topup_v1") is None:
                     sim_files = _sim_loss_files(db)
                     existing_recs = db.query(ContractRecord).all()
                     existing_full = [_record_to_full(r) for r in existing_recs]
@@ -1471,6 +1507,7 @@ class ContractStore:
                                 "edges": [e.model_dump() for e in graph.edges],
                             })
                             rec.graph_json = graph.model_dump_json()
+                    db.add(DeskPreferenceRecord(pref_key="synthetic_book_topup_v1", value_json="true"))
                     db.commit()
                 _sync_issued_registry(db)
                 return
@@ -2456,7 +2493,9 @@ class ContractStore:
                                 allow_existing_owner=False,
                             )
                             rec.unique_code_key = incoming_code.lower()
-                    next_prof = ProgrammeProfile(**v)
+                    merged = prev_prof.model_dump()
+                    merged.update(v)
+                    next_prof = ProgrammeProfile(**merged)
                     next_prof.unique_code = prev_code or (next_prof.unique_code or "").strip()
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
                     rec.profile_json = next_prof.model_dump_json()

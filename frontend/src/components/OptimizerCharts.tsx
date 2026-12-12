@@ -371,7 +371,14 @@ export function ParetoFrontierChart({
     };
   }, [initial, frontier, selectedIndex, xKey, yKey, showTangent, onSelectPoint, markedPeak, markedPeakLabel]);
 
-  return <div ref={ref} style={{ width: '100%', height: 320, cursor: 'pointer' }} />;
+  return (
+    <div
+      ref={ref}
+      role="img"
+      aria-label={`Efficient frontier, ${xKey} against ${yKey}`}
+      style={{ width: '100%', height: 320, cursor: 'pointer' }}
+    />
+  );
 }
 
 export function PortfolioRadarChart({

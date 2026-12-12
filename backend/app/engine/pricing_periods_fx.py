@@ -35,13 +35,22 @@ class TechnicalPricingResponse(CamelModel):
     components_m: dict[str, float]
 
 
+def _premium_load_denominator(expense_ratio: float) -> float:
+    denom = 1.0 - expense_ratio
+    if denom <= 1e-9:
+        raise ValueError(
+            "Brokerage, fronting, expenses, and margin use the whole premium, so a technical premium cannot be loaded."
+        )
+    return denom
+
+
 def compute_technical_pricing(req: TechnicalPricingRequest) -> TechnicalPricingResponse:
     """Technical Premium = (EL + Capital Charge - Exp RIP) / (1 - brokerage - fronting - opex - margin)."""
     cap_charge = req.allocated_capital_m * req.target_return_on_capital
     expense_ratio = req.brokerage_pct + req.fronting_and_tax_pct + req.operating_expense_pct + req.margin_pct
-    denom = max(0.05, 1.0 - expense_ratio)
-    tech_prem = max(0.0, (req.expected_loss_m + cap_charge - req.expected_rip_m) / denom)
-    walk_away_prem = max(0.0, (req.expected_loss_m + cap_charge * 0.75 - req.expected_rip_m) / max(0.05, 1.0 - (expense_ratio - req.margin_pct)))
+    denom = _premium_load_denominator(expense_ratio)
+    tech_prem = (req.expected_loss_m + cap_charge - req.expected_rip_m) / denom
+    walk_away_prem = (req.expected_loss_m + cap_charge * 0.75 - req.expected_rip_m) / _premium_load_denominator(expense_ratio - req.margin_pct)
     tech_rol = (tech_prem / req.limit_m) * 100.0 if req.limit_m > 0 else 0.0
     walk_rol = (walk_away_prem / req.limit_m) * 100.0 if req.limit_m > 0 else 0.0
     adequacy = (req.quoted_rol_pct / tech_rol) * 100.0 if (req.quoted_rol_pct is not None and tech_rol > 1e-6) else None

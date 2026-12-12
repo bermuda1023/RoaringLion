@@ -17,6 +17,7 @@ import json
 import threading
 import time
 from collections import OrderedDict
+from datetime import datetime
 from collections.abc import Callable
 from typing import Any
 
@@ -447,6 +448,7 @@ def evaluate_programme_dag(
     need_events: bool = True,
     need_rollup_events: bool = False,
     need_occurrence: bool = False,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[DagEvalResponse, dict[str, dict[str, np.ndarray]]]:
     """Evaluate a programme's DAG on UNADJUSTED and ADJUSTED views via Rust with content-addressed node caching."""
     t0 = time.perf_counter()
@@ -470,7 +472,7 @@ def evaluate_programme_dag(
             keep_event_ids = {n.node_id for n in programme.graph.nodes if n.node_type in LAYER_NODE_TYPES}
 
     topo = validate_dag_acyclic(programme.graph)
-    filter_universe = filter_pair_universes(programme.graph, programme.sim_set_id)
+    filter_universe = filter_pair_universes(programme.graph, programme.sim_set_id, sim_files)
     _PASS_THROUGH_TYPES = (
         NodeType.COMBINATION,
         NodeType.PRICING_OUTPUT,
@@ -586,10 +588,19 @@ def evaluate_programme_dag(
                     ev_out = base_losses
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.INDUSTRY_INDEX_SOURCE:
-                    if industry_yelt is not None and len(industry_yelt.losses) == len(yelt.losses):
-                        ev_out = apply_deal_view(industry_yelt, programme.uplift_set, view)
-                    else:
+                    if industry_yelt is None:
                         ev_out = base_losses
+                    elif (
+                        len(industry_yelt.losses) != len(yelt.losses)
+                        or not np.array_equal(industry_yelt.trial_ids, yelt.trial_ids)
+                    ):
+                        raise ValueError(
+                            "Industry index catalogue does not line up with the programme loss table "
+                            f"({len(industry_yelt.losses):,} rows vs {len(yelt.losses):,}). "
+                            "The programme losses are not used as the index, and the index is not used as the programme."
+                        )
+                    else:
+                        ev_out = apply_deal_view(industry_yelt, programme.uplift_set, view)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.PORTFOLIO_ROLLUP:
                     if portfolio_unl_resolver is not None:
@@ -599,6 +610,7 @@ def evaluate_programme_dag(
                         ev_out = combined
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.REGION_PERIL_FILTER:
+                    _require_catalog_alignment(combined, yelt.rp_ids, "region")
                     allowed = _allowed_rp_keys_for_filter(node.params, filter_universe.get(nid))
                     if allowed is None:
                         ev_out = combined
@@ -608,6 +620,7 @@ def evaluate_programme_dag(
                         ev_out = np.where(mask, combined, 0.0)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.DATE_WINDOW_FILTER:
+                    _require_catalog_alignment(combined, yelt.day_of_year, "date")
                     start_day = int(_opt_float(node.params.get("startDay"), 1.0))
                     end_day = int(_opt_float(node.params.get("endDay"), 365.0))
                     if start_day <= end_day:
@@ -1866,6 +1879,241 @@ def evaluate_portfolio_comparison(
     )
 
 
+def _require_catalog_alignment(combined: np.ndarray, column: np.ndarray, kind: str) -> None:
+    """Region and date filters read the catalogue columns, so the loss list must be the same length."""
+    if len(combined) != len(column):
+        raise ValueError(
+            f"The {kind} filter cannot be applied because the loss list ({len(combined):,} rows) "
+            f"does not line up with the catalogue ({len(column):,} rows)."
+        )
+
+
+def _unlimited_limit_snapshot() -> LayerStateSnapshot:
+    """Match the occurrence trace: -1 means the annual limit does not run out."""
+    return LayerStateSnapshot(
+        remaining_agg_limit=-1.0,
+        agg_deductible_eroded=0.0,
+        reinstatements_used=0.0,
+        reinstatements_remaining=None,
+        exhausted=False,
+    )
+
+
+def _finite_limit_snapshot(
+    remaining: float,
+    *,
+    exhausted: bool,
+    reinstatements_used: float = 0.0,
+    reinstatements_remaining: float | None = None,
+) -> LayerStateSnapshot:
+    return LayerStateSnapshot(
+        remaining_agg_limit=max(remaining, 0.0),
+        agg_deductible_eroded=0.0,
+        reinstatements_used=reinstatements_used,
+        reinstatements_remaining=reinstatements_remaining,
+        exhausted=exhausted,
+    )
+
+
+def _quota_share_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    """Erode the 100% aggregate cap, the same unit the quota-share kernel uses."""
+    cession = _opt_float(node.params.get("cessionShare"), 0.25)
+    event_cap = _opt_nullable_float(node, "eventCap")
+    agg_cap = _opt_nullable_float(node, "aggCap")
+    states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
+    used = 0.0
+    for gross in subject:
+        if agg_cap is None:
+            states.append((_unlimited_limit_snapshot(), _unlimited_limit_snapshot()))
+            continue
+        before = max(agg_cap - used, 0.0)
+        raw = 0.0
+        if float(gross) > 0.0:
+            raw = float(gross) * cession
+            if event_cap is not None:
+                raw = min(raw, max(event_cap, 0.0))
+        used += min(max(raw, 0.0), before)
+        after = max(agg_cap - used, 0.0)
+        states.append((
+            _finite_limit_snapshot(before, exhausted=before <= 1e-9),
+            _finite_limit_snapshot(after, exhausted=after <= 1e-9),
+        ))
+    return states
+
+
+def _ilw_limit_usage(node: Any, subject: np.ndarray) -> np.ndarray:
+    """100% of `limit` consumed per event. Recoveries in the statement are this times placed share."""
+    trig = _opt_float(node.params.get("trigger"), 40.0)
+    lim = max(_opt_float(node.params.get("limit"), 25.0), 0.0)
+    raw_exh = _opt_nullable_float(node, "exhaustion")
+    exh = raw_exh if (raw_exh is not None and raw_exh > trig) else trig
+    trig_type = str(node.params.get("triggerType") or "BINARY").upper()
+    used = np.zeros(len(subject), dtype=np.float64)
+    if lim <= 0.0 or len(subject) == 0:
+        return used
+    if trig_type == "PRO_RATA" and exh > trig:
+        frac = np.clip((subject - trig) / (exh - trig), 0.0, 1.0)
+        mx = float(frac.max())
+        if mx > 0.0:
+            hit = np.flatnonzero(frac >= mx - 1e-12)
+            if len(hit):
+                used[int(hit[0])] = mx * lim
+    elif trig_type == "AGGREGATE":
+        total = float(np.sum(subject))
+        if total > 1e-12:
+            if exh > trig:
+                frac = float(np.clip((total - trig) / (exh - trig), 0.0, 1.0))
+            else:
+                frac = 1.0 if total >= trig else 0.0
+            if frac > 0.0:
+                used = frac * lim * (np.maximum(subject, 0.0) / total)
+    elif trig_type == "SECOND_EVENT":
+        exceed = subject >= trig
+        count = int(np.count_nonzero(exceed))
+        if count >= 2:
+            used[exceed] = lim / count
+    else:
+        hit = np.flatnonzero(subject >= trig)
+        if len(hit):
+            used[int(hit[0])] = lim
+    return used
+
+
+def _ilw_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    cap = max(_opt_float(node.params.get("limit"), 25.0), 0.0)
+    states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
+    consumed = 0.0
+    for take in _ilw_limit_usage(node, subject):
+        before = max(cap - consumed, 0.0)
+        consumed += min(max(float(take), 0.0), before)
+        after = max(cap - consumed, 0.0)
+        states.append((
+            _finite_limit_snapshot(before, exhausted=before <= 1e-9),
+            _finite_limit_snapshot(after, exhausted=after <= 1e-9),
+        ))
+    return states
+
+
+def _cascade_layer_terms(raw: dict[str, Any]) -> dict[str, float | None]:
+    if "reinstatements" not in raw:
+        reinst: float | None = 0.0
+    elif _is_blank_param(raw.get("reinstatements")):
+        reinst = None
+    else:
+        reinst = float(raw["reinstatements"])
+    occ_limit = max(float(raw["occLimit"]), 0.0)
+    annual = float("inf") if reinst is None else (1.0 + max(reinst, 0.0)) * occ_limit
+    return {
+        "occ_limit": occ_limit,
+        "annual": annual,
+        "reinst": reinst,
+        "cum": 0.0,
+    }
+
+
+def _reinstatement_progress(cum: float, occ_limit: float, reinst: float | None) -> tuple[float, float | None]:
+    if occ_limit <= 0.0:
+        return 0.0, None if reinst is None else max(reinst, 0.0)
+    if reinst is None:
+        return max(cum, 0.0) / occ_limit, None
+    reinstatable = max(reinst, 0.0) * occ_limit
+    used = min(max(cum, 0.0), reinstatable) / occ_limit
+    return used, max(reinst - used, 0.0)
+
+
+def _tower_limit_snapshot(layers: list[dict[str, float | None]]) -> LayerStateSnapshot:
+    if not layers:
+        return _finite_limit_snapshot(0.0, exhausted=False)
+    used_sum = 0.0
+    left_sum = 0.0
+    unlimited_reinst = False
+    remaining_sum = 0.0
+    all_finite_caps_spent = True
+    unlimited_cap = False
+    for layer in layers:
+        annual = float(layer["annual"])
+        cum = float(layer["cum"])
+        used, left = _reinstatement_progress(cum, float(layer["occ_limit"]), layer["reinst"])
+        used_sum += used
+        if left is None:
+            unlimited_reinst = True
+        else:
+            left_sum += left
+        if np.isfinite(annual):
+            rem = max(annual - cum, 0.0)
+            remaining_sum += rem
+            if rem > 1e-9:
+                all_finite_caps_spent = False
+        else:
+            unlimited_cap = True
+            all_finite_caps_spent = False
+    if unlimited_cap:
+        return LayerStateSnapshot(
+            remaining_agg_limit=-1.0,
+            agg_deductible_eroded=0.0,
+            reinstatements_used=used_sum,
+            reinstatements_remaining=None,
+            exhausted=False,
+        )
+    return _finite_limit_snapshot(
+        remaining_sum,
+        exhausted=all_finite_caps_spent,
+        reinstatements_used=used_sum,
+        reinstatements_remaining=None if unlimited_reinst else left_sum,
+    )
+
+
+def _cascading_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    """Walk the tower the way the kernel does. Limits and reinstatements live on each layer."""
+    raw_layers = node.params.get("layers") or []
+    layers = [_cascade_layer_terms(layer) for layer in raw_layers]
+    base = float(raw_layers[0]["occAttachment"]) if raw_layers else 0.0
+    annuals = [float(layer["annual"]) for layer in layers]
+    occ_limits = [float(layer["occ_limit"]) for layer in layers]
+    states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
+    for gross in subject:
+        before = _tower_limit_snapshot(layers)
+        loss = float(gross)
+        if loss > base and layers:
+            cursor = base
+            for index, layer in enumerate(layers):
+                rem_cap = max(annuals[index] - float(layer["cum"]), 0.0)
+                if rem_cap <= 1e-12:
+                    continue
+                avail = min(max(occ_limits[index], 0.0), rem_cap)
+                in_layer = min(max(loss - cursor, 0.0), avail)
+                if in_layer > 0.0:
+                    layer["cum"] = float(layer["cum"]) + in_layer
+                    cursor += in_layer
+                else:
+                    cursor += avail
+                if cursor >= loss:
+                    break
+        states.append((before, _tower_limit_snapshot(layers)))
+    return states
+
+
+def _burn_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    if node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
+        return _quota_share_limit_states(node, subject)
+    if node.node_type == NodeType.SURPLUS_SHARE:
+        return [(_unlimited_limit_snapshot(), _unlimited_limit_snapshot()) for _ in subject]
+    if node.node_type == NodeType.ILW_OPTION:
+        return _ilw_limit_states(node, subject)
+    if node.node_type == NodeType.CASCADING_TOWER:
+        return _cascading_limit_states(node, subject)
+    return [(_unlimited_limit_snapshot(), _unlimited_limit_snapshot()) for _ in subject]
+
+
+def _loss_day_of_year(occurrence_datetime: str) -> int:
+    text = occurrence_datetime.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"Loss datetime '{occurrence_datetime}' is not a date.") from exc
+    return int(parsed.timetuple().tm_yday)
+
+
 def evaluate_deterministic_run(
     req: DeterministicRunRequest,
     programme: ProgrammeDeal,
@@ -1876,95 +2124,157 @@ def evaluate_deterministic_run(
     validate_dag_acyclic(programme.graph)
     ordered_losses = sorted(req.losses, key=lambda r: r.occurrence_datetime)
     raw_amounts = np.array([r.ground_up_loss for r in ordered_losses], dtype=np.float64)
-    rp_ids = np.array([RP_TO_ID.get(r.region_peril_key, -999) for r in ordered_losses], dtype=np.int32)
-
-    if req.view == ViewOfRisk.ADJUSTED and programme.uplift_set.rules:
-        adj_amounts = rle.apply_uplifts_yelt(raw_amounts, rp_ids, _serialize_uplift_rules(programme.uplift_set))
-    else:
-        adj_amounts = raw_amounts
+    unknown_keys = sorted({r.region_peril_key for r in ordered_losses if r.region_peril_key not in RP_TO_ID})
+    if unknown_keys:
+        raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown_keys[:8])}.")
 
     layer_statements: list[DeterministicLayerStatement] = []
     total_ceded_all = 0.0
     total_rip_all = 0.0
+    n = len(ordered_losses)
+    # The same DAG the stochastic run uses, on this ordered list as a one-trial year.
+    # Occurrence and aggregate layers then replay the Rust step trace on that subject
+    # so inuring signs, weights, and filters stay in the statement.
+    events: dict[str, np.ndarray] = {}
+    rip_by_node: dict[str, np.ndarray] = {}
+    if n:
+        mini = YeltTable(
+            sim_set_id=programme.sim_set_id,
+            name="deterministic",
+            event_catalog_id="deterministic",
+            num_trials=1,
+            currency=programme.currency,
+            trial_ids=np.ones(n, dtype=np.uint32),
+            event_ids=np.arange(1, n + 1, dtype=np.uint64),
+            day_of_year=np.array([_loss_day_of_year(r.occurrence_datetime) for r in ordered_losses], dtype=np.uint16),
+            rp_ids=np.array([RP_TO_ID[r.region_peril_key] for r in ordered_losses], dtype=np.int32),
+            losses=raw_amounts,
+            content_hash="deterministic",
+        )
+        _, vecs = evaluate_programme_dag(
+            programme,
+            mini,
+            lineage,
+            views=[req.view],
+            compute_metrics=False,
+            need_events=True,
+            sim_files=sim_files,
+        )
+        view_key = req.view.value
+        events = vecs["events"][view_key]
+        rip_by_node = vecs["rip"][view_key]
+        root = apply_deal_view(mini, programme.uplift_set, req.view)
 
-    nodes_by_id = {n.node_id: n for n in programme.graph.nodes}
-    incoming_map: dict[str, list[str]] = {n.node_id: [] for n in programme.graph.nodes}
-    for e in programme.graph.edges:
-        incoming_map[e.target].append(e.source)
-    filter_universes = filter_pair_universes(programme.graph, programme.sim_set_id, sim_files)
+        def subject_for(node_id: str) -> np.ndarray:
+            incoming = [e for e in programme.graph.edges if e.target == node_id]
+            if not incoming:
+                return root
+            acc = np.zeros(n, dtype=np.float64)
+            for edge in incoming:
+                parent = events.get(edge.source)
+                if parent is None:
+                    continue
+                parent_arr = np.asarray(parent, dtype=np.float64)
+                if len(parent_arr) != n:
+                    raise ValueError("A layer's input does not line up with the loss list.")
+                acc += float(edge.sign) * float(edge.weight) * parent_arr
+            return np.maximum(acc, 0.0)
 
-    for node in programme.graph.nodes:
-        if node.node_type not in (NodeType.OCC_XL, NodeType.AGG_XL):
-            continue
+        for node in programme.graph.nodes:
+            if node.node_type not in LAYER_NODE_TYPES:
+                continue
+            subject = subject_for(node.node_id)
+            if node.node_type == NodeType.OCC_XL:
+                p_json = json.dumps({
+                    "occ_limit": float(node.params["occLimit"]),
+                    "occ_attachment": float(node.params["occAttachment"]),
+                    "occ_franchise": _opt_float(node.params.get("occFranchise"), 0.0),
+                    "reinstatements": _opt_nullable_float(node, "reinstatements"),
+                    "rip_rate": _opt_float(node.params.get("ripRate"), 0.0),
+                    "deposit_premium": _opt_float(node.params.get("depositPremium"), 0.0),
+                    "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                })
+                raw_steps = json.loads(rle.trace_occ_xl(subject.tolist(), p_json))
+            elif node.node_type == NodeType.AGG_XL:
+                p_json = json.dumps({
+                    "agg_limit": float(node.params["aggLimit"]),
+                    "agg_attachment": float(node.params["aggAttachment"]),
+                    "per_event_franchise": _opt_float(node.params.get("perEventFranchise"), 0.0),
+                    "per_event_cap": _opt_nullable_float(node, "perEventCap"),
+                    "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                })
+                raw_steps = json.loads(rle.trace_agg_xl(subject.tolist(), p_json))
+            else:
+                ceded_vec = np.asarray(events.get(node.node_id, np.zeros(n)), dtype=np.float64)
+                if len(ceded_vec) != n:
+                    raise ValueError(f"Layer '{node.label}' does not line up with the loss list.")
+                # RIP from the DAG is the year's total, not one event. Share it by ceded loss.
+                rip_annual = float(np.sum(rip_by_node.get(node.node_id, np.zeros(1))))
+                ceded_weight = np.maximum(ceded_vec, 0.0)
+                weight_sum = float(ceded_weight.sum())
+                if weight_sum > 1e-12:
+                    rip_each = rip_annual * ceded_weight / weight_sum
+                else:
+                    rip_each = np.zeros(n, dtype=np.float64)
+                    if n and rip_annual:
+                        rip_each[-1] = rip_annual
+                # Remaining limit is in 100% units, matching the occurrence and aggregate traces.
+                # A quota share with no aggregate cap, and a surplus share, do not run out.
+                # An ILW pays `limit * placedShare`, so the line is exhausted when `limit` is used.
+                # A cascading tower keeps its caps on the sub-layers, not on the node.
+                limit_states = _burn_limit_states(node, subject)
+                raw_steps = []
+                for i in range(n):
+                    ceded = float(ceded_vec[i])
+                    before_state, after_state = limit_states[i]
+                    raw_steps.append({
+                        "subject_loss": float(subject[i]),
+                        "loss_to_layer": ceded,
+                        "ceded_loss": ceded,
+                        "rip_due": float(rip_each[i]),
+                        "state_before": before_state,
+                        "state_after": after_state,
+                    })
 
-        subject = adj_amounts.copy()
-        for src_id in incoming_map[node.node_id]:
-            src = nodes_by_id[src_id]
-            if src.node_type == NodeType.REGION_PERIL_FILTER:
-                allowed = _allowed_rp_keys_for_filter(src.params, filter_universes.get(src.node_id))
-                if allowed is not None:
-                    for i, row in enumerate(ordered_losses):
-                        if row.region_peril_key not in allowed:
-                            subject[i] = 0.0
+            steps_out: list[DeterministicStepResult] = []
+            layer_ceded = 0.0
+            layer_rip = 0.0
+            for i, st in enumerate(raw_steps):
+                row = ordered_losses[i]
+                layer_ceded += st["ceded_loss"]
+                layer_rip += st["rip_due"]
+                before = st["state_before"]
+                after = st["state_after"]
+                steps_out.append(
+                    DeterministicStepResult(
+                        loss_id=row.loss_id,
+                        event_name=row.event_name,
+                        occurrence_datetime=row.occurrence_datetime,
+                        region_peril_key=row.region_peril_key,
+                        ground_up_loss=round(row.ground_up_loss, 4),
+                        subject_loss=round(st["subject_loss"], 4),
+                        loss_to_layer=round(st["loss_to_layer"], 4),
+                        ceded_loss=round(st["ceded_loss"], 4),
+                        rip_due=round(st["rip_due"], 4),
+                        net_retained=round(st["subject_loss"] - st["ceded_loss"], 4),
+                        state_before=before if isinstance(before, LayerStateSnapshot) else LayerStateSnapshot(**before),
+                        state_after=after if isinstance(after, LayerStateSnapshot) else LayerStateSnapshot(**after),
+                    )
+                )
 
-        if node.node_type == NodeType.OCC_XL:
-            p_json = json.dumps({
-                "occ_limit": float(node.params["occLimit"]),
-                "occ_attachment": float(node.params["occAttachment"]),
-                "occ_franchise": _opt_float(node.params.get("occFranchise"), 0.0),
-                "reinstatements": _opt_nullable_float(node, "reinstatements"),
-                "rip_rate": _opt_float(node.params.get("ripRate"), 0.0),
-                "deposit_premium": _opt_float(node.params.get("depositPremium"), 0.0),
-                "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
-            })
-            raw_steps = json.loads(rle.trace_occ_xl(subject.tolist(), p_json))
-        else:
-            p_json = json.dumps({
-                "agg_limit": float(node.params["aggLimit"]),
-                "agg_attachment": float(node.params["aggAttachment"]),
-                "per_event_franchise": _opt_float(node.params.get("perEventFranchise"), 0.0),
-                "per_event_cap": _opt_nullable_float(node, "perEventCap"),
-                "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
-            })
-            raw_steps = json.loads(rle.trace_agg_xl(subject.tolist(), p_json))
-
-        steps_out: list[DeterministicStepResult] = []
-        layer_ceded = 0.0
-        layer_rip = 0.0
-        for i, st in enumerate(raw_steps):
-            row = ordered_losses[i]
-            layer_ceded += st["ceded_loss"]
-            layer_rip += st["rip_due"]
-            steps_out.append(
-                DeterministicStepResult(
-                    loss_id=row.loss_id,
-                    event_name=row.event_name,
-                    occurrence_datetime=row.occurrence_datetime,
-                    region_peril_key=row.region_peril_key,
-                    ground_up_loss=round(row.ground_up_loss, 4),
-                    subject_loss=round(st["subject_loss"], 4),
-                    loss_to_layer=round(st["loss_to_layer"], 4),
-                    ceded_loss=round(st["ceded_loss"], 4),
-                    rip_due=round(st["rip_due"], 4),
-                    net_retained=round(st["subject_loss"] - st["ceded_loss"], 4),
-                    state_before=LayerStateSnapshot(**st["state_before"]),
-                    state_after=LayerStateSnapshot(**st["state_after"]),
+            total_ceded_all += layer_ceded
+            total_rip_all += layer_rip
+            layer_statements.append(
+                DeterministicLayerStatement(
+                    layer_id=node.node_id,
+                    layer_name=node.label,
+                    layer_type=node.node_type,
+                    total_subject_loss=round(float(subject.sum()), 4),
+                    total_ceded_loss=round(layer_ceded, 4),
+                    total_rip_due=round(layer_rip, 4),
+                    steps=steps_out,
                 )
             )
-
-        total_ceded_all += layer_ceded
-        total_rip_all += layer_rip
-        layer_statements.append(
-            DeterministicLayerStatement(
-                layer_id=node.node_id,
-                layer_name=node.label,
-                layer_type=node.node_type,
-                total_subject_loss=round(float(subject.sum()), 4),
-                total_ceded_loss=round(layer_ceded, 4),
-                total_rip_due=round(layer_rip, 4),
-                steps=steps_out,
-            )
-        )
 
     total_gu = float(raw_amounts.sum())
     loss_list_hash = canonical_hash([r.model_dump() for r in ordered_losses])

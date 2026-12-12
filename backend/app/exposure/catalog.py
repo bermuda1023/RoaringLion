@@ -413,7 +413,12 @@ def _effective_region_perils(contract: ContractFull) -> list[str]:
 
 
 def _base_tiv_m_for_contract(contract: ContractFull) -> float:
-    """Deterministic total client TIV ($M) scaled realistically to layer exhaustion."""
+    """Deterministic total client TIV ($M) scaled realistically to layer exhaustion.
+
+    Industry-index trigger values live in industry_index_tiv_m_for_ilw. Client TIV
+    stays on the treaty exhaustion (limit plus attachment) so the map, the hurricane
+    impact, and the portfolio stress test describe the same book.
+    """
     exhaustion = max(float(contract.limit or 0.0) + float(contract.attachment or 0.0), 50.0)
     # Typical cat treaty covers ~0.5% to ~3.5% of insured TIV at exhaustion
     u = _deterministic_unit(f"tiv:{contract.cedent_name}:{contract.programme_id}")

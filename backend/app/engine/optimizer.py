@@ -1968,6 +1968,7 @@ def _compute_portfolio_snapshot(
     total_capital: float,
     *,
     w_mat_buf: np.ndarray | None = None,
+    collateral_yield_pct: float = 3.0,
 ) -> tuple[PortfolioMetricsSnapshot, list[OptimizedLayerRow], list[ReturnPeriodStackRow]]:
     """Compute exact full-100k metrics, layer Euler Co-TVaR / Co-VaR, and stacked RP attribution via Rust."""
     m, n_trials = mat.shape
@@ -2003,7 +2004,7 @@ def _compute_portfolio_snapshot(
         co_var_250 = np.zeros(m)
 
     profit_m = float(sum(weights[i] * items[i]["profit_1x"] for i in range(m)))
-    yield_m = total_capital * 0.03
+    yield_m = total_capital * (float(collateral_yield_pct) / 100.0)
     mean_roc = ((profit_m + yield_m) / total_capital) * 100.0
     deployed = float(sum(weights[i] * _item_capital_1x(items[i]) for i in range(m)))
     roc_on_collateral = return_on_collateral_pct(profit_m, deployed)
@@ -3172,7 +3173,7 @@ def _enforce_roc_cutting_planes(
 
     h = handle.highs
     m = handle.m
-    yield_m = handle.total_capital * 0.03
+    yield_m = handle.total_capital * (float(handle.collateral_yield_pct) / 100.0)
     unique_rps = sorted({float(rc.return_period or 10.0) for rc in rp_rocs})
     temp_var_start = h.getNumRow() if restore_var_cuts else -1
     var_cuts_added = 0
@@ -3648,7 +3649,7 @@ def _portfolio_constraint_breaches(
         if (occ_limit / total_assumed_limit) * 100.0 > float(req.max_occurrence_share_pct) + 0.05:
             breaches.append("max_occ_share")
 
-    yield_m = total_cap * 0.03
+    yield_m = total_cap * (float(req.collateral_yield_pct) / 100.0)
     net_income = float(sum(float(w[i]) * _item_net_income_1x(items[i]) for i in range(m)))
     expected_profit = float(sum(float(w[i]) * float(items[i]["profit_1x"]) for i in range(m)))
     for rc in req.roc_constraints:
@@ -4623,7 +4624,7 @@ def solve_portfolio_optimization(
     base_tvar_1000 = float(base_multi[2][1])
     base_profit = float(sum(cur_w[i] * items[i]["profit_1x"] for i in range(m)))
     base_deployed = float(sum(cur_w[i] * _item_capital_1x(items[i]) for i in range(m)))
-    yield_m = req.total_capital * 0.03
+    yield_m = req.total_capital * (float(req.collateral_yield_pct) / 100.0)
     base_roc = ((base_profit + yield_m) / req.total_capital) * 100.0
 
     conflicts = detect_constraint_conflicts(req, items)
@@ -4845,7 +4846,7 @@ def compute_efficient_frontier(
         occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
     )
     w_mat_buf = np.empty(mat.shape, dtype=np.float64)
-    yield_m = req.total_capital * 0.03
+    yield_m = req.total_capital * (float(req.collateral_yield_pct) / 100.0)
 
     user_250 = _active_tvar_cap(req.max_tvar_250_m)
     if user_250 is None:
@@ -5406,7 +5407,7 @@ def explore_efficient_frontier(
     cur_w = np.array([it["current_share"] for it in items], dtype=np.float64)
     w_mat_buf = np.empty(mat.shape, dtype=np.float64)
     init_snap, init_layers, init_rp_stack = _compute_portfolio_snapshot(
-        items, mat, cur_w, req.total_capital, w_mat_buf=w_mat_buf
+        items, mat, cur_w, req.total_capital, w_mat_buf=w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct)
     )
 
     conflicts = detect_constraint_conflicts(layer_req, items)
@@ -5614,7 +5615,7 @@ def explore_efficient_frontier(
     exact_ratio_slot: int | None = None
     if pk_status in ("Optimal", "Feasible") and num_points >= 4:
         pk_snap, pk_layers, pk_rp_stack = _compute_portfolio_snapshot(
-            items, mat, pk_w, req.total_capital, w_mat_buf=w_mat_buf
+            items, mat, pk_w, req.total_capital, w_mat_buf=w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct)
         )
         pk_tvar_250 = float(pk_snap.tvar_250_m)
         if pk_tvar_250 > 1e-3:
@@ -5671,7 +5672,7 @@ def explore_efficient_frontier(
             restore_var_cuts=True,
         )
         snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-            items, mat, opt_w, req.total_capital, w_mat_buf=buf
+            items, mat, opt_w, req.total_capital, w_mat_buf=buf, collateral_yield_pct=float(req.collateral_yield_pct)
         )
         violated: tuple[int, float, np.ndarray] | None = None
         if status_str in ("Optimal", "Feasible"):
@@ -5784,7 +5785,7 @@ def explore_efficient_frontier(
                 restore_var_cuts=True,
             )
             snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf
+                items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct)
             )
             breaches: list[str] = []
             if status_str in ("Optimal", "Feasible"):
@@ -5931,7 +5932,7 @@ def explore_efficient_frontier(
                     last_good_w = opt_w.copy()
                     pt_w = last_good_w
                     snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                        loc_items, loc_mat, pt_w, req.total_capital, w_mat_buf=None if use_local_copy else w_mat_buf
+                        loc_items, loc_mat, pt_w, req.total_capital, w_mat_buf=None if use_local_copy else w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct)
                     )
                     last_good_pt = FrontierExplorerPoint(
                         point_index=idx,
@@ -6173,7 +6174,7 @@ def compute_optimizer_baseline(
     vt_map = _eval_var_tvar_at_rps(port_loss, all_rps)
 
     total_cap = float(req.total_capital)
-    yield_m = total_cap * 0.03
+    yield_m = total_cap * (float(req.collateral_yield_pct) / 100.0)
     net_income_m = float(sum(cur_w[i] * _item_net_income_1x(items[i]) for i in range(m)))
     expected_profit_m = float(sum(cur_w[i] * float(items[i]["profit_1x"]) for i in range(m)))
     deployed_capital_m_val = float(sum(cur_w[i] * _item_capital_1x(items[i]) for i in range(m)))

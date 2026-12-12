@@ -565,7 +565,7 @@ export function StructuringStudio({
               {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
             </button>
             {(() => {
-              const bindBlockers = unlinkedLayersForBind(selectedProg.programmeId, draftGraph);
+              const bindBlockers = unlinkedLayersForBind(selectedProg.programmeId, draftGraph, allProgrammes);
               const blockedMsg =
                 bindBlockers.length > 0
                   ? `Cannot bind: link a Pricing Output node to ${bindBlockers
@@ -713,6 +713,7 @@ export function StructuringStudio({
                       {auto ? (
                         <>
                           <input
+                            aria-label="Layer name"
                             value={labelName(selectedNode.params, selectedNode.label)}
                             placeholder="e.g. 1st Cat XL"
                             onChange={(e) => updateSelectedNode((n) => withParams(n, { ...n.params, labelName: e.target.value }))}
@@ -726,6 +727,7 @@ export function StructuringStudio({
                       ) : (
                         <>
                           <input
+                            aria-label="Custom label"
                             value={selectedNode.label}
                             onChange={(e) => updateSelectedNode((n) => ({ ...n, label: e.target.value }))}
                             style={{ width: '100%', marginTop: 3 }}

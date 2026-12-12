@@ -15,10 +15,21 @@ def get_data_dir() -> Path:
     return base
 
 
+def _postgres_url_for_psycopg(url: str) -> str:
+    """SQLAlchemy's bare postgresql:// dialect imports psycopg2. This app depends on psycopg 3."""
+    lower = url.lower()
+    if lower.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    if lower.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    return url
+
+
 def get_database_url() -> str:
-    env_url = os.getenv("ROARING_LION_DB_URL")
+    # Compose, ECS, and Helm set DATABASE_URL. ROARING_LION_DB_URL still wins when both are set.
+    env_url = os.getenv("ROARING_LION_DB_URL") or os.getenv("DATABASE_URL")
     if env_url:
-        return env_url
+        return _postgres_url_for_psycopg(env_url)
     db_path = get_data_dir() / "roaring_lion.db"
     return f"sqlite:///{db_path}"
 

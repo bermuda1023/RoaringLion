@@ -63,7 +63,11 @@ def resolve_pricing_links(
             if not layers:
                 continue
             wanted = str(node.params.get("layerNodeId") or node.params.get("layerId") or "").strip()
-            layer = next((l for l in layers if l.node_id == wanted), layers[0])
+            if not wanted:
+                continue
+            layer = next((l for l in layers if l.node_id == wanted), None)
+            if layer is None:
+                continue
             links[node.node_id] = _link_from_layer("LINKED", contract, layer, rolls_up=True)
             continue
         if current is None:

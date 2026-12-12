@@ -1238,7 +1238,18 @@ export function ContractManager({
                           return (
                             <td key={col.key} data-col={col.key} className="mono" style={{ color: 'var(--accent-soft)' }}>
                               <span className="row-chevron" aria-hidden="true">{isSelected ? '▾' : '▸'}</span>
-                              {c.profile?.uniqueCode || c.programmeId}
+                              <button
+                                type="button"
+                                aria-expanded={isSelected}
+                                aria-label={`${isSelected ? 'Close' : 'Open'} dossier for ${c.profile?.uniqueCode || c.programmeId}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setActiveId((prev) => (prev === c.programmeId ? null : c.programmeId));
+                                }}
+                                style={{ background: 'none', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: 'pointer' }}
+                              >
+                                {c.profile?.uniqueCode || c.programmeId}
+                              </button>
                             </td>
                           );
                         case 'cedent':
