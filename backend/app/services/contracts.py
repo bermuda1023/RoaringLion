@@ -13,7 +13,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
-from app.db.models import ContractNoteRecord, ContractRecord, IssuedProgrammeIdRecord, SimSetRecord
+from app.db.models import ContractNoteRecord, ContractRecord, IssuedLayerIdRecord, IssuedProgrammeIdRecord, SimSetRecord
 from app.engine.pricing_link import deployed_capital_m
 from app.models.domain import (
     GraphEdgeSpec,
@@ -579,8 +579,9 @@ def _default_graph_for_contract(
     ]
     edges = [GraphEdgeSpec(edge_id=f"e1-{prog_id}", source=src_id, target=flt_id, sign=1, weight=1.0)]
     specs = _contract_layer_specs(c)
+    reserved_ids: set[str] = set()
     for i, spec in enumerate(specs):
-        lyr_id = f"lyr-{prog_id}" if i == 0 else f"lyr-{prog_id}-{i + 1}"
+        lyr_id = mint_layer_id(prog_id, reserved_ids)
         y = 20 + i * 140
         layer = _layer_node(spec, lyr_id, c.written_line, c.signed_line, {"x": 600, "y": y})
         nodes.append(layer)
@@ -654,7 +655,8 @@ def add_layer_to_graph(
         if anchor is None:
             raise ValueError("Add a loss source to the programme's structure before adding layers")
         inputs = [(anchor.node_id, 1, 1.0)]
-    lyr_id = f"lyr-{programme_id}-{uuid.uuid4().hex[:6]}" if programme_id else f"lyr-{uuid.uuid4().hex[:8]}"
+    reserved_ids = {n.node_id for n in graph.nodes if n.node_id}
+    lyr_id = mint_layer_id(programme_id, reserved_ids)
     x = layers[0].position.get("x", 600) if layers else 600
     y = max((n.position.get("y", 0) for n in layers), default=-120) + 140
     name = spec.name if (spec.name or "").strip() else _ordinal_name(len(layers) + 1, spec.layer_type)
@@ -1081,6 +1083,275 @@ def validate_global_layer_ids_unique(
             )
 
 
+# Newly minted layer ids: lyr-{programmeId}-{12 lowercase hex}.
+# The programme id is embedded and also stored on the layer and in issued_layer_ids.
+_LAYER_ID_SUFFIX = re.compile(r"^[0-9a-f]{12}$")
+
+
+def mint_layer_id(programme_id: str, reserved: set[str]) -> str:
+    """Allocate a layer id that is unique in ``reserved`` and tied to ``programme_id``.
+
+    Format: ``lyr-{programmeId}-{12 lowercase hex}``.
+    """
+    pid = programme_id.strip()
+    if not pid:
+        raise ValueError("A layer id must be linked to a programme id")
+    for _ in range(64):
+        suffix = uuid.uuid4().hex[:12]
+        if not _LAYER_ID_SUFFIX.fullmatch(suffix):
+            continue
+        candidate = f"lyr-{pid}-{suffix}"
+        if candidate not in reserved:
+            reserved.add(candidate)
+            return candidate
+    raise ValueError("Could not allocate a unique layer id")
+
+
+def _stamp_layer_programme(node: GraphNodeSpec, programme_id: str) -> None:
+    if str(node.params.get("programmeId") or "") != programme_id:
+        node.params = {**node.params, "programmeId": programme_id}
+
+
+def _retarget_layer_references(graph: GraphSpec, old_id: str, new_id: str, programme_id: str) -> None:
+    """Point this programme's edges and pricing links at ``new_id``.
+
+    A pricing output whose ``contractId`` names another programme still belongs
+    to the layer that kept ``old_id``. Its link is left alone.
+    """
+    if not old_id or old_id == new_id:
+        return
+    px_old = f"px-{old_id}"
+    px_new = f"px-{new_id}"
+    used = {n.node_id for n in graph.nodes} | {e.edge_id for e in graph.edges}
+    local_px = next((n for n in graph.nodes if n.node_id == px_old and n.node_type == NodeType.PRICING_OUTPUT), None)
+    local_owner = str(local_px.params.get("contractId") or "").strip() if local_px is not None else ""
+    rename_px = local_px is not None and px_new not in used and (not local_owner or local_owner == programme_id)
+    for node in graph.nodes:
+        if node.node_type != NodeType.PRICING_OUTPUT:
+            continue
+        owner = str(node.params.get("contractId") or "").strip()
+        if owner and owner != programme_id:
+            continue
+        if rename_px and node.node_id == px_old:
+            node.node_id = px_new
+        params = dict(node.params)
+        changed = False
+        for key in ("layerNodeId", "layerId"):
+            if str(params.get(key) or "").strip() == old_id:
+                params[key] = new_id
+                changed = True
+        if changed:
+            node.params = params
+    for edge in graph.edges:
+        if edge.source == old_id:
+            edge.source = new_id
+        elif rename_px and edge.source == px_old:
+            edge.source = px_new
+        if edge.target == old_id:
+            edge.target = new_id
+        elif rename_px and edge.target == px_old:
+            edge.target = px_new
+
+
+def _layer_owners_from_rows(
+    rows: Iterable[tuple[str, str | None]],
+    *,
+    exclude_programme_id: str | None = None,
+) -> dict[str, str]:
+    """First live owner of each layer id, read from graph JSON only."""
+    types = {t.value for t in _LAYER_TYPES}
+    owners: dict[str, str] = {}
+    for programme_id, raw in rows:
+        if not raw or (exclude_programme_id is not None and programme_id == exclude_programme_id):
+            continue
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        seen: set[str] = set()
+        for node in payload.get("nodes") or []:
+            ntype = str(node.get("node_type") or node.get("nodeType") or "")
+            if ntype not in types:
+                continue
+            nid = str(node.get("node_id") or node.get("nodeId") or "").strip()
+            if not nid or nid in seen:
+                continue
+            seen.add(nid)
+            owners.setdefault(nid, programme_id)
+    return owners
+
+
+def assign_layer_identities(
+    graph: GraphSpec,
+    programme_id: str,
+    *,
+    stored_ids: set[str],
+    other_owners: dict[str, str],
+    registry: dict[str, str],
+    reserved: set[str],
+    on_foreign: Literal["raise", "repair"],
+) -> list[str]:
+    """Give every layer a unique id linked to ``programme_id``.
+
+    A non-empty id is kept when it is unique, not owned by another programme,
+    and not a retired id being claimed by a new layer. Missing, duplicated,
+    foreign, and retired ids are replaced. The programme link is written onto
+    the layer either way. Returns ids that still need a registry row.
+    """
+    pid = programme_id.strip()
+    if not pid:
+        raise ValueError("A layer id must be linked to a programme id")
+    seen: set[str] = set()
+    issued: list[str] = []
+    for node in [n for n in graph.nodes if n.node_type in _LAYER_TYPES]:
+        nid = (node.node_id or "").strip()
+        reg_owner = registry.get(nid) if nid else None
+        foreign = other_owners.get(nid) if nid and other_owners.get(nid) not in (None, pid) else None
+        if reg_owner and reg_owner != pid:
+            foreign = reg_owner
+        retired_reuse = bool(nid and reg_owner == pid and nid not in stored_ids)
+        duplicate = bool(nid and nid in seen)
+        if not nid or duplicate or foreign or retired_reuse:
+            if foreign and on_foreign == "raise":
+                raise ValueError(
+                    f"Layer ID '{nid}' is already used by programme '{foreign}'. "
+                    "Layer IDs must be globally unique across all programmes."
+                )
+            if retired_reuse and on_foreign == "raise" and not duplicate and not foreign:
+                raise ValueError(f"Layer ID '{nid}' was previously issued and cannot be reused")
+            new_id = mint_layer_id(pid, reserved)
+            if nid:
+                node.node_id = new_id
+                still_used = any(
+                    other.node_id == nid and other.node_type in _LAYER_TYPES for other in graph.nodes
+                )
+                if not still_used:
+                    _retarget_layer_references(graph, nid, new_id, pid)
+            else:
+                node.node_id = new_id
+            nid = new_id
+        _stamp_layer_programme(node, pid)
+        seen.add(nid)
+        if registry.get(nid) != pid:
+            issued.append(nid)
+            registry[nid] = pid
+            reserved.add(nid)
+    return issued
+
+
+def _register_layer_ids(db, programme_id: str, layer_ids: list[str]) -> None:
+    for layer_id in layer_ids:
+        existing = db.get(IssuedLayerIdRecord, layer_id)
+        if existing is None:
+            db.add(IssuedLayerIdRecord(layer_id=layer_id, programme_id=programme_id))
+            continue
+        if existing.programme_id != programme_id:
+            raise ValueError(
+                f"Layer ID '{layer_id}' is already used by programme '{existing.programme_id}'. "
+                "Layer IDs must be globally unique across all programmes."
+            )
+
+
+def apply_layer_identity(
+    db,
+    graph: GraphSpec,
+    programme_id: str,
+    *,
+    stored_ids: set[str],
+    on_foreign: Literal["raise", "repair"] = "raise",
+    other_owners: dict[str, str] | None = None,
+    registry: dict[str, str] | None = None,
+    reserved: set[str] | None = None,
+) -> None:
+    """Persist unique programme-linked layer ids for one graph. Does not commit."""
+    if other_owners is None:
+        rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
+        other_owners = _layer_owners_from_rows(rows, exclude_programme_id=programme_id)
+    if registry is None:
+        registry = {row.layer_id: row.programme_id for row in db.query(IssuedLayerIdRecord.layer_id, IssuedLayerIdRecord.programme_id)}
+    if reserved is None:
+        reserved = set(registry) | set(other_owners) | {n.node_id for n in graph.nodes if n.node_id}
+    issued = assign_layer_identities(
+        graph,
+        programme_id,
+        stored_ids=stored_ids,
+        other_owners=other_owners,
+        registry=registry,
+        reserved=reserved,
+        on_foreign=on_foreign,
+    )
+    _register_layer_ids(db, programme_id, issued)
+
+
+def _layer_ids_on(graph: GraphSpec) -> set[str]:
+    return {n.node_id.strip() for n in graph.nodes if n.node_type in _LAYER_TYPES and (n.node_id or "").strip()}
+
+
+def reconcile_layer_identities(db) -> None:
+    """Keep stable unique layer ids and repair missing, duplicated, or unlinked ones.
+
+    Reads programme graphs only. Does not load the location table.
+    """
+    records = db.query(ContractRecord).all()
+    if not records:
+        return
+    parsed: list[tuple[ContractRecord, GraphSpec]] = []
+    holders: dict[str, list[str]] = {}
+    for rec in records:
+        graph = GraphSpec(**json.loads(rec.graph_json or "{}"))
+        parsed.append((rec, graph))
+        seen: set[str] = set()
+        for node in graph.nodes:
+            if node.node_type not in _LAYER_TYPES:
+                continue
+            nid = (node.node_id or "").strip()
+            if not nid or nid in seen:
+                continue
+            seen.add(nid)
+            holders.setdefault(nid, []).append(rec.programme_id)
+    registry = {row.layer_id: row.programme_id for row in db.query(IssuedLayerIdRecord.layer_id, IssuedLayerIdRecord.programme_id)}
+    keeper: dict[str, str] = {}
+    for nid, programmes in holders.items():
+        owner = registry.get(nid)
+        keeper[nid] = owner if owner in programmes else sorted(programmes)[0]
+    reserved = set(registry) | set(holders)
+    changed = False
+    for rec, graph in parsed:
+        pid = rec.programme_id
+        stored_ids = {nid for nid, owner in keeper.items() if owner == pid}
+        other = {nid: owner for nid, owner in keeper.items() if owner != pid}
+        before = graph.model_dump_json()
+        issued = assign_layer_identities(
+            graph,
+            pid,
+            stored_ids=stored_ids,
+            other_owners=other,
+            registry=registry,
+            reserved=reserved,
+            on_foreign="repair",
+        )
+        after = graph.model_dump_json()
+        if before != after:
+            graph.version += 1
+            graph.content_hash = canonical_hash({
+                "nodes": [n.model_dump() for n in graph.nodes],
+                "edges": [e.model_dump() for e in graph.edges],
+            })
+            rec.version += 1
+            rec.graph_json = graph.model_dump_json()
+            rec.content_hash = canonical_hash({
+                "programme_id": rec.programme_id,
+                "version": rec.version,
+                "graph": graph.content_hash,
+            })
+            changed = True
+        if issued:
+            _register_layer_ids(db, pid, issued)
+            changed = True
+    if changed:
+        db.commit()
+
+
 def validate_layers_have_pricing_outputs_for_bind(
     programme_id: str,
     graph: GraphSpec,
@@ -1151,13 +1422,13 @@ def _remap_cloned_graph_layer_ids(
     """Remap layer and pricing-output node IDs on a cloned graph so they are globally unique to new_programme_id."""
     cloned = graph.model_copy(deep=True)
     id_map: dict[str, str] = {}
-    layer_idx = 0
+    reserved_ids = {n.node_id for n in cloned.nodes if n.node_id}
     for node in cloned.nodes:
         if node.node_type in _LAYER_TYPES:
-            layer_idx += 1
-            new_lyr_id = f"lyr-{new_programme_id}" if layer_idx == 1 else f"lyr-{new_programme_id}-{layer_idx}"
+            new_lyr_id = mint_layer_id(new_programme_id, reserved_ids)
             id_map[node.node_id] = new_lyr_id
             node.node_id = new_lyr_id
+            node.params = {**node.params, "programmeId": new_programme_id}
 
     for node in cloned.nodes:
         if node.node_type == NodeType.PRICING_OUTPUT:
@@ -1473,6 +1744,7 @@ class ContractStore:
                             rec.graph_json = graph.model_dump_json()
                     db.commit()
                 _sync_issued_registry(db)
+                reconcile_layer_identities(db)
                 return
             for idx, prog in enumerate((
                 _build_farmers_programme(default_sim_set_id),
@@ -1796,6 +2068,7 @@ class ContractStore:
         )
         with get_session() as db:
             _sync_issued_registry(db)
+            reconcile_layer_identities(db)
 
     def list_contracts(
         self,
@@ -2173,8 +2446,14 @@ class ContractStore:
             )
             if normalized_payload.graph is not None:
                 ensure_layer_codes(graph, strict=True)
+            apply_layer_identity(db, graph, prog_id, stored_ids=set(), on_foreign="raise")
+            if normalized_payload.graph is not None:
                 validate_pricing_links_one_to_one(prog_id, graph, all_existing)
             validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
+            graph.content_hash = canonical_hash({
+                "nodes": [n.model_dump() for n in graph.nodes],
+                "edges": [e.model_dump() for e in graph.edges],
+            })
             if normalized_payload.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS):
                 validate_layers_have_pricing_outputs_for_bind(prog_id, graph, all_existing)
             collateral = (
@@ -2552,6 +2831,7 @@ class ContractStore:
                         ln.params = {
                             "layerCode": ln.params.get("layerCode", "L1"),
                             "labelName": ln.params.get("labelName") or rec.programme_name,
+                            "programmeId": str(ln.params.get("programmeId") or rec.programme_id),
                             "limit": float(lim_val),
                             "trigger": float(att_val),
                             "triggerType": "BINARY",
@@ -2562,6 +2842,13 @@ class ContractStore:
                         graph_changed = True
                 if graph_changed:
                     relabel_graph(graph)
+                    apply_layer_identity(
+                        db,
+                        graph,
+                        rec.programme_id,
+                        stored_ids=_layer_ids_on(GraphSpec(**json.loads(rec.graph_json))),
+                        on_foreign="raise",
+                    )
                     graph.version += 1
                     graph.content_hash = canonical_hash({
                         "nodes": [n.model_dump() for n in graph.nodes],
@@ -2722,9 +3009,18 @@ class ContractStore:
             rec = db.get(ContractRecord, programme_id)
             if not rec:
                 return None
-            graph = edit(GraphSpec(**json.loads(rec.graph_json)), rec)
+            stored_graph = GraphSpec(**json.loads(rec.graph_json))
+            stored_ids = _layer_ids_on(stored_graph)
+            graph = edit(stored_graph, rec)
             validate_dag_acyclic(graph)
             existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
+            apply_layer_identity(
+                db,
+                graph,
+                programme_id,
+                stored_ids=stored_ids,
+                on_foreign="raise",
+            )
             validate_global_layer_ids_unique(programme_id, graph, existing_graph_rows=existing_rows)
             graph.version += 1
             graph.content_hash = canonical_hash({
@@ -2775,6 +3071,21 @@ class ContractStore:
                         p["lossFiles"] = ind_files
                     node.params = p
             ensure_layer_codes(graph, strict=True)
+            other_owners: dict[str, str] = {}
+            for other in all_contracts:
+                if other.programme_id == programme_id:
+                    continue
+                for node in other.graph.nodes:
+                    if node.node_type in _LAYER_TYPES and (node.node_id or "").strip():
+                        other_owners.setdefault(node.node_id.strip(), other.programme_id)
+            apply_layer_identity(
+                db,
+                graph,
+                programme_id,
+                stored_ids=_layer_ids_on(old_graph),
+                on_foreign="raise",
+                other_owners=other_owners,
+            )
             validate_global_layer_ids_unique(programme_id, graph, all_contracts)
             validate_pricing_output_single_connection(graph)
             validate_filters_match_loss_files(graph, _sim_loss_files(db), rec.sim_set_id)
@@ -3064,6 +3375,13 @@ class ContractStore:
                 new_unique_code=new_prof.unique_code,
             )
             ensure_layer_codes(src_graph, strict=False)
+            apply_layer_identity(
+                db,
+                src_graph,
+                new_id,
+                stored_ids=_layer_ids_on(src_graph),
+                on_foreign="raise",
+            )
             for node in src_graph.nodes:
                 if node.node_type in _LAYER_TYPES and req.rarc_total_pct is not None:
                     node.params = {**node.params, "rarcPct": req.rarc_total_pct}

@@ -459,8 +459,7 @@ export function ContractLayersEditor({
   const newLayerProblems: string[] = [];
   if (newLayer) {
     const nlCode = newLayer.layerCode.trim();
-    if (!nlCode) newLayerProblems.push('Layer ID is required');
-    else if (seenLayerCodes.has(nlCode.toLowerCase())) newLayerProblems.push(`Layer ID "${nlCode}" already exists on this programme`);
+    if (nlCode && seenLayerCodes.has(nlCode.toLowerCase())) newLayerProblems.push(`Layer ID "${nlCode}" already exists on this programme`);
     const lim = parseNum(newLayer.limit);
     const att = parseNum(newLayer.attachment);
     const w = parseNum(newLayer.writtenLine);

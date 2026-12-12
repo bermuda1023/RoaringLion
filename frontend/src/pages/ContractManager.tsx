@@ -475,8 +475,8 @@ export function ContractManager({
     return Number.isFinite(n) && n >= -100 && n <= 500;
   };
   const newLayerCodesNormalized = newLayers.map((l) => l.layerCode.trim().toLowerCase());
-  const newLayerCodesUnique =
-    newLayerCodesNormalized.every(Boolean) && new Set(newLayerCodesNormalized).size === newLayerCodesNormalized.length;
+  const filledLayerCodes = newLayerCodesNormalized.filter(Boolean);
+  const newLayerCodesUnique = new Set(filledLayerCodes).size === filledLayerCodes.length;
   const newDatesFilled = Boolean(newInceptionDate) && Boolean(newExpiryDate);
   const newDateOrderInvalid = newDatesFilled && newExpiryDate < newInceptionDate;
   const newDatesValid = newDatesFilled && !newDateOrderInvalid;

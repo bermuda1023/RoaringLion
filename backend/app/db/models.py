@@ -75,6 +75,21 @@ class ContractRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+class IssuedLayerIdRecord(Base):
+    """Append-only registry of layer ids and the programme that owns them.
+
+    A layer id is never re-issued, including after the layer or its programme
+    is removed. The id format for newly minted layers is
+    ``lyr-{programmeId}-{12 lowercase hex}``.
+    """
+
+    __tablename__ = "issued_layer_ids"
+
+    layer_id: Mapped[str] = mapped_column(String(240), primary_key=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class IssuedProgrammeIdRecord(Base):
     """Append-only registry of issued programme IDs and unique codes.
 

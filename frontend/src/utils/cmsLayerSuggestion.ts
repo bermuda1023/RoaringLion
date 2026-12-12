@@ -7,6 +7,7 @@
 
 import type { GraphEdgeSpec, GraphNodeSpec, GraphSpec, GraphTemplate } from '../types/contracts';
 import { PRICING_ALREADY_BOUND } from './pricingBind';
+import { mintLayerId } from './layerIdentity';
 import { LAYER_NODE_TYPES, nextLayerCode, smartLabel } from './nodeLabels';
 
 /** Blank-canvas palette drops land in this box (StructuringStudio `addTemplateNode`). */
@@ -159,7 +160,7 @@ export function claimedPricingLinks(graphs: GraphSpec[]): Set<string> {
 export function applyCmsLayerSuggestion(
   graph: GraphSpec,
   template: GraphTemplate,
-  options?: { claimedElsewhere?: Set<string>; idFactory?: IdFactory },
+  options?: { claimedElsewhere?: Set<string>; idFactory?: IdFactory; programmeId?: string },
 ): CmsLayerPlacement {
   const pricing = template.pricingOutput;
   const suggested = savedLayerFromSuggestion(template.nodeType, template.params, template.label);
@@ -167,7 +168,10 @@ export function applyCmsLayerSuggestion(
     throw new Error('Only a CMS layer suggestion with a pricing output can be placed on the canvas');
   }
 
-  const factory = options?.idFactory ?? defaultIdFactory;
+  const baseFactory = options?.idFactory ?? defaultIdFactory;
+  const programmeId = options?.programmeId?.trim() ?? '';
+  const factory: IdFactory = (prefix) =>
+    prefix === 'lyr' && programmeId ? mintLayerId(programmeId) : baseFactory(prefix);
   const offset = pricing.offset ?? { x: 320, y: 0 };
   const linkParams = { ...pricing.params };
   const contractId = String(linkParams.contractId ?? template.contractId ?? '').trim();
@@ -228,11 +232,12 @@ export function applyCmsLayerSuggestion(
 
   const addLayer = (nodeId: string, params: Record<string, unknown>, position: { x: number; y: number }): GraphNodeSpec => {
     const saved = savedLayerFromSuggestion(template.nodeType, params, template.label);
+    const layerParams = programmeId ? { ...saved.params, programmeId } : saved.params;
     const node: GraphNodeSpec = {
       nodeId,
       nodeType: saved.nodeType,
-      label: smartLabel(saved.nodeType, saved.params, saved.label),
-      params: saved.params,
+      label: smartLabel(saved.nodeType, layerParams, saved.label),
+      params: layerParams,
       position,
     };
     nodes.push(node);
