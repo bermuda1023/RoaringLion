@@ -380,6 +380,8 @@ def _provider_reply(message: Any, *, keep_prose: bool) -> dict[str, Any] | None:
     if isinstance(parsed, dict):
         answer = str(parsed.get("answer") or parsed.get("summary") or "").strip()
         headline = str(parsed.get("headline") or "").strip()
+        if parsed.get("calculation") and not answer:
+            return parsed
         if answer or headline:
             if not answer:
                 parsed = {**parsed, "answer": headline}

@@ -401,3 +401,163 @@ def test_grok_tool_call_is_not_returned_as_the_answer(monkeypatch):
         assert "No figure was invented" in body["answer"]
     finally:
         _clear_settings()
+
+
+def test_unstored_figure_runs_the_programme_layer_calculation(monkeypatch):
+    import json
+
+    _forbid_location_reads(monkeypatch)
+    created = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "Engine Cedar Re",
+            "programmeName": "Engine Cedar XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "J27",
+            "office": "BDA",
+            "underwriter": "Lead Underwriter",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 40.0,
+            "attachment": 60.0,
+            "depositPremium": 8.0,
+            "rol": 0.2,
+            "writtenLine": 0.5,
+            "signedLine": 0.4,
+            "brokeragePct": 0.1,
+            "currency": "USD",
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+        },
+    )
+    assert created.status_code == 200, created.text
+    programme = created.json()
+    programme_id = programme["programmeId"]
+    calls: list[dict] = []
+
+    class Response:
+        def __init__(self, content: str):
+            self.status_code = 200
+            self._content = content
+
+        def json(self):
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        import json as json_lib
+
+        calls.append({"url": url, "body": json, "auth": (headers or {}).get("Authorization")})
+        if len(calls) == 1:
+            return Response(
+                '{"calculation":"programme_dag","programmeId":"%s","view":"ADJUSTED"}' % programme_id
+            )
+        user = json_lib.loads(json["messages"][1]["content"])
+        nodes = user["calculationResult"]["result"]["views"]["ADJUSTED"]
+        expected_loss = next(node["el"] for node in nodes if node["nodeId"] == f"out-{programme_id}")
+        return Response(f"The layer calculation gives an expected loss of {expected_loss} million.")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    try:
+        _put(apiKey="xai-test-key-1234", model="grok-4")
+        asked = client.post(
+            "/api/ai/ask",
+            json={"question": "what expected loss does the engine give for engine cedar"},
+        )
+        assert asked.status_code == 200, asked.text
+        body = asked.json()
+        assert len(calls) == 2
+        first = json.loads(calls[0]["body"]["messages"][1]["content"])
+        second = json.loads(calls[1]["body"]["messages"][1]["content"])
+        cedar = next(row for row in first["book"] if row["programmeId"] == programme_id)
+        assert "storedCalcs" not in cedar
+        assert "calculationResult" not in first
+        assert "tools" not in calls[0]["body"]
+        assert "tools" not in calls[1]["body"]
+        assert calls[0]["url"] == "https://api.x.ai/v1/chat/completions"
+        assert calls[1]["url"] == "https://api.x.ai/v1/chat/completions"
+        assert calls[0]["auth"] == "Bearer xai-test-key-1234"
+        result = second["calculationResult"]
+        assert result["calculation"] == "programme_dag"
+        assert "missing" not in result
+        assert "epByRegion" not in json.dumps(result)
+        assert "locationRows" not in json.dumps(second)
+        sent_loss = next(
+            node["el"] for node in result["result"]["views"]["ADJUSTED"] if node["nodeId"] == f"out-{programme_id}"
+        )
+        evaluated = client.post(f"/api/programmes/{programme_id}/evaluate")
+        assert evaluated.status_code == 200, evaluated.text
+        engine_loss = next(
+            node["el"] for node in evaluated.json()["views"]["ADJUSTED"] if node["nodeId"] == f"out-{programme_id}"
+        )
+        assert abs(sent_loss - engine_loss) < 1e-5
+        assert body["providerUsed"] == "GROK"
+        assert body["sourcedFallback"] is False
+        assert body["answer"] == f"The layer calculation gives an expected loss of {sent_loss} million."
+        assert "Data-only" not in body["answer"]
+        assert str(sent_loss) in body["answer"]
+    finally:
+        _clear_settings()
+
+
+def test_missing_programme_is_named_and_no_figure_is_invented(monkeypatch):
+    import json
+
+    calls: list[dict] = []
+
+    class Response:
+        def __init__(self, content: str):
+            self.status_code = 200
+            self._content = content
+
+        def json(self):
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        import json as json_lib
+
+        calls.append(json)
+        if len(calls) == 1:
+            return Response('{"calculation":"programme_dag","programmeId":null}')
+        user = json_lib.loads(json["messages"][1]["content"])
+        missing = user["calculationResult"]["missing"]
+        assert missing
+        assert "result" not in user["calculationResult"]
+        return Response("The programme id is missing, so the layer calculation was not run.")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    try:
+        _put(apiKey="xai-test-key-1234", model="grok-4")
+        asked = client.post("/api/ai/ask", json={"question": "what is the modelled loss"})
+        assert asked.status_code == 200, asked.text
+        body = asked.json()
+        assert len(calls) == 2
+        assert body["providerUsed"] == "GROK"
+        assert body["sourcedFallback"] is False
+        assert body["answer"] == "The programme id is missing, so the layer calculation was not run."
+        assert "Data-only" not in body["answer"]
+    finally:
+        _clear_settings()
+
+
+def test_rollup_without_a_bound_book_names_the_missing_input():
+    from app.services.kraken_calcs import run_platform_calculation
+
+    class EmptyBook:
+        def list_contracts(self):
+            return []
+
+        def get_contract(self, programme_id):
+            return None
+
+    result = run_platform_calculation(EmptyBook(), {"calculation": "portfolio_rollup"})
+    assert result["calculation"] == "portfolio_rollup"
+    assert "result" not in result
+    assert "bound" in result["missing"][0].lower()
+
+    unknown = run_platform_calculation(EmptyBook(), {"calculation": "line_size"})
+    assert "result" not in unknown
+    assert "portfolio_rollup" in unknown["missing"][0]
+    assert "programme_dag" in unknown["missing"][0]
+    assert "deal_analytics" in unknown["missing"][0]

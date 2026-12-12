@@ -2,8 +2,11 @@
 
 A selected Grok model answers in its own words. Its prompt is the current book:
 each programme's status, limit, signed line, rate, and any calculation results
-already stored. That path does not load the location table, does not add tools,
-and does not invent a missing figure.
+already stored. When the figure is not stored, the model may request one
+calculation the platform already runs (portfolio rollup, programme layer
+calculation, or deal analytics). The result goes back to the model to explain.
+That path does not load the location table, does not add a tool menu, and does
+not invent a missing figure.
 
 When no provider key is configured, the answer stays data-only from stored
 programme terms. A configured provider that does not respond is not replaced
@@ -20,6 +23,7 @@ from app.models.enums import ContractDirection, NodeType, ProgrammeStatus
 from app.models.phase1 import ContractFull
 from app.services import llm_router
 from app.services.contracts import ContractStore
+from app.services.kraken_calcs import calculation_request, run_platform_calculation
 from app.services.kraken_ask import (
     AiSourceRef,
     AskKrakenRequest,
@@ -444,14 +448,24 @@ _STORED_CALC_KEYS = (
 )
 _GROK_SYSTEM = (
     "You are Ask Kraken. Answer the question in your own words. "
-    "The book is the only context: each programme's status, limit, signed line, and rate, "
+    "The book is the current context: each programme's status, limit, signed line, and rate, "
     "plus any calculation results already stored. "
     "limitM and attachmentM are millions of the stated currency. "
     "signedLine and writtenLine are shares from 0 to 1. rateOnLine is the stored rate fraction. "
     "storedCalcs and storedCalcResults are results already saved. "
-    "Use only figures that appear in this context. If a figure is not in this context, say it is not stored. "
-    "Do not invent a number. Do not discuss location-level exposure. "
-    "Do not call tools. Reply with the answer itself, not a tool trace."
+    "Use only figures that appear in this context. If a figure is not in this context, do not invent it. "
+    "When the figure is not stored, request one calculation the platform already runs. "
+    "Reply with only this JSON object and no other text: "
+    '{"calculation":"portfolio_rollup"|"programme_dag"|"deal_analytics",'
+    '"programmeId":"<id from the book, or null>",'
+    '"view":"ADJUSTED"|"UNADJUSTED",'
+    '"totalCapital":null}. '
+    "portfolio_rollup rolls up the bound book. "
+    "programme_dag is the programme layer calculation, including exceedance points on the evaluated nodes. "
+    "deal_analytics is the programme exceedance curve and marginal impact. "
+    "When a calculationResult is present, explain that result in your own words. "
+    "Use only figures in the result. If it lists missing inputs, say what is missing. "
+    "Do not discuss location-level exposure. Do not call tools. Do not describe a tool trace."
 )
 _PROVIDER_SILENT = (
     "The provider did not respond, so there is no answer. No figure was invented."
@@ -583,24 +597,7 @@ def _record_ask(lineage: Any, programme_id: str, section: str, provider: str, so
         return None
 
 
-def _ask_grok(
-    store: ContractStore,
-    req: AskKrakenRequest,
-    lineage: Any,
-    question: str,
-    model: str,
-) -> AskKrakenResponse:
-    """Send the stored book and return the model's prose. No tools and no data-only essay."""
-    book = [_book_row(programme) for programme in _sort_programmes(store.list_contracts())]
-    payload = {
-        "question": question,
-        "openProgrammeId": req.context_programme_id,
-        "book": book,
-        "storedCalcResults": _stored_portfolio_calcs(),
-    }
-    parsed: dict[str, Any] | None = None
-    provider = "GROK"
-    used_model = model
+def _call_grok(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str, str]:
     try:
         parsed, provider, used_model = llm_router.complete_json_agnostic(
             system_prompt=_GROK_SYSTEM,
@@ -608,7 +605,46 @@ def _ask_grok(
             timeout_s=60.0,
         )
     except Exception:
-        parsed = None
+        return None, "GROK", ""
+    return parsed if isinstance(parsed, dict) else None, provider, used_model
+
+
+def _unexplained(result: dict[str, Any]) -> str:
+    missing = [str(item).strip() for item in (result.get("missing") or []) if str(item).strip()]
+    if missing:
+        return " ".join(missing) + " No figure was invented."
+    return (
+        "The provider did not explain the calculation. "
+        "No figure was invented beyond the platform result already computed."
+    )
+
+
+def _ask_grok(
+    store: ContractStore,
+    req: AskKrakenRequest,
+    lineage: Any,
+    question: str,
+    model: str,
+) -> AskKrakenResponse:
+    """Send the stored book. Run one real calculation when the model asks for it."""
+    book = [_book_row(programme) for programme in _sort_programmes(store.list_contracts())]
+    payload: dict[str, Any] = {
+        "question": question,
+        "openProgrammeId": req.context_programme_id,
+        "book": book,
+        "storedCalcResults": _stored_portfolio_calcs(),
+    }
+    parsed, provider, used_model = _call_grok(payload)
+    request = calculation_request(parsed)
+    ran_calculation = False
+    if request is not None:
+        ran_calculation = True
+        result = run_platform_calculation(store, request, open_programme_id=req.context_programme_id)
+        follow_up = {**payload, "calculationResult": result}
+        parsed, provider, used_model = _call_grok(follow_up)
+        follow_answer = str(parsed.get("answer") or "").strip() if isinstance(parsed, dict) else ""
+        if calculation_request(parsed) is not None or not follow_answer:
+            parsed = {"headline": "", "answer": _unexplained(result)}
     answer = str(parsed.get("answer") or "").strip() if isinstance(parsed, dict) else ""
     headline = str(parsed.get("headline") or "").strip() if isinstance(parsed, dict) else ""
     if not answer:
@@ -617,8 +653,16 @@ def _ask_grok(
         used_model = model
     if not headline:
         headline = "Ask Kraken"
+    if provider == "DATA_SYNTHESIS" or not used_model:
+        provider = "GROK"
+        used_model = model
     programme_id = req.context_programme_id or (book[0]["programmeId"] if book else "unresolved")
     section = "EXECUTIVE_SUMMARY"
+    reason = (
+        "The answer is the model's own words from the stored book and a platform calculation. Location rows were not read."
+        if ran_calculation
+        else "The answer is the model's own words from the stored book. Location rows were not read."
+    )
     return AskKrakenResponse(
         programme_id=programme_id,
         section=section,
@@ -628,15 +672,13 @@ def _ask_grok(
         answer=answer,
         sourced_fallback=False,
         instruction=None,
-        provider_used=provider if provider != "DATA_SYNTHESIS" else "GROK",
-        model_used=used_model if provider != "DATA_SYNTHESIS" else model,
+        provider_used=provider,
+        model_used=used_model,
         sources=[],
         comparison=PriorBoundComparison(
             current_programme_id=programme_id,
             comparable=False,
-            unavailable_reason=(
-                "The answer is the model's own words from the stored book. Location rows were not read."
-            ),
+            unavailable_reason=reason,
         ),
         manifest_id=_record_ask(lineage, programme_id, section, "GROK", False),
         generated_at=_now().isoformat(),
