@@ -31,6 +31,13 @@ class IntakeDraftStatus(str, Enum):
     DISCARDED = "DISCARDED"
 
 
+class IntakeMatchStatus(str, Enum):
+    EXPLICIT = "EXPLICIT"
+    MATCHED = "MATCHED"
+    AMBIGUOUS = "AMBIGUOUS"
+    UNMATCHED = "UNMATCHED"
+
+
 class IntakeFileKind(str, Enum):
     YELT = "YELT"
     ELT = "ELT"
@@ -93,6 +100,13 @@ class IntakeExtractedData(CamelModel):
     raw_excerpt: str = ""
 
 
+class ProgrammeMatchCandidate(CamelModel):
+    programme_id: str
+    label: str
+    score: float = 0.0
+    reason: str = ""
+
+
 class SubmissionDraftOut(CamelModel):
     draft_id: str
     door: IntakeDoor
@@ -113,6 +127,12 @@ class SubmissionDraftOut(CamelModel):
     created_at: datetime
     updated_at: datetime
     decided_at: datetime | None = None
+    group_id: str | None = None
+    group_label: str = ""
+    group_size: int = 1
+    match_status: IntakeMatchStatus | None = None
+    match_candidates: list[ProgrammeMatchCandidate] = []
+    reused_existing: bool = False
 
 
 class SubmissionDraftUpdate(CamelModel):
@@ -127,6 +147,7 @@ class SubmissionConfirmRequest(CamelModel):
     target_programme_id: str | None = None
     extracted: IntakeExtractedData | None = None
     graph: GraphSpec | None = None
+    reviewed_match: bool = False
 
 
 class SubmissionConfirmResponse(CamelModel):

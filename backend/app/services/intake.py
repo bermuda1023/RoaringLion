@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from pydantic import ValidationError
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
@@ -48,6 +49,8 @@ from app.models.intake import (
     IntakeDraftStatus,
     IntakeExtractedData,
     IntakeFileKind,
+    IntakeMatchStatus,
+    ProgrammeMatchCandidate,
     IntakeLayerDraft,
     IntakeStatusResponse,
     SubmissionConfirmRequest,
@@ -81,6 +84,12 @@ from app.services.sim_sets import SimSetStore
 
 SUPPORTED_INTAKE_EXTS = {".pdf", ".xlsx", ".xlsm", ".csv", ".parquet", ".txt"}
 MAX_EMAIL_ATTACHMENTS = int(os.getenv("ROARING_LION_INTAKE_MAX_ATTACHMENTS", "10"))
+_MATCH_SCORE_MIN = 3.0
+_MATCH_GAP = 1.5
+_NAME_STOP = {
+    "the", "inc", "corp", "ltd", "llc", "insurance", "reinsurance",
+    "cat", "xl", "draft", "submission", "pdf", "xlsx", "csv",
+}
 
 logger = logging.getLogger(__name__)
 
@@ -404,6 +413,39 @@ def _layer_spec_from_draft(
     )
 
 
+def _ident_in_text(haystack: str, ident: str) -> bool:
+    token = ident.strip().lower()
+    if len(token) < 3:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", haystack) is not None
+
+
+def _norm_cedent(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+
+
+def _name_tokens(value: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]{3,}", (value or "").lower()) if w not in _NAME_STOP}
+
+
+def _explicit_target_conflicts(rec: SubmissionDraftRecord, explicit_programme_id: str | None) -> bool:
+    """A named programme must not absorb a draft that is filed somewhere else."""
+    if not explicit_programme_id:
+        return False
+    if rec.target_programme_id != explicit_programme_id:
+        return True
+    if rec.confirmed_programme_id and rec.confirmed_programme_id != explicit_programme_id:
+        return True
+    return False
+
+
+@dataclass
+class _ProgrammeMatch:
+    status: str
+    programme_id: str | None
+    candidates: list[ProgrammeMatchCandidate]
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -605,45 +647,95 @@ class SubmissionIntakeService:
         })
         return graph
 
-    def match_existing_programme(self, *texts: str) -> ContractFull | None:
-        """Match an incoming submission (subject, filename, extracted cedent/programme) to an existing CMS programme."""
+    def decide_programme_match(self, *texts: str) -> _ProgrammeMatch:
+        """Pick a programme only when one candidate is clear. Renewal years and close names stay for review."""
         haystack = " ".join(t for t in texts if t).lower()
         if not haystack.strip():
-            return None
+            return _ProgrammeMatch(IntakeMatchStatus.UNMATCHED.value, None, [])
         contracts = self.contract_store.list_contracts()
 
-        # 1. Exact programmeId or uniqueCode match
-        for c in contracts:
-            if c.programme_id.lower() in haystack:
-                return c
-            if c.profile and c.profile.unique_code and c.profile.unique_code.lower() in haystack:
-                return c
+        def _candidate(contract: ContractFull, score: float, reason: str) -> ProgrammeMatchCandidate:
+            return ProgrammeMatchCandidate(
+                programme_id=contract.programme_id,
+                label=f"{contract.cedent_name} — {contract.programme_name}",
+                score=round(score, 4),
+                reason=reason,
+            )
 
-        # 2. Cedent + programme name scoring
-        def _tokens(s: str) -> set[str]:
-            stop = {"the", "inc", "corp", "ltd", "llc", "insurance", "reinsurance", "cat", "xl", "draft", "submission", "pdf", "xlsx", "csv"}
-            return {w for w in re.findall(r"[a-z0-9]{3,}", s.lower()) if w not in stop}
-
-        hay_tokens = _tokens(haystack)
-        best: tuple[float, ContractFull | None] = (0.0, None)
-        for c in contracts:
-            ced_lower = c.cedent_name.lower()
-            prog_lower = c.programme_name.lower()
+        id_hits: list[tuple[ContractFull, str, float]] = []
+        seen_ids: set[str] = set()
+        for contract in contracts:
+            reason: str | None = None
             score = 0.0
+            if _ident_in_text(haystack, contract.programme_id):
+                reason = "programme id"
+                score = 10.0
+            code = contract.profile.unique_code if contract.profile and contract.profile.unique_code else ""
+            if code and _ident_in_text(haystack, code):
+                if reason is None:
+                    reason = "unique code"
+                score = max(score, 9.0)
+            if reason and contract.programme_id not in seen_ids:
+                seen_ids.add(contract.programme_id)
+                id_hits.append((contract, reason, score))
+
+        if len(id_hits) == 1:
+            contract, _reason, _score = id_hits[0]
+            return _ProgrammeMatch(IntakeMatchStatus.MATCHED.value, contract.programme_id, [])
+        if len(id_hits) > 1:
+            ranked = sorted(id_hits, key=lambda item: -item[2])
+            return _ProgrammeMatch(
+                IntakeMatchStatus.AMBIGUOUS.value,
+                None,
+                [_candidate(contract, score, reason) for contract, reason, score in ranked[:5]],
+            )
+
+        hay_tokens = _name_tokens(haystack)
+        scored: list[tuple[float, ContractFull, str]] = []
+        for contract in contracts:
+            ced_lower = contract.cedent_name.lower().strip()
+            prog_lower = contract.programme_name.lower().strip()
+            score = 0.0
+            reasons: list[str] = []
             if ced_lower and len(ced_lower) >= 4 and ced_lower in haystack:
                 score += 3.0
+                reasons.append("cedent name")
             if prog_lower and len(prog_lower) >= 4 and prog_lower in haystack:
                 score += 4.0
-            ced_toks = _tokens(c.cedent_name)
-            prog_toks = _tokens(c.programme_name)
+                reasons.append("programme name")
+            ced_toks = _name_tokens(contract.cedent_name)
+            prog_toks = _name_tokens(contract.programme_name)
             if ced_toks:
                 score += 2.0 * (len(ced_toks & hay_tokens) / len(ced_toks))
             if prog_toks:
                 score += 2.0 * (len(prog_toks & hay_tokens) / len(prog_toks))
-            if score > best[0]:
-                best = (score, c)
+            if score >= _MATCH_SCORE_MIN:
+                scored.append((score, contract, " and ".join(reasons) if reasons else "name score"))
 
-        return best[1] if best[0] >= 3.0 else None
+        if not scored:
+            return _ProgrammeMatch(IntakeMatchStatus.UNMATCHED.value, None, [])
+        scored.sort(key=lambda item: -item[0])
+        best_score, best, _best_reason = scored[0]
+        if len(scored) == 1:
+            return _ProgrammeMatch(IntakeMatchStatus.MATCHED.value, best.programme_id, [])
+
+        best_cedent = _norm_cedent(best.cedent_name)
+        same_cedent = [item for item in scored if _norm_cedent(item[1].cedent_name) == best_cedent and best_cedent]
+        second_score = scored[1][0]
+        if len(same_cedent) >= 2 or (best_score - second_score) < _MATCH_GAP:
+            return _ProgrammeMatch(
+                IntakeMatchStatus.AMBIGUOUS.value,
+                None,
+                [_candidate(contract, score, reason) for score, contract, reason in scored[:5]],
+            )
+        return _ProgrammeMatch(IntakeMatchStatus.MATCHED.value, best.programme_id, [])
+
+    def match_existing_programme(self, *texts: str) -> ContractFull | None:
+        """Return a programme only for a unique match. Ambiguous and unmatched texts stay unassigned."""
+        decision = self.decide_programme_match(*texts)
+        if decision.status != IntakeMatchStatus.MATCHED.value or not decision.programme_id:
+            return None
+        return self.contract_store.get_contract(decision.programme_id)
 
     def _record_to_out(
         self,
@@ -671,6 +763,21 @@ class SubmissionIntakeService:
             else:
                 sim_name, loss_files = self._sim_set_metadata(rec.sim_set_id)
 
+        raw_status = (rec.match_status or "").strip()
+        match_status = IntakeMatchStatus(raw_status) if raw_status in IntakeMatchStatus._value2member_map_ else None
+        candidates: list[ProgrammeMatchCandidate] = []
+        try:
+            raw_candidates = json.loads(rec.match_candidates_json or "[]")
+        except json.JSONDecodeError:
+            raw_candidates = []
+        if isinstance(raw_candidates, list):
+            for item in raw_candidates:
+                if isinstance(item, dict):
+                    try:
+                        candidates.append(ProgrammeMatchCandidate.model_validate(item))
+                    except ValidationError:
+                        continue
+
         return SubmissionDraftOut(
             draft_id=rec.draft_id,
             door=IntakeDoor(rec.door),
@@ -691,6 +798,10 @@ class SubmissionIntakeService:
             created_at=rec.created_at,
             updated_at=rec.updated_at,
             decided_at=rec.decided_at,
+            group_id=rec.group_id,
+            group_label=rec.group_label or "",
+            match_status=match_status,
+            match_candidates=candidates,
         )
 
     # ─────────────────────────── Core Single Pipeline ───────────────────────────
@@ -707,6 +818,84 @@ class SubmissionIntakeService:
             rec = db.get(SubmissionDraftRecord, watch.draft_id)
             return self._record_to_out(rec) if rec else None
 
+    def _email_group_id(self, message_id: str | None) -> str:
+        if message_id:
+            digest = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
+            return f"grp-email-{digest}"
+        return f"grp-email-{uuid.uuid4().hex[:16]}"
+
+    def _apply_group_sizes(self, drafts: list[SubmissionDraftOut]) -> list[SubmissionDraftOut]:
+        ids = {d.group_id for d in drafts if d.group_id}
+        if not ids:
+            return drafts
+        with get_session() as db:
+            rows = (
+                db.query(SubmissionDraftRecord.group_id, func.count())
+                .filter(SubmissionDraftRecord.group_id.in_(ids))
+                .group_by(SubmissionDraftRecord.group_id)
+                .all()
+            )
+        counts = {group_id: int(count) for group_id, count in rows}
+        return [
+            draft.model_copy(update={"group_size": counts.get(draft.group_id, 1) if draft.group_id else 1})
+            for draft in drafts
+        ]
+
+    def _mark_reused(self, draft: SubmissionDraftOut) -> SubmissionDraftOut:
+        return draft.model_copy(update={"reused_existing": True})
+
+    def _attach_external_key(
+        self,
+        *,
+        door: IntakeDoor,
+        programme_id: str | None,
+        external_key: str | None,
+        draft_id: str,
+    ) -> None:
+        """Record a source key against an existing draft without changing that draft."""
+        if not external_key:
+            return
+        with get_session() as db:
+            try:
+                db.add(
+                    WatchedIngestionRecord(
+                        door=door.value,
+                        programme_id=programme_id,
+                        external_key=external_key,
+                        draft_id=draft_id,
+                    )
+                )
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+
+    def _find_scoped_duplicate(
+        self,
+        *,
+        source_hash: str,
+        group_id: str | None,
+        explicit_programme_id: str | None,
+    ) -> SubmissionDraftOut | None:
+        """Reuse identical bytes only inside this arrival group, and never across explicit targets."""
+        if not source_hash or not group_id:
+            return None
+        with get_session() as db:
+            recs = (
+                db.query(SubmissionDraftRecord)
+                .filter(
+                    SubmissionDraftRecord.source_hash == source_hash,
+                    SubmissionDraftRecord.group_id == group_id,
+                    SubmissionDraftRecord.status != IntakeDraftStatus.DISCARDED.value,
+                )
+                .order_by(SubmissionDraftRecord.created_at.asc())
+                .all()
+            )
+            for rec in recs:
+                if _explicit_target_conflicts(rec, explicit_programme_id):
+                    continue
+                return self._record_to_out(rec)
+        return None
+
     def ingest_file(
         self,
         *,
@@ -718,22 +907,50 @@ class SubmissionIntakeService:
         hint_subject: str = "",
         attach_sim_set_id: str | None = None,
         dedup_key: str | None = None,
+        group_id: str | None = None,
+        group_label: str = "",
+        match_status: str | None = None,
+        match_candidates: list[ProgrammeMatchCandidate] | None = None,
+        skip_auto_match: bool = False,
+        explicit_programme_id: str | None = None,
     ) -> SubmissionDraftOut:
         """Process one submission file through the unified pipeline and save a PENDING_REVIEW draft.
 
         When `dedup_key` is supplied, the dedup marker and draft are committed in the same
         database transaction; retrying the same key returns the existing draft without
-        creating duplicates.
+        creating duplicates or changing its group or programme.
+
+        Identical bytes are reused only when they belong to the same `group_id` and the
+        explicit programme does not conflict. A different submission, client, or renewal
+        year keeps its own draft.
         """
+        if door == IntakeDoor.DROP_IN and explicit_programme_id is None:
+            explicit_programme_id = target_programme_id
+
         if dedup_key:
             existing = self._get_draft_by_dedup_key(dedup_key)
             if existing is not None:
-                return existing
+                sized = self._apply_group_sizes([existing])[0]
+                return self._mark_reused(sized)
 
         if len(raw_bytes) > MAX_UPLOAD_BYTES:
             raise ValueError(f"File '{filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit.")
 
         source_hash = hashlib.sha256(raw_bytes).hexdigest()[:24]
+        scoped = self._find_scoped_duplicate(
+            source_hash=source_hash,
+            group_id=group_id,
+            explicit_programme_id=explicit_programme_id,
+        )
+        if scoped is not None:
+            self._attach_external_key(
+                door=door,
+                programme_id=scoped.target_programme_id,
+                external_key=dedup_key,
+                draft_id=scoped.draft_id,
+            )
+            sized = self._apply_group_sizes([scoped])[0]
+            return self._mark_reused(sized)
         parsed = parse_submission_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
         draft_id = f"sub-{uuid.uuid4().hex[:10]}"
 
@@ -803,19 +1020,37 @@ class SubmissionIntakeService:
             )
             overall_conf = 0.96
 
-        # Resolve target programme (explicit or matched from cedent/programme/subject)
+        # Resolve target programme. Callers that already decided (email message, watched folder)
+        # pass match_status so a second pass cannot route one file onto a different programme.
+        caller_target = target_programme_id
         matched_contract: ContractFull | None = None
+        stored_candidates = list(match_candidates or [])
+        if match_status is None:
+            if caller_target:
+                match_status = IntakeMatchStatus.EXPLICIT.value
+                stored_candidates = []
+            elif skip_auto_match:
+                match_status = IntakeMatchStatus.UNMATCHED.value
+                stored_candidates = []
+            elif door in (IntakeDoor.EMAIL, IntakeDoor.DROP_IN):
+                decision = self.decide_programme_match(
+                    hint_subject,
+                    filename,
+                    extracted.cedent_name,
+                    extracted.programme_name,
+                )
+                match_status = decision.status
+                stored_candidates = decision.candidates if decision.status == IntakeMatchStatus.AMBIGUOUS.value else []
+                if decision.status == IntakeMatchStatus.MATCHED.value and decision.programme_id:
+                    target_programme_id = decision.programme_id
+            else:
+                match_status = IntakeMatchStatus.UNMATCHED.value
+                stored_candidates = []
+        elif match_status != IntakeMatchStatus.AMBIGUOUS.value:
+            stored_candidates = []
+
         if target_programme_id:
             matched_contract = self.contract_store.get_contract(target_programme_id)
-        elif door in (IntakeDoor.EMAIL, IntakeDoor.FOLDER):
-            matched_contract = self.match_existing_programme(
-                hint_subject,
-                filename,
-                extracted.cedent_name,
-                extracted.programme_name,
-            )
-            if matched_contract:
-                target_programme_id = matched_contract.programme_id
 
         if matched_contract and not extracted.cedent_name:
             extracted.cedent_name = matched_contract.cedent_name
@@ -850,6 +1085,7 @@ class SubmissionIntakeService:
             target_programme_id=target_programme_id,
         )
 
+        resolved_group = group_id or f"grp-drop-{draft_id}"
         rec = SubmissionDraftRecord(
             draft_id=draft_id,
             door=door.value,
@@ -860,6 +1096,10 @@ class SubmissionIntakeService:
             source_file_type=parsed.file_kind.value,
             source_ref=source_ref or filename,
             source_hash=source_hash,
+            group_id=resolved_group,
+            group_label=(group_label or filename)[:300],
+            match_status=match_status or "",
+            match_candidates_json=json.dumps([item.model_dump() for item in stored_candidates]),
             sim_set_id=sim_set_id,
             overall_confidence=overall_conf,
             extracted_json=extracted.model_dump_json(),
@@ -884,7 +1124,8 @@ class SubmissionIntakeService:
                 if dedup_key:
                     existing = self._get_draft_by_dedup_key(dedup_key)
                     if existing is not None:
-                        return existing
+                        sized = self._apply_group_sizes([existing])[0]
+                        return self._mark_reused(sized)
                 raise
 
         # Persist raw document bytes for non-YELT/ELT submissions so downstream hooks
@@ -893,7 +1134,7 @@ class SubmissionIntakeService:
             self._persist_raw_submission_file(draft_id, filename, raw_bytes)
 
         gc.collect()
-        return self._record_to_out(rec)
+        return self._apply_group_sizes([self._record_to_out(rec)])[0]
 
     # ─────────────────────────── Door 2: Email ───────────────────────────
 
@@ -969,9 +1210,30 @@ class SubmissionIntakeService:
         quarantine_bad_attachments: bool = False,
     ) -> list[SubmissionDraftOut]:
         """Ingest decoded email attachments (or body text) through the unified pipeline."""
-        attachment_names = " ".join(fname for _, fname, _ in raw_attachments)
-        matched = self.match_existing_programme(subject, body_text, attachment_names)
-        target_prog_id = matched.programme_id if matched else None
+        group_id = self._email_group_id(message_id)
+        group_label = (subject or "")[:300]
+        extracted_names: list[str] = []
+        for _idx, fname, raw in raw_attachments:
+            extracted_names.append(fname)
+            try:
+                parsed_hint = parse_submission_bytes(raw, filename=fname, hint_subject=f"{subject}\n{body_text}")
+            except Exception:
+                continue
+            if parsed_hint.extracted.cedent_name:
+                extracted_names.append(parsed_hint.extracted.cedent_name)
+            if parsed_hint.extracted.programme_name:
+                extracted_names.append(parsed_hint.extracted.programme_name)
+        if not raw_attachments:
+            extracted_names.append(body_text)
+        decision = self.decide_programme_match(subject, body_text, *extracted_names)
+        target_prog_id = decision.programme_id if decision.status == IntakeMatchStatus.MATCHED.value else None
+        email_match = {
+            "group_id": group_id,
+            "group_label": group_label,
+            "match_status": decision.status,
+            "match_candidates": decision.candidates if decision.status == IntakeMatchStatus.AMBIGUOUS.value else [],
+            "skip_auto_match": True,
+        }
         source_ref = f"Email from {sender}: {subject}"
 
         drafts: list[SubmissionDraftOut] = []
@@ -1006,6 +1268,7 @@ class SubmissionIntakeService:
                             target_programme_id=target_prog_id,
                             hint_subject=f"{subject}\n{body_text}",
                             dedup_key=item_key,
+                            **email_match,
                         )
                     except Exception as exc:
                         if quarantine_bad_attachments and _is_deterministic_content_error(exc):
@@ -1061,6 +1324,7 @@ class SubmissionIntakeService:
                         hint_subject=f"{subject}\n{body_text}",
                         attach_sim_set_id=attached_sim_id,
                         dedup_key=item_key,
+                        **email_match,
                     )
                 except Exception as exc:
                     if quarantine_bad_attachments and _is_deterministic_content_error(exc):
@@ -1092,6 +1356,7 @@ class SubmissionIntakeService:
                 target_programme_id=target_prog_id,
                 hint_subject=subject,
                 dedup_key=body_key,
+                **email_match,
             )
             drafts.append(d)
 
@@ -1104,9 +1369,14 @@ class SubmissionIntakeService:
             extra_warnings.append(
                 f"Quarantined invalid attachment(s): {'; '.join(quarantined_notes)}"
             )
+        reused_flags = [d.reused_existing for d in drafts]
         if extra_warnings and drafts:
             with get_session() as db:
+                seen_ids: set[str] = set()
                 for d in drafts:
+                    if d.draft_id in seen_ids:
+                        continue
+                    seen_ids.add(d.draft_id)
                     rec = db.get(SubmissionDraftRecord, d.draft_id)
                     if rec:
                         ext_data = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
@@ -1118,9 +1388,15 @@ class SubmissionIntakeService:
                         if changed:
                             rec.extracted_json = ext_data.model_dump_json()
                 db.commit()
-            drafts = [self.get_draft(d.draft_id) or d for d in drafts]
+            reloaded: list[SubmissionDraftOut] = []
+            for draft, reused in zip(drafts, reused_flags):
+                fresh = self.get_draft(draft.draft_id) or draft
+                if reused:
+                    fresh = fresh.model_copy(update={"reused_existing": True})
+                reloaded.append(fresh)
+            drafts = reloaded
 
-        return drafts
+        return self._apply_group_sizes(drafts)
 
     def ingest_email_message(self, msg: EmailMessageInput) -> list[SubmissionDraftOut]:
         """Process one email message (live or fixture): match programme and file drafts.
@@ -1519,6 +1795,7 @@ class SubmissionIntakeService:
         picked_up = 0
         skipped = 0
         drafts: list[SubmissionDraftOut] = []
+        scan_token = uuid.uuid4().hex[:12]
 
         for c in contracts:
             if not c.watched_folder:
@@ -1530,6 +1807,10 @@ class SubmissionIntakeService:
             if not resolved.is_dir():
                 continue
             scanned += 1
+            group_id = (
+                "grp-folder-"
+                + hashlib.sha256(f"{c.programme_id}:{scan_token}".encode()).hexdigest()[:16]
+            )
             for p in sorted(resolved.iterdir()):
                 if p.name.startswith(".") or p.suffix.lower() not in SUPPORTED_INTAKE_EXTS:
                     continue
@@ -1553,6 +1834,11 @@ class SubmissionIntakeService:
                     source_ref=f"{cleaned}/{p.name}",
                     target_programme_id=c.programme_id,
                     dedup_key=ext_key,
+                    group_id=group_id,
+                    group_label=cleaned[:300],
+                    match_status=IntakeMatchStatus.EXPLICIT.value,
+                    skip_auto_match=True,
+                    explicit_programme_id=c.programme_id,
                 )
                 ingested_keys.add(ext_key)
                 picked_up += 1
@@ -1563,7 +1849,7 @@ class SubmissionIntakeService:
             scanned_programmes=scanned,
             picked_up_count=picked_up,
             skipped_count=skipped,
-            drafts=drafts,
+            drafts=self._apply_group_sizes(drafts),
         )
 
     # ─────────────────────────── Review, Confirm, Discard ───────────────────────────
@@ -1588,6 +1874,7 @@ class SubmissionIntakeService:
         status: IntakeDraftStatus | None = None,
         programme_id: str | None = None,
         door: IntakeDoor | None = None,
+        group_id: str | None = None,
     ) -> list[SubmissionDraftOut]:
         with get_session() as db:
             q = db.query(SubmissionDraftRecord)
@@ -1597,19 +1884,24 @@ class SubmissionIntakeService:
                 q = q.filter(SubmissionDraftRecord.target_programme_id == programme_id)
             if door is not None:
                 q = q.filter(SubmissionDraftRecord.door == door.value)
+            if group_id is not None:
+                q = q.filter(SubmissionDraftRecord.group_id == group_id)
             recs = q.order_by(SubmissionDraftRecord.created_at.desc()).all()
 
         contracts_by_id = {c.programme_id: c for c in self.contract_store.list_contracts()}
         sim_sets_by_id = {s.sim_set_id: (s.name, list(s.loss_files)) for s in self.sim_store.list_sim_sets()}
-        return [
+        return self._apply_group_sizes([
             self._record_to_out(r, contracts_by_id=contracts_by_id, sim_sets_by_id=sim_sets_by_id)
             for r in recs
-        ]
+        ])
 
     def get_draft(self, draft_id: str) -> SubmissionDraftOut | None:
         with get_session() as db:
             rec = db.get(SubmissionDraftRecord, draft_id)
-            return self._record_to_out(rec) if rec else None
+            out = self._record_to_out(rec) if rec else None
+        if out is None:
+            return None
+        return self._apply_group_sizes([out])[0]
 
     def update_draft(self, draft_id: str, patch: SubmissionDraftUpdate) -> SubmissionDraftOut | None:
         with get_session() as db:
@@ -1624,6 +1916,11 @@ class SubmissionIntakeService:
 
             if "target_programme_id" in patch.model_fields_set:
                 rec.target_programme_id = patch.target_programme_id
+                if patch.target_programme_id:
+                    rec.match_status = IntakeMatchStatus.EXPLICIT.value
+                else:
+                    rec.match_status = IntakeMatchStatus.UNMATCHED.value
+                rec.match_candidates_json = "[]"
                 re_sketch = True
             if patch.sim_set_id is not None:
                 rec.sim_set_id = patch.sim_set_id
@@ -1650,7 +1947,8 @@ class SubmissionIntakeService:
             rec.updated_at = _utcnow()
             db.commit()
             db.refresh(rec)
-            return self._record_to_out(rec)
+            out = self._record_to_out(rec)
+        return self._apply_group_sizes([out])[0]
 
     def discard_draft(self, draft_id: str) -> SubmissionDraftOut | None:
         """Discard a draft without writing anything to CMS."""
@@ -1676,6 +1974,8 @@ class SubmissionIntakeService:
                 raise KeyError(f"Submission draft not found: {draft_id}")
             if rec.status != IntakeDraftStatus.PENDING_REVIEW.value:
                 raise ValueError(f"Draft '{draft_id}' is already {rec.status}.")
+            if (rec.match_status or "") == IntakeMatchStatus.AMBIGUOUS.value and not req.reviewed_match:
+                raise ValueError("Ambiguous programme match must be reviewed before confirm.")
 
             extracted = req.extracted or IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
             target_id = req.target_programme_id if "target_programme_id" in req.model_fields_set else rec.target_programme_id

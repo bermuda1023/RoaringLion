@@ -202,8 +202,9 @@ def create_intake_router(
         status: IntakeDraftStatus | None = Query(default=None),
         programme_id: str | None = Query(default=None, alias="programmeId"),
         door: IntakeDoor | None = Query(default=None),
+        group_id: str | None = Query(default=None, alias="groupId"),
     ) -> list[SubmissionDraftOut]:
-        return svc.list_drafts(status=status, programme_id=programme_id, door=door)
+        return svc.list_drafts(status=status, programme_id=programme_id, door=door, group_id=group_id)
 
     @router.get("/drafts/{draft_id}", response_model=SubmissionDraftOut)
     def get_draft(draft_id: str) -> SubmissionDraftOut:

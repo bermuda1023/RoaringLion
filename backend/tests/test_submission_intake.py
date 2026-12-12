@@ -1866,3 +1866,251 @@ def test_email_partial_failure_retry_does_not_duplicate_first_attachment(monkeyp
 
     for d in drafts:
         client.post(f"/api/intake/drafts/{d['draftId']}/discard")
+
+
+def _programme_terms(programme_id: str) -> dict:
+    contract = next(row for row in client.get("/api/contracts").json() if row["programmeId"] == programme_id)
+    return {
+        "status": contract["status"],
+        "limit": contract["limit"],
+        "attachment": contract["attachment"],
+        "depositPremium": contract["depositPremium"],
+        "simSetId": contract["simSetId"],
+        "treatyYear": contract["treatyYear"],
+    }
+
+
+def test_identical_files_do_not_merge_across_clients_or_renewal_years(tmp_path: Path, monkeypatch):
+    """Same bytes aimed at two renewal years, or repeated in one arrival, stay correctly filed."""
+    year_26 = "prog-farmers-us-26"
+    year_27 = "prog-farmers-us-27"
+    before = {pid: _programme_terms(pid) for pid in (year_26, year_27)}
+    yelt = _make_yelt_csv()
+    xlsx = _make_sample_xlsx()
+    created: list[str] = []
+
+    watch_root = tmp_path / "submissions_watch"
+    monkeypatch.setenv("ROARING_LION_SUBMISSIONS_FOLDER_ROOT", str(watch_root))
+
+    try:
+        drop_26 = client.post(
+            "/api/intake/drop-in",
+            data={"programme_id": year_26},
+            files={"file": ("same_yelt.csv", yelt, "text/csv")},
+        )
+        drop_27 = client.post(
+            "/api/intake/drop-in",
+            data={"programme_id": year_27},
+            files={"file": ("same_yelt.csv", yelt, "text/csv")},
+        )
+        assert drop_26.status_code == 200, drop_26.text
+        assert drop_27.status_code == 200, drop_27.text
+        d26 = drop_26.json()
+        d27 = drop_27.json()
+        created.extend([d26["draftId"], d27["draftId"]])
+        assert d26["draftId"] != d27["draftId"]
+        assert d26["reusedExisting"] is False
+        assert d27["reusedExisting"] is False
+        assert d26["matchStatus"] == "EXPLICIT"
+        assert d27["matchStatus"] == "EXPLICIT"
+        assert d26["targetProgrammeId"] == year_26
+        assert d27["targetProgrammeId"] == year_27
+        assert d26["groupId"] and d26["groupId"] != d27["groupId"]
+        assert d26["simSetId"] != d27["simSetId"]
+        assert d26["sourceFilename"] == "same_yelt.csv"
+        assert d27["sourceFilename"] == "same_yelt.csv"
+
+        group_rows = client.get(f"/api/intake/drafts?groupId={d26['groupId']}").json()
+        assert [row["draftId"] for row in group_rows] == [d26["draftId"]]
+        assert client.get(f"/api/intake/drafts/{d26['draftId']}").json()["targetProgrammeId"] == year_26
+        assert client.get(f"/api/intake/drafts/{d27['draftId']}").json()["groupId"] == d27["groupId"]
+
+        yelt_b64 = base64.b64encode(yelt).decode("ascii")
+        mail_26 = client.post(
+            "/api/intake/email/ingest",
+            json={
+                "messageId": "fixture-year-26-only",
+                "sender": "broker@example.com",
+                "subject": "Submission for prog-farmers-us-26",
+                "bodyText": "Expiring year only.",
+                "attachments": [{"filename": "year.csv", "contentBase64": yelt_b64, "contentType": "text/csv"}],
+            },
+        )
+        mail_27 = client.post(
+            "/api/intake/email/ingest",
+            json={
+                "messageId": "fixture-year-27-only",
+                "sender": "broker@example.com",
+                "subject": "Submission for prog-farmers-us-27",
+                "bodyText": "Renewal year only.",
+                "attachments": [{"filename": "year.csv", "contentBase64": yelt_b64, "contentType": "text/csv"}],
+            },
+        )
+        assert mail_26.status_code == 200, mail_26.text
+        assert mail_27.status_code == 200, mail_27.text
+        e26 = mail_26.json()[0]
+        e27 = mail_27.json()[0]
+        created.extend([e26["draftId"], e27["draftId"]])
+        assert e26["draftId"] != e27["draftId"]
+        assert e26["draftId"] not in {d26["draftId"], d27["draftId"]}
+        assert e26["targetProgrammeId"] == year_26
+        assert e27["targetProgrammeId"] == year_27
+        assert e26["matchStatus"] == "MATCHED"
+        assert e27["matchStatus"] == "MATCHED"
+        assert e26["groupId"] != e27["groupId"]
+        assert e26["simSetId"] not in {d26["simSetId"], d27["simSetId"], e27["simSetId"]}
+
+        reroute = client.post(
+            "/api/intake/email/ingest",
+            json={
+                "messageId": "fixture-year-26-only",
+                "sender": "broker@example.com",
+                "subject": "Please file this on prog-farmers-us-27 instead",
+                "bodyText": "Retry of the same message.",
+                "attachments": [{"filename": "year.csv", "contentBase64": yelt_b64, "contentType": "text/csv"}],
+            },
+        )
+        assert reroute.status_code == 200, reroute.text
+        assert reroute.json()[0]["draftId"] == e26["draftId"]
+        assert reroute.json()[0]["reusedExisting"] is True
+        assert reroute.json()[0]["targetProgrammeId"] == year_26
+        assert reroute.json()[0]["groupId"] == e26["groupId"]
+        assert client.get(f"/api/intake/drafts/{e26['draftId']}").json()["sourceFilename"] == "year.csv"
+
+        xlsx_b64 = base64.b64encode(xlsx).decode("ascii")
+        packed = client.post(
+            "/api/intake/email/ingest",
+            json={
+                "messageId": "fixture-same-bytes-one-message",
+                "sender": "broker@example.com",
+                "subject": "Two copies of one template",
+                "bodyText": "Same spreadsheet attached twice.",
+                "attachments": [
+                    {"filename": "copy-a.xlsx", "contentBase64": xlsx_b64, "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+                    {"filename": "copy-b.xlsx", "contentBase64": xlsx_b64, "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+                ],
+            },
+        )
+        assert packed.status_code == 200, packed.text
+        copies = packed.json()
+        assert len(copies) == 2
+        assert copies[0]["draftId"] == copies[1]["draftId"]
+        assert copies[0]["reusedExisting"] is False
+        assert copies[1]["reusedExisting"] is True
+        assert copies[0]["groupId"] == copies[1]["groupId"]
+        assert copies[0]["sourceFilename"] == "copy-a.xlsx"
+        assert copies[0]["targetProgrammeId"] is None
+        created.append(copies[0]["draftId"])
+        stored = [row for row in client.get("/api/intake/drafts").json() if row["draftId"] == copies[0]["draftId"]]
+        assert len(stored) == 1
+        assert stored[0]["sourceFilename"] == "copy-a.xlsx"
+        assert stored[0]["groupId"] == copies[0]["groupId"]
+
+        for programme_id, folder in ((year_26, "farmers-2026"), (year_27, "farmers-2027")):
+            bound = client.put(
+                f"/api/intake/programmes/{programme_id}/watched-folder",
+                json={"watchedFolder": folder},
+            )
+            assert bound.status_code == 200, bound.text
+        (watch_root / "farmers-2026" / "a.xlsx").write_bytes(xlsx)
+        (watch_root / "farmers-2026" / "b.xlsx").write_bytes(xlsx)
+        (watch_root / "farmers-2027" / "a.xlsx").write_bytes(xlsx)
+
+        scan_26 = client.post(f"/api/intake/folder/scan?programmeId={year_26}")
+        scan_27 = client.post(f"/api/intake/folder/scan?programmeId={year_27}")
+        assert scan_26.status_code == 200, scan_26.text
+        assert scan_27.status_code == 200, scan_27.text
+        folder_26 = scan_26.json()["drafts"]
+        folder_27 = scan_27.json()["drafts"]
+        assert scan_26.json()["pickedUpCount"] == 2
+        assert len(folder_26) == 2
+        assert folder_26[0]["draftId"] == folder_26[1]["draftId"]
+        assert folder_26[1]["reusedExisting"] is True
+        assert folder_26[0]["targetProgrammeId"] == year_26
+        assert folder_26[0]["matchStatus"] == "EXPLICIT"
+        assert folder_26[0]["groupId"] == folder_26[1]["groupId"]
+        assert len(folder_27) == 1
+        assert folder_27[0]["draftId"] != folder_26[0]["draftId"]
+        assert folder_27[0]["targetProgrammeId"] == year_27
+        assert folder_27[0]["groupId"] != folder_26[0]["groupId"]
+        assert folder_27[0]["reusedExisting"] is False
+        created.extend([folder_26[0]["draftId"], folder_27[0]["draftId"]])
+
+        kept_group = folder_26[0]["groupId"]
+        kept_name = client.get(f"/api/intake/drafts/{folder_26[0]['draftId']}").json()["sourceFilename"]
+        (watch_root / "farmers-2026" / "later.xlsx").write_bytes(xlsx)
+        later = client.post(f"/api/intake/folder/scan?programmeId={year_26}")
+        assert later.status_code == 200, later.text
+        assert later.json()["pickedUpCount"] == 1
+        later_draft = later.json()["drafts"][0]
+        created.append(later_draft["draftId"])
+        assert later_draft["draftId"] != folder_26[0]["draftId"]
+        assert later_draft["targetProgrammeId"] == year_26
+        assert later_draft["groupId"] != kept_group
+        assert later_draft["reusedExisting"] is False
+        original = client.get(f"/api/intake/drafts/{folder_26[0]['draftId']}").json()
+        assert original["targetProgrammeId"] == year_26
+        assert original["groupId"] == kept_group
+        assert original["sourceFilename"] == kept_name
+
+        assert {pid: _programme_terms(pid) for pid in (year_26, year_27)} == before
+    finally:
+        for programme_id in (year_26, year_27):
+            client.put(f"/api/intake/programmes/{programme_id}/watched-folder", json={"watchedFolder": None})
+        for draft_id in created:
+            client.post(f"/api/intake/drafts/{draft_id}/discard")
+
+
+def test_renewal_years_and_conflicting_ids_stay_unassigned():
+    text = (
+        "Cedent: Farmers Group\n"
+        "Programme: US Wind Occ + Agg Tower\n"
+        "Inception: 2027-01-01\n"
+        "Region: US-FL-WS\n"
+        "Layer 1: $10M xs $20M | ROL 15%\n"
+    ).encode("utf-8")
+    ambiguous = client.post(
+        "/api/intake/email/ingest",
+        json={
+            "messageId": "fixture-farmers-renewal-ambiguous",
+            "sender": "broker@example.com",
+            "subject": "Farmers Group US Wind Occ + Agg Tower renewal",
+            "bodyText": "Please review the Farmers Group renewal tower.",
+            "attachments": [{"filename": "farmers_renewal.txt", "contentBase64": base64.b64encode(text).decode("ascii"), "contentType": "text/plain"}],
+        },
+    )
+    assert ambiguous.status_code == 200, ambiguous.text
+    draft = ambiguous.json()[0]
+    assert draft["targetProgrammeId"] is None
+    assert draft["matchStatus"] == "AMBIGUOUS"
+    candidate_ids = {row["programmeId"] for row in draft["matchCandidates"]}
+    assert "prog-farmers-us-26" in candidate_ids
+    assert "prog-farmers-us-27" in candidate_ids
+
+    before = len(client.get("/api/contracts").json())
+    blocked = client.post(f"/api/intake/drafts/{draft['draftId']}/confirm", json={})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"] == "Ambiguous programme match must be reviewed before confirm."
+    assert len(client.get("/api/contracts").json()) == before
+
+    both_ids = client.post(
+        "/api/intake/email/ingest",
+        json={
+            "messageId": "fixture-both-farmers-ids",
+            "sender": "broker@example.com",
+            "subject": "Compare prog-farmers-us-26 and prog-farmers-us-27",
+            "bodyText": "Which year should this file follow?",
+            "attachments": [{"filename": "which_year.txt", "contentBase64": base64.b64encode(b"Layer 1: $10M xs $20M\n").decode("ascii"), "contentType": "text/plain"}],
+        },
+    )
+    assert both_ids.status_code == 200, both_ids.text
+    choice = both_ids.json()[0]
+    assert choice["draftId"] != draft["draftId"]
+    assert choice["targetProgrammeId"] is None
+    assert choice["matchStatus"] == "AMBIGUOUS"
+    assert choice["groupId"] != draft["groupId"]
+    named = {row["programmeId"] for row in choice["matchCandidates"]}
+    assert named == {"prog-farmers-us-26", "prog-farmers-us-27"}
+
+    client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
+    client.post(f"/api/intake/drafts/{choice['draftId']}/discard")

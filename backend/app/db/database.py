@@ -139,6 +139,24 @@ def init_engine(db_url: str | None = None):
         if "loss_files_json" not in sim_cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE sim_sets ADD COLUMN loss_files_json TEXT DEFAULT '[]'"))
+    if "submission_drafts" in insp.get_table_names():
+        draft_cols = {c["name"] for c in insp.get_columns("submission_drafts")}
+        draft_alters: list[str] = []
+        if "group_id" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN group_id VARCHAR(80)")
+        if "group_label" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN group_label VARCHAR(300) DEFAULT ''")
+        if "match_status" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN match_status VARCHAR(20) DEFAULT ''")
+        if "match_candidates_json" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN match_candidates_json TEXT DEFAULT '[]'")
+        if draft_alters:
+            with _engine.begin() as conn:
+                for stmt in draft_alters:
+                    conn.execute(text(stmt))
+        with _engine.begin() as conn:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_group_id ON submission_drafts (group_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_source_hash ON submission_drafts (source_hash)"))
     return _engine
 
 

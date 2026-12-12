@@ -281,6 +281,10 @@ class SubmissionDraftRecord(Base):
     source_file_type: Mapped[str] = mapped_column(String(20))  # YELT | ELT | PDF | EXCEL | TEXT
     source_ref: Mapped[str] = mapped_column(String(300), default="")
     source_hash: Mapped[str] = mapped_column(String(64), default="")
+    group_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    group_label: Mapped[str] = mapped_column(String(300), default="")
+    match_status: Mapped[str] = mapped_column(String(20), default="")
+    match_candidates_json: Mapped[str] = mapped_column(Text, default="[]")
     sim_set_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     overall_confidence: Mapped[float] = mapped_column(Float, default=0.5)
     extracted_json: Mapped[str] = mapped_column(Text, default="{}")
