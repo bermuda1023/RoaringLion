@@ -1,17 +1,17 @@
 /* Scoped Exposure Eclipse visual system.
- * Marine ink rail, cool light map chrome, teal for the active step.
- * Lives inside .ee-workspace so the rest of the desk keeps its own shell.
+ * Marine ink rail, cool light map chrome, navy for actions and focus.
+ * The map stage stays the flexible center. Lives inside .ee-workspace.
  */
 
 .ee-workspace {
   --ee-brand-900: #0c2340;
   --ee-brand-800: #123049;
-  --ee-brand-700: #0f766e;
-  --ee-brand-600: #0f766e;
-  --ee-brand-500: #0f766e;
-  --ee-brand-400: #14b8a6;
-  --ee-brand-100: #d7f3ee;
-  --ee-brand-50: #eef8f6;
+  --ee-brand-700: var(--wb-navy, #0c2340);
+  --ee-brand-600: var(--wb-navy-strong, #071828);
+  --ee-brand-500: var(--wb-navy, #0c2340);
+  --ee-brand-400: #14324f;
+  --ee-brand-100: #d5e0ea;
+  --ee-brand-50: #eef3f7;
 
   --ee-ink-900: #0c2340;
   --ee-ink-700: #244056;
@@ -33,7 +33,7 @@
   --ee-error-700: #991b1b;
   --ee-error-500: #dc2626;
   --ee-error-100: #fee2e2;
-  --ee-accent-500: #0f766e;
+  --ee-accent-500: var(--wb-navy, #0c2340);
 
   --ee-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --ee-shadow: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
@@ -44,7 +44,7 @@
   width: 100%;
   background: var(--ee-ink-100);
   color: var(--ee-ink-900);
-  font-family: var(--font, 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif);
+  font-family: 'IBM Plex Sans', var(--font, system-ui, -apple-system, 'Segoe UI', sans-serif);
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
@@ -73,7 +73,7 @@
   font-weight: 700;
   font-size: 14px;
   color: #ffffff;
-  background: #0f766e;
+  background: #a6843d;
   flex-shrink: 0;
 }
 .ee-rail-icon-btn {
@@ -661,7 +661,42 @@
 
 .rl-breadcrumb-ee .rl-breadcrumb-step.active {
   color: #ffffff;
-  background: #0f766e;
+  background: var(--wb-navy, #0c2340);
+}
+
+.rl-breadcrumb-ee .rl-breadcrumb-step:focus-visible {
+  outline: 2px solid var(--wb-navy, #0c2340);
+  outline-offset: 2px;
+}
+
+.ee-workspace button:focus-visible,
+.ee-workspace a:focus-visible,
+.ee-workspace [tabindex]:focus-visible,
+.ee-workspace .ee-btn:focus-visible,
+.ee-workspace .ee-chip:focus-visible {
+  outline: 2px solid var(--wb-navy, #0c2340);
+  outline-offset: 2px;
+}
+
+.ee-rail-brand button:focus-visible,
+.ee-collapsed-rail.ee-rail-navy button:focus-visible,
+.ee-impact-bar button:focus-visible {
+  outline-color: #f7fafc;
+}
+
+/* Navy strip: the action stays navy text on a light fill so it remains visible. */
+.ee-impact-bar .ee-btn.ee-btn-primary,
+.ee-impact-bar .ee-btn.ee-btn-amber {
+  background: #f7fafc;
+  border-color: #f7fafc;
+  color: var(--wb-navy, #0c2340);
+}
+
+.ee-impact-bar .ee-btn.ee-btn-primary:hover:not(:disabled),
+.ee-impact-bar .ee-btn.ee-btn-amber:hover:not(:disabled) {
+  background: #e7eef5;
+  border-color: #e7eef5;
+  color: var(--wb-navy-strong, #071828);
 }
 
 .ee-toolbar > div {

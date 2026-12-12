@@ -53,6 +53,7 @@ import {
   type DamageModel,
   type SshwsAssumptions,
 } from '../utils/hurricaneLoss';
+import '../styles/workbench-scope.css';
 import '../styles/exposure-eclipse.css';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
@@ -1859,7 +1860,7 @@ export function ExposureEclipseWorkbench({
     portPerils.length + portRegions.length + portOffices.length + (portCedent ? 1 : 0) + (portSearch.trim() ? 1 : 0);
 
   return (
-    <div className={`ee-workspace ${embedded ? 'ee-embedded' : ''}`} data-testid="exposure-eclipse-workspace">
+    <div className={`wb-scope ee-workspace ${embedded ? 'ee-embedded' : ''}`} data-testid="exposure-eclipse-workspace">
       <div className="ee-body" ref={bodyRef}>
         {/* LEFT RAIL: replaces the Kraken navigation while on Exposure, with a way back */}
         {!leftOpen ? (

@@ -11,6 +11,7 @@ import { SubmissionDropZone } from '../components/SubmissionDropZone';
 import { SubmissionReviewCard } from '../components/SubmissionReviewCard';
 import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import '../styles/workbench-scope.css';
 
 const DOOR_BADGE: Record<string, string> = {
   DROP_IN: 'Drop-in',
@@ -97,8 +98,13 @@ export function SubmissionsInbox({
   const email = statusQ.data?.email;
   const folder = statusQ.data?.folder;
 
+  const pendingLabel =
+    statusFilter === 'PENDING_REVIEW'
+      ? `${drafts.length} pending review`
+      : `${drafts.length} in this view`;
+
   return (
-    <div className="inbox-stack" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div className="wb-scope inbox-work" data-testid="submissions-inbox">
       <AiAgentBar agentRole="SUBMISSIONS_INTAKE" />
       {actionMsg && (
         <div
@@ -115,6 +121,12 @@ export function SubmissionsInbox({
           {actionMsg}
         </div>
       )}
+
+      <section className="inbox-work-lead" aria-label="Work to act on">
+        <div className="inbox-work-heading">
+          <h2>{statusFilter === 'PENDING_REVIEW' ? 'Work to act on' : 'Submission queue'}</h2>
+          <p>{pendingLabel}</p>
+        </div>
 
       {/* Selected Draft Review Panel */}
       {selectedDraft && (
@@ -136,15 +148,16 @@ export function SubmissionsInbox({
       )}
 
       {/* Draft Queue Table */}
-      <div className="card" style={{ margin: 0 }}>
+      <div className="card inbox-queue" style={{ margin: 0 }}>
         <div className="card-title" style={{ flexWrap: 'wrap', gap: 10 }}>
           <span>Submissions Draft Queue ({drafts.length})</span>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div className="tab-rail" aria-label="Draft status">
             {(['PENDING_REVIEW', 'CONFIRMED', 'DISCARDED', 'ALL'] as const).map((st) => (
               <button
                 key={st}
                 type="button"
                 className={`tab ${statusFilter === st ? 'active' : ''}`}
+                aria-pressed={statusFilter === st}
                 onClick={() => setStatusFilter(st)}
               >
                 {st === 'PENDING_REVIEW' ? 'Pending Review' : st === 'ALL' ? 'All' : st}
@@ -176,10 +189,9 @@ export function SubmissionsInbox({
                   <tr
                     key={d.draftId}
                     onClick={() => setSelectedDraftId(d.draftId)}
-                    style={{
-                      cursor: 'pointer',
-                      background: selectedDraft?.draftId === d.draftId ? 'var(--accent-bg)' : undefined,
-                    }}
+                    className={selectedDraft?.draftId === d.draftId ? 'is-selected' : undefined}
+                    aria-current={selectedDraft?.draftId === d.draftId ? 'true' : undefined}
+                    style={{ cursor: 'pointer' }}
                   >
                     <td>
                       <div style={{ fontWeight: 600 }}>{d.sourceFilename}</div>
@@ -228,8 +240,10 @@ export function SubmissionsInbox({
           </div>
         )}
       </div>
-      {/* Three Intake Doors Overview */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
+      </section>
+      <section className="inbox-intake" aria-label="Intake">
+        <h2 className="inbox-intake-heading">Intake</h2>
+      <div className="inbox-intake-grid">
         {/* Door 1: Drop-in */}
         <div className="card" style={{ margin: 0 }}>
           <div className="card-title">
@@ -309,6 +323,7 @@ export function SubmissionsInbox({
           </button>
         </div>
       </div>
+      </section>
 
     </div>
   );
