@@ -27,7 +27,7 @@ from app.services.cat_model_recipes import get_or_init_programme_recipe
 from app.services.contracts import ContractStore, contract_layers
 from app.services.lineage import LineageRegistry
 
-AiProviderType = Literal["AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "OPENAI_COMPATIBLE"]
+AiProviderType = Literal["AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE"]
 AutomationMode = Literal["COPILOT", "AUTO_PIPELINE"]
 AgentRole = Literal[
     "SUBMISSIONS_INTAKE",
@@ -44,8 +44,11 @@ DEFAULT_MODELS: dict[str, str] = {
     "OPENAI": "gpt-4o",
     "ANTHROPIC": "claude-sonnet-4-20250514",
     "GEMINI": "gemini-2.5-flash",
+    "GROK": "grok-4",
     "OPENAI_COMPATIBLE": "llama3.1:70b",
 }
+GROK_BASE_URL = "https://api.x.ai/v1"
+_KNOWN_PROVIDERS = ("AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE")
 
 
 SECTION_KEYS: tuple[str, ...] = (
@@ -143,6 +146,12 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
 
     if pref_prov == "OPENAI_COMPATIBLE" and pref_url:
         return "OPENAI_COMPATIBLE", (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]), (stored_key or "local"), pref_url
+    # Grok uses only the key saved in AI settings. No saved key means the provider
+    # is not configured, even when another provider's environment key is present.
+    if pref_prov == "GROK":
+        if stored_key:
+            return "GROK", (pref_model or DEFAULT_MODELS["GROK"]), stored_key, GROK_BASE_URL
+        return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
     if pref_prov == "OPENAI" and (stored_key or openai_key):
         return "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), (stored_key or openai_key), (pref_url or "https://api.openai.com/v1")
     if pref_prov == "ANTHROPIC" and (stored_key or anth_key):
@@ -218,7 +227,7 @@ def get_ai_settings() -> AiSettingsOut:
     stored_key = str(raw.get("api_key") or "").strip()
     eff_key = stored_key or resolved_key
     prov_val = str(raw.get("provider") or "AUTO").upper()
-    if prov_val not in ("AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "OPENAI_COMPATIBLE"):
+    if prov_val not in _KNOWN_PROVIDERS:
         prov_val = "AUTO"
     mode_val = str(raw.get("automation_mode") or "COPILOT").upper()
     return AiSettingsOut(
@@ -271,7 +280,7 @@ def complete_json_agnostic(
 
     user_str = json.dumps(user_payload, default=str)
     try:
-        if prov in ("OPENAI", "OPENAI_COMPATIBLE"):
+        if prov in ("OPENAI", "OPENAI_COMPATIBLE", "GROK"):
             url = f"{base_url.rstrip('/')}/chat/completions"
             headers = {"Content-Type": "application/json"}
             if api_key and api_key != "local":

@@ -6,6 +6,29 @@
   padding-bottom: 84px;
 }
 
+/* While the card is open, the ledger scrolls in the space above it.
+   Row actions stay in that scroll area, so the card does not cover them. */
+body[data-ask-open='true'] .app-shell {
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+body[data-ask-open='true'] .app-main {
+  height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
+  padding-bottom: calc(96px + var(--ask-card-h, 220px));
+}
+body[data-ask-open='true'] .main {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 16px;
+}
+body[data-ask-open='true'] .kraken-ledger {
+  --ledger-sticky-top: 0px;
+}
+
 .ask-widget {
   position: fixed;
   right: 20px;
@@ -14,8 +37,11 @@
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  justify-content: flex-end;
   gap: 10px;
-  max-width: calc(100vw - 32px);
+  width: min(300px, calc(100vw - 40px));
+  max-width: min(300px, calc(100vw - 40px));
+  min-width: 0;
   pointer-events: none;
 }
 .ask-widget > * { pointer-events: auto; }
@@ -37,19 +63,80 @@
 .ask-launcher:hover { background: var(--navy); }
 .ask-launcher[aria-expanded='true'] { background: var(--navy); }
 .ask-popover {
-  width: min(360px, calc(100vw - 40px));
-  max-height: min(52vh, 420px);
-  overflow: auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-height: min(320px, calc(100dvh - 200px));
+  box-sizing: border-box;
+  overflow: hidden;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border-strong);
   border-radius: 16px;
   box-shadow: 0 16px 40px rgba(10, 31, 58, 0.18);
-  padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
 }
+.ask-popover .ask-head {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 8px 10px;
+}
+.ask-popover .ask-head h2 {
+  font-size: 15px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ask-popover .ask-head button { flex-shrink: 0; }
+.ask-popover .ask-field,
+.ask-popover .ask-field textarea {
+  min-width: 0;
+  max-width: 100%;
+}
+.ask-card-scroll,
+.ask-card-answer {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.ask-card-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+}
+.ask-card-answer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.ask-card-answer h3 {
+  margin: 4px 0 0;
+  font-size: var(--fs-body);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.ask-popover .ask-muted,
+.ask-popover .ask-review,
+.ask-popover .ask-fallback,
+.ask-popover .ask-sources,
+.ask-popover .ask-source,
+.ask-popover .error-banner {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+}
+.ask-popover .ask-review { white-space: pre-wrap; }
+.ask-popover .ask-source { text-align: left; }
 .ask-head {
   display: flex;
   align-items: center;

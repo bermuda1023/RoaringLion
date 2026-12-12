@@ -3,7 +3,7 @@ import { completeSectionModes, isSectionKey, type SectionKey, type SectionMode }
 import type { AiGeneration, AiSettings, AskResponse, NoteDraft, NoteScope } from './types';
 
 function asProvider(value: unknown): AiSettings['provider'] {
-  if (value === 'OPENAI' || value === 'ANTHROPIC' || value === 'GEMINI' || value === 'OPENAI_COMPATIBLE') return value;
+  if (value === 'OPENAI' || value === 'ANTHROPIC' || value === 'GEMINI' || value === 'GROK' || value === 'OPENAI_COMPATIBLE') return value;
   return 'AUTO';
 }
 

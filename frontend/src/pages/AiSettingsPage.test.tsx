@@ -113,4 +113,38 @@ describe('AI settings page', () => {
     expect(body.sectionInstructions.EXPOSURE_TIV).toBe('Lead with the Gulf.');
     expect(body).not.toHaveProperty('sectionModes');
   });
+
+  it('selects xAI Grok, edits the model, and keeps a blank key', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings')) return json(SETTINGS);
+      return json({});
+    });
+
+    renderPage();
+    const provider = await screen.findByRole('combobox', { name: 'Provider' });
+    expect(within(provider as HTMLElement).getByRole('option', { name: 'xAI Grok' })).toBeTruthy();
+    fireEvent.change(provider, { target: { value: 'GROK' } });
+    expect(screen.getByText(/https:\/\/api\.x\.ai\/v1/)).toBeTruthy();
+    expect(screen.queryByLabelText('Endpoint base URL')).toBeNull();
+    const model = screen.getByLabelText('Model') as HTMLInputElement;
+    expect(model.value).toBe('grok-4');
+    fireEvent.change(model, { target: { value: 'grok-4-fast' } });
+    fireEvent.change(screen.getByLabelText(/API key/), { target: { value: 'xai-user-pasted-key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    await waitFor(() => expect(puts(fetchSpy).length).toBe(1));
+    const saved = puts(fetchSpy)[0] as Record<string, unknown>;
+    expect(saved.provider).toBe('GROK');
+    expect(saved.model).toBe('grok-4-fast');
+    expect(saved.apiKey).toBe('xai-user-pasted-key');
+    expect(saved).not.toHaveProperty('sectionModes');
+
+    fireEvent.change(screen.getByLabelText(/API key/), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    await waitFor(() => expect(puts(fetchSpy).length).toBe(2));
+    const kept = puts(fetchSpy)[1] as Record<string, unknown>;
+    expect(kept.provider).toBe('GROK');
+    expect(kept.model).toBe('grok-4-fast');
+    expect(kept.apiKey).toBeNull();
+  });
 });

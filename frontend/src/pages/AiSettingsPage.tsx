@@ -5,6 +5,8 @@ import { SECTIONS, instructionsAfterEdit, type SectionKey, type SectionMode } fr
 import type { AiSettings } from '../ai/types';
 import '../styles/ask-kraken.css';
 
+const OTHER_DEFAULT_MODELS = new Set(['gpt-4o', 'claude-sonnet-4-20250514', 'gemini-2.5-flash', 'llama3.1:70b']);
+
 const MODE_OPTIONS: { value: SectionMode; label: string }[] = [
   { value: 'OFF', label: 'Off' },
   { value: 'MANUAL', label: 'Manual' },
@@ -117,17 +119,34 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
             <h3>Provider</h3>
             <label className="ask-field">
               Provider
-              <select aria-label="Provider" value={provider} onChange={(event) => setProvider(event.target.value as AiSettings['provider'])}>
+              <select
+                aria-label="Provider"
+                value={provider}
+                onChange={(event) => {
+                  const next = event.target.value as AiSettings['provider'];
+                  setProvider(next);
+                  if (next === 'GROK' && (model.trim() === '' || OTHER_DEFAULT_MODELS.has(model.trim()))) setModel('grok-4');
+                }}
+              >
                 <option value="AUTO">Auto-detect</option>
                 <option value="GEMINI">Google Gemini</option>
                 <option value="ANTHROPIC">Anthropic Claude</option>
                 <option value="OPENAI">OpenAI</option>
+                <option value="GROK">xAI Grok</option>
                 <option value="OPENAI_COMPATIBLE">OpenAI-compatible (Ollama or vLLM)</option>
               </select>
             </label>
+            {provider === 'GROK' ? (
+              <p className="ask-muted">xAI Grok uses chat completions at https://api.x.ai/v1. The default model is grok-4. Paste your own API key.</p>
+            ) : null}
             <label className="ask-field">
               Model
-              <input aria-label="Model" value={model} onChange={(event) => setModel(event.target.value)} />
+              <input
+                aria-label="Model"
+                value={model}
+                placeholder={provider === 'GROK' ? 'grok-4' : ''}
+                onChange={(event) => setModel(event.target.value)}
+              />
             </label>
             {provider === 'OPENAI_COMPATIBLE' ? (
               <label className="ask-field">
