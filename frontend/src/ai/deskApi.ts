@@ -82,12 +82,24 @@ export function saveSectionInstructions(
 }
 
 export function askKraken(body: {
-  programmeId: string;
-  section: SectionKey;
-  scope: NoteScope;
+  programmeId?: string;
+  contextProgrammeId?: string | null;
+  section?: SectionKey;
+  scope?: NoteScope;
   question: string;
 }): Promise<AskResponse> {
-  return postJson<AskResponse>('/api/ai/ask', body);
+  const payload: {
+    question: string;
+    programmeId?: string;
+    contextProgrammeId?: string;
+    section?: SectionKey;
+    scope?: NoteScope;
+  } = { question: body.question };
+  if (body.programmeId) payload.programmeId = body.programmeId;
+  if (body.contextProgrammeId) payload.contextProgrammeId = body.contextProgrammeId;
+  if (body.section) payload.section = body.section;
+  if (body.scope) payload.scope = body.scope;
+  return postJson<AskResponse>('/api/ai/ask', payload);
 }
 
 export async function listGenerations(programmeId: string): Promise<AiGeneration[]> {

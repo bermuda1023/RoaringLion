@@ -684,3 +684,113 @@ def test_provider_failure_on_renewal_stores_a_fallback_draft(monkeypatch):
     assert draft["provider"] == "DATA_SYNTHESIS"
     assert draft["body"].startswith(FALLBACK_OPENING)
     assert "Mention claims only." in draft["body"]
+
+
+def test_free_question_without_provider_uses_stored_line_and_contribution(monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.services.kraken_platform_ask import _ccy, _in_portfolio, _line_size, _qty
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("location rows were read")
+
+    monkeypatch.setattr("app.exposure.overlays.industry_rows_by_state", _boom)
+    monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", _boom)
+    monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
+    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
+
+    farmers = _create(
+        "FarmersAsk",
+        status="BOUND",
+        cedentName="Farmers Group",
+        programmeName="Farmers Ask Tower",
+        treatyYear=2027,
+        limit=85,
+        signedLine=1.0,
+        writtenLine=1.0,
+        depositPremium=19.3,
+    )
+    other = _create(
+        "OtherBook",
+        status="BOUND",
+        limit=15,
+        signedLine=1.0,
+        writtenLine=1.0,
+        depositPremium=3.0,
+        treatyYear=2027,
+    )
+    _create("QuotedSide", status="QUOTED", limit=100, signedLine=1.0, depositPremium=40)
+
+    asked = client.post("/api/ai/ask", json={"question": "what is our line size for Farmers last year"})
+    assert asked.status_code == 200, asked.text
+    body = asked.json()
+    assert body["sourcedFallback"] is True
+    assert body["providerUsed"] == "DATA_SYNTHESIS"
+    assert body["programmeId"] == farmers["programmeId"]
+    assert "Data-only answer. No provider is configured" in body["answer"]
+    assert "Location rows were not read." in body["answer"]
+    missing_year = datetime.now(timezone.utc).year - 1
+    assert f"No matching programme is stored for {missing_year}." in body["answer"]
+    assert "Treaty year 2027." in body["answer"]
+    assert "USD 85m" in body["answer"]
+    book = [item for item in _STORE.list_contracts() if _in_portfolio(item) and _ccy(item.currency) == "USD"]
+    total = sum(_line_size(item)[0] or 0.0 for item in book)
+    farmers_share = round(85.0 / total * 100.0, 4)
+    other_share = round(15.0 / total * 100.0, 4)
+    assert f"Line size is {_qty(farmers_share)}% of the current bound portfolio" in body["answer"]
+    assert "QuotedSide" not in body["answer"]
+    assert body["comparison"]["comparable"] is False
+    limit_source = next(source for source in body["sources"] if source["id"] == "contract.limit")
+    assert "USD 85m" in limit_source["detail"]
+
+    contribution = client.post(
+        "/api/ai/ask",
+        json={
+            "question": "what is the contribution in the current portfolio of this deal",
+            "contextProgrammeId": other["programmeId"],
+        },
+    )
+    assert contribution.status_code == 200, contribution.text
+    contribution_body = contribution.json()["answer"]
+    assert "USD 15m" in contribution_body
+    assert f"Line size is {_qty(other_share)}% of the current bound portfolio" in contribution_body
+    assert other["programmeId"] in contribution_body
+
+    missing = client.post("/api/ai/ask", json={"question": "what is the line size for Zephyr Cedent"})
+    assert missing.status_code == 200, missing.text
+    assert "No programme matching zephyr" in missing.json()["answer"]
+    assert "USD" not in missing.json()["answer"]
+
+
+def test_free_question_uses_the_provider_when_one_is_configured(monkeypatch):
+    captured: dict = {}
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        captured["payload"] = user_payload
+        return {"headline": "Farmers line", "answer": "Signed line size is USD 85m."}, "GEMINI", "gemini-test"
+
+    monkeypatch.setattr("app.services.llm_router.resolve_active_provider", lambda raw=None: ("GEMINI", "gemini-test", "key", ""))
+    monkeypatch.setattr("app.services.llm_router.complete_json_agnostic", fake)
+    programme = _create(
+        "ProviderFarmers",
+        status="BOUND",
+        cedentName="Farmers Group",
+        programmeName="Provider Tower",
+        limit=85,
+        signedLine=1.0,
+        writtenLine=1.0,
+        depositPremium=19.3,
+    )
+    asked = client.post("/api/ai/ask", json={"question": "what is our line size for Farmers"})
+    assert asked.status_code == 200, asked.text
+    body = asked.json()
+    assert body["sourcedFallback"] is False
+    assert body["providerUsed"] == "GEMINI"
+    assert body["answer"] == "Signed line size is USD 85m."
+    assert body["headline"] == "Farmers line"
+    facts = captured["payload"]["facts"]
+    matched = next(fact for fact in facts if fact["programmeId"] == programme["programmeId"])
+    assert matched["lineSizeM"] == 85.0
+    assert "locationRows" not in captured["payload"]
+    dumped = str(captured["payload"])
+    assert "build_client_exposure_detail" not in dumped

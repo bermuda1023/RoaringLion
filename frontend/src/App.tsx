@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { API_BASE, api, fetchJson } from './api/client';
 import { fetchPreference, persistPreference } from './api/preferences';
-import { AskKrakenPanel } from './components/AskKrakenPanel';
+import { AskKrakenWidget } from './components/AskKrakenWidget';
 import type { SourceDestination } from './ai/sourceLinks';
 import { NavIcon } from './components/NavIcon';
 import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
@@ -69,6 +69,10 @@ const NAV_GROUPS: { label: string; className?: string; items: { key: TabKey; lab
     label: 'Governance',
     items: [{ key: 'benchmarks', label: 'Audit & Benchmarks', icon: 'shield' }],
   },
+  {
+    label: 'Platform',
+    items: [{ key: 'aisettings', label: 'AI settings', icon: 'sliders' }],
+  },
 ];
 
 const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
@@ -84,7 +88,10 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   simsets: { title: 'Simulation Sets', subtitle: 'Event loss tables and synthetic catalogues' },
   modelsops: { title: 'Models & Operations', subtitle: 'Model jobs, exposure sync, and fund ops' },
   benchmarks: { title: 'Audit & Benchmarks', subtitle: 'Run history, freshness, and performance' },
-  aisettings: { title: 'AI settings', subtitle: 'Provider, section modes, and Markdown instructions' },
+  aisettings: {
+    title: 'AI settings',
+    subtitle: 'Process flow for notes: sections, Off / Manual / Draft on renewal, and skill-style instructions',
+  },
 };
 
 interface NavState {
@@ -273,7 +280,6 @@ export function App() {
   }, []);
 
   const [navCollapsed, setNavCollapsedState] = useState<boolean>(false);
-  const [askOpen, setAskOpen] = useState(false);
   const [focusNoteId, setFocusNoteId] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
@@ -382,8 +388,7 @@ export function App() {
   const staleMap = Object.fromEntries((stalenessQ.data ?? []).map((s) => [s.manifestId, s]));
 
   const page = PAGE_INFO[tab];
-  const navGroup =
-    tab === 'aisettings' ? 'Ask Kraken' : NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Platform';
+  const navGroup = NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Platform';
   const apiUp = healthQ.isSuccess;
   const compute = healthQ.data?.optimizerCompute;
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
@@ -424,15 +429,11 @@ export function App() {
     : titleProgId
       ? { programmeId: titleProgId, cedentName: '', programmeName: '', renewalPeriod: '' }
       : null;
-  const askPanel = (
-    <AskKrakenPanel
-      open={askOpen}
-      onOpenChange={setAskOpen}
-      onOpenSettings={openAiSettings}
+  const askWidget = (
+    <AskKrakenWidget
       programme={askProgramme}
-      onOpenSource={(destination) => {
-        if (askProgramme) openAskSource(destination, askProgramme.programmeId);
-      }}
+      pageKey={tab}
+      onOpenSource={(destination, programmeId) => openAskSource(destination, programmeId)}
     />
   );
 
@@ -441,7 +442,7 @@ export function App() {
   if (tab === 'exposure') {
     const exposureSubView: 'deal' | 'portfolio' = subView === 'portfolio' ? 'portfolio' : 'deal';
     return (
-      <div className={`exposure-frame ${askOpen ? 'ask-open' : 'ask-closed'}`}>
+      <div className="exposure-frame">
       <ExposureEclipseWorkbench
         embedded
         programmes={programmesQ.data ?? []}
@@ -455,13 +456,13 @@ export function App() {
         }}
         onBackToMenu={() => setTab(lastMainTab)}
       />
-      {askPanel}
+      {askWidget}
       </div>
     );
   }
 
   return (
-    <div className={`app-shell ${navCollapsed ? 'nav-collapsed' : ''} ${askOpen ? 'ask-open' : 'ask-closed'}`}>
+    <div className={`app-shell ${navCollapsed ? 'nav-collapsed' : ''}`}>
       <aside
         ref={setSidebarEl}
         className="sidebar"
@@ -494,7 +495,7 @@ export function App() {
                 <button
                   key={item.key}
                   className={`nav-item ${tab === item.key ? 'active' : ''}`}
-                  onClick={() => setTab(item.key)}
+                  onClick={() => (item.key === 'aisettings' ? openAiSettings() : setTab(item.key))}
                   aria-current={tab === item.key ? 'page' : undefined}
                   title={`${item.label} — ${PAGE_INFO[item.key].subtitle}`}
                 >
@@ -796,7 +797,7 @@ export function App() {
         )}
       </main>
       </div>
-      {askPanel}
+      {askWidget}
     </div>
   );
 }

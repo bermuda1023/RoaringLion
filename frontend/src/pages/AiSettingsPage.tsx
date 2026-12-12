@@ -105,6 +105,9 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
         </button>
       </div>
       <h2>AI settings</h2>
+      <p className="ask-muted">
+        Process flow for notes on the platform. Each section can be Off, Manual, or Draft on renewal. Instructions are the skill-style text for that section.
+      </p>
       <p className="ask-muted">Provider choices stay separate from section modes. A blank API key keeps the saved key.</p>
       {settingsQ.isError ? <div className="error-banner">{String((settingsQ.error as Error).message)}</div> : null}
       {error ? <div className="error-banner">{error}</div> : null}

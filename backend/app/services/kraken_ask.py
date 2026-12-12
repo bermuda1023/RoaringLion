@@ -168,10 +168,12 @@ class AiSourceRef(CamelModel):
 
 
 class AskKrakenRequest(CamelModel):
-    programme_id: str
-    section: str
+    programme_id: str = ""
+    section: str = ""
     scope: str = "programme"
     question: str
+    # Open programme when the question says "this deal" and does not name another one.
+    context_programme_id: str | None = None
 
 
 class AskKrakenResponse(CamelModel):
@@ -915,13 +917,17 @@ def _generation_out(row: AiGenerationRecord) -> AiGenerationOut:
 
 
 def ask_kraken(store: ContractStore, req: AskKrakenRequest, lineage: Any) -> AskKrakenResponse:
-    section = _check_section(req.section)
-    scope = _check_scope(req.scope)
     question = (req.question or "").strip()
     if not question:
         raise KrakenAskError(422, "Question is required.")
     if len(question) > 2000:
         raise KrakenAskError(422, "Question is too long.")
+    if not (req.programme_id or "").strip():
+        from app.services.kraken_platform_ask import ask_platform_question
+
+        return ask_platform_question(store, req, lineage, question)
+    section = _check_section(req.section)
+    scope = _check_scope(req.scope)
     programme = _require_programme(store, req.programme_id)
     comparison = build_comparison(store, programme)
     instruction = get_ai_settings().section_instructions.get(section, "")
