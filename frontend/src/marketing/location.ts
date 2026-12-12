@@ -1,10 +1,21 @@
 /**
  * The product homepage owns only the bare front door.
- * Every other path is a desk route. Legacy hashes such as #optimizer are
- * desk bookmarks too. In-page homepage anchors are allowlisted so a refresh
- * on /#story is not rewritten into Structuring Studio.
+ * Every other path is a platform route. Legacy hashes such as #optimizer are
+ * platform bookmarks too. In-page homepage anchors are allowlisted so a refresh
+ * on /#platform is not rewritten into Structuring Studio.
  */
-const HOMEPAGE_ANCHORS = new Set(['top', 'story', 'views', 'hedge', 'desk']);
+const HOMEPAGE_ANCHORS = new Set([
+  'top',
+  'story',
+  'views',
+  'hedge',
+  'desk',
+  'platform',
+  'tour',
+  'tour-structuring',
+  'tour-portfolio',
+  'tour-optimizer',
+]);
 
 export function isMarketingLocation(loc: { pathname: string; hash: string }): boolean {
   const path = (loc.pathname || '/').replace(/\/+$/, '') || '/';

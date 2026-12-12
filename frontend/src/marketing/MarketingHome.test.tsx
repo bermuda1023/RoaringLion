@@ -34,7 +34,8 @@ describe('MarketingHome', () => {
     render(<MarketingHome />);
     expect(screen.getByRole('heading', { level: 1, name: 'See the tail before you bind.' })).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Kraken' }).getAttribute('href')).toBe('/');
-    expect(screen.getAllByRole('link', { name: 'Open the desk' }).every((link) => link.getAttribute('href') === '/structuring')).toBe(true);
+    expect(screen.getAllByRole('link', { name: 'Open platform' }).every((link) => link.getAttribute('href') === '/structuring')).toBe(true);
+    expect(document.body.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);
     for (const href of ['/exposuremap', '/optimizer', '/contracts', '/retro', '/audit']) {
       expect(document.querySelector(`a[href="${href}"]`)).not.toBeNull();
     }
@@ -63,12 +64,13 @@ describe('MarketingHome', () => {
     expect(document.body.textContent?.toLowerCase()).not.toMatch(/seamless|elevate|reimagined/);
   });
 
-  it('shows every storm chapter when motion is reduced', () => {
+  it('shows every platform decision when motion is reduced', () => {
     installMatchMedia(true);
     render(<MarketingHome />);
-    expect(screen.getByRole('heading', { name: 'Follow the storm into the book' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: 'Count value inside the footprint' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: 'Pay the window you actually sold' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: 'Buy the hedge that moves the tail' })).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 2, name: 'Structuring Studio' })).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 2, name: 'Portfolio Returns' })).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 2, name: 'Optimizer' })).toBeTruthy();
+    expect(screen.getByText(/Buy the hedge/)).toBeTruthy();
+    expect(screen.getByText(/Recommend 45 percent/)).toBeTruthy();
   });
 });

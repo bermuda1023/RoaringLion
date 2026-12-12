@@ -1,9 +1,9 @@
 .kraken-home {
-  --ink: #071418;
-  --foam: #e7f7f4;
-  --foam-soft: #d7f4ef;
-  --teal: #1eb5a6;
-  --teal-hot: #7ef0e4;
+  --ink: #e4edf3;
+  --foam: #0c2340;
+  --foam-soft: #3d5568;
+  --teal: #0c2340;
+  --teal-hot: #0c2340;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --kh-heading: clamp(2.05rem, 4vw, 3.35rem);
   --kh-body: 1.125rem;
@@ -19,7 +19,7 @@
 }
 
 html.kraken-marketing {
-  background: #071418;
+  background: #e4edf3;
   scroll-padding-top: 5rem;
 }
 
@@ -38,20 +38,20 @@ html.kraken-marketing {
 }
 
 .kraken-home h1 {
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 800;
-  font-size: clamp(3.15rem, 5.6vw, 6rem);
+  font-size: clamp(2.75rem, 4.5vw, 4.75rem);
   line-height: 1.12;
   letter-spacing: -0.04em;
   max-width: 92%;
   padding: 0.06em 0.12em 0.16em;
   overflow: visible;
   text-wrap: balance;
-  color: #f4fffd;
+  color: #0c2340;
 }
 
 .kraken-home h2 {
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 700;
   font-size: var(--kh-heading);
   line-height: 1.12;
@@ -61,7 +61,7 @@ html.kraken-marketing {
 }
 
 .kraken-home h3 {
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 700;
   font-size: var(--kh-body);
   letter-spacing: -0.03em;
@@ -96,10 +96,11 @@ html.kraken-marketing {
 }
 
 #top,
-#views,
-#hedge,
-#desk,
-.story-static {
+#platform,
+#tour,
+#tour-structuring,
+#tour-portfolio,
+#tour-optimizer {
   scroll-margin-top: 4.75rem;
 }
 
@@ -121,17 +122,17 @@ html.kraken-marketing {
 }
 
 .kraken-header.is-scrolled {
-  background: #071418;
-  border-bottom-color: rgba(126, 240, 228, 0.45);
+  background: #e4edf3;
+  border-bottom-color: #c5d4e0;
 }
 
 .wordmark {
   display: inline-flex;
   align-items: center;
   gap: 0.55rem;
-  color: #f4fffd;
+  color: #0c2340;
   text-decoration: none;
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 800;
   font-size: 1.7rem;
   letter-spacing: -0.045em;
@@ -168,7 +169,7 @@ html.kraken-marketing {
 
 .kraken-nav a[href='/structuring'] {
   color: var(--teal-hot);
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 700;
 }
 
@@ -181,13 +182,12 @@ html.kraken-marketing {
 
 .hero {
   position: relative;
-  isolation: isolate;
-  height: 100dvh;
-  min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  padding: 6.2rem 4vw 1rem;
-  overflow: hidden;
+  align-items: stretch;
+  gap: 1.6rem;
+  min-height: 100dvh;
+  padding: 6.2rem 4vw 2.5rem;
   background: var(--ink);
 }
 
@@ -201,28 +201,12 @@ html.kraken-marketing {
 }
 
 .hero-copy {
-  position: relative;
-  z-index: 2;
   display: flex;
-  flex: 0 0 auto;
   flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 1.35rem;
-  overflow: visible;
-}
-
-.hero-copy::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 40%;
-  width: min(68rem, 120%);
-  height: 130%;
-  transform: translate(-50%, -50%);
-  z-index: -1;
-  background: radial-gradient(ellipse at center, rgba(7, 20, 24, 0.82) 0%, rgba(7, 20, 24, 0.42) 48%, transparent 72%);
-  pointer-events: none;
+  align-items: flex-start;
+  text-align: left;
+  gap: 1rem;
+  max-width: 72rem;
 }
 
 .hero-copy p {
@@ -337,37 +321,37 @@ html.kraken-marketing {
   gap: 1rem;
 }
 
-.desk-intro {
+.platform-intro {
   margin-bottom: 2.4rem;
 }
 
-.desk-index {
+.platform-index {
   list-style: none;
   padding: 0;
   max-width: 72rem;
 }
 
-.desk-index a {
+.platform-index a {
   display: grid;
   grid-template-columns: minmax(11rem, 17rem) minmax(0, 1fr);
   gap: 1.25rem 2rem;
   align-items: baseline;
   padding: 1.05rem 0;
-  border-top: 1px solid rgba(215, 244, 239, 0.2);
+  border-top: 1px solid #c5d4e0;
   text-decoration: none;
   color: inherit;
 }
 
-.desk-index li:last-child a {
-  border-bottom: 1px solid rgba(215, 244, 239, 0.2);
+.platform-index li:last-child a {
+  border-bottom: 1px solid #c5d4e0;
 }
 
-.desk-index a h3 {
+.platform-index a h3 {
   transition: color 180ms var(--ease);
 }
 
-.desk-index a:hover h3 {
-  color: var(--teal-hot);
+.platform-index a:hover h3 {
+  color: #071828;
 }
 
 .kh-cta {
@@ -378,9 +362,9 @@ html.kraken-marketing {
   padding: 0 1.35rem;
   border: none;
   border-radius: 999px;
-  background: var(--teal-hot);
-  color: #04221f;
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  background: #0c2340;
+  color: #f7fafc;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 700;
   font-size: var(--kh-sm);
   letter-spacing: -0.02em;
@@ -392,7 +376,7 @@ html.kraken-marketing {
 }
 
 .kh-cta:hover {
-  background: #c8fff8;
+  background: #071828;
   transform: translateY(-1px);
 }
 
@@ -425,7 +409,7 @@ html.kraken-marketing {
   flex-direction: column;
   gap: 1.05rem;
   padding: 1.4rem 1.45rem 1.6rem;
-  background: #071418;
+  background: #f7fafc;
   color: var(--foam);
   border: 1px solid rgba(126, 240, 228, 0.38);
   border-radius: 18px;
@@ -445,7 +429,7 @@ html.kraken-marketing {
   border: none;
   color: var(--teal-hot);
   cursor: pointer;
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 700;
   font-size: var(--kh-sm);
   min-height: 2.75rem;
@@ -461,7 +445,7 @@ html.kraken-marketing {
 
 .control-label {
   margin-bottom: 0.4rem;
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 700;
   font-size: var(--kh-sm);
   letter-spacing: -0.02em;
@@ -493,8 +477,8 @@ html.kraken-marketing {
 }
 
 .seg label:has(input:checked) {
-  background: #134842;
-  color: #f4fffd;
+  background: #0c2340;
+  color: #f7fafc;
 }
 
 .seg label:focus-within {
@@ -560,7 +544,7 @@ html.kraken-marketing {
 
 .kraken-home .axis-name {
   margin-bottom: 0.55rem;
-  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-size: var(--kh-sm);
   font-weight: 700;
   letter-spacing: -0.02em;
@@ -665,7 +649,7 @@ html.kraken-marketing {
 
 .mark-exhaustion,
 .mark-return {
-  color: #f4fffd;
+  color: #0c2340;
 }
 
 .y-tick {
@@ -703,12 +687,15 @@ html.kraken-marketing {
     display: none;
   }
 
-  .split,
-  .split.flip,
-  .desk-index a,
+  .platform-index,
   .slider-row,
-  .instrument {
+  .instrument,
+  .bench {
     grid-template-columns: 1fr;
+  }
+
+  .bench-side {
+    display: none;
   }
 }
 
@@ -753,5 +740,207 @@ html.kraken-marketing {
 
   .kh-cta:hover {
     transform: none;
+  }
+}
+
+.tour {
+  width: min(90rem, 100%);
+}
+
+.tour-tabs {
+  display: flex;
+  gap: 0.4rem;
+  margin-bottom: 0.85rem;
+}
+
+.tour-tabs button,
+.bench-controls button {
+  min-height: 2.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid #c5d4e0;
+  border-radius: 10px;
+  background: #f7fafc;
+  color: #0c2340;
+  font-size: var(--kh-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 180ms var(--ease), color 180ms var(--ease), border-color 180ms var(--ease);
+}
+
+.tour-tabs button.is-selected,
+.bench-controls button[aria-pressed='true'] {
+  background: #0c2340;
+  border-color: #0c2340;
+  color: #f7fafc;
+}
+
+.tour-panel {
+  animation: tour-in 220ms var(--ease);
+}
+
+@keyframes tour-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+.tour-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2rem;
+}
+
+.bench {
+  display: grid;
+  grid-template-columns: 13.5rem minmax(0, 1fr);
+  min-height: 28rem;
+  background: #f7fafc;
+  color: #0c2340;
+  border: 1px solid #c5d4e0;
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 16px 40px rgba(12, 35, 64, 0.08);
+}
+
+.bench-side {
+  background: #0c2340;
+  color: #d5e2ec;
+  padding: 1.1rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.bench-side p {
+  font-size: var(--kh-sm);
+  line-height: 1.3;
+  color: #d5e2ec;
+}
+
+.bench-side p.is-here {
+  color: #f7fafc;
+  font-weight: 600;
+}
+
+.bench-mark {
+  width: 2rem;
+  height: 2rem;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: #0f766e;
+  color: #f7fafc;
+  font-weight: 700;
+}
+
+.bench-main {
+  padding: 1.15rem 1.25rem 1.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.bench-crumb,
+.bench-note {
+  color: #3d5568;
+  font-size: var(--kh-sm);
+}
+
+.bench-main h2 {
+  font-size: var(--kh-body);
+  font-weight: 700;
+}
+
+.decision {
+  padding: 0.75rem 0.9rem;
+  background: #e5f5f2;
+  border-radius: 10px;
+  font-size: var(--kh-body);
+}
+
+.bench-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.bench-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: var(--kh-sm);
+}
+
+.bench-table caption {
+  caption-side: bottom;
+  text-align: left;
+  padding-top: 0.55rem;
+  color: #3d5568;
+  font-size: var(--kh-sm);
+  white-space: normal;
+}
+
+.bench-table th,
+.bench-table td {
+  text-align: left;
+  padding: 0.45rem 0.4rem;
+  border-bottom: 1px solid #d5e0e8;
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: break-word;
+  transition: background-color 180ms var(--ease);
+}
+
+.bench-table td.is-quoted,
+.bench-table tr.is-pick {
+  background: #e7eef5;
+  font-weight: 600;
+}
+
+.tail-chart {
+  width: 100%;
+  height: 8.5rem;
+  display: block;
+}
+
+.tail-chart path {
+  opacity: 0.4;
+  transition: opacity 180ms var(--ease), stroke-width 180ms var(--ease);
+}
+
+.tail-chart path.is-focus {
+  opacity: 1;
+}
+
+.chart-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--kh-sm);
+  color: #3d5568;
+}
+
+.bench-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(14rem, 0.8fr);
+  gap: 1rem 1.5rem;
+  align-items: end;
+}
+
+@media (max-width: 880px) {
+  .bench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bench-side {
+    display: none;
+  }
+
+  .bench-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bench-table {
+    min-width: 0;
   }
 }

@@ -10,10 +10,12 @@ describe('isMarketingLocation', () => {
     expect(isMarketingLocation({ pathname: '/', hash: '#views' })).toBe(true);
     expect(isMarketingLocation({ pathname: '/', hash: '#hedge' })).toBe(true);
     expect(isMarketingLocation({ pathname: '/', hash: '#desk' })).toBe(true);
+    expect(isMarketingLocation({ pathname: '/', hash: '#platform' })).toBe(true);
+    expect(isMarketingLocation({ pathname: '/', hash: '#tour-structuring' })).toBe(true);
     expect(isMarketingLocation({ pathname: '/', hash: '#top' })).toBe(true);
   });
 
-  it('sends programme links, desk paths, and legacy hashes to the app', () => {
+  it('sends programme links, platform paths, and legacy hashes to the app', () => {
     const appLocations = [
       { pathname: '/structuring', hash: '' },
       { pathname: '/exposuremap', hash: '' },
