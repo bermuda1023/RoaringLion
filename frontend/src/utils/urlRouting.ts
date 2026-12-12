@@ -14,7 +14,7 @@ export type TabKey =
 
 export type DossierSubTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 export type ExposureSubView = 'deal' | 'portfolio';
-export type PortfolioSubView = 'live' | 'compare';
+export type PortfolioSubView = 'live' | 'compare' | 'variance';
 export type OptimizerSubView = 'config' | 'results' | 'portfolio' | 'method';
 
 export interface AppRoute {
@@ -113,7 +113,7 @@ const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms',
 
 const DOSSIER_SUB_TABS = new Set<string>(['profile', 'layers', 'notes', 'pricing', 'burnclaims', 'exposure', 'intake']);
 const EXPOSURE_SUB_VIEWS = new Set<string>(['deal', 'portfolio']);
-const PORTFOLIO_SUB_VIEWS = new Set<string>(['live', 'compare']);
+const PORTFOLIO_SUB_VIEWS = new Set<string>(['live', 'compare', 'variance']);
 const OPTIMIZER_SUB_VIEWS = new Set<string>(['config', 'results', 'portfolio', 'method']);
 
 export function isProgrammeScopedTab(tab: TabKey): boolean {

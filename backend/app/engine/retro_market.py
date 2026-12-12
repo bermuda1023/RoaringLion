@@ -20,7 +20,7 @@ try:
 except Exception:
     rle = None  # type: ignore[assignment]
 
-from app.engine.ilw import evaluate_ilw_trial_payouts
+from app.engine.ilw import IlwPriceRequest, evaluate_ilw_trial_payouts
 from app.engine.pricing_link import deployed_capital_m
 from app.engine.sim_generator import YeltTable
 from app.models.enums import IlwTriggerType, is_hedge_direction
@@ -909,7 +909,7 @@ _MULTI_PERIL_ILW_MENU: tuple[tuple[str, str, float, float, float], ...] = (
     ("US-TX-WS", "TX/Gulf Wind $35B Binary ILW", 35.0, 25.0, 0.18),
     ("US-CA-EQ", "CA Quake $30B Binary ILW", 30.0, 25.0, 0.14),
     ("EU-DE-WS", "EU Wind $25B Binary ILW", 25.0, 20.0, 0.12),
-    ("JP-EQ", "Japan Quake $30B Binary ILW", 30.0, 20.0, 0.13),
+    ("JP-KANTO-EQ", "Japan Quake $30B Binary ILW", 30.0, 20.0, 0.13),
 )
 
 
@@ -919,14 +919,17 @@ def build_multi_peril_ilw_items(ind_yelt: YeltTable | None) -> list[dict[str, An
         return []
     out: list[dict[str, Any]] = []
     for rp_key, label, trigger_bn, limit_m, rol in _MULTI_PERIL_ILW_MENU:
-        payout = evaluate_ilw_trial_payouts(
-            ind_yelt=ind_yelt,
+        ilw_req = IlwPriceRequest(
+            name=label,
+            industry_sim_set_id=ind_yelt.sim_set_id,
             region_perils=[rp_key],
             trigger_type=IlwTriggerType.BINARY,
             trigger_bn=trigger_bn,
             exhaustion_bn=None,
             limit_m=limit_m,
+            rol_pct=rol * 100.0,
         )
+        payout, _, _ = evaluate_ilw_trial_payouts(ind_yelt, ilw_req)
         el_1x = float(np.mean(payout))
         if el_1x <= 1e-6:
             continue
@@ -973,7 +976,7 @@ _PERIL_CARVE_BUCKETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("US-WS", "US Wind UNL Retro", ("US-FL-WS", "US-TX-WS", "US-SE-WS", "US-NE-WS", "US-GC-WS", "US-WS")),
     ("US-EQ", "US Quake UNL Retro", ("US-CA-EQ", "US-PNW-EQ", "US-NM-EQ", "US-EQ")),
     ("EU-WS", "EU Wind UNL Retro", ("EU-DE-WS", "EU-UK-WS", "EU-FR-WS", "EU-WS")),
-    ("JP-CAT", "Japan Cat UNL Retro", ("JP-EQ", "JP-TY-WS", "JP-WS")),
+    ("JP-CAT", "Japan Cat UNL Retro", ("JP-KANTO-EQ", "JP-EQ", "JP-TY-WS", "JP-WS")),
 )
 
 

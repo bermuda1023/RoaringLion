@@ -123,10 +123,7 @@ def _gather_submission_excerpts(programme_id: str) -> list[str]:
 
 
 def _call_llm_for_memo(context_blob: str) -> tuple[UwMemoSections | None, str]:
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not openai_key and not anthropic_key:
-        return None, "DATA_SYNTHESIS"
+    from app.services.llm_router import complete_json_agnostic
 
     system_prompt = (
         "You are a senior catastrophe reinsurance underwriter writing a concise, quantitative "
@@ -134,56 +131,13 @@ def _call_llm_for_memo(context_blob: str) -> tuple[UwMemoSections | None, str]:
         "executive_summary, exposure_tiv_movement, loss_experience_burn, structure_pricing_ep, "
         "key_terms_concerns, recommendation_line_sizing. Ground every figure strictly in the provided data."
     )
-    user_prompt = f"Draft the 6-section underwriting memo from this deal dossier & pricing output:\n\n{context_blob}"
-
-    try:
-        if openai_key:
-            base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-            model = os.getenv("ROARING_LION_OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-            resp = httpx.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.2,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-                timeout=35.0,
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-            return UwMemoSections(**{k: str(parsed.get(k) or "") for k in UwMemoSections.model_fields}), "OPENAI"
-
-        if anthropic_key:
-            model = os.getenv("ROARING_LION_ANTHROPIC_MODEL", "claude-3-5-haiku-latest").strip() or "claude-3-5-haiku-latest"
-            resp = httpx.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": anthropic_key,
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "max_tokens": 1800,
-                    "system": system_prompt,
-                    "messages": [{"role": "user", "content": user_prompt}],
-                },
-                timeout=35.0,
-            )
-            resp.raise_for_status()
-            text = resp.json()["content"][0]["text"]
-            start = text.find("{")
-            end = text.rfind("}")
-            parsed = json.loads(text[start : end + 1] if start >= 0 and end > start else text)
-            return UwMemoSections(**{k: str(parsed.get(k) or "") for k in UwMemoSections.model_fields}), "ANTHROPIC"
-    except Exception:
-        pass
+    parsed, prov, _ = complete_json_agnostic(
+        system_prompt=system_prompt,
+        user_payload={"dossierAndPricingContext": context_blob},
+        timeout_s=35.0,
+    )
+    if parsed and any(parsed.get(k) for k in UwMemoSections.model_fields):
+        return UwMemoSections(**{k: str(parsed.get(k) or "") for k in UwMemoSections.model_fields}), prov
     return None, "DATA_SYNTHESIS"
 
 
@@ -206,7 +160,9 @@ def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
     docs: list[str] = ctx.get("documentExcerpts") or []
 
     total_el = sum(float(l.get("expectedLoss") or 0.0) for l in layers)
-    lr_pct = (total_el / dep_m * 100.0) if dep_m > 1e-6 and total_el > 0 else None
+    total_our_prem = sum(float(l.get("ourPremium") or 0.0) for l in layers)
+    denom_prem = total_our_prem if total_our_prem > 1e-6 else (dep_m * (signed_pct / 100.0) if signed_pct > 0 else dep_m)
+    lr_pct = (total_el / denom_prem * 100.0) if denom_prem > 1e-6 and total_el > 0 else None
 
     exec_lines = [
         f"{cedent} — {prog} ({uy}, {status}) places ${limit_m:.1f}M total limit across {len(layers)} layer(s) for ${dep_m:.2f}M 100% deposit premium ({rol_pct:.2f}% avg ROL, {rarc_pct:+.1f}% RARC).",

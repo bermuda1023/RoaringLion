@@ -1021,7 +1021,7 @@ export function PortfolioOptimizer({
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['health'] });
-      qc.invalidateQueries({ queryKey: ['portfolioRollup'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
     },
   });
 
@@ -1097,7 +1097,9 @@ export function PortfolioOptimizer({
       for (const l of activePoint.layers) {
         if (l.direction !== 'ASSUMED') continue;
         if (!byProg[l.programmeId]) byProg[l.programmeId] = { wLim: 0, lim: 0, shares: [] };
-        const baseLim = l.optimalShare > 1e-6 ? l.optimalLimitM / l.optimalShare : 1.0;
+        const baseLim =
+          (l as unknown as { limit1xM?: number }).limit1xM ??
+          (l.optimalShare > 1e-6 ? l.optimalLimitM / l.optimalShare : 1.0);
         byProg[l.programmeId].wLim += l.optimalShare * baseLim;
         byProg[l.programmeId].lim += baseLim;
         byProg[l.programmeId].shares.push(l.optimalShare);
@@ -1409,8 +1411,10 @@ export function PortfolioOptimizer({
     [optimizerPayload, constraints, portfolioPolicy],
   );
   const solvedInputs = exploreMut.data?.saveInputs ?? null;
-  const savePoint = exploreMut.data?.savePoint ?? null;
   const saveDrifted = solvedInputs != null && !sameSolvedInputs(solvedInputs, liveInputs);
+  const savePoint = saveDrifted
+    ? (exploreMut.data?.savePoint ?? null)
+    : (activePoint ?? exploreMut.data?.savePoint ?? null);
   const portfolioLayers = useMemo(
     () => (portfolioPoint ? frontierResultLayers(portfolioPoint.layers) : []),
     [portfolioPoint],

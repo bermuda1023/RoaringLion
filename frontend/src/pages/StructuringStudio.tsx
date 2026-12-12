@@ -12,6 +12,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { DealAnalytics } from '../components/DealAnalytics';
 import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
@@ -333,7 +334,9 @@ export function StructuringStudio({
             </div>
             {u && a && (
               <div style={{ fontSize: 10, opacity: 0.9, marginTop: 3, fontWeight: 400 }}>
-                Unadj: {fmtMoneyM(u.el)} | Adj: {fmtMoneyM(a.el)}
+                {n.nodeType === 'INDUSTRY_INDEX_SOURCE'
+                  ? `Unadj: ${fmtMoneyB(u.el)} | Adj: ${fmtMoneyB(a.el)}`
+                  : `Unadj: ${fmtMoneyM(u.el)} | Adj: ${fmtMoneyM(a.el)}`}
               </div>
             )}
           </div>
@@ -524,6 +527,7 @@ export function StructuringStudio({
 
   return (
     <>
+      <AiAgentBar agentRole="STRUCTURING_COPILOT" programmeId={selectedProg.programmeId} />
       <div className="card">
         <div className="card-title">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1348,6 +1352,7 @@ export function StructuringStudio({
           </thead>
           <tbody>
             {sortedStatRows.map(({ u, a, deltaPct, tvar250, layerCode }) => {
+              const fmtLoss = u.nodeType === 'INDUSTRY_INDEX_SOURCE' ? fmtMoneyB : fmtMoneyM;
               return (
                 <tr key={u.nodeId} data-testid="node-stat-row" data-node-type={u.nodeType} onClick={() => setSelectedNodeId(u.nodeId)} style={{ cursor: 'pointer' }}>
                   <td style={{ fontWeight: u.nodeId === selectedNodeId ? 700 : 400 }}>
@@ -1355,14 +1360,14 @@ export function StructuringStudio({
                     {u.nodeLabel}
                   </td>
                   <td style={{ color: 'var(--text-muted)' }}>{u.nodeType}</td>
-                  <td className="num">{fmtMoneyM(u.el, 3)}</td>
-                  <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(a.el, 3)}</td>
+                  <td className="num">{fmtLoss(u.el, 3)}</td>
+                  <td className="num" style={{ fontWeight: 600 }}>{fmtLoss(a.el, 3)}</td>
                   <td className="num" style={{ color: deltaPct > 0 ? 'var(--warning)' : 'var(--text-muted)' }}>
                     {fmtPct(deltaPct, 1, { signed: true })}
                   </td>
-                  <td className="num">{fmtMoneyM(a.sd, 3)}</td>
+                  <td className="num">{fmtLoss(a.sd, 3)}</td>
                   <td className="num">{fmtMoneyM(a.expectedRip, 3)}</td>
-                  <td className="num">{fmtMoneyM(tvar250, 2)}</td>
+                  <td className="num">{fmtLoss(tvar250, 2)}</td>
                   <td className="num">{fmtRatioPct(a.elr, 1)}</td>
                 </tr>
               );

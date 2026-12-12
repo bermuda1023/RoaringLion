@@ -353,7 +353,6 @@ class ContractUpdate(CamelModel):
     portfolio_snapshot_date: str | None = None
     sim_set_id: str | None = None
     written_line: float | None = None
-    estimated_signed_line: float | None = None
     signed_line: float | None = None
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     deposit_premium: float | None = None

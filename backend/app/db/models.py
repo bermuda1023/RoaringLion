@@ -495,3 +495,48 @@ class LayerPerilElFitRecord(Base):
     hist_burn_weight: Mapped[float] = mapped_column(Float, default=0.0)
     pareto_weight: Mapped[float] = mapped_column(Float, default=0.0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class ExposureDatabaseRecord(Base):
+    """Client Exposure Database catalog entry (Moody's RMS EDM or Verisk AIR CEDE / Seed File).
+
+    Stores the internal Portfolios defined within the EDM/CEDE (Portfolio 1, 2, 3, ...) so
+    peril-specific cat model runs can target exact portfolio combinations and feed peril-accurate
+    exposures to the Exposure Map and repeatably rerun on vendor model updates.
+    """
+
+    __tablename__ = "exposure_databases"
+
+    db_name: Mapped[str] = mapped_column(String(160), primary_key=True)
+    vendor_format: Mapped[str] = mapped_column(String(32), default="RMS_EDM")  # RMS_EDM | AIR_CEDE
+    cedent_name: Mapped[str] = mapped_column(String(200), default="")
+    programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    valuation_date: Mapped[str] = mapped_column(String(32), default="2027-01-01")
+    currency: Mapped[str] = mapped_column(String(12), default="USD")
+    portfolios_json: Mapped[str] = mapped_column(Text, default="[]")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class ProgrammeModelRecipeRecord(Base):
+    """Repeatable Peril x Portfolio cat-modeling recipe & immutable bind-time snapshot per programme.
+
+    Records which EDM/CEDE portfolios (e.g. [1,2,3] -> WS, [4] -> CS, or [1] -> ALL) and exact
+    vendor model versions/settings were used, locking an immutable snapshot + breadcrumb hash on Bind.
+    """
+
+    __tablename__ = "programme_model_recipes"
+
+    programme_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    recipe_version: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(32), default="DRAFT")  # DRAFT | LOCKED_AT_BIND
+    peril_runs_json: Mapped[str] = mapped_column(Text, default="[]")
+    peril_exposure_tiv_json: Mapped[str] = mapped_column(Text, default="{}")
+    composite_sim_set_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    manifest_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    bound_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+

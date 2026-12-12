@@ -2123,6 +2123,20 @@ export function ExposureEclipseWorkbench({
                       </div>
                     </div>
                   </>
+                ) : !selectedProgId ? (
+                  <div className="ee-card" style={{ color: 'var(--ee-ink-600)', fontSize: 12 }}>
+                    <div style={{ fontWeight: 600, marginBottom: 6 }}>No deal selected</div>
+                    <div style={{ marginBottom: 8 }}>
+                      Search and pick a programme in the chooser above, or switch to the Portfolio Book map view.
+                    </div>
+                    <button
+                      type="button"
+                      className="ee-btn ee-btn-primary"
+                      onClick={() => setSubView('portfolio')}
+                    >
+                      View Full Portfolio Book →
+                    </button>
+                  </div>
                 ) : (
                   <div className="ee-card" style={{ color: 'var(--ee-ink-500)', fontSize: 12 }}>
                     Loading programme exposure…

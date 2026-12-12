@@ -60,6 +60,31 @@ from app.services.uw_memo import (
     load_uw_memo,
     save_uw_memo,
 )
+from app.services.llm_router import (
+    AiAgentRunRequest,
+    AiAgentRunResponse,
+    AiSettingsOut,
+    AiSettingsUpdateRequest,
+    get_ai_settings,
+    run_embedded_ai_agent,
+    save_ai_settings,
+)
+from app.services.cat_model_recipes import (
+    BookRevaluationRequest,
+    BookRevaluationResponse,
+    ExecuteRecipeRequest,
+    ExposureDatabaseOut,
+    ExposureDatabaseUpsertRequest,
+    ProgrammeModelRecipeOut,
+    ProgrammeModelRecipeSaveRequest,
+    ensure_exposure_databases_seeded,
+    execute_programme_recipe,
+    get_or_init_programme_recipe,
+    lock_programme_recipe_at_bind,
+    run_book_model_revaluation,
+    save_programme_recipe,
+    upsert_exposure_database,
+)
 from app.engine.sim_generator import REGION_PERILS
 from app.services.as_if_burn import load_as_if_burn_events, save_as_if_burn_events
 from app.services.pcs_catalog import (
@@ -145,6 +170,8 @@ from app.services.business_planning import (
     BusinessPlanSpec,
     BusinessPlanStore,
     BusinessPlanSummary,
+    BusinessPlanVarianceResponse,
+    evaluate_current_vs_planned_variance,
     BusinessPlanWrite,
     build_business_plan_portfolios,
     evaluate_business_plan,
@@ -1739,9 +1766,11 @@ def create_extended_router(
         prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
         burn_events = [e.model_dump(by_alias=True) for e in load_as_if_burn_events(programme_id)]
 
-        # Gather pricing & EP summary from DAG evaluation
+        # Gather pricing & EP summary from DAG evaluation (enriching layer EL & Loss Ratios)
         ep_summary: dict[str, float] = {}
         try:
+            from app.services.contracts import enrich_layers_with_loss_ratio
+
             prog = contract_to_programme_deal(c)
             yelt = sim_store.get_yelt(prog.sim_set_id)
             links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
@@ -1759,11 +1788,15 @@ def create_extended_router(
                 return_vectors=False,
             )
             adj_nodes = dag_eval.views.get(ViewOfRisk.ADJUSTED) or []
+            layers = enrich_layers_with_loss_ratio(layers, adj_nodes, c.programme_id)
+            layer_node_ids = {l.node_id for l in layers}
             for n in adj_nodes:
+                if n.node_id not in layer_node_ids:
+                    continue
                 for ep in (n.ep_points or []):
                     if ep.return_period in (10, 50, 100, 250):
                         key = str(int(ep.return_period))
-                        ep_summary[key] = round(ep_summary.get(key, 0.0) + float(ep.tvar or ep.aep or 0.0), 3)
+                        ep_summary[key] = round(ep_summary.get(key, 0.0) + float(ep.tvar or ep.var or 0.0), 3)
         except Exception:
             pass
 
@@ -1776,7 +1809,7 @@ def create_extended_router(
             "limitM": c.limit,
             "depositPremiumM": c.deposit_premium,
             "rolPct": round((c.rol or 0.0) * 100.0, 2),
-            "rarcPct": c.profile.rarc_pct if hasattr(c, "profile") else 0.0,
+            "rarcPct": float(getattr(c.profile, "rarc_total_pct", 0.0) or 0.0) if hasattr(c, "profile") else 0.0,
             "writtenLinePct": round((c.written_line or 0.0) * 100.0, 2),
             "estimatedSignedLinePct": round(c.estimated_signed_line * 100.0, 2) if c.estimated_signed_line is not None else None,
             "signedLinePct": round((c.signed_line or 0.0) * 100.0, 2),
@@ -2037,5 +2070,108 @@ def create_extended_router(
         if on_contracts_changed is not None:
             on_contracts_changed()
         return {"programmeId": programme_id, "simSetId": base_sim_id}
+
+    # ── EDM / CEDE Multi-Portfolio x Peril Cat-Modeling Recipes & Book-Wide Model Revaluation ──
+    @router.get("/api/cat-models/exposure-dbs", response_model=list[ExposureDatabaseOut])
+    def get_cat_exposure_databases() -> list[ExposureDatabaseOut]:
+        return ensure_exposure_databases_seeded(contract_store.list_contracts())
+
+    @router.post("/api/cat-models/exposure-dbs", response_model=ExposureDatabaseOut)
+    def post_cat_exposure_database(req: ExposureDatabaseUpsertRequest) -> ExposureDatabaseOut:
+        return upsert_exposure_database(req)
+
+    @router.get("/api/programmes/{programme_id}/model-recipe", response_model=ProgrammeModelRecipeOut)
+    def get_programme_model_recipe(programme_id: str) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return get_or_init_programme_recipe(c, contract_store.list_contracts(), lineage=lineage)
+
+    @router.put("/api/programmes/{programme_id}/model-recipe", response_model=ProgrammeModelRecipeOut)
+    def put_programme_model_recipe(programme_id: str, req: ProgrammeModelRecipeSaveRequest) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return save_programme_recipe(c, req, contract_store.list_contracts())
+
+    @router.post("/api/programmes/{programme_id}/model-recipe/execute", response_model=ProgrammeModelRecipeOut)
+    def post_execute_programme_model_recipe(
+        programme_id: str,
+        req: ExecuteRecipeRequest | None = None,
+    ) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return execute_programme_recipe(
+            c,
+            req or ExecuteRecipeRequest(),
+            contract_store=contract_store,
+            sim_store=sim_store,
+            lineage=lineage,
+            base_sim_id=base_sim_id,
+            on_contracts_changed=on_contracts_changed,
+        )
+
+    @router.post("/api/programmes/{programme_id}/model-recipe/lock", response_model=ProgrammeModelRecipeOut)
+    def post_lock_programme_model_recipe(programme_id: str) -> ProgrammeModelRecipeOut:
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        return lock_programme_recipe_at_bind(c, contract_store.list_contracts(), lineage)
+
+    @router.post("/api/cat-models/book-revaluation", response_model=BookRevaluationResponse)
+    def post_book_model_revaluation(req: BookRevaluationRequest) -> BookRevaluationResponse:
+        return run_book_model_revaluation(
+            req,
+            contract_store=contract_store,
+            sim_store=sim_store,
+            lineage=lineage,
+            base_sim_id=base_sim_id,
+            ind_sim_id=ind_sim_id,
+        )
+
+    @router.get("/api/business-plans-variance", response_model=BusinessPlanVarianceResponse)
+    def get_business_plan_live_variance(
+        plan_id: str | None = Query(default=None, alias="planId"),
+        total_capital_m: float = Query(default=450.0, alias="totalCapital", gt=0),
+        view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
+    ) -> BusinessPlanVarianceResponse:
+        base_yelt = sim_store.get_yelt(base_sim_id)
+        ind_yelt = sim_store.get_yelt(ind_sim_id)
+        custom_yelts: dict[str, Any] = {}
+        for c in contract_store.list_contracts():
+            if c.sim_set_id and c.sim_set_id != base_sim_id and c.sim_set_id not in custom_yelts:
+                try:
+                    custom_yelts[c.sim_set_id] = sim_store.get_yelt(c.sim_set_id)
+                except KeyError:
+                    pass
+        return evaluate_current_vs_planned_variance(
+            plan_store=plan_store,
+            contract_store=contract_store,
+            yelt=base_yelt,
+            industry_yelt=ind_yelt,
+            plan_id=plan_id,
+            total_capital_m=total_capital_m,
+            view=view,
+            yelt_by_sim_id=custom_yelts or None,
+        )
+
+    # ── LLM-Agnostic Provider Settings & Embedded Workflow AI Agents ──
+    @router.get("/api/ai/settings", response_model=AiSettingsOut)
+    def get_desk_ai_settings() -> AiSettingsOut:
+        return get_ai_settings()
+
+    @router.put("/api/ai/settings", response_model=AiSettingsOut)
+    def put_desk_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
+        return save_ai_settings(req)
+
+    @router.post("/api/ai/agent-run", response_model=AiAgentRunResponse)
+    def post_run_ai_agent(req: AiAgentRunRequest) -> AiAgentRunResponse:
+        return run_embedded_ai_agent(
+            req,
+            contract_store=contract_store,
+            plan_store=plan_store,
+            lineage=lineage,
+        )
 
     return router

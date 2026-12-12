@@ -34,7 +34,8 @@ export function SubmissionReviewCard({
   const [confirmMode, setConfirmMode] = useState<'CREATE_NEW' | 'ATTACH_EXISTING'>(
     draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW',
   );
-  const [busy, setBusy] = useState<'confirm' | 'discard' | null>(null);
+  const [busy, setBusy] = useState<'confirm' | 'discard' | 'save' | null>(null);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const [lossSort, setLossSort] = useState<TableSort | null>(null);
@@ -81,6 +82,7 @@ export function SubmissionReviewCard({
     setExtracted(draft.extracted);
     setConfirmMode(draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW');
     setError(null);
+    setSavedMsg(null);
   }, [draft.draftId]);
 
   const tone = confidenceTone(draft.overallConfidence);
@@ -110,6 +112,20 @@ export function SubmissionReviewCard({
       onConfirmed(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to confirm submission draft.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSaveEdits = async () => {
+    setBusy('save');
+    setError(null);
+    setSavedMsg(null);
+    try {
+      await intakeApi.updateDraft(draft.draftId, extracted);
+      setSavedMsg('Draft edits saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save submission draft edits.');
     } finally {
       setBusy(null);
     }
@@ -152,7 +168,18 @@ export function SubmissionReviewCard({
           <span className="pill">{draft.status}</span>
         </div>
         {isPending && (
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {savedMsg && <span style={{ fontSize: 11, color: 'var(--teal)' }}>{savedMsg}</span>}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-testid="save-draft-btn"
+              disabled={busy !== null}
+              onClick={() => void handleSaveEdits()}
+              title="Persist your draft field and layer edits to the database before switching drafts or confirming."
+            >
+              {busy === 'save' ? 'Saving…' : 'Save Draft'}
+            </button>
             <button
               type="button"
               className="btn secondary"

@@ -255,9 +255,35 @@ export function App() {
       return next;
     });
   };
-  const [portfolioView, setPortfolioView] = useState<ViewOfRisk>('ADJUSTED');
-  const [totalCapital, setTotalCapital] = useState<number>(450);
+  const [portfolioView, setPortfolioViewState] = useState<ViewOfRisk>('ADJUSTED');
+  const [totalCapital, setTotalCapitalState] = useState<number>(450);
   const [optimizerPlanId, setOptimizerPlanId] = useState<string | null>(null);
+  const [comparePlanId, setComparePlanId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchPreference<{ totalCapital?: number; portfolioView?: ViewOfRisk }>('desk-context').then((saved) => {
+      if (!active || !saved) return;
+      if (typeof saved.totalCapital === 'number' && Number.isFinite(saved.totalCapital) && saved.totalCapital > 0) {
+        setTotalCapitalState(saved.totalCapital);
+      }
+      if (saved.portfolioView === 'ADJUSTED' || saved.portfolioView === 'UNADJUSTED') {
+        setPortfolioViewState(saved.portfolioView);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const setPortfolioView = (next: ViewOfRisk) => {
+    setPortfolioViewState(next);
+    void persistPreference('desk-context', { totalCapital, portfolioView: next });
+  };
+  const setTotalCapital = (next: number) => {
+    setTotalCapitalState(next);
+    void persistPreference('desk-context', { totalCapital: next, portfolioView });
+  };
 
   const qc = useQueryClient();
   const programmesQ = useQuery({ queryKey: ['programmes'], queryFn: api.listProgrammes });
@@ -536,8 +562,9 @@ export function App() {
               setOptimizerPlanId(planId);
               commitNav({ tab: 'optimizer', subView: null });
             }}
-            onOpenInCompare={() => {
-              commitNav({ tab: 'portfolio', subView: 'compare' });
+            onOpenInCompare={(planId) => {
+              setComparePlanId(planId);
+              commitNav({ tab: 'portfolio', subView: 'variance' });
             }}
           />
         )}
@@ -598,6 +625,7 @@ export function App() {
             subTab={((subView as PortfolioSubTab | null) ?? 'live')}
             onChangeSubTab={(next) => commitNav({ subView: next === 'live' ? null : next })}
             refreshKey={selectedProg?.upliftSet.version}
+            initialComparePlanId={comparePlanId}
           />
         )}
 

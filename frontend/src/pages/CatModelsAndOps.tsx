@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
+import { CatModelRecipeWorkbench } from '../components/CatModelRecipeCard';
 import { SortableTh } from '../components/SortableTh';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
@@ -40,6 +42,7 @@ export function CatModelsAndOps({
 } = {}) {
   const qc = useQueryClient();
   const [vendor, setVendor] = useState('RMS');
+  const [synthRp, setSynthRp] = useState('US-CA-WF');
   const [slipText, setSlipText] = useState('');
   const [jobSort, setJobSort] = useState<TableSort | null>(null);
   const [eeSort, setEeSort] = useState<TableSort | null>(null);
@@ -120,8 +123,8 @@ export function CatModelsAndOps({
   const synthMut = useMutation({
     mutationFn: () =>
       postJson<any>('/api/synthetic/generate', {
-        name: 'AUS_WF Synthetic Freq-Sev',
-        regionPerilKey: 'US-CA-EQ',
+        name: `${synthRp} Synthetic Freq-Sev`,
+        regionPerilKey: synthRp,
         numTrials: 20000,
         meanFrequency: 2.0,
         severityDist: 'LOGNORMAL',
@@ -137,6 +140,13 @@ export function CatModelsAndOps({
 
   return (
     <>
+      <AiAgentBar agentRole="CAT_MODEL_QC" programmeId={selectedProgId || null} />
+      <CatModelRecipeWorkbench
+        programmes={programmes}
+        selectedProgId={selectedProgId}
+        onSelectProgramme={onSelectProgramme}
+      />
+
       <div className="grid-2">
         <div className="card">
           <div className="card-title">
@@ -168,6 +178,16 @@ export function CatModelsAndOps({
               <button className="btn" onClick={() => runModelMut.mutate()} disabled={!selectedProgId}>
                 Trigger API Run
               </button>
+              <select
+                aria-label="Synthetic generator region-peril"
+                value={synthRp}
+                onChange={(e) => setSynthRp(e.target.value)}
+                style={{ width: 112 }}
+              >
+                {['US-CA-WF', 'US-FL-WS', 'US-MW-CS', 'US-CA-EQ', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
+                  <option key={rp} value={rp}>{rp}</option>
+                ))}
+              </select>
               <button className="btn btn-ghost" onClick={() => synthMut.mutate()}>
                 + Synthetic Freq-Sev
               </button>

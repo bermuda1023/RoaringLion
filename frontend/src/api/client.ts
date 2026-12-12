@@ -271,6 +271,13 @@ export function postJson<T>(url: string, body?: unknown): Promise<T> {
   });
 }
 
+export function putJson<T>(url: string, body?: unknown): Promise<T> {
+  return fetchJson<T>(url, {
+    method: 'PUT',
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+}
+
 export const api = {
   listProgrammes: () => fetchJson<ProgrammeDeal[]>('/api/programmes'),
   listContracts: (params?: { status?: string; search?: string }) => {

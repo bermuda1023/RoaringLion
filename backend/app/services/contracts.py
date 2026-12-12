@@ -2294,33 +2294,110 @@ class ContractStore:
             lineage.add_link(prog_id, graph.graph_id, LinkType.USES_STRUCTURE)
         return full
 
-    def delete_contract(self, programme_id: str) -> list[str] | None:
-        """Delete a non-bound programme while permanently retiring its issued identifiers."""
+    def delete_contract(
+        self,
+        programme_id: str,
+        *,
+        purge_completely: bool = False,
+        force_bound: bool = False,
+    ) -> list[str] | None:
+        """Delete a programme, cascading child records and either retiring or completely purging its identifiers."""
+        from app.db.models import (
+            AsIfBurnEventRecord,
+            CatModelRunRecord,
+            ClaimRecord,
+            ClaimVersionRecord,
+            ContractNoteRecord,
+            DeskPreferenceRecord,
+            ExposureSyncEventRecord,
+            IssuedProgrammeIdRecord,
+            LayerElBlendRecord,
+            LayerPerilElFitRecord,
+            ProgrammeModelRecipeRecord,
+            UwMemoRecord,
+            WatchedIngestionRecord,
+        )
+
         with get_session() as db:
             rec = db.get(ContractRecord, programme_id)
             if not rec:
                 return None
-            if rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value):
+            if rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value) and not force_bound:
                 raise ValueError(f"Cannot delete bound live-book programme '{programme_id}'")
             now = datetime.now(timezone.utc)
-            retired: list[str] = [rec.programme_id]
-            _register_issued_identifier(
-                db,
-                id_kind="PROGRAMME_ID",
-                identifier=rec.programme_id,
-                programme_id=rec.programme_id,
-                retired_at=now,
-                allow_existing_owner=True,
-            )
             ucode = _extract_unique_code(rec.profile_json)
-            if ucode:
-                _retire_unique_code_if_unowned_or_owned(
+            retired: list[str] = []
+            if purge_completely:
+                db.query(IssuedProgrammeIdRecord).filter(
+                    IssuedProgrammeIdRecord.programme_id == programme_id
+                ).delete(synchronize_session=False)
+                if ucode:
+                    db.query(IssuedProgrammeIdRecord).filter(
+                        IssuedProgrammeIdRecord.identifier == ucode
+                    ).delete(synchronize_session=False)
+            else:
+                retired.append(rec.programme_id)
+                _register_issued_identifier(
                     db,
-                    unique_code=ucode,
+                    id_kind="PROGRAMME_ID",
+                    identifier=rec.programme_id,
                     programme_id=rec.programme_id,
                     retired_at=now,
+                    allow_existing_owner=True,
                 )
-                retired.append(ucode)
+                if ucode:
+                    _retire_unique_code_if_unowned_or_owned(
+                        db,
+                        unique_code=ucode,
+                        programme_id=rec.programme_id,
+                        retired_at=now,
+                    )
+                    retired.append(ucode)
+
+            # Cascade child tables referencing programme_id
+            claim_ids = [
+                cid for (cid,) in db.query(ClaimRecord.claim_id).filter(ClaimRecord.programme_id == programme_id).all()
+            ]
+            if claim_ids:
+                db.query(ClaimVersionRecord).filter(ClaimVersionRecord.claim_id.in_(claim_ids)).delete(
+                    synchronize_session=False
+                )
+                db.query(ClaimRecord).filter(ClaimRecord.programme_id == programme_id).delete(synchronize_session=False)
+            for child_cls in (
+                ContractNoteRecord,
+                AsIfBurnEventRecord,
+                WatchedIngestionRecord,
+                CatModelRunRecord,
+                ExposureSyncEventRecord,
+                UwMemoRecord,
+                LayerElBlendRecord,
+                LayerPerilElFitRecord,
+                ProgrammeModelRecipeRecord,
+            ):
+                db.query(child_cls).filter(child_cls.programme_id == programme_id).delete(synchronize_session=False)
+            db.query(DeskPreferenceRecord).filter(
+                DeskPreferenceRecord.pref_key.like(f"%::{programme_id}")
+            ).delete(synchronize_session=False)
+
+            # Unlink prior_contract_id & cross-programme PRICING_OUTPUT references on sibling deals
+            for other in db.query(ContractRecord).filter(ContractRecord.programme_id != programme_id).all():
+                if other.prior_contract_id == programme_id:
+                    other.prior_contract_id = None
+                if programme_id in (other.graph_json or ""):
+                    try:
+                        g_raw = json.loads(other.graph_json)
+                        changed_g = False
+                        for node in g_raw.get("nodes") or []:
+                            params = node.get("params") or {}
+                            if params.get("contractId") == programme_id:
+                                params["contractId"] = ""
+                                params["layerId"] = ""
+                                changed_g = True
+                        if changed_g:
+                            other.graph_json = json.dumps(g_raw)
+                    except Exception:
+                        pass
+
             db.delete(rec)
             db.commit()
             return retired

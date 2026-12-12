@@ -288,20 +288,41 @@ def update_contract(programme_id: str, patch: ContractUpdate) -> ContractFull:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not full:
         raise HTTPException(status_code=404, detail="Contract not found")
+    # Automatically freeze an immutable EDM/CEDE Peril x Portfolio modeling snapshot when a deal binds
+    if patch.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS) and not is_hedge_direction(full.direction):
+        try:
+            from app.services.cat_model_recipes import lock_programme_recipe_at_bind
+
+            lock_programme_recipe_at_bind(full, CONTRACT_STORE.list_contracts(), LINEAGE)
+        except Exception:
+            pass
     _sync_memory_aliases()
     return full
 
 
 @app.delete("/api/contracts/{programme_id}")
-def delete_contract(programme_id: str) -> dict:
+def delete_contract(
+    programme_id: str,
+    purge_completely: bool = Query(default=False, alias="purgeCompletely"),
+    force_bound: bool = Query(default=False, alias="forceBound"),
+) -> dict:
     try:
-        retired = CONTRACT_STORE.delete_contract(programme_id)
+        retired = CONTRACT_STORE.delete_contract(
+            programme_id,
+            purge_completely=purge_completely,
+            force_bound=force_bound,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if retired is None:
         raise HTTPException(status_code=404, detail="Contract not found")
     _sync_memory_aliases()
-    return {"deleted": True, "programmeId": programme_id, "retiredIdentifiers": retired}
+    return {
+        "deleted": True,
+        "programmeId": programme_id,
+        "purgedCompletely": purge_completely,
+        "retiredIdentifiers": retired,
+    }
 
 
 def _layers_with_loss_ratio(c: ContractFull, *, include_all_links: bool = False) -> list[ContractLayer]:

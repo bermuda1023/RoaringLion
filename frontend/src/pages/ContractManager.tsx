@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { CedentSuggestInput } from '../components/CedentSuggestInput';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
 import { UwMemoPanel } from '../components/UwMemoPanel';
@@ -293,6 +294,13 @@ export function ContractManager({
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');
+  const [draftStatus, setDraftStatus] = useState<string>('QUOTED');
+  const [draftSimSetId, setDraftSimSetId] = useState<string>('');
+  const [draftBroker, setDraftBroker] = useState<string>('');
+  const [draftUnderwriter, setDraftUnderwriter] = useState<string>('');
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; code: string; name: string; status: string } | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState<string>('');
+  const [deletePurgeCompletely, setDeletePurgeCompletely] = useState<boolean>(true);
   const [draftInceptionDate, setDraftInceptionDate] = useState<string>('');
   const [draftExpiryDate, setDraftExpiryDate] = useState<string>('');
   const [draftSnapshotDate, setDraftSnapshotDate] = useState<string>('');
@@ -323,6 +331,12 @@ export function ContractManager({
     queryKey: ['contracts'],
     queryFn: () => api.listContracts(),
     refetchOnMount: 'always',
+  });
+
+  const simSetsQ = useQuery({
+    queryKey: ['simSets'],
+    queryFn: () => api.listSimSets(),
+    staleTime: 30_000,
   });
 
   // If the header's programme count updated (e.g. after a backend redeploy or restart),
@@ -399,6 +413,10 @@ export function ContractManager({
         rawDir === 'INTERNAL_CEDED' || rawDir === 'EXTERNAL_RETRO' ? rawDir : 'ASSUMED',
       );
       setDraftStructure(String(dossierQ.data.contract.structure || 'OCC_XL'));
+      setDraftStatus(String(dossierQ.data.contract.status || 'QUOTED'));
+      setDraftSimSetId(String(dossierQ.data.contract.simSetId || ''));
+      setDraftBroker(String(dossierQ.data.contract.broker || ''));
+      setDraftUnderwriter(String(dossierQ.data.contract.underwriter || ''));
       setDraftInceptionDate(String(dossierQ.data.contract.inceptionDate || `${dossierQ.data.contract.treatyYear || 2027}-01-01`));
       setDraftExpiryDate(String(dossierQ.data.contract.expiryDate || `${dossierQ.data.contract.treatyYear || 2027}-12-31`));
       setDraftSnapshotDate(String(dossierQ.data.contract.portfolioSnapshotDate || dossierQ.data.contract.inceptionDate || '2027-01-01'));
@@ -589,6 +607,10 @@ export function ContractManager({
         direction: draftDirection,
         isHedge,
         structure: draftStructure,
+        status: draftStatus,
+        simSetId: draftSimSetId || undefined,
+        broker: draftBroker || undefined,
+        underwriter: draftUnderwriter || undefined,
         instrument: isIlw ? 'INDUSTRY_INDEX' : 'UNL',
         inceptionDate: draftInceptionDate || null,
         expiryDate: draftExpiryDate || null,
@@ -649,6 +671,27 @@ export function ContractManager({
       setSavedMsg('Year-over-year renewal link updated.');
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
+    },
+  });
+
+  const deleteProgrammeMut = useMutation({
+    mutationFn: ({ id, purgeCompletely, forceBound }: { id: string; purgeCompletely: boolean; forceBound: boolean }) =>
+      fetchJson<{ deleted: boolean; programmeId: string }>(
+        `/api/contracts/${encodeURIComponent(id)}?purgeCompletely=${purgeCompletely}&forceBound=${forceBound}`,
+        { method: 'DELETE' },
+      ),
+    onSuccess: (_res, vars) => {
+      setDeleteTarget(null);
+      setDeleteConfirmText('');
+      if (activeId === vars.id) {
+        setActiveId(null);
+      }
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
+      qc.invalidateQueries({ queryKey: ['optimizerCandidates'] });
+      qc.invalidateQueries({ queryKey: ['eeProgs'] });
+      qc.invalidateQueries({ queryKey: ['health'] });
     },
   });
 
@@ -1257,18 +1300,130 @@ export function ContractManager({
               >
                 Submissions Intake
               </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                data-testid="delete-programme-open-btn"
+                style={{ fontSize: 11, padding: '3px 9px', color: 'var(--negative)' }}
+                title="Delete this programme (cascades notes, claims, memos & fits; option to completely free unique code)"
+                onClick={() => {
+                  setDeleteConfirmText('');
+                  setDeletePurgeCompletely(true);
+                  setDeleteTarget({
+                    id: d.contract.programmeId,
+                    code: draftProfile.uniqueCode || d.contract.programmeId,
+                    name: `${d.contract.cedentName} — ${d.contract.programmeName}`,
+                    status: String(d.contract.status),
+                  });
+                }}
+              >
+                Delete Programme…
+              </button>
             </div>
           </div>
 
+          {deleteTarget && deleteTarget.id === d.contract.programmeId && (() => {
+            const isBound = deleteTarget.status === 'BOUND' || deleteTarget.status === 'BOUND_FOR_OPS';
+            const confirmedOk =
+              !isBound ||
+              deleteConfirmText.trim() === deleteTarget.id ||
+              deleteConfirmText.trim() === deleteTarget.code;
+            return (
+              <div
+                role="dialog"
+                aria-label="Delete Programme Confirmation"
+                data-testid="delete-programme-modal"
+                style={{
+                  padding: 12,
+                  marginBottom: 12,
+                  borderRadius: 8,
+                  background: 'var(--negative-bg)',
+                  border: '1px solid var(--negative)',
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--negative)', marginBottom: 4 }}>
+                  Delete Programme: {deleteTarget.name} ({deleteTarget.code})
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text)', marginBottom: 8 }}>
+                  Cascades and removes all associated layers, underwriting notes, AI memos, claims advices, Pareto/burn fits, and cross-programme pricing links.
+                </div>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, marginBottom: 8, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={deletePurgeCompletely}
+                    onChange={(e) => setDeletePurgeCompletely(e.target.checked)}
+                  />
+                  <span>
+                    <strong>Complete Purge</strong> (free unique code <code>{deleteTarget.code}</code> so it can be reused; uncheck to permanently retire the code)
+                  </span>
+                </label>
+                {isBound && (
+                  <div style={{ marginBottom: 8 }}>
+                    <div style={{ fontSize: 11, color: 'var(--negative)', marginBottom: 4 }}>
+                      This deal is currently <strong>{deleteTarget.status}</strong>. Type <code>{deleteTarget.code}</code> or <code>{deleteTarget.id}</code> to confirm live-book removal:
+                    </div>
+                    <input
+                      aria-label="Confirm bound programme code"
+                      value={deleteConfirmText}
+                      onChange={(e) => setDeleteConfirmText(e.target.value)}
+                      placeholder={deleteTarget.code}
+                      className="mono"
+                      style={{ width: 240 }}
+                    />
+                  </div>
+                )}
+                {deleteProgrammeMut.isError && (
+                  <div className="error-banner" style={{ marginBottom: 8 }}>
+                    {String((deleteProgrammeMut.error as Error).message)}
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="confirm-delete-programme-btn"
+                    style={{ background: 'var(--negative)', borderColor: 'var(--negative)', color: '#fff' }}
+                    disabled={!confirmedOk || deleteProgrammeMut.isPending}
+                    onClick={() =>
+                      deleteProgrammeMut.mutate({
+                        id: deleteTarget.id,
+                        purgeCompletely: deletePurgeCompletely,
+                        forceBound: isBound,
+                      })
+                    }
+                  >
+                    {deleteProgrammeMut.isPending ? 'Deleting…' : 'Permanently Delete Programme'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setDeleteTarget(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Embedded Deal Sign-Off AI Analyst */}
+          <AiAgentBar agentRole="DEAL_DOSSIER_ANALYST" programmeId={d.contract.programmeId} />
+
           {/* Executive Programme KPI Ribbon */}
           <div className="grid-kpi">
-            <div className="kpi">
+            <div className="kpi" title="100% treaty limit across active layers, with our signed-share exposure shown underneath.">
               <div className="kpi-label">Exposure / Limit</div>
               <div className="kpi-val">{fmtMoneyM(d.contract.limit, 1)}</div>
+              <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                Our Share: {fmtMoneyM(d.contract.limit * (d.contract.signedLine || d.contract.writtenLine || 0), 2)}
+              </div>
             </div>
-            <div className="kpi">
+            <div className="kpi" title="100% treaty deposit premium, with our signed-share GWP shown underneath.">
               <div className="kpi-label">GWP / Deposit</div>
               <div className="kpi-val">{fmtMoneyM(d.contract.depositPremium, 2)}</div>
+              <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                Our GWP: {fmtMoneyM(d.contract.depositPremium * (d.contract.signedLine || d.contract.writtenLine || 0), 2)}
+              </div>
             </div>
             <div className="kpi">
               <div className="kpi-label">ROL / Loss Ratio</div>
@@ -1445,6 +1600,53 @@ export function ContractManager({
                       <input
                         value={draftProfile.tradingUnit}
                         onChange={(e) => setDraftProfile({ ...draftProfile, tradingUnit: e.target.value })}
+                        style={{ width: '100%', marginTop: 3 }}
+                      />
+                    </label>
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Status
+                      <select
+                        aria-label="Deal Status"
+                        value={draftStatus}
+                        onChange={(e) => setDraftStatus(e.target.value)}
+                        style={{ width: '100%', marginTop: 3 }}
+                      >
+                        {['SUBMISSION', 'QUOTED', 'FIRM_ORDER', 'BOUND', 'BOUND_FOR_OPS', 'DECLINED', 'NTU', 'EXPIRED'].map((st) => (
+                          <option key={st} value={st}>{st}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Simulation Set (Deal YELT)
+                      <select
+                        aria-label="Deal Simulation Set"
+                        value={draftSimSetId}
+                        onChange={(e) => setDraftSimSetId(e.target.value)}
+                        style={{ width: '100%', marginTop: 3 }}
+                      >
+                        {(simSetsQ.data ?? []).map((s) => (
+                          <option key={s.simSetId} value={s.simSetId}>
+                            {s.name} ({s.simSetId})
+                          </option>
+                        ))}
+                        {draftSimSetId && !(simSetsQ.data ?? []).some((s) => s.simSetId === draftSimSetId) && (
+                          <option value={draftSimSetId}>{draftSimSetId}</option>
+                        )}
+                      </select>
+                    </label>
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Lead Underwriter
+                      <input
+                        value={draftUnderwriter}
+                        onChange={(e) => setDraftUnderwriter(e.target.value)}
+                        style={{ width: '100%', marginTop: 3 }}
+                      />
+                    </label>
+                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Placing Broker
+                      <input
+                        value={draftBroker}
+                        onChange={(e) => setDraftBroker(e.target.value)}
                         style={{ width: '100%', marginTop: 3 }}
                       />
                     </label>

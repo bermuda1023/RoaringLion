@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
+import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { SortableTh } from '../components/SortableTh';
 import {
   intakeApi,
@@ -284,6 +285,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [claimNo, setClaimNo] = useState('');
   const [claimEvent, setClaimEvent] = useState('');
   const [claimLoss, setClaimLoss] = useState<number | ''>('');
+  const [claimDate, setClaimDate] = useState('2027-09-05');
+  const [claimRp, setClaimRp] = useState('');
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
@@ -517,13 +520,15 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           : `${safeYr}-09-01T12:00:00Z`;
         const activePcs = idx in pcsOverrides ? pcsOverrides[idx] : r.pcsMatch ?? null;
         const pcsTag = activePcs ? ` · ${activePcs.pcsSerial} (${activePcs.eventName})` : '';
+        const overrideVal = parseOverrideInput(overrideLosses[idx] ?? '');
+        const effectiveLossM = overrideVal !== undefined ? overrideVal : r.amountM;
         return {
           claimNo: r.claimNo || stableClaimKey(r, safeYr),
           programmeId: programme.programmeId,
           eventName: r.description,
           occurrenceDatetime: occ,
           regionPerilKey: r.regionPerilKey || defaultRp,
-          groundUpLoss: r.amountM,
+          groundUpLoss: effectiveLossM,
           status: r.status || 'ESTIMATE',
           currency: r.currency || programme.currency || 'USD',
           note: `Extracted from ${r.sourceFilename}${r.perilCause ? ` (${r.perilCause})` : ''}${pcsTag}`,
@@ -553,8 +558,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         claimNo,
         programmeId: programme.programmeId,
         eventName: claimEvent,
-        occurrenceDatetime: '2027-09-05T12:00:00Z',
-        regionPerilKey: defaultRp,
+        occurrenceDatetime: `${(claimDate || '2027-09-05').slice(0, 10)}T12:00:00Z`,
+        regionPerilKey: claimRp || defaultRp,
         groundUpLoss: claimLoss,
         status: 'CASE_RESERVE',
         note: 'Initial cedent bordereaux advice',
@@ -908,6 +913,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   return (
     <div data-testid={`burn-claims-${programme.programmeId}`}>
+      <AiAgentBar agentRole="BURN_CURVE_ADVISOR" programmeId={programme.programmeId} />
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
         <button
           type="button"
@@ -1849,6 +1855,27 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             placeholder="Event Name"
             style={{ width: 180 }}
           />
+          <input
+            type="date"
+            aria-label="Claim occurrence date"
+            value={claimDate}
+            onChange={(e) => setClaimDate(e.target.value)}
+            style={{ width: 132 }}
+          />
+          <select
+            aria-label="Claim region peril"
+            value={claimRp || defaultRp}
+            onChange={(e) => setClaimRp(e.target.value)}
+            style={{ width: 120 }}
+          >
+            {[defaultRp, ...(programme.regionPerils ?? [])]
+              .filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i)
+              .map((rp) => (
+                <option key={rp} value={rp}>
+                  {rp}
+                </option>
+              ))}
+          </select>
           <input
             type="number"
             aria-label="Claim ground-up loss"
