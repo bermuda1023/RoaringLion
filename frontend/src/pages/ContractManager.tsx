@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
-import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { CedentSuggestInput } from '../components/CedentSuggestInput';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
 import { UwMemoPanel } from '../components/UwMemoPanel';
@@ -253,6 +252,7 @@ export function ContractManager({
   activeDossierId,
   activeDossierTab,
   onDossierRouteChange,
+  focusNoteId,
 }: {
   onSelectProgramme: (id: string) => void;
   onOpenExposure?: (id: string) => void;
@@ -260,6 +260,7 @@ export function ContractManager({
   activeDossierId?: string | null;
   activeDossierTab?: DossierTab;
   onDossierRouteChange?: (dossierId: string | null, tab: DossierTab) => void;
+  focusNoteId?: string | null;
 }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
@@ -395,7 +396,7 @@ export function ContractManager({
 
   useEffect(() => {
     const rows = contractsQ.data;
-    if (!rows || rows.length === 0) return;
+    if (!rows || rows.length === 0 || contractsQ.isFetching) return;
     if (activeId !== null && !rows.some((c) => c.programmeId === activeId)) {
       setActiveId(null);
     }
@@ -403,7 +404,7 @@ export function ContractManager({
     if (Array.isArray(cachedProgs) && cachedProgs.length !== rows.length) {
       qc.invalidateQueries({ queryKey: ['programmes'] });
     }
-  }, [contractsQ.data, activeId, qc]);
+  }, [contractsQ.data, contractsQ.isFetching, activeId, qc]);
 
   const visibleLedgerColumns = LEDGER_COLUMNS.filter((col) => shownCols.has(col.key));
   const ledgerExpanded = LEDGER_COLUMNS.some((col) => shownCols.has(col.key) && !LEDGER_DEFAULT.has(col.key));
@@ -759,6 +760,7 @@ export function ContractManager({
     onSuccess: (created) => {
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['ai-drafts'] });
       if (created?.programmeId) {
         setActiveId(created.programmeId);
         setSavedMsg(`Renewed into ${created.treatyYear} (${created.profile?.uniqueCode || created.programmeId}) and linked YoY.`);
@@ -769,6 +771,13 @@ export function ContractManager({
   const d = dossierQ.data;
   const visibleNotes =
     d?.notes.filter((n) => (noteScope === 'cedent' ? true : n.programmeId === activeId)) ?? [];
+  const visibleNoteKey = visibleNotes.map((n) => n.noteId).join('\0');
+
+  useEffect(() => {
+    if (!focusNoteId || dossierTab !== 'notes') return;
+    const node = document.querySelector(`[data-note-id="${CSS.escape(focusNoteId)}"]`);
+    if (node instanceof HTMLElement) node.scrollIntoView({ block: 'nearest' });
+  }, [focusNoteId, dossierTab, visibleNoteKey]);
 
   const termAdjNodes = (d?.pricingLink.adjustedNodes ?? []).filter((n) =>
     ['OCC_XL', 'AGG_XL', 'QUOTA_SHARE', 'AGG_QUOTA_SHARE', 'SURPLUS_SHARE', 'CASCADING_TOWER', 'ILW_OPTION'].includes(n.nodeType),
@@ -1605,9 +1614,6 @@ export function ContractManager({
             );
           })()}
 
-          {/* Embedded Deal Sign-Off AI Analyst */}
-          <AiAgentBar agentRole="DEAL_DOSSIER_ANALYST" programmeId={d.contract.programmeId} />
-
           {/* Executive Programme KPI Ribbon */}
           <div className="grid-kpi">
             <div className="kpi" title="100% treaty limit across active layers, with our signed-share exposure shown underneath.">
@@ -2259,6 +2265,8 @@ export function ContractManager({
                     {visibleNotes.map((n) => (
                       <div
                         key={n.noteId}
+                        data-note-id={n.noteId}
+                        data-note-focus={n.noteId === focusNoteId ? 'true' : 'false'}
                         style={{
                           background: 'var(--surface)',
                           border: '1px solid var(--border-strong)',

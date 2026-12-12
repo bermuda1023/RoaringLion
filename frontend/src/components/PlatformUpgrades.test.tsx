@@ -2,77 +2,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AiAgentBar } from './AiAgentCoPilot';
 import { CatModelRecipeWorkbench } from './CatModelRecipeCard';
 import { PlanVarianceTrackerCard } from './PlanVarianceTrackerCard';
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
-});
-
-describe('AiAgentBar (LLM-agnostic embedded agent)', () => {
-  it('runs domain AI agent on demand and opens LLM-agnostic provider settings', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes('/api/ai/agent-run')) {
-        return new Response(
-          JSON.stringify({
-            agentRole: 'CAT_MODEL_QC',
-            programmeId: 'prog-1',
-            headline: 'Cat Modeling & EDM/CEDE Recipe QC — Farmers (LOCKED_AT_BIND)',
-            summary: 'Portfolios 1-3 mapped to WS and Portfolio 4 mapped to CS.',
-            riskFlags: ['Secondary peril SCS active: confirm hail deductible schedule.'],
-            recommendations: [
-              { title: 'Test Warm-SST Sensitivity', detail: 'Run v23 -> v24 book revaluation.', priority: 'HIGH' },
-            ],
-            providerUsed: 'GEMINI',
-            modelUsed: 'gemini-2.5-flash',
-            manifestId: 'man-ai-123',
-            generatedAt: '2026-12-11T00:00:00Z',
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url.includes('/api/ai/settings')) {
-        return new Response(
-          JSON.stringify({
-            provider: 'GEMINI',
-            model: 'gemini-2.5-flash',
-            baseUrl: '',
-            hasApiKey: true,
-            maskedApiKey: 'AIza…9999',
-            automationMode: 'COPILOT',
-            activeResolvedProvider: 'GEMINI',
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      return new Response('{}', { status: 200 });
-    });
-
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qc}>
-        <AiAgentBar agentRole="CAT_MODEL_QC" programmeId="prog-1" />
-      </QueryClientProvider>,
-    );
-
-    // Zero fetch calls on mount (lazy load keeps all existing tests clean)
-    expect(fetchSpy).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole('button', { name: /Run AI Agent/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Portfolios 1-3 mapped to WS/i)).toBeTruthy();
-      expect(screen.getByText(/Test Warm-SST Sensitivity/i)).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /AI Settings/i }));
-    expect(screen.getByTestId('ai-settings-drawer')).toBeTruthy();
-    await waitFor(() => {
-      expect(screen.getAllByText(/Google Gemini/i).length).toBeGreaterThan(0);
-    });
-  });
 });
 
 describe('CatModelRecipeWorkbench & Book Revaluation', () => {

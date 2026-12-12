@@ -9,7 +9,6 @@ import {
 import { SortableTh } from '../components/SortableTh';
 import { SubmissionDropZone } from '../components/SubmissionDropZone';
 import { SubmissionReviewCard } from '../components/SubmissionReviewCard';
-import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import '../styles/workbench-scope.css';
 
@@ -105,7 +104,6 @@ export function SubmissionsInbox({
 
   return (
     <div className="wb-scope inbox-work" data-testid="submissions-inbox">
-      <AiAgentBar agentRole="SUBMISSIONS_INTAKE" />
       {actionMsg && (
         <div
           role="status"

@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
-import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { CatModelRecipeWorkbench } from '../components/CatModelRecipeCard';
 import { SortableTh } from '../components/SortableTh';
 import type { ProgrammeDeal } from '../types/contracts';
@@ -140,7 +139,6 @@ export function CatModelsAndOps({
 
   return (
     <>
-      <AiAgentBar agentRole="CAT_MODEL_QC" programmeId={selectedProgId || null} />
       <CatModelRecipeWorkbench
         programmes={programmes}
         selectedProgId={selectedProgId}

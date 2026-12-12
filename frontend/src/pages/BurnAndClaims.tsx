@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
-import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { SortableTh } from '../components/SortableTh';
 import {
   intakeApi,
@@ -913,7 +912,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   return (
     <div data-testid={`burn-claims-${programme.programmeId}`}>
-      <AiAgentBar agentRole="BURN_CURVE_ADVISOR" programmeId={programme.programmeId} />
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
         <button
           type="button"

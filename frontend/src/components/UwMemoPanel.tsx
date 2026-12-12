@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { fetchJson, postJson } from '../api/client';
+import { fetchJson } from '../api/client';
 
 export interface UwMemoSections {
   executiveSummary: string;
@@ -91,19 +91,6 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
     setStatusMsg(null);
   }, [programmeId, memoQ.data]);
 
-  const draftAiMut = useMutation({
-    mutationFn: () =>
-      postJson<UwMemoRecord>(`/api/programmes/${encodeURIComponent(programmeId)}/uw-memo/draft-ai`, {}),
-    onSuccess: (res) => {
-      qc.setQueryData(['uwMemo', programmeId], res);
-      setDraft({ ...EMPTY_SECTIONS, ...res.sections });
-      setDirty(false);
-      setStatusMsg(
-        `AI Underwriting Memo generated (${res.provider}) from ${res.sourcesUsed.join(', ') || 'deal dossier'}.`,
-      );
-    },
-  });
-
   const saveMut = useMutation({
     mutationFn: () =>
       fetchJson<UwMemoRecord>(`/api/programmes/${encodeURIComponent(programmeId)}/uw-memo`, {
@@ -137,18 +124,10 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             Synthesizes deal documents, exposure/TIV movements, pricing &amp; EP curves, and burn history into editable sections.
+            Ask Kraken prepares a separate note and does not replace this memo.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="btn"
-            data-testid="generate-ai-uw-memo-btn"
-            onClick={() => draftAiMut.mutate()}
-            disabled={draftAiMut.isPending}
-          >
-            {draftAiMut.isPending ? 'Generating AI Memo…' : 'Generate / Refresh AI Memo'}
-          </button>
           <button
             type="button"
             className="btn btn-ghost"
@@ -177,9 +156,9 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
       )}
 
       {statusMsg && <div className="success-banner" style={{ marginBottom: 10 }}>{statusMsg}</div>}
-      {(draftAiMut.isError || saveMut.isError) && (
+      {(saveMut.isError) && (
         <div className="error-banner" style={{ marginBottom: 10 }}>
-          {String(((draftAiMut.error ?? saveMut.error) as Error).message)}
+          {String((saveMut.error as Error).message)}
         </div>
       )}
 

@@ -2,7 +2,6 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { type EpDimension, type EpMetricKey, PortfolioEpChart } from '../components/PortfolioEpChart';
-import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { PlanVarianceTrackerCard } from '../components/PlanVarianceTrackerCard';
 import { PortfolioTimelineCompare } from '../components/PortfolioTimelineCompare';
 import { RocCdfChart } from '../components/RocCdfChart';
@@ -238,7 +237,6 @@ export function PortfolioReturnsView({
 
   return (
     <>
-      <AiAgentBar agentRole="PORTFOLIO_PLAN_ANALYST" />
       <div className="tabs" role="tablist" aria-label="Portfolio analysis sections" style={{ marginBottom: 14 }}>
         <button
           type="button"

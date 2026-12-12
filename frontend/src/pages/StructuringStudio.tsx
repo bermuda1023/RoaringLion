@@ -12,7 +12,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
-import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { DealAnalytics } from '../components/DealAnalytics';
 import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
@@ -529,7 +528,6 @@ export function StructuringStudio({
 
   return (
     <div className="wb-scope studio-work" data-testid="structuring-studio">
-      <AiAgentBar agentRole="STRUCTURING_COPILOT" programmeId={selectedProg.programmeId} />
       <div className="card">
         <div className="card-title">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>

@@ -2,6 +2,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { API_BASE, api, fetchJson } from './api/client';
 import { fetchPreference, persistPreference } from './api/preferences';
+import { AskKrakenPanel } from './components/AskKrakenPanel';
+import type { SourceDestination } from './ai/sourceLinks';
 import { NavIcon } from './components/NavIcon';
 import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
 import { SortableTh } from './components/SortableTh';
@@ -237,6 +239,8 @@ export function App() {
   }, []);
 
   const [navCollapsed, setNavCollapsedState] = useState<boolean>(false);
+  const [askOpen, setAskOpen] = useState(false);
+  const [focusNoteId, setFocusNoteId] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     void fetchPreference<boolean>('nav-collapsed').then((saved) => {
@@ -346,11 +350,55 @@ export function App() {
   const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'burn', 'dag', 'exposure'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
 
+  const openAskSource = (destination: SourceDestination, programmeId: string) => {
+    setFocusNoteId(destination.noteId ?? null);
+    if (destination.tab === 'exposure') {
+      commitNav({ tab: 'exposure', sessionProgrammeId: programmeId, subView: null });
+      return;
+    }
+    if (destination.tab === 'modelsops') {
+      commitNav({ tab: 'modelsops', sessionProgrammeId: programmeId, subView: null });
+      return;
+    }
+    if (destination.tab === 'burn') {
+      commitNav({ tab: 'burn', sessionProgrammeId: programmeId, subView: null });
+      return;
+    }
+    commitNav({
+      tab: 'cms',
+      dossierId: programmeId,
+      sessionProgrammeId: programmeId,
+      subView: destination.subView && destination.subView !== 'profile' ? destination.subView : null,
+    });
+  };
+
+  const askProgramme = titleProg
+    ? {
+        programmeId: titleProg.programmeId,
+        cedentName: titleProg.cedentName,
+        programmeName: titleProg.programmeName,
+        renewalPeriod: titleProg.renewalPeriod,
+      }
+    : titleProgId
+      ? { programmeId: titleProgId, cedentName: '', programmeName: '', renewalPeriod: '' }
+      : null;
+  const askPanel = (
+    <AskKrakenPanel
+      open={askOpen}
+      onOpenChange={setAskOpen}
+      programme={askProgramme}
+      onOpenSource={(destination) => {
+        if (askProgramme) openAskSource(destination, askProgramme.programmeId);
+      }}
+    />
+  );
+
   // Exposure swaps out the Kraken menu entirely: its own rail takes the sidebar slot and
   // the map gets the full viewport. "Back to main menu" returns to the last page.
   if (tab === 'exposure') {
     const exposureSubView: 'deal' | 'portfolio' = subView === 'portfolio' ? 'portfolio' : 'deal';
     return (
+      <div className={`exposure-frame ${askOpen ? 'ask-open' : 'ask-closed'}`}>
       <ExposureEclipseWorkbench
         embedded
         programmes={programmesQ.data ?? []}
@@ -364,11 +412,13 @@ export function App() {
         }}
         onBackToMenu={() => setTab(lastMainTab)}
       />
+      {askPanel}
+      </div>
     );
   }
 
   return (
-    <div className={`app-shell ${navCollapsed ? 'nav-collapsed' : ''}`}>
+    <div className={`app-shell ${navCollapsed ? 'nav-collapsed' : ''} ${askOpen ? 'ask-open' : 'ask-closed'}`}>
       <aside
         ref={setSidebarEl}
         className="sidebar"
@@ -483,6 +533,7 @@ export function App() {
             onOpenExposure={(id) => {
               commitNav({ tab: 'exposure', sessionProgrammeId: id || null, subView: null });
             }}
+            focusNoteId={focusNoteId}
           />
         )}
 
@@ -678,6 +729,7 @@ export function App() {
         )}
       </main>
       </div>
+      {askPanel}
     </div>
   );
 }

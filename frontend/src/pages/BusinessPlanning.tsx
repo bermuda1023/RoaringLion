@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { businessPlanningApi } from '../api/businessPlanning';
-import { AiAgentBar } from '../components/AiAgentCoPilot';
 import { type CompareCurveMode, PortfolioCompareEpChart } from '../components/PortfolioEpChart';
 import { SortableTh } from '../components/SortableTh';
 import type {
@@ -515,7 +514,6 @@ export function BusinessPlanning({
       </div>
 
       {/* Snapshot & Target Pro-Forma Date Bar */}
-      <AiAgentBar agentRole="PORTFOLIO_PLAN_ANALYST" planId={selectedPlanId} />
       <div className="card">
         <div className="card-title">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
