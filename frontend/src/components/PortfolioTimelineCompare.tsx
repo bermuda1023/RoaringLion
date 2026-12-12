@@ -266,7 +266,7 @@ function SliceBuilderCard({
                   onClick={() => toggleStatus(status)}
                   style={{ fontSize: 11, padding: '3px 8px' }}
                 >
-                  <span className={`badge status-${status.toLowerCase()}`} style={{ height: 18, fontSize: 10 }}>
+                  <span className={`badge deal-status status-${status.toLowerCase()}`} style={{ height: 18, fontSize: 10 }}>
                     {status}
                   </span>
                   <span className="status-option-count">{count}</span>

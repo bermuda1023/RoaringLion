@@ -5,7 +5,7 @@ export function DealStatusBadge({ status }: { status: string }) {
   if (!status) return null;
   return (
     <span
-      className={`badge status-${status.toLowerCase()}`}
+      className={`badge deal-status status-${status.toLowerCase()}`}
       title={isOffRiskStatus(status) ? `${status}: this deal is not on risk` : undefined}
     >
       {status}

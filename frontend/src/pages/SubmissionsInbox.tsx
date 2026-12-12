@@ -272,7 +272,7 @@ export function SubmissionsInbox({
             </div>
           )}
           <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-            Inbound mail is polled server-side by an operator or scheduled job; new drafts appear in the queue below.
+            Inbound mail is polled server-side by an operator or scheduled job; new drafts appear in the queue above.
           </div>
         </div>
 
