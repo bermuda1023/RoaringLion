@@ -2106,12 +2106,17 @@ def _burn_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateS
 
 
 def _loss_day_of_year(occurrence_datetime: str) -> int:
+    """Catalogue day 1–365. Leap day stays in February and does not move the rest of the year."""
     text = occurrence_datetime.strip().replace("Z", "+00:00")
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError as exc:
         raise ValueError(f"Loss datetime '{occurrence_datetime}' is not a date.") from exc
-    return int(parsed.timetuple().tm_yday)
+    yday = int(parsed.timetuple().tm_yday)
+    leap = parsed.year % 4 == 0 and (parsed.year % 100 != 0 or parsed.year % 400 == 0)
+    if leap and yday >= 60:
+        yday -= 1
+    return yday
 
 
 def evaluate_deterministic_run(

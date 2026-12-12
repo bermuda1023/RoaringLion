@@ -159,6 +159,89 @@ def test_quota_share_is_priced_on_the_deterministic_list():
     assert step.state_after.exhausted is False
 
 
+def test_leap_year_day_matches_the_catalogue_window():
+    """1 March and 31 December keep their non-leap day numbers, so a 1–365 window still sees them."""
+    src = GraphNodeSpec(node_id="src", node_type=NodeType.LOSS_SOURCE, label="Source")
+    window = GraphNodeSpec(
+        node_id="win",
+        node_type=NodeType.DATE_WINDOW_FILTER,
+        label="June 1",
+        params={"startDay": 152, "endDay": 152},
+    )
+    occ = GraphNodeSpec(
+        node_id="occ",
+        node_type=NodeType.OCC_XL,
+        label="Occ",
+        params={"occLimit": 100.0, "occAttachment": 0.0, "placedShare": 1.0},
+    )
+    deal = _deal(
+        _graph(
+            [src, window, occ],
+            [
+                GraphEdgeSpec(edge_id="e1", source="src", target="win", sign=1, weight=1.0),
+                GraphEdgeSpec(edge_id="e2", source="win", target="occ", sign=1, weight=1.0),
+            ],
+        )
+    )
+
+    def dated(loss_id: str, when: str, amount: float) -> DeterministicLossRow:
+        return DeterministicLossRow(
+            loss_id=loss_id,
+            event_name=loss_id,
+            occurrence_datetime=when,
+            region_peril_key="US-FL-WS",
+            ground_up_loss=amount,
+        )
+
+    june = evaluate_deterministic_run(
+        DeterministicRunRequest(
+            programme_id="p",
+            losses=[
+                dated("leap-june", "2024-06-01T12:00:00Z", 10.0),
+                dated("plain-june", "2023-06-01T12:00:00Z", 10.0),
+                dated("june-after", "2024-06-02T12:00:00Z", 10.0),
+                dated("leap-nye", "2024-12-31T12:00:00Z", 10.0),
+            ],
+        ),
+        deal,
+        LineageRegistry(persist=False),
+    )
+    assert june.layer_statements[0].total_ceded_loss == pytest.approx(20.0)
+
+    window.params = {"startDay": 60, "endDay": 60}
+    march = evaluate_deterministic_run(
+        DeterministicRunRequest(
+            programme_id="p",
+            losses=[
+                dated("leap-feb", "2024-02-29T12:00:00Z", 10.0),
+                dated("leap-mar", "2024-03-01T12:00:00Z", 10.0),
+                dated("plain-mar", "2023-03-01T12:00:00Z", 10.0),
+            ],
+        ),
+        deal,
+        LineageRegistry(persist=False),
+    )
+    assert march.layer_statements[0].total_ceded_loss == pytest.approx(20.0)
+
+    window.params = {"startDay": 1, "endDay": 365}
+    full_year = evaluate_deterministic_run(
+        DeterministicRunRequest(
+            programme_id="p",
+            losses=[
+                dated("leap-feb", "2024-02-29T12:00:00Z", 10.0),
+                dated("leap-mar", "2024-03-01T12:00:00Z", 10.0),
+                dated("leap-nye", "2024-12-31T12:00:00Z", 10.0),
+            ],
+        ),
+        deal,
+        LineageRegistry(persist=False),
+    )
+    assert full_year.layer_statements[0].total_ceded_loss == pytest.approx(30.0)
+    by_event = {step.event_name: step for step in full_year.layer_statements[0].steps}
+    assert by_event["leap-mar"].subject_loss == pytest.approx(10.0)
+    assert by_event["leap-nye"].ceded_loss == pytest.approx(10.0)
+
+
 def _rows(*amounts: float) -> list[DeterministicLossRow]:
     rows = []
     for index, amount in enumerate(amounts, start=1):
