@@ -657,19 +657,90 @@ def build_comparison(store: ContractStore, programme: ContractFull) -> PriorBoun
     )
 
 
-def _format_metric(metric: SourcedMetric) -> str:
-    current = "missing" if metric.current is None else f"{metric.current:.4f}"
-    prior = "missing" if metric.prior is None else f"{metric.prior:.4f}"
-    if metric.kind == "MONEY":
-        current = f"{current} {metric.current_currency or ''}".strip()
-        prior = f"{prior} {metric.prior_currency or ''}".strip()
-    text = f"{metric.label}: {current} versus {prior}."
-    if metric.delta is not None and metric.delta_pct is not None:
-        text += f" Delta {metric.delta:.4f} ({metric.delta_pct:.4f}%)."
-    elif metric.unavailable_reason:
-        text += f" {metric.unavailable_reason}"
-    text += f" Source {metric.source}."
+def _qty(value: float) -> str:
+    """Up to four decimals, without trailing zeros."""
+    text = f"{float(value):.4f}".rstrip("0").rstrip(".")
+    if text in ("", "-", "-0"):
+        return "0"
     return text
+
+
+def _money_text(value: float | None, currency: str | None) -> str:
+    """Millions, currency code first: USD 50m. A missing amount stays missing."""
+    if value is None:
+        return "missing"
+    sign = "-" if value < 0 else ""
+    amount = f"{_qty(abs(value))}m"
+    code = (currency or "").strip()
+    body = f"{code} {amount}" if code else amount
+    return f"{sign}{body}"
+
+
+def _level_text(metric: SourcedMetric, value: float | None, currency: str | None) -> str:
+    if value is None:
+        return "missing"
+    if metric.kind == "MONEY":
+        return _money_text(value, currency)
+    if metric.kind == "RATE" or metric.unit == "PCT":
+        return f"{_qty(value)}%"
+    return _qty(value)
+
+
+def _change_clause(metric: SourcedMetric) -> str:
+    """Rate moves are percentage points. Money moves stay in millions, with a percent beside them."""
+    if metric.kind == "RATE" or metric.unit == "PCT":
+        if metric.delta is None:
+            return f" {metric.unavailable_reason}" if metric.unavailable_reason else ""
+        clause = f" Change {_qty(metric.delta)} percentage points."
+        if metric.delta_pct is None and metric.unavailable_reason:
+            clause += f" {metric.unavailable_reason}"
+        return clause
+    if metric.kind == "MONEY":
+        if metric.delta is None:
+            return f" {metric.unavailable_reason}" if metric.unavailable_reason else ""
+        change = _money_text(metric.delta, metric.current_currency or metric.prior_currency)
+        if metric.delta_pct is None:
+            extra = f" {metric.unavailable_reason}" if metric.unavailable_reason else ""
+            return f" Change {change}.{extra}"
+        return f" Change {change} ({_qty(metric.delta_pct)}%)."
+    if metric.delta is None:
+        return f" {metric.unavailable_reason}" if metric.unavailable_reason else ""
+    if metric.delta_pct is None:
+        extra = f" {metric.unavailable_reason}" if metric.unavailable_reason else ""
+        return f" Change {_qty(metric.delta)}.{extra}"
+    return f" Change {_qty(metric.delta)} ({_qty(metric.delta_pct)}%)."
+
+
+def _format_metric(metric: SourcedMetric) -> str:
+    current = _level_text(metric, metric.current, metric.current_currency)
+    prior = _level_text(metric, metric.prior, metric.prior_currency)
+    return f"{metric.label}: {current} versus {prior}.{_change_clause(metric)} Source {metric.source}."
+
+
+def _tiv_sentence(
+    label: str,
+    *,
+    current: float | None,
+    prior: float | None,
+    delta: float | None,
+    delta_pct: float | None,
+    current_currency: str | None,
+    prior_currency: str | None,
+    reason: str | None,
+) -> str:
+    text = f"{label}: {_money_text(current, current_currency)} versus {_money_text(prior, prior_currency)}."
+    if delta is None:
+        if reason:
+            text += f" {reason}"
+    else:
+        change = _money_text(delta, current_currency or prior_currency)
+        if delta_pct is None:
+            text += f" Change {change}."
+            if reason:
+                text += f" {reason}"
+        else:
+            text += f" Change {change} ({_qty(delta_pct)}%)."
+    return f"{text} Source exposure.anchor_state_aggregate."
 
 
 def _fallback_body(section: str, comparison: PriorBoundComparison, instruction: str) -> str:
@@ -689,16 +760,31 @@ def _fallback_body(section: str, comparison: PriorBoundComparison, instruction: 
         if comparison.anchor_total.current_tiv_m is None and comparison.anchor_total.prior_tiv_m is None:
             lines.append(comparison.anchor_total.unavailable_reason or "Anchor-state TIV is not available.")
         else:
+            total = comparison.anchor_total
             lines.append(
-                "Anchor-state total: "
-                f"{comparison.anchor_total.current_tiv_m} versus {comparison.anchor_total.prior_tiv_m}. "
-                f"Delta {comparison.anchor_total.delta_tiv_m} ({comparison.anchor_total.delta_pct}%). "
-                "Source exposure.anchor_state_aggregate."
+                _tiv_sentence(
+                    "Anchor-state total",
+                    current=total.current_tiv_m,
+                    prior=total.prior_tiv_m,
+                    delta=total.delta_tiv_m,
+                    delta_pct=total.delta_pct,
+                    current_currency=total.current_currency,
+                    prior_currency=total.prior_currency,
+                    reason=total.unavailable_reason,
+                )
             )
         for row in comparison.state_changes:
             lines.append(
-                f"{row.state}: {row.current_tiv_m} versus {row.prior_tiv_m}, "
-                f"delta {row.delta_tiv_m}, deltaPct {row.delta_pct}. {row.unavailable_reason or ''}".rstrip()
+                _tiv_sentence(
+                    row.state,
+                    current=row.current_tiv_m,
+                    prior=row.prior_tiv_m,
+                    delta=row.delta_tiv_m,
+                    delta_pct=row.delta_pct,
+                    current_currency=row.current_currency,
+                    prior_currency=row.prior_currency,
+                    reason=row.unavailable_reason,
+                )
             )
         for missing in comparison.missing_region_perils:
             lines.append(f"{missing.region_peril} on {missing.programme_id}: {missing.reason}")
@@ -745,12 +831,22 @@ def _compose(
         "instruction": instruction,
         "question": question,
         "notes": [source.model_dump() for source in note_sources],
+        "units": {
+            "money": "kind MONEY and tiv_m values are millions of the stated currency. Write USD 50m, never 50 USD or USD 50.",
+            "rates": "kind RATE values are percentage points. Describe the change with delta in percentage points, never with delta_pct.",
+            "counts": "kind COUNT values are counts.",
+        },
         "comparison": comparison.model_dump(),
     }
     system_prompt = (
         "You are writing one section of a reinsurance programme note. "
         "Follow the section instruction. Use only figures in the sourced comparison. "
         "Do not invent a missing number or convert currencies. "
+        "Money figures are millions of the stated currency. Write USD 50m, never 50 USD or USD 50. "
+        "Rate figures are already in percentage points. "
+        "Write a rate change from delta as percentage points, never as the relative percent in delta_pct. "
+        "A rate moving from 20 to 18 changed by -2 percentage points, not -10%. "
+        "Counts stay counts. "
         "Return JSON with keys headline and answer. The answer is the full note body."
     )
     parsed: dict[str, Any] | None = None

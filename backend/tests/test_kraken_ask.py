@@ -21,6 +21,9 @@ from app.models.phase1 import ContractFull
 from app.services.contracts import ContractStore
 from app.services.kraken_ask import (
     FALLBACK_OPENING,
+    _compose,
+    _fallback_body,
+    _format_metric,
     build_comparison,
     run_renewal_generation,
     schedule_renewal_generations,
@@ -101,6 +104,76 @@ def _manual(programme_id: str, section: str, question: str = "What changed?") ->
     return res.json()
 
 
+def test_prose_states_millions_and_rate_changes_in_points(monkeypatch):
+    prior = _create(
+        "UnitPrior",
+        status="BOUND",
+        limit=40,
+        rol=0.20,
+        currency="USD",
+        regionPerils=["US-FL-WS"],
+        treatyYear=2026,
+        renewalPeriod="J26",
+    )
+    current = _create(
+        "UnitCurrent",
+        limit=50,
+        rol=0.18,
+        currency="USD",
+        regionPerils=["US-FL-WS"],
+        priorContractId=prior["programmeId"],
+    )
+    programme = _STORE.get_contract(current["programmeId"])
+    assert programme is not None
+    comparison = build_comparison(_STORE, programme)
+    limit = next(metric for metric in comparison.metrics if metric.key == "limitM")
+    rol = next(metric for metric in comparison.metrics if metric.key == "rolPct")
+    assert _format_metric(limit) == "Limit: USD 50m versus USD 40m. Change USD 10m (25%). Source contract.limit."
+    assert "50 USD" not in _format_metric(limit)
+    rol_text = _format_metric(rol)
+    assert rol_text == "Rate on line: 18% versus 20%. Change -2 percentage points. Source contract.rol."
+    assert "-10" not in rol_text
+    tiv = _fallback_body("EXPOSURE_TIV", comparison, "")
+    florida = next(line for line in tiv.splitlines() if line.startswith("FL:"))
+    assert florida.startswith("FL: USD ")
+    assert "m versus USD " in florida
+    assert florida.endswith("Source exposure.anchor_state_aggregate.")
+    assert "deltaPct" not in florida
+    assert " FL USD" not in florida
+
+    captured: dict[str, object] = {}
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        captured["system"] = system_prompt
+        captured["payload"] = user_payload
+        return {"headline": "Noted", "answer": "Provider prose."}, "GEMINI", "gemini-2.5-flash"
+
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
+    _compose(
+        programme_id=current["programmeId"],
+        section="STRUCTURE_PRICING",
+        instruction="Keep the limit in millions.",
+        question="What changed?",
+        comparison=comparison,
+        note_sources=[],
+    )
+    system = str(captured["system"])
+    assert "USD 50m" in system
+    assert "never 50 USD" in system
+    assert "-2 percentage points, not -10%" in system
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    assert "USD 50m" in payload["units"]["money"]
+    assert "percentage points" in payload["units"]["rates"]
+    sent_limit = next(metric for metric in payload["comparison"]["metrics"] if metric["key"] == "limitM")
+    sent_rol = next(metric for metric in payload["comparison"]["metrics"] if metric["key"] == "rolPct")
+    assert sent_limit["current"] == 50.0
+    assert sent_limit["delta"] == 10.0
+    assert sent_rol["current"] == 18.0
+    assert sent_rol["delta"] == -2.0
+    assert sent_rol["delta_pct"] == -10.0
+
+
 def test_tiv_delta_guards_zero_and_missing():
     assert tiv_delta(5.0, 0.0, enabled=True) == (5.0, None, "Prior TIV is zero.")
     assert tiv_delta(0.0, 0.0, enabled=True) == (0.0, None, "Prior TIV is zero.")
@@ -162,7 +235,13 @@ def test_no_provider_ask_and_manual_draft_are_sourced_fallbacks():
     assert body["providerUsed"] == "DATA_SYNTHESIS"
     assert body["answer"].startswith(FALLBACK_OPENING)
     assert body["wroteNote"] is False
-    assert "50.0000" in body["answer"]
+    assert "USD 50m" in body["answer"]
+    assert "50 USD" not in body["answer"]
+    assert "50.0000 USD" not in body["answer"]
+    rol_line = next(line for line in body["answer"].splitlines() if line.startswith("Rate on line:"))
+    assert rol_line == "Rate on line: 20% versus 20%. Change 0 percentage points. Source contract.rol."
+    limit_source = next(source for source in body["sources"] if source["id"] == "contract.limit")
+    assert limit_source["detail"] == "Limit: USD 50m versus USD 40m. Change USD 10m (25%). Source contract.limit."
     assert body["comparison"]["comparable"] is True
 
     draft = _manual(current["programmeId"], "STRUCTURE_PRICING")
@@ -452,6 +531,12 @@ def test_renewal_calls_the_provider_without_waiting_in_the_response(monkeypatch)
     assert len(calls) == 1
     assert calls[0]["payload"]["instruction"] == instruction
     assert "Follow the section instruction" in calls[0]["system"]
+    assert "USD 50m" in calls[0]["system"]
+    assert "never 50 USD" in calls[0]["system"]
+    assert "percentage points" in calls[0]["system"]
+    assert "delta_pct" in calls[0]["system"]
+    assert "USD 50m" in calls[0]["payload"]["units"]["money"]
+    assert "percentage points" in calls[0]["payload"]["units"]["rates"]
 
     renewed = client.post(f"/api/contracts/{bound['programmeId']}/renew", json={})
     assert renewed.status_code == 200, renewed.text
