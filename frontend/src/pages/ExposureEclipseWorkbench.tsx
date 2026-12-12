@@ -2768,7 +2768,7 @@ export function ExposureEclipseWorkbench({
                   {stressResult && (
                     <>
                       {' '}· Net Book Loss:{' '}
-                      <strong style={{ color: '#f5b301' }}>{fmtMoneyM(stressResult.summary.netBookLossM, 1)}</strong> (
+                      <strong style={{ color: '#5eead4' }}>{fmtMoneyM(stressResult.summary.netBookLossM, 1)}</strong> (
                       {stressResult.summary.programmesImpacted} impacted)
                     </>
                   )}
@@ -2792,7 +2792,7 @@ export function ExposureEclipseWorkbench({
                   {activeOverlayImpact.hasOverlap ? (
                     <>
                       Estimated Exposed TIV:{' '}
-                      <strong style={{ color: '#f5b301' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
+                      <strong style={{ color: '#5eead4' }}>{fmtMoneyM(activeOverlayImpact.exposedTivM, 0)}</strong> (
                       {Math.round(activeOverlayImpact.exposedFraction * 100)}% of {detail?.cedentName})
                     </>
                   ) : (
@@ -4494,7 +4494,7 @@ export function ExposureEclipseWorkbench({
                                 <span><strong>{fmtMoneyM(v, v >= 10 ? 0 : 1)}</strong> <span style={{ color: 'var(--ee-ink-500)', fontSize: 10 }}>({pct.toFixed(0)}%)</span></span>
                               </div>
                               <div style={{ height: 5, background: 'var(--ee-ink-100)', borderRadius: 3, overflow: 'hidden', marginTop: 2 }}>
-                                <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: on ? '#d97706' : 'var(--ee-brand-500)' }} />
+                                <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: on ? '#0f766e' : 'var(--ee-brand-400)' }} />
                               </div>
                             </div>
                           );

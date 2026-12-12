@@ -1,28 +1,28 @@
-/* Scoped Exposure Eclipse (Peril Vista) visual system.
- * Lives exclusively inside .ee-workspace so RoaringLion's dark ink-and-brass
- * theme on all other tabs remains completely untouched.
+/* Scoped Exposure Eclipse visual system.
+ * Marine ink rail, cool light map chrome, teal for the active step.
+ * Lives inside .ee-workspace so the rest of the desk keeps its own shell.
  */
 
 .ee-workspace {
-  --ee-brand-900: #0a1f3a;
-  --ee-brand-800: #102a4c;
-  --ee-brand-700: #173762;
-  --ee-brand-600: #1f4a85;
-  --ee-brand-500: #2563a8;
-  --ee-brand-400: #3f80c5;
-  --ee-brand-100: #e5eef9;
-  --ee-brand-50: #f3f7fc;
+  --ee-brand-900: #0c2340;
+  --ee-brand-800: #123049;
+  --ee-brand-700: #0f766e;
+  --ee-brand-600: #0f766e;
+  --ee-brand-500: #0f766e;
+  --ee-brand-400: #14b8a6;
+  --ee-brand-100: #d7f3ee;
+  --ee-brand-50: #eef8f6;
 
-  --ee-ink-900: #0f172a;
-  --ee-ink-700: #334155;
-  --ee-ink-600: #475569;
-  --ee-ink-500: #64748b;
-  --ee-ink-400: #94a3b8;
-  --ee-ink-300: #cbd5e1;
-  --ee-ink-200: #e2e8f0;
-  --ee-ink-100: #f1f5f9;
-  --ee-ink-50: #f8fafc;
-  --ee-ink-0: #ffffff;
+  --ee-ink-900: #0c2340;
+  --ee-ink-700: #244056;
+  --ee-ink-600: #3d5568;
+  --ee-ink-500: #4a6276;
+  --ee-ink-400: #7d93a6;
+  --ee-ink-300: #c5d4df;
+  --ee-ink-200: #d5e2ea;
+  --ee-ink-100: #e7f0f5;
+  --ee-ink-50: #f3f7fa;
+  --ee-ink-0: #f7fafc;
 
   --ee-ok-700: #166534;
   --ee-ok-500: #16a34a;
@@ -33,7 +33,7 @@
   --ee-error-700: #991b1b;
   --ee-error-500: #dc2626;
   --ee-error-100: #fee2e2;
-  --ee-accent-500: #d97706;
+  --ee-accent-500: #0f766e;
 
   --ee-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --ee-shadow: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
@@ -58,7 +58,7 @@
 .ee-rail-brand {
   margin: -12px -13px 0;
   padding: 12px 13px 11px;
-  background: #0a1f3a;
+  background: #0c2340;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -70,10 +70,10 @@
   border-radius: 7px;
   display: grid;
   place-items: center;
-  font-weight: 800;
+  font-weight: 700;
   font-size: 14px;
-  color: #0a1f3a;
-  background: #f5b301;
+  color: #ffffff;
+  background: #0f766e;
   flex-shrink: 0;
 }
 .ee-rail-icon-btn {
@@ -101,7 +101,7 @@
 .ee-rail-back:hover { background: var(--ee-brand-100); }
 .ee-collapsed-rail.ee-rail-navy {
   width: 34px;
-  background: #0a1f3a;
+  background: #0c2340;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -252,10 +252,10 @@
   cursor: pointer;
   padding: 12px 4px;
   color: var(--ee-ink-700);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-transform: none;
   writing-mode: vertical-rl;
   text-orientation: mixed;
 }
@@ -327,17 +327,17 @@
 }
 
 .ee-section-label {
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ee-ink-500);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--ee-ink-700);
   margin: 0 0 6px;
 }
 
 .ee-btn {
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   border: 1px solid var(--ee-ink-300);
   background: var(--ee-ink-0);
@@ -379,8 +379,8 @@
 }
 
 .ee-btn-amber:hover:not(:disabled) {
-  background: #b45309;
-  border-color: #b45309;
+  background: #115e59;
+  border-color: #115e59;
 }
 
 .ee-btn-ghost {
@@ -441,7 +441,7 @@
 .ee-input,
 .ee-select {
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   border: 1px solid var(--ee-ink-300);
   background: var(--ee-ink-0);
   color: var(--ee-ink-900);
@@ -452,17 +452,17 @@
 .ee-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 
 .ee-table th {
   text-align: left;
-  font-size: 10.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--ee-ink-500);
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: -0.01em;
+  color: var(--ee-ink-700);
   padding: 5px 8px;
   border-bottom: 1px solid var(--ee-ink-200);
   background: var(--ee-ink-50);
@@ -486,14 +486,15 @@
 }
 
 .ee-badge {
-  display: inline-flex;
+  display: inline;
   align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  padding: 0;
+  border-radius: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  background: transparent;
 }
 
 .ee-badge-ok {
@@ -512,15 +513,15 @@
 }
 
 .ee-badge-info {
-  background: var(--ee-brand-100);
-  color: var(--ee-brand-700);
+  background: transparent;
+  color: var(--ee-ink-700);
 }
 
 .ee-impact-bar {
   position: relative;
   z-index: 6;
   flex-shrink: 0;
-  background: #0a1f3a;
+  background: #0c2340;
   color: #ffffff;
   border-bottom: 1px solid rgba(255, 255, 255, 0.18);
   padding: 5px 12px;
@@ -546,11 +547,11 @@
 }
 
 .ee-kpi-box-label {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--ee-ink-500);
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: -0.01em;
+  color: var(--ee-ink-600);
 }
 
 .ee-kpi-box-val {
@@ -561,8 +562,8 @@
 }
 
 .ee-kpi-box-sub {
-  font-size: 11px;
-  color: var(--ee-ink-500);
+  font-size: 13px;
+  color: var(--ee-ink-600);
   margin-top: 1px;
 }
 
@@ -570,33 +571,48 @@
 .rl-breadcrumb {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 12px;
   flex-wrap: wrap;
-  font-size: 12px;
+  font-size: 13px;
+}
+
+.rl-breadcrumb-track {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .rl-breadcrumb-dark {
-  padding: 7px 12px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  margin-bottom: 12px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  margin-bottom: 10px;
   justify-content: space-between;
 }
 
 .rl-breadcrumb-step {
   all: unset;
   cursor: pointer;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
+  padding: 6px 10px;
+  border-radius: 0;
+  font-size: 13px;
   font-weight: 600;
-  transition: background 80ms, color 80ms, border-color 80ms;
+  line-height: 1.2;
+  transition: background-color 160ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)), color 160ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.rl-breadcrumb-track .rl-breadcrumb-step + .rl-breadcrumb-step {
+  border-left: 1px solid var(--border);
 }
 
 .rl-breadcrumb-dark .rl-breadcrumb-step {
   color: var(--text-muted);
-  border: 1px solid transparent;
 }
 
 .rl-breadcrumb-dark .rl-breadcrumb-step:hover {
@@ -608,22 +624,44 @@
   color: #ffffff;
   background: var(--accent);
 }
+.rl-breadcrumb-step:focus-visible {
+  outline: 2px solid var(--accent-bright, #2dd4bf);
+  outline-offset: -2px;
+}
+
+.rl-breadcrumb-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rl-breadcrumb-meta strong { color: var(--text-strong); font-weight: 600; }
+.rl-breadcrumb-status { color: var(--accent); font-weight: 600; }
+.rl-breadcrumb-meta code {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 13px;
+  color: var(--text-faint);
+}
+
+.rl-breadcrumb-ee .rl-breadcrumb-track {
+  border-color: var(--ee-ink-300, #c5d4df);
+  background: var(--ee-ink-0, #f7fafc);
+}
 
 .rl-breadcrumb-ee .rl-breadcrumb-step {
-  color: rgba(255, 255, 255, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
+  color: var(--ee-ink-700, #244056);
 }
 
 .rl-breadcrumb-ee .rl-breadcrumb-step:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.16);
+  color: var(--ee-ink-900, #0c2340);
+  background: var(--ee-ink-100, #e7f0f5);
 }
 
 .rl-breadcrumb-ee .rl-breadcrumb-step.active {
-  color: #0a1f3a;
-  background: #f5b301;
-  border-color: #f5b301;
+  color: #ffffff;
+  background: #0f766e;
 }
 
 .ee-toolbar > div {

@@ -402,7 +402,7 @@ export function LiveStormPanel({
                   className="ee-chip"
                   aria-pressed={weatherControls.showGtwo}
                   onClick={weatherControls.onToggleGtwo}
-                  style={weatherControls.showGtwo ? { background: '#d97706', borderColor: '#d97706', color: '#fff' } : undefined}
+                  style={weatherControls.showGtwo ? { background: '#0f766e', borderColor: '#0f766e', color: '#fff' } : undefined}
                 >
                   7-day GTWO{weatherControls.gtwoCount ? ` (${weatherControls.gtwoCount})` : ''}
                 </button>

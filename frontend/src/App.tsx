@@ -525,7 +525,7 @@ export function App() {
                     padding: '8px 12px',
                   }}
                 >
-                  <div style={{ fontSize: 12 }}>
+                  <div>
                     <strong>{selectedProg.cedentName}</strong> · {selectedProg.programmeName}{' '}
                     <span className="badge" style={{ marginLeft: 6 }}>{selectedProg.status}</span>
                   </div>
