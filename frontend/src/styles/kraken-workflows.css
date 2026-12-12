@@ -324,7 +324,13 @@
 
 /* Default laptop columns stay in the page flow so the header can stick.
    Extra columns still scroll inside the wrap. Below a laptop the same
-   columns keep their width and scroll instead of collapsing the names. */
+   columns keep their width and scroll instead of collapsing the names.
+   Only the ledger's own header row is pinned. Nested tables inside an
+   open dossier scroll on their own and must not inherit this offset. */
+.kraken-ledger {
+  --ledger-sticky-top: 6rem;
+  --ledger-filter-offset: 2.35rem;
+}
 .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) {
   overflow: visible;
 }
@@ -338,43 +344,52 @@
     min-width: 58rem;
   }
 
-  .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) .ledger-table thead tr:first-child th {
+  .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) > .ledger-table > thead > tr:first-child > th {
     top: 0;
   }
 
-  .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) .ledger-table thead .filter-row th {
-    top: 1.75rem;
+  .kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) > .ledger-table > thead > .filter-row > th {
+    top: var(--ledger-filter-offset);
   }
 }
 
-.kraken-ledger .ledger-table thead tr:first-child th {
+.kraken-ledger .table-wrap > .ledger-table > thead > tr:first-child > th {
   position: sticky;
-  top: 6rem;
+  top: var(--ledger-sticky-top);
   z-index: 7;
   background: var(--surface);
 }
 
-.kraken-ledger .ledger-table thead .filter-row th {
+.kraken-ledger .table-wrap > .ledger-table > thead > .filter-row > th {
   position: sticky;
-  top: calc(6rem + 1.75rem);
+  top: calc(var(--ledger-sticky-top) + var(--ledger-filter-offset));
   z-index: 6;
   background: var(--surface);
 }
 
-.kraken-ledger .table-wrap:has(> .ledger-table.ledger-expanded) .ledger-table thead tr:first-child th {
+.kraken-ledger .table-wrap:has(> .ledger-table.ledger-expanded) > .ledger-table > thead > tr:first-child > th {
   top: 0;
 }
 
-.kraken-ledger .table-wrap:has(> .ledger-table.ledger-expanded) .ledger-table thead .filter-row th {
-  top: 1.75rem;
+.kraken-ledger .table-wrap:has(> .ledger-table.ledger-expanded) > .ledger-table > thead > .filter-row > th {
+  top: var(--ledger-filter-offset);
 }
 
 @media (max-width: 900px) {
-  .kraken-ledger .ledger-table thead tr:first-child th {
+  .kraken-ledger .table-wrap > .ledger-table > thead > tr:first-child > th {
     top: 0;
   }
 
-  .kraken-ledger .ledger-table thead .filter-row th {
-    top: 1.75rem;
+  .kraken-ledger .table-wrap > .ledger-table > thead > .filter-row > th {
+    top: var(--ledger-filter-offset);
   }
+}
+
+/* An open dossier is taller than the viewport. A page-pinned header and
+   filter row then sit on the layer and burn tables. Let that header scroll
+   with the ledger until the dossier is closed. */
+.kraken-ledger .table-wrap:has(> .ledger-table tr.dossier-expand-row) > .ledger-table > thead > tr:first-child > th,
+.kraken-ledger .table-wrap:has(> .ledger-table tr.dossier-expand-row) > .ledger-table > thead > .filter-row > th {
+  position: static;
+  top: auto;
 }

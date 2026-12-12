@@ -1778,7 +1778,7 @@ export function ExposureMap({
               <strong>VITE_MAPBOX_TOKEN is not configured.</strong> Showing the same data as a table so the
               workflow stays usable.
             </div>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
+            <table className="map-fallback-table">
               <thead>
                 <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
                   <SortableTh column="geo" sort={fallbackSort} onSort={onFallbackSort}>Geography</SortableTh>

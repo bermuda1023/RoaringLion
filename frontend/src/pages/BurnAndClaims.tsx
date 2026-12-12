@@ -1673,7 +1673,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               </div>
             </div>
             {Array.isArray(bc.yearlyRows) && bc.yearlyRows.length > 0 && (
-              <div className="table-wrap" style={{ maxHeight: 220, overflowY: 'auto' }}>
+              <div className="table-wrap table-scroll">
                 <table className="compact-table">
                   <thead>
                     <tr>
@@ -1724,7 +1724,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               </div>
             )}
             {Array.isArray(bc.eventRows) && bc.eventRows.length > 0 && (
-              <div className="table-wrap" style={{ maxHeight: 280, overflowY: 'auto', marginTop: 10 }}>
+              <div className="table-wrap table-scroll" style={{ marginTop: 10 }}>
                 <table className="compact-table">
                   <thead>
                     <tr>
