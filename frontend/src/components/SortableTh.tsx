@@ -25,6 +25,7 @@ export function SortableTh({
   return (
     <th
       className={className}
+      data-col={column}
       title={title}
       aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
       onMouseDown={onMouseDown}

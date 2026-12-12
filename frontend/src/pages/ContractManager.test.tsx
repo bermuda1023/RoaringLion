@@ -650,6 +650,9 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
       </QueryClientProvider>,
     );
 
+    expect(await screen.findByText('Unlinked Cedent')).toBeTruthy();
+    fireEvent.click(screen.getByText('More columns'));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Incep / Exp' }));
     // Inception & expiry dates appear in the programme ledger row
     expect(await screen.findByText('2027-04-01')).toBeTruthy();
     fireEvent.click(screen.getByText('Unlinked Cedent').closest('tr')!);
@@ -771,6 +774,10 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     );
 
     expect(await screen.findByText('Gulf Mutual')).toBeTruthy();
+    fireEvent.click(screen.getByText('More columns'));
+    for (const name of ['Fund', 'Written', 'Estimated signed', 'Signed', 'Brokerage']) {
+      fireEvent.click(screen.getByRole('checkbox', { name }));
+    }
     const labels = within(screen.getByTestId('deal-list'))
       .getAllByRole('columnheader')
       .map((th) => (th.textContent ?? '').replace(/[▲▼]/g, '').trim());
@@ -817,6 +824,8 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     );
 
     await screen.findByText('US Wind Occ + Agg Tower');
+    fireEvent.click(screen.getByText('More columns'));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Brokerage' }));
     expect(screen.getByTestId('brokerage-prog-farmers-us-27').textContent).toBe('10.0%');
     expect(screen.getByTestId('brokerage-prog-retro-unl-27').textContent).toBe('0.0%');
 
