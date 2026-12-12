@@ -159,6 +159,11 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
     if pref_prov == "GEMINI" and (stored_key or gem_key):
         return "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), (stored_key or gem_key), "https://generativelanguage.googleapis.com"
 
+    # Auto-detect still uses a saved key when the chosen model is Grok.
+    # Otherwise a pasted key sits unused and an environment key, if any, is called instead.
+    if pref_prov == "AUTO" and stored_key and pref_model.lower().startswith("grok"):
+        return "GROK", pref_model, stored_key, GROK_BASE_URL
+
     # AUTO resolution across configured environment keys
     if gem_key:
         return "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), gem_key, "https://generativelanguage.googleapis.com"
@@ -287,18 +292,21 @@ def complete_json_agnostic(
                 headers["Authorization"] = f"Bearer {api_key}"
             body: dict[str, Any] = {
                 "model": model,
-                "temperature": 0.2,
                 "messages": [
                     {"role": "system", "content": system_prompt + " Respond strictly with valid JSON."},
                     {"role": "user", "content": user_str},
                 ],
             }
+            # Some Grok models reject temperature and then the ask path used to
+            # discard the whole call. Leave sampling at the provider default.
+            if prov != "GROK":
+                body["temperature"] = 0.2
             if prov == "OPENAI":
                 body["response_format"] = {"type": "json_object"}
             resp = httpx.post(url, headers=headers, json=body, timeout=timeout_s)
             if resp.status_code == 200:
-                txt = resp.json()["choices"][0]["message"]["content"]
-                return _extract_json_dict(txt), prov, model
+                message = (resp.json().get("choices") or [{}])[0].get("message") or {}
+                return _provider_reply(message, keep_prose=prov == "GROK"), prov, model
 
         elif prov == "ANTHROPIC":
             resp = httpx.post(
@@ -341,6 +349,42 @@ def complete_json_agnostic(
         pass
 
     return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
+
+
+def _message_text(message: Any) -> str:
+    if isinstance(message, str):
+        return message.strip()
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(str(part.get("text") or part.get("content") or ""))
+            else:
+                parts.append(str(part or ""))
+        content = "".join(parts)
+    text = str(content or "").strip()
+    if text:
+        return text
+    return str(message.get("reasoning_content") or "").strip()
+
+
+def _provider_reply(message: Any, *, keep_prose: bool) -> dict[str, Any] | None:
+    """Use a JSON answer when the model returned one. A Grok prose reply is still an answer."""
+    text = _message_text(message)
+    parsed = _extract_json_dict(text)
+    if isinstance(parsed, dict):
+        answer = str(parsed.get("answer") or parsed.get("summary") or "").strip()
+        headline = str(parsed.get("headline") or "").strip()
+        if answer or headline:
+            if not answer:
+                parsed = {**parsed, "answer": headline}
+            return parsed
+    if keep_prose and text:
+        return {"headline": "", "answer": text}
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _extract_json_dict(text: str) -> dict[str, Any] | None:

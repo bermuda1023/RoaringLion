@@ -457,7 +457,7 @@ def ask_platform_question(
             parsed, provider, model = llm_router.complete_json_agnostic(
                 system_prompt=system_prompt,
                 user_payload=payload,
-                timeout_s=22.0,
+                timeout_s=60.0,
             )
         except Exception:
             parsed = None
