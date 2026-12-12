@@ -104,19 +104,32 @@ def _opt_float(raw: Any) -> float | None:
 
 
 def _layer_share_and_premium(node: Any, default_signed: float = 1.0) -> tuple[float, float]:
+    """Share the kernel applied, and deposit at 100% of limit.
+
+    A missing placed share is the kernel default of 1.0 unless the caller passes the
+    programme signed line as the booked share. A cascading tower is one layer at the
+    first tranche's share, or at that default when the first tranche names no share.
+    """
     p = node.params
     if node.node_type == NodeType.CASCADING_TOWER:
         subs = p.get("layers", []) or []
-        share = _safe_float(subs[0].get("placedShare"), default_signed) if subs else default_signed
-        return share, sum(_safe_float(l.get("depositPremium"), 0.0) for l in subs)
-    return _safe_float(p.get("placedShare"), default_signed), _safe_float(p.get("depositPremium"), 0.0)
+        if not subs:
+            return default_signed, 0.0
+        prem_100 = sum(_safe_float(layer.get("depositPremium"), 0.0) for layer in subs)
+        first = _opt_float(subs[0].get("placedShare"))
+        return (default_signed if first is None else first), prem_100
+    explicit = _opt_float(p.get("placedShare"))
+    share = default_signed if explicit is None else explicit
+    return share, _safe_float(p.get("depositPremium"), 0.0)
 
 
 def _layer_limit_1x(node: Any, fallback_limit: float) -> float:
     p = node.params
     if node.node_type == NodeType.CASCADING_TOWER:
         subs = p.get("layers", []) or []
-        total = sum(_safe_float(l.get("occLimit"), 0.0) for l in subs)
+        if not subs:
+            return fallback_limit
+        total = sum(_safe_float(layer.get("occLimit"), 0.0) for layer in subs)
         return total if total > 0 else fallback_limit
     for key in ("occLimit", "aggLimit", "limit", "aggCap"):
         val = _opt_float(p.get(key))
@@ -372,7 +385,11 @@ def extract_rollup_layers(
             if not target_layers:
                 continue
             wanted_lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
-            target_layer = next((n for n in target_layers if n.node_id == wanted_lid), target_layers[0])
+            if not wanted_lid:
+                continue
+            target_layer = next((n for n in target_layers if n.node_id == wanted_lid), None)
+            if target_layer is None:
+                continue
             target_key = (target_prog.programme_id, target_layer.node_id)
             if target_key in claimed_targets:
                 continue
@@ -402,7 +419,8 @@ def extract_rollup_layers(
                 layer_inputs = [e for e in in_edges if nodes_by_id[e.source].node_type in LAYER_NODE_TYPES]
                 if len(in_edges) == 1 and layer_inputs:
                     e = layer_inputs[0]
-                    share, upstream_premium = _layer_share_and_premium(nodes_by_id[e.source], prog.signed_line)
+                    # The kernel applies 1.0 when placedShare is omitted. Restate from that, not the signed line.
+                    share, upstream_premium = _layer_share_and_premium(nodes_by_id[e.source])
                     upstream_share = share * e.sign * e.weight
                 inv_up = (1.0 / upstream_share) if upstream_share > 1e-12 else 0.0
                 rip_mult = (target_prem_1x / upstream_premium) if (upstream_premium and upstream_premium > 0) else 1.0
@@ -502,20 +520,32 @@ def extract_rollup_layers(
                 continue
             if (prog.programme_id, node.node_id) in claimed_targets:
                 continue
-            placed, prem_1x = _layer_share_and_premium(node, prog.signed_line)
+            kernel_share, prem_1x = _layer_share_and_premium(node)
+            book_share, _ = _layer_share_and_premium(node, prog.signed_line)
+            placed = book_share
             lim_1x = _layer_limit_1x(node, prog.limit)
             _, att_1x = _layer_limit_attachment(node)
             node_struct = _layer_structure_type(node)
-            inv_placed = 1.0 / max(placed, 1e-6)
+            inv_placed = 1.0 / max(kernel_share, 1e-6)
+            book_over_kernel = book_share / max(kernel_share, 1e-6)
             raw_loss = ann_map[node.node_id]
             raw_rip = rip_map[node.node_id]
             raw_occ = None
             if occ_by_prog is not None:
                 raw_occ = (occ_by_prog.get(prog.programme_id) or {}).get(node.node_id)
-            exp_rip_placed = float(np.mean(raw_rip)) if len(raw_rip) else 0.0
-            exp_rip_1x = exp_rip_placed * inv_placed
-            loss_placed = raw_loss if include_placed else _EMPTY_F64
-            rip_placed = raw_rip if (include_placed and include_rip_vecs) else _EMPTY_F64
+            mean_rip = float(np.mean(raw_rip)) if len(raw_rip) else 0.0
+            exp_rip_1x = mean_rip * inv_placed
+            exp_rip_placed = exp_rip_1x * book_share
+            if include_placed and abs(book_over_kernel - 1.0) < 1e-12:
+                loss_placed = raw_loss
+            elif include_placed:
+                loss_placed = raw_loss * book_over_kernel
+            else:
+                loss_placed = _EMPTY_F64
+            if include_placed and include_rip_vecs:
+                rip_placed = raw_rip if abs(book_over_kernel - 1.0) < 1e-12 else raw_rip * book_over_kernel
+            else:
+                rip_placed = _EMPTY_F64
             if include_1x:
                 loss_1x = raw_loss if abs(inv_placed - 1.0) < 1e-12 else raw_loss * inv_placed
                 rip_1x = (

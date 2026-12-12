@@ -684,12 +684,12 @@ def test_frontier_reprices_each_point_from_the_sweep_book(monkeypatch):
     real = opt.reprice_market_retro
     seen: list[tuple[float, ...]] = []
 
-    def wrapped(items, mat, weights, req, yelt):
+    def wrapped(items, mat, weights, req, yelt, **kwargs):
         prem = tuple(
             round(float(it["prem_1x"]), 6) for it in items if it.get("retro_market") and not it.get("retro_blocked")
         )
         seen.append(prem)
-        return real(items, mat, weights, req, yelt)
+        return real(items, mat, weights, req, yelt, **kwargs)
 
     monkeypatch.setattr(opt, "reprice_market_retro", wrapped)
     response = client.post(

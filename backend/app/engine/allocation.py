@@ -121,6 +121,15 @@ def compute_gross_net_retro_allocation(
             "premium": entry.premium,
         })
 
+    currencies = {(p.currency or "USD") for p in programmes}
+    if len(currencies) > 1:
+        raise ValueError(
+            "These programmes are not in one currency ("
+            + ", ".join(sorted(currencies))
+            + "). Convert them before allocating."
+        )
+    currency = next(iter(currencies), "USD")
+
     mat = np.vstack(layer_vecs) if layer_vecs else np.zeros((0, yelt.num_trials))
     rip_mat = np.vstack(rip_vecs) if rip_vecs else np.zeros((0, yelt.num_trials))
     m = mat.shape[0]
@@ -258,7 +267,7 @@ def compute_gross_net_retro_allocation(
     return RetroAllocationResponse(
         view=req.view,
         allocation_method=req.allocation_method,
-        currency="USD",
+        currency=currency,
         compute_ms=compute_ms,
         retro_cost_conservation_error=conservation_err,
         waterfall=waterfall,

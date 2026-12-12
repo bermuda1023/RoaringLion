@@ -16,7 +16,8 @@ def get_data_dir() -> Path:
 
 
 def get_database_url() -> str:
-    env_url = os.getenv("ROARING_LION_DB_URL")
+    # Compose, ECS, and Helm set DATABASE_URL. ROARING_LION_DB_URL still wins when both are set.
+    env_url = os.getenv("ROARING_LION_DB_URL") or os.getenv("DATABASE_URL")
     if env_url:
         return env_url
     db_path = get_data_dir() / "roaring_lion.db"

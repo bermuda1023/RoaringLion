@@ -806,6 +806,11 @@ def build_deal_analytics(
     for prog in book:
         if prog.programme_id == subject.programme_id:
             continue
+        if (prog.currency or "USD") != (subject.currency or "USD"):
+            limitations.append(
+                f"{prog.programme_name} is in {prog.currency or 'USD'} and is left out of the {subject.currency or 'USD'} portfolio."
+            )
+            continue
         status = _status(prog)
         if status in _DEAD:
             continue

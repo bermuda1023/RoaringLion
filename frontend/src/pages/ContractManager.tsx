@@ -1208,11 +1208,21 @@ export function ContractManager({
                     onClick={() => setActiveId((prev) => (prev === c.programmeId ? null : c.programmeId))}
                     className={isSelected ? 'row-selected' : undefined}
                     style={{ cursor: 'pointer' }}
-                    aria-expanded={isSelected}
                   >
                     <td className="mono" style={{ color: 'var(--accent-soft)' }}>
                       <span className="row-chevron" aria-hidden="true">{isSelected ? '▾' : '▸'}</span>
-                      {c.profile?.uniqueCode || c.programmeId}
+                      <button
+                        type="button"
+                        aria-expanded={isSelected}
+                        aria-label={`${isSelected ? 'Close' : 'Open'} dossier for ${c.profile?.uniqueCode || c.programmeId}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setActiveId((prev) => (prev === c.programmeId ? null : c.programmeId));
+                        }}
+                        style={{ background: 'none', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: 'pointer' }}
+                      >
+                        {c.profile?.uniqueCode || c.programmeId}
+                      </button>
                     </td>
                     <td style={{ fontWeight: 600 }} title={c.cedentName}>{c.cedentName}</td>
                     <td title={c.programmeName}>{c.programmeName}</td>

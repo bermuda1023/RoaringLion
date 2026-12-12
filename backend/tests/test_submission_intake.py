@@ -67,12 +67,12 @@ def _make_sample_xlsx() -> bytes:
     ws.append(["Region/Peril", "US-FL-WS, US-TX-WS"])
     ws.append([])
     ws.append(["Layer", "Name", "Type", "Limit", "Attachment", "Premium", "ROL", "Line"])
-    ws.append(["L1", "Primary Cat XL", "OCC_XL", 20, 40, 4.4, "22%", "15%"])
-    ws.append(["L2", "Top Cat XL", "OCC_XL", 30, 60, 4.2, "14%", "10%"])
+    ws.append(["L1", "Primary Cat XL", "OCC_XL", "20m", "40m", "4.4m", "22%", "15%"])
+    ws.append(["L2", "Top Cat XL", "OCC_XL", "30m", "60m", "4.2m", "14%", "10%"])
     ws.append([])
     ws.append(["Year", "Event", "Ground Up Loss", "Region Peril"])
-    ws.append([2022, "Hurricane Ian", 88.5, "US-FL-WS"])
-    ws.append([2017, "Hurricane Irma", 54.0, "US-FL-WS"])
+    ws.append([2022, "Hurricane Ian", "88.5m", "US-FL-WS"])
+    ws.append([2017, "Hurricane Irma", "54m", "US-FL-WS"])
 
     out = io.BytesIO()
     wb.save(out)
@@ -430,7 +430,7 @@ def test_poll_email_inbox_uses_body_peek_verified_tls_and_handles_oversized_and_
     msg_mixed.set_content("Contains one oversized PDF and one valid YELT CSV.")
     msg_mixed.add_attachment(b"x" * 400, maintype="application", subtype="pdf", filename="huge_slip.pdf")
     msg_mixed.add_attachment(
-        b"trial_id,event_id,loss_amount\n1,1001,25.0\n",
+        b"trial_id,event_id,day_of_year,loss_amount\n1,1001,240,25.0\n",
         maintype="text",
         subtype="csv",
         filename="valid_sibling.csv",
@@ -627,7 +627,7 @@ def test_imap_poll_defers_in_limit_attachments_across_polls_without_marking_seen
     msg.set_content("All three files are within the per-file size limit.")
     for i in range(1, 4):
         msg.add_attachment(
-            f"trial_id,event_id,loss_amount\n1,{2000 + i},{10 * i}.0\n".encode("utf-8"),
+            f"trial_id,event_id,day_of_year,loss_amount\n1,{2000 + i},240,{10 * i}.0\n".encode("utf-8"),
             maintype="text",
             subtype="csv",
             filename=f"part_{i}.csv",
@@ -707,7 +707,7 @@ def test_imap_second_poll_of_fully_ingested_unseen_message_creates_no_body_draft
     msg["Subject"] = "Already ingested submission"
     msg.set_content("Cover email body text")
     msg.add_attachment(
-        b"trial_id,event_id,loss_amount\n1,3001,15.0\n",
+        b"trial_id,event_id,day_of_year,loss_amount\n1,3001,240,15.0\n",
         maintype="text",
         subtype="csv",
         filename="already_stored.csv",
@@ -715,7 +715,7 @@ def test_imap_second_poll_of_fully_ingested_unseen_message_creates_no_body_draft
     raw_msg = msg.as_bytes()
 
     # First ingest via webhook so the attachment is already in watched_ingestions
-    yelt_b64 = base64.b64encode(b"trial_id,event_id,loss_amount\n1,3001,15.0\n").decode("ascii")
+    yelt_b64 = base64.b64encode(b"trial_id,event_id,day_of_year,loss_amount\n1,3001,240,15.0\n").decode("ascii")
     w = client.post(
         "/api/intake/email/ingest",
         json={
@@ -1549,7 +1549,7 @@ def test_imap_quarantines_poison_yelt_while_ingesting_valid_sibling_pdf(monkeypa
     msg["Subject"] = "Poison YELT + Valid PDF"
     msg.set_content("Attached YELT and slip")
     msg.add_attachment(
-        b"trial_id,event_id,loss_amount\n5000000,1001,10.0\n",
+        b"trial_id,event_id,day_of_year,loss_amount\n5000000,1001,240,10.0\n",
         maintype="text",
         subtype="csv",
         filename="poison_yelt.csv",

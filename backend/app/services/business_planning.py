@@ -434,6 +434,12 @@ def _project_existing_deal(
             p[lim_key] = p_lim_val
         if att_key and p_att is not None:
             p[att_key] = p_att
+        # An ILW pays between trigger and exhaustion. A plan that moves the
+        # trigger keeps the same width so exhaustion stays above the trigger.
+        if node.node_type == NodeType.ILW_OPTION and p_att is not None:
+            exh = _opt_float(p.get("exhaustion"))
+            if exh is not None and b_att is not None:
+                p["exhaustion"] = round(p_att + max(0.0, exh - b_att), 4)
         p["depositPremium"] = p_prem_1x
         p["placedShare"] = p_share_val
         node.params = p

@@ -131,14 +131,15 @@ export function SimSetCatalog() {
           <span>Upload Event Loss Table</span>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <input type="file" accept=".csv,.parquet" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-          <input value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="Simulation Set Name" style={{ width: 180 }} />
-          <input value={trialCol} autoComplete="off" onChange={(e) => setTrialCol(e.target.value)} placeholder="e.g. trial_id" style={{ width: 110 }} />
-          <input value={eventCol} autoComplete="off" onChange={(e) => setEventCol(e.target.value)} placeholder="e.g. event_id" style={{ width: 110 }} />
-          <input value={lossCol} autoComplete="off" onChange={(e) => setLossCol(e.target.value)} placeholder="e.g. loss_amount" style={{ width: 130 }} />
-          <input value={rpCol} autoComplete="off" onChange={(e) => setRpCol(e.target.value)} placeholder="e.g. region_peril_key" style={{ width: 160 }} />
+          <input type="file" aria-label="Event loss table file" accept=".csv,.parquet" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+          <input aria-label="Simulation set name" value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="Simulation Set Name" style={{ width: 180 }} />
+          <input aria-label="Trial column" value={trialCol} autoComplete="off" onChange={(e) => setTrialCol(e.target.value)} placeholder="e.g. trial_id" style={{ width: 110 }} />
+          <input aria-label="Event column" value={eventCol} autoComplete="off" onChange={(e) => setEventCol(e.target.value)} placeholder="e.g. event_id" style={{ width: 110 }} />
+          <input aria-label="Loss column" value={lossCol} autoComplete="off" onChange={(e) => setLossCol(e.target.value)} placeholder="e.g. loss_amount" style={{ width: 130 }} />
+          <input aria-label="Region peril column" value={rpCol} autoComplete="off" onChange={(e) => setRpCol(e.target.value)} placeholder="e.g. region_peril_key" style={{ width: 160 }} />
           <input
             type="number"
+            aria-label="Number of trials"
             value={numTrials}
             placeholder="Trials"
             onChange={(e) => setNumTrials(e.target.value.trim() === '' ? '' : Number(e.target.value))}

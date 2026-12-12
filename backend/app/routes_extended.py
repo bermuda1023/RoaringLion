@@ -634,6 +634,12 @@ def create_extended_router(
             ind_sim_id=ind_sim_id,
         )
         non_ilw = [d for d in proforma_deals if not is_ilw_programme(d.structure, d.instrument)]
+        # A plan's new deals are not in the live book. Keep them ahead of the page
+        # so the first candidates page still shows the hypothetical that was just added.
+        live_ids = {c.programme_id for c in contract_store.list_contracts()}
+        non_ilw = [d for d in non_ilw if d.programme_id not in live_ids] + [
+            d for d in non_ilw if d.programme_id in live_ids
+        ]
         term = (search or "").strip().lower()
         if term:
             filtered = [
@@ -718,10 +724,9 @@ def create_extended_router(
                 resolved = resolve_as_if_events(req.events)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            save_as_if_burn_events(req.programme_id, resolved)
         prior = load_as_if_burn_events(c.prior_contract_id) if c.prior_contract_id else []
         try:
-            return evaluate_burning_cost(
+            result = evaluate_burning_cost(
                 req,
                 prog,
                 lineage,
@@ -731,6 +736,9 @@ def create_extended_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if resolved is not None:
+            save_as_if_burn_events(req.programme_id, resolved)
+        return result
 
     @router.get("/api/pcs/events")
     def list_pcs_events(
@@ -935,7 +943,7 @@ def create_extended_router(
     @router.get("/api/optimizer/layers", response_model=list[OptimizerLayerCatalogItem])
     def get_optimizer_layers(
         view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
-        mode: str = Query(default="FORWARD_PLANNING"),
+        mode: OptimizerMode = Query(default="FORWARD_PLANNING"),
         included_statuses: list[ProgrammeStatus] | None = Query(default=None, alias="includedStatuses"),
         business_plan_id: str | None = Query(default=None, alias="businessPlanId"),
     ) -> list[OptimizerLayerCatalogItem]:
@@ -944,12 +952,11 @@ def create_extended_router(
         Prefer `/api/optimizer/candidates` for a page. This catalog is what book-wide participation
         presets apply to, so an in-force ILW hedge is visible from any page.
         """
-        safe_mode: OptimizerMode = "CURRENT" if mode == "CURRENT" else "FORWARD_PLANNING"
         if business_plan_id:
             deals, lookup, _, _ = _plan_optimizer_universe(business_plan_id, with_ilw_hedges=True)
             eff_statuses: list[ProgrammeStatus] | None = list(ProgrammeStatus)
         else:
-            deals, lookup, _ = _optimizer_universe(safe_mode, included_statuses or None, with_ilw_hedges=True)
+            deals, lookup, _ = _optimizer_universe(mode, included_statuses or None, with_ilw_hedges=True)
             eff_statuses = included_statuses or None
         try:
             return list_optimizable_layers(
@@ -957,7 +964,7 @@ def create_extended_router(
                 yelt=sim_store.get_yelt(base_sim_id),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 view=view,
-                mode=safe_mode,
+                mode=mode,
                 included_statuses=eff_statuses,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
@@ -1358,7 +1365,10 @@ def create_extended_router(
 
     @router.post("/api/pricing/technical", response_model=TechnicalPricingResponse)
     def technical_pricing(req: TechnicalPricingRequest) -> TechnicalPricingResponse:
-        return compute_technical_pricing(req)
+        try:
+            return compute_technical_pricing(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/api/periods/seasonal", response_model=SeasonalEarningResponse)
     def seasonal_earning(

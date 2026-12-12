@@ -156,7 +156,11 @@ def _rolled_up_programme_events(
             if not target_layers:
                 continue
             wanted_lid = str(px.params.get("layerNodeId") or "").strip()
-            target_layer = next((n for n in target_layers if n.node_id == wanted_lid), target_layers[0])
+            if not wanted_lid:
+                continue
+            target_layer = next((n for n in target_layers if n.node_id == wanted_lid), None)
+            if target_layer is None:
+                continue
             key = (target_prog.programme_id, target_layer.node_id)
             if key in claimed:
                 continue
@@ -170,7 +174,7 @@ def _rolled_up_programme_events(
             layer_inputs = [e for e in in_edges if nodes_by_id[e.source].node_type in LAYER_NODE_TYPES]
             if len(in_edges) == 1 and layer_inputs:
                 e = layer_inputs[0]
-                share, _ = _layer_share_and_premium(nodes_by_id[e.source], prog.signed_line)
+                share, _ = _layer_share_and_premium(nodes_by_id[e.source])
                 upstream_share = share * e.sign * e.weight
             scale = (target_signed / upstream_share) if upstream_share > 1e-12 else 0.0
             contrib = raw_ev * scale

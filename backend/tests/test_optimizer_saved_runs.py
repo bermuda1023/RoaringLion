@@ -6,6 +6,7 @@ pricing engine, which this test does not need and does not call.
 
 from __future__ import annotations
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -15,6 +16,18 @@ from app.db.models import ContractRecord
 from app.services.optimizer_runs import SaveOptimizerRunRequest, register_saved_run_routes
 
 init_engine()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _drop_planted_contract_after_module():
+    """The planted row is only a book-mutation sentinel. Leave it out of the shared test database."""
+    yield
+    with get_session() as db:
+        row = db.get(ContractRecord, "prog-keep-signed")
+        if row is not None:
+            db.delete(row)
+            db.commit()
+
 
 _api = FastAPI()
 register_saved_run_routes(_api)

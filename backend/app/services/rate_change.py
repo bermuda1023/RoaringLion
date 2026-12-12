@@ -223,6 +223,16 @@ def build_programme_rate_change(
             currency=current.currency,
             unavailable_reason="The linked prior-year programme could not be read.",
         )
+    if current.currency and prior.currency and current.currency != prior.currency:
+        return ProgrammeRateChange(
+            prior_programme_id=prior.programme_id,
+            prior_programme_name=prior.programme_name,
+            prior_treaty_year=prior.treaty_year,
+            currency=current.currency,
+            unavailable_reason=(
+                f"Cannot compare {current.currency} with {prior.currency} without a conversion."
+            ),
+        )
     views: dict[str, RateChangeViewOut] = {}
     for view in _VIEWS:
         views[view] = compare_rate_change(

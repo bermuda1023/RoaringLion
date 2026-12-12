@@ -354,7 +354,7 @@ def test_infeasible_reprice_keeps_current_lines_on_the_original_retro_book(monke
             return orig_core(**kwargs)
         return "HiGHS LP", "Infeasible", np.zeros(len(kwargs["items"])), []
 
-    def wrapped_reprice(items, mat, weights, req, yelt):
+    def wrapped_reprice(items, mat, weights, req, yelt, **_ignored):
         for it in items:
             if it.get("retro_market") and float(it["current_share"]) > 0.5:
                 mutated["key"] = it["layer_key"]
