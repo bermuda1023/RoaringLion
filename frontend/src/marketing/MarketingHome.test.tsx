@@ -42,6 +42,10 @@ describe('MarketingHome', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Try it' }));
     const dialog = screen.getByRole('dialog');
     expect(dialog.textContent).toContain('nothing is saved');
+    expect(dialog.textContent).toContain('USD millions');
+    expect(dialog.textContent).toContain('Return period');
+    expect(dialog.textContent).toContain('Exhaustion');
+    expect(dialog.textContent).toContain('1-in-100');
     const before = screen.getByText(/Windstorm on this window/).textContent;
     fireEvent.click(screen.getByRole('radio', { name: 'Earthquake' }));
     const quake = screen.getByText(/Earthquake on this window/).textContent;

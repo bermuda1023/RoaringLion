@@ -10,13 +10,13 @@ const STORY = [
     title: 'Follow the storm into the book',
     body: 'A catalogue year is a track, a day, and a region peril. Windstorm, earthquake, flood, wildfire, and convective storm stay on those codes from the map to the price.',
     t: 0.18,
-    label: 'A cyclone still offshore of an abstract coast.',
+    label: 'A cyclone still offshore of a coast, with an eye and rainbands.',
   },
   {
     title: 'Count value inside the footprint',
     body: 'Insured value is shown by county and state. Individual locations are read only to count value inside the storm shape.',
     t: 0.4,
-    label: 'Aggregated exposure cells lighting as the track comes ashore.',
+    label: 'A coastal city and shore lights brightening as the track comes in.',
   },
   {
     title: 'Pay the window you actually sold',
@@ -132,7 +132,7 @@ export function MarketingHome() {
             </button>
           </div>
           <div className="hero-stage">
-            <CatastropheStage t={0.36} anchor="end" label="A storm track moving toward an abstract coast." />
+            <CatastropheStage t={0.36} anchor="end" label="A hurricane with an eye and rainbands tracking toward a coast." />
           </div>
         </section>
 

@@ -40,10 +40,12 @@ html.kraken-marketing {
 .kraken-home h1 {
   font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
   font-weight: 800;
-  font-size: clamp(3.5rem, 7.5vw, 8rem);
-  line-height: 0.92;
-  letter-spacing: -0.045em;
+  font-size: clamp(3.15rem, 5.6vw, 6rem);
+  line-height: 1.12;
+  letter-spacing: -0.04em;
   max-width: 92%;
+  padding: 0.06em 0.12em 0.16em;
+  overflow: visible;
   text-wrap: balance;
   color: #f4fffd;
 }
@@ -52,7 +54,7 @@ html.kraken-marketing {
   font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
   font-weight: 700;
   font-size: var(--kh-heading);
-  line-height: 1.02;
+  line-height: 1.12;
   letter-spacing: -0.035em;
   text-wrap: balance;
   color: var(--foam);
@@ -200,12 +202,14 @@ html.kraken-marketing {
 
 .hero-copy {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 1.15rem;
+  gap: 1.35rem;
+  overflow: visible;
 }
 
 .hero-copy::before {
@@ -230,11 +234,14 @@ html.kraken-marketing {
   position: relative;
   z-index: 1;
   flex: 1 1 auto;
-  min-height: 11rem;
   width: 100%;
-  margin-top: 0.75rem;
+  min-height: 0;
+  margin-top: 0.5rem;
+  overflow: hidden;
   display: flex;
   align-items: flex-end;
+  justify-content: center;
+  pointer-events: none;
 }
 
 .hero-stage .stage-svg {
@@ -542,6 +549,155 @@ html.kraken-marketing {
   max-width: 68ch;
 }
 
+.instrument {
+  display: grid;
+  grid-template-columns: minmax(16.5rem, 22rem) minmax(0, 1fr);
+  gap: 1.25rem 2rem;
+  align-items: start;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.kraken-home .axis-name {
+  margin-bottom: 0.55rem;
+  font-family: Syne, "Avenir Next", "Segoe UI", sans-serif;
+  font-size: var(--kh-sm);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+
+.kraken-home .axis-unit,
+.kraken-home .window-note {
+  margin-top: 0.55rem;
+  max-width: 42ch;
+  color: var(--foam-soft);
+  font-size: var(--kh-sm);
+  line-height: 1.35;
+}
+
+.tower-plot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.75rem;
+  height: 16rem;
+  min-width: 0;
+}
+
+.curve-plot {
+  display: grid;
+  grid-template-columns: 3.8rem minmax(0, 1fr);
+  grid-template-rows: 16rem auto;
+  min-width: 0;
+}
+
+.scale-col,
+.y-scale,
+.plot-svg-wrap,
+.x-axis {
+  position: relative;
+  min-width: 0;
+}
+
+.curve-plot .y-scale {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.curve-plot .plot-svg-wrap {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.curve-plot .x-axis {
+  grid-column: 2;
+  grid-row: 2;
+}
+
+.curve-panel .axis-unit {
+  padding-left: 3.8rem;
+}
+
+.scale-col,
+.y-scale,
+.plot-svg-wrap {
+  height: 16rem;
+}
+
+.plot-svg-wrap .instrument-svg {
+  width: 100%;
+  height: 100%;
+}
+
+.instrument svg .even-stroke {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1.5px;
+}
+
+.instrument svg .curve-line {
+  stroke-width: 2.5px;
+}
+
+.scale-label,
+.y-tick,
+.x-tick {
+  font-size: var(--kh-sm);
+  line-height: 1.2;
+  color: var(--foam-soft);
+  white-space: nowrap;
+}
+
+.scale-label {
+  position: absolute;
+  right: 0.55rem;
+  left: 0;
+  text-align: right;
+  transform: translateY(50%);
+}
+
+.mark-attachment,
+.mark-exhaustion {
+  font-weight: 600;
+}
+
+.mark-attachment {
+  color: var(--teal-hot);
+}
+
+.mark-exhaustion,
+.mark-return {
+  color: #f4fffd;
+}
+
+.y-tick {
+  position: absolute;
+  right: 0.45rem;
+  transform: translateY(50%);
+  font-variant-numeric: tabular-nums;
+}
+
+.x-axis {
+  height: 1.8rem;
+  margin-top: 0.35rem;
+}
+
+.x-tick {
+  position: absolute;
+  top: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.x-tick-start {
+  transform: translateX(0);
+}
+
+.x-tick-mid {
+  transform: translateX(-50%);
+}
+
+.x-tick-end {
+  transform: translateX(-100%);
+}
+
 @media (max-width: 880px) {
   .kraken-nav a[href^='#'] {
     display: none;
@@ -550,7 +706,8 @@ html.kraken-marketing {
   .split,
   .split.flip,
   .desk-index a,
-  .slider-row {
+  .slider-row,
+  .instrument {
     grid-template-columns: 1fr;
   }
 }

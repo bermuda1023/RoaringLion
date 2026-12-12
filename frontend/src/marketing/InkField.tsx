@@ -5,9 +5,8 @@ interface InkFieldProps {
 }
 
 /**
- * Living ink behind the hero: bathymetry, a bioluminescent eye, and arms
- * that read as both a cyclone and a kraken. One static frame when motion
- * is reduced. The canvas never covers the headline with a full-page scrim.
+ * Living water behind the hero. Swell and a slow current stay under the
+ * headline and under the coastal storm. One static frame when motion is reduced.
  */
 export function InkField({ reduced }: InkFieldProps) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -72,39 +71,32 @@ export function InkField({ reduced }: InkFieldProps) {
         context.stroke();
       }
 
-      const originX = width * 0.74;
-      const originY = height * 0.7;
       const reach = Math.min(width, height);
-      for (let arm = 0; arm < 6; arm += 1) {
+      const currentX = width * 0.3;
+      const currentY = height * 0.82;
+      for (let arm = 0; arm < 3; arm += 1) {
         context.beginPath();
-        const spread = -2.55 + arm * 0.48;
-        const steps = 42;
+        const steps = 32;
         for (let step = 0; step < steps; step += 1) {
           const p = step / (steps - 1);
-          const curl = spread + Math.sin(drift * 0.9 + arm * 0.8 + p * 3.1) * (0.22 + p * 0.28);
-          const length = reach * (0.06 + p * (0.42 + arm * 0.035));
-          const x =
-            originX +
-            Math.cos(curl) * length * -1 +
-            Math.sin(p * 9 + drift * 1.6 + arm) * reach * 0.012 * p;
-          const y = originY + Math.sin(curl) * length * 0.62 - p * height * (0.16 + arm * 0.012);
+          const angle = -0.55 + arm * 0.48 + Math.sin(drift * 0.8 + arm + p * 2.4) * 0.22;
+          const length = reach * (0.05 + p * 0.42);
+          const x = currentX + Math.cos(angle) * length;
+          const y = currentY + Math.sin(angle) * length * 0.32 - p * height * 0.04;
           if (step === 0) context.moveTo(x, y);
           else context.lineTo(x, y);
         }
-        const bright = arm === 2;
-        context.strokeStyle = bright ? 'rgba(126, 240, 228, 0.55)' : `rgba(24, 150, 140, ${0.22 + arm * 0.04})`;
-        context.lineWidth = Math.max(1.2, (bright ? 2.6 : 1.7) * (width / 1400));
+        context.strokeStyle = `rgba(30, 181, 166, ${0.07 + arm * 0.035})`;
+        context.lineWidth = Math.max(7, width / 220);
         context.stroke();
       }
 
-      const glow = context.createRadialGradient(originX, originY, 0, originX, originY, reach * 0.22);
-      glow.addColorStop(0, 'rgba(232, 255, 252, 0.92)');
-      glow.addColorStop(0.18, 'rgba(126, 240, 228, 0.45)');
-      glow.addColorStop(0.45, 'rgba(30, 181, 166, 0.12)');
+      const glow = context.createRadialGradient(currentX, currentY, 0, currentX, currentY, reach * 0.34);
+      glow.addColorStop(0, 'rgba(30, 181, 166, 0.14)');
       glow.addColorStop(1, 'rgba(30, 181, 166, 0)');
       context.fillStyle = glow;
       context.beginPath();
-      context.arc(originX, originY, reach * 0.22, 0, Math.PI * 2);
+      context.arc(currentX, currentY, reach * 0.34, 0, Math.PI * 2);
       context.fill();
 
       if (!reduced && alive) frame = requestAnimationFrame(paint);
