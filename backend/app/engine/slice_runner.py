@@ -1888,6 +1888,223 @@ def _require_catalog_alignment(combined: np.ndarray, column: np.ndarray, kind: s
         )
 
 
+def _unlimited_limit_snapshot() -> LayerStateSnapshot:
+    """Match the occurrence trace: -1 means the annual limit does not run out."""
+    return LayerStateSnapshot(
+        remaining_agg_limit=-1.0,
+        agg_deductible_eroded=0.0,
+        reinstatements_used=0.0,
+        reinstatements_remaining=None,
+        exhausted=False,
+    )
+
+
+def _finite_limit_snapshot(
+    remaining: float,
+    *,
+    exhausted: bool,
+    reinstatements_used: float = 0.0,
+    reinstatements_remaining: float | None = None,
+) -> LayerStateSnapshot:
+    return LayerStateSnapshot(
+        remaining_agg_limit=max(remaining, 0.0),
+        agg_deductible_eroded=0.0,
+        reinstatements_used=reinstatements_used,
+        reinstatements_remaining=reinstatements_remaining,
+        exhausted=exhausted,
+    )
+
+
+def _quota_share_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    """Erode the 100% aggregate cap, the same unit the quota-share kernel uses."""
+    cession = _opt_float(node.params.get("cessionShare"), 0.25)
+    event_cap = _opt_nullable_float(node, "eventCap")
+    agg_cap = _opt_nullable_float(node, "aggCap")
+    states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
+    used = 0.0
+    for gross in subject:
+        if agg_cap is None:
+            states.append((_unlimited_limit_snapshot(), _unlimited_limit_snapshot()))
+            continue
+        before = max(agg_cap - used, 0.0)
+        raw = 0.0
+        if float(gross) > 0.0:
+            raw = float(gross) * cession
+            if event_cap is not None:
+                raw = min(raw, max(event_cap, 0.0))
+        used += min(max(raw, 0.0), before)
+        after = max(agg_cap - used, 0.0)
+        states.append((
+            _finite_limit_snapshot(before, exhausted=before <= 1e-9),
+            _finite_limit_snapshot(after, exhausted=after <= 1e-9),
+        ))
+    return states
+
+
+def _ilw_limit_usage(node: Any, subject: np.ndarray) -> np.ndarray:
+    """100% of `limit` consumed per event. Recoveries in the statement are this times placed share."""
+    trig = _opt_float(node.params.get("trigger"), 40.0)
+    lim = max(_opt_float(node.params.get("limit"), 25.0), 0.0)
+    raw_exh = _opt_nullable_float(node, "exhaustion")
+    exh = raw_exh if (raw_exh is not None and raw_exh > trig) else trig
+    trig_type = str(node.params.get("triggerType") or "BINARY").upper()
+    used = np.zeros(len(subject), dtype=np.float64)
+    if lim <= 0.0 or len(subject) == 0:
+        return used
+    if trig_type == "PRO_RATA" and exh > trig:
+        frac = np.clip((subject - trig) / (exh - trig), 0.0, 1.0)
+        mx = float(frac.max())
+        if mx > 0.0:
+            hit = np.flatnonzero(frac >= mx - 1e-12)
+            if len(hit):
+                used[int(hit[0])] = mx * lim
+    elif trig_type == "AGGREGATE":
+        total = float(np.sum(subject))
+        if total > 1e-12:
+            if exh > trig:
+                frac = float(np.clip((total - trig) / (exh - trig), 0.0, 1.0))
+            else:
+                frac = 1.0 if total >= trig else 0.0
+            if frac > 0.0:
+                used = frac * lim * (np.maximum(subject, 0.0) / total)
+    elif trig_type == "SECOND_EVENT":
+        exceed = subject >= trig
+        count = int(np.count_nonzero(exceed))
+        if count >= 2:
+            used[exceed] = lim / count
+    else:
+        hit = np.flatnonzero(subject >= trig)
+        if len(hit):
+            used[int(hit[0])] = lim
+    return used
+
+
+def _ilw_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    cap = max(_opt_float(node.params.get("limit"), 25.0), 0.0)
+    states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
+    consumed = 0.0
+    for take in _ilw_limit_usage(node, subject):
+        before = max(cap - consumed, 0.0)
+        consumed += min(max(float(take), 0.0), before)
+        after = max(cap - consumed, 0.0)
+        states.append((
+            _finite_limit_snapshot(before, exhausted=before <= 1e-9),
+            _finite_limit_snapshot(after, exhausted=after <= 1e-9),
+        ))
+    return states
+
+
+def _cascade_layer_terms(raw: dict[str, Any]) -> dict[str, float | None]:
+    if "reinstatements" not in raw:
+        reinst: float | None = 0.0
+    elif _is_blank_param(raw.get("reinstatements")):
+        reinst = None
+    else:
+        reinst = float(raw["reinstatements"])
+    occ_limit = max(float(raw["occLimit"]), 0.0)
+    annual = float("inf") if reinst is None else (1.0 + max(reinst, 0.0)) * occ_limit
+    return {
+        "occ_limit": occ_limit,
+        "annual": annual,
+        "reinst": reinst,
+        "cum": 0.0,
+    }
+
+
+def _reinstatement_progress(cum: float, occ_limit: float, reinst: float | None) -> tuple[float, float | None]:
+    if occ_limit <= 0.0:
+        return 0.0, None if reinst is None else max(reinst, 0.0)
+    if reinst is None:
+        return max(cum, 0.0) / occ_limit, None
+    reinstatable = max(reinst, 0.0) * occ_limit
+    used = min(max(cum, 0.0), reinstatable) / occ_limit
+    return used, max(reinst - used, 0.0)
+
+
+def _tower_limit_snapshot(layers: list[dict[str, float | None]]) -> LayerStateSnapshot:
+    if not layers:
+        return _finite_limit_snapshot(0.0, exhausted=False)
+    used_sum = 0.0
+    left_sum = 0.0
+    unlimited_reinst = False
+    remaining_sum = 0.0
+    all_finite_caps_spent = True
+    unlimited_cap = False
+    for layer in layers:
+        annual = float(layer["annual"])
+        cum = float(layer["cum"])
+        used, left = _reinstatement_progress(cum, float(layer["occ_limit"]), layer["reinst"])
+        used_sum += used
+        if left is None:
+            unlimited_reinst = True
+        else:
+            left_sum += left
+        if np.isfinite(annual):
+            rem = max(annual - cum, 0.0)
+            remaining_sum += rem
+            if rem > 1e-9:
+                all_finite_caps_spent = False
+        else:
+            unlimited_cap = True
+            all_finite_caps_spent = False
+    if unlimited_cap:
+        return LayerStateSnapshot(
+            remaining_agg_limit=-1.0,
+            agg_deductible_eroded=0.0,
+            reinstatements_used=used_sum,
+            reinstatements_remaining=None,
+            exhausted=False,
+        )
+    return _finite_limit_snapshot(
+        remaining_sum,
+        exhausted=all_finite_caps_spent,
+        reinstatements_used=used_sum,
+        reinstatements_remaining=None if unlimited_reinst else left_sum,
+    )
+
+
+def _cascading_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    """Walk the tower the way the kernel does. Limits and reinstatements live on each layer."""
+    raw_layers = node.params.get("layers") or []
+    layers = [_cascade_layer_terms(layer) for layer in raw_layers]
+    base = float(raw_layers[0]["occAttachment"]) if raw_layers else 0.0
+    annuals = [float(layer["annual"]) for layer in layers]
+    occ_limits = [float(layer["occ_limit"]) for layer in layers]
+    states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
+    for gross in subject:
+        before = _tower_limit_snapshot(layers)
+        loss = float(gross)
+        if loss > base and layers:
+            cursor = base
+            for index, layer in enumerate(layers):
+                rem_cap = max(annuals[index] - float(layer["cum"]), 0.0)
+                if rem_cap <= 1e-12:
+                    continue
+                avail = min(max(occ_limits[index], 0.0), rem_cap)
+                in_layer = min(max(loss - cursor, 0.0), avail)
+                if in_layer > 0.0:
+                    layer["cum"] = float(layer["cum"]) + in_layer
+                    cursor += in_layer
+                else:
+                    cursor += avail
+                if cursor >= loss:
+                    break
+        states.append((before, _tower_limit_snapshot(layers)))
+    return states
+
+
+def _burn_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
+    if node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
+        return _quota_share_limit_states(node, subject)
+    if node.node_type == NodeType.SURPLUS_SHARE:
+        return [(_unlimited_limit_snapshot(), _unlimited_limit_snapshot()) for _ in subject]
+    if node.node_type == NodeType.ILW_OPTION:
+        return _ilw_limit_states(node, subject)
+    if node.node_type == NodeType.CASCADING_TOWER:
+        return _cascading_limit_states(node, subject)
+    return [(_unlimited_limit_snapshot(), _unlimited_limit_snapshot()) for _ in subject]
+
+
 def _loss_day_of_year(occurrence_datetime: str) -> int:
     text = occurrence_datetime.strip().replace("Z", "+00:00")
     try:
@@ -2001,53 +2218,15 @@ def evaluate_deterministic_run(
                     rip_each = np.zeros(n, dtype=np.float64)
                     if n and rip_annual:
                         rip_each[-1] = rip_annual
-                cap = next(
-                    (
-                        parsed
-                        for key in ("aggCap", "aggLimit", "limit")
-                        if (parsed := _opt_float(node.params.get(key), None)) is not None
-                    ),
-                    None,
-                )
-                remaining = cap
+                # Remaining limit is in 100% units, matching the occurrence and aggregate traces.
+                # A quota share with no aggregate cap, and a surplus share, do not run out.
+                # An ILW pays `limit * placedShare`, so the line is exhausted when `limit` is used.
+                # A cascading tower keeps its caps on the sub-layers, not on the node.
+                limit_states = _burn_limit_states(node, subject)
                 raw_steps = []
                 for i in range(n):
                     ceded = float(ceded_vec[i])
-                    if remaining is None:
-                        # No aggregate limit on this cover. The snapshot is this event, not a zeroed limit.
-                        open_before = max(float(subject[i]), 0.0)
-                        before_state = LayerStateSnapshot(
-                            remaining_agg_limit=open_before,
-                            agg_deductible_eroded=0.0,
-                            reinstatements_used=0.0,
-                            reinstatements_remaining=None,
-                            exhausted=False,
-                        )
-                        after_state = LayerStateSnapshot(
-                            remaining_agg_limit=max(open_before - ceded, 0.0),
-                            agg_deductible_eroded=0.0,
-                            reinstatements_used=0.0,
-                            reinstatements_remaining=None,
-                            exhausted=False,
-                        )
-                    else:
-                        before_rem = float(remaining)
-                        after_rem = max(before_rem - max(ceded, 0.0), 0.0)
-                        before_state = LayerStateSnapshot(
-                            remaining_agg_limit=before_rem,
-                            agg_deductible_eroded=0.0,
-                            reinstatements_used=0.0,
-                            reinstatements_remaining=None,
-                            exhausted=before_rem <= 1e-9,
-                        )
-                        after_state = LayerStateSnapshot(
-                            remaining_agg_limit=after_rem,
-                            agg_deductible_eroded=0.0,
-                            reinstatements_used=0.0,
-                            reinstatements_remaining=None,
-                            exhausted=after_rem <= 1e-9,
-                        )
-                        remaining = after_rem
+                    before_state, after_state = limit_states[i]
                     raw_steps.append({
                         "subject_loss": float(subject[i]),
                         "loss_to_layer": ceded,

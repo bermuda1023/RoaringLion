@@ -152,8 +152,112 @@ def test_quota_share_is_priced_on_the_deterministic_list():
     )
     assert det.layer_statements[0].total_ceded_loss == pytest.approx(50.0)
     step = det.layer_statements[0].steps[0]
-    assert step.state_before.remaining_agg_limit == pytest.approx(100.0)
+    # No aggregate cap, so the limit does not run out. -1 matches the occurrence trace.
+    assert step.state_before.remaining_agg_limit == pytest.approx(-1.0)
+    assert step.state_after.remaining_agg_limit == pytest.approx(-1.0)
     assert step.state_before.exhausted is False
+    assert step.state_after.exhausted is False
+
+
+def _rows(*amounts: float) -> list[DeterministicLossRow]:
+    rows = []
+    for index, amount in enumerate(amounts, start=1):
+        rows.append(
+            DeterministicLossRow(
+                loss_id=f"l{index}",
+                event_name=f"Event {index}",
+                occurrence_datetime=f"2027-06-{index:02d}T12:00:00Z",
+                region_peril_key="US-FL-WS",
+                ground_up_loss=amount,
+            )
+        )
+    return rows
+
+
+def test_shared_line_erodes_the_full_limit_and_a_tower_uses_its_layers():
+    """A 50% ILW line is exhausted once, and a cascading tower does not report the ground-up loss as its limit."""
+    src = GraphNodeSpec(node_id="src", node_type=NodeType.LOSS_SOURCE, label="Source")
+    ilw = GraphNodeSpec(
+        node_id="ilw",
+        node_type=NodeType.ILW_OPTION,
+        label="ILW",
+        params={"trigger": 40.0, "limit": 25.0, "placedShare": 0.5, "triggerType": "BINARY"},
+    )
+    tower = GraphNodeSpec(
+        node_id="tower",
+        node_type=NodeType.CASCADING_TOWER,
+        label="Tower",
+        params={
+            "layers": [
+                {"occLimit": 10.0, "occAttachment": 0.0, "reinstatements": 0, "placedShare": 1.0},
+                {"occLimit": 20.0, "occAttachment": 10.0, "reinstatements": 0, "placedShare": 1.0},
+            ]
+        },
+    )
+    qs = GraphNodeSpec(
+        node_id="qs",
+        node_type=NodeType.QUOTA_SHARE,
+        label="QS",
+        params={"cessionShare": 1.0, "aggCap": 100.0, "placedShare": 0.5},
+    )
+    surplus = GraphNodeSpec(
+        node_id="surplus",
+        node_type=NodeType.SURPLUS_SHARE,
+        label="Surplus",
+        params={"retentionLine": 25.0, "numLines": 4.0, "placedShare": 1.0},
+    )
+    deal = _deal(
+        _graph(
+            [src, ilw, tower, qs, surplus],
+            [
+                GraphEdgeSpec(edge_id="e1", source="src", target="ilw", sign=1, weight=1.0),
+                GraphEdgeSpec(edge_id="e2", source="src", target="tower", sign=1, weight=1.0),
+                GraphEdgeSpec(edge_id="e3", source="src", target="qs", sign=1, weight=1.0),
+                GraphEdgeSpec(edge_id="e4", source="src", target="surplus", sign=1, weight=1.0),
+            ],
+        )
+    )
+    det = evaluate_deterministic_run(
+        DeterministicRunRequest(programme_id="p", losses=_rows(15.0, 100.0)),
+        deal,
+        LineageRegistry(persist=False),
+    )
+    by_id = {row.layer_id: row for row in det.layer_statements}
+
+    ilw_steps = by_id["ilw"].steps
+    assert ilw_steps[0].ceded_loss == pytest.approx(0.0)
+    assert ilw_steps[0].state_after.exhausted is False
+    assert ilw_steps[1].ceded_loss == pytest.approx(12.5)
+    assert ilw_steps[1].state_before.remaining_agg_limit == pytest.approx(25.0)
+    assert ilw_steps[1].state_before.exhausted is False
+    assert ilw_steps[1].state_after.remaining_agg_limit == pytest.approx(0.0)
+    assert ilw_steps[1].state_after.exhausted is True
+
+    tower_steps = by_id["tower"].steps
+    assert tower_steps[0].ceded_loss == pytest.approx(15.0)
+    assert tower_steps[0].state_before.remaining_agg_limit == pytest.approx(30.0)
+    assert tower_steps[0].state_after.remaining_agg_limit == pytest.approx(15.0)
+    assert tower_steps[0].state_after.exhausted is False
+    assert tower_steps[1].ceded_loss == pytest.approx(15.0)
+    assert tower_steps[1].state_before.remaining_agg_limit == pytest.approx(15.0)
+    assert tower_steps[1].state_after.remaining_agg_limit == pytest.approx(0.0)
+    assert tower_steps[1].state_after.exhausted is True
+
+    qs_steps = by_id["qs"].steps
+    assert qs_steps[0].ceded_loss == pytest.approx(7.5)
+    assert qs_steps[0].state_before.remaining_agg_limit == pytest.approx(100.0)
+    assert qs_steps[0].state_after.remaining_agg_limit == pytest.approx(85.0)
+    assert qs_steps[1].ceded_loss == pytest.approx(42.5)
+    assert qs_steps[1].state_before.remaining_agg_limit == pytest.approx(85.0)
+    assert qs_steps[1].state_after.remaining_agg_limit == pytest.approx(0.0)
+    assert qs_steps[1].state_after.exhausted is True
+
+    surplus_steps = by_id["surplus"].steps
+    assert surplus_steps[0].ceded_loss == pytest.approx(0.0)
+    assert surplus_steps[0].state_before.remaining_agg_limit == pytest.approx(-1.0)
+    assert surplus_steps[1].ceded_loss == pytest.approx(75.0)
+    assert surplus_steps[1].state_after.remaining_agg_limit == pytest.approx(-1.0)
+    assert surplus_steps[1].state_after.exhausted is False
 
 
 def test_unknown_region_peril_is_rejected():
