@@ -139,5 +139,16 @@ describe('urlRouting', () => {
     expect(buildAppPath({ tab: 'allocation', programmeId: null, subView: null })).toBe('/retro');
     expect(buildAppPath({ tab: 'simsets', programmeId: null, subView: null })).toBe('/simulations');
     expect(buildAppPath({ tab: 'benchmarks', programmeId: null, subView: null })).toBe('/audit');
+    expect(buildAppPath({ tab: 'aisettings', programmeId: 'prog-farmers-us-27', subView: null })).toBe('/ai-settings');
+    expect(parseAppLocation({ pathname: '/ai-settings', hash: '' })).toEqual({
+      route: { tab: 'aisettings', programmeId: null, subView: null },
+      redirectTo: null,
+    });
+    expect(parseAppLocation({ pathname: '/prog-farmers-us-27/contracts', hash: '' }).route).toEqual({
+      tab: 'cms',
+      programmeId: 'prog-farmers-us-27',
+      subView: null,
+    });
+    expect(parseAppLocation({ pathname: '/submissions', hash: '' }).route.tab).toBe('submissions');
   });
 });

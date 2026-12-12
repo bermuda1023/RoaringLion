@@ -9,7 +9,6 @@ import {
   getDraft,
   listDrafts,
   listGenerations,
-  saveProviderSettings,
   saveSectionInstructions,
   saveSectionModes,
 } from '../ai/deskApi';
@@ -35,7 +34,7 @@ import {
   type SectionMode,
 } from '../ai/sections';
 import { destinationForSource, type SourceDestination } from '../ai/sourceLinks';
-import type { AiGeneration, AiSettings, AskResponse, NoteDraft, NoteScope } from '../ai/types';
+import type { AiGeneration, AskResponse, NoteDraft, NoteScope } from '../ai/types';
 import { AskComparison, SourceList } from './AskComparison';
 import '../styles/ask-kraken.css';
 
@@ -73,17 +72,18 @@ function FallbackLabel({ sourced }: { sourced: boolean }) {
 export function AskKrakenPanel({
   open,
   onOpenChange,
+  onOpenSettings,
   programme,
   onOpenSource,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onOpenSettings: () => void;
   programme: AskProgrammeContext | null;
   onOpenSource: (destination: SourceDestination) => void;
 }) {
   const qc = useQueryClient();
   const programmeId = programme?.programmeId ?? null;
-  const [view, setView] = useState<'ask' | 'settings'>('ask');
   const [section, setSection] = useState<SectionKey>('EXECUTIVE_SUMMARY');
   const [scope, setScope] = useState<NoteScope>('programme');
   const [question, setQuestion] = useState('');
@@ -99,11 +99,6 @@ export function AskKrakenPanel({
   const [pollToken, setPollToken] = useState(0);
   const [savedNoteId, setSavedNoteId] = useState<string | null>(null);
   const [instructionDirty, setInstructionDirty] = useState(false);
-  const [provider, setProvider] = useState<AiSettings['provider']>('AUTO');
-  const [model, setModel] = useState('');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [apiKey, setApiKey] = useState('');
-  const [automationMode, setAutomationMode] = useState<AiSettings['automationMode']>('COPILOT');
   const bySectionRef = useRef(bySection);
   bySectionRef.current = bySection;
   const sectionRef = useRef(section);
@@ -123,12 +118,8 @@ export function AskKrakenPanel({
   });
 
   useEffect(() => {
-    if (!settingsQ.data) return;
-    setProvider(settingsQ.data.provider);
-    setModel(settingsQ.data.model);
-    setBaseUrl(settingsQ.data.baseUrl);
-    setAutomationMode(settingsQ.data.automationMode);
-    if (!instructionDirty) setInstructionText(settingsQ.data.sectionInstructions[section] ?? '');
+    if (!settingsQ.data || instructionDirty) return;
+    setInstructionText(settingsQ.data.sectionInstructions[section] ?? '');
   }, [settingsQ.data, section, instructionDirty]);
 
   useEffect(() => {
@@ -373,22 +364,6 @@ export function AskKrakenPanel({
     else setError(null);
   };
 
-  const onSaveProvider = async () => {
-    if (!settings) return;
-    setBusy('settings');
-    setError(null);
-    try {
-      await saveProviderSettings(settings, { provider, model, baseUrl, automationMode, apiKey });
-      setApiKey('');
-      setView('ask');
-      void qc.invalidateQueries({ queryKey: ['ai-settings'] });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   if (!open) {
     return (
       <aside className="ask-panel" data-testid="ask-kraken" aria-label="Ask Kraken">
@@ -404,8 +379,8 @@ export function AskKrakenPanel({
       <div className="ask-head">
         <h2>Ask Kraken</h2>
         <div className="ask-head-actions">
-          <button type="button" className="btn btn-ghost" onClick={() => setView(view === 'settings' ? 'ask' : 'settings')}>
-            {view === 'settings' ? 'Back' : 'Settings'}
+          <button type="button" className="btn btn-ghost" onClick={onOpenSettings}>
+            Settings
           </button>
           <button type="button" className="ask-collapse" onClick={() => onOpenChange(false)} aria-label="Close Ask Kraken">
             Close
@@ -414,61 +389,7 @@ export function AskKrakenPanel({
       </div>
       <div className="ask-body">
         {error ? <div className="error-banner">{error}</div> : null}
-        {view === 'settings' && settings ? (
-          <>
-            <h3>AI settings</h3>
-            <label className="ask-field">
-              Provider
-              <select aria-label="Provider" value={provider} onChange={(event) => setProvider(event.target.value as AiSettings['provider'])}>
-                <option value="AUTO">Auto-detect</option>
-                <option value="GEMINI">Google Gemini</option>
-                <option value="ANTHROPIC">Anthropic Claude</option>
-                <option value="OPENAI">OpenAI</option>
-                <option value="OPENAI_COMPATIBLE">OpenAI-compatible (Ollama or vLLM)</option>
-              </select>
-            </label>
-            <label className="ask-field">
-              Model
-              <input aria-label="Model" value={model} onChange={(event) => setModel(event.target.value)} />
-            </label>
-            {provider === 'OPENAI_COMPATIBLE' ? (
-              <label className="ask-field">
-                Endpoint base URL
-                <input aria-label="Endpoint base URL" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} />
-              </label>
-            ) : null}
-            <label className="ask-field">
-              API key {settings.maskedApiKey ? `(${settings.maskedApiKey})` : ''}
-              <input
-                aria-label="API key"
-                type="password"
-                value={apiKey}
-                placeholder={settings.hasApiKey ? 'Leave blank to keep the saved key' : 'Paste provider API key'}
-                onChange={(event) => setApiKey(event.target.value)}
-              />
-            </label>
-            <div className="ask-seg" role="radiogroup" aria-label="Automation">
-              {(['COPILOT', 'AUTO_PIPELINE'] as const).map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  role="radio"
-                  aria-checked={automationMode === item}
-                  onClick={() => setAutomationMode(item)}
-                >
-                  {item === 'COPILOT' ? 'Co-pilot' : 'Auto-pipeline'}
-                </button>
-              ))}
-            </div>
-            <button type="button" className="btn" disabled={busy === 'settings'} onClick={() => void onSaveProvider()}>
-              Save AI settings
-            </button>
-            <p className="ask-muted">
-              Active provider {PROVIDER_LABEL[settings.activeResolvedProvider] ?? settings.activeResolvedProvider}. Section modes stay as they are.
-            </p>
-          </>
-        ) : (
-          <>
+        <>
             {programme ? (
               <>
                 {programme.cedentName ? <p className="ask-context-name">{programme.cedentName}</p> : null}
@@ -634,8 +555,7 @@ export function AskKrakenPanel({
                 Open the new note
               </button>
             ) : null}
-          </>
-        )}
+        </>
       </div>
     </aside>
   );
