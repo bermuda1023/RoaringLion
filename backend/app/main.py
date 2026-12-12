@@ -81,6 +81,7 @@ from app.services.sim_sets import SimSetStore
 from app.adapters.cat_models import CatModelOrchestrator
 from app.routes_exposure import create_exposure_router
 from app.routes_extended import create_extended_router
+from app.jobs import register_background_jobs
 from app.routes_intake import create_intake_router
 from app.routes_live_weather import create_live_weather_router
 
@@ -1193,4 +1194,13 @@ app.include_router(
         base_sim_id=_base_yelt.sim_set_id,
         on_cms_mutated=_sync_memory_aliases,
     )
+)
+
+register_background_jobs(
+    app,
+    contract_store=CONTRACT_STORE,
+    sim_store=SIM_STORE,
+    lineage=LINEAGE,
+    base_sim_id=_base_yelt.sim_set_id,
+    on_cms_mutated=_sync_memory_aliases,
 )
