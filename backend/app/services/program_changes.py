@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.db.database import get_session
 from app.db.models import (
@@ -58,6 +60,11 @@ _MAX_RERUN_TRIALS = 100_000
 _MAX_RERUN_EVENTS = 500_000
 _MAX_RECIPE_RUNS = 12
 _NOTE_BODY_LIMIT = 4000
+_CLARIFICATION_LIMIT = 600
+_CLARIFICATION_WORD = re.compile(
+    r"\b(modell?ing|modeling|model(?:led|ing|s)?|treat(?:ment|ed|ing)?|as-if|as if)\b",
+    re.IGNORECASE,
+)
 _RECIPE_ENTRY = "execute_programme_recipe"
 _RECIPE_MACHINERY = "app.services.cat_model_recipes.execute_programme_recipe"
 
@@ -475,7 +482,7 @@ def _assess_loaded(db, draft: SubmissionDraftRecord, *, enable_rerun: bool) -> P
         return _insert_change(db, row)
 
     recipe = db.get(ProgrammeModelRecipeRecord, programme_id)
-    items, path_value = _diff(contract, recipe, extracted, draft)
+    items, path_value = _diff(db, contract, recipe, extracted, draft)
     applied: list[str] = []
     if items:
         if authority == "CONFIRMED_CHOICE" and path_value is not None:
@@ -541,6 +548,7 @@ def _classify(draft: SubmissionDraftRecord) -> tuple[str, str | None, str | None
 
 
 def _diff(
+    db,
     contract: ContractRecord,
     recipe: ProgrammeModelRecipeRecord | None,
     extracted: IntakeExtractedData,
@@ -671,6 +679,8 @@ def _diff(
     tiv_item = _tiv_item(contract, recipe, extracted)
     if tiv_item is not None:
         items.append(tiv_item)
+
+    items.extend(_wording_items(db, draft, extracted))
 
     if extracted.layers and _layers_stated(stated, extracted):
         items.extend(_financial_items(contract, extracted))
@@ -937,6 +947,138 @@ def _blocked_or_idle(authority: str, *, enable_rerun: bool, valid: bool, keys: l
         valid=False,
         reason="This submission is not assessed against a programme.",
     )
+
+
+def _wording_items(db, draft: SubmissionDraftRecord, extracted: IntakeExtractedData) -> list[ChangeItem]:
+    """Quote a modelling clarification. Prose is not a peril, TIV, or sim-set change."""
+    skip_subject = (getattr(draft, "group_label", None) or "").strip()
+    document = ""
+    if _text_document(draft):
+        document = _clarification_quote(extracted.raw_excerpt, skip_subject=skip_subject)
+    email_quotes = [
+        quote
+        for quote in (
+            _clarification_quote(excerpt, skip_subject=skip_subject)
+            for excerpt in _monitor_email_excerpts(db, draft)
+        )
+        if quote
+    ]
+    email = max(email_quotes, key=len) if email_quotes else ""
+    if document and email and _same_wording(document, email):
+        return [_wording_item(document, "submission.rawExcerpt+program_watch.emailText")]
+    items: list[ChangeItem] = []
+    if document:
+        items.append(_wording_item(document, "submission.rawExcerpt"))
+    if email and not (document and _same_wording(document, email)):
+        items.append(_wording_item(email, "program_watch.emailText"))
+    return items
+
+
+def _wording_item(quote: str, source: str) -> ChangeItem:
+    return ChangeItem(
+        key="modellingClarification",
+        kind="INFORMATIONAL",
+        label="Modelling clarification",
+        current=None,
+        incoming=quote,
+        source=source,
+        reason=(
+            "Wording only. Perils, TIV, the sim set, and the recipe are not changed. "
+            "Prose alone does not start a run."
+        ),
+    )
+
+
+def _text_document(draft: SubmissionDraftRecord) -> bool:
+    kind = (draft.source_file_type or "").upper()
+    name = (draft.source_filename or "").lower()
+    return kind == IntakeFileKind.TEXT.value or name == "email_body.txt" or name.endswith(".txt")
+
+
+def _clarification_quote(raw: str, *, skip_subject: str = "") -> str:
+    visible = _visible_prose(raw, skip_subject=skip_subject)
+    if len(visible) < 20 or _CLARIFICATION_WORD.search(visible) is None:
+        return ""
+    return visible[:_CLARIFICATION_LIMIT].strip()
+
+
+def _visible_prose(raw: str, *, skip_subject: str = "") -> str:
+    kept: list[str] = []
+    subject = skip_subject.strip().casefold()
+    for index, line in enumerate((raw or "").splitlines() or [""]):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(">"):
+            continue
+        if index == 0 and subject and stripped.casefold() == subject:
+            continue
+        kept.append(stripped)
+    return " ".join(kept).strip()
+
+
+def _same_wording(left: str, right: str) -> bool:
+    folded_left = left.casefold()
+    folded_right = right.casefold()
+    return folded_left in folded_right or folded_right in folded_left
+
+
+def _monitor_email_excerpts(db, draft: SubmissionDraftRecord) -> list[str]:
+    """Read stored monitor excerpts. Does nothing when that table is absent."""
+    group_id = (getattr(draft, "group_id", None) or "").strip()
+    draft_id = (draft.draft_id or "").strip()
+    if not group_id and not draft_id:
+        return []
+    try:
+        bind = db.get_bind()
+        tables = inspect(bind).get_table_names()
+    except SQLAlchemyError:
+        return []
+    quotes: list[str] = []
+    for name in tables:
+        if "watch" not in name.lower() or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            continue
+        try:
+            columns = {col["name"] for col in inspect(bind).get_columns(name)}
+        except SQLAlchemyError:
+            continue
+        if "email_text" not in columns:
+            continue
+        clauses: list[str] = []
+        params: dict[str, str] = {}
+        if group_id and "group_id" in columns:
+            clauses.append("group_id = :group_id")
+            params["group_id"] = group_id
+        if draft_id and "draft_id" in columns:
+            clauses.append("draft_id = :draft_id")
+            params["draft_id"] = draft_id
+        if not clauses:
+            continue
+        statement = f"SELECT email_text FROM {name} WHERE ({' OR '.join(clauses)})"
+        if "created_at" in columns:
+            statement += " ORDER BY created_at DESC"
+        statement += " LIMIT 8"
+        try:
+            rows = db.execute(text(statement), params).fetchall()
+        except SQLAlchemyError:
+            continue
+        for row in rows:
+            value = str(row[0] or "").strip()
+            if value:
+                quotes.append(value[:2000])
+    return quotes
+
+
+def _wording_lines(items: list[ChangeItem]) -> list[str]:
+    lines: list[str] = []
+    for item in items:
+        if item.key != "modellingClarification":
+            continue
+        lines.append(
+            "Modelling clarification: "
+            f"{item.incoming} Source {item.source}. "
+            "This wording does not change perils, TIV, the sim set, or the recipe, "
+            "and prose alone does not start a run. Location rows were not read."
+        )
+    return lines
 
 
 def _modelling_lines(
@@ -1212,7 +1354,7 @@ def _draft_note(
         head = "Unverified match suggestion. Nothing on the programme was changed."
     else:
         head = "Confirmed programme choice. Financial terms were not changed."
-    lines = [head, *_modelling_lines(items, contract, recipe)]
+    lines = [head, *_wording_lines(items), *_modelling_lines(items, contract, recipe)]
     source_line = (
         f"Source {change.door} {change.source_filename} ({change.source_hash}) draft {change.draft_id}."
     )
@@ -1223,7 +1365,11 @@ def _draft_note(
         lines.append(
             f"- {item.label}: {item.incoming} versus {item.current}. {item.reason} Source {item.source}."
         )
-    category = "MODELING" if any(item.kind in ("MODELLING_TREATMENT", "MODEL_INPUT") for item in items) else "UNDERWRITING"
+    category = (
+        "MODELING"
+        if any(item.kind in ("MODELLING_TREATMENT", "MODEL_INPUT") or item.key == "modellingClarification" for item in items)
+        else "UNDERWRITING"
+    )
     body = "\n".join(lines)[:_NOTE_BODY_LIMIT]
     return ProgramChangeNoteRecord(
         note_id=f"pcn-{uuid.uuid4().hex[:12]}",

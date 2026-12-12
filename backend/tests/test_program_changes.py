@@ -7,6 +7,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sqlalchemy import text
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -196,6 +198,7 @@ def _add_draft(
     confirmed_programme_id: str | None = None,
     candidates: list[dict] | None = None,
     group_id: str | None = "grp-1",
+    source_filename: str = "apex.xlsx",
 ) -> None:
     now = datetime.now(timezone.utc)
     body = extracted or IntakeExtractedData(cedent_name="Apex Coastal", programme_name="Peak Cat", broker="Direct")
@@ -207,7 +210,7 @@ def _add_draft(
                 status=status,
                 target_programme_id=programme_id,
                 confirmed_programme_id=confirmed_programme_id,
-                source_filename="apex.xlsx",
+                source_filename=source_filename,
                 source_file_type=file_type,
                 source_ref=source_ref,
                 source_hash=f"hash-{draft_id}",
@@ -848,5 +851,187 @@ def test_opt_in_rerun_uses_mocked_executor_only_after_gates(isolated_db):
         immaterial = opt_in_recipe_rerun(quiet.change_id, opt_in=True, base_sim_set_id="sim-house")
         assert immaterial.rerun.refusal_code == "NOT_MATERIAL"
         assert calls == [("prog-run", "sim-house"), ("prog-run", "sim-house")]
+    finally:
+        program_changes._recipe_executor = original
+
+
+def _add_watch_excerpt(group_id: str, draft_id: str, email_text: str | None, event_id: str) -> None:
+    with get_session() as db:
+        db.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS program_watch_events (
+                    event_id VARCHAR(80) PRIMARY KEY,
+                    draft_id VARCHAR(80),
+                    group_id VARCHAR(80),
+                    email_text TEXT,
+                    created_at VARCHAR(40)
+                )
+                """
+            )
+        )
+        db.execute(
+            text(
+                """
+                INSERT INTO program_watch_events (event_id, draft_id, group_id, email_text, created_at)
+                VALUES (:event_id, :draft_id, :group_id, :email_text, :created_at)
+                """
+            ),
+            {
+                "event_id": event_id,
+                "draft_id": draft_id,
+                "group_id": group_id,
+                "email_text": email_text,
+                "created_at": "2026-12-12T12:00:00",
+            },
+        )
+        db.commit()
+
+
+def test_wording_only_clarification_is_a_note_and_does_not_rerun(isolated_db):
+    calls: list[tuple[str, str]] = []
+
+    def spy(programme_id: str, base_sim_set_id: str) -> dict[str, str]:
+        calls.append((programme_id, base_sim_set_id))
+        return {"simSetId": "sim-derived", "recipeHash": "recipe-hash"}
+
+    original = program_changes._recipe_executor
+    program_changes._recipe_executor = spy
+    try:
+        email_body = (
+            "Apex renewal\n"
+            "Please model the Florida wind as a secondary modifier only. Limits and TIV are unchanged.\n"
+            "> Please model the quoted hurricane aggregate from last year."
+        )
+        _add_contract("prog-mail", path="Email from broker: Apex renewal")
+        _add_recipe("prog-mail", tiv=1000.0)
+        before_mail = _fingerprint("prog-mail")
+        _add_draft(
+            "draft-mail",
+            programme_id="prog-mail",
+            match_status="MATCHED",
+            door="EMAIL",
+            file_type="TEXT",
+            source_filename="email_body.txt",
+            source_ref="Email from broker: Apex renewal",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                currency="USD",
+                field_confidence={"regionPerils": 0.95},
+                exposure_history=[YearlyExposureFactor(year=2026, tiv_m=1000.0, currency="USD")],
+                raw_excerpt=email_body,
+            ),
+        )
+        mail = assess_intake_draft("draft-mail", enable_rerun=True)
+        assert mail.link_authority == "SUGGESTED"
+        assert mail.outcome == "CHANGED"
+        assert mail.rerun.state == "BLOCKED"
+        assert mail.rerun.launched is False
+        assert mail.job_launched is False
+        assert mail.applied_fields == []
+        assert all(item.kind not in {"MODEL_INPUT", "MODELLING_TREATMENT"} for item in mail.items)
+        assert any(item.key == "modellingClarification" and item.source == "submission.rawExcerpt" for item in mail.items)
+        body = mail.notes[0].body
+        assert mail.notes[0].category == "MODELING"
+        assert "Modelling clarification:" in body
+        assert "Please model the Florida wind as a secondary modifier only." in body
+        assert "Limits and TIV are unchanged." in body
+        assert "submission.rawExcerpt" in body
+        assert "prose alone does not start a run" in body
+        assert "quoted hurricane aggregate" not in body
+        assert "Apex renewal" not in body.split("Modelling clarification:", 1)[1].split("Source ", 1)[0]
+        again = assess_intake_draft("draft-mail", enable_rerun=True)
+        assert again.change_id == mail.change_id
+        with pytest.raises(ValueError, match="Unverified"):
+            accept_change_note(mail.notes[0].note_id)
+        assert _fingerprint("prog-mail")["cols"] == before_mail["cols"]
+        assert _fingerprint("prog-mail")["notes"] == before_mail["notes"]
+
+        _add_contract("prog-text", path="")
+        _add_recipe("prog-text", tiv=1000.0)
+        _add_draft(
+            "draft-text",
+            programme_id="prog-text",
+            match_status="EXPLICIT",
+            door="FOLDER",
+            file_type="TEXT",
+            source_filename="modelling-note.txt",
+            source_ref="folder/modelling-note.txt",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                currency="USD",
+                field_confidence={"regionPerils": 0.95},
+                raw_excerpt=(
+                    "Please model this as earthquake rather than wind. "
+                    "The schedule perils stay WS and the limit stays 25."
+                ),
+            ),
+        )
+        text_change = assess_intake_draft("draft-text", enable_rerun=True)
+        assert text_change.link_authority == "CONFIRMED_CHOICE"
+        assert text_change.rerun.state == "NOT_APPLICABLE"
+        assert text_change.rerun.launched is False
+        assert text_change.job_launched is False
+        assert "profile.external_file_path" in text_change.applied_fields
+        assert all(item.kind != "MODELLING_TREATMENT" and item.kind != "MODEL_INPUT" for item in text_change.items)
+        text_body = text_change.notes[0].body
+        assert "Please model this as earthquake rather than wind." in text_body
+        assert "submission.rawExcerpt" in text_body
+        assert text_body.index("Modelling clarification:") < text_body.index("folder/modelling-note.txt")
+        refused = opt_in_recipe_rerun(text_change.change_id, opt_in=True, base_sim_set_id="sim-house")
+        assert refused.rerun.refusal_code == "NOT_MATERIAL"
+        assert refused.rerun.launched is False
+        stored = _fingerprint("prog-text")
+        assert stored["cols"]["perils_json"] == json.dumps(["WS"])
+        assert stored["cols"]["limit"] == 25.0
+        assert stored["cols"]["sim_set_id"] == "sim-base"
+        assert stored["profile"]["unique_code"] == "APEX-27"
+        assert stored["profile"]["external_file_path"] == "folder/modelling-note.txt"
+        assert ("note-human-prog-text", "Human: do not overwrite this slip note.", "Lead Underwriter") in stored["notes"]
+
+        _add_contract("prog-attach", path="Email from broker: schedule")
+        _add_recipe("prog-attach")
+        _add_watch_excerpt(
+            "grp-mail",
+            "draft-sibling",
+            "Thanks for sending the schedule. " * 6,
+            "evt-long",
+        )
+        _add_watch_excerpt(
+            "grp-mail",
+            "draft-sibling",
+            "Please model the Florida wind as a secondary modifier only. Limits and TIV are unchanged.",
+            "evt-mail",
+        )
+        _add_watch_excerpt("grp-mail", "draft-attach", None, "evt-attach")
+        _add_draft(
+            "draft-attach",
+            programme_id="prog-attach",
+            match_status="MATCHED",
+            door="EMAIL",
+            file_type="EXCEL",
+            source_filename="schedule.xlsx",
+            source_ref="Email from broker: schedule",
+            group_id="grp-mail",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                raw_excerpt="Totals attached for review.",
+            ),
+        )
+        attached = assess_intake_draft("draft-attach", enable_rerun=True)
+        assert attached.rerun.state == "BLOCKED"
+        assert attached.rerun.launched is False
+        assert attached.job_launched is False
+        assert all(item.kind not in {"MODEL_INPUT", "MODELLING_TREATMENT"} for item in attached.items)
+        assert any(item.source == "program_watch.emailText" for item in attached.items)
+        attached_body = attached.notes[0].body
+        assert "Please model the Florida wind as a secondary modifier only." in attached_body
+        assert "program_watch.emailText" in attached_body
+        assert "Totals attached for review." not in attached_body
+        assert "Thanks for sending the schedule." not in attached_body
+        assert calls == []
     finally:
         program_changes._recipe_executor = original
