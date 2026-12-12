@@ -320,8 +320,8 @@ def _gather_agent_context(
                 "layers": [
                     {
                         "code": l.layer_code,
-                        "name": l.name,
-                        "type": l.layer_type,
+                        "name": l.label,
+                        "type": l.node_type,
                         "limitM": l.limit,
                         "attM": l.attachment,
                         "rolPct": round((l.rol or 0.0) * 100.0, 2),
