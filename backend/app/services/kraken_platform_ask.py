@@ -1,8 +1,13 @@
 """Free-form Ask Kraken questions about any programme.
 
-Uses the configured provider when one is set. Otherwise answers from stored
-programme terms: identity, bound terms, line size, and share of the current
-bound portfolio. Does not read location rows or run the loss model.
+A selected Grok model answers in its own words. Its prompt is the current book:
+each programme's status, limit, signed line, rate, and any calculation results
+already stored. That path does not load the location table, does not add tools,
+and does not invent a missing figure.
+
+When no provider key is configured, the answer stays data-only from stored
+programme terms. A configured provider that does not respond is not replaced
+by that essay.
 """
 
 from __future__ import annotations
@@ -11,7 +16,7 @@ import re
 from typing import Any
 
 from app.models.domain import BreadcrumbStep
-from app.models.enums import ContractDirection, ProgrammeStatus
+from app.models.enums import ContractDirection, NodeType, ProgrammeStatus
 from app.models.phase1 import ContractFull
 from app.services import llm_router
 from app.services.contracts import ContractStore
@@ -28,9 +33,6 @@ from app.services.kraken_ask import (
 
 DATA_ONLY_UNCONFIGURED = (
     "Data-only answer. No provider is configured, so these figures come from stored platform records."
-)
-DATA_ONLY_FAILED = (
-    "Data-only answer. No provider response was available, so these figures come from stored platform records."
 )
 _BOUND = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS}
 _THIS_DEAL = re.compile(r"\b(?:this|current|open)\s+(?:deal|programme|program)\b", re.I)
@@ -416,12 +418,241 @@ def _headline(facts: list[dict[str, Any]], year_note: str | None, unresolved: st
     return f"{len(facts)} programmes matched"
 
 
+_STRUCTURE_NODES = {
+    NodeType.OCC_XL,
+    NodeType.AGG_XL,
+    NodeType.QUOTA_SHARE,
+    NodeType.AGG_QUOTA_SHARE,
+    NodeType.SURPLUS_SHARE,
+    NodeType.ILW_OPTION,
+    NodeType.CASCADING_TOWER,
+}
+_CALC_NODES = {NodeType.PRICING_OUTPUT, NodeType.EP_OUTPUT}
+_LAYER_TERM_KEYS = ("limit", "attachment", "signedLine", "writtenLine", "rol", "depositPremium", "rarcPct")
+_STORED_CALC_KEYS = (
+    "expectedLoss",
+    "el",
+    "technicalPrice",
+    "lossRatio",
+    "expectedProfit",
+    "expectedRip",
+    "tvar250",
+    "aep",
+    "oep",
+    "rateAdequacyPct",
+    "marginPct",
+)
+_GROK_SYSTEM = (
+    "You are Ask Kraken. Answer the question in your own words. "
+    "The book is the only context: each programme's status, limit, signed line, and rate, "
+    "plus any calculation results already stored. "
+    "limitM and attachmentM are millions of the stated currency. "
+    "signedLine and writtenLine are shares from 0 to 1. rateOnLine is the stored rate fraction. "
+    "storedCalcs and storedCalcResults are results already saved. "
+    "Use only figures that appear in this context. If a figure is not in this context, say it is not stored. "
+    "Do not invent a number. Do not discuss location-level exposure. "
+    "Do not call tools. Reply with the answer itself, not a tool trace."
+)
+_PROVIDER_SILENT = (
+    "The provider did not respond, so there is no answer. No figure was invented."
+)
+
+
+def _scalar_params(params: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    picked: dict[str, Any] = {}
+    for key in keys:
+        if key not in params or params[key] is None:
+            continue
+        value = params[key]
+        if isinstance(value, str):
+            if len(value) > 80:
+                continue
+            picked[key] = value
+        elif isinstance(value, bool) or isinstance(value, (int, float)):
+            picked[key] = value
+    return picked
+
+
+def _profile_calcs(programme: ContractFull) -> list[dict[str, Any]]:
+    profile = programme.profile
+    stored: dict[str, Any] = {}
+    for key, value in (
+        ("rarcExposurePct", profile.rarc_exposure_pct),
+        ("rarcLayerPct", profile.rarc_layer_pct),
+        ("rarcPricePct", profile.rarc_price_pct),
+        ("rarcTotalPct", profile.rarc_total_pct),
+        ("priorYearLimitM", profile.prior_year_limit_m),
+        ("priorYearPremiumM", profile.prior_year_premium_m),
+        ("priorYearRolPct", profile.prior_year_rol_pct),
+        ("priorYearSignedLine", profile.prior_year_signed_line),
+    ):
+        if value is None or value == 0:
+            continue
+        stored[key] = value
+    if not stored:
+        return []
+    return [{"source": "profile", **stored}]
+
+
+def _book_row(programme: ContractFull) -> dict[str, Any]:
+    """Stored programme terms and saved calc scalars. Location nodes are left out."""
+    row: dict[str, Any] = {
+        "programmeId": programme.programme_id,
+        "cedentName": programme.cedent_name,
+        "programmeName": programme.programme_name,
+        "treatyYear": programme.treaty_year,
+        "status": programme.status.value,
+        "direction": programme.direction.value,
+        "currency": _ccy(programme.currency),
+        "limitM": float(programme.limit),
+        "attachmentM": float(programme.attachment),
+        "signedLine": float(programme.signed_line or 0.0),
+        "writtenLine": float(programme.written_line or 0.0),
+        "rateOnLine": float(programme.rol or 0.0),
+    }
+    layers: list[dict[str, Any]] = []
+    calcs = _profile_calcs(programme)
+    for node in programme.graph.nodes:
+        if node.node_type in _STRUCTURE_NODES:
+            terms = _scalar_params(node.params or {}, _LAYER_TERM_KEYS)
+            if terms:
+                layers.append({"label": node.label, "nodeType": node.node_type.value, **terms})
+        elif node.node_type in _CALC_NODES:
+            calc = _scalar_params(node.params or {}, _STORED_CALC_KEYS)
+            if calc:
+                calcs.append({"label": node.label, "nodeType": node.node_type.value, **calc})
+    if layers:
+        row["layers"] = layers
+    if calcs:
+        row["storedCalcs"] = calcs
+    return row
+
+
+def _stored_portfolio_calcs() -> list[dict[str, Any]]:
+    """Scalar results already saved by the optimizer. The payload blob stays out of the prompt."""
+    try:
+        from app.db.database import get_session
+        from app.db.models import OptimizerPortfolioResultRecord
+
+        with get_session() as db:
+            rows = (
+                db.query(
+                    OptimizerPortfolioResultRecord.label,
+                    OptimizerPortfolioResultRecord.objective,
+                    OptimizerPortfolioResultRecord.status,
+                    OptimizerPortfolioResultRecord.expected_profit_m,
+                    OptimizerPortfolioResultRecord.tvar_250_m,
+                    OptimizerPortfolioResultRecord.mean_roc_pct,
+                )
+                .order_by(OptimizerPortfolioResultRecord.saved_at.desc())
+                .limit(5)
+                .all()
+            )
+    except Exception:
+        return []
+    return [
+        {
+            "label": row.label,
+            "objective": row.objective,
+            "status": row.status,
+            "expectedProfitM": row.expected_profit_m,
+            "tvar250M": row.tvar_250_m,
+            "meanRocPct": row.mean_roc_pct,
+        }
+        for row in rows
+    ]
+
+
+def _record_ask(lineage: Any, programme_id: str, section: str, provider: str, sourced_fallback: bool) -> str | None:
+    try:
+        manifest = lineage.record_manifest(
+            run_type="ASK_KRAKEN",
+            input_hashes={"programme_id": programme_id, "section": section},
+            parameters={
+                "section": section,
+                "provider": provider,
+                "sourced_fallback": sourced_fallback,
+                "free_question": True,
+            },
+            output_payload={"section": section, "sourcedFallback": sourced_fallback},
+            breadcrumb=[BreadcrumbStep(entity_type="AI_AGENT", entity_id=programme_id, label="Ask Kraken")],
+        )
+        return manifest.manifest_id
+    except Exception as exc:
+        log_draft_error(programme_id, section, exc)
+        return None
+
+
+def _ask_grok(
+    store: ContractStore,
+    req: AskKrakenRequest,
+    lineage: Any,
+    question: str,
+    model: str,
+) -> AskKrakenResponse:
+    """Send the stored book and return the model's prose. No tools and no data-only essay."""
+    book = [_book_row(programme) for programme in _sort_programmes(store.list_contracts())]
+    payload = {
+        "question": question,
+        "openProgrammeId": req.context_programme_id,
+        "book": book,
+        "storedCalcResults": _stored_portfolio_calcs(),
+    }
+    parsed: dict[str, Any] | None = None
+    provider = "GROK"
+    used_model = model
+    try:
+        parsed, provider, used_model = llm_router.complete_json_agnostic(
+            system_prompt=_GROK_SYSTEM,
+            user_payload=payload,
+            timeout_s=60.0,
+        )
+    except Exception:
+        parsed = None
+    answer = str(parsed.get("answer") or "").strip() if isinstance(parsed, dict) else ""
+    headline = str(parsed.get("headline") or "").strip() if isinstance(parsed, dict) else ""
+    if not answer:
+        answer = _PROVIDER_SILENT
+        provider = "GROK"
+        used_model = model
+    if not headline:
+        headline = "Ask Kraken"
+    programme_id = req.context_programme_id or (book[0]["programmeId"] if book else "unresolved")
+    section = "EXECUTIVE_SUMMARY"
+    return AskKrakenResponse(
+        programme_id=programme_id,
+        section=section,
+        scope="book",
+        question=question,
+        headline=headline,
+        answer=answer,
+        sourced_fallback=False,
+        instruction=None,
+        provider_used=provider if provider != "DATA_SYNTHESIS" else "GROK",
+        model_used=used_model if provider != "DATA_SYNTHESIS" else model,
+        sources=[],
+        comparison=PriorBoundComparison(
+            current_programme_id=programme_id,
+            comparable=False,
+            unavailable_reason=(
+                "The answer is the model's own words from the stored book. Location rows were not read."
+            ),
+        ),
+        manifest_id=_record_ask(lineage, programme_id, section, "GROK", False),
+        generated_at=_now().isoformat(),
+        wrote_note=False,
+    )
+
+
 def ask_platform_question(
     store: ContractStore,
     req: AskKrakenRequest,
     lineage: Any,
     question: str,
 ) -> AskKrakenResponse:
+    active, resolved_model, _key, _url = llm_router.resolve_active_provider()
+    if active == "GROK":
+        return _ask_grok(store, req, lineage, question, resolved_model)
     chosen, year_note, used_open, unresolved = _resolve(store, question, req.context_programme_id)
     contracts = store.list_contracts()
     facts = [_fact(programme, contracts) for programme in chosen]
@@ -448,10 +679,9 @@ def ask_platform_question(
         "Do not discuss location-level exposure. "
         "Return JSON with keys headline and answer."
     )
-    active, _model, _key, _url = llm_router.resolve_active_provider()
     parsed: dict[str, Any] | None = None
-    provider = "DATA_SYNTHESIS"
-    model = "actuarial-deterministic-v1"
+    provider = active
+    model = resolved_model
     if active != "DATA_SYNTHESIS":
         try:
             parsed, provider, model = llm_router.complete_json_agnostic(
@@ -461,18 +691,18 @@ def ask_platform_question(
             )
         except Exception:
             parsed = None
-            provider = "DATA_SYNTHESIS"
+            provider = active
+            model = resolved_model
     answer = ""
     headline = ""
-    if isinstance(parsed, dict) and provider != "DATA_SYNTHESIS":
+    if isinstance(parsed, dict):
         answer = str(parsed.get("answer") or "").strip()
         headline = str(parsed.get("headline") or "").strip()
-    sourced_fallback = not bool(answer)
-    if sourced_fallback:
-        opening = DATA_ONLY_UNCONFIGURED if active == "DATA_SYNTHESIS" else DATA_ONLY_FAILED
+    if active == "DATA_SYNTHESIS":
+        sourced_fallback = True
         headline = _headline(facts, year_note, unresolved)
         answer = _data_only_body(
-            opening=opening,
+            opening=DATA_ONLY_UNCONFIGURED,
             facts=facts,
             year_note=year_note,
             used_open=used_open,
@@ -481,7 +711,14 @@ def ask_platform_question(
         )
         provider = "DATA_SYNTHESIS"
         model = "actuarial-deterministic-v1"
+    elif not answer:
+        sourced_fallback = False
+        headline = "Provider did not respond"
+        answer = _PROVIDER_SILENT
+        provider = active
+        model = resolved_model
     else:
+        sourced_fallback = False
         headline = headline or _headline(facts, year_note, unresolved)
 
     primary = facts[0]["programmeId"] if facts else "unresolved"
@@ -492,19 +729,7 @@ def ask_platform_question(
             "Answered from stored programme terms, line, and portfolio contribution. Location rows were not read."
         ),
     )
-    manifest_id = None
-    try:
-        manifest = lineage.record_manifest(
-            run_type="ASK_KRAKEN",
-            input_hashes={"programme_id": primary, "section": section},
-            parameters={"section": section, "provider": provider, "sourced_fallback": sourced_fallback, "free_question": True},
-            output_payload={"section": section, "sourcedFallback": sourced_fallback},
-            breadcrumb=[BreadcrumbStep(entity_type="AI_AGENT", entity_id=primary, label="Ask Kraken")],
-        )
-        manifest_id = manifest.manifest_id
-    except Exception as exc:
-        log_draft_error(primary, section, exc)
-        manifest_id = None
+    manifest_id = _record_ask(lineage, primary, section, provider, sourced_fallback)
     return AskKrakenResponse(
         programme_id=primary,
         section=section,

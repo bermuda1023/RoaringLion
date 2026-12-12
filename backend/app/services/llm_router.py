@@ -290,10 +290,12 @@ def complete_json_agnostic(
             headers = {"Content-Type": "application/json"}
             if api_key and api_key != "local":
                 headers["Authorization"] = f"Bearer {api_key}"
+            # Grok answers in its own words. Do not demand JSON and do not attach tools.
+            instruction = system_prompt if prov == "GROK" else system_prompt + " Respond strictly with valid JSON."
             body: dict[str, Any] = {
                 "model": model,
                 "messages": [
-                    {"role": "system", "content": system_prompt + " Respond strictly with valid JSON."},
+                    {"role": "system", "content": instruction},
                     {"role": "user", "content": user_str},
                 ],
             }
