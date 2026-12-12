@@ -428,6 +428,61 @@ def _base_tiv_m_for_contract(contract: ContractFull) -> float:
     return round(exhaustion * multiplier, 2)
 
 
+@dataclass(frozen=True)
+class AnchorStateTiv:
+    """State TIV from anchor weights only. No county or location rows."""
+
+    states: dict[str, float]
+    missing: tuple[tuple[str, float], ...]
+    allocated_total: float
+    unallocated: float
+    complete: bool
+
+
+def anchor_state_tiv(contract: ContractFull) -> AnchorStateTiv:
+    """Aggregate client TIV to state from region-peril anchors.
+
+    Uses the same programme total and anchor jitter as the exposure profile, and
+    stops at the anchor. Unknown region-perils are left unallocated. They are not
+    replaced with a Florida anchor. An anchor that appears under more than one
+    peril keeps the max TIV, then anchors sum to a state.
+    """
+    region_perils = _effective_region_perils(contract)
+    base_tiv_m = _base_tiv_m_for_contract(contract)
+    weights = [0.55 + _deterministic_unit(f"rp:{contract.programme_id}:{rp}") for rp in region_perils]
+    weight_sum = sum(weights) or 1.0
+    best_by_geo: dict[str, tuple[str, float]] = {}
+    missing: list[tuple[str, float]] = []
+    unallocated = 0.0
+    for region_peril, weight in zip(region_perils, weights):
+        share = round(base_tiv_m * (weight / weight_sum), 2)
+        anchors = REGION_PERIL_GEOS.get(region_peril)
+        if not anchors:
+            missing.append((region_peril, share))
+            unallocated = round(unallocated + share, 2)
+            continue
+        for anchor in anchors:
+            jitter = 0.88 + 0.24 * _deterministic_unit(
+                f"geo:{contract.programme_id}:{region_peril}:{anchor.geography_id}"
+            )
+            tiv_m = round(share * anchor.weight * jitter, 2)
+            state = anchor.region[3:5] if anchor.region.startswith("US-") else anchor.region
+            previous = best_by_geo.get(anchor.geography_id)
+            if previous is None or tiv_m > previous[1]:
+                best_by_geo[anchor.geography_id] = (state, tiv_m)
+    states: dict[str, float] = {}
+    for state, tiv_m in best_by_geo.values():
+        states[state] = round(states.get(state, 0.0) + tiv_m, 2)
+    allocated = round(sum(states.values()), 2)
+    return AnchorStateTiv(
+        states=states,
+        missing=tuple(missing),
+        allocated_total=allocated,
+        unallocated=unallocated,
+        complete=not missing,
+    )
+
+
 def industry_index_tiv_m_for_ilw(contract: ContractFull) -> float:
     """Regional industry insured TIV ($M) for INDUSTRY_INDEX / ILW trigger evaluation.
 

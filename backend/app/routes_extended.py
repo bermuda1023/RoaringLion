@@ -6,7 +6,7 @@ from typing import Any, Callable, Literal
 
 import numpy as np
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -59,6 +59,25 @@ from app.services.uw_memo import (
     draft_ai_uw_memo,
     load_uw_memo,
     save_uw_memo,
+)
+from app.services.kraken_ask import (
+    AcceptDraftRequest,
+    AiGenerationOut,
+    AiNoteDraftOut,
+    AskKrakenRequest,
+    AskKrakenResponse,
+    KrakenAskError,
+    ManualDraftRequest,
+    accept_draft,
+    ask_kraken,
+    create_manual_draft,
+    dismiss_draft,
+    get_draft,
+    list_drafts,
+    list_generations,
+    log_draft_error,
+    run_renewal_generation,
+    schedule_renewal_generations,
 )
 from app.services.llm_router import (
     AiAgentRunRequest,
@@ -1747,10 +1766,19 @@ def create_extended_router(
         return out
 
     @router.post("/api/contracts/{programme_id}/renew", response_model=ContractFull)
-    def renew_contract_next_year(programme_id: str, payload: RenewProgrammeRequest) -> ContractFull:
+    def renew_contract_next_year(
+        programme_id: str,
+        payload: RenewProgrammeRequest,
+        background: BackgroundTasks,
+    ) -> ContractFull:
         out = contract_store.renew_programme(programme_id, payload, lineage)
         if not out:
             raise HTTPException(status_code=404, detail="Contract not found")
+        try:
+            for generation_id in schedule_renewal_generations(out.programme_id, contract_store):
+                background.add_task(run_renewal_generation, generation_id)
+        except Exception as exc:
+            log_draft_error(out.programme_id, "renewal", exc)
         return out
 
     # ── Structured AI Underwriting Memo ──
@@ -2177,7 +2205,10 @@ def create_extended_router(
 
     @router.put("/api/ai/settings", response_model=AiSettingsOut)
     def put_desk_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
-        return save_ai_settings(req)
+        try:
+            return save_ai_settings(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/api/ai/agent-run", response_model=AiAgentRunResponse)
     def post_run_ai_agent(req: AiAgentRunRequest) -> AiAgentRunResponse:
@@ -2187,5 +2218,61 @@ def create_extended_router(
             plan_store=plan_store,
             lineage=lineage,
         )
+
+    def _raise_kraken(exc: KrakenAskError) -> None:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/api/ai/ask", response_model=AskKrakenResponse)
+    def post_ask_kraken(req: AskKrakenRequest) -> AskKrakenResponse:
+        try:
+            return ask_kraken(contract_store, req, lineage)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
+
+    @router.post("/api/ai/drafts", response_model=AiNoteDraftOut)
+    def post_manual_kraken_draft(req: ManualDraftRequest) -> AiNoteDraftOut:
+        try:
+            return create_manual_draft(contract_store, req)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
+
+    @router.get("/api/ai/drafts", response_model=list[AiNoteDraftOut])
+    def get_kraken_drafts(
+        programme_id: str = Query(alias="programmeId"),
+        status: str | None = None,
+    ) -> list[AiNoteDraftOut]:
+        try:
+            return list_drafts(programme_id, status, contract_store)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
+
+    @router.get("/api/ai/drafts/{draft_id}", response_model=AiNoteDraftOut)
+    def get_kraken_draft(draft_id: str) -> AiNoteDraftOut:
+        try:
+            return get_draft(draft_id)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
+
+    @router.post("/api/ai/drafts/{draft_id}/accept", response_model=AiNoteDraftOut)
+    def post_accept_kraken_draft(draft_id: str, req: AcceptDraftRequest | None = None) -> AiNoteDraftOut:
+        try:
+            author = req.author if req is not None else "Underwriter"
+            return accept_draft(draft_id, author, contract_store)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
+
+    @router.post("/api/ai/drafts/{draft_id}/dismiss", response_model=AiNoteDraftOut)
+    def post_dismiss_kraken_draft(draft_id: str) -> AiNoteDraftOut:
+        try:
+            return dismiss_draft(draft_id)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
+
+    @router.get("/api/ai/generations", response_model=list[AiGenerationOut])
+    def get_kraken_generations(programme_id: str = Query(alias="programmeId")) -> list[AiGenerationOut]:
+        try:
+            return list_generations(programme_id, contract_store)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
 
     return router

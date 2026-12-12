@@ -1,0 +1,1268 @@
+"""Contextual Ask Kraken and per-section renewal drafts.
+
+Comparisons use stored programme terms, claim counts, recipe peril TIV, and the
+anchor-state exposure aggregate. They do not run the loss model or read location rows.
+Draft bodies are immutable. Renewal calls the configured provider after commit, on a
+background task with its own database session.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from pydantic import Field
+from sqlalchemy.exc import IntegrityError
+
+from app.db.database import get_session
+from app.db.models import (
+    AiGenerationRecord,
+    AiNoteDraftRecord,
+    ClaimRecord,
+    ContractNoteRecord,
+    ContractRecord,
+    ProgrammeModelRecipeRecord,
+)
+from app.exposure.catalog import anchor_state_tiv
+from app.models.common import CamelModel
+from app.models.domain import BreadcrumbStep
+from app.models.enums import ProgrammeStatus
+from app.models.phase1 import ContractFull
+from app.services.contracts import ContractStore, contract_layers
+from app.services.llm_router import SECTION_KEYS, complete_json_agnostic, get_ai_settings
+
+logger = logging.getLogger(__name__)
+
+FALLBACK_OPENING = "Sourced fallback. No provider response was available."
+SECTION_CATEGORY = {
+    "EXECUTIVE_SUMMARY": "UNDERWRITING",
+    "EXPOSURE_TIV": "MODELING",
+    "LOSS_EXPERIENCE": "CLAIMS",
+    "STRUCTURE_PRICING": "PRICING",
+    "KEY_TERMS": "UNDERWRITING",
+    "LINE_SIZING": "UNDERWRITING",
+}
+SECTION_METRICS = {
+    "EXECUTIVE_SUMMARY": ("limitM", "depositPremiumM", "rolPct", "signedLinePct"),
+    "EXPOSURE_TIV": (),
+    "LOSS_EXPERIENCE": ("claimCount",),
+    "STRUCTURE_PRICING": ("limitM", "attachmentM", "depositPremiumM", "rolPct", "rarcTotalPct"),
+    "KEY_TERMS": ("hoursClauseHours", "brokeragePct"),
+    "LINE_SIZING": ("writtenLinePct", "signedLinePct"),
+}
+_BOUND = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS}
+_NOT_COMPUTED = (
+    ("expectedLossM", "Modelled expected loss is not stored on the contract. This comparison does not run the loss model."),
+    ("technicalPriceM", "Technical price needs modelled expected loss."),
+    ("rateAdequacyPct", "Rate adequacy needs modelled expected loss."),
+    ("rateChangePct", "Year-on-year rate-change methods need modelled expected loss on both years."),
+)
+
+
+class KrakenAskError(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class SourcedMetric(CamelModel):
+    key: str
+    label: str
+    kind: str
+    unit: str
+    current: float | None = None
+    prior: float | None = None
+    current_currency: str | None = None
+    prior_currency: str | None = None
+    delta: float | None = None
+    delta_pct: float | None = None
+    source: str
+    unavailable_reason: str | None = None
+
+
+class SourcedFact(CamelModel):
+    key: str
+    label: str
+    current: str | None = None
+    prior: str | None = None
+    source: str
+
+
+class LayerComparison(CamelModel):
+    layer_code: str
+    label: str
+    match: str
+    metrics: list[SourcedMetric] = Field(default_factory=list)
+
+
+class StateTivChange(CamelModel):
+    state: str
+    current_tiv_m: float | None = None
+    prior_tiv_m: float | None = None
+    delta_tiv_m: float | None = None
+    delta_pct: float | None = None
+    current_currency: str | None = None
+    prior_currency: str | None = None
+    source: str = "exposure.anchor_state_aggregate"
+    unavailable_reason: str | None = None
+
+
+class AnchorTotal(CamelModel):
+    current_tiv_m: float | None = None
+    prior_tiv_m: float | None = None
+    delta_tiv_m: float | None = None
+    delta_pct: float | None = None
+    current_currency: str | None = None
+    prior_currency: str | None = None
+    source: str = "exposure.anchor_state_aggregate"
+    unavailable_reason: str | None = None
+
+
+class MissingRegionPeril(CamelModel):
+    programme_id: str
+    region_peril: str
+    tiv_m: float | None = None
+    reason: str
+
+
+class NotComputed(CamelModel):
+    key: str
+    reason: str
+
+
+class SourceLabel(CamelModel):
+    id: str
+    label: str
+
+
+class PriorBoundComparison(CamelModel):
+    current_programme_id: str
+    prior_programme_id: str | None = None
+    prior_programme_name: str | None = None
+    prior_treaty_year: int | None = None
+    prior_status: str | None = None
+    skipped_prior_ids: list[str] = Field(default_factory=list)
+    comparable: bool = False
+    currency_note: str | None = None
+    unavailable_reason: str | None = None
+    metrics: list[SourcedMetric] = Field(default_factory=list)
+    layers: list[LayerComparison] = Field(default_factory=list)
+    state_changes: list[StateTivChange] = Field(default_factory=list)
+    peril_exposure: list[SourcedMetric] = Field(default_factory=list)
+    anchor_total: AnchorTotal = Field(default_factory=AnchorTotal)
+    unallocated_tiv_m: dict[str, float | None] = Field(default_factory=dict)
+    missing_region_perils: list[MissingRegionPeril] = Field(default_factory=list)
+    facts: list[SourcedFact] = Field(default_factory=list)
+    not_computed: list[NotComputed] = Field(default_factory=list)
+    sources: list[SourceLabel] = Field(default_factory=list)
+
+
+class AiSourceRef(CamelModel):
+    id: str
+    label: str
+    detail: str
+
+
+class AskKrakenRequest(CamelModel):
+    programme_id: str
+    section: str
+    scope: str = "programme"
+    question: str
+
+
+class AskKrakenResponse(CamelModel):
+    programme_id: str
+    section: str
+    scope: str
+    question: str
+    headline: str
+    answer: str
+    sourced_fallback: bool
+    instruction: str | None = None
+    provider_used: str
+    model_used: str
+    sources: list[AiSourceRef] = Field(default_factory=list)
+    comparison: PriorBoundComparison
+    manifest_id: str | None = None
+    generated_at: str
+    wrote_note: bool = False
+
+
+class ManualDraftRequest(CamelModel):
+    programme_id: str
+    section: str
+    scope: str = "programme"
+    question: str = ""
+
+
+class AcceptDraftRequest(CamelModel):
+    author: str = "Underwriter"
+
+
+class AiNoteDraftOut(CamelModel):
+    draft_id: str
+    programme_id: str
+    prior_programme_id: str | None = None
+    section: str
+    category: str
+    scope: str
+    status: str
+    body: str
+    sourced_fallback: bool
+    question: str
+    instruction: str | None = None
+    headline: str
+    sources: list[AiSourceRef] = Field(default_factory=list)
+    comparison: PriorBoundComparison
+    provider: str
+    model: str
+    trigger: str
+    idempotency_key: str
+    supersedes_draft_id: str | None = None
+    accepted_note_id: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class AiGenerationOut(CamelModel):
+    generation_id: str
+    programme_id: str
+    section: str
+    trigger: str
+    state: str
+    draft_id: str | None = None
+    started_at: str
+    finished_at: str | None = None
+
+
+def log_draft_error(programme_id: str, section: str, exc: BaseException) -> None:
+    """Log a renewal drafting failure without note text, prompts, or credentials."""
+    logger.warning(
+        "renewal draft failed programme=%s section=%s trigger=RENEWAL error=%s",
+        programme_id,
+        section,
+        type(exc).__name__,
+    )
+
+
+def tiv_delta(
+    current: float | None,
+    prior: float | None,
+    *,
+    enabled: bool,
+) -> tuple[float | None, float | None, str | None]:
+    """Return (delta, deltaPct, reason). Missing stays null. A zero prior has no percentage."""
+    if not enabled or current is None or prior is None:
+        return None, None, None
+    delta = round(float(current) - float(prior), 2)
+    if abs(float(prior)) < 1e-9:
+        return delta, None, "Prior TIV is zero."
+    return delta, round((float(current) / float(prior) - 1.0) * 100.0, 4), None
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(value: datetime | None) -> str:
+    return value.isoformat() if value else ""
+
+
+def _ccy(value: str | None) -> str:
+    return (value or "").strip().upper()
+
+
+def _check_section(section: str) -> str:
+    key = (section or "").strip().upper()
+    if key not in SECTION_KEYS:
+        raise KrakenAskError(422, f"Unknown section: {section}")
+    return key
+
+
+def _check_scope(scope: str | None) -> str:
+    key = (scope or "programme").strip().lower()
+    if key not in ("programme", "cedent"):
+        raise KrakenAskError(422, "Scope must be programme or cedent.")
+    return key
+
+
+def _require_programme(store: ContractStore, programme_id: str) -> ContractFull:
+    programme = store.get_contract(programme_id)
+    if programme is None:
+        raise KrakenAskError(404, "Contract not found")
+    return programme
+
+
+def _find_prior_bound(store: ContractStore, programme: ContractFull) -> tuple[ContractFull | None, list[str]]:
+    skipped: list[str] = []
+    seen: set[str] = set()
+    cursor = programme.prior_contract_id
+    while cursor and cursor not in seen:
+        seen.add(cursor)
+        prior = store.get_contract(cursor)
+        if prior is None:
+            break
+        if prior.status in _BOUND:
+            return prior, skipped
+        skipped.append(prior.programme_id)
+        cursor = prior.prior_contract_id
+    return None, skipped
+
+
+def _claim_count(programme_id: str) -> int:
+    with get_session() as db:
+        return int(db.query(ClaimRecord).filter(ClaimRecord.programme_id == programme_id).count())
+
+
+def _recipe_peril_tiv(programme_id: str) -> dict[str, float] | None:
+    with get_session() as db:
+        row = db.get(ProgrammeModelRecipeRecord, programme_id)
+        if row is None:
+            return None
+        try:
+            raw = json.loads(row.peril_exposure_tiv_json or "{}")
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(raw, dict) or not raw:
+            return None
+        parsed: dict[str, float] = {}
+        for key, value in raw.items():
+            try:
+                parsed[str(key)] = float(value)
+            except (TypeError, ValueError):
+                continue
+        return parsed or None
+
+
+def _number_delta(
+    current: float | None,
+    prior: float | None,
+    *,
+    money: bool,
+    money_ok: bool,
+) -> tuple[float | None, float | None, str | None]:
+    if current is None or prior is None:
+        missing = "missing on the current programme" if current is None else "missing on the prior bound programme"
+        if current is None and prior is None:
+            missing = "missing on both programmes"
+        return None, None, missing
+    if money and not money_ok:
+        return None, None, "Currencies are not converted."
+    delta = round(current - prior, 4)
+    if abs(prior) < 1e-9:
+        return delta, None, "Prior value is zero."
+    return delta, round((current / prior - 1.0) * 100.0, 4), None
+
+
+def _metric(
+    *,
+    key: str,
+    label: str,
+    kind: str,
+    unit: str,
+    current: float | None,
+    prior: float | None,
+    source: str,
+    current_currency: str,
+    prior_currency: str,
+    money_ok: bool,
+) -> SourcedMetric:
+    money = kind == "MONEY"
+    delta, delta_pct, reason = _number_delta(current, prior, money=money, money_ok=money_ok)
+    return SourcedMetric(
+        key=key,
+        label=label,
+        kind=kind,
+        unit=unit,
+        current=current,
+        prior=prior,
+        current_currency=current_currency or None,
+        prior_currency=prior_currency or None,
+        delta=delta,
+        delta_pct=delta_pct,
+        source=source,
+        unavailable_reason=reason,
+    )
+
+
+def _programme_metrics(current: ContractFull, prior: ContractFull, money_ok: bool) -> list[SourcedMetric]:
+    cur_ccy = _ccy(current.currency)
+    prior_ccy = _ccy(prior.currency)
+    rows = [
+        ("limitM", "Limit", "MONEY", "M", float(current.limit), float(prior.limit), "contract.limit"),
+        ("attachmentM", "Attachment", "MONEY", "M", float(current.attachment), float(prior.attachment), "contract.attachment"),
+        ("depositPremiumM", "Deposit premium", "MONEY", "M", float(current.deposit_premium), float(prior.deposit_premium), "contract.deposit_premium"),
+        ("rolPct", "Rate on line", "RATE", "PCT", round(float(current.rol) * 100.0, 4), round(float(prior.rol) * 100.0, 4), "contract.rol"),
+        ("writtenLinePct", "Written line", "RATE", "PCT", round(float(current.written_line) * 100.0, 4), round(float(prior.written_line) * 100.0, 4), "contract.written_line"),
+        ("signedLinePct", "Signed line", "RATE", "PCT", round(float(current.signed_line) * 100.0, 4), round(float(prior.signed_line) * 100.0, 4), "contract.signed_line"),
+        ("brokeragePct", "Brokerage", "RATE", "PCT", round(float(current.brokerage_pct) * 100.0, 4), round(float(prior.brokerage_pct) * 100.0, 4), "contract.brokerage_pct"),
+        ("rarcTotalPct", "RARC", "RATE", "PCT", float(current.profile.rarc_total_pct), float(prior.profile.rarc_total_pct), "profile.rarc_total_pct"),
+        ("hoursClauseHours", "Hours clause", "COUNT", "COUNT", float(current.hours_clause), float(prior.hours_clause), "contract.hours_clause"),
+        ("claimCount", "Stored claims", "COUNT", "COUNT", float(_claim_count(current.programme_id)), float(_claim_count(prior.programme_id)), "claims.count"),
+    ]
+    return [
+        _metric(
+            key=key,
+            label=label,
+            kind=kind,
+            unit=unit,
+            current=current_value,
+            prior=prior_value,
+            source=source,
+            current_currency=cur_ccy,
+            prior_currency=prior_ccy,
+            money_ok=money_ok,
+        )
+        for key, label, kind, unit, current_value, prior_value, source in rows
+    ]
+
+
+def _layer_metrics(current_layer: Any, prior_layer: Any, money_ok: bool, cur_ccy: str, prior_ccy: str) -> list[SourcedMetric]:
+    def _value(layer: Any, attr: str, *, pct: bool = False) -> float | None:
+        if layer is None:
+            return None
+        raw = getattr(layer, attr)
+        if raw is None:
+            return None
+        number = float(raw)
+        return round(number * 100.0, 4) if pct else number
+
+    specs = [
+        ("limitM", "Limit", "MONEY", "M", "limit", False, "layer.limit"),
+        ("attachmentM", "Attachment", "MONEY", "M", "attachment", False, "layer.attachment"),
+        ("depositPremiumM", "Deposit premium", "MONEY", "M", "deposit_premium", False, "layer.deposit_premium"),
+        ("rolPct", "Rate on line", "RATE", "PCT", "rol", True, "layer.rol"),
+    ]
+    metrics: list[SourcedMetric] = []
+    for key, label, kind, unit, attr, pct, source in specs:
+        metrics.append(
+            _metric(
+                key=key,
+                label=label,
+                kind=kind,
+                unit=unit,
+                current=_value(current_layer, attr, pct=pct),
+                prior=_value(prior_layer, attr, pct=pct),
+                source=source,
+                current_currency=cur_ccy,
+                prior_currency=prior_ccy,
+                money_ok=money_ok,
+            )
+        )
+    return metrics
+
+
+def _match_layers(current: ContractFull, prior: ContractFull, money_ok: bool) -> list[LayerComparison]:
+    current_layers = contract_layers(current)
+    prior_layers = contract_layers(prior)
+    used: set[int] = set()
+    pairs: list[tuple[Any, Any]] = []
+    for layer in current_layers:
+        match_at = None
+        for index, other in enumerate(prior_layers):
+            if index in used:
+                continue
+            if layer.layer_code and layer.layer_code == other.layer_code:
+                match_at = index
+                break
+        if match_at is None:
+            pairs.append((layer, None))
+        else:
+            used.add(match_at)
+            pairs.append((layer, prior_layers[match_at]))
+    for index, other in enumerate(prior_layers):
+        if index not in used:
+            pairs.append((None, other))
+    cur_ccy = _ccy(current.currency)
+    prior_ccy = _ccy(prior.currency)
+    compared: list[LayerComparison] = []
+    for left, right in pairs:
+        if left is not None and right is not None:
+            match = "BOTH"
+        elif left is not None:
+            match = "CURRENT_ONLY"
+        else:
+            match = "PRIOR_ONLY"
+        code = (left or right).layer_code or ""
+        label = (left or right).label or code
+        compared.append(
+            LayerComparison(
+                layer_code=code,
+                label=label,
+                match=match,
+                metrics=_layer_metrics(left, right, money_ok, cur_ccy, prior_ccy),
+            )
+        )
+    return compared
+
+
+def _peril_metrics(current: ContractFull, prior: ContractFull, money_ok: bool) -> list[SourcedMetric]:
+    current_map = _recipe_peril_tiv(current.programme_id)
+    prior_map = _recipe_peril_tiv(prior.programme_id)
+    if current_map is None and prior_map is None:
+        return []
+    cur_ccy = _ccy(current.currency)
+    prior_ccy = _ccy(prior.currency)
+    keys = sorted(set(current_map or {}) | set(prior_map or {}))
+    metrics: list[SourcedMetric] = []
+    for key in keys:
+        current_value = None if current_map is None or key not in current_map else current_map[key]
+        prior_value = None if prior_map is None or key not in prior_map else prior_map[key]
+        metric = _metric(
+            key=key,
+            label=key,
+            kind="MONEY",
+            unit="M",
+            current=current_value,
+            prior=prior_value,
+            source="programme_model_recipes.peril_exposure_tiv",
+            current_currency=cur_ccy,
+            prior_currency=prior_ccy,
+            money_ok=money_ok,
+        )
+        if current_map is None or key not in (current_map or {}):
+            metric.unavailable_reason = metric.unavailable_reason or "No peril exposure stored on the current programme."
+        if prior_map is None or key not in (prior_map or {}):
+            metric.unavailable_reason = metric.unavailable_reason or "No peril exposure stored on the prior bound programme."
+        metrics.append(metric)
+    return metrics
+
+
+def _state_rows(current: ContractFull, prior: ContractFull, money_ok: bool) -> tuple[list[StateTivChange], AnchorTotal, dict[str, float | None], list[MissingRegionPeril]]:
+    current_anchor = anchor_state_tiv(current)
+    prior_anchor = anchor_state_tiv(prior)
+    complete = current_anchor.complete and prior_anchor.complete
+    enabled = complete and money_ok
+    cur_ccy = _ccy(current.currency)
+    prior_ccy = _ccy(prior.currency)
+    block_reason = None
+    if not money_ok:
+        block_reason = "Currencies are not converted."
+    elif not complete:
+        block_reason = "A region-peril has no anchor aggregate, so state deltas are withheld."
+    names = set(current_anchor.states) | set(prior_anchor.states)
+    rows: list[StateTivChange] = []
+    for name in sorted(names):
+        current_value = current_anchor.states.get(name)
+        prior_value = prior_anchor.states.get(name)
+        if enabled:
+            if current_value is None:
+                current_value = 0.0
+            if prior_value is None:
+                prior_value = 0.0
+        delta, delta_pct, zero_reason = tiv_delta(current_value, prior_value, enabled=enabled)
+        rows.append(
+            StateTivChange(
+                state=name,
+                current_tiv_m=current_value,
+                prior_tiv_m=prior_value,
+                delta_tiv_m=delta,
+                delta_pct=delta_pct,
+                current_currency=cur_ccy or None,
+                prior_currency=prior_ccy or None,
+                unavailable_reason=zero_reason or (None if enabled else block_reason),
+            )
+        )
+    current_total = current_anchor.allocated_total if current_anchor.complete else None
+    prior_total = prior_anchor.allocated_total if prior_anchor.complete else None
+    total_delta, total_pct, total_zero = tiv_delta(current_total, prior_total, enabled=enabled)
+    anchor_total = AnchorTotal(
+        current_tiv_m=current_total,
+        prior_tiv_m=prior_total,
+        delta_tiv_m=total_delta,
+        delta_pct=total_pct,
+        current_currency=cur_ccy or None,
+        prior_currency=prior_ccy or None,
+        unavailable_reason=total_zero or (None if enabled else block_reason),
+    )
+    missing = [
+        MissingRegionPeril(
+            programme_id=current.programme_id,
+            region_peril=region_peril,
+            tiv_m=share,
+            reason=f"No anchor aggregate for {region_peril}.",
+        )
+        for region_peril, share in current_anchor.missing
+    ]
+    missing.extend(
+        MissingRegionPeril(
+            programme_id=prior.programme_id,
+            region_peril=region_peril,
+            tiv_m=share,
+            reason=f"No anchor aggregate for {region_peril}.",
+        )
+        for region_peril, share in prior_anchor.missing
+    )
+    unallocated = {
+        "current": current_anchor.unallocated if current_anchor.unallocated else None,
+        "prior": prior_anchor.unallocated if prior_anchor.unallocated else None,
+    }
+    return rows, anchor_total, unallocated, missing
+
+
+def build_comparison(store: ContractStore, programme: ContractFull) -> PriorBoundComparison:
+    prior, skipped = _find_prior_bound(store, programme)
+    not_computed = [NotComputed(key=key, reason=reason) for key, reason in _NOT_COMPUTED]
+    if prior is None:
+        return PriorBoundComparison(
+            current_programme_id=programme.programme_id,
+            skipped_prior_ids=skipped,
+            comparable=False,
+            unavailable_reason="No prior bound programme on this renewal chain.",
+            not_computed=not_computed,
+            unallocated_tiv_m={"current": None, "prior": None},
+        )
+    cur_ccy = _ccy(programme.currency)
+    prior_ccy = _ccy(prior.currency)
+    if not cur_ccy or not prior_ccy:
+        currency_note = "A programme currency is blank, so money figures are not subtracted."
+        money_ok = False
+    elif cur_ccy != prior_ccy:
+        currency_note = f"{cur_ccy} and {prior_ccy} are not converted."
+        money_ok = False
+    else:
+        currency_note = None
+        money_ok = True
+    metrics = _programme_metrics(programme, prior, money_ok)
+    state_changes, anchor_total, unallocated, missing = _state_rows(programme, prior, money_ok)
+    sources = [SourceLabel(id=metric.source, label=metric.label) for metric in metrics]
+    sources.append(SourceLabel(id="exposure.anchor_state_aggregate", label="Anchor-state TIV"))
+    return PriorBoundComparison(
+        current_programme_id=programme.programme_id,
+        prior_programme_id=prior.programme_id,
+        prior_programme_name=prior.programme_name,
+        prior_treaty_year=prior.treaty_year,
+        prior_status=prior.status.value,
+        skipped_prior_ids=skipped,
+        comparable=True,
+        currency_note=currency_note,
+        metrics=metrics,
+        layers=_match_layers(programme, prior, money_ok),
+        state_changes=state_changes,
+        peril_exposure=_peril_metrics(programme, prior, money_ok),
+        anchor_total=anchor_total,
+        unallocated_tiv_m=unallocated,
+        missing_region_perils=missing,
+        facts=[
+            SourcedFact(key="currency", label="Currency", current=cur_ccy or None, prior=prior_ccy or None, source="contract.currency"),
+            SourcedFact(key="structure", label="Structure", current=programme.structure.value, prior=prior.structure.value, source="contract.structure"),
+            SourcedFact(key="status", label="Status", current=programme.status.value, prior=prior.status.value, source="contract.status"),
+        ],
+        not_computed=not_computed,
+        sources=sources,
+    )
+
+
+def _format_metric(metric: SourcedMetric) -> str:
+    current = "missing" if metric.current is None else f"{metric.current:.4f}"
+    prior = "missing" if metric.prior is None else f"{metric.prior:.4f}"
+    if metric.kind == "MONEY":
+        current = f"{current} {metric.current_currency or ''}".strip()
+        prior = f"{prior} {metric.prior_currency or ''}".strip()
+    text = f"{metric.label}: {current} versus {prior}."
+    if metric.delta is not None and metric.delta_pct is not None:
+        text += f" Delta {metric.delta:.4f} ({metric.delta_pct:.4f}%)."
+    elif metric.unavailable_reason:
+        text += f" {metric.unavailable_reason}"
+    text += f" Source {metric.source}."
+    return text
+
+
+def _fallback_body(section: str, comparison: PriorBoundComparison, instruction: str) -> str:
+    lines = [FALLBACK_OPENING]
+    if instruction:
+        lines.append(f"Section instruction on file: {instruction}")
+    if not comparison.comparable:
+        lines.append(comparison.unavailable_reason or "No prior bound programme on this renewal chain.")
+        return "\n".join(lines)
+    if comparison.currency_note:
+        lines.append(comparison.currency_note)
+    wanted = set(SECTION_METRICS.get(section, ()))
+    for metric in comparison.metrics:
+        if metric.key in wanted:
+            lines.append(_format_metric(metric))
+    if section == "EXPOSURE_TIV":
+        if comparison.anchor_total.current_tiv_m is None and comparison.anchor_total.prior_tiv_m is None:
+            lines.append(comparison.anchor_total.unavailable_reason or "Anchor-state TIV is not available.")
+        else:
+            lines.append(
+                "Anchor-state total: "
+                f"{comparison.anchor_total.current_tiv_m} versus {comparison.anchor_total.prior_tiv_m}. "
+                f"Delta {comparison.anchor_total.delta_tiv_m} ({comparison.anchor_total.delta_pct}%). "
+                "Source exposure.anchor_state_aggregate."
+            )
+        for row in comparison.state_changes:
+            lines.append(
+                f"{row.state}: {row.current_tiv_m} versus {row.prior_tiv_m}, "
+                f"delta {row.delta_tiv_m}, deltaPct {row.delta_pct}. {row.unavailable_reason or ''}".rstrip()
+            )
+        for missing in comparison.missing_region_perils:
+            lines.append(f"{missing.region_peril} on {missing.programme_id}: {missing.reason}")
+    if section == "KEY_TERMS":
+        for fact in comparison.facts:
+            lines.append(f"{fact.label}: {fact.current} versus {fact.prior}. Source {fact.source}.")
+    if section == "STRUCTURE_PRICING":
+        for item in comparison.not_computed:
+            lines.append(f"{item.key} was not computed. {item.reason}")
+    return "\n".join(lines)
+
+
+def _default_headline(section: str) -> str:
+    titles = {
+        "EXECUTIVE_SUMMARY": "Executive summary against the prior bound programme",
+        "EXPOSURE_TIV": "Exposure and TIV against the prior bound programme",
+        "LOSS_EXPERIENCE": "Loss experience against the prior bound programme",
+        "STRUCTURE_PRICING": "Structure and pricing against the prior bound programme",
+        "KEY_TERMS": "Key terms against the prior bound programme",
+        "LINE_SIZING": "Line sizing against the prior bound programme",
+    }
+    return titles.get(section, "Ask Kraken")
+
+
+def _note_sources(store: ContractStore, programme_id: str, scope: str) -> list[AiSourceRef]:
+    notes = store.list_notes(programme_id, scope=scope)
+    return [
+        AiSourceRef(id=f"note:{note.note_id}", label=note.category, detail=(note.body or "")[:240])
+        for note in notes
+    ]
+
+
+def _compose(
+    *,
+    programme_id: str,
+    section: str,
+    instruction: str,
+    question: str,
+    comparison: PriorBoundComparison,
+    note_sources: list[AiSourceRef],
+) -> tuple[str, str, str, str, bool]:
+    payload = {
+        "section": section,
+        "instruction": instruction,
+        "question": question,
+        "notes": [source.model_dump() for source in note_sources],
+        "comparison": comparison.model_dump(),
+    }
+    system_prompt = (
+        "You are writing one section of a reinsurance programme note. "
+        "Follow the section instruction. Use only figures in the sourced comparison. "
+        "Do not invent a missing number or convert currencies. "
+        "Return JSON with keys headline and answer. The answer is the full note body."
+    )
+    parsed: dict[str, Any] | None = None
+    provider = "DATA_SYNTHESIS"
+    model = "actuarial-deterministic-v1"
+    try:
+        parsed, provider, model = complete_json_agnostic(system_prompt=system_prompt, user_payload=payload, timeout_s=22.0)
+    except Exception:
+        parsed = None
+    answer = ""
+    headline = ""
+    if isinstance(parsed, dict):
+        answer = str(parsed.get("answer") or "").strip()
+        headline = str(parsed.get("headline") or "").strip()
+    if answer and provider != "DATA_SYNTHESIS":
+        return headline or _default_headline(section), answer, provider, model, False
+    return _default_headline(section), _fallback_body(section, comparison, instruction), "DATA_SYNTHESIS", "actuarial-deterministic-v1", True
+
+
+def _draft_out(row: AiNoteDraftRecord) -> AiNoteDraftOut:
+    try:
+        sources = [AiSourceRef(**item) for item in json.loads(row.sources_json or "[]")]
+    except (json.JSONDecodeError, TypeError, ValueError):
+        sources = []
+    try:
+        comparison = PriorBoundComparison.model_validate(json.loads(row.comparison_json or "{}"))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        comparison = PriorBoundComparison(current_programme_id=row.programme_id, comparable=False)
+    return AiNoteDraftOut(
+        draft_id=row.draft_id,
+        programme_id=row.programme_id,
+        prior_programme_id=row.prior_programme_id,
+        section=row.section,
+        category=row.category,
+        scope=row.scope,
+        status=row.status,
+        body=row.body,
+        sourced_fallback=bool(row.sourced_fallback),
+        question=row.question or "",
+        instruction=row.instruction or None,
+        headline=row.headline,
+        sources=sources,
+        comparison=comparison,
+        provider=row.provider,
+        model=row.model,
+        trigger=row.trigger,
+        idempotency_key=row.idempotency_key,
+        supersedes_draft_id=row.supersedes_draft_id,
+        accepted_note_id=row.accepted_note_id,
+        created_at=_iso(row.created_at),
+        updated_at=_iso(row.updated_at),
+    )
+
+
+def _generation_out(row: AiGenerationRecord) -> AiGenerationOut:
+    return AiGenerationOut(
+        generation_id=row.generation_id,
+        programme_id=row.programme_id,
+        section=row.section,
+        trigger=row.trigger,
+        state=row.state,
+        draft_id=row.draft_id,
+        started_at=_iso(row.started_at),
+        finished_at=row.finished_at.isoformat() if row.finished_at else None,
+    )
+
+
+def ask_kraken(store: ContractStore, req: AskKrakenRequest, lineage: Any) -> AskKrakenResponse:
+    section = _check_section(req.section)
+    scope = _check_scope(req.scope)
+    question = (req.question or "").strip()
+    if not question:
+        raise KrakenAskError(422, "Question is required.")
+    if len(question) > 2000:
+        raise KrakenAskError(422, "Question is too long.")
+    programme = _require_programme(store, req.programme_id)
+    comparison = build_comparison(store, programme)
+    instruction = get_ai_settings().section_instructions.get(section, "")
+    note_sources = _note_sources(store, programme.programme_id, scope)
+    metric_sources = [
+        AiSourceRef(id=metric.source, label=metric.label, detail=_format_metric(metric))
+        for metric in comparison.metrics
+        if metric.key in SECTION_METRICS.get(section, ())
+    ]
+    if section == "EXPOSURE_TIV":
+        metric_sources.append(
+            AiSourceRef(
+                id="exposure.anchor_state_aggregate",
+                label="Anchor-state TIV",
+                detail="State totals from region-peril anchors. Location rows were not read.",
+            )
+        )
+    sources = metric_sources + note_sources
+    headline, answer, provider, model, sourced_fallback = _compose(
+        programme_id=programme.programme_id,
+        section=section,
+        instruction=instruction,
+        question=question,
+        comparison=comparison,
+        note_sources=note_sources,
+    )
+    manifest_id = None
+    try:
+        manifest = lineage.record_manifest(
+            run_type="ASK_KRAKEN",
+            input_hashes={"programme_id": programme.programme_id, "section": section},
+            parameters={"section": section, "provider": provider, "sourced_fallback": sourced_fallback},
+            output_payload={"section": section, "sourcedFallback": sourced_fallback},
+            breadcrumb=[
+                BreadcrumbStep(entity_type="AI_AGENT", entity_id=programme.programme_id, label=f"Ask Kraken {section}")
+            ],
+        )
+        manifest_id = manifest.manifest_id
+    except Exception as exc:
+        log_draft_error(programme.programme_id, section, exc)
+        manifest_id = None
+    return AskKrakenResponse(
+        programme_id=programme.programme_id,
+        section=section,
+        scope=scope,
+        question=question,
+        headline=headline,
+        answer=answer,
+        sourced_fallback=sourced_fallback,
+        instruction=instruction or None,
+        provider_used=provider,
+        model_used=model,
+        sources=sources,
+        comparison=comparison,
+        manifest_id=manifest_id,
+        generated_at=_now().isoformat(),
+        wrote_note=False,
+    )
+
+
+def _insert_manual_draft(
+    *,
+    programme: ContractFull,
+    prior_id: str | None,
+    section: str,
+    scope: str,
+    question: str,
+    instruction: str,
+    headline: str,
+    body: str,
+    provider: str,
+    model: str,
+    sourced_fallback: bool,
+    sources: list[AiSourceRef],
+    comparison: PriorBoundComparison,
+) -> AiNoteDraftOut:
+    now = _now()
+    draft_id = f"aid-{uuid.uuid4().hex[:8]}"
+    with get_session() as db:
+        pending = (
+            db.query(AiNoteDraftRecord)
+            .filter(
+                AiNoteDraftRecord.programme_id == programme.programme_id,
+                AiNoteDraftRecord.section == section,
+                AiNoteDraftRecord.status == "PENDING_REVIEW",
+            )
+            .order_by(AiNoteDraftRecord.created_at.desc())
+            .all()
+        )
+        supersedes = pending[0].draft_id if pending else None
+        for row in pending:
+            row.status = "SUPERSEDED"
+            row.updated_at = now
+        running = (
+            db.query(AiGenerationRecord)
+            .filter(
+                AiGenerationRecord.programme_id == programme.programme_id,
+                AiGenerationRecord.section == section,
+                AiGenerationRecord.state == "RUNNING",
+            )
+            .all()
+        )
+        for generation in running:
+            generation.state = "DISCARDED"
+            generation.finished_at = now
+        draft = AiNoteDraftRecord(
+            draft_id=draft_id,
+            programme_id=programme.programme_id,
+            prior_programme_id=prior_id,
+            section=section,
+            category=SECTION_CATEGORY[section],
+            scope=scope,
+            status="PENDING_REVIEW",
+            body=body,
+            sourced_fallback=sourced_fallback,
+            question=question,
+            instruction=instruction,
+            headline=headline,
+            sources_json=json.dumps([source.model_dump() for source in sources]),
+            comparison_json=comparison.model_dump_json(),
+            provider=provider,
+            model=model,
+            trigger="MANUAL",
+            idempotency_key=f"manual:{programme.programme_id}:{section}:{draft_id}",
+            supersedes_draft_id=supersedes,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(draft)
+        db.commit()
+        db.refresh(draft)
+        return _draft_out(draft)
+
+
+def create_manual_draft(store: ContractStore, req: ManualDraftRequest) -> AiNoteDraftOut:
+    section = _check_section(req.section)
+    scope = _check_scope(req.scope)
+    question = (req.question or "").strip()
+    if len(question) > 2000:
+        raise KrakenAskError(422, "Question is too long.")
+    mode = get_ai_settings().section_modes.get(section, "OFF")
+    if mode == "OFF":
+        raise KrakenAskError(409, "Note drafts are off for this section.")
+    programme = _require_programme(store, req.programme_id)
+    comparison = build_comparison(store, programme)
+    instruction = get_ai_settings().section_instructions.get(section, "")
+    note_sources = _note_sources(store, programme.programme_id, scope)
+    headline, body, provider, model, sourced_fallback = _compose(
+        programme_id=programme.programme_id,
+        section=section,
+        instruction=instruction,
+        question=question,
+        comparison=comparison,
+        note_sources=note_sources,
+    )
+    sources = [
+        AiSourceRef(id=metric.source, label=metric.label, detail=_format_metric(metric))
+        for metric in comparison.metrics
+        if metric.key in SECTION_METRICS.get(section, ())
+    ] + note_sources
+    prior, _skipped = _find_prior_bound(store, programme)
+    return _insert_manual_draft(
+        programme=programme,
+        prior_id=prior.programme_id if prior else None,
+        section=section,
+        scope=scope,
+        question=question,
+        instruction=instruction,
+        headline=headline,
+        body=body,
+        provider=provider,
+        model=model,
+        sourced_fallback=sourced_fallback,
+        sources=sources,
+        comparison=comparison,
+    )
+
+
+def list_drafts(programme_id: str, status: str | None, store: ContractStore) -> list[AiNoteDraftOut]:
+    _require_programme(store, programme_id)
+    if status is not None and status not in ("PENDING_REVIEW", "DISMISSED", "ACCEPTED", "SUPERSEDED"):
+        raise KrakenAskError(422, "Unknown draft status.")
+    with get_session() as db:
+        query = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.programme_id == programme_id)
+        if status:
+            query = query.filter(AiNoteDraftRecord.status == status)
+        rows = query.order_by(AiNoteDraftRecord.created_at.desc()).all()
+        return [_draft_out(row) for row in rows]
+
+
+def get_draft(draft_id: str) -> AiNoteDraftOut:
+    with get_session() as db:
+        row = db.get(AiNoteDraftRecord, draft_id)
+        if row is None:
+            raise KrakenAskError(404, "Draft not found")
+        return _draft_out(row)
+
+
+def dismiss_draft(draft_id: str) -> AiNoteDraftOut:
+    now = _now()
+    with get_session() as db:
+        row = db.get(AiNoteDraftRecord, draft_id)
+        if row is None:
+            raise KrakenAskError(404, "Draft not found")
+        if row.status == "DISMISSED":
+            return _draft_out(row)
+        if row.status == "SUPERSEDED":
+            raise KrakenAskError(409, "This draft was superseded by a later run.")
+        if row.status != "PENDING_REVIEW":
+            raise KrakenAskError(409, "This draft was accepted.")
+        row.status = "DISMISSED"
+        row.updated_at = now
+        db.commit()
+        db.refresh(row)
+        return _draft_out(row)
+
+
+def list_generations(programme_id: str, store: ContractStore) -> list[AiGenerationOut]:
+    _require_programme(store, programme_id)
+    with get_session() as db:
+        rows = (
+            db.query(AiGenerationRecord)
+            .filter(AiGenerationRecord.programme_id == programme_id)
+            .order_by(AiGenerationRecord.started_at.asc())
+            .all()
+        )
+        return [_generation_out(row) for row in rows]
+
+
+def schedule_renewal_generations(programme_id: str, store: ContractStore) -> list[str]:
+    """Create RUNNING generation rows. Does not call a provider."""
+    programme = store.get_contract(programme_id)
+    if programme is None:
+        return []
+    settings = get_ai_settings()
+    prior, _skipped = _find_prior_bound(store, programme)
+    prior_id = prior.programme_id if prior else None
+    created: list[str] = []
+    now = _now()
+    with get_session() as db:
+        for section in SECTION_KEYS:
+            if settings.section_modes.get(section) != "DRAFT_ON_RENEWAL":
+                continue
+            key = f"renewal:{programme_id}:{prior_id or 'none'}:{section}"
+            existing = db.query(AiGenerationRecord).filter(AiGenerationRecord.idempotency_key == key).first()
+            if existing is not None:
+                continue
+            generation_id = f"aig-{uuid.uuid4().hex[:8]}"
+            db.add(
+                AiGenerationRecord(
+                    generation_id=generation_id,
+                    programme_id=programme_id,
+                    prior_programme_id=prior_id,
+                    section=section,
+                    trigger="RENEWAL",
+                    state="RUNNING",
+                    idempotency_key=key,
+                    started_at=now,
+                )
+            )
+            created.append(generation_id)
+        db.commit()
+    return created
+
+
+def _mark_generation(generation_id: str, state: str, draft_id: str | None = None) -> None:
+    with get_session() as db:
+        row = db.get(AiGenerationRecord, generation_id)
+        if row is None or row.state != "RUNNING":
+            return
+        row.state = state
+        row.draft_id = draft_id
+        row.finished_at = _now()
+        db.commit()
+
+
+def _commit_generation_draft(
+    generation_id: str,
+    *,
+    headline: str,
+    body: str,
+    provider: str,
+    model: str,
+    sourced_fallback: bool,
+    instruction: str,
+    sources: list[AiSourceRef],
+    comparison: PriorBoundComparison,
+) -> None:
+    now = _now()
+    draft_id = f"aid-{uuid.uuid4().hex[:8]}"
+    with get_session() as db:
+        generation = db.get(AiGenerationRecord, generation_id)
+        if generation is None or generation.state != "RUNNING":
+            return
+        manual_pending = (
+            db.query(AiNoteDraftRecord)
+            .filter(
+                AiNoteDraftRecord.programme_id == generation.programme_id,
+                AiNoteDraftRecord.section == generation.section,
+                AiNoteDraftRecord.status == "PENDING_REVIEW",
+                AiNoteDraftRecord.trigger == "MANUAL",
+            )
+            .first()
+        )
+        decided = (
+            db.query(AiNoteDraftRecord)
+            .filter(
+                AiNoteDraftRecord.programme_id == generation.programme_id,
+                AiNoteDraftRecord.section == generation.section,
+                AiNoteDraftRecord.status.in_(("ACCEPTED", "DISMISSED")),
+            )
+            .first()
+        )
+        existing = (
+            db.query(AiNoteDraftRecord)
+            .filter(AiNoteDraftRecord.idempotency_key == generation.idempotency_key)
+            .first()
+        )
+        if manual_pending is not None or decided is not None or existing is not None:
+            generation.state = "DISCARDED"
+            generation.finished_at = now
+            db.commit()
+            return
+        draft = AiNoteDraftRecord(
+            draft_id=draft_id,
+            programme_id=generation.programme_id,
+            prior_programme_id=generation.prior_programme_id,
+            section=generation.section,
+            category=SECTION_CATEGORY[generation.section],
+            scope="programme",
+            status="PENDING_REVIEW",
+            body=body,
+            sourced_fallback=sourced_fallback,
+            question="",
+            instruction=instruction,
+            headline=headline,
+            sources_json=json.dumps([source.model_dump() for source in sources]),
+            comparison_json=comparison.model_dump_json(),
+            provider=provider,
+            model=model,
+            trigger="RENEWAL",
+            idempotency_key=generation.idempotency_key,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(draft)
+        generation.state = "FALLBACK" if sourced_fallback else "READY"
+        generation.draft_id = draft_id
+        generation.finished_at = now
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            _mark_generation(generation_id, "DISCARDED")
+
+
+def run_renewal_generation(generation_id: str) -> None:
+    """Call the provider for one renewal section. Uses a new database session."""
+    store = ContractStore()
+    programme_id = ""
+    section = ""
+    try:
+        with get_session() as db:
+            generation = db.get(AiGenerationRecord, generation_id)
+            if generation is None or generation.state != "RUNNING":
+                return
+            programme_id = generation.programme_id
+            section = generation.section
+        programme = store.get_contract(programme_id)
+        if programme is None:
+            _mark_generation(generation_id, "DISCARDED")
+            return
+        comparison = build_comparison(store, programme)
+        instruction = get_ai_settings().section_instructions.get(section, "")
+        note_sources = _note_sources(store, programme_id, "programme")
+        headline, body, provider, model, sourced_fallback = _compose(
+            programme_id=programme_id,
+            section=section,
+            instruction=instruction,
+            question="",
+            comparison=comparison,
+            note_sources=note_sources,
+        )
+        sources = [
+            AiSourceRef(id=metric.source, label=metric.label, detail=_format_metric(metric))
+            for metric in comparison.metrics
+            if metric.key in SECTION_METRICS.get(section, ())
+        ]
+        _commit_generation_draft(
+            generation_id,
+            headline=headline,
+            body=body,
+            provider=provider,
+            model=model,
+            sourced_fallback=sourced_fallback,
+            instruction=instruction,
+            sources=sources,
+            comparison=comparison,
+        )
+    except Exception as exc:
+        log_draft_error(programme_id or "unknown", section or "unknown", exc)
+        try:
+            _mark_generation(generation_id, "DISCARDED")
+        except Exception as mark_exc:
+            log_draft_error(programme_id or "unknown", section or "unknown", mark_exc)
+
+
+def accept_draft(draft_id: str, author: str, store: ContractStore) -> AiNoteDraftOut:
+    now = _now()
+    del store
+    with get_session() as db:
+        row = db.get(AiNoteDraftRecord, draft_id)
+        if row is None:
+            raise KrakenAskError(404, "Draft not found")
+        if row.status == "ACCEPTED":
+            return _draft_out(row)
+        if row.status == "SUPERSEDED":
+            raise KrakenAskError(409, "This draft was superseded by a later run.")
+        if row.status != "PENDING_REVIEW":
+            raise KrakenAskError(409, "This draft was dismissed.")
+        programme = db.get(ContractRecord, row.programme_id)
+        cedent_name = programme.cedent_name if programme is not None else ""
+        note_id = f"note-{uuid.uuid4().hex[:8]}"
+        db.add(
+            ContractNoteRecord(
+                note_id=note_id,
+                programme_id=row.programme_id,
+                cedent_name=cedent_name,
+                author=(author or "").strip() or "Underwriter",
+                category=row.category,
+                body=row.body,
+                created_at=now,
+            )
+        )
+        row.status = "ACCEPTED"
+        row.accepted_note_id = note_id
+        row.updated_at = now
+        db.commit()
+        db.refresh(row)
+        return _draft_out(row)

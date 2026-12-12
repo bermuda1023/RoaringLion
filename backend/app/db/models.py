@@ -540,3 +540,49 @@ class ProgrammeModelRecipeRecord(Base):
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
+
+class AiNoteDraftRecord(Base):
+    """Reviewable Ask Kraken note draft. Body is immutable after insert."""
+
+    __tablename__ = "ai_note_drafts"
+
+    draft_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    prior_programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    section: Mapped[str] = mapped_column(String(40), index=True)
+    category: Mapped[str] = mapped_column(String(30))
+    scope: Mapped[str] = mapped_column(String(20), default="programme")
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    body: Mapped[str] = mapped_column(Text, default="")
+    sourced_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    question: Mapped[str] = mapped_column(Text, default="")
+    instruction: Mapped[str] = mapped_column(Text, default="")
+    headline: Mapped[str] = mapped_column(Text, default="")
+    sources_json: Mapped[str] = mapped_column(Text, default="[]")
+    comparison_json: Mapped[str] = mapped_column(Text, default="{}")
+    provider: Mapped[str] = mapped_column(String(40), default="DATA_SYNTHESIS")
+    model: Mapped[str] = mapped_column(String(80), default="")
+    trigger: Mapped[str] = mapped_column(String(20))
+    idempotency_key: Mapped[str] = mapped_column(String(220), unique=True)
+    supersedes_draft_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    accepted_note_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class AiGenerationRecord(Base):
+    """Background renewal generation. Not a reviewable draft."""
+
+    __tablename__ = "ai_generations"
+
+    generation_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    prior_programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    section: Mapped[str] = mapped_column(String(40))
+    trigger: Mapped[str] = mapped_column(String(20), default="RENEWAL")
+    state: Mapped[str] = mapped_column(String(20), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(220), unique=True)
+    draft_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+

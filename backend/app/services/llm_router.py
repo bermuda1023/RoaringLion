@@ -48,6 +48,17 @@ DEFAULT_MODELS: dict[str, str] = {
 }
 
 
+SECTION_KEYS: tuple[str, ...] = (
+    "EXECUTIVE_SUMMARY",
+    "EXPOSURE_TIV",
+    "LOSS_EXPERIENCE",
+    "STRUCTURE_PRICING",
+    "KEY_TERMS",
+    "LINE_SIZING",
+)
+DRAFT_MODES: tuple[str, ...] = ("OFF", "MANUAL", "DRAFT_ON_RENEWAL")
+
+
 class AiSettingsOut(CamelModel):
     provider: AiProviderType = "AUTO"
     model: str = ""
@@ -56,6 +67,8 @@ class AiSettingsOut(CamelModel):
     masked_api_key: str = ""
     automation_mode: AutomationMode = "COPILOT"
     active_resolved_provider: str = "DATA_SYNTHESIS"
+    section_modes: dict[str, str] = Field(default_factory=dict)
+    section_instructions: dict[str, str] = Field(default_factory=dict)
 
 
 class AiSettingsUpdateRequest(CamelModel):
@@ -64,6 +77,8 @@ class AiSettingsUpdateRequest(CamelModel):
     base_url: str = ""
     api_key: str | None = None  # None = keep existing stored key; "" = clear stored key
     automation_mode: AutomationMode = "COPILOT"
+    section_modes: dict[str, str] | None = None  # None = keep stored map
+    section_instructions: dict[str, str] | None = None  # None = keep stored map
 
 
 class AgentActionItem(CamelModel):
@@ -148,6 +163,55 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
     return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
 
 
+def _stored_section_modes(raw: dict[str, Any]) -> dict[str, str]:
+    stored = raw.get("section_modes")
+    modes = {key: "OFF" for key in SECTION_KEYS}
+    if isinstance(stored, dict):
+        for key, value in stored.items():
+            mode = str(value or "").strip().upper()
+            if key in modes and mode in DRAFT_MODES:
+                modes[key] = mode
+    return modes
+
+
+def _stored_section_instructions(raw: dict[str, Any]) -> dict[str, str]:
+    stored = raw.get("section_instructions")
+    if not isinstance(stored, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key, value in stored.items():
+        text = str(value or "").strip()
+        if key in SECTION_KEYS and text:
+            cleaned[key] = text[:2000]
+    return cleaned
+
+
+def _replace_section_modes(incoming: dict[str, str]) -> dict[str, str]:
+    modes = {key: "OFF" for key in SECTION_KEYS}
+    for key, value in incoming.items():
+        if key not in modes:
+            raise ValueError(f"Unknown section: {key}")
+        mode = str(value or "").strip().upper()
+        if mode not in DRAFT_MODES:
+            raise ValueError(f"Invalid section mode: {key}")
+        modes[key] = mode
+    return modes
+
+
+def _replace_section_instructions(incoming: dict[str, str]) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for key, value in incoming.items():
+        if key not in SECTION_KEYS:
+            raise ValueError(f"Unknown section: {key}")
+        text = str(value or "").strip()
+        if not text:
+            continue
+        if len(text) > 2000:
+            raise ValueError(f"Section instruction is too long: {key}")
+        cleaned[key] = text
+    return cleaned
+
+
 def get_ai_settings() -> AiSettingsOut:
     raw = _load_raw_ai_settings()
     resolved_prov, _, resolved_key, _ = resolve_active_provider(raw)
@@ -165,6 +229,8 @@ def get_ai_settings() -> AiSettingsOut:
         masked_api_key=_mask_key(eff_key),
         automation_mode="AUTO_PIPELINE" if mode_val == "AUTO_PIPELINE" else "COPILOT",
         active_resolved_provider=resolved_prov,
+        section_modes=_stored_section_modes(raw),
+        section_instructions=_stored_section_instructions(raw),
     )
 
 
@@ -176,6 +242,10 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
     raw["automation_mode"] = req.automation_mode
     if req.api_key is not None:
         raw["api_key"] = req.api_key.strip()
+    if req.section_modes is not None:
+        raw["section_modes"] = _replace_section_modes(req.section_modes)
+    if req.section_instructions is not None:
+        raw["section_instructions"] = _replace_section_instructions(req.section_instructions)
 
     with get_session() as db:
         rec = db.get(DeskPreferenceRecord, AI_SETTINGS_PREF_KEY)
