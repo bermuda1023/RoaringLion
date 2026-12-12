@@ -173,7 +173,14 @@ describe('SubmissionReviewCard', () => {
     );
 
     expect(screen.getByTestId('match-outcome').textContent).toContain('More than one programme fits');
-    expect(screen.getByTestId('submission-group').textContent).toContain('Gulf slip');
+    const group = screen.getByTestId('submission-group').textContent ?? '';
+    expect(group).toContain('Gulf slip');
+    expect(group).toContain('arrived together');
+    expect(group).toContain('may share a target programme');
+    expect(group).toContain('Each file stays pending until you confirm that file');
+    expect(group).not.toContain('share one programme');
+    expect(group).toContain('schedule.xlsx');
+    expect(group).toContain('Pending review');
     expect(screen.getByTestId('ambiguous-candidates').textContent).toContain('Score 3.4');
     expect(screen.getByTestId('ambiguous-candidates').textContent).toContain('Same cedent');
     const confirm = screen.getByTestId('confirm-draft-btn') as HTMLButtonElement;

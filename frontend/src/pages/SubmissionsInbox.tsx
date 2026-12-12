@@ -8,6 +8,7 @@ import {
   type SubmissionDraftOut,
 } from '../api/intake';
 import { SortableTh } from '../components/SortableTh';
+import { ProgramMonitoring, type WatchProgrammeOption } from '../components/ProgramMonitoring';
 import { SubmissionDropZone } from '../components/SubmissionDropZone';
 import { SubmissionReviewCard } from '../components/SubmissionReviewCard';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -42,10 +43,12 @@ function matchQueueLabel(draft: SubmissionDraftOut): string {
 
 export function SubmissionsInbox({
   contextProgramme,
+  programmes = [],
   onOpenProgramme,
   onOpenInPrograms,
 }: {
   contextProgramme?: { programmeId: string; cedentName: string; programmeName: string } | null;
+  programmes?: WatchProgrammeOption[];
   onOpenProgramme?: (programmeId: string) => void;
   onOpenInPrograms?: (programmeId: string) => void;
 }) {
@@ -273,7 +276,7 @@ export function SubmissionsInbox({
                       <div style={{ fontWeight: 600 }}>{d.sourceFilename}</div>
                       {(d.groupSize ?? 1) > 1 && (
                         <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
-                          {d.groupSize} files arrived together{d.groupLabel ? ` from ${d.groupLabel}` : ''}
+                          {d.groupSize} files arrived together{d.groupLabel ? ` from ${d.groupLabel}` : ''}. Confirm each file on its own.
                         </div>
                       )}
                       {d.simSetId && <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>{d.simSetId}</div>}
@@ -323,6 +326,7 @@ export function SubmissionsInbox({
         )}
       </div>
       </section>
+      <ProgramMonitoring programmes={programmes} contextProgrammeId={contextProgramme?.programmeId} />
       <section className="inbox-intake" aria-label="Sources">
         <h2 className="inbox-intake-heading">Sources</h2>
         <div className="inbox-sources-grid">

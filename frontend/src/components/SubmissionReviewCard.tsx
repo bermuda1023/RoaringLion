@@ -69,6 +69,19 @@ function matchCopy(draft: SubmissionDraftOut): { title: string; detail: string }
   }
 }
 
+function fileStanding(item: SubmissionDraftOut): string {
+  const status =
+    item.status === 'PENDING_REVIEW'
+      ? 'Pending review'
+      : item.status === 'CONFIRMED'
+        ? 'Confirmed'
+        : item.status === 'DISCARDED'
+          ? 'Discarded'
+          : item.status;
+  const target = item.targetProgrammeLabel || item.targetProgrammeId;
+  return target ? `${status}. Target ${target}` : `${status}. No target programme`;
+}
+
 function confidenceTone(score: number): { bg: string; color: string; label: string } {
   if (score >= 0.85) return { bg: 'var(--positive-bg)', color: 'var(--positive)', label: 'High' };
   if (score >= 0.6) return { bg: 'var(--warning-bg)', color: 'var(--warning)', label: 'Medium' };
@@ -310,7 +323,7 @@ export function SubmissionReviewCard({
         <section className="inbox-group" data-testid="submission-group" aria-label="Files that arrived together">
           <h3>Arrived together</h3>
           <p className="inbox-note">
-            {groupCount} files{draft.groupLabel ? ` from ${draft.groupLabel}` : ''}. They share one programme decision.
+            {groupCount} files arrived together{draft.groupLabel ? ` from ${draft.groupLabel}` : ''}. They may share a target programme. Each file stays pending until you confirm that file.
           </p>
           {groupError && <p className="inbox-note">{groupError}</p>}
           {groupDrafts && groupDrafts.length > 0 && (
@@ -324,7 +337,8 @@ export function SubmissionReviewCard({
                   ) : (
                     <strong>{item.sourceFilename}</strong>
                   )}{' '}
-                  {item.draftId === draft.draftId ? '(this file)' : item.status === 'PENDING_REVIEW' ? 'Pending review' : item.status === 'CONFIRMED' ? 'Confirmed' : item.status === 'DISCARDED' ? 'Discarded' : item.status}
+                  {fileStanding(item)}
+                  {item.draftId === draft.draftId ? ' (this file)' : ''}
                 </li>
               ))}
             </ul>

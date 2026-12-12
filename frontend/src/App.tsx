@@ -660,6 +660,11 @@ export function App() {
 
         {tab === 'submissions' && (
           <SubmissionsInbox
+            programmes={(programmesQ.data ?? []).map((item) => ({
+              programmeId: item.programmeId,
+              cedentName: item.cedentName,
+              programmeName: item.programmeName,
+            }))}
             contextProgramme={
               selectedProg
                 ? {
