@@ -312,11 +312,17 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
       </QueryClientProvider>,
     );
 
+    await screen.findByTestId('ee-active-programme-card');
+    expect(pushPayloads).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deterministic Layer Calc' }));
+    fireEvent.click(screen.getByTestId('ee-push-layers-btn'));
+
     await waitFor(() => {
       expect(pushPayloads.some((p) => p.programmeId === 'prog-fl' && p.presetId === 'preset-ian-2022')).toBe(true);
     });
 
-    // Switch to California EQ programme
+    // Switch to California EQ programme. Opening the deal does not price a preset on its own.
     rerender(
       <QueryClientProvider client={qc}>
         <ExposureEclipseWorkbench programmes={progs} selectedProgId="prog-ca" onSelectProgramme={() => {}} />
@@ -324,10 +330,17 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
     );
 
     await waitFor(() => {
+      expect(screen.getByDisplayValue('42')).toBeTruthy();
+    });
+    expect(pushPayloads.some((p) => p.programmeId === 'prog-ca')).toBe(false);
+
+    fireEvent.click(screen.getByTestId('ee-push-layers-btn'));
+
+    await waitFor(() => {
       expect(pushPayloads.some((p) => p.programmeId === 'prog-ca')).toBe(true);
     });
 
-    // Every auto-run for prog-ca must use the California EQ preset (never the previous deal's FL hurricane preset)
+    // An explicit push for prog-ca uses the California EQ preset, not the previous deal's FL hurricane preset.
     const caCalls = pushPayloads.filter((p) => p.programmeId === 'prog-ca');
     expect(caCalls.length).toBeGreaterThan(0);
     for (const call of caCalls) {
@@ -335,20 +348,22 @@ describe('ExposureEclipseWorkbench regression (Bugbot #2 & #3)', () => {
       expect(call.exposedFraction).toBeCloseTo(0.42, 4);
     }
 
-    // Regression: editing Exposed TIV % and switching between programmes sharing a preset keeps screen & engine synced
-    fireEvent.click(screen.getByRole('button', { name: 'Deterministic Layer Calc' }));
     const exposedInput = screen.getByDisplayValue('42') as HTMLInputElement;
     fireEvent.change(exposedInput, { target: { value: '60' } });
     expect(exposedInput.value).toBe('60');
-
-    // Toggle Portfolio -> Deal; auto-run must send 0.60 matching the on-screen 60% input
-    fireEvent.click(screen.getByText('Portfolio Exposure View'));
-    fireEvent.click(screen.getByText('Deal Exposure & Layer Calc'));
+    fireEvent.click(screen.getByTestId('ee-push-layers-btn'));
 
     await waitFor(() => {
       const latestCa = pushPayloads.filter((p) => p.programmeId === 'prog-ca').at(-1);
       expect(latestCa?.exposedFraction).toBeCloseTo(0.60, 4);
     });
+
+    // Leaving and returning to the deal view does not fire another preset pass-through.
+    const pushesAfterEdit = pushPayloads.length;
+    fireEvent.click(screen.getByText('Portfolio Exposure View'));
+    fireEvent.click(screen.getByText('Deal Exposure & Layer Calc'));
+    await screen.findByRole('button', { name: 'Deterministic Layer Calc' });
+    expect(pushPayloads).toHaveLength(pushesAfterEdit);
   });
 
   it('scopes Deal sidebar to active programme (hiding other programmes), exposes Industry layer, and connects breadcrumb & overlays', async () => {

@@ -720,10 +720,6 @@ export function ContractManager({
     },
   });
 
-  const syncEeMut = useMutation({
-    mutationFn: () => postJson(`/api/integrations/exposure-eclipse/sync-bound/${activeId}`),
-  });
-
   const linkPriorMut = useMutation({
     mutationFn: (priorContractId: string | null) =>
       postJson(`/api/contracts/${activeId}/link-prior`, { priorContractId }),
@@ -2319,18 +2315,12 @@ export function ContractManager({
                       <button
                         type="button"
                         className="btn"
+                        data-testid="open-exposure-map-btn"
                         onClick={() => onOpenExposure(d.contract.programmeId)}
                       >
-                        Push Exposure Through Layers →
+                        Open Exposure &amp; Map →
                       </button>
                     )}
-                    <button
-                      className="btn btn-ghost"
-                      onClick={() => syncEeMut.mutate()}
-                      disabled={syncEeMut.isPending}
-                    >
-                      {syncEeMut.isSuccess ? 'Synced to ExposureEclipse' : 'Sync Bound → ExposureEclipse'}
-                    </button>
                   </div>
                 </div>
                 {d.exposureLink ? (

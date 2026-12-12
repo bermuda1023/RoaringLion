@@ -168,6 +168,37 @@ describe('ContractManager CMS cleanups', () => {
     expect(await screen.findByText(/Layer Terms & Lines/i)).toBeTruthy();
   });
 
+  it('opens Exposure & Map for the programme and does not sync bound status or price a preset', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push(`${init?.method ?? 'GET'} ${url}`);
+        if (url.endsWith('/api/contracts')) return { ok: true, json: async () => [contractFixture] };
+        if (url.includes('/dossier')) return { ok: true, json: async () => dossierFixture };
+        if (url.includes('/layers')) return { ok: true, json: async () => [] };
+        return { ok: true, json: async () => [] };
+      }),
+    );
+
+    const opened: string[] = [];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} onOpenExposure={(id) => opened.push(id)} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
+    fireEvent.click(await screen.findByRole('button', { name: 'Exposure & Audit' }));
+
+    expect(screen.queryByRole('button', { name: /Push Exposure Through Layers/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sync Bound/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Exposure & Map →' }));
+    expect(opened).toEqual(['prog-farmers-us-27']);
+    expect(calls.some((call) => call.includes('push-through-layers') || call.includes('sync-bound'))).toBe(false);
+  });
+
   it('shows the rate change section only when a prior-year programme is linked', async () => {
     const linkedContract = { ...contractFixture, priorContractId: 'prog-farmers-us-26' };
     const linkedDossier = {
