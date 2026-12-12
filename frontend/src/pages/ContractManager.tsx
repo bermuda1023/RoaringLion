@@ -1506,7 +1506,7 @@ export function ContractManager({
                 className={`tab ${dossierTab === 'intake' ? 'active' : ''}`}
                 onClick={() => setDossierTab('intake')}
               >
-                Submissions Intake
+                Watched folder
               </button>
               <button
                 type="button"

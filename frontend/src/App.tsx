@@ -33,12 +33,16 @@ import {
   type TabKey,
 } from './utils/urlRouting';
 
-const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: string }[] }[] = [
+const NAV_GROUPS: { label: string; className?: string; items: { key: TabKey; label: string; icon: string }[] }[] = [
+  {
+    label: 'Intake',
+    className: 'nav-group-intake',
+    items: [{ key: 'submissions', label: 'Submissions', icon: 'inbox' }],
+  },
   {
     label: 'Underwriting',
     items: [
-      { key: 'cms', label: 'Contracts', icon: 'ledger' },
-      { key: 'submissions', label: 'Submissions', icon: 'inbox' },
+      { key: 'cms', label: 'Programs', icon: 'ledger' },
       { key: 'exposure', label: 'Exposure & Map', icon: 'globe' },
       { key: 'burn', label: 'Burn & Claims', icon: 'branch' },
       { key: 'dag', label: 'Structuring Studio', icon: 'graph' },
@@ -67,8 +71,8 @@ const NAV_GROUPS: { label: string; items: { key: TabKey; label: string; icon: st
 ];
 
 const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
-  cms: { title: 'Contract Management', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, burn & claims, and renewal history' },
-  submissions: { title: 'Submission Intake', subtitle: 'Drop-in, Email, and Watched Folder intake — draft review before writing to CMS' },
+  cms: { title: 'Programs', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, burn & claims, and renewal history' },
+  submissions: { title: 'Submissions', subtitle: 'Review each draft before it is written to a programme.' },
   exposure: { title: 'Exposure & Impact', subtitle: 'Maps, TIV analytics, HURDAT2 & parametric wind fields, live recon hunters, and deal/book stress testing' },
   burn: { title: 'Burn, Claims & Experience Rating', subtitle: 'Historical claims, PCS matching, exposure trending, Pareto/GPD curve fitting, and optional per-layer EL blending' },
   dag: { title: 'Structuring Studio', subtitle: 'Build layer structures and review loss statistics' },
@@ -211,7 +215,7 @@ export function App() {
         setLastMainTab(prev.tab);
       }
       const nextSessionProg =
-        route.tab === 'cms'
+        route.tab === 'cms' || route.tab === 'submissions'
           ? route.programmeId ?? prev.sessionProgrammeId
           : isProgrammeScopedTab(route.tab)
             ? route.programmeId
@@ -347,7 +351,7 @@ export function App() {
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
   const statusLabel = healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline';
 
-  const WORKFLOW_TABS: WorkflowTab[] = ['submissions', 'cms', 'modelsops', 'burn', 'dag', 'exposure'];
+  const WORKFLOW_TABS: WorkflowTab[] = ['cms', 'modelsops', 'burn', 'dag', 'exposure'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
 
   const openAskSource = (destination: SourceDestination, programmeId: string) => {
@@ -445,7 +449,7 @@ export function App() {
         </div>
         <nav aria-label="Primary navigation" style={{ display: 'contents' }}>
           {NAV_GROUPS.map((g) => (
-            <div className="nav-group" key={g.label}>
+            <div className={`nav-group${g.className ? ` ${g.className}` : ''}`} key={g.label} data-testid={g.label === 'Intake' ? 'nav-intake' : undefined}>
               <div className="nav-group-label">{g.label}</div>
               {g.items.map((item) => (
                 <button
@@ -615,8 +619,25 @@ export function App() {
 
         {tab === 'submissions' && (
           <SubmissionsInbox
+            contextProgramme={
+              selectedProg
+                ? {
+                    programmeId: selectedProg.programmeId,
+                    cedentName: selectedProg.cedentName,
+                    programmeName: selectedProg.programmeName,
+                  }
+                : null
+            }
             onOpenProgramme={(progId) => {
               commitNav({ tab: 'dag', sessionProgrammeId: progId || null, subView: null });
+            }}
+            onOpenInPrograms={(progId) => {
+              commitNav({
+                tab: 'cms',
+                dossierId: progId,
+                sessionProgrammeId: progId,
+                subView: null,
+              });
             }}
           />
         )}

@@ -42,9 +42,19 @@ export interface IntakeExtractedData {
   perils: string[];
   layers: IntakeLayerDraft[];
   lossHistory: IntakeLossHistoryRow[];
+  exposureHistory?: YearlyExposureFactor[];
   fieldConfidence: Record<string, number>;
   warnings: string[];
   rawExcerpt: string;
+}
+
+export type MatchStatus = 'EXPLICIT' | 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
+
+export interface MatchCandidate {
+  programmeId: string;
+  label: string;
+  score: number;
+  reason: string;
 }
 
 export interface SubmissionDraftOut {
@@ -67,11 +77,31 @@ export interface SubmissionDraftOut {
   createdAt: string;
   updatedAt: string;
   decidedAt?: string | null;
+  /** Files that arrived together. Null on drafts stored before grouping. */
+  groupId?: string | null;
+  groupLabel?: string;
+  /** Drafts sharing groupId, any status. 1 when groupId is null. */
+  groupSize?: number;
+  /** Null on a legacy row. A set targetProgrammeId then means the inbox already chose it. */
+  matchStatus?: MatchStatus | null;
+  /** Programmes the reviewer must choose between. Empty unless matchStatus is AMBIGUOUS. */
+  matchCandidates?: MatchCandidate[];
+  /** True only on an ingest, scan, or email response that returned a draft already in the queue. */
+  reusedExisting?: boolean;
 }
 
 export interface SubmissionConfirmRequest {
   mode?: 'CREATE_NEW' | 'ATTACH_EXISTING' | null;
   targetProgrammeId?: string | null;
+  extracted?: IntakeExtractedData | null;
+  graph?: GraphSpec | null;
+  /** Required true before an AMBIGUOUS draft can be confirmed. */
+  reviewedMatch?: boolean;
+}
+
+export interface SubmissionDraftPatch {
+  targetProgrammeId?: string | null;
+  simSetId?: string | null;
   extracted?: IntakeExtractedData | null;
   graph?: GraphSpec | null;
 }
@@ -235,14 +265,22 @@ async function putJson<T>(path: string, body: unknown): Promise<T> {
 export const intakeApi = {
   getStatus: () => fetchJson<IntakeStatusResponse>('/api/intake/status'),
 
-  listDrafts: (params?: { status?: IntakeDraftStatus; programmeId?: string; door?: IntakeDoor }) => {
+  listDrafts: (params?: {
+    status?: IntakeDraftStatus;
+    programmeId?: string;
+    door?: IntakeDoor;
+    groupId?: string;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set('status', params.status);
     if (params?.programmeId) qs.set('programmeId', params.programmeId);
     if (params?.door) qs.set('door', params.door);
+    if (params?.groupId) qs.set('groupId', params.groupId);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return fetchJson<SubmissionDraftOut[]>(`/api/intake/drafts${suffix}`);
   },
+
+  getDraft: (draftId: string) => fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}`),
 
   uploadDropIn: async (file: File, programmeId?: string | null): Promise<SubmissionDraftOut> => {
     const fd = new FormData();
@@ -269,12 +307,17 @@ export const intakeApi = {
   confirmDraft: (draftId: string, body: SubmissionConfirmRequest = {}) =>
     postJson<SubmissionConfirmResponse>(`/api/intake/drafts/${draftId}/confirm`, body),
 
-  updateDraft: (draftId: string, extracted: IntakeExtractedData) =>
-    fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}`, {
+  updateDraft: (draftId: string, patch: IntakeExtractedData | SubmissionDraftPatch) => {
+    const body =
+      patch !== null && typeof patch === 'object' && 'cedentName' in patch
+        ? { extracted: patch }
+        : patch;
+    return fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ extracted }),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
 
   discardDraft: (draftId: string) =>
     postJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/discard`, {}),

@@ -81,7 +81,7 @@ export function SubmissionDropZone({
               : 'Drop submission PDF, Excel schedule, or YELT/ELT CSV here'}
         </div>
         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-          Accepts <code>.pdf</code>, <code>.xlsx</code>, <code>.csv</code> (YELT / ELT), <code>.parquet</code> · Draft only — nothing writes to CMS until you Confirm.
+          Accepts <code>.pdf</code>, <code>.xlsx</code>, <code>.xlsm</code>, <code>.csv</code>, <code>.parquet</code>, <code>.txt</code>. Draft only. Nothing is written to a programme until you confirm.
         </div>
       </div>
       {error && (

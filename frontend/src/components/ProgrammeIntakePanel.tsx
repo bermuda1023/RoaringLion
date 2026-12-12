@@ -100,7 +100,7 @@ export function ProgrammeIntakePanel({
 
       <div className="card" style={{ margin: 0 }}>
         <div className="card-title">
-          <span>Watched Folder (Door 3)</span>
+          <span>Watched folder</span>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <input
@@ -158,7 +158,7 @@ export function ProgrammeIntakePanel({
             invalidateAll();
           }}
           onDiscarded={() => {
-            setBanner('Draft discarded — CMS was not modified.');
+            setBanner('Draft discarded. The programme was not changed.');
             setActiveDraft(null);
             invalidateAll();
           }}

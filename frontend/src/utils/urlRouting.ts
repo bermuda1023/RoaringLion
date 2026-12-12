@@ -58,8 +58,10 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   experience: { tab: 'burn' },
   pareto: { tab: 'burn' },
 
-  // Contracts & Deal Dossier
+  // Programs. /contracts remains the canonical deep link.
   contracts: { tab: 'cms' },
+  programs: { tab: 'cms' },
+  programmes: { tab: 'cms' },
   cms: { tab: 'cms' },
   dossier: { tab: 'cms' },
   deals: { tab: 'cms' },
@@ -73,7 +75,7 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   catmodels: { tab: 'modelsops' },
   'cat-modeling': { tab: 'modelsops' },
 
-  // Submissions Intake
+  // Submissions. /intake remains a legacy alias.
   submissions: { tab: 'submissions' },
   intake: { tab: 'submissions' },
 
@@ -109,7 +111,7 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   lineage: { tab: 'benchmarks' },
 };
 
-const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops', 'submissions']);
+const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops']);
 
 const DOSSIER_SUB_TABS = new Set<string>(['profile', 'layers', 'notes', 'pricing', 'burnclaims', 'exposure', 'intake']);
 const EXPOSURE_SUB_VIEWS = new Set<string>(['deal', 'portfolio']);
@@ -209,6 +211,12 @@ function parseSegments(segments: string[]): { route: AppRoute; canonical: boolea
     }
 
     if (segments.length === 2) {
+      if (tab === 'submissions') {
+        return {
+          route: { tab: 'submissions', programmeId: seg1, subView: null },
+          canonical: false,
+        };
+      }
       if (isKnownSubView(tab, seg1)) {
         const subView = normalizeSubView(tab, seg1);
         const canonical =
@@ -235,6 +243,12 @@ function parseSegments(segments: string[]): { route: AppRoute; canonical: boolea
     }
 
     // 3+ segments starting with a page slug, e.g. /contracts/prog-farmers-us-27/pricing
+    if (tab === 'submissions') {
+      return {
+        route: { tab: 'submissions', programmeId: seg1, subView: null },
+        canonical: false,
+      };
+    }
     if (isProgrammeScopedTab(tab)) {
       return {
         route: { tab, programmeId: seg1, subView: normalizeSubView(tab, seg2) },
@@ -259,6 +273,13 @@ function parseSegments(segments: string[]): { route: AppRoute; canonical: boolea
   const secondPage = resolveSlug(seg1);
   if (secondPage) {
     const { tab, implicitSubView } = secondPage;
+    if (tab === 'submissions') {
+      const canonical = seg1 === CANONICAL_TAB_SLUG.submissions && !implicitSubView && segments.length === 2;
+      return {
+        route: { tab: 'submissions', programmeId: seg0, subView: null },
+        canonical,
+      };
+    }
     if (!isProgrammeScopedTab(tab)) {
       return {
         route: { tab, programmeId: null, subView: normalizeSubView(tab, seg2) },
@@ -286,9 +307,11 @@ function parseSegments(segments: string[]): { route: AppRoute; canonical: boolea
 
 export function buildAppPath(route: AppRoute): string {
   const slug = CANONICAL_TAB_SLUG[route.tab];
-  const progId = isProgrammeScopedTab(route.tab) && route.programmeId ? route.programmeId.trim() : '';
+  const rawId = route.programmeId?.trim() ?? '';
+  // Submissions is not a programme workflow tab, but a legacy /<id>/submissions link keeps that id.
+  const progId = rawId && (isProgrammeScopedTab(route.tab) || route.tab === 'submissions') ? rawId : '';
   const subView = normalizeSubView(route.tab, route.subView);
-  // On Contracts, a dossier sub-tab only applies when a contract dossier is open.
+  // A dossier sub-tab only applies when a programme dossier is open.
   const effectiveSub = route.tab === 'cms' && !progId ? null : subView;
 
   const parts: string[] = [];

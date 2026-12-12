@@ -9,11 +9,65 @@ import {
   type SubmissionDraftOut,
 } from '../api/intake';
 
-const DOOR_LABEL: Record<string, string> = {
+const SOURCE_LABEL: Record<string, string> = {
   DROP_IN: 'Drop-in',
   EMAIL: 'Email',
-  FOLDER: 'Watched Folder',
+  FOLDER: 'Watched folder',
 };
+
+const FIELD_LABEL: Record<string, string> = {
+  cedentName: 'Cedent',
+  programmeName: 'Programme name',
+  inceptionDate: 'Inception date',
+  regionPerils: 'Region and peril',
+  layers: 'Layers',
+  lossHistory: 'Loss history',
+  broker: 'Broker',
+};
+
+function scorePercent(score: number): string {
+  return `${Math.round(score * 100)}%`;
+}
+
+function matchCopy(draft: SubmissionDraftOut): { title: string; detail: string } {
+  const label = draft.targetProgrammeLabel || draft.targetProgrammeId || '';
+  switch (draft.matchStatus) {
+    case 'EXPLICIT':
+      return {
+        title: 'Programme supplied',
+        detail: label
+          ? `${label} was supplied with this file. The matcher did not choose it.`
+          : 'A programme id was supplied with this file, and its name was not returned.',
+      };
+    case 'MATCHED':
+      return {
+        title: 'One programme matched',
+        detail: label
+          ? `${label} is the only programme that met the match bar. Confirming is a separate step.`
+          : 'One programme met the match bar, and its name was not returned.',
+      };
+    case 'AMBIGUOUS':
+      return {
+        title: 'More than one programme fits',
+        detail: 'Choose one programme or create a new one. Confirm stays blocked until you do.',
+      };
+    case 'UNMATCHED':
+      return {
+        title: 'No programme matched',
+        detail: 'Nothing in the file reached the match bar. Confirming creates a new programme.',
+      };
+    default:
+      return label
+        ? {
+            title: 'Programme already chosen',
+            detail: `${label} is stored on this draft. This row has no match result.`,
+          }
+        : {
+            title: 'No match recorded',
+            detail: 'This draft has no match result and no programme id.',
+          };
+  }
+}
 
 function confidenceTone(score: number): { bg: string; color: string; label: string } {
   if (score >= 0.85) return { bg: 'var(--positive-bg)', color: 'var(--positive)', label: 'High' };
@@ -23,10 +77,16 @@ function confidenceTone(score: number): { bg: string; color: string; label: stri
 
 export function SubmissionReviewCard({
   draft,
+  groupDrafts,
+  groupError,
+  onSelectDraft,
   onConfirmed,
   onDiscarded,
 }: {
   draft: SubmissionDraftOut;
+  groupDrafts?: SubmissionDraftOut[];
+  groupError?: string | null;
+  onSelectDraft?: (draftId: string) => void;
   onConfirmed: (res: SubmissionConfirmResponse) => void;
   onDiscarded: (draft: SubmissionDraftOut) => void;
 }) {
@@ -34,6 +94,7 @@ export function SubmissionReviewCard({
   const [confirmMode, setConfirmMode] = useState<'CREATE_NEW' | 'ATTACH_EXISTING'>(
     draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW',
   );
+  const [ambiguousChoice, setAmbiguousChoice] = useState<string | null>(null);
   const [busy, setBusy] = useState<'confirm' | 'discard' | 'save' | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,9 +142,10 @@ export function SubmissionReviewCard({
   useEffect(() => {
     setExtracted(draft.extracted);
     setConfirmMode(draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW');
+    setAmbiguousChoice(null);
     setError(null);
     setSavedMsg(null);
-  }, [draft.draftId]);
+  }, [draft.draftId, draft.updatedAt, draft.matchStatus]);
 
   const tone = confidenceTone(draft.overallConfidence);
   const isPending = draft.status === 'PENDING_REVIEW';
@@ -103,11 +165,26 @@ export function SubmissionReviewCard({
   const handleConfirm = async () => {
     setBusy('confirm');
     setError(null);
+    const ambiguous = draft.matchStatus === 'AMBIGUOUS';
+    if (ambiguous && !ambiguousChoice) {
+      setError('Choose a programme or create a new one before confirming.');
+      setBusy(null);
+      return;
+    }
+    const createNew = ambiguous ? ambiguousChoice === 'new' : confirmMode === 'CREATE_NEW';
+    const targetProgrammeId = ambiguous
+      ? createNew
+        ? null
+        : ambiguousChoice
+      : createNew
+        ? null
+        : draft.targetProgrammeId;
     try {
       const res = await intakeApi.confirmDraft(draft.draftId, {
-        mode: confirmMode,
-        targetProgrammeId: confirmMode === 'ATTACH_EXISTING' ? draft.targetProgrammeId : null,
+        mode: createNew ? 'CREATE_NEW' : 'ATTACH_EXISTING',
+        targetProgrammeId,
         extracted,
+        ...(ambiguous ? { reviewedMatch: true } : {}),
       });
       onConfirmed(res);
     } catch (err) {
@@ -146,6 +223,23 @@ export function SubmissionReviewCard({
 
   const graphLayerCount = draft.graph.nodes.filter((n) => n.nodeType === 'OCC_XL' || n.nodeType === 'AGG_XL').length;
   const graphPricingCount = draft.graph.nodes.filter((n) => n.nodeType === 'PRICING_OUTPUT').length;
+  const ambiguous = draft.matchStatus === 'AMBIGUOUS';
+  const candidates = draft.matchCandidates ?? [];
+  const outcome = matchCopy(draft);
+  const scores = Object.entries(extracted.fieldConfidence ?? {});
+  const groupCount = draft.groupSize ?? (groupDrafts?.length || 1);
+  const confirmLabel =
+    busy === 'confirm'
+      ? 'Writing…'
+      : ambiguous
+        ? !ambiguousChoice
+          ? 'Choose a programme to confirm'
+          : ambiguousChoice === 'new'
+            ? 'Confirm as a new programme'
+            : 'Confirm and attach to programme'
+        : confirmMode === 'ATTACH_EXISTING' && draft.targetProgrammeId
+          ? 'Confirm and attach to programme'
+          : 'Confirm into Programs';
 
   return (
     <div
@@ -154,31 +248,25 @@ export function SubmissionReviewCard({
       style={{ borderColor: isPending ? 'var(--accent-strong)' : 'var(--border)' }}
     >
       <div className="card-title" style={{ flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span>Review Draft · {draft.sourceFilename}</span>
-          <span className="pill">{DOOR_LABEL[draft.door] ?? draft.door}</span>
-          <span className="pill">{draft.sourceFileType}</span>
-          <span
-            className="pill"
-            data-testid="draft-confidence-badge"
-            style={{ background: tone.bg, color: tone.color, borderColor: 'transparent' }}
-          >
-            Confidence {Math.round(draft.overallConfidence * 100)}% ({tone.label})
-          </span>
-          <span className="pill">{draft.status}</span>
+        <div>
+          <span>Review {draft.sourceFilename}</span>
+          <p className="inbox-note" data-testid="draft-confidence-badge">
+            {SOURCE_LABEL[draft.door] ?? draft.door}, {draft.sourceFileType}. Overall confidence {scorePercent(draft.overallConfidence)} ({tone.label}).{' '}
+            {draft.status === 'PENDING_REVIEW' ? 'Pending review' : draft.status === 'CONFIRMED' ? 'Confirmed' : draft.status === 'DISCARDED' ? 'Discarded' : draft.status}.
+          </p>
         </div>
         {isPending && (
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {savedMsg && <span style={{ fontSize: 11, color: 'var(--teal)' }}>{savedMsg}</span>}
+            {savedMsg && <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--teal)' }}>{savedMsg}</span>}
             <button
               type="button"
               className="btn btn-ghost"
               data-testid="save-draft-btn"
               disabled={busy !== null}
               onClick={() => void handleSaveEdits()}
-              title="Persist your draft field and layer edits to the database before switching drafts or confirming."
+              title="Save field and layer edits before switching drafts or confirming."
             >
-              {busy === 'save' ? 'Saving…' : 'Save Draft'}
+              {busy === 'save' ? 'Saving…' : 'Save draft'}
             </button>
             <button
               type="button"
@@ -193,84 +281,142 @@ export function SubmissionReviewCard({
               type="button"
               className="btn"
               data-testid="confirm-draft-btn"
-              disabled={busy !== null}
+              disabled={busy !== null || (ambiguous && !ambiguousChoice)}
               onClick={() => void handleConfirm()}
             >
-              {busy === 'confirm'
-                ? 'Writing Draft…'
-                : confirmMode === 'ATTACH_EXISTING' && draft.targetProgrammeId
-                  ? 'Confirm & Attach to Programme'
-                  : 'Confirm Draft into CMS'}
+              {confirmLabel}
             </button>
           </div>
         )}
       </div>
 
-      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 12 }}>
-        Source: <code>{draft.sourceRef || draft.sourceFilename}</code>
+      <p className="inbox-note">
+        Reference: <code>{draft.sourceRef || draft.sourceFilename}</code>
         {draft.simSetId && (
           <>
-            {' · '}Loss source: <code>{draft.simSetId}</code>
+            . Loss source: <code>{draft.simSetId}</code>
             {draft.simSetName ? ` (${draft.simSetName})` : ''}
           </>
         )}
-        {' · '}Sketched graph: {draft.graph.nodes.length} nodes ({graphLayerCount} layer{graphLayerCount === 1 ? '' : 's'}, {graphPricingCount} pricing output{graphPricingCount === 1 ? '' : 's'}), {draft.graph.edges.length} edges.
-      </div>
-
-      {draft.targetProgrammeId && isPending && (
-        <div
-          style={{
-            display: 'flex',
-            gap: 12,
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            padding: '8px 12px',
-            borderRadius: 'var(--radius-sm)',
-            background: 'var(--surface-2)',
-            marginBottom: 12,
-            fontSize: 'var(--fs-sm)',
-          }}
-        >
-          <span>
-            Matched programme: <strong>{draft.targetProgrammeLabel || draft.targetProgrammeId}</strong>
-          </span>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
-            <input
-              type="radio"
-              name={`mode-${draft.draftId}`}
-              checked={confirmMode === 'ATTACH_EXISTING'}
-              onChange={() => setConfirmMode('ATTACH_EXISTING')}
-            />
-            Attach to matched programme (status unchanged)
-          </label>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
-            <input
-              type="radio"
-              name={`mode-${draft.draftId}`}
-              checked={confirmMode === 'CREATE_NEW'}
-              onChange={() => setConfirmMode('CREATE_NEW')}
-            />
-            Create new SUBMISSION draft programme
-          </label>
-        </div>
+        . Sketched graph: {draft.graph.nodes.length} nodes ({graphLayerCount} layer{graphLayerCount === 1 ? '' : 's'}, {graphPricingCount} pricing output{graphPricingCount === 1 ? '' : 's'}), {draft.graph.edges.length} edges.
+      </p>
+      {draft.reusedExisting && (
+        <p className="inbox-note" data-testid="reused-existing">
+          This file was already in the queue. Its match and terms were left unchanged.
+        </p>
       )}
 
-      {extracted.warnings.length > 0 && (
-        <div
-          style={{
-            padding: '8px 12px',
-            borderRadius: 'var(--radius-sm)',
-            background: 'var(--warning-bg)',
-            color: 'var(--warning)',
-            fontSize: 'var(--fs-xs)',
-            marginBottom: 12,
-          }}
-        >
-          {extracted.warnings.map((w, i) => (
-            <div key={i}>• {w}</div>
-          ))}
-        </div>
+      {groupCount > 1 && (
+        <section className="inbox-group" data-testid="submission-group" aria-label="Files that arrived together">
+          <h3>Arrived together</h3>
+          <p className="inbox-note">
+            {groupCount} files{draft.groupLabel ? ` from ${draft.groupLabel}` : ''}. They share one programme decision.
+          </p>
+          {groupError && <p className="inbox-note">{groupError}</p>}
+          {groupDrafts && groupDrafts.length > 0 && (
+            <ul className="inbox-scores">
+              {groupDrafts.map((item) => (
+                <li key={item.draftId}>
+                  {onSelectDraft && item.draftId !== draft.draftId ? (
+                    <button type="button" className="btn btn-ghost" onClick={() => onSelectDraft(item.draftId)}>
+                      {item.sourceFilename}
+                    </button>
+                  ) : (
+                    <strong>{item.sourceFilename}</strong>
+                  )}{' '}
+                  {item.draftId === draft.draftId ? '(this file)' : item.status === 'PENDING_REVIEW' ? 'Pending review' : item.status === 'CONFIRMED' ? 'Confirmed' : item.status === 'DISCARDED' ? 'Discarded' : item.status}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       )}
+
+      <section className="inbox-mapping" data-testid="match-outcome">
+        <h3>{outcome.title}</h3>
+        <p className="inbox-note">{outcome.detail}</p>
+        {ambiguous && (
+          <fieldset className="inbox-choice" data-testid="ambiguous-candidates">
+            <legend>Choose a programme</legend>
+            {candidates.length === 0 && (
+              <p className="inbox-note">The server marked this match as ambiguous and did not send any programmes.</p>
+            )}
+            {candidates.map((candidate) => (
+              <label key={candidate.programmeId}>
+                <input
+                  type="radio"
+                  name={`ambiguous-${draft.draftId}`}
+                  checked={ambiguousChoice === candidate.programmeId}
+                  onChange={() => setAmbiguousChoice(candidate.programmeId)}
+                />
+                <span>
+                  {candidate.label || candidate.programmeId}
+                  <span className="inbox-meta">
+                    Score {candidate.score}
+                    {candidate.reason ? `. ${candidate.reason}` : ''}
+                  </span>
+                </span>
+              </label>
+            ))}
+            <label>
+              <input
+                type="radio"
+                name={`ambiguous-${draft.draftId}`}
+                checked={ambiguousChoice === 'new'}
+                onChange={() => setAmbiguousChoice('new')}
+              />
+              <span>Create a new programme</span>
+            </label>
+          </fieldset>
+        )}
+        {!ambiguous && draft.targetProgrammeId && isPending && (
+          <fieldset className="inbox-choice">
+            <legend>What to write</legend>
+            <label>
+              <input
+                type="radio"
+                name={`mode-${draft.draftId}`}
+                checked={confirmMode === 'ATTACH_EXISTING'}
+                onChange={() => setConfirmMode('ATTACH_EXISTING')}
+              />
+              Attach to {draft.targetProgrammeLabel || draft.targetProgrammeId}. Status stays as it is.
+            </label>
+            <label>
+              <input
+                type="radio"
+                name={`mode-${draft.draftId}`}
+                checked={confirmMode === 'CREATE_NEW'}
+                onChange={() => setConfirmMode('CREATE_NEW')}
+              />
+              Create a new programme instead.
+            </label>
+          </fieldset>
+        )}
+        {scores.length > 0 ? (
+          <ul className="inbox-scores" data-testid="field-scores">
+            {scores.map(([key, score]) => (
+              <li key={key}>
+                {FIELD_LABEL[key] ?? key}: {scorePercent(score)}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="inbox-note">No field scores were returned.</p>
+        )}
+      </section>
+
+      <section className={extracted.warnings.length > 0 ? 'inbox-exceptions' : 'inbox-mapping'} data-testid="match-exceptions">
+        <h3>Exceptions</h3>
+        {extracted.warnings.length > 0 ? (
+          <ul>
+            {extracted.warnings.map((warning) => (
+              <li key={warning}>{warning}</li>
+            ))}
+          </ul>
+        ) : (
+          <p className="inbox-note">No exceptions reported.</p>
+        )}
+      </section>
 
       <div
         style={{
@@ -407,6 +553,38 @@ export function SubmissionReviewCard({
                         }}
                       />
                     </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {(extracted.exposureHistory?.length ?? 0) > 0 && (
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-muted)', marginBottom: 6 }}>
+            Exposure history ({extracted.exposureHistory?.length})
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Year</th>
+                  <th className="num">Policies</th>
+                  <th className="num">Premium ($M)</th>
+                  <th className="num">TIV ($M)</th>
+                  <th className="num">Score</th>
+                </tr>
+              </thead>
+              <tbody>
+                {extracted.exposureHistory?.map((row) => (
+                  <tr key={`${row.year}-${row.sourceFilename}`}>
+                    <td>{row.year}</td>
+                    <td className="num">{row.policyCount ?? '—'}</td>
+                    <td className="num">{row.premiumM ?? '—'}</td>
+                    <td className="num">{row.tivM ?? '—'}</td>
+                    <td className="num">{row.confidence == null ? '—' : scorePercent(row.confidence)}</td>
                   </tr>
                 ))}
               </tbody>

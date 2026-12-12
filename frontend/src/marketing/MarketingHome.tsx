@@ -8,7 +8,7 @@ const PLATFORM = [
   { href: '/structuring', name: 'Structuring Studio', text: 'Build occurrence and aggregate layers on a graph and read both views of risk.' },
   { href: '/exposuremap', name: 'Exposure and Map', text: 'Stress a deal or the book against wind fields and aggregated exposure.' },
   { href: '/burn', name: 'Burn and Claims', text: 'Fit experience to historical claims and blend it into the layer when you choose.' },
-  { href: '/contracts', name: 'Contracts', text: 'Keep treaty, industry-loss warranty, and retro dossiers in one ledger.' },
+  { href: '/contracts', name: 'Programs', text: 'Keep treaty, industry-loss warranty, and retro dossiers in one ledger.' },
   { href: '/submissions', name: 'Submissions', text: 'Review a draft from a drop-in, an email, or a watched folder before it is written.' },
   { href: '/portfolio', name: 'Portfolio Returns', text: 'Read occurrence and aggregate tails and the capital each deal adds.' },
   { href: '/planning', name: 'Business Planning', text: 'Roll the book to a pro-forma date with rate change, line scaling, and layer edits.' },

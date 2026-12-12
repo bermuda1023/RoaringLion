@@ -141,6 +141,69 @@ describe('SubmissionReviewCard', () => {
     expect(onConfirmed).toHaveBeenCalledWith(confirmRes);
   });
 
+  it('blocks an ambiguous match until the reviewer chooses, then confirms with reviewedMatch', async () => {
+    const draft = makeDraft({
+      matchStatus: 'AMBIGUOUS',
+      targetProgrammeId: null,
+      targetProgrammeLabel: null,
+      groupId: 'grp-mail-1',
+      groupLabel: 'Gulf slip',
+      groupSize: 2,
+      matchCandidates: [
+        { programmeId: 'prog-a', label: 'Pelican — Gulf 2026', score: 3.4, reason: 'Cedent name' },
+        { programmeId: 'prog-b', label: 'Pelican — Gulf 2027', score: 3.2, reason: 'Same cedent' },
+      ],
+    });
+    const confirmRes = {
+      draft: { ...draft, status: 'CONFIRMED', confirmedProgrammeId: 'prog-b' },
+      contract: { programmeId: 'prog-b', programmeName: 'Gulf 2027', status: 'QUOTED' },
+      action: 'UPDATED_PROGRAMME',
+      manifest: { manifestId: 'man-1' },
+    } as unknown as SubmissionConfirmResponse;
+    const confirmSpy = vi.spyOn(intakeApi, 'confirmDraft').mockResolvedValue(confirmRes);
+
+    render(
+      <SubmissionReviewCard
+        draft={draft}
+        groupDrafts={[draft, { ...draft, draftId: 'sub-test-002', sourceFilename: 'schedule.xlsx' }]}
+        onSelectDraft={vi.fn()}
+        onConfirmed={vi.fn()}
+        onDiscarded={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('match-outcome').textContent).toContain('More than one programme fits');
+    expect(screen.getByTestId('submission-group').textContent).toContain('Gulf slip');
+    expect(screen.getByTestId('ambiguous-candidates').textContent).toContain('Score 3.4');
+    expect(screen.getByTestId('ambiguous-candidates').textContent).toContain('Same cedent');
+    const confirm = screen.getByTestId('confirm-draft-btn') as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole('radio', { name: /Gulf 2027/ }));
+    expect(confirm.disabled).toBe(false);
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+    expect(confirmSpy.mock.calls[0][1]).toMatchObject({
+      mode: 'ATTACH_EXISTING',
+      targetProgrammeId: 'prog-b',
+      reviewedMatch: true,
+    });
+  });
+
+  it('says when nothing matched and when no exceptions were reported', () => {
+    render(
+      <SubmissionReviewCard
+        draft={makeDraft({ matchStatus: 'UNMATCHED', targetProgrammeId: null, extracted: { ...makeDraft().extracted, warnings: [], fieldConfidence: {} } })}
+        onConfirmed={vi.fn()}
+        onDiscarded={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('match-outcome').textContent).toContain('No programme matched');
+    expect(screen.getByTestId('match-outcome').textContent).toContain('No field scores were returned');
+    expect(screen.getByTestId('match-exceptions').textContent).toContain('No exceptions reported');
+  });
+
   it('calls discardDraft when Discard is clicked', async () => {
     const draft = makeDraft();
     const discarded = { ...draft, status: 'DISCARDED' as const };

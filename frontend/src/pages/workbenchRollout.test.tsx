@@ -81,12 +81,12 @@ describe('submission inbox workbench rollout', () => {
 
     const work = await screen.findByRole('region', { name: 'Work to act on' });
     await screen.findByText('pelican_slip.pdf');
-    const intake = screen.getByRole('region', { name: 'Intake' });
+    const intake = screen.getByRole('region', { name: 'Sources' });
     expect(work.compareDocumentPosition(intake) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(work.textContent).toContain('Work to act on');
     expect(work.textContent).toContain('1 pending review');
     expect(work.contains(screen.getByTestId('submission-review-card'))).toBe(true);
-    const statusCells = screen.getAllByText('PENDING_REVIEW');
+    const statusCells = screen.getAllByText('Pending review');
     expect(statusCells.some((el) => el.tagName === 'TD')).toBe(true);
 
     const confirm = screen.getByTestId('confirm-draft-btn');

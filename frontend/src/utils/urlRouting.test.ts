@@ -139,5 +139,40 @@ describe('urlRouting', () => {
     expect(buildAppPath({ tab: 'allocation', programmeId: null, subView: null })).toBe('/retro');
     expect(buildAppPath({ tab: 'simsets', programmeId: null, subView: null })).toBe('/simulations');
     expect(buildAppPath({ tab: 'benchmarks', programmeId: null, subView: null })).toBe('/audit');
+    expect(buildAppPath({ tab: 'submissions', programmeId: null, subView: null })).toBe('/submissions');
+    expect(buildAppPath({ tab: 'submissions', programmeId: 'prog-farmers-us-27', subView: null })).toBe(
+      '/prog-farmers-us-27/submissions',
+    );
+  });
+
+  it('keeps legacy submission and contract links, and accepts the Programs alias', () => {
+    expect(parseAppLocation({ pathname: '/submissions', hash: '' })).toEqual({
+      route: { tab: 'submissions', programmeId: null, subView: null },
+      redirectTo: null,
+    });
+    expect(parseAppLocation({ pathname: '/prog-farmers-us-27/submissions', hash: '' })).toEqual({
+      route: { tab: 'submissions', programmeId: 'prog-farmers-us-27', subView: null },
+      redirectTo: null,
+    });
+    expect(parseAppLocation({ pathname: '/intake', hash: '' })).toEqual({
+      route: { tab: 'submissions', programmeId: null, subView: null },
+      redirectTo: '/submissions',
+    });
+    expect(parseAppLocation({ pathname: '/submissions/prog-farmers-us-27', hash: '' })).toEqual({
+      route: { tab: 'submissions', programmeId: 'prog-farmers-us-27', subView: null },
+      redirectTo: '/prog-farmers-us-27/submissions',
+    });
+    expect(parseAppLocation({ pathname: '/prog-farmers-us-27/intake', hash: '' })).toEqual({
+      route: { tab: 'submissions', programmeId: 'prog-farmers-us-27', subView: null },
+      redirectTo: '/prog-farmers-us-27/submissions',
+    });
+    expect(parseAppLocation({ pathname: '/programs', hash: '' })).toEqual({
+      route: { tab: 'cms', programmeId: null, subView: null },
+      redirectTo: '/contracts',
+    });
+    expect(parseAppLocation({ pathname: '/prog-farmers-us-27/programs/pricing', hash: '' })).toEqual({
+      route: { tab: 'cms', programmeId: 'prog-farmers-us-27', subView: 'pricing' },
+      redirectTo: '/prog-farmers-us-27/contracts/pricing',
+    });
   });
 });
