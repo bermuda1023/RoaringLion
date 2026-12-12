@@ -855,17 +855,23 @@ def test_opt_in_rerun_uses_mocked_executor_only_after_gates(isolated_db):
         program_changes._recipe_executor = original
 
 
-def _add_watch_excerpt(group_id: str, draft_id: str, email_text: str | None, event_id: str) -> None:
+def _add_group_email_text(
+    group_id: str,
+    excerpt: str,
+    *,
+    body_only: bool = False,
+    subject: str = "",
+) -> None:
+    """Row shape from program watch c6c8297: one excerpt per group_id."""
     with get_session() as db:
         db.execute(
             text(
                 """
-                CREATE TABLE IF NOT EXISTS program_watch_events (
-                    event_id VARCHAR(80) PRIMARY KEY,
-                    draft_id VARCHAR(80),
-                    group_id VARCHAR(80),
-                    email_text TEXT,
-                    created_at VARCHAR(40)
+                CREATE TABLE IF NOT EXISTS program_watch_email_text (
+                    group_id VARCHAR(80) PRIMARY KEY,
+                    subject VARCHAR(512) DEFAULT '',
+                    excerpt TEXT DEFAULT '',
+                    body_only BOOLEAN DEFAULT 0
                 )
                 """
             )
@@ -873,16 +879,15 @@ def _add_watch_excerpt(group_id: str, draft_id: str, email_text: str | None, eve
         db.execute(
             text(
                 """
-                INSERT INTO program_watch_events (event_id, draft_id, group_id, email_text, created_at)
-                VALUES (:event_id, :draft_id, :group_id, :email_text, :created_at)
+                INSERT INTO program_watch_email_text (group_id, subject, excerpt, body_only)
+                VALUES (:group_id, :subject, :excerpt, :body_only)
                 """
             ),
             {
-                "event_id": event_id,
-                "draft_id": draft_id,
                 "group_id": group_id,
-                "email_text": email_text,
-                "created_at": "2026-12-12T12:00:00",
+                "subject": subject,
+                "excerpt": excerpt,
+                "body_only": body_only,
             },
         )
         db.commit()
@@ -902,6 +907,12 @@ def test_wording_only_clarification_is_a_note_and_does_not_rerun(isolated_db):
             "Apex renewal\n"
             "Please model the Florida wind as a secondary modifier only. Limits and TIV are unchanged.\n"
             "> Please model the quoted hurricane aggregate from last year."
+        )
+        _add_group_email_text(
+            "grp-1",
+            "Please model the body-only watch row instead of the draft.",
+            body_only=True,
+            subject="Apex renewal",
         )
         _add_contract("prog-mail", path="Email from broker: Apex renewal")
         _add_recipe("prog-mail", tiv=1000.0)
@@ -940,6 +951,7 @@ def test_wording_only_clarification_is_a_note_and_does_not_rerun(isolated_db):
         assert "submission.rawExcerpt" in body
         assert "prose alone does not start a run" in body
         assert "quoted hurricane aggregate" not in body
+        assert "body-only watch row" not in body
         assert "Apex renewal" not in body.split("Modelling clarification:", 1)[1].split("Source ", 1)[0]
         again = assess_intake_draft("draft-mail", enable_rerun=True)
         assert again.change_id == mail.change_id
@@ -993,19 +1005,52 @@ def test_wording_only_clarification_is_a_note_and_does_not_rerun(isolated_db):
 
         _add_contract("prog-attach", path="Email from broker: schedule")
         _add_recipe("prog-attach")
-        _add_watch_excerpt(
-            "grp-mail",
-            "draft-sibling",
-            "Thanks for sending the schedule. " * 6,
-            "evt-long",
+        with get_session() as db:
+            db.execute(
+                text(
+                    """
+                    CREATE TABLE other_watch_notes (
+                        id VARCHAR(40) PRIMARY KEY,
+                        group_id VARCHAR(80),
+                        email_text TEXT
+                    )
+                    """
+                )
+            )
+            db.execute(
+                text(
+                    """
+                    CREATE TABLE program_watch_events (
+                        event_id VARCHAR(40) PRIMARY KEY,
+                        draft_id VARCHAR(80),
+                        group_id VARCHAR(80),
+                        kind VARCHAR(30),
+                        email_text TEXT
+                    )
+                    """
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO other_watch_notes (id, group_id, email_text) VALUES ('decoy', 'grp-mail', :text)"
+                ),
+                {"text": "Please model the decoy hurricane aggregate only."},
+            )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO program_watch_events (event_id, draft_id, group_id, kind, email_text)
+                    VALUES ('evt-decoy', 'draft-sibling', 'grp-mail', 'DRAFT_PENDING', :text)
+                    """
+                ),
+                {"text": "Please model only the pending event copy."},
+            )
+            db.commit()
+        first_excerpt = (
+            "Schedule for Apex\n"
+            "Please model the Florida wind as a secondary modifier only. Limits and TIV are unchanged."
         )
-        _add_watch_excerpt(
-            "grp-mail",
-            "draft-sibling",
-            "Please model the Florida wind as a secondary modifier only. Limits and TIV are unchanged.",
-            "evt-mail",
-        )
-        _add_watch_excerpt("grp-mail", "draft-attach", None, "evt-attach")
+        _add_group_email_text("grp-mail", first_excerpt, subject="Schedule for Apex")
         _add_draft(
             "draft-attach",
             programme_id="prog-attach",
@@ -1031,7 +1076,63 @@ def test_wording_only_clarification_is_a_note_and_does_not_rerun(isolated_db):
         assert "Please model the Florida wind as a secondary modifier only." in attached_body
         assert "program_watch.emailText" in attached_body
         assert "Totals attached for review." not in attached_body
-        assert "Thanks for sending the schedule." not in attached_body
+        assert "decoy hurricane" not in attached_body
+        assert "pending event copy" not in attached_body
+        assert "Schedule for Apex" not in attached_body
+        assert assess_intake_draft("draft-attach", enable_rerun=True).change_id == attached.change_id
+
+        _add_group_email_text("grp-mail-retry", first_excerpt, subject="Schedule for Apex")
+        _add_draft(
+            "draft-retry",
+            programme_id="prog-attach",
+            match_status="MATCHED",
+            door="EMAIL",
+            file_type="EXCEL",
+            source_filename="schedule.xlsx",
+            source_ref="Email from broker: schedule",
+            group_id="grp-mail-retry",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                raw_excerpt="Totals attached for review.",
+            ),
+        )
+        retry = assess_intake_draft("draft-retry", enable_rerun=True)
+        assert retry.outcome == "DUPLICATE"
+        assert retry.notes == []
+        assert retry.rerun.launched is False
+        assert retry.job_launched is False
+        assert assess_intake_draft("draft-retry", enable_rerun=True).change_id == retry.change_id
+
+        _add_group_email_text(
+            "grp-mail-revised",
+            "Please model the Florida wind as an occurrence aggregate instead. Limits and TIV are unchanged.",
+            subject="Schedule for Apex",
+        )
+        _add_draft(
+            "draft-revised",
+            programme_id="prog-attach",
+            match_status="MATCHED",
+            door="EMAIL",
+            file_type="EXCEL",
+            source_filename="schedule.xlsx",
+            source_ref="Email from broker: schedule",
+            group_id="grp-mail-revised",
+            extracted=IntakeExtractedData(
+                perils=["WS"],
+                region_perils=["US-FL-WS"],
+                raw_excerpt="Totals attached for review.",
+            ),
+        )
+        revised = assess_intake_draft("draft-revised", enable_rerun=True)
+        assert revised.outcome == "CHANGED"
+        assert revised.change_id != attached.change_id
+        assert revised.rerun.state == "BLOCKED"
+        assert revised.rerun.launched is False
+        assert "occurrence aggregate" in revised.notes[0].body
+        assert "secondary modifier" not in revised.notes[0].body
+        assert "program_watch.emailText" in revised.notes[0].body
+        assert assess_intake_draft("draft-revised", enable_rerun=True).change_id == revised.change_id
         assert calls == []
     finally:
         program_changes._recipe_executor = original

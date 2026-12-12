@@ -23,7 +23,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import inspect, text
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.db.database import get_session
@@ -425,7 +425,8 @@ def _default_recipe_executor(programme_id: str, base_sim_set_id: str) -> dict[st
 def _assess_loaded(db, draft: SubmissionDraftRecord, *, enable_rerun: bool) -> ProgramChangeOut:
     extracted = _load_extracted(draft.extracted_json)
     authority, programme_id, outcome = _classify(draft)
-    content_hash = _content_hash(draft, extracted)
+    email_clarification = _attachment_email_clarification(db, draft)
+    content_hash = _content_hash(draft, extracted, email_clarification=email_clarification)
     idem = _idempotency_key(programme_id, draft.draft_id, content_hash, authority)
     existing = (
         db.query(ProgramChangeRecord).filter(ProgramChangeRecord.idempotency_key == idem).one_or_none()
@@ -955,15 +956,7 @@ def _wording_items(db, draft: SubmissionDraftRecord, extracted: IntakeExtractedD
     document = ""
     if _text_document(draft):
         document = _clarification_quote(extracted.raw_excerpt, skip_subject=skip_subject)
-    email_quotes = [
-        quote
-        for quote in (
-            _clarification_quote(excerpt, skip_subject=skip_subject)
-            for excerpt in _monitor_email_excerpts(db, draft)
-        )
-        if quote
-    ]
-    email = max(email_quotes, key=len) if email_quotes else ""
+    email = _attachment_email_clarification(db, draft)
     if document and email and _same_wording(document, email):
         return [_wording_item(document, "submission.rawExcerpt+program_watch.emailText")]
     items: list[ChangeItem] = []
@@ -1021,50 +1014,42 @@ def _same_wording(left: str, right: str) -> bool:
     return folded_left in folded_right or folded_right in folded_left
 
 
-def _monitor_email_excerpts(db, draft: SubmissionDraftRecord) -> list[str]:
-    """Read stored monitor excerpts. Does nothing when that table is absent."""
+def _attachment_email_clarification(db, draft: SubmissionDraftRecord) -> str:
+    """Modelling quote from the group's stored email excerpt.
+
+    Mapping from programme watch ``c6c8297``: ``program_watch_email_text`` has one
+    row per ``group_id``. A body-only message leaves the text on the draft, so
+    that row's excerpt is ignored. Otherwise the excerpt is the attachment
+    instructions. Pending events copy it only onto the earliest draft; confirmed
+    events store an empty ``email_text``. This read uses the group row so every
+    attachment in the group sees the same instructions.
+    """
+    excerpt, body_only, subject = _group_email_text(db, draft)
+    if body_only or not excerpt:
+        return ""
+    skip = subject or (getattr(draft, "group_label", None) or "")
+    return _clarification_quote(excerpt, skip_subject=skip)
+
+
+def _group_email_text(db, draft: SubmissionDraftRecord) -> tuple[str, bool, str]:
     group_id = (getattr(draft, "group_id", None) or "").strip()
-    draft_id = (draft.draft_id or "").strip()
-    if not group_id and not draft_id:
-        return []
+    if not group_id:
+        return "", False, ""
+    savepoint = db.begin_nested()
     try:
-        bind = db.get_bind()
-        tables = inspect(bind).get_table_names()
+        row = db.execute(
+            text(
+                "SELECT excerpt, body_only, subject FROM program_watch_email_text WHERE group_id = :group_id"
+            ),
+            {"group_id": group_id},
+        ).first()
+        savepoint.commit()
     except SQLAlchemyError:
-        return []
-    quotes: list[str] = []
-    for name in tables:
-        if "watch" not in name.lower() or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            continue
-        try:
-            columns = {col["name"] for col in inspect(bind).get_columns(name)}
-        except SQLAlchemyError:
-            continue
-        if "email_text" not in columns:
-            continue
-        clauses: list[str] = []
-        params: dict[str, str] = {}
-        if group_id and "group_id" in columns:
-            clauses.append("group_id = :group_id")
-            params["group_id"] = group_id
-        if draft_id and "draft_id" in columns:
-            clauses.append("draft_id = :draft_id")
-            params["draft_id"] = draft_id
-        if not clauses:
-            continue
-        statement = f"SELECT email_text FROM {name} WHERE ({' OR '.join(clauses)})"
-        if "created_at" in columns:
-            statement += " ORDER BY created_at DESC"
-        statement += " LIMIT 8"
-        try:
-            rows = db.execute(text(statement), params).fetchall()
-        except SQLAlchemyError:
-            continue
-        for row in rows:
-            value = str(row[0] or "").strip()
-            if value:
-                quotes.append(value[:2000])
-    return quotes
+        savepoint.rollback()
+        return "", False, ""
+    if row is None:
+        return "", False, ""
+    return str(row[0] or "").strip()[:2000], bool(row[1]), str(row[2] or "").strip()
 
 
 def _wording_lines(items: list[ChangeItem]) -> list[str]:
@@ -1508,12 +1493,18 @@ def _note_out(note: ProgramChangeNoteRecord, change: ProgramChangeRecord) -> Pro
     )
 
 
-def _content_hash(draft: SubmissionDraftRecord, extracted: IntakeExtractedData) -> str:
+def _content_hash(
+    draft: SubmissionDraftRecord,
+    extracted: IntakeExtractedData,
+    *,
+    email_clarification: str = "",
+) -> str:
     payload = {
         "simSetId": draft.sim_set_id or "",
         "fileType": draft.source_file_type or "",
         "sourceRef": (draft.source_ref or "")[:300],
         "extracted": extracted.model_dump(mode="json"),
+        "emailClarification": email_clarification,
     }
     raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:32]
