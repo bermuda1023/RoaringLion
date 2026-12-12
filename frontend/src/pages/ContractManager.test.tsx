@@ -358,6 +358,17 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
       expect(screen.getByText('Whole-Account UNL Retro XL')).toBeTruthy();
     });
 
+    expect(document.querySelector('.kraken-ledger')).toBeTruthy();
+    const dirs = document.querySelectorAll('.kraken-ledger td[data-col="dir"] .dir-text');
+    expect(dirs.length).toBeGreaterThan(0);
+    for (const el of dirs) {
+      expect(el.className).not.toMatch(/badge/);
+      expect(el.textContent).toMatch(/^(Hedge|Long)$/);
+    }
+    expect(document.querySelector('.kraken-ledger td[data-col="limit"].num')).toBeTruthy();
+    expect(document.querySelector('.kraken-ledger .badge.status-bound')?.textContent).toBe('BOUND');
+    expect(document.querySelector('.kraken-ledger .badge.status-quoted')?.textContent).toBe('QUOTED');
+
     // Filter by Dir = Hedge -> hides Long Farmers programme
     fireEvent.change(screen.getByLabelText('Filter Dir'), { target: { value: 'Hedge' } });
     expect(screen.queryByText('US Wind Occ + Agg Tower')).toBeNull();

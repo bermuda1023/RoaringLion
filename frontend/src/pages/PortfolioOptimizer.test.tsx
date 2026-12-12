@@ -2151,7 +2151,14 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(within(kpiStrip).getByText('Ret / TVaR 250')).toBeTruthy();
     expect(within(kpiStrip).getByText('Ret / TVaR 1000')).toBeTruthy();
     expect(within(kpiStrip).getByText('Ret / Std Dev')).toBeTruthy();
+    expect(within(kpiStrip).getByText('per $ of 1-in-100 TVaR')).toBeTruthy();
+    expect(within(kpiStrip).getByText('per $ of profit std dev')).toBeTruthy();
     expect(within(kpiStrip).getByText('38.3%')).toBeTruthy();
+    expect(document.querySelector('.kraken-optimizer')).toBeTruthy();
+    expect(screen.getByTestId('recommended-result').textContent).toMatch(/\$28\.50m/);
+    expect(screen.getByText('Active objective')).toBeTruthy();
+    expect(screen.getByText('Constraint Diagnostics & Shadow Prices (Duals)')).toBeTruthy();
+    expect(screen.getByLabelText('Y-axis metric')).toBeTruthy();
 
     // Max expected return wins at point #3 ($28.50m), not the Ret/TVaR 250 peak.
     expect(screen.getByRole('button', { name: /At Peak Expected return \(#3 · \$28\.50m\)/ })).toBeTruthy();

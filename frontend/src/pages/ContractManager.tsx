@@ -11,6 +11,7 @@ import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { ProgrammeRateChange, type RateChangeComparison } from '../components/ProgrammeRateChange';
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
+import '../styles/kraken-workflows.css';
 import { unlinkedLayersForBind } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -782,7 +783,7 @@ export function ContractManager({
 
   return (
     <>
-      <div className="card">
+      <div className="card kraken-ledger">
         <div className="card-title">
           <span>
             Programme Ledger
@@ -1089,9 +1090,6 @@ export function ContractManager({
                 flexWrap: 'wrap',
                 alignItems: 'center',
                 marginBottom: 10,
-                padding: '6px 8px',
-                borderRadius: 6,
-                background: 'var(--surface-2)',
               }}
             >
               <span

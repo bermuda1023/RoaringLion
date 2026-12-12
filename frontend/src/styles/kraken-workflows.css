@@ -1,0 +1,361 @@
+/* Workflow screens only. Imported by the optimizer and the programme ledger.
+   Navy is the action and focus color. Brass is a brand underline, not a control. */
+
+.kraken-optimizer,
+.kraken-ledger {
+  --wf-navy: #0c2340;
+  --wf-navy-ink: #071828;
+  --wf-navy-wash: #e7eef6;
+  --wf-brass: #8a6d3b;
+  font-family: 'IBM Plex Sans', var(--font), system-ui, sans-serif;
+  accent-color: var(--wf-navy);
+}
+
+.kraken-optimizer .btn:not(.btn-ghost):not(.btn-danger):not(.secondary):not(.btn-peak),
+.kraken-ledger .btn:not(.btn-ghost):not(.btn-danger):not(.secondary) {
+  background: var(--wf-navy);
+  border-color: var(--wf-navy-ink);
+  color: #f7fafc;
+}
+
+.kraken-optimizer .btn:not(.btn-ghost):not(.btn-danger):not(.secondary):not(.btn-peak):hover,
+.kraken-ledger .btn:not(.btn-ghost):not(.btn-danger):not(.secondary):hover {
+  background: var(--wf-navy-ink);
+  border-color: var(--wf-navy-ink);
+}
+
+.kraken-optimizer button:focus-visible,
+.kraken-optimizer a:focus-visible,
+.kraken-optimizer .tab:focus-visible,
+.kraken-optimizer input:focus-visible,
+.kraken-optimizer select:focus-visible,
+.kraken-optimizer textarea:focus-visible,
+.kraken-ledger button:focus-visible,
+.kraken-ledger a:focus-visible,
+.kraken-ledger .tab:focus-visible,
+.kraken-ledger input:focus-visible,
+.kraken-ledger select:focus-visible,
+.kraken-ledger textarea:focus-visible,
+.kraken-optimizer [tabindex]:focus-visible,
+.kraken-ledger [tabindex]:focus-visible {
+  outline: 2px solid var(--wf-navy);
+  outline-offset: 2px;
+}
+
+.kraken-optimizer input:focus,
+.kraken-optimizer select:focus,
+.kraken-optimizer textarea:focus,
+.kraken-ledger input:focus,
+.kraken-ledger select:focus,
+.kraken-ledger textarea:focus {
+  border-color: var(--wf-navy);
+  box-shadow: 0 0 0 3px rgba(12, 35, 64, 0.18);
+}
+
+/* Solver mark and ledger count: brass brand detail, not an action. */
+.kraken-optimizer .optimizer-title > .badge,
+.kraken-ledger > .card-title > span > .badge {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: var(--text-muted);
+  box-shadow: inset 0 -1px 0 var(--wf-brass);
+  padding: 0 0 1px;
+  height: auto;
+}
+
+/* Compact step rail. One filled action sits beside it. */
+.kraken-optimizer .optimizer-flow .tab-rail {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  height: 30px;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+
+.kraken-optimizer .optimizer-flow .tab-rail .tab {
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.kraken-optimizer .optimizer-flow .tab-rail .tab:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+.kraken-optimizer .optimizer-flow .tab-rail .tab.active {
+  background: transparent;
+  border-color: transparent;
+  color: var(--wf-navy);
+  font-weight: 650;
+  box-shadow: inset 0 -2px 0 var(--wf-navy);
+}
+
+.kraken-optimizer .btn-peak {
+  background: transparent;
+  color: var(--wf-navy);
+  border: 1px solid var(--wf-navy);
+  box-shadow: none;
+}
+
+.kraken-optimizer .btn-peak:hover,
+.kraken-optimizer .btn-peak.at-peak {
+  background: var(--wf-navy-wash);
+  color: var(--wf-navy-ink);
+  border-color: var(--wf-navy);
+  filter: none;
+}
+
+/* Active objective and the recommended figure lead the results. */
+.kraken-optimizer .decision-lead {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.kraken-optimizer .decision-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 24px;
+}
+
+.kraken-optimizer .decision-kicker,
+.kraken-optimizer .decision-result-kicker {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.kraken-optimizer .decision-title {
+  margin: 0;
+  color: var(--text-strong);
+}
+
+.kraken-optimizer .decision-result {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+
+.kraken-optimizer .decision-result-value {
+  font-family: 'IBM Plex Sans', var(--font), system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  color: var(--wf-navy);
+}
+
+.kraken-optimizer .decision-rec {
+  margin: 0;
+}
+
+.kraken-optimizer .kpi.kpi-lead {
+  order: -1;
+  border-color: var(--wf-navy);
+}
+
+.kraken-optimizer .kpi.kpi-lead::before {
+  background: var(--wf-navy);
+}
+
+.kraken-optimizer .kpi-label {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.kraken-optimizer .kpi-denom {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--text-muted);
+  letter-spacing: 0;
+}
+
+.kraken-optimizer .frontier-scrub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0 10px;
+  margin-bottom: 12px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.kraken-optimizer .frontier-point {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.kraken-optimizer .hurdle-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  padding: 8px 0;
+  margin-bottom: 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  font-size: 13px;
+}
+
+.kraken-optimizer .hurdle-strip strong {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* Statuses read as text. Attention states keep a stronger color. */
+.kraken-optimizer .badge[class*='status-'],
+.kraken-ledger .badge[class*='status-'] {
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+  height: auto;
+  border-radius: 0;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.kraken-optimizer .badge.status-declined,
+.kraken-optimizer .badge.status-failed,
+.kraken-ledger .badge.status-declined,
+.kraken-ledger .badge.status-failed {
+  color: var(--negative);
+  font-weight: 700;
+}
+
+.kraken-optimizer .badge.status-expired,
+.kraken-optimizer .badge.status-ntu,
+.kraken-optimizer .badge.status-case_reserve,
+.kraken-optimizer .badge.status-estimate,
+.kraken-optimizer .badge.status-scheduled,
+.kraken-ledger .badge.status-expired,
+.kraken-ledger .badge.status-ntu,
+.kraken-ledger .badge.status-case_reserve,
+.kraken-ledger .badge.status-estimate,
+.kraken-ledger .badge.status-scheduled {
+  color: var(--warning);
+  font-weight: 700;
+}
+
+/* Treaty list. Queue filters are not a second primary action. */
+.kraken-ledger [data-testid='workflow-stage-filter-bar'] {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  padding: 4px 0 8px;
+}
+
+.kraken-ledger [data-testid='workflow-stage-filter-bar'] .btn,
+.kraken-ledger [data-testid='workflow-stage-filter-bar'] .btn-ghost {
+  height: 28px;
+  padding: 0 8px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  box-shadow: none;
+  font-weight: 500;
+}
+
+.kraken-ledger [data-testid='workflow-stage-filter-bar'] .btn:not(.btn-ghost) {
+  color: var(--wf-navy);
+  font-weight: 650;
+  box-shadow: inset 0 -2px 0 var(--wf-navy);
+}
+
+.kraken-ledger [data-testid='workflow-stage-filter-bar'] .btn:hover,
+.kraken-ledger [data-testid='workflow-stage-filter-bar'] .btn-ghost:hover {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+
+.kraken-ledger .dir-text {
+  font-weight: 600;
+  color: var(--text);
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.kraken-ledger .ledger-table td.num,
+.kraken-ledger .ledger-table th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.kraken-ledger .ledger-table thead th .th-sort {
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+
+/* Default laptop columns stay in the page flow so the header can stick.
+   Extra columns still scroll inside the wrap. */
+.kraken-ledger .table-wrap:has(> .ledger-table.dense-table:not(.ledger-expanded)) {
+  overflow: visible;
+}
+
+.kraken-ledger .ledger-table thead tr:first-child th {
+  position: sticky;
+  top: 6rem;
+  z-index: 7;
+  background: var(--surface);
+}
+
+.kraken-ledger .ledger-table thead .filter-row th {
+  position: sticky;
+  top: calc(6rem + 1.75rem);
+  z-index: 6;
+  background: var(--surface);
+}
+
+.kraken-ledger .table-wrap:has(> .ledger-table.ledger-expanded) .ledger-table thead tr:first-child th {
+  top: 0;
+}
+
+.kraken-ledger .table-wrap:has(> .ledger-table.ledger-expanded) .ledger-table thead .filter-row th {
+  top: 1.75rem;
+}
+
+@media (max-width: 900px) {
+  .kraken-ledger .ledger-table thead tr:first-child th {
+    top: 0;
+  }
+
+  .kraken-ledger .ledger-table thead .filter-row th {
+    top: 1.75rem;
+  }
+}
