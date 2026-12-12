@@ -1963,13 +1963,6 @@ def evaluate_deterministic_run(
                 acc += float(edge.sign) * float(edge.weight) * parent_arr
             return np.maximum(acc, 0.0)
 
-        blank = LayerStateSnapshot(
-            remaining_agg_limit=0.0,
-            agg_deductible_eroded=0.0,
-            reinstatements_used=0.0,
-            reinstatements_remaining=None,
-            exhausted=False,
-        )
         for node in programme.graph.nodes:
             if node.node_type not in LAYER_NODE_TYPES:
                 continue
@@ -1998,17 +1991,70 @@ def evaluate_deterministic_run(
                 ceded_vec = np.asarray(events.get(node.node_id, np.zeros(n)), dtype=np.float64)
                 if len(ceded_vec) != n:
                     raise ValueError(f"Layer '{node.label}' does not line up with the loss list.")
-                rip_total = float(np.sum(rip_by_node.get(node.node_id, np.zeros(1))))
+                # RIP from the DAG is the year's total, not one event. Share it by ceded loss.
+                rip_annual = float(np.sum(rip_by_node.get(node.node_id, np.zeros(1))))
+                ceded_weight = np.maximum(ceded_vec, 0.0)
+                weight_sum = float(ceded_weight.sum())
+                if weight_sum > 1e-12:
+                    rip_each = rip_annual * ceded_weight / weight_sum
+                else:
+                    rip_each = np.zeros(n, dtype=np.float64)
+                    if n and rip_annual:
+                        rip_each[-1] = rip_annual
+                cap = next(
+                    (
+                        parsed
+                        for key in ("aggCap", "aggLimit", "limit")
+                        if (parsed := _opt_float(node.params.get(key), None)) is not None
+                    ),
+                    None,
+                )
+                remaining = cap
                 raw_steps = []
                 for i in range(n):
                     ceded = float(ceded_vec[i])
+                    if remaining is None:
+                        # No aggregate limit on this cover. The snapshot is this event, not a zeroed limit.
+                        open_before = max(float(subject[i]), 0.0)
+                        before_state = LayerStateSnapshot(
+                            remaining_agg_limit=open_before,
+                            agg_deductible_eroded=0.0,
+                            reinstatements_used=0.0,
+                            reinstatements_remaining=None,
+                            exhausted=False,
+                        )
+                        after_state = LayerStateSnapshot(
+                            remaining_agg_limit=max(open_before - ceded, 0.0),
+                            agg_deductible_eroded=0.0,
+                            reinstatements_used=0.0,
+                            reinstatements_remaining=None,
+                            exhausted=False,
+                        )
+                    else:
+                        before_rem = float(remaining)
+                        after_rem = max(before_rem - max(ceded, 0.0), 0.0)
+                        before_state = LayerStateSnapshot(
+                            remaining_agg_limit=before_rem,
+                            agg_deductible_eroded=0.0,
+                            reinstatements_used=0.0,
+                            reinstatements_remaining=None,
+                            exhausted=before_rem <= 1e-9,
+                        )
+                        after_state = LayerStateSnapshot(
+                            remaining_agg_limit=after_rem,
+                            agg_deductible_eroded=0.0,
+                            reinstatements_used=0.0,
+                            reinstatements_remaining=None,
+                            exhausted=after_rem <= 1e-9,
+                        )
+                        remaining = after_rem
                     raw_steps.append({
                         "subject_loss": float(subject[i]),
                         "loss_to_layer": ceded,
                         "ceded_loss": ceded,
-                        "rip_due": rip_total if i == n - 1 else 0.0,
-                        "state_before": blank,
-                        "state_after": blank,
+                        "rip_due": float(rip_each[i]),
+                        "state_before": before_state,
+                        "state_after": after_state,
                     })
 
             steps_out: list[DeterministicStepResult] = []

@@ -31,9 +31,9 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
             expanded.discard("US-ALL-WS")
             expanded.update(("US-FL-WS", "US-TX-WS", "US-SE-WS", "US-NE-WS"))
         unknown = sorted(k for k in expanded if k not in RP_TO_ID)
-        if unknown and not any(k in RP_TO_ID for k in expanded):
+        if unknown:
             raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown[:8])}.")
-        allowed_ids = [RP_TO_ID[k] for k in expanded if k in RP_TO_ID]
+        allowed_ids = [RP_TO_ID[k] for k in expanded]
         mask = np.isin(ind_yelt.rp_ids, allowed_ids)
 
     ind_vals = np.where(mask, ind_yelt.losses, 0.0)

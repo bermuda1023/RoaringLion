@@ -697,33 +697,33 @@ def remove_layer_from_graph(graph: GraphSpec, node_id: str, *, programme_id: str
 
 
 def _uplift_from_stored_json(raw: str | None, programme_id: str) -> UpliftSet:
-    """A blank or legacy `{}` column still loads. The book must not die on one row."""
-    try:
-        data = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        data = {}
-    if isinstance(data, dict) and data.get("upliftSetId") and data.get("name"):
+    """The column default `{}` still loads. Anything else that is not an uplift set is left unread."""
+    text = (raw or "").strip()
+    if text in ("", "{}"):
+        return UpliftSet(uplift_set_id=f"upl-{programme_id}", name="Unspecified")
+    data = json.loads(text)
+    if isinstance(data, dict) and (
+        (data.get("upliftSetId") and data.get("name")) or (data.get("uplift_set_id") and data.get("name"))
+    ):
         return UpliftSet(**data)
-    if isinstance(data, dict) and data.get("uplift_set_id") and data.get("name"):
-        return UpliftSet(**data)
-    return UpliftSet(uplift_set_id=f"upl-{programme_id}", name="Unspecified")
+    raise ValueError(f"Programme {programme_id} has an uplift set that cannot be read.")
 
 
 def _graph_from_stored_json(raw: str | None, programme_id: str, programme_name: str) -> GraphSpec:
-    try:
-        data = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        data = {}
-    if isinstance(data, dict) and data.get("graphId") and "nodes" in data and "edges" in data:
+    text = (raw or "").strip()
+    if text in ("", "{}"):
+        return GraphSpec(
+            graph_id=f"graph-{programme_id}",
+            name=programme_name or programme_id,
+            nodes=[],
+            edges=[],
+        )
+    data = json.loads(text)
+    if isinstance(data, dict) and (
+        (data.get("graphId") or data.get("graph_id")) and "nodes" in data and "edges" in data
+    ):
         return GraphSpec(**data)
-    if isinstance(data, dict) and data.get("graph_id") and "nodes" in data and "edges" in data:
-        return GraphSpec(**data)
-    return GraphSpec(
-        graph_id=f"graph-{programme_id}",
-        name=programme_name or programme_id,
-        nodes=[],
-        edges=[],
-    )
+    raise ValueError(f"Programme {programme_id} has a graph that cannot be read.")
 
 
 def _record_to_full(r: ContractRecord) -> ContractFull:

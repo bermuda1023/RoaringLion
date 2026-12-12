@@ -151,6 +151,9 @@ def test_quota_share_is_priced_on_the_deterministic_list():
         LineageRegistry(persist=False),
     )
     assert det.layer_statements[0].total_ceded_loss == pytest.approx(50.0)
+    step = det.layer_statements[0].steps[0]
+    assert step.state_before.remaining_agg_limit == pytest.approx(100.0)
+    assert step.state_before.exhausted is False
 
 
 def test_unknown_region_peril_is_rejected():
@@ -197,6 +200,9 @@ def test_us_all_wind_keeps_an_explicit_earthquake_code():
     )
     payout, _, _ = evaluate_ilw_trial_payouts(yelt, req)
     assert float(payout.sum()) == pytest.approx(25.0)
+    req.region_perils = ["US-ALL-WS", "US-NOT-A-CODE"]
+    with pytest.raises(ValueError, match="Unknown region-peril"):
+        evaluate_ilw_trial_payouts(yelt, req)
 
 
 def test_bare_submission_amount_is_dollars():
@@ -208,6 +214,10 @@ def test_bare_submission_amount_is_dollars():
 def test_database_url_is_read_when_the_lion_variable_is_unset(monkeypatch):
     monkeypatch.delenv("ROARING_LION_DB_URL", raising=False)
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://db/roaring")
+    assert get_database_url() == "postgresql+psycopg://db/roaring"
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db/roaring")
+    assert get_database_url() == "postgresql+psycopg://db/roaring"
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/roaring")
     assert get_database_url() == "postgresql+psycopg://db/roaring"
 
 
