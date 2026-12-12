@@ -13,6 +13,7 @@ import {
   programMonitoringApi,
   rerunResult,
   reviewStanding,
+  watchStatusSentence,
   type ChangeItem,
   type ProgramChange,
   type ProgramChangeNote,
@@ -403,9 +404,14 @@ export function ProgramMonitoring({
         return;
       }
       await qc.invalidateQueries({ queryKey: ['programWatchStatus'] });
-      const live = result.value.liveMail ? 'The server reports live mail is on.' : 'Live mail is off.';
+      if (result.value.busy) {
+        setSaveMsg('A check is already running. No model job was started.');
+        return;
+      }
+      const live = result.value.liveMail ? 'The next check will poll the configured mailbox.' : 'Live mail is off.';
+      const rejected = result.value.filesRejected > 0 ? `, ${result.value.filesRejected} files left in place` : '';
       setSaveMsg(
-        `Checked once. ${result.value.filesPickedUp} files picked up, ${result.value.foldersScanned} folder programmes scanned, ${result.value.changesAssessed} changes recorded. ${live} No model job was started.`,
+        `Checked once. ${result.value.filesPickedUp} files picked up, ${result.value.foldersScanned} folder programmes scanned, ${result.value.changesAssessed} changes recorded${rejected}. ${live} No model job was started.`,
       );
     } catch (err) {
       setSaveMsg(err instanceof Error ? err.message : 'The source check failed.');
@@ -421,13 +427,7 @@ export function ProgramMonitoring({
     });
   };
 
-  const scheduler = status ? (status.schedulerActive ? 'The scheduler is on.' : 'The scheduler is off.') : '';
-  const liveMail = status ? (status.liveMail ? 'Live mail is on.' : 'Live mail is off.') : '';
-  const credentials = status
-    ? status.credentialsConfigured
-      ? 'Mailbox credentials are on the server. That does not mean a mailbox was opened.'
-      : 'No mailbox credentials are configured.'
-    : '';
+  const standing = status ? watchStatusSentence(status) : '';
 
   return (
     <section className="inbox-monitor" aria-label="Program watch" data-testid="program-watch">
@@ -502,7 +502,7 @@ export function ProgramMonitoring({
             ? 'Program watch is not available from the server. Nothing is turned on from this page.'
             : watchError
               ? watchError
-              : `${scheduler} ${liveMail} ${credentials} Saving a watch does not check sources and does not start a model job.`}
+              : standing}
       </p>
       {saveMsg && (
         <p className="inbox-note" data-testid="watch-save-msg">

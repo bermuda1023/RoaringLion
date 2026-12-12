@@ -659,3 +659,110 @@ def test_scheduler_stays_off_until_deployment_opt_in_and_ticks_on_a_mock(monkeyp
     assert svc.start_scheduler_if_deployed() is True
     assert client.get("/api/program-watch/status").json()["schedulerOptIn"] is True
     svc.stop_scheduler(timeout=2)
+
+
+def test_scheduled_mocked_imap_fills_email_text_for_assessment(monkeypatch):
+    """The scheduler's mocked IMAP poll writes program_watch_email_text, and assessment quotes that row."""
+    import socket
+    from email.message import EmailMessage
+
+    import app.services.intake as intake_mod
+    from app.db.program_changes import ProgramChangeRerunRecord
+    from app.services.program_watch_store import ProgramWatchEmailTextRecord
+
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("live socket")),
+    )
+    sentence = "Please model the Florida wind as a secondary modifier only. Limits and TIV are unchanged."
+    message = EmailMessage()
+    message["Message-ID"] = "<imap-sched-model@test>"
+    message["From"] = "broker@example.test"
+    message["Subject"] = "Submission for prog-farmers-us-27"
+    message.set_content(f"{sentence}\n> Please model the quoted hurricane aggregate from last year.\n")
+    message.add_attachment(b"schedule rows only\n", maintype="text", subtype="plain", filename="sched-slip.txt")
+    raw = message.as_bytes()
+
+    class FakeIMAP:
+        def __init__(self, host, port, ssl_context=None):
+            self.host = host
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, user, password):
+            return ("OK", [b"ok"])
+
+        def select(self, mailbox):
+            return ("OK", [b"1"])
+
+        def search(self, charset, criterion):
+            assert criterion == "UNSEEN"
+            return ("OK", [b"1"])
+
+        def fetch(self, num, cmd):
+            if "RFC822.SIZE" in cmd:
+                return ("OK", [f"1 (RFC822.SIZE {len(raw)})".encode()])
+            return ("OK", [(b"1 (BODY[] {10})", raw)])
+
+        def store(self, num, op, flags):
+            return ("OK", [b"ok"])
+
+    monkeypatch.setattr(intake_mod.imaplib, "IMAP4_SSL", FakeIMAP)
+    monkeypatch.setenv("ROARING_LION_EMAIL_IMAP_HOST", "imap.example.test")
+    monkeypatch.setenv("ROARING_LION_EMAIL_USERNAME", "submissions@example.test")
+    monkeypatch.setenv("ROARING_LION_EMAIL_PASSWORD", "secret")
+    monkeypatch.setenv("ROARING_LION_SUBMISSIONS_EMAIL", "submissions@example.test")
+    svc = client.app.state.program_watch
+    quiet = client.get("/api/program-watch/status").json()
+    assert quiet["schedulerOptIn"] is False
+    assert quiet["schedulerActive"] is False
+    client.put("/api/program-watch/sources/email", json={"enabled": True})
+    with get_session() as db:
+        reruns_before = db.query(ProgramChangeRerunRecord).count()
+    assert svc.start_scheduler(interval_seconds=0.05) is True
+    active = client.get("/api/program-watch/status").json()
+    assert active["schedulerActive"] is True
+    try:
+        excerpt_row = None
+        deadline = time.time() + 6
+        while time.time() < deadline and excerpt_row is None:
+            with get_session() as db:
+                excerpt_row = next(
+                    (
+                        row
+                        for row in db.query(ProgramWatchEmailTextRecord).all()
+                        if sentence in (row.excerpt or "") and row.body_only is False
+                    ),
+                    None,
+                )
+            if excerpt_row is None:
+                time.sleep(0.05)
+        assert excerpt_row is not None, "program_watch_email_text did not receive the attachment commentary"
+        note = ""
+        deadline = time.time() + 6
+        while time.time() < deadline and not note:
+            listed = client.get("/api/program-changes", params={"programmeId": "prog-farmers-us-27"})
+            assert listed.status_code == 200, listed.text
+            for change in listed.json():
+                if change.get("sourceFilename") != "sched-slip.txt":
+                    continue
+                assert change["jobLaunched"] is False
+                assert change["rerun"]["launched"] is False
+                assert change["rerun"]["state"] != "EXECUTED"
+                body = "\n".join(item.get("body") or "" for item in change.get("notes") or [])
+                if sentence in body and "program_watch.emailText" in body:
+                    note = body
+            if not note:
+                time.sleep(0.05)
+        assert "program_watch.emailText" in note
+        assert "quoted hurricane aggregate" not in note
+        with get_session() as db:
+            assert db.query(ProgramChangeRerunRecord).count() == reruns_before
+    finally:
+        svc.stop_scheduler(timeout=2)
+        assert svc._runner.running() is False

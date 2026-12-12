@@ -26,12 +26,15 @@ export interface ProgramWatchSource {
 }
 
 export interface ProgramWatchStatus {
+  schedulerOptIn: boolean;
   schedulerActive: boolean;
+  schedulerIntervalSeconds: number;
   liveMail: boolean;
   credentialsConfigured: boolean;
   inboxAddress: string | null;
   provider: string;
   emailEnabled: boolean;
+  syntheticEnabled: boolean;
   sources: ProgramWatchSource[];
   maxMessagesPerTick: number;
   maxDraftsPerTick: number;
@@ -46,7 +49,9 @@ export interface ProgramWatchTick {
   pendingEvents: number;
   confirmedEvents: number;
   changesAssessed: number;
+  filesRejected: number;
   liveMail: boolean;
+  busy: boolean;
 }
 
 export interface ChangeItem {
@@ -214,12 +219,15 @@ export function readWatchStatus(body: unknown): ProgramWatchStatus {
   const row = asRecord(body) ?? {};
   const sources = Array.isArray(row.sources) ? row.sources.map(readWatchSource).filter((item): item is ProgramWatchSource => item !== null) : [];
   return {
+    schedulerOptIn: row.schedulerOptIn === true,
     schedulerActive: row.schedulerActive === true,
+    schedulerIntervalSeconds: typeof row.schedulerIntervalSeconds === 'number' ? row.schedulerIntervalSeconds : 0,
     liveMail: row.liveMail === true,
     credentialsConfigured: row.credentialsConfigured === true,
     inboxAddress: asNullableString(row.inboxAddress),
     provider: asString(row.provider) || 'NONE',
     emailEnabled: row.emailEnabled === true,
+    syntheticEnabled: row.syntheticEnabled === true,
     sources,
     maxMessagesPerTick: typeof row.maxMessagesPerTick === 'number' ? row.maxMessagesPerTick : 5,
     maxDraftsPerTick: typeof row.maxDraftsPerTick === 'number' ? row.maxDraftsPerTick : 20,
@@ -238,8 +246,24 @@ export function readWatchTick(body: unknown): ProgramWatchTick {
     pendingEvents: num('pendingEvents'),
     confirmedEvents: num('confirmedEvents'),
     changesAssessed: num('changesAssessed'),
+    filesRejected: num('filesRejected'),
     liveMail: row.liveMail === true,
+    busy: row.busy === true,
   };
+}
+
+/** Status line. Missing flags stay off, so a partial payload cannot look like a running scheduler. */
+export function watchStatusSentence(status: ProgramWatchStatus): string {
+  const interval = status.schedulerActive && status.schedulerIntervalSeconds > 0
+    ? `, every ${status.schedulerIntervalSeconds} seconds`
+    : '';
+  const scheduler = status.schedulerActive ? `The scheduler is on${interval}.` : 'The scheduler is off.';
+  const flag = status.schedulerOptIn ? 'The deployment flag is on.' : 'The deployment flag is off.';
+  const live = status.liveMail ? 'The next check will poll the configured mailbox.' : 'Live mail is off.';
+  const credentials = status.credentialsConfigured
+    ? 'Mailbox credentials are on the server. That does not mean a mailbox was opened.'
+    : 'No mailbox credentials are configured.';
+  return `${scheduler} ${flag} ${live} ${credentials} Saving a watch does not check sources and does not start a model job.`;
 }
 
 function readItem(value: unknown): ChangeItem | null {

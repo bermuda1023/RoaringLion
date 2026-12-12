@@ -18,9 +18,12 @@ const programmes = [
 ];
 
 const idleStatus: ProgramWatchStatus = {
+  schedulerOptIn: false,
   schedulerActive: false,
+  schedulerIntervalSeconds: 0,
   liveMail: false,
   credentialsConfigured: false,
+  syntheticEnabled: false,
   inboxAddress: null,
   provider: 'NONE',
   emailEnabled: false,
@@ -156,6 +159,7 @@ describe('ProgramMonitoring', () => {
 
     renderMonitor();
     await waitFor(() => expect(screen.getByTestId('watch-state').textContent).toContain('The scheduler is off.'));
+    expect(screen.getByTestId('watch-state').textContent).toContain('The deployment flag is off.');
     expect(screen.getByTestId('watch-state').textContent).toContain('Live mail is off.');
     expect(screen.getByTestId('email-watch-enabled')).toHaveProperty('checked', false);
     expect(screen.getByTestId('source-health').textContent).toContain('Last check: Not recorded.');
@@ -219,6 +223,28 @@ describe('ProgramMonitoring', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Add note to programme' }));
     await waitFor(() => expect(accept).toHaveBeenCalledWith('pcn-1'));
+  });
+
+  it('shows a running scheduler when the server says it is active', async () => {
+    vi.spyOn(programMonitoringApi, 'getStatus').mockResolvedValue({
+      available: true,
+      status: {
+        ...idleStatus,
+        schedulerOptIn: true,
+        schedulerActive: true,
+        schedulerIntervalSeconds: 60,
+        liveMail: true,
+        credentialsConfigured: true,
+      },
+    });
+    vi.spyOn(programMonitoringApi, 'listChanges').mockResolvedValue({ available: true, changes: [] });
+
+    renderMonitor();
+    await waitFor(() => expect(screen.getByTestId('watch-state').textContent).toContain('The scheduler is on, every 60 seconds.'));
+    expect(screen.getByTestId('watch-state').textContent).toContain('The deployment flag is on.');
+    expect(screen.getByTestId('watch-state').textContent).toContain('The next check will poll the configured mailbox.');
+    expect(screen.getByTestId('watch-state').textContent).toContain('does not mean a mailbox was opened');
+    expect(screen.getByTestId('watch-state').textContent).toContain('does not start a model job');
   });
 
   it('opts in with the house base and shows a refusal without launching a job', async () => {
