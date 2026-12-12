@@ -27,6 +27,10 @@ describe('sticky ledger headers', () => {
     expect(krakenCss).not.toMatch(/\.ledger-table thead tr:first-child th/);
     expect(krakenCss).not.toMatch(/\.ledger-table thead \.filter-row th/);
     expect(indexCss).toContain('.table-wrap > .dense-table:not(.ledger-table) > thead > tr > th.num');
+    expect(indexCss).toMatch(/\.layer-terms:not\(\.has-custom-widths\) > table \{[^}]*width:\s*100%/);
+    expect(indexCss).not.toMatch(/\.layer-terms:not\(\.has-custom-widths\) > table \{[^}]*max-content/);
+    expect(indexCss).not.toMatch(/\.layer-terms \.ours \{[^}]*display:\s*flex/);
+    expect(indexCss).toContain('.layer-terms td.ours');
     expect(indexCss).toMatch(/\.map-fallback-table thead th \{[^}]*position:\s*static/);
   });
 
@@ -57,7 +61,7 @@ describe('sticky ledger headers', () => {
                   <div class="table-wrap layer-terms">
                     <table>
                       <thead><tr><th class="layer-head"><span class="layer-th-label"><span class="layer-th-line">adequacy</span></span></th></tr></thead>
-                      <tbody><tr><td class="layer-cell num">$17.5m</td></tr></tbody>
+                      <tbody><tr><td class="layer-cell num">$17.5m</td><td class="layer-act">x</td></tr></tbody>
                     </table>
                   </div>
                   <div class="table-wrap table-scroll">
@@ -102,7 +106,7 @@ describe('sticky ledger headers', () => {
     expect(burnHead.top).toBe('0px');
     expect(plainHead.position).toBe('sticky');
     expect(plainHead.top).toBe('0px');
-    expect(layerCell.overflow).not.toBe('hidden');
+    expect(layerCell.overflow).toBe('hidden');
     expect(layerLine.overflowWrap).toBe('normal');
     expect(Number(dossier.zIndex)).toBeGreaterThan(Number(outerFilter.zIndex));
   });
