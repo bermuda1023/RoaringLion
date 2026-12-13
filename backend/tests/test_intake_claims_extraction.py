@@ -456,9 +456,9 @@ def test_pull_returns_before_a_slow_scan_finishes(monkeypatch):
     draft_id = uploaded.json()["draftId"]
     real = intake_mod._extract_stored_draft
 
-    def _slow(draft, *, default_currency):
+    def _slow(draft, *, default_currency, on_progress=None):
         time.sleep(1.2)
-        return real(draft, default_currency=default_currency)
+        return real(draft, default_currency=default_currency, on_progress=on_progress)
 
     monkeypatch.setattr(intake_mod, "_extract_stored_draft", _slow)
     payload = {"programmeId": "prog-farmers-us-27", "draftIds": [draft_id]}
@@ -493,12 +493,12 @@ def test_scan_closes_the_database_before_the_exposure_call(monkeypatch):
     monkeypatch.setattr("app.services.intake.get_session", _wrapped)
 
     def _fake_ai(text, *, filename, default_currency="USD"):
-        assert depth["n"] == 0, "database session still open during exposure call"
+        assert depth["n"] == 0, "database session still open during the AI call"
         called["n"] += 1
         assert "TIV" in text
-        return []
+        return [], [], ""
 
-    monkeypatch.setattr("app.services.intake._extract_exposure_with_ai", _fake_ai)
+    monkeypatch.setattr("app.services.intake_parsers._extract_claims_and_exposure_with_ai", _fake_ai)
     uploaded = client.post(
         "/api/intake/drop-in",
         files={
@@ -542,4 +542,168 @@ def test_upload_loss_run_does_not_take_the_ingest_slot_or_pdf_vision(monkeypatch
     assert body["state"] == "DONE"
     assert body["errors"] == []
     assert any("Ian" in c["description"] for c in body["claims"])
+
+
+def _set_excerpt(draft_id: str, text: str) -> None:
+    import json
+
+    from app.db.database import get_session
+    from app.db.models import SubmissionDraftRecord
+
+    with get_session() as db:
+        rec = db.get(SubmissionDraftRecord, draft_id)
+        assert rec is not None
+        payload = json.loads(rec.extracted_json or "{}")
+        payload["raw_excerpt"] = text
+        rec.extracted_json = json.dumps(payload)
+        db.commit()
+
+
+def _upload_pdf(name: str, lines: list[str]) -> str:
+    uploaded = client.post(
+        "/api/intake/drop-in",
+        files={"file": (name, _make_minimal_pdf(lines), "application/pdf")},
+        data={"programme_id": "prog-farmers-us-27"},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    return uploaded.json()["draftId"]
+
+
+def test_scan_reuses_stored_ai_text_and_extracts_claims_and_exposure(monkeypatch):
+    draft_id = _upload_pdf("New Chat.pdf", ["Schedule"])
+    _set_excerpt(
+        draft_id,
+        "American Family scanned loss exhibit. The figures were transcribed earlier and are not in a table.",
+    )
+
+    def _vision(*_args, **_kwargs):
+        raise AssertionError("already-read PDF was sent through vision")
+
+    def _ai(text, *, filename, default_currency="USD"):
+        assert "transcribed earlier" in text
+        assert "read_timeout" not in filename
+        from app.models.intake import ExtractedClaimRow, YearlyExposureFactor
+
+        return (
+            [
+                ExtractedClaimRow(
+                    year=2024,
+                    occurrence_date="2024-09-27",
+                    amount_m=40.0,
+                    description="Hurricane Helene",
+                    source_filename=filename,
+                    currency=default_currency,
+                )
+            ],
+            [
+                YearlyExposureFactor(
+                    year=2023,
+                    tiv_m=10000.0,
+                    premium_m=50.0,
+                    policy_count=1200,
+                    currency=default_currency,
+                    source_filename=filename,
+                )
+            ],
+            "",
+        )
+
+    monkeypatch.setattr("app.services.intake_parsers.pdf_text_from_bytes", _vision)
+    monkeypatch.setattr("app.services.intake.pdf_text_from_bytes", _vision)
+    monkeypatch.setattr("app.services.intake_parsers._extract_claims_and_exposure_with_ai", _ai)
+    body = _await_claims_pull({"programmeId": "prog-farmers-us-27", "draftIds": [draft_id]})
+    assert body["state"] == "DONE"
+    assert body["errors"] == []
+    assert "extractable text" not in json_dump(body).lower()
+    assert any(c["description"] == "Hurricane Helene" and c["amountM"] == 40.0 for c in body["claims"])
+    assert any(row["year"] == 2023 and row["tivM"] == 10000.0 for row in body["exposureHistory"])
+    docs = [d for d in body["documents"] if d["filename"] == "New Chat.pdf"]
+    assert docs and docs[0]["status"] == "EXTRACTED"
+
+
+def json_dump(body: dict) -> str:
+    import json
+
+    return json.dumps(body)
+
+
+def test_scan_visions_unread_image_pdf_and_saves_the_reading(monkeypatch):
+    draft_id = _upload_pdf("Company Update.pdf", [" "])
+    _set_excerpt(draft_id, "The file is stored and the pictures were not read.")
+    calls = {"n": 0}
+
+    def _vision(raw):
+        calls["n"] += 1
+        assert raw.startswith(b"%PDF")
+        return "\n".join(
+            [
+                "10/10/2024 | Hurricane Helene | Windstorm | $40.0M | Open",
+                "2023: Policies 1,200, Premium $50M, TIV $10.0B",
+            ]
+        )
+
+    monkeypatch.setattr("app.services.intake.pdf_text_from_bytes", _vision)
+    body = _await_claims_pull({"programmeId": "prog-farmers-us-27", "draftIds": [draft_id]})
+    assert calls["n"] == 1
+    assert body["errors"] == []
+    joined = json_dump(body)
+    assert "extractable text" not in joined.lower()
+    assert any("Helene" in c["description"] for c in body["claims"])
+    assert any(row["year"] == 2023 and (row.get("tivM") or 0) > 0 for row in body["exposureHistory"])
+    from app.db.database import get_session
+    from app.db.models import SubmissionDraftRecord
+    import json
+
+    with get_session() as db:
+        rec = db.get(SubmissionDraftRecord, draft_id)
+        saved = json.loads(rec.extracted_json)
+    assert "Hurricane Helene" in saved["raw_excerpt"]
+    assert "pictures were not read" not in saved["raw_excerpt"].lower()
+
+
+def test_pdf_vision_reads_one_page_per_call(monkeypatch):
+    from app.services.intake_parsers import pdf_text_from_bytes
+
+    pages: list[list[int]] = []
+
+    def _parts(_raw):
+        return "", [(1, "image/jpeg", b"a" * 900), (2, "image/jpeg", b"b" * 900)], []
+
+    def _call(_text, images, page_numbers=None):
+        assert len(images) == 1
+        pages.append(list(page_numbers or []))
+        return "ok", {"answer": f"page {page_numbers[0]} loss $1M"}, ""
+
+    monkeypatch.setattr("app.services.intake_parsers._pdf_parts", _parts)
+    monkeypatch.setattr("app.services.intake_parsers._call_provider", _call)
+    text = pdf_text_from_bytes(b"%PDF-1.4")
+    assert pages == [[1], [2]]
+    assert "page 1" in text and "page 2" in text
+
+
+def test_upload_image_pdf_is_read_in_the_background(monkeypatch):
+    calls = {"n": 0}
+
+    def _vision(_raw):
+        calls["n"] += 1
+        return "09/27/2024 | Hurricane Helene | Windstorm | $40.0M | Open"
+
+    monkeypatch.setattr("app.services.intake_parsers.pdf_text_from_bytes", _vision)
+    started = client.post(
+        "/api/intake/claims/extract",
+        files={"file": ("Company Update.pdf", _make_minimal_pdf([" "]), "application/pdf")},
+    )
+    assert started.status_code == 200, started.text
+    body = started.json()
+    deadline = time.monotonic() + 8.0
+    while body.get("state") == "RUNNING" and time.monotonic() < deadline:
+        assert body.get("jobId")
+        time.sleep(0.05)
+        status = client.get("/api/intake/claims/pull", params={"jobId": body["jobId"]})
+        assert status.status_code == 200, status.text
+        body = status.json()
+    assert body.get("state") == "DONE", body
+    assert calls["n"] == 1
+    assert "extractable text" not in json_dump(body).lower()
+    assert any("Helene" in c["description"] for c in body["claims"])
 

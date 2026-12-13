@@ -847,4 +847,190 @@ describe('BurnAndClaims per-deal behaviour', () => {
     expect(button.textContent).toBe('Upload Loss Run (Excel / PDF)');
     expect(button.disabled).toBe(false);
   });
+
+  it('keeps polling a long picture read and shows which file is being read', async () => {
+    vi.useFakeTimers();
+    let polls = 0;
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (url.includes('/api/intake/claims/pull') && method === 'POST') {
+            return new Response(
+              JSON.stringify({
+                state: 'RUNNING',
+                completed: 0,
+                total: 2,
+                progress: 'Reading Company Update.pdf...',
+                documentsScanned: 0,
+                claims: [],
+                exposureHistory: [],
+                documents: [],
+                errors: [],
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes('/api/intake/claims/pull')) {
+            polls += 1;
+            if (polls < 160) {
+              return new Response(
+                JSON.stringify({
+                  state: 'RUNNING',
+                  completed: 1,
+                  total: 2,
+                  progress: 'Reading Company Update.pdf...',
+                  documentsScanned: 0,
+                  claims: [],
+                  exposureHistory: [],
+                  documents: [],
+                  errors: [],
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                state: 'DONE',
+                completed: 2,
+                total: 2,
+                progress: '',
+                documentsScanned: 1,
+                claims: [
+                  {
+                    occurrenceDate: '2024-09-27',
+                    year: 2024,
+                    amountM: 40,
+                    currency: 'USD',
+                    description: 'Hurricane Helene',
+                    sourceFilename: 'Company Update.pdf',
+                    confidence: 0.9,
+                  },
+                ],
+                exposureHistory: [{ year: 2023, tivM: 10000, premiumM: 50, policyCount: 1200 }],
+                documents: [],
+                errors: [],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        }),
+      );
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <BurnAndClaims
+            programme={{
+              programmeId: 'prog-farmers-us-27',
+              cedentName: 'American Family',
+              programmeName: 'US Wind',
+              regionPerils: ['US-FL-WS'],
+              currency: 'USD',
+            }}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByTestId('pull-claims'));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(screen.getByTestId('pull-claims').textContent).toMatch(/Reading Company Update\.pdf/);
+      await vi.advanceTimersByTimeAsync(400 * 170);
+      expect(polls).toBeGreaterThanOrEqual(160);
+      expect(screen.getByText('Hurricane Helene')).toBeTruthy();
+      const button = screen.getByTestId('pull-claims') as HTMLButtonElement;
+      expect(button.textContent).toBe('Pull Claims from Submissions');
+      expect(button.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('polls an uploaded picture until the platform finishes reading it', async () => {
+    let polls = 0;
+    let sawSignal = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (init?.signal) sawSignal = true;
+        if (url.includes('/api/intake/claims/extract') && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              state: 'RUNNING',
+              jobId: 'upload-1',
+              completed: 0,
+              total: 1,
+              progress: 'Reading Company Update.pdf...',
+              documentsScanned: 0,
+              claims: [],
+              exposureHistory: [],
+              documents: [],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('jobId=upload-1')) {
+          polls += 1;
+          const done = polls >= 2;
+          return new Response(
+            JSON.stringify({
+              state: done ? 'DONE' : 'RUNNING',
+              jobId: 'upload-1',
+              completed: done ? 1 : 0,
+              total: 1,
+              progress: done ? '' : 'Extracting claims & exposure with AI...',
+              documentsScanned: done ? 1 : 0,
+              claims: done
+                ? [
+                    {
+                      year: 2024,
+                      amountM: 40,
+                      currency: 'USD',
+                      description: 'Hurricane Helene',
+                      sourceFilename: 'Company Update.pdf',
+                      confidence: 0.9,
+                    },
+                  ]
+                : [],
+              exposureHistory: done ? [{ year: 2023, tivM: 10000 }] : [],
+              documents: [],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'American Family',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    const input = screen.getByTestId('upload-loss-run-input') as HTMLInputElement;
+    fireEvent.change(input, {
+      target: { files: [new File(['%PDF'], 'Company Update.pdf', { type: 'application/pdf' })] },
+    });
+    expect((await screen.findByTestId('upload-loss-run')).textContent).toMatch(/Reading Company Update\.pdf/);
+    expect(await screen.findByText('Hurricane Helene')).toBeTruthy();
+    expect(screen.getByTestId('claims-scan-notice').textContent).toMatch(/Extracted 1 claim and 1 exposure year/);
+    const button = screen.getByTestId('upload-loss-run') as HTMLButtonElement;
+    expect(button.textContent).toBe('Upload Loss Run (Excel / PDF)');
+    expect(button.disabled).toBe(false);
+    expect(sawSignal).toBe(false);
+    expect(polls).toBeGreaterThanOrEqual(2);
+  });
 });

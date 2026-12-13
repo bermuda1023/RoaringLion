@@ -36,6 +36,7 @@ from app.services.intake import (
     SubmissionIntakeService,
 )
 from app.services.intake_gate import acquire_ingest_slot, release_ingest_slot, run_exclusive, schedule_note_refresh
+from app.services.intake_parsers import _provider_ready, upload_needs_picture_read
 from app.services.lineage import LineageRegistry
 from app.services.sim_sets import SimSetStore
 
@@ -278,9 +279,10 @@ def create_intake_router(
     def get_claims_pull(
         programme_id: str | None = Query(default=None, alias="programmeId"),
         cedent_name: str | None = Query(default=None, alias="cedentName"),
+        job_id: str | None = Query(default=None, alias="jobId"),
     ) -> IntakeClaimsPullResponse:
-        """Progress for a scan started for this programme or cedent. Idle when none has run."""
-        return svc.claims_pull_status(programme_id=programme_id, cedent_name=cedent_name)
+        """Progress for a scan or an uploaded loss run. Idle when none has run."""
+        return svc.claims_pull_status(programme_id=programme_id, cedent_name=cedent_name, job_id=job_id)
 
     @router.post("/claims/extract", response_model=IntakeClaimsPullResponse)
     async def extract_claims_upload(
@@ -290,13 +292,23 @@ def create_intake_router(
         raw = await _read_upload(file)
         if not raw:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        # Local parse only. Do not wait on the ingest slot, and do not hold this
-        # request open for a provider read of the PDF.
-        return await asyncio.to_thread(
-            svc.extract_claims_from_upload,
-            raw_bytes=raw,
-            filename=file.filename or "claims.bin",
-            programme_id=programme_id or None,
-        )
+        name = file.filename or "claims.bin"
+
+        def _begin() -> IntakeClaimsPullResponse:
+            # Picture files, and any file once a provider key is set, run off this
+            # request. grok-4 is allowed to finish. A local parse with no key returns here.
+            if upload_needs_picture_read(raw, name) or _provider_ready():
+                return svc.start_claims_upload(
+                    raw_bytes=raw,
+                    filename=name,
+                    programme_id=programme_id or None,
+                )
+            return svc.extract_claims_from_upload(
+                raw_bytes=raw,
+                filename=name,
+                programme_id=programme_id or None,
+            )
+
+        return await asyncio.to_thread(_begin)
 
     return router

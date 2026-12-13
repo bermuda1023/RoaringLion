@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.engine.sim_generator import REGION_PERILS
 from app.models.intake import (
@@ -2771,8 +2771,8 @@ def _extract_exposure_from_text_lines(
 EXPOSURE_AI_RATE_LIMIT_MAX_CALLS = int(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_LIMIT", "10"))
 EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC = float(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_WINDOW_SEC", "60"))
 EXPOSURE_AI_MAX_SNIPPET_CHARS = 8_000
-# One exposure call must finish. Notes keep an unlimited read; this path does not.
-EXPOSURE_AI_READ_TIMEOUT_S = 20.0
+# Claims and exposure use the shared provider timeout (read is not limited).
+_CLAIMS_AI_SNIPPET_CHARS = 12_000
 
 _exposure_ai_rate_lock = threading.Lock()
 _exposure_ai_call_timestamps: deque[float] = deque()
@@ -2908,7 +2908,6 @@ def _extract_exposure_with_ai(
         parsed, used, _used_model = complete_json_agnostic(
             system_prompt=system_prompt,
             user_payload={"text": snippet},
-            read_timeout_s=EXPOSURE_AI_READ_TIMEOUT_S,
         )
         if used == "DATA_SYNTHESIS" or parsed is None:
             return []
@@ -2947,27 +2946,296 @@ def _extract_exposure_with_ai(
         return []
 
 
+def _ai_loss_millions(raw: Any) -> float | None:
+    """A loss the model already expressed in millions, or a figure with a unit suffix."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return _positive_metric(raw)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if re.search(r"\d\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)\b", text, re.I) or re.search(
+        r"[$€£]", text
+    ):
+        return _parse_claim_amount_m(text)
+    return _positive_metric(text)
+
+
+def _claim_items_from_ai_payload(parsed: Any, *, depth: int = 0) -> list[Any]:
+    """Claim rows from a provider payload, including a prose reply that wraps JSON."""
+    from app.services.llm_router import _extract_json_dict
+
+    if depth > 3:
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    if not isinstance(parsed, dict):
+        return []
+    for key in ("claims", "lossHistory", "loss_history", "claimHistory", "claim_history"):
+        value = parsed.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            return [value]
+    answer = parsed.get("answer")
+    if isinstance(answer, (dict, list)):
+        return _claim_items_from_ai_payload(answer, depth=depth + 1)
+    if isinstance(answer, str) and answer.strip():
+        nested = _extract_json_dict(answer)
+        if isinstance(nested, dict) and nested is not parsed:
+            rows = _claim_items_from_ai_payload(nested, depth=depth + 1)
+            if rows:
+                return rows
+        return _claim_items_from_embedded_json(answer, depth=depth + 1)
+    return []
+
+
+def _claim_items_from_embedded_json(text: str, *, depth: int) -> list[Any]:
+    decoder = json.JSONDecoder()
+    index = 0
+    while index < len(text):
+        start = text.find("{", index)
+        if start < 0:
+            return []
+        try:
+            value, end = decoder.raw_decode(text[start:])
+        except json.JSONDecodeError:
+            index = start + 1
+            continue
+        index = start + max(end, 1)
+        if isinstance(value, dict):
+            rows = _claim_items_from_ai_payload(value, depth=depth + 1)
+            if rows:
+                return rows
+    return []
+
+
+def _claim_from_ai_item(
+    item: Any,
+    *,
+    filename: str,
+    default_currency: str,
+) -> ExtractedClaimRow | None:
+    if not isinstance(item, dict):
+        return None
+    year = _parse_year_cell(item.get("year"))
+    occurrence = str(item.get("occurrenceDate") or item.get("occurrence_date") or "").strip()
+    if year is None and occurrence:
+        year = _parse_year_cell(occurrence)
+    amount = None
+    for key in (
+        "amountM",
+        "amount_m",
+        "groundUpLossM",
+        "ground_up_loss_m",
+        "incurredM",
+        "incurred_m",
+        "lossM",
+        "loss_m",
+    ):
+        if key in item:
+            amount = _ai_loss_millions(item.get(key))
+            if amount is not None:
+                break
+    description = str(
+        item.get("description") or item.get("eventName") or item.get("event_name") or ""
+    ).strip()
+    if year is None or amount is None or amount <= 0 or not description:
+        return None
+    peril = str(item.get("peril") or item.get("perilCause") or item.get("peril_cause") or "").strip() or None
+    region = str(item.get("regionPerilKey") or item.get("region_peril_key") or "").strip() or None
+    return ExtractedClaimRow(
+        occurrence_date=occurrence[:32] or None,
+        year=year,
+        amount_m=round(amount, 4),
+        currency=str(item.get("currency") or default_currency or "USD")[:8] or default_currency,
+        peril_cause=peril[:120] if peril else None,
+        region_peril_key=region[:64] if region else None,
+        description=description[:250],
+        source_filename=filename,
+        confidence=0.84,
+    )
+
+
+def _merge_claim_rows(rows: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
+    """Keep the first row for the same year, description, and amount."""
+    seen: set[tuple[int | None, str, float]] = set()
+    kept: list[ExtractedClaimRow] = []
+    for row in rows:
+        key = (
+            row.year,
+            " ".join((row.description or "").lower().split()),
+            round(float(row.amount_m), 2),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(row)
+    return kept
+
+
+def _extract_claims_and_exposure_with_ai(
+    text: str,
+    *,
+    filename: str,
+    default_currency: str = "USD",
+) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str]:
+    """One platform AI call for claims and yearly exposure. A missing key returns no rows.
+
+    Uses the shared provider timeout. The read is not cut off. A prose or failed
+    reply leaves the deterministic rows the caller already has.
+    """
+    from app.services.llm_router import complete_json_agnostic, consume_provider_error, resolve_active_provider
+
+    provider, _model, key, _url = resolve_active_provider()
+    if provider == "DATA_SYNTHESIS" or not str(key or "").strip():
+        return [], [], ""
+    body = (text or "").strip()
+    if not body:
+        return [], [], ""
+    snippet = body[:_CLAIMS_AI_SNIPPET_CHARS]
+    system_prompt = (
+        "Extract historical insurance claims and yearly exposure from this reinsurance text. "
+        "Return JSON with keys claims and exposureHistory. "
+        "claims is a list of objects with year, occurrenceDate, eventName, description, peril, "
+        "and amountM (ground-up, incurred, or ultimate loss in millions). "
+        "exposureHistory is a list of objects with year, policyCount, premiumM, and tivM "
+        "(premium and TIV in millions). "
+        "Use only figures that are visible in the text. Return empty lists when a table is not present."
+    )
+    try:
+        parsed, used, _used_model = complete_json_agnostic(
+            system_prompt=system_prompt,
+            user_payload={"text": snippet, "filename": filename},
+        )
+        reason = consume_provider_error()
+        if used == "DATA_SYNTHESIS" or parsed is None:
+            return [], [], reason
+        claims = [
+            row
+            for row in (
+                _claim_from_ai_item(item, filename=filename, default_currency=default_currency)
+                for item in _claim_items_from_ai_payload(parsed)
+            )
+            if row is not None
+        ]
+        exposures: list[YearlyExposureFactor] = []
+        for item in _exposure_items_from_ai_payload(parsed):
+            if not isinstance(item, dict):
+                continue
+            yr = _parse_year_cell(item.get("year"))
+            if yr is None:
+                continue
+            pc = _parse_policy_count(item.get("policyCount") if "policyCount" in item else item.get("policy_count"))
+            pm = _positive_metric(item.get("premiumM") if "premiumM" in item else item.get("premium_m"))
+            tm = _positive_metric(item.get("tivM") if "tivM" in item else item.get("tiv_m"))
+            if pc is None and pm is None and tm is None:
+                continue
+            exposures.append(
+                YearlyExposureFactor(
+                    year=yr,
+                    policy_count=round(pc, 2) if pc is not None else None,
+                    premium_m=round(pm, 4) if pm is not None else None,
+                    tiv_m=round(tm, 4) if tm is not None else None,
+                    currency=default_currency,
+                    source_filename=filename,
+                    confidence=0.86,
+                )
+            )
+        return claims, _merge_yearly_exposures(exposures), "" if (claims or exposures) else reason
+    except Exception as exc:
+        logger.warning(
+            "AI claims extraction failed for '%s' (%s); continuing with heuristic results.",
+            filename,
+            type(exc).__name__,
+        )
+        from app.services.llm_router import consume_provider_error
+
+        return [], [], consume_provider_error() or "The AI call failed."
+
+
+def image_text_from_bytes(raw_bytes: bytes) -> str:
+    """Read one uploaded picture with the platform AI. The bitmap is released before the call."""
+    prepared = _prepare_standalone_picture(raw_bytes)
+    if not isinstance(prepared, tuple):
+        reason = _PICTURE_REASON.get(prepared, _PICTURE_REASON["decode"])
+        return f"The picture was not read because {reason}."
+    mime, data = prepared
+    try:
+        status, reading, reason = _call_provider("", [(mime, data)], [1])
+    finally:
+        del data
+    if status == "no-key":
+        return PICTURES_UNREAD_NO_KEY
+    if status != "ok" or not isinstance(reading, dict):
+        detail = _failure_because(reason)
+        if detail == "the AI call failed":
+            return PICTURES_UNREAD
+        return f"{PICTURES_UNREAD.rstrip('.')} ({detail})."
+    return str(reading.get("answer") or "").strip()
+
+
+def upload_needs_picture_read(raw_bytes: bytes, filename: str) -> bool:
+    """True when an upload has no text layer and has to be read from pictures.
+
+    A corrupt PDF is false so the request can fail immediately. A text PDF is false.
+    """
+    ext = Path(filename).suffix.lower()
+    if ext in IMAGE_INTAKE_EXTS:
+        return True
+    if ext != ".pdf":
+        return False
+    try:
+        layer = pdf_text_layer_from_bytes(raw_bytes)
+    except Exception:
+        return False
+    return not layer.strip() or _text_is_thin(layer)
+
+
+def _reading_unusable(text: str) -> bool:
+    body = (text or "").strip()
+    if not body:
+        return True
+    if picture_excerpt_is_unread(body):
+        return True
+    return body.startswith("The file is stored") or body.startswith("The picture was not read")
+
+
 def extract_claims_and_exposure_from_text(
     text: str,
     *,
     filename: str,
     default_currency: str = "USD",
     allow_exposure_ai: bool = False,
+    allow_ai: bool = False,
 ) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str | None, list[str]]:
     """Deterministic claims and exposure from text that is already in memory.
 
-    Does not open a file and does not call a provider unless ``allow_exposure_ai`` is set.
+    When ``allow_ai`` is set and a provider key is configured, one platform AI call
+    also extracts claims and yearly exposure. Those rows are merged with the
+    deterministic ones. The call uses the shared provider timeout.
     """
     warnings: list[str] = []
     body = (text or "").strip()
     if not body:
         return [], [], None, [f"No stored text for '{filename}'."]
-    if picture_excerpt_is_unread(body):
-        return [], [], None, [body]
+    if _reading_unusable(body):
+        return [], [], body, []
     claims = _extract_claims_from_text_lines(body, filename=filename, default_currency=default_currency)
     exposures = _extract_exposure_from_text_lines(body, filename=filename, default_currency=default_currency)
-    if not exposures and allow_exposure_ai:
-        exposures = _extract_exposure_with_ai(body, filename=filename, default_currency=default_currency)
+    if allow_ai or allow_exposure_ai:
+        ai_claims, ai_exposures, provider_error = _extract_claims_and_exposure_with_ai(
+            body,
+            filename=filename,
+            default_currency=default_currency,
+        )
+        claims = _merge_claim_rows([*claims, *ai_claims])
+        exposures = _merge_yearly_exposures([*exposures, *ai_exposures])
+        if provider_error and not claims and not exposures:
+            return [], [], provider_error, warnings
+        if provider_error:
+            warnings.append(provider_error)
     if not claims and not exposures:
         warnings.append(f"No recognizable claim rows were found in '{filename}'.")
     return claims, exposures, None, warnings
@@ -2979,17 +3247,26 @@ def extract_claims_and_exposure_from_bytes(
     filename: str,
     default_currency: str = "USD",
     allow_exposure_ai: bool = False,
+    allow_ai: bool = False,
+    on_progress: Callable[[str], None] | None = None,
 ) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str | None, list[str]]:
-    """Extract both claim rows and historical yearly exposure factors (Policy Count, Premium, TIV) in one pass.
+    """Extract claim rows and yearly exposure from an uploaded file.
 
     Returns `(claims, exposure_history, error_message, warnings)`. Never invents rows on failure.
-    PDF text is the text layer only. Picture pages are not sent to a provider from this path.
+    A PDF with a text layer is parsed locally. A scanned or image-only PDF, and a picture,
+    are read by the platform AI, one page at a time. An empty text layer is not a failure
+    by itself.
     """
     if not raw_bytes:
         return [], [], f"Document '{filename}' is empty.", []
 
     ext = Path(filename).suffix.lower()
     warnings: list[str] = []
+    use_ai = allow_ai or allow_exposure_ai
+
+    def tell(message: str) -> None:
+        if on_progress is not None:
+            on_progress(message)
 
     if ext == ".xls" and not raw_bytes.startswith(b"PK\x03\x04"):
         try:
@@ -3047,12 +3324,19 @@ def extract_claims_and_exposure_from_bytes(
             wb.close()
 
         merged_exposures = _merge_yearly_exposures(all_exposures)
-        if allow_exposure_ai and not merged_exposures and text_preview:
-            merged_exposures = _extract_exposure_with_ai(
+        if use_ai and text_preview:
+            tell("Extracting claims & exposure with AI...")
+            ai_claims, ai_exposures, provider_error = _extract_claims_and_exposure_with_ai(
                 "\n".join(text_preview),
                 filename=filename,
                 default_currency=default_currency,
             )
+            all_claims = _merge_claim_rows([*all_claims, *ai_claims])
+            merged_exposures = _merge_yearly_exposures([*merged_exposures, *ai_exposures])
+            if provider_error and not all_claims and not merged_exposures:
+                return [], [], provider_error, warnings
+            if provider_error:
+                warnings.append(provider_error)
         if not all_claims and not merged_exposures:
             warnings.append(f"No recognizable claim rows were found in Excel file '{filename}'.")
         return all_claims, merged_exposures, None, warnings
@@ -3062,14 +3346,20 @@ def extract_claims_and_exposure_from_bytes(
             full_text = pdf_text_layer_from_bytes(raw_bytes)
         except Exception as exc:
             return [], [], f"Could not parse PDF '{filename}': {exc}", []
-
-        if not full_text.strip():
-            return [], [], f"PDF '{filename}' contains no extractable text (it may be scanned or image-only).", []
+        if not full_text.strip() or _text_is_thin(full_text):
+            tell(f"Reading {filename}...")
+            try:
+                full_text = pdf_text_from_bytes(raw_bytes)
+            except Exception as exc:
+                return [], [], f"Could not parse PDF '{filename}': {exc}", []
+        if _reading_unusable(full_text):
+            return [], [], (full_text or "").strip() or f"Could not read PDF '{filename}'.", []
+        tell("Extracting claims & exposure with AI...")
         return extract_claims_and_exposure_from_text(
             full_text,
             filename=filename,
             default_currency=default_currency,
-            allow_exposure_ai=allow_exposure_ai,
+            allow_ai=use_ai,
         )
 
     if ext == ".csv":
@@ -3082,23 +3372,48 @@ def extract_claims_and_exposure_from_bytes(
         if not claims:
             claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
         exposures = _extract_exposure_from_tabular_rows(rows, filename=filename, default_currency=default_currency)
-        if allow_exposure_ai and not exposures:
-            exposures = _extract_exposure_with_ai(text, filename=filename, default_currency=default_currency)
+        if use_ai:
+            tell("Extracting claims & exposure with AI...")
+            ai_claims, ai_exposures, err, ai_warnings = extract_claims_and_exposure_from_text(
+                text,
+                filename=filename,
+                default_currency=default_currency,
+                allow_ai=True,
+            )
+            claims = _merge_claim_rows([*claims, *ai_claims])
+            exposures = _merge_yearly_exposures([*exposures, *ai_exposures])
+            warnings.extend(ai_warnings)
+            if err and not claims and not exposures:
+                return [], [], err, warnings
         if not claims and not exposures:
             warnings.append(f"No recognizable claim rows were found in CSV '{filename}'.")
-        return claims, exposures, None, warnings
+        return claims, _merge_yearly_exposures(exposures), None, warnings
 
     if ext in (".txt", ".tsv", ".log", ".md"):
         text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
-        claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
-        exposures = _extract_exposure_from_text_lines(text, filename=filename, default_currency=default_currency)
-        if allow_exposure_ai and not exposures:
-            exposures = _extract_exposure_with_ai(text, filename=filename, default_currency=default_currency)
-        if not claims and not exposures:
-            warnings.append(f"No recognizable claim rows were found in text file '{filename}'.")
-        return claims, exposures, None, warnings
+        if use_ai:
+            tell("Extracting claims & exposure with AI...")
+        return extract_claims_and_exposure_from_text(
+            text,
+            filename=filename,
+            default_currency=default_currency,
+            allow_ai=use_ai,
+        )
 
-    return [], [], f"Unsupported file format '{ext or 'unknown'}' for claims extraction (expected Excel, PDF, CSV, or TXT).", []
+    if ext in IMAGE_INTAKE_EXTS:
+        tell(f"Reading {filename}...")
+        full_text = image_text_from_bytes(raw_bytes)
+        if _reading_unusable(full_text):
+            return [], [], (full_text or "").strip() or f"Could not read '{filename}'.", []
+        tell("Extracting claims & exposure with AI...")
+        return extract_claims_and_exposure_from_text(
+            full_text,
+            filename=filename,
+            default_currency=default_currency,
+            allow_ai=use_ai,
+        )
+
+    return [], [], f"Unsupported file format '{ext or 'unknown'}' for claims extraction (expected Excel, PDF, CSV, TXT, or an image).", []
 
 
 def extract_claims_from_bytes(

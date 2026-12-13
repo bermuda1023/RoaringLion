@@ -417,15 +417,11 @@ def complete_json_agnostic(
 
     user_str = json.dumps(user_payload, default=str)
     page_images = [(mime, data) for mime, data in (images or []) if data]
-    # timeout_s is kept so existing callers still type-check. The HTTP read is not
-    # limited: a slow model is allowed to finish. Connect, write, and pool still time out.
-    del timeout_s
+    # timeout_s and read_timeout_s stay in the signature so existing callers type-check.
+    # Neither one limits the read. grok-4 is allowed to finish. Connect, write, and pool still time out.
+    del timeout_s, read_timeout_s
     secret = api_key if api_key and api_key != "local" else ""
-    # Notes keep an unlimited read so a slow model can finish. A claims scan passes
-    # read_timeout_s so one exposure call cannot hold a worker open for minutes.
     request_timeout = AI_HTTP_TIMEOUT
-    if read_timeout_s is not None and read_timeout_s > 0:
-        request_timeout = httpx.Timeout(connect=10.0, read=float(read_timeout_s), write=30.0, pool=10.0)
 
     def _fail_http(resp: Any) -> None:
         reason = _http_failure_reason(resp, secret=secret)

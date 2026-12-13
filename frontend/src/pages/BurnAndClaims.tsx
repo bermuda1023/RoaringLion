@@ -259,7 +259,7 @@ function formatIndustryLoss(lossM: number | null | undefined): string {
 }
 
 const SCAN_POLL_MS = 400;
-const SCAN_POLL_LIMIT = 150;
+const SCAN_POLL_MISSES = 5;
 
 function describeScan(res: IntakeClaimsPullResponse): string | null {
   if ((res.documentsScanned ?? 0) === 0) return null;
@@ -313,7 +313,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [claimRp, setClaimRp] = useState('');
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
-  const [scanning, setScanning] = useState<{ completed: number; total: number } | null>(null);
+  const [scanning, setScanning] = useState<{ completed: number; total: number; label: string } | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
@@ -485,36 +485,67 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     }
   };
 
+  const showScanProgress = (status: IntakeClaimsPullResponse) => {
+    setScanning({
+      completed: status.completed ?? 0,
+      total: status.total ?? 0,
+      label: (status.progress || '').trim(),
+    });
+  };
+
+  const finishScan = (run: number, status: IntakeClaimsPullResponse) => {
+    if (scanRun.current !== run) return;
+    setScanning(null);
+    applyPullResponse(status);
+    setScanNotice(describeScan(status));
+    if (status.providerError) setScanError(status.providerError);
+  };
+
+  const waitForScan = async (
+    run: number,
+    first: IntakeClaimsPullResponse,
+    poll: () => Promise<IntakeClaimsPullResponse>,
+  ): Promise<IntakeClaimsPullResponse | null> => {
+    let status = first;
+    let misses = 0;
+    while (status.state === 'RUNNING') {
+      showScanProgress(status);
+      await new Promise((resolve) => setTimeout(resolve, SCAN_POLL_MS));
+      if (scanRun.current !== run) return null;
+      try {
+        status = await poll();
+        misses = 0;
+      } catch (err) {
+        misses += 1;
+        if (misses >= SCAN_POLL_MISSES) throw err;
+        continue;
+      }
+      if (scanRun.current !== run) return null;
+      if (status.state === 'RUNNING') showScanProgress(status);
+      if (status.state === 'IDLE') {
+        throw new Error('The submission scan did not finish. Try again.');
+      }
+    }
+    if (status.state === 'FAILED') {
+      throw new Error(status.providerError || status.errors?.[0] || 'The submission scan did not finish.');
+    }
+    return status;
+  };
+
   const onPullClaims = () => {
     const run = ++scanRun.current;
     setScanError(null);
     setScanNotice(null);
-    setScanning({ completed: 0, total: 0 });
+    setScanning({ completed: 0, total: 0, label: '' });
     void (async () => {
       try {
-        let status = await intakeApi.pullClaims({ programmeId: programme.programmeId });
+        const started = await intakeApi.pullClaims({ programmeId: programme.programmeId });
         if (scanRun.current !== run) return;
-        setScanning({ completed: status.completed ?? 0, total: status.total ?? 0 });
-        let polls = 0;
-        while (status.state === 'RUNNING') {
-          if (polls >= SCAN_POLL_LIMIT) {
-            throw new Error('Scanning submissions timed out before a result came back.');
-          }
-          polls += 1;
-          await new Promise((resolve) => setTimeout(resolve, SCAN_POLL_MS));
-          if (scanRun.current !== run) return;
-          status = await intakeApi.claimsPullStatus(programme.programmeId);
-          if (scanRun.current !== run) return;
-          setScanning({ completed: status.completed ?? 0, total: status.total ?? 0 });
-          if (status.state === 'IDLE') {
-            throw new Error('The submission scan did not finish. Try again.');
-          }
-        }
-        if (scanRun.current !== run) return;
-        setScanning(null);
-        applyPullResponse(status);
-        setScanNotice(describeScan(status));
-        if (status.providerError) setScanError(status.providerError);
+        const status = await waitForScan(run, started, () =>
+          intakeApi.claimsPullStatus(programme.programmeId),
+        );
+        if (!status) return;
+        finishScan(run, status);
       } catch (err) {
         if (scanRun.current !== run) return;
         setScanning(null);
@@ -523,13 +554,31 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     })();
   };
 
-  const uploadClaimsMut = useMutation({
-    mutationFn: (file: File) => intakeApi.extractClaimsFile(file, programme.programmeId),
-    onSuccess: (res) => {
-      applyPullResponse(res);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    },
-  });
+  const onUploadLossRun = (file: File) => {
+    const run = ++scanRun.current;
+    setScanError(null);
+    setScanNotice(null);
+    setScanning({ completed: 0, total: 1, label: `Reading ${file.name}...` });
+    void (async () => {
+      try {
+        const started = await intakeApi.extractClaimsFile(file, programme.programmeId);
+        if (scanRun.current !== run) return;
+        const status = await waitForScan(run, started, () => {
+          if (!started.jobId) {
+            throw new Error('The loss run extraction did not finish.');
+          }
+          return intakeApi.claimsJobStatus(started.jobId);
+        });
+        if (!status) return;
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        finishScan(run, status);
+      } catch (err) {
+        if (scanRun.current !== run) return;
+        setScanning(null);
+        setScanError(readableScanError(err));
+      }
+    })();
+  };
 
   const remapPcsMut = useMutation({
     mutationFn: (rows: ExtractedClaimRow[]) =>
@@ -745,7 +794,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     addClaimMut.error ??
     evalClaimsMut.error ??
     claimsQ.error ??
-    uploadClaimsMut.error ??
     remapPcsMut.error ??
     importExtractedMut.error;
 
@@ -1041,21 +1089,22 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               data-testid="pull-claims"
               aria-busy={scanning !== null}
               onClick={onPullClaims}
-              disabled={scanning !== null || uploadClaimsMut.isPending}
+              disabled={scanning !== null}
             >
               {scanning
-                ? `Scanning Submissions…${scanning.total > 0 ? ` ${scanning.completed}/${scanning.total}` : ''}`
+                ? scanning.label ||
+                  `Scanning Submissions…${scanning.total > 0 ? ` ${scanning.completed}/${scanning.total}` : ''}`
                 : 'Pull Claims from Submissions'}
             </button>
             <input
               ref={fileInputRef}
               data-testid="upload-loss-run-input"
               type="file"
-              accept=".xlsx,.xlsm,.pdf,.csv,.txt"
+              accept=".xlsx,.xlsm,.pdf,.csv,.txt,.png,.jpg,.jpeg,.webp,.gif,.tif,.tiff,.bmp"
               style={{ display: 'none' }}
               onChange={(e) => {
                 const f = e.target.files?.[0];
-                if (f) uploadClaimsMut.mutate(f);
+                if (f) onUploadLossRun(f);
               }}
             />
             <button
@@ -1063,9 +1112,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               className="btn"
               data-testid="upload-loss-run"
               onClick={() => fileInputRef.current?.click()}
-              disabled={uploadClaimsMut.isPending || scanning !== null}
+              disabled={scanning !== null}
             >
-              {uploadClaimsMut.isPending ? 'Extracting…' : 'Upload Loss Run (Excel / PDF)'}
+              {scanning?.label ? scanning.label : 'Upload Loss Run (Excel / PDF)'}
             </button>
           </div>
         </div>

@@ -853,8 +853,9 @@ def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.M
     assert len(sent["text"]) <= EXPOSURE_AI_MAX_SNIPPET_CHARS
     sent_timeout = captured[0][1]
     assert isinstance(sent_timeout, httpx.Timeout)
-    assert sent_timeout.read == 20.0
-    assert sent_timeout.connect == 10.0
+    assert sent_timeout.read is None
+    assert sent_timeout.connect == 30.0
+    assert sent_timeout.write == 60.0
     assert len(first) == 1
     assert first[0].year == 2023
     assert second == []
@@ -906,6 +907,38 @@ def test_exposure_ai_parses_grok_wrapped_json_and_falls_back(monkeypatch: pytest
     assert empty == []
     assert failed == []
     reset_exposure_ai_rate_limit()
+
+
+def test_claims_and_exposure_ai_parses_grok_and_keeps_unlimited_read(monkeypatch: pytest.MonkeyPatch):
+    from app.services.intake_parsers import _extract_claims_and_exposure_with_ai
+
+    _prefer_env_openai(monkeypatch, "test-claims-key")
+    seen: dict[str, object] = {}
+
+    def _fake(**kwargs):
+        seen.update(kwargs)
+        return (
+            {
+                "answer": 'Note {see appendix}.\n{"claims": [{"year": 2024, "eventName": "Hurricane Helene", "amountM": "40.0"}], "exposure_history": [{"year": 2023, "tiv_m": "12", "premiumM": 4.5}]}',
+            },
+            "GROK",
+            "grok-4",
+        )
+
+    monkeypatch.setattr("app.services.llm_router.complete_json_agnostic", _fake)
+    claims, exposures, error = _extract_claims_and_exposure_with_ai(
+        "Please read the loss exhibit and the TIV table.",
+        filename="Company Update.pdf",
+    )
+    assert error == ""
+    assert seen.get("read_timeout_s") in (None, 0)
+    assert len(claims) == 1
+    assert claims[0].description == "Hurricane Helene"
+    assert claims[0].amount_m == pytest.approx(40.0)
+    assert len(exposures) == 1
+    assert exposures[0].year == 2023
+    assert exposures[0].tiv_m == pytest.approx(12.0)
+    assert exposures[0].premium_m == pytest.approx(4.5)
 
 
 

@@ -270,8 +270,11 @@ class IntakeClaimsPullResponse(CamelModel):
     errors: list[str] = []
     # IDLE: no scan has been started. RUNNING: the scan is off the request.
     # DONE: claims and exposure rows are ready, including an empty result.
-    state: Literal["IDLE", "RUNNING", "DONE"] = "DONE"
+    # FAILED: the scan itself stopped. A file that could not be read is DONE with that file marked failed.
+    state: Literal["IDLE", "RUNNING", "DONE", "FAILED"] = "DONE"
     completed: int = 0
     total: int = 0
+    progress: str = ""
+    job_id: str = ""
     provider_error: str = ""
 
