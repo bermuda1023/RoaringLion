@@ -1,7 +1,9 @@
 """Bounded, streaming-safe parsers for submission intake (YELT/ELT, PDF, Excel, Text).
 
-Heavy document libraries (`pypdf`, `openpyxl`) are imported lazily inside their parser
-functions so startup RSS on 2 GB RAM containers (1400 MB process cap) stays minimal.
+Heavy document libraries (`pypdf`, `openpyxl`, `Pillow`) are imported lazily inside their
+parser functions so startup RSS on 2 GB RAM containers (1400 MB process cap) stays minimal.
+Pillow is used only to downscale one oversized picture at a time, and that bitmap is
+released before the next page is opened.
 """
 
 from __future__ import annotations
@@ -691,8 +693,16 @@ def _extract_from_text_blob(
 # submissions paint the form inside an image and have no text layer.
 _THIN_TEXT_CHARS = 40
 _THIN_TEXT_ALNUM = 20
-_MAX_PAGE_IMAGES = 8
-_MAX_IMAGE_BYTES = 1_500_000
+# Pictures are sent a few at a time. Stopping at eight pages left the rest unread.
+_IMAGE_BATCH = 4
+# A longer screenshot file is reported as partial instead of being cut off quietly.
+_MAX_PICTURE_PAGES = 48
+# An embedded picture under this size is sent as stored. A larger one is downscaled
+# until it fits, or the page is named as unread.
+_SEND_IMAGE_BYTES = 1_500_000
+_DOWNSCALE_MAX_SIDE = 1280
+# One decoded bitmap stays under this. 16 megapixels of RGB is about 48 MB.
+_DECODE_MAX_PIXELS = 16_000_000
 _PROVIDER_TEXT_CHARS = 8_000
 PICTURES_UNREAD_NO_KEY = (
     "The file is stored and the pictures were not read because no AI key is configured."
@@ -737,38 +747,148 @@ def _text_is_thin(text: str) -> bool:
     return alnum < _THIN_TEXT_ALNUM
 
 
-def _image_payload(image_file: Any) -> tuple[str, bytes] | None:
-    data = getattr(image_file, "data", None)
-    if not isinstance(data, (bytes, bytearray)) or len(data) < 800:
-        return None
-    blob = bytes(data)
-    if len(blob) > _MAX_IMAGE_BYTES:
-        return None
+def _image_kind(blob: bytes) -> str | None:
     if blob[:3] == b"\xff\xd8\xff":
-        mime = "image/jpeg"
-    elif blob[:8] == b"\x89PNG\r\n\x1a\n":
-        mime = "image/png"
-    elif blob[:6] in (b"GIF87a", b"GIF89a"):
-        mime = "image/gif"
-    elif len(blob) >= 12 and blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
-        mime = "image/webp"
-    else:
-        return None
-    return mime, blob
+        return "jpeg"
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if blob[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if len(blob) >= 12 and blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
-def _page_images(page: Any) -> list[tuple[str, bytes]]:
+def _pages_phrase(pages: list[int]) -> str:
+    ordered = sorted(set(pages))
+    if not ordered:
+        return ""
+    ranges: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for number in ordered[1:]:
+        if number == prev + 1:
+            prev = number
+            continue
+        ranges.append((start, prev))
+        start = prev = number
+    ranges.append((start, prev))
+    parts = [str(begin) if begin == end else f"{begin}-{end}" for begin, end in ranges]
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"{parts[0]} and {parts[1]}"
+    return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _page_warning(pages: list[int], because: str) -> str:
+    """Name the pages that were not read, and why."""
+    unique = sorted(set(pages))
+    if len(unique) == 1:
+        return f"Page {unique[0]} was not read because {because}."
+    return f"Pages {_pages_phrase(unique)} were not read because {because}."
+
+
+def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
+    """Shrink one picture to a JPEG the provider can take. The bitmap is not kept.
+
+    Returns ``(mime, bytes)`` or a reason token: ``too-large``, ``decode``, or ``tiny``.
+    A JPEG is drafted down before it is fully decoded. Any other picture whose header
+    already exceeds the pixel cap is refused before it is decoded.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        logger.warning("Pillow is not installed; a large picture cannot be downscaled")
+        return "decode"
+    previous_limit = Image.MAX_IMAGE_PIXELS
+    # Open reads the header. The pixel cap below decides whether the bitmap is decoded.
+    Image.MAX_IMAGE_PIXELS = None
+    image = None
+    converted = None
+    try:
+        image = Image.open(io.BytesIO(blob))
+        width, height = image.size
+        if width <= 0 or height <= 0:
+            return "decode"
+        if image.format == "JPEG":
+            if width * height > _DECODE_MAX_PIXELS * 64:
+                return "too-large"
+            image.draft("RGB", (_DOWNSCALE_MAX_SIDE, _DOWNSCALE_MAX_SIDE))
+        elif width * height > _DECODE_MAX_PIXELS:
+            return "too-large"
+        image.load()
+        if image.width * image.height > _DECODE_MAX_PIXELS:
+            return "too-large"
+        image.thumbnail((_DOWNSCALE_MAX_SIDE, _DOWNSCALE_MAX_SIDE))
+        converted = image if image.mode == "RGB" else image.convert("RGB")
+        data = b""
+        for quality in (70, 50, 35, 20):
+            out = io.BytesIO()
+            converted.save(out, format="JPEG", quality=quality)
+            data = out.getvalue()
+            if len(data) <= _SEND_IMAGE_BYTES:
+                break
+        if len(data) > _SEND_IMAGE_BYTES:
+            return "too-large"
+        if len(data) < 800:
+            return "tiny"
+        return "image/jpeg", data
+    except Exception as exc:
+        if exc.__class__.__name__ == "DecompressionBombError":
+            return "too-large"
+        logger.warning("Could not downscale a submission picture: %s", type(exc).__name__)
+        return "decode"
+    finally:
+        if converted is not None and converted is not image:
+            converted.close()
+        if image is not None:
+            image.close()
+        Image.MAX_IMAGE_PIXELS = previous_limit
+
+
+def _prepare_image(blob: bytes) -> tuple[str, bytes] | str:
+    """Return a provider payload, or a reason token when the picture cannot be sent."""
+    if len(blob) < 800:
+        return "tiny"
+    kind = _image_kind(blob)
+    if kind is None:
+        return "format"
+    mime = {"jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}[kind]
+    if len(blob) <= _SEND_IMAGE_BYTES:
+        return mime, bytes(blob)
+    return _downscale_image(blob)
+
+
+def _pictures_from_page(page: Any, page_number: int) -> tuple[list[tuple[int, str, bytes]], dict[str, list[int]]]:
+    """Downscale this page's pictures. The embedded bytes are not retained."""
     try:
         images = list(page.images)
     except Exception as exc:
         logger.warning("Could not list PDF page images: %s", type(exc).__name__)
-        return []
-    payloads: list[tuple[str, bytes]] = []
+        if exc.__class__.__name__ == "DecompressionBombError":
+            return [], {"the picture is too large to decode within the memory limit": [page_number]}
+        return [], {"the picture could not be decoded": [page_number]}
+    kept: list[tuple[int, str, bytes]] = []
+    reasons: dict[str, list[int]] = {}
+    reason_for = {
+        "tiny": "the picture was too small to use",
+        "format": "the picture format is not supported",
+        "too-large": "the picture is too large to decode within the memory limit",
+        "decode": "the picture could not be decoded",
+    }
     for image_file in images:
-        payload = _image_payload(image_file)
-        if payload is not None:
-            payloads.append(payload)
-    return payloads
+        data = getattr(image_file, "data", None)
+        blob = bytes(data) if isinstance(data, (bytes, bytearray)) else b""
+        prepared = _prepare_image(blob)
+        del blob
+        if isinstance(prepared, tuple):
+            mime, small = prepared
+            kept.append((page_number, mime, small))
+            continue
+        reasons.setdefault(reason_for.get(prepared, reason_for["decode"]), []).append(page_number)
+    if kept:
+        return kept, {}
+    return [], reasons
 
 
 def _saved_provider_key() -> str:
@@ -813,6 +933,8 @@ def extraction_needs_reread(extracted: IntakeExtractedData, file_type: str) -> b
         return False
     if picture_excerpt_is_unread(extracted.raw_excerpt) or not (extracted.raw_excerpt or "").strip():
         return True
+    if any("the ai call failed" in warning.lower() for warning in extracted.warnings):
+        return True
     return _confidence(extracted, "cedentName") < 0.6 and not extracted.layers
 
 
@@ -825,20 +947,27 @@ def preserve_edited_fields(saved: IntakeExtractedData, fresh: IntakeExtractedDat
     return fresh
 
 
-def _call_provider(source_text: str, images: list[tuple[str, bytes]]) -> tuple[str, dict[str, Any] | None]:
+def _call_provider(
+    source_text: str,
+    images: list[tuple[str, bytes]],
+    pages: list[int] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
     """One chat call. Returns (ok|no-key|failed, parsed JSON). Does not invent a payload."""
     from app.services.llm_router import complete_json_agnostic
 
     if not _saved_provider_key():
         return "no-key", None
     snippet = (source_text or "").strip()[:_PROVIDER_TEXT_CHARS]
+    payload: dict[str, Any] = {
+        "task": "Read the submission text and any attached pictures. Copy only visible values.",
+        "text": snippet,
+    }
+    if pages:
+        payload["pages"] = pages
     parsed, provider, _model = complete_json_agnostic(
         system_prompt=_STRUCTURED_SYSTEM,
-        user_payload={
-            "task": "Read the submission text and any attached pictures. Copy only visible values.",
-            "text": snippet,
-        },
-        images=images[:_MAX_PAGE_IMAGES] or None,
+        user_payload=payload,
+        images=images or None,
         timeout_s=30.0,
     )
     if provider == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
@@ -1071,7 +1200,15 @@ def _apply_provider_fields(
             extracted.field_confidence["lossHistory"] = 0.8
             changed = True
     if answer:
-        combined = answer if not source.strip() else f"{source.strip()}\n{answer}".strip()
+        prior = (extracted.raw_excerpt or "").strip()
+        source_strip = source.strip()
+        unread = picture_excerpt_is_unread(prior) or prior.startswith("The file is stored")
+        if prior and prior != source_strip and answer not in prior and not unread:
+            combined = f"{prior}\n{answer}"
+        elif source_strip:
+            combined = f"{source_strip}\n{answer}"
+        else:
+            combined = answer
         extracted.raw_excerpt = combined[:2000]
     if changed:
         _drop_stale_warnings(extracted)
@@ -1094,101 +1231,190 @@ def _drop_stale_warnings(extracted: IntakeExtractedData) -> None:
     extracted.warnings = [warning for warning in extracted.warnings if not any(warning.startswith(prefix) for prefix in drop)]
 
 
+def _picture_batches(
+    pictures: list[tuple[int, str, bytes]],
+) -> list[list[tuple[int, str, bytes]]]:
+    return [pictures[start : start + _IMAGE_BATCH] for start in range(0, len(pictures), _IMAGE_BATCH)]
+
+
+def _note_failed_pages(pages: list[int]) -> str:
+    return _page_warning(pages, "the AI call failed")
+
+
 def fill_placeholders(
     extracted: IntakeExtractedData,
     confidence: float,
     *,
     source_text: str,
-    images: list[tuple[str, bytes]] | None = None,
+    images: list[tuple[int, str, bytes]] | None = None,
 ) -> tuple[IntakeExtractedData, float]:
-    """Ask the saved provider to fill placeholder fields. Local values stay. Nothing is invented."""
-    page_images = list(images or [])[:_MAX_PAGE_IMAGES]
-    if not provider_read_needed(extracted, source_text, page_images):
+    """Ask the saved provider to fill placeholder fields. Local values stay. Nothing is invented.
+
+    Picture pages are sent in batches. A failed batch is named. Later batches still run.
+    """
+    pictures = list(images or [])
+    if not provider_read_needed(extracted, source_text, pictures):
         return extracted, confidence
-    status, reading = _call_provider(source_text, page_images)
-    image_only = bool(page_images) and not source_text.strip()
-    if status == "no-key":
-        sentence = PICTURES_UNREAD_NO_KEY if image_only else FIELDS_UNREAD_NO_KEY
-        if image_only:
-            extracted.raw_excerpt = sentence
-        _append_warning(extracted, sentence)
+    image_only = bool(pictures) and not source_text.strip()
+    if not pictures:
+        status, reading = _call_provider(source_text, [])
+        if status == "no-key":
+            _append_warning(extracted, FIELDS_UNREAD_NO_KEY)
+            return extracted, confidence
+        if status != "ok" or reading is None:
+            _append_warning(extracted, FIELDS_UNREAD)
+            return extracted, confidence
+        if _apply_provider_fields(extracted, reading, source_text, from_pictures=False):
+            _append_warning(extracted, _READING_NOTE)
+            confidence = _recompute_confidence(extracted)
+        elif not str(reading.get("answer") or "").strip():
+            _append_warning(extracted, FIELDS_UNREAD)
+        if not extracted.raw_excerpt.strip():
+            extracted.raw_excerpt = (source_text or "")[:2000]
         return extracted, confidence
-    if status != "ok" or reading is None:
+
+    applied = False
+    failed_pages: list[int] = []
+    saw_failure = False
+    for batch in _picture_batches(pictures):
+        pages = [page for page, _mime, _data in batch]
+        status, reading = _call_provider(
+            source_text,
+            [(mime, data) for _page, mime, data in batch],
+            pages,
+        )
+        if status == "no-key":
+            sentence = PICTURES_UNREAD_NO_KEY if image_only else FIELDS_UNREAD_NO_KEY
+            if image_only:
+                extracted.raw_excerpt = sentence
+            _append_warning(extracted, sentence)
+            return extracted, confidence
+        if status != "ok" or reading is None:
+            saw_failure = True
+            failed_pages.extend(pages)
+            continue
+        if _apply_provider_fields(extracted, reading, source_text, from_pictures=True):
+            applied = True
+    if applied:
+        _append_warning(extracted, _READING_NOTE)
+        confidence = _recompute_confidence(extracted)
+    elif saw_failure:
         sentence = PICTURES_UNREAD if image_only else FIELDS_UNREAD
         if image_only:
             extracted.raw_excerpt = sentence
         _append_warning(extracted, sentence)
-        return extracted, confidence
-    if _apply_provider_fields(extracted, reading, source_text, from_pictures=bool(page_images)):
-        _append_warning(extracted, _READING_NOTE)
-        confidence = _recompute_confidence(extracted)
-    else:
-        answer = str(reading.get("answer") or "").strip()
-        if image_only and not answer:
-            extracted.raw_excerpt = PICTURES_UNREAD
-            _append_warning(extracted, PICTURES_UNREAD)
-        elif not answer:
-            _append_warning(extracted, FIELDS_UNREAD)
+    if failed_pages:
+        _append_warning(extracted, _note_failed_pages(failed_pages))
     if not extracted.raw_excerpt.strip():
         extracted.raw_excerpt = (source_text or "")[:2000]
     return extracted, confidence
 
 
-def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[str, bytes]]]:
-    """Text layer and picture payloads. Does not call the provider."""
+def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], list[str]]:
+    """Text layer, downscaled pictures, and pages that could not be prepared.
+
+    One picture is decoded at a time. The embedded bytes are dropped before the next
+    page is opened. Does not call the provider.
+    """
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw_bytes))
+    total_pages = len(reader.pages)
+    limit = min(total_pages, _MAX_PICTURE_PAGES)
     chunks: list[str] = []
-    images: list[tuple[str, bytes]] = []
+    pictures: list[tuple[int, str, bytes]] = []
+    notes: list[str] = []
+    gaps: dict[str, list[int]] = {}
+    saw_picture = False
     total_chars = 0
-    for page in reader.pages[:MAX_PDF_PAGES]:
-        txt = page.extract_text() or ""
-        page_images = _page_images(page) if _text_is_thin(txt) else []
-        if page_images:
-            if len(images) < _MAX_PAGE_IMAGES:
-                images.extend(page_images[: _MAX_PAGE_IMAGES - len(images)])
-            continue
-        piece = txt
-        if total_chars + len(piece) > MAX_TEXT_CHARS:
-            chunks.append(piece[: MAX_TEXT_CHARS - total_chars])
-            break
-        chunks.append(piece)
-        total_chars += len(piece)
-    return "\n".join(chunks).strip(), images
+    for index in range(limit):
+        page = reader.pages[index]
+        page_number = index + 1
+        try:
+            txt = page.extract_text() or ""
+            if _text_is_thin(txt):
+                page_pictures, reasons = _pictures_from_page(page, page_number)
+                if page_pictures or reasons:
+                    saw_picture = True
+                pictures.extend(page_pictures)
+                for reason, pages in reasons.items():
+                    gaps.setdefault(reason, []).extend(pages)
+                continue
+            piece = txt
+            if total_chars < MAX_TEXT_CHARS:
+                room = MAX_TEXT_CHARS - total_chars
+                chunks.append(piece[:room])
+                total_chars += min(len(piece), room)
+            # Later picture pages are still collected. Text past the cap is not.
+        finally:
+            del page
+    for reason, pages in gaps.items():
+        notes.append(_page_warning(pages, reason))
+    if saw_picture and total_pages > _MAX_PICTURE_PAGES:
+        first = _MAX_PICTURE_PAGES + 1
+        if first == total_pages:
+            notes.append(f"Page {first} was not read. Only the first {_MAX_PICTURE_PAGES} pages are sent.")
+        else:
+            notes.append(
+                f"Pages {first}-{total_pages} were not read. Only the first {_MAX_PICTURE_PAGES} pages are sent."
+            )
+    return "\n".join(chunks).strip(), pictures, notes
 
 
 def pdf_text_from_bytes(raw_bytes: bytes) -> str:
     """Text of a PDF. Picture pages are read by the configured AI provider.
 
-    A page with a real text layer is used as-is. A page that is only a picture
-    is sent to the provider. The result is that reading, or a line that says
-    the pictures were not read. Nothing is invented.
+    A page with a real text layer is used as-is. Picture pages are downscaled and
+    sent in batches. A page that cannot be read is named in the result. Nothing
+    is invented.
     """
-    text, images = _pdf_parts(raw_bytes)
-    if not images:
-        return text
-    status, reading = _call_provider(text, images)
-    if status == "no-key":
+    text, pictures, notes = _pdf_parts(raw_bytes)
+    if not pictures:
+        parts = [part for part in (text, *notes) if part]
+        return "\n".join(parts)[:MAX_TEXT_CHARS]
+    answers: list[str] = []
+    failed_pages: list[int] = []
+    no_key = False
+    any_ok = False
+    for batch in _picture_batches(pictures):
+        pages = [page for page, _mime, _data in batch]
+        status, reading = _call_provider(text, [(mime, data) for _page, mime, data in batch], pages)
+        if status == "no-key":
+            no_key = True
+            break
+        if status != "ok" or not isinstance(reading, dict):
+            failed_pages.extend(pages)
+            continue
+        any_ok = True
+        answer = str(reading.get("answer") or "").strip()
+        if answer:
+            answers.append(answer)
+    if no_key:
         line = PICTURES_UNREAD_NO_KEY
-    elif status != "ok" or not reading:
+    elif not any_ok:
         line = PICTURES_UNREAD
     else:
-        line = str(reading.get("answer") or "").strip() or PICTURES_UNREAD
-    combined = f"{text}\n{line}".strip() if text else line
-    return combined[:MAX_TEXT_CHARS]
+        line = "\n".join(answers)
+    if failed_pages:
+        notes.append(_note_failed_pages(failed_pages))
+    parts = [part for part in (text, line, *notes) if part]
+    return "\n".join(parts)[:MAX_TEXT_CHARS]
 
 
 def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
-    full_text, images = _pdf_parts(raw_bytes)
+    full_text, pictures, notes = _pdf_parts(raw_bytes)
     extracted, confidence = _extract_from_text_blob(full_text, filename=filename, hint_subject=hint_subject)
     extracted.raw_excerpt = full_text.strip()[:2000]
+    for note in notes:
+        _append_warning(extracted, note)
     extracted, confidence = fill_placeholders(
         extracted,
         confidence,
         source_text=full_text,
-        images=images,
+        images=pictures,
     )
+    if not extracted.raw_excerpt.strip() and notes:
+        extracted.raw_excerpt = " ".join(notes)[:2000]
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.PDF,
         extracted=extracted,

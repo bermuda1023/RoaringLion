@@ -535,6 +535,199 @@ def test_two_files_are_quoted_together_and_an_edited_note_stays(monkeypatch):
         _clear_settings()
 
 
+def _stack_pdfs(parts: list[bytes]) -> bytes:
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter()
+    for part in parts:
+        writer.append(PdfReader(io.BytesIO(part)))
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def _large_jpeg_page() -> tuple[bytes, int]:
+    """One screenshot page whose embedded JPEG is larger than the old 1.5 MB skip."""
+    import os
+
+    from PIL import Image
+
+    side = 1800
+    image = Image.frombytes("L", (side, side), os.urandom(side * side)).convert("RGB")
+    buf = io.BytesIO()
+    image.save(buf, format="PDF")
+    raw = buf.getvalue()
+    embedded = len(_embedded_jpeg(raw))
+    assert embedded > 1_500_000
+    return raw, embedded
+
+
+def _request_pages(call: dict) -> list[int]:
+    content = call["body"]["messages"][1]["content"]
+    text = content[0]["text"] if isinstance(content, list) else content
+    return list(json.loads(text)["pages"])
+
+
+def _request_images(call: dict) -> list[bytes]:
+    content = call["body"]["messages"][1]["content"]
+    blobs: list[bytes] = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            blobs.append(base64.b64decode(part["image_url"]["url"].split(",", 1)[1]))
+    return blobs
+
+
+def _mock_pages(monkeypatch, answers_for) -> list[dict]:
+    """answers_for(pages) returns the message content, or None to fail the call."""
+    calls: list[dict] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        import json as json_lib
+
+        calls.append({"url": url, "headers": headers or {}, "body": json or {}, "timeout": timeout})
+        content = ((json or {}).get("messages") or [{}, {}])[-1].get("content")
+        text = content[0]["text"] if isinstance(content, list) else ""
+        pages = list(json_lib.loads(text).get("pages") or [])
+        reply = answers_for(pages)
+        if reply is None:
+            return _Response(503, {})
+        return _Response(200, {"choices": [{"message": {"content": reply}}]})
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    return calls
+
+
+def test_pages_past_eight_and_over_one_megabyte_are_read_through_intake(monkeypatch):
+    """A picture after page eight, and a picture over 1.5 MB, still fills the draft."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    large_pdf, original_bytes = _large_jpeg_page()
+    raw = _stack_pdfs([*[_screenshot_pdf(f"Page {number}") for number in range(1, 9)], large_pdf])
+
+    def answers_for(pages: list[int]) -> str:
+        if 9 in pages:
+            return json_lib_answer("Cedent: Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.")
+        return "No figures on this page."
+
+    calls = _mock_pages(monkeypatch, answers_for)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    client = TestClient(app)
+    try:
+        response = client.post("/api/intake/drop-in", files={"file": ("many.pdf", raw, "application/pdf")})
+    finally:
+        _clear_settings()
+    assert response.status_code == 200, response.text
+    body = response.json()
+    sent_pages = [page for call in calls for page in _request_pages(call)]
+    assert sent_pages == list(range(1, 10))
+    late = next(call for call in calls if 9 in _request_pages(call))
+    late_images = _request_images(late)
+    assert len(late_images) == 1
+    assert late_images[0].startswith(b"\xff\xd8\xff")
+    assert len(late_images[0]) < 1_500_000
+    assert len(late_images[0]) < original_bytes
+    extracted = body["extracted"]
+    assert extracted["cedentName"] == "Northwind Assurance"
+    assert extracted["programmeName"] == "Gulf Wind"
+    assert extracted["layers"][0]["limit"] == 40
+    assert extracted["layers"][0]["attachment"] == 10
+    assert extracted["layers"][0]["depositPremium"] == 0
+    assert all(layer["limit"] != 25 for layer in extracted["layers"])
+    assert not any("Page 9" in warning or "Pages 9" in warning for warning in extracted["warnings"])
+    client.post(f"/api/intake/drafts/{body['draftId']}/discard")
+
+
+def test_a_failed_batch_is_named_and_a_later_page_is_still_read(monkeypatch):
+    large_pdf, _original = _large_jpeg_page()
+    raw = _stack_pdfs([*[_screenshot_pdf(f"Page {number}") for number in range(1, 9)], large_pdf])
+
+    def answers_for(pages: list[int]) -> str | None:
+        if pages == [5, 6, 7, 8]:
+            return None
+        if 9 in pages:
+            return json_lib_answer("Cedent: Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.")
+        return "No figures on this page."
+
+    _mock_pages(monkeypatch, answers_for)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="many.pdf")
+    finally:
+        _clear_settings()
+    assert parsed.extracted.cedent_name == "Northwind Assurance"
+    assert parsed.extracted.layers[0].limit == 40
+    assert "Pages 5-8 were not read because the AI call failed." in parsed.extracted.warnings
+    assert not any("Page 9" in warning for warning in parsed.extracted.warnings)
+
+
+def test_pages_past_the_cap_are_named(monkeypatch):
+    monkeypatch.setattr("app.services.intake_parsers._MAX_PICTURE_PAGES", 2)
+    raw = _stack_pdfs([_screenshot_pdf(f"Page {number}") for number in range(1, 4)])
+    calls = _mock_pages(monkeypatch, lambda pages: "No figures on this page.")
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="three.pdf")
+    finally:
+        _clear_settings()
+    sent = [page for call in calls for page in _request_pages(call)]
+    assert sent == [1, 2]
+    assert "Page 3 was not read. Only the first 2 pages are sent." in parsed.extracted.warnings
+
+
+def test_a_picture_too_large_to_decode_is_named_and_not_loaded(monkeypatch):
+    import struct
+    import zlib
+
+    from app.services import intake_parsers
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)
+    bomb = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+    bomb = bomb + b"\x00" * (1_600_000 - len(bomb))
+    assert intake_parsers._downscale_image(bomb) == "too-large"
+
+    large_pdf, _original = _large_jpeg_page()
+    raw = _stack_pdfs([large_pdf, _screenshot_pdf(_DRAWN)])
+
+    def refuse_oversized(blob: bytes):
+        if len(blob) > 1_500_000:
+            return "too-large"
+        return intake_parsers._downscale_image(blob)
+
+    monkeypatch.setattr(intake_parsers, "_downscale_image", refuse_oversized)
+
+    def answers_for(pages: list[int]) -> str:
+        if 2 in pages:
+            return json_lib_answer("Cedent: Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.")
+        return "No figures on this page."
+
+    calls = _mock_pages(monkeypatch, answers_for)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="broken.pdf")
+    finally:
+        _clear_settings()
+    assert parsed.extracted.cedent_name == "Northwind Assurance"
+    assert (
+        "Page 1 was not read because the picture is too large to decode within the memory limit."
+        in parsed.extracted.warnings
+    )
+    sent = [page for call in calls for page in _request_pages(call)]
+    assert sent == [2]
+
+
 def json_lib_answer(answer: str) -> str:
     return json.dumps(
         {
