@@ -109,10 +109,21 @@ export function askKraken(body: {
   return postJson<AskResponse>('/api/ai/ask', payload);
 }
 
-export function refreshProgrammeNotes(
-  programmeId: string,
-): Promise<{ programmeId: string; draftIds: string[]; providerError: string }> {
+export interface NoteRefreshStatus {
+  programmeId: string;
+  draftIds: string[];
+  providerError: string;
+  state: 'RUNNING' | 'DONE' | 'IDLE';
+  completed: number;
+  total: number;
+}
+
+export function refreshProgrammeNotes(programmeId: string): Promise<NoteRefreshStatus> {
   return postJson('/api/ai/notes/refresh', { programmeId });
+}
+
+export function noteRefreshStatus(programmeId: string): Promise<NoteRefreshStatus> {
+  return fetchJson(`/api/ai/notes/refresh?programmeId=${encodeURIComponent(programmeId)}`);
 }
 
 export function listDrafts(programmeId: string, status = 'PENDING_REVIEW'): Promise<NoteDraft[]> {

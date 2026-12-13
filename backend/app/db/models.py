@@ -285,6 +285,8 @@ class SubmissionDraftRecord(Base):
     group_label: Mapped[str] = mapped_column(String(300), default="")
     match_status: Mapped[str] = mapped_column(String(20), default="")
     match_candidates_json: Mapped[str] = mapped_column(Text, default="[]")
+    # Left out of underwriting-note context. Existing databases gain the column on startup.
+    ignored_for_notes: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     sim_set_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     overall_confidence: Mapped[float] = mapped_column(Float, default=0.5)
     extracted_json: Mapped[str] = mapped_column(Text, default="{}")

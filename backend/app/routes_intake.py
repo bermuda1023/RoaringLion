@@ -22,6 +22,7 @@ from app.models.intake import (
     IntakeDraftStatus,
     IntakeStatusResponse,
     ProgrammeWatchedFolderUpdate,
+    FileNotesIgnoreRequest,
     SubmissionConfirmRequest,
     SubmissionConfirmResponse,
     SubmissionDraftOut,
@@ -231,6 +232,14 @@ def create_intake_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/drafts/{draft_id}/ignore", response_model=SubmissionDraftOut)
+    def ignore_draft_for_notes(draft_id: str, req: FileNotesIgnoreRequest) -> SubmissionDraftOut:
+        """Leave this file out of underwriting notes, or include it again."""
+        try:
+            return svc.set_ignored_for_notes(draft_id, req.ignored)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Submission draft not found") from exc
 
     @router.post("/drafts/{draft_id}/reread", response_model=SubmissionDraftOut)
     async def reread_draft(draft_id: str) -> SubmissionDraftOut:

@@ -21,6 +21,7 @@ export function ProgrammeIntakePanel({
   const [folderBusy, setFolderBusy] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [readingId, setReadingId] = useState<string | null>(null);
+  const [ignoringId, setIgnoringId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -29,6 +30,7 @@ export function ProgrammeIntakePanel({
     setFolderMsg(null);
     setBanner(null);
     setReadingId(null);
+    setIgnoringId(null);
     setUploading(false);
     setActionError(null);
   }, [programmeId, watchedFolder]);
@@ -85,6 +87,19 @@ export function ProgrammeIntakePanel({
       setFolderMsg(err instanceof Error ? err.message : 'Folder scan failed.');
     } finally {
       setFolderBusy(false);
+    }
+  };
+
+  const handleIgnore = async (draft: SubmissionDraftOut) => {
+    setActionError(null);
+    setIgnoringId(draft.draftId);
+    try {
+      await intakeApi.setFileIgnored(draft.draftId, !draft.ignoredForNotes);
+      invalidateAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Could not update this file.');
+    } finally {
+      setIgnoringId(null);
     }
   };
 
@@ -200,20 +215,34 @@ export function ProgrammeIntakePanel({
                     >
                       {label}
                       {file.status === 'CONFIRMED' ? ' · On this programme' : ''}
+                      {file.ignoredForNotes ? ' · Ignored for notes' : ''}
                       {!reading && read.reason ? ` — ${read.reason}` : ''}
                     </div>
                   </div>
-                  {read.failed ? (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     <button
                       type="button"
                       className="btn secondary"
-                      data-testid={`programme-file-retry-${file.draftId}`}
-                      disabled={reading}
-                      onClick={() => void handleRetry(file)}
+                      data-testid={`programme-file-ignore-${file.draftId}`}
+                      aria-pressed={Boolean(file.ignoredForNotes)}
+                      title={file.ignoredForNotes ? 'Include this file in notes' : 'Leave this file out of notes'}
+                      disabled={ignoringId === file.draftId}
+                      onClick={() => void handleIgnore(file)}
                     >
-                      {reading ? 'Reading…' : 'Retry read'}
+                      {file.ignoredForNotes ? 'Ignored' : 'Ignore'}
                     </button>
-                  ) : null}
+                    {read.failed ? (
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        data-testid={`programme-file-retry-${file.draftId}`}
+                        disabled={reading}
+                        onClick={() => void handleRetry(file)}
+                      >
+                        {reading ? 'Reading…' : 'Retry read'}
+                      </button>
+                    ) : null}
+                  </div>
                 </li>
               );
             })}

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { acceptDraft, listDrafts, refreshProgrammeNotes, updateDraft } from '../ai/deskApi';
+import { acceptDraft, listDrafts, noteRefreshStatus, refreshProgrammeNotes, updateDraft } from '../ai/deskApi';
 import { SECTION_BY_KEY, type SectionKey } from '../ai/sections';
 import type { NoteDraft } from '../ai/types';
 
@@ -12,7 +12,9 @@ export function NoteDraftReview({ programmeId }: { programmeId: string }) {
   });
   const [text, setText] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<{ completed: number; total: number } | null>(null);
   const applied = useRef<Record<string, string>>({});
+  const refreshRun = useRef(0);
 
   useEffect(() => {
     const drafts = draftsQ.data ?? [];
@@ -49,14 +51,36 @@ export function NoteDraftReview({ programmeId }: { programmeId: string }) {
     onError: (err) => setError(err instanceof Error ? err.message : String(err)),
   });
 
-  const refreshMut = useMutation({
-    mutationFn: () => refreshProgrammeNotes(programmeId),
-    onSuccess: (result) => {
-      setError(result.providerError ? result.providerError : null);
-      void qc.invalidateQueries({ queryKey: ['ai-drafts', programmeId] });
-    },
-    onError: (err) => setError(err instanceof Error ? err.message : String(err)),
-  });
+  useEffect(() => () => {
+    refreshRun.current += 1;
+  }, []);
+
+  const onRefresh = () => {
+    const run = ++refreshRun.current;
+    setError(null);
+    setRefreshing({ completed: 0, total: 0 });
+    void (async () => {
+      try {
+        let status = await refreshProgrammeNotes(programmeId);
+        if (refreshRun.current !== run) return;
+        setRefreshing({ completed: status.completed, total: status.total });
+        while (status.state === 'RUNNING') {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          if (refreshRun.current !== run) return;
+          status = await noteRefreshStatus(programmeId);
+          if (refreshRun.current !== run) return;
+          setRefreshing({ completed: status.completed, total: status.total });
+        }
+        setRefreshing(null);
+        setError(status.providerError ? status.providerError : null);
+        void qc.invalidateQueries({ queryKey: ['ai-drafts', programmeId] });
+      } catch (err) {
+        if (refreshRun.current !== run) return;
+        setRefreshing(null);
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+  };
 
   const saveMut = useMutation({
     mutationFn: async (draft: NoteDraft) => updateDraft(draft.draftId, (text[draft.draftId] ?? draft.body).trim()),
@@ -77,10 +101,14 @@ export function NoteDraftReview({ programmeId }: { programmeId: string }) {
           type="button"
           className="btn"
           data-testid="refresh-notes"
-          disabled={refreshMut.isPending}
-          onClick={() => refreshMut.mutate()}
+          disabled={refreshing !== null}
+          onClick={onRefresh}
         >
-          {refreshMut.isPending ? 'Refreshing notes…' : 'Refresh notes'}
+          {refreshing
+            ? refreshing.total > 0
+              ? `Refreshing… ${refreshing.completed}/${refreshing.total}`
+              : 'Refreshing…'
+            : 'Refresh notes'}
         </button>
       </div>
       <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 0 }}>

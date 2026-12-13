@@ -824,6 +824,7 @@ class SubmissionIntakeService:
             group_label=rec.group_label or "",
             match_status=match_status,
             match_candidates=candidates,
+            ignored_for_notes=bool(rec.ignored_for_notes),
         )
 
     # ─────────────────────────── Core Single Pipeline ───────────────────────────
@@ -2233,6 +2234,22 @@ class SubmissionIntakeService:
                 )
                 rec.graph_json = graph.model_dump_json()
 
+            rec.updated_at = _utcnow()
+            db.commit()
+            db.refresh(rec)
+            out = self._record_to_out(rec)
+        return self._apply_group_sizes([out])[0]
+
+    def set_ignored_for_notes(self, draft_id: str, ignored: bool) -> SubmissionDraftOut:
+        """Leave a stored file out of underwriting notes, or include it again.
+
+        The file stays on the programme. Only the note context changes.
+        """
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if rec is None:
+                raise KeyError(draft_id)
+            rec.ignored_for_notes = bool(ignored)
             rec.updated_at = _utcnow()
             db.commit()
             db.refresh(rec)

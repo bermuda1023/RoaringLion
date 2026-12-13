@@ -256,7 +256,7 @@ def test_drop_in_returns_before_note_refresh_and_health_stays_up(monkeypatch: py
 
 
 def test_file_reread_and_note_compose_close_the_session_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Parsing and the provider call used to run inside an open SQLite session."""
+    """A note refresh uses the stored excerpt. The provider call does not hold a session."""
     _forbid_location_reads(monkeypatch)
     _forbid_live_ai(monkeypatch)
     depth = {"n": 0}
@@ -380,7 +380,7 @@ def test_file_reread_and_note_compose_close_the_session_first(monkeypatch: pytes
     try:
         kraken_ask.refresh_notes_for_new_file(programme_id, source_hash, ContractStore())
 
-        assert saw["parse"] >= 1
+        assert saw["parse"] == 0
         assert saw["compose"] >= 1
         assert depth["n"] == 0
         listed = client.get("/api/ai/drafts", params={"programmeId": programme_id, "status": "PENDING_REVIEW"})

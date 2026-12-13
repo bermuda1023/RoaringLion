@@ -164,6 +164,10 @@ def init_engine(db_url: str | None = None):
             draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN match_status VARCHAR(20) DEFAULT ''")
         if "match_candidates_json" not in draft_cols:
             draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN match_candidates_json TEXT DEFAULT '[]'")
+        if "ignored_for_notes" not in draft_cols:
+            draft_alters.append(
+                "ALTER TABLE submission_drafts ADD COLUMN ignored_for_notes BOOLEAN NOT NULL DEFAULT 0"
+            )
         if draft_alters:
             with _engine.begin() as conn:
                 for stmt in draft_alters:

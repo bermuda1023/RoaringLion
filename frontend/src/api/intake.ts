@@ -88,6 +88,8 @@ export interface SubmissionDraftOut {
   matchCandidates?: MatchCandidate[];
   /** True only on an ingest, scan, or email response that returned a draft already in the queue. */
   reusedExisting?: boolean;
+  /** Left out of underwriting notes when true. */
+  ignoredForNotes?: boolean;
 }
 
 export interface SubmissionConfirmRequest {
@@ -325,6 +327,9 @@ export const intakeApi = {
 
   rereadDraft: (draftId: string) =>
     postJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/reread`, {}),
+
+  setFileIgnored: (draftId: string, ignored: boolean) =>
+    postJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/ignore`, { ignored }),
 
   setWatchedFolder: (programmeId: string, watchedFolder: string | null) =>
     putJson<ContractFull>(`/api/intake/programmes/${programmeId}/watched-folder`, { watchedFolder }),

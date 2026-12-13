@@ -222,8 +222,7 @@ def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
     _forbid_location_reads(monkeypatch)
     monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
     raw = _screenshot_pdf(_DRAWN)
-    jpeg = _embedded_jpeg(raw)
-    calls = _mock_provider(monkeypatch, jpeg)
+    calls = _mock_provider(monkeypatch, b"")
 
     programme_id = f"prog-vision-{uuid.uuid4().hex[:8]}"
     draft_id = f"sub-vision-{uuid.uuid4().hex[:8]}"
@@ -252,7 +251,7 @@ def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
                 source_file_type="PDF",
                 source_ref="partial_submission.pdf",
                 source_hash=source_hash,
-                extracted_json=json.dumps({"rawExcerpt": "", "cedentName": ""}),
+                extracted_json=json.dumps({"rawExcerpt": _READING, "cedentName": "Northwind Assurance"}),
                 graph_json=json.dumps(
                     {"graphId": f"g-{draft_id}", "name": "partial_submission.pdf", "nodes": [], "edges": []}
                 ),
@@ -290,8 +289,7 @@ def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
             for call in calls
             if isinstance(call["body"].get("messages", [{}, {}])[-1].get("content"), list)
         ]
-        assert len(picture_calls) == 1
-        _assert_page_image_was_sent(picture_calls[0], jpeg)
+        assert picture_calls == []
     finally:
         _clear_settings()
 

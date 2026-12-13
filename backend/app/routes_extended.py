@@ -79,6 +79,7 @@ from app.services.kraken_ask import (
     list_drafts,
     list_generations,
     log_draft_error,
+    note_refresh_status,
     refresh_notes_now,
     run_renewal_generation,
     schedule_renewal_generations,
@@ -2229,11 +2230,16 @@ def create_extended_router(
 
     @router.post("/api/ai/notes/refresh", response_model=NoteRefreshResponse)
     def post_refresh_notes(req: NoteRefreshRequest) -> NoteRefreshResponse:
-        """Re-run enabled underwriting notes from the programme's files."""
+        """Start a note refresh and return before the model calls finish."""
         try:
             return refresh_notes_now(req.programme_id, contract_store)
         except KrakenAskError as exc:
             _raise_kraken(exc)
+
+    @router.get("/api/ai/notes/refresh", response_model=NoteRefreshResponse)
+    def get_refresh_notes(programme_id: str = Query(alias="programmeId")) -> NoteRefreshResponse:
+        """Progress for a refresh started on this programme. Idle when none has run."""
+        return note_refresh_status(programme_id)
 
     @router.post("/api/ai/ask", response_model=AskKrakenResponse)
     def post_ask_kraken(req: AskKrakenRequest) -> AskKrakenResponse:

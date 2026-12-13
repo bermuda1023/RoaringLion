@@ -93,12 +93,9 @@ describe('Note draft review', () => {
     expect(screen.getByTestId('note-provider-KEY_TERMS').textContent).toContain('grok-4');
   });
 
-  it('refreshes notes from the programme files and shows a provider error', async () => {
+  it('refreshes notes from the programme files and shows progress then a provider error', async () => {
     let rows = [draft({ draftId: 'draft-a', section: 'EXECUTIVE_SUMMARY', body: 'Old summary' })];
-    let release: (value: Response) => void = () => {};
-    const pending = new Promise<Response>((resolve) => {
-      release = resolve;
-    });
+    let polls = 0;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
@@ -106,8 +103,36 @@ describe('Note draft review', () => {
       if (method === 'POST' && url.includes('/api/ai/notes/refresh')) {
         const body = JSON.parse(String(init?.body)) as { programmeId: string };
         expect(body.programmeId).toBe('p1');
+        return json({
+          programmeId: 'p1',
+          draftIds: [],
+          providerError: '',
+          state: 'RUNNING',
+          completed: 0,
+          total: 2,
+        });
+      }
+      if (url.includes('/api/ai/notes/refresh')) {
+        polls += 1;
+        if (polls === 1) {
+          return json({
+            programmeId: 'p1',
+            draftIds: [],
+            providerError: '',
+            state: 'RUNNING',
+            completed: 1,
+            total: 2,
+          });
+        }
         rows = [draft({ draftId: 'draft-b', section: 'EXECUTIVE_SUMMARY', body: 'Fresh summary' })];
-        return pending;
+        return json({
+          programmeId: 'p1',
+          draftIds: ['draft-b'],
+          providerError: 'HTTP 400: model overloaded',
+          state: 'DONE',
+          completed: 2,
+          total: 2,
+        });
       }
       if (url.includes('/api/ai/drafts')) return json(rows);
       return json({});
@@ -116,11 +141,41 @@ describe('Note draft review', () => {
     renderReview();
     expect(await screen.findByDisplayValue('Old summary')).toBeTruthy();
     fireEvent.click(screen.getByTestId('refresh-notes'));
-    await waitFor(() => expect(screen.getByTestId('refresh-notes').textContent).toBe('Refreshing notes…'));
+    await waitFor(() => expect(screen.getByTestId('refresh-notes').textContent).toBe('Refreshing… 0/2'));
     expect((screen.getByTestId('refresh-notes') as HTMLButtonElement).disabled).toBe(true);
-    release(json({ programmeId: 'p1', draftIds: ['draft-b'], providerError: 'HTTP 400: model overloaded' }));
+    await waitFor(() => expect(screen.getByTestId('refresh-notes').textContent).toBe('Refreshing… 1/2'));
     await waitFor(() => expect(screen.getByDisplayValue('Fresh summary')).toBeTruthy());
     expect(screen.getByText('HTTP 400: model overloaded')).toBeTruthy();
     expect(screen.getByTestId('refresh-notes').textContent).toBe('Refresh notes');
+    expect((screen.getByTestId('refresh-notes') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('stops the spinner when the refresh status cannot be read', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.includes('/api/ai/notes/refresh')) {
+        return json({
+          programmeId: 'p1',
+          draftIds: [],
+          providerError: '',
+          state: 'RUNNING',
+          completed: 0,
+          total: 1,
+        });
+      }
+      if (url.includes('/api/ai/notes/refresh')) {
+        return new Response('unavailable', { status: 500 });
+      }
+      if (url.includes('/api/ai/drafts')) return json([]);
+      return json({});
+    });
+
+    renderReview();
+    await screen.findByText('No section draft is waiting.');
+    fireEvent.click(screen.getByTestId('refresh-notes'));
+    await waitFor(() => expect(screen.getByText('HTTP 500: unavailable')).toBeTruthy());
+    expect(screen.getByTestId('refresh-notes').textContent).toBe('Refresh notes');
+    expect((screen.getByTestId('refresh-notes') as HTMLButtonElement).disabled).toBe(false);
   });
 });

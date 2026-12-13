@@ -5,13 +5,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { intakeApi, type SubmissionDraftOut } from '../api/intake';
 import { ProgrammeIntakePanel } from './ProgrammeIntakePanel';
 
-function fileDraft(overrides: { draftId?: string; sourceFilename?: string; warnings?: string[] } = {}): SubmissionDraftOut {
+function fileDraft(
+  overrides: { draftId?: string; sourceFilename?: string; warnings?: string[]; ignoredForNotes?: boolean } = {},
+): SubmissionDraftOut {
   return {
     draftId: overrides.draftId ?? 'file-1',
     status: 'CONFIRMED',
     sourceFilename: overrides.sourceFilename ?? 'tower.pdf',
     confirmedProgrammeId: 'prog-1',
     targetProgrammeId: 'prog-1',
+    ignoredForNotes: overrides.ignoredForNotes ?? false,
     extracted: {
       warnings: overrides.warnings ?? ['Pages 1-2 were not read because the AI call failed: timed out after 120s.'],
     },
@@ -62,5 +65,19 @@ describe('Programme files', () => {
     await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
     expect(upload.mock.calls[0][1]).toBe('prog-1');
     expect(upload.mock.calls[0][2]).toBe(true);
+    expect(screen.getByTestId('programme-file-ignore-file-1').textContent).toBe('Ignore');
+  });
+
+  it('ignores a file for notes and shows a file that is already ignored', async () => {
+    vi.spyOn(intakeApi, 'listDrafts').mockResolvedValue([fileDraft({ ignoredForNotes: true })]);
+    const toggle = vi.spyOn(intakeApi, 'setFileIgnored').mockResolvedValue(fileDraft({ ignoredForNotes: false }));
+
+    renderPanel();
+
+    const button = await screen.findByTestId('programme-file-ignore-file-1');
+    expect(button.textContent).toBe('Ignored');
+    expect(screen.getByTestId('programme-file-status-file-1').textContent).toContain('Ignored for notes');
+    fireEvent.click(button);
+    await waitFor(() => expect(toggle).toHaveBeenCalledWith('file-1', false));
   });
 });

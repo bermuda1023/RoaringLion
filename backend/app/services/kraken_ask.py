@@ -13,8 +13,10 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import uuid
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -190,6 +192,10 @@ class NoteRefreshResponse(CamelModel):
     programme_id: str
     draft_ids: list[str] = Field(default_factory=list)
     provider_error: str = ""
+    # RUNNING while a refresh is still writing sections. DONE when it has stopped.
+    state: str = "DONE"
+    completed: int = 0
+    total: int = 0
 
 
 class AskKrakenResponse(CamelModel):
@@ -1224,6 +1230,11 @@ def _web_for_section(section: str, instruction: str, cedent: str, name: str) -> 
     return list(fetch_public_web(f"{cedent} {name}".strip()))
 
 
+# Stored text only. A note refresh must not re-open the file or send the whole document.
+_NOTE_FILE_CHARS = 1600
+_NOTE_TOTAL_CHARS = 8000
+
+
 def _excerpt_from_extracted(raw: str) -> str:
     try:
         data = json.loads(raw or "{}")
@@ -1232,62 +1243,16 @@ def _excerpt_from_extracted(raw: str) -> str:
     if not isinstance(data, dict):
         return ""
     text = str(data.get("rawExcerpt") or data.get("raw_excerpt") or "").strip()
-    return text[:2000]
+    return text[:_NOTE_FILE_CHARS]
 
 
 @dataclass
 class _StoredDraft:
-    """Plain copy of one submission row. Parsing must not keep the session that loaded it."""
+    """Plain copy of one submission row. The session is closed before the excerpt is used."""
 
-    draft_id: str
     filename: str
-    file_type: str
     source_hash: str
     extracted_json: str
-
-
-def _reread_empty_draft(item: _StoredDraft) -> str:
-    """Re-read a stored file when its visible fields are still empty. Keeps reviewer edits.
-
-    Does not read location rows. A missing file leaves the stored excerpt as it is.
-    The database session is closed before parse and opened again only to store a change.
-    """
-    from app.models.intake import IntakeExtractedData
-    from app.services.intake import find_raw_submission_file
-    from app.services.intake_parsers import extraction_needs_reread, parse_submission_bytes, preserve_edited_fields
-
-    try:
-        saved = IntakeExtractedData(**json.loads(item.extracted_json or "{}"))
-    except (json.JSONDecodeError, ValueError):
-        return ""
-    if not extraction_needs_reread(saved, item.file_type):
-        return (saved.raw_excerpt or "").strip()[:2000]
-    path = find_raw_submission_file(item.draft_id, item.filename)
-    if path is None:
-        return (saved.raw_excerpt or "").strip()[:2000]
-    try:
-        parsed = parse_submission_bytes(path.read_bytes(), filename=item.filename or path.name)
-    except Exception as exc:
-        logger.warning("Could not re-read stored submission %s: %s", item.draft_id, type(exc).__name__)
-        return (saved.raw_excerpt or "").strip()[:2000]
-    merged = preserve_edited_fields(saved, parsed.extracted)
-    if merged.model_dump() != saved.model_dump():
-        with get_session() as db:
-            row = db.get(SubmissionDraftRecord, item.draft_id)
-            if row is not None:
-                try:
-                    current = IntakeExtractedData(**json.loads(row.extracted_json or "{}"))
-                except (json.JSONDecodeError, ValueError):
-                    current = saved
-                merged = preserve_edited_fields(current, parsed.extracted)
-                if merged.model_dump() != current.model_dump():
-                    row.extracted_json = merged.model_dump_json()
-                    row.overall_confidence = parsed.overall_confidence
-                    try:
-                        db.commit()
-                    except Exception:
-                        db.rollback()
-    return (merged.raw_excerpt or "").strip()[:2000]
 
 
 def _note_was_edited(row: AiNoteDraftRecord) -> bool:
@@ -1404,11 +1369,11 @@ def _rewrite_unedited_empty_notes(
 
 
 def _submission_files(programme_id: str) -> list[dict[str, str]]:
-    """Submission text for this programme.
+    """Stored submission text for this programme.
 
-    Uses the stored excerpt. When the visible fields are still empty, re-reads
-    the stored PDF, spreadsheet, or text and fills those fields. Reviewer edits
-    stay. Does not read location rows. The read session is closed before a re-read.
+    Uses the excerpt already saved on the file. It does not open the file, parse
+    a PDF, or read location rows. A file marked ignored is left out. The session
+    is closed before this list is handed to a model call.
     """
     with get_session() as db:
         rows = (
@@ -1424,27 +1389,36 @@ def _submission_files(programme_id: str) -> list[dict[str, str]]:
         )
         stored = [
             _StoredDraft(
-                draft_id=row.draft_id,
                 filename=row.source_filename or "submission",
-                file_type=(row.source_file_type or "").upper(),
                 source_hash=row.source_hash or "",
                 extracted_json=row.extracted_json or "{}",
             )
             for row in rows
+            if not row.ignored_for_notes
         ]
-    files: list[dict[str, str]] = []
-    for item in stored:
-        excerpt = _excerpt_from_extracted(item.extracted_json)
-        if item.file_type in {"PDF", "EXCEL", "TEXT"}:
-            excerpt = _reread_empty_draft(item) or excerpt
-        files.append(
-            {
-                "filename": item.filename,
-                "sourceHash": item.source_hash,
-                "excerpt": excerpt,
-            }
-        )
-    return files
+    files = [
+        {
+            "filename": item.filename,
+            "sourceHash": item.source_hash,
+            "excerpt": _excerpt_from_extracted(item.extracted_json),
+        }
+        for item in stored
+    ]
+    return _bound_note_files(files)
+
+
+def _bound_note_files(files: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Keep each excerpt, and the whole note context, inside a fixed character budget."""
+    kept: list[dict[str, str]] = []
+    used = 0
+    for item in files:
+        if used >= _NOTE_TOTAL_CHARS:
+            break
+        excerpt = (item.get("excerpt") or "")[:_NOTE_FILE_CHARS]
+        excerpt = excerpt[: max(0, _NOTE_TOTAL_CHARS - used)]
+        used += len(excerpt)
+        kept.append({**item, "excerpt": excerpt})
+    return kept
 
 
 def _file_fallback_body(
@@ -1618,31 +1592,76 @@ def _insert_file_draft(
         return draft_id
 
 
-def _refresh_enabled_notes(programme_id: str, store: ContractStore, *, force: bool) -> tuple[list[str], str]:
-    """Refresh ON_NEW_FILES sections from every attached file.
+@dataclass
+class _SectionJob:
+    section: str
+    instruction: str
+    prefix: str
+    web: list[WebExcerpt] = field(default_factory=list)
 
-    Automatic runs skip a section whose pending draft already matches the current
-    readings. An explicit refresh does not. A reviewer-edited draft is kept either way.
-    Location rows are not read.
-    """
-    settings = get_ai_settings()
-    programme = store.get_contract(programme_id)
-    cedent = programme.cedent_name if programme is not None else ""
-    name = programme.programme_name if programme is not None else ""
-    files = _submission_files(programme_id)
-    fingerprint = _files_fingerprint(files)
-    errors: list[str] = []
-    if not force:
-        _rewrite_unedited_empty_notes(
-            programme_id,
-            files,
-            settings,
-            cedent=cedent,
-            name=name,
-            fingerprint=fingerprint,
-            errors=errors,
-        )
-    created: list[str] = []
+
+class _RefreshJob:
+    """Progress for one manual refresh. The request returns this before the model calls finish."""
+
+    def __init__(self, programme_id: str, total: int) -> None:
+        self.programme_id = programme_id
+        self._lock = threading.Lock()
+        self._state = "RUNNING"
+        self._completed = 0
+        self._total = total
+        self._draft_ids: list[str] = []
+        self._provider_error = ""
+
+    def set_total(self, total: int) -> None:
+        with self._lock:
+            self._total = total
+
+    def advance(self) -> None:
+        with self._lock:
+            self._completed = min(self._total, self._completed + 1) if self._total else self._completed + 1
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._state == "RUNNING"
+
+    def finish(self, draft_ids: list[str], error: str) -> None:
+        with self._lock:
+            self._draft_ids = list(draft_ids)
+            self._provider_error = error
+            self._completed = self._total
+            self._state = "DONE"
+
+    def fail(self, error: str) -> None:
+        with self._lock:
+            self._provider_error = error
+            self._completed = self._total
+            self._state = "DONE"
+
+    def snapshot(self) -> NoteRefreshResponse:
+        with self._lock:
+            return NoteRefreshResponse(
+                programme_id=self.programme_id,
+                draft_ids=list(self._draft_ids),
+                provider_error=self._provider_error,
+                state=self._state,
+                completed=self._completed,
+                total=self._total,
+            )
+
+
+_refresh_jobs: dict[str, _RefreshJob] = {}
+_refresh_jobs_guard = threading.Lock()
+
+
+def _sections_to_refresh(
+    programme_id: str,
+    settings: Any,
+    fingerprint: str,
+    *,
+    force: bool,
+) -> list[_SectionJob]:
+    """Enabled sections that still need a draft. The session closes before any model call."""
+    jobs: list[_SectionJob] = []
     for section in SECTION_KEYS:
         if settings.section_modes.get(section) != "ON_NEW_FILES":
             continue
@@ -1665,28 +1684,253 @@ def _refresh_enabled_notes(programme_id: str, store: ContractStore, *, force: bo
                 existing = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.idempotency_key == prefix).first()
                 if existing is not None:
                     continue
-        instruction = settings.section_instructions.get(section, "")
-        web = _web_for_section(section, instruction, cedent, name)
-        headline, body, provider, model, sourced_fallback, reason = _compose_from_files(
-            section=section,
-            instruction=instruction,
-            files=files,
-            web=web,
+        jobs.append(
+            _SectionJob(
+                section=section,
+                instruction=settings.section_instructions.get(section, ""),
+                prefix=prefix,
+            )
         )
+    return jobs
+
+
+def _manual_section_count(programme_id: str) -> int:
+    """How many enabled sections a click will draft. Edited pending drafts are not counted.
+
+    This reads settings and note rows only. It does not load files or call a model.
+    """
+    settings = get_ai_settings()
+    with get_session() as db:
+        pending = (
+            db.query(AiNoteDraftRecord)
+            .filter(
+                AiNoteDraftRecord.programme_id == programme_id,
+                AiNoteDraftRecord.status == "PENDING_REVIEW",
+            )
+            .all()
+        )
+        edited = {row.section for row in pending if _note_was_edited(row)}
+    return sum(
+        1
+        for section in SECTION_KEYS
+        if settings.section_modes.get(section) == "ON_NEW_FILES" and section not in edited
+    )
+
+
+def _local_file_result(
+    section: str,
+    instruction: str,
+    files: list[dict[str, str]],
+    web: list[WebExcerpt],
+    reason: str,
+) -> tuple[str, str, str, str, bool, str]:
+    return (
+        _default_headline(section),
+        _file_fallback_body(instruction=instruction, files=files, web=web),
+        "DATA_SYNTHESIS",
+        "actuarial-deterministic-v1",
+        True,
+        reason,
+    )
+
+
+def _try_combined_sections(
+    jobs: list[_SectionJob],
+    files: list[dict[str, str]],
+) -> tuple[dict[str, tuple[str, str, str, str, bool, str]] | None, str, bool]:
+    """One model call for every section. Returns (by section, reason, failed_call).
+
+    A missing or unusable reply is not a failed call: the caller drafts each section
+    on its own. A provider error or timeout is a failed call and is not repeated.
+    """
+    payload: dict[str, Any] = {
+        "submissionFiles": files,
+        "sections": [
+            {
+                "section": job.section,
+                "instruction": job.instruction,
+                **(
+                    {
+                        "webExcerpts": [
+                            {"title": item.title, "url": item.url, "excerpt": item.excerpt} for item in job.web
+                        ]
+                    }
+                    if job.web
+                    else {}
+                ),
+            }
+            for job in jobs
+        ],
+    }
+    system_prompt = (
+        "You are writing every enabled section of a reinsurance programme note in one reply. "
+        "Follow each section instruction. "
+        "Use only the submission file excerpts and, when a section includes web excerpts, those web excerpts. "
+        "Do not invent a figure, a date, or a name that is not in those excerpts. "
+        "When a sentence uses a submission excerpt, start it with 'From the submission:'. "
+        "When a sentence uses a web excerpt, start it with 'From the web:'. "
+        "Return JSON with key sections, a list of objects with keys section, headline, and answer."
+    )
+    parsed: dict[str, Any] | None = None
+    provider = "DATA_SYNTHESIS"
+    model = "actuarial-deterministic-v1"
+    reason = ""
+    try:
+        parsed, provider, model = complete_json_agnostic(
+            system_prompt=system_prompt, user_payload=payload, timeout_s=22.0
+        )
+        reason = consume_provider_error()
+    except Exception:
+        parsed = None
+        reason = consume_provider_error() or "The note refresh stopped."
+    found: dict[str, tuple[str, str, str, str, bool, str]] = {}
+    raw_sections = parsed.get("sections") if isinstance(parsed, dict) else None
+    if isinstance(raw_sections, list):
+        for item in raw_sections:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("section") or "").strip()
+            answer = str(item.get("answer") or "").strip()
+            headline = str(item.get("headline") or "").strip()
+            if key and answer and provider != "DATA_SYNTHESIS":
+                found[key] = (headline or _default_headline(key), answer, provider, model, False, reason)
+    if found and all(job.section in found for job in jobs):
+        return found, reason, False
+    if reason or provider == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
+        return None, reason, True
+    return None, reason, False
+
+
+def _draft_section_results(
+    jobs: list[_SectionJob],
+    files: list[dict[str, str]],
+    *,
+    force: bool,
+    progress: _RefreshJob | None,
+) -> tuple[list[tuple[str, str, str, str, bool, str]], list[str]]:
+    """Draft every section. One combined call when a click asks for more than one.
+
+    A combined reply that is not a full section list falls back to parallel calls,
+    three at a time. A provider error is not repeated once per section.
+    """
+    errors: list[str] = []
+    if force and len(jobs) > 1:
+        combined, reason, failed_call = _try_combined_sections(jobs, files)
         if reason and reason not in errors:
             errors.append(reason)
+        if combined is not None:
+            if progress is not None:
+                for _job in jobs:
+                    progress.advance()
+            return [combined[job.section] for job in jobs], errors
+        if failed_call:
+            if progress is not None:
+                for _job in jobs:
+                    progress.advance()
+            return [
+                _local_file_result(job.section, job.instruction, files, job.web, reason) for job in jobs
+            ], errors
+
+    if len(jobs) == 1:
+        job = jobs[0]
+        result = _compose_from_files(section=job.section, instruction=job.instruction, files=files, web=job.web)
+        if progress is not None:
+            progress.advance()
+        reason = result[5]
+        if reason and reason not in errors:
+            errors.append(reason)
+        return [result], errors
+
+    results: list[tuple[str, str, str, str, bool, str] | None] = [None] * len(jobs)
+    workers = min(3, len(jobs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(
+                _compose_from_files,
+                section=job.section,
+                instruction=job.instruction,
+                files=files,
+                web=job.web,
+            ): index
+            for index, job in enumerate(jobs)
+        }
+        for fut in as_completed(futures):
+            index = futures[fut]
+            job = jobs[index]
+            try:
+                results[index] = fut.result()
+            except Exception:
+                results[index] = _local_file_result(
+                    job.section, job.instruction, files, job.web, "The note refresh stopped."
+                )
+            if progress is not None:
+                progress.advance()
+    finished: list[tuple[str, str, str, str, bool, str]] = []
+    for result in results:
+        assert result is not None
+        finished.append(result)
+        reason = result[5]
+        if reason and reason not in errors:
+            errors.append(reason)
+    return finished, errors
+
+
+def _refresh_enabled_notes(
+    programme_id: str,
+    store: ContractStore,
+    *,
+    force: bool,
+    progress: _RefreshJob | None = None,
+) -> tuple[list[str], str]:
+    """Refresh ON_NEW_FILES sections from stored file text.
+
+    Automatic runs skip a section whose pending draft already matches the current
+    readings. An explicit refresh does not. A reviewer-edited draft is kept either way.
+    Location rows are not read, and stored files are not parsed again.
+    """
+    settings = get_ai_settings()
+    programme = store.get_contract(programme_id)
+    cedent = programme.cedent_name if programme is not None else ""
+    name = programme.programme_name if programme is not None else ""
+    files = _submission_files(programme_id)
+    fingerprint = _files_fingerprint(files)
+    errors: list[str] = []
+    if not force:
+        _rewrite_unedited_empty_notes(
+            programme_id,
+            files,
+            settings,
+            cedent=cedent,
+            name=name,
+            fingerprint=fingerprint,
+            errors=errors,
+        )
+    jobs = _sections_to_refresh(programme_id, settings, fingerprint, force=force)
+    if progress is not None:
+        progress.set_total(len(jobs))
+    if not jobs:
+        return [], "; ".join(errors)
+    for job in jobs:
+        job.web = _web_for_section(job.section, job.instruction, cedent, name)
+    results, draft_errors = _draft_section_results(jobs, files, force=force, progress=progress)
+    for reason in draft_errors:
+        if reason and reason not in errors:
+            errors.append(reason)
+    created: list[str] = []
+    for job, result in zip(jobs, results):
+        headline, body, provider, model, sourced_fallback, _reason = result
         token = fingerprint if not force else f"{fingerprint}:manual:{uuid.uuid4().hex[:8]}"
         draft_id = _insert_file_draft(
             programme_id=programme_id,
-            section=section,
+            section=job.section,
             source_hash=token,
             headline=headline,
             body=body,
             provider=provider,
             model=model,
             sourced_fallback=sourced_fallback,
-            instruction=instruction,
-            sources=_sources_for_files(files, web),
+            instruction=job.instruction,
+            sources=_sources_for_files(files, job.web),
             allow_repeat=force,
         )
         if draft_id:
@@ -1709,19 +1953,58 @@ def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: Contr
     return created
 
 
+def _run_manual_refresh(programme_id: str, store: ContractStore, job: _RefreshJob) -> None:
+    """Draft sections off the request. Each finished section updates the job the UI polls."""
+    try:
+        created, error = _refresh_enabled_notes(programme_id, store, force=True, progress=job)
+        job.finish(created, error)
+    except Exception as exc:
+        logger.warning("Note refresh stopped: %s", type(exc).__name__)
+        job.fail("The note refresh stopped.")
+
+
+def note_refresh_status(programme_id: str) -> NoteRefreshResponse:
+    """Latest refresh for this programme. Idle when a click has not started one."""
+    with _refresh_jobs_guard:
+        job = _refresh_jobs.get(programme_id)
+    if job is None:
+        return NoteRefreshResponse(programme_id=programme_id, state="IDLE")
+    return job.snapshot()
+
+
 def refresh_notes_now(programme_id: str, store: ContractStore) -> NoteRefreshResponse:
-    """Re-run enabled sections from the programme's files.
+    """Start a refresh and return while it is still running.
 
     An explicit click ignores the same-content skip. A reviewer-edited pending
-    draft is not replaced. A provider failure is returned as sanitized text.
+    draft is not replaced. The model calls run on a background thread, so this
+    does not hold the request open and does not take the upload slot. A second
+    click while the first is still running returns that same progress.
     """
     programme = _require_programme(store, programme_id)
-    created, error = _refresh_enabled_notes(programme.programme_id, store, force=True)
-    return NoteRefreshResponse(
-        programme_id=programme.programme_id,
-        draft_ids=created,
-        provider_error=error,
-    )
+    pid = programme.programme_id
+    with _refresh_jobs_guard:
+        current = _refresh_jobs.get(pid)
+        if current is not None and current.is_running():
+            return current.snapshot()
+    total = _manual_section_count(pid)
+    job = _RefreshJob(pid, total)
+    if total == 0:
+        job.finish([], "")
+        with _refresh_jobs_guard:
+            _refresh_jobs[pid] = job
+        return job.snapshot()
+    with _refresh_jobs_guard:
+        current = _refresh_jobs.get(pid)
+        if current is not None and current.is_running():
+            return current.snapshot()
+        _refresh_jobs[pid] = job
+    threading.Thread(
+        target=_run_manual_refresh,
+        args=(pid, store, job),
+        daemon=True,
+        name="note-refresh",
+    ).start()
+    return job.snapshot()
 
 
 def schedule_renewal_generations(programme_id: str, store: ContractStore) -> list[str]:

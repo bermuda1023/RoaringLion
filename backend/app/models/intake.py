@@ -134,6 +134,11 @@ class SubmissionDraftOut(CamelModel):
     match_status: IntakeMatchStatus | None = None
     match_candidates: list[ProgrammeMatchCandidate] = []
     reused_existing: bool = False
+    ignored_for_notes: bool = False
+
+
+class FileNotesIgnoreRequest(CamelModel):
+    ignored: bool
 
 
 class SubmissionDraftUpdate(CamelModel):

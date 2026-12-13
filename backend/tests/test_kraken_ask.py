@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import threading
+import time
 import uuid
 
 import pytest
@@ -517,11 +519,12 @@ def _expected_state_tiv(programme: ContractFull, state: str) -> float:
     return total
 
 
-def _add_submission(programme_id: str, *, filename: str, excerpt: str, source_hash: str) -> None:
+def _add_submission(programme_id: str, *, filename: str, excerpt: str, source_hash: str) -> str:
+    draft_id = f"sub-{uuid.uuid4().hex[:10]}"
     with get_session() as db:
         db.add(
             SubmissionDraftRecord(
-                draft_id=f"sub-{uuid.uuid4().hex[:10]}",
+                draft_id=draft_id,
                 door="DROP_IN",
                 status="PENDING_REVIEW",
                 target_programme_id=programme_id,
@@ -536,6 +539,22 @@ def _add_submission(programme_id: str, *, filename: str, excerpt: str, source_ha
             )
         )
         db.commit()
+    return draft_id
+
+
+def _await_note_refresh(programme_id: str) -> dict:
+    """POST starts the refresh. Poll until it has stopped so a slow model cannot hold the test."""
+    started = client.post("/api/ai/notes/refresh", json={"programmeId": programme_id})
+    assert started.status_code == 200, started.text
+    body = started.json()
+    deadline = time.time() + 10
+    while body.get("state") == "RUNNING" and time.time() < deadline:
+        time.sleep(0.02)
+        polled = client.get("/api/ai/notes/refresh", params={"programmeId": programme_id})
+        assert polled.status_code == 200, polled.text
+        body = polled.json()
+    assert body.get("state") == "DONE", body
+    return body
 
 
 def _forbid_location_reads(monkeypatch) -> None:
@@ -973,9 +992,7 @@ def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error
     assert len(created) == 1
     calls_after = len(calls)
 
-    refreshed = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
-    assert refreshed.status_code == 200, refreshed.text
-    body = refreshed.json()
+    body = _await_note_refresh(pid)
     assert body["programmeId"] == pid
     assert body["providerError"] == ""
     assert len(body["draftIds"]) == 1
@@ -989,9 +1006,8 @@ def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error
     patched = client.patch(f"/api/ai/drafts/{fresh['draftId']}", json={"body": edited})
     assert patched.status_code == 200, patched.text
     calls_before_edit = len(calls)
-    held = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
-    assert held.status_code == 200, held.text
-    assert held.json()["draftIds"] == []
+    held = _await_note_refresh(pid)
+    assert held["draftIds"] == []
     assert len(calls) == calls_before_edit
     kept = client.get(f"/api/ai/drafts/{fresh['draftId']}").json()
     assert kept["status"] == "PENDING_REVIEW"
@@ -1016,9 +1032,217 @@ def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error
     monkeypatch.setattr("app.services.llm_router.httpx.post", lambda *args, **kwargs: Denied())
     # The edited draft blocks a replacement. Clear it so the failed call is the one that runs.
     client.post(f"/api/ai/drafts/{fresh['draftId']}/accept", json={"author": "Underwriter"})
-    failed = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
-    assert failed.status_code == 200, failed.text
-    assert failed.json()["providerError"] == "HTTP 400: model overloaded [redacted]"
-    assert secret not in failed.text
+    failed = _await_note_refresh(pid)
+    assert failed["providerError"] == "HTTP 400: model overloaded [redacted]"
+    assert secret not in json.dumps(failed)
     missing = client.post("/api/ai/notes/refresh", json={"programmeId": "missing-programme"})
     assert missing.status_code == 404
+
+
+def test_manual_refresh_returns_before_the_model_and_reports_progress(monkeypatch):
+    """The click returns while the model is still working, and the status shows sections finishing."""
+    _forbid_location_reads(monkeypatch)
+    release = threading.Event()
+    entered = threading.Event()
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        if isinstance(user_payload.get("sections"), list):
+            return {"headline": "nope", "answer": "not split"}, "GEMINI", "gemini-test"
+        if user_payload["section"] == "KEY_TERMS":
+            entered.set()
+            assert release.wait(5)
+        return {
+            "headline": user_payload["section"],
+            "answer": "From the submission: Limit USD 40m.",
+        }, "GEMINI", "gemini-test"
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("note refresh re-read a stored file")
+
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
+    monkeypatch.setattr("app.services.intake_parsers.parse_submission_bytes", boom)
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES", "KEY_TERMS": "ON_NEW_FILES"},
+        sectionInstructions={"EXECUTIVE_SUMMARY": "Quote the slip only.", "KEY_TERMS": "Quote the slip only."},
+    )
+    programme = _create("FastRefresh")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-fast")
+    began = time.perf_counter()
+    started = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
+    elapsed = time.perf_counter() - began
+    try:
+        assert started.status_code == 200, started.text
+        assert elapsed < 1.0
+        body = started.json()
+        assert body["state"] == "RUNNING"
+        assert body["completed"] == 0
+        assert body["total"] == 2
+        assert body["draftIds"] == []
+        again = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
+        assert again.status_code == 200, again.text
+        assert again.json()["state"] == "RUNNING"
+        assert entered.wait(5)
+        seen = 0
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            polled = client.get("/api/ai/notes/refresh", params={"programmeId": pid}).json()
+            seen = polled["completed"]
+            if seen >= 1 and polled["state"] == "RUNNING":
+                break
+            time.sleep(0.02)
+        assert seen >= 1
+    finally:
+        release.set()
+    done: dict = {}
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        done = client.get("/api/ai/notes/refresh", params={"programmeId": pid}).json()
+        if done.get("state") == "DONE":
+            break
+        time.sleep(0.02)
+    assert done["state"] == "DONE"
+    assert done["completed"] == 2
+    assert done["total"] == 2
+    assert len(done["draftIds"]) == 2
+    assert done["providerError"] == ""
+
+
+def test_manual_refresh_uses_one_call_and_falls_back_when_the_reply_is_not_split(monkeypatch):
+    _forbid_location_reads(monkeypatch)
+    calls: list[dict] = []
+
+    def combined(*, system_prompt, user_payload, timeout_s=22.0):
+        calls.append(user_payload)
+        return {
+            "sections": [
+                {
+                    "section": item["section"],
+                    "headline": item["section"],
+                    "answer": f"From the submission: {item['section']}",
+                }
+                for item in user_payload["sections"]
+            ]
+        }, "GEMINI", "gemini-test"
+
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", combined)
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES", "KEY_TERMS": "ON_NEW_FILES"},
+        sectionInstructions={"EXECUTIVE_SUMMARY": "Quote the slip only.", "KEY_TERMS": "Quote the slip only."},
+    )
+    programme = _create("OneCall")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-one")
+    done = _await_note_refresh(pid)
+    assert len(calls) == 1
+    assert isinstance(calls[0].get("sections"), list)
+    assert len(calls[0]["sections"]) == 2
+    assert "Limit USD 40m." in json.dumps(calls)
+    assert len(done["draftIds"]) == 2
+
+    def unsplit(*, system_prompt, user_payload, timeout_s=22.0):
+        calls.append(user_payload)
+        if isinstance(user_payload.get("sections"), list):
+            return {"headline": "nope", "answer": "not split"}, "GEMINI", "gemini-test"
+        return {
+            "headline": user_payload["section"],
+            "answer": f"From the submission: {user_payload['section']}",
+        }, "GEMINI", "gemini-test"
+
+    calls.clear()
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", unsplit)
+    other = _create("SplitFallback")
+    other_id = other["programmeId"]
+    _add_submission(other_id, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-split")
+    fallback = _await_note_refresh(other_id)
+    combined_calls = [item for item in calls if isinstance(item.get("sections"), list)]
+    single_calls = [item for item in calls if isinstance(item.get("section"), str)]
+    assert len(combined_calls) == 1
+    assert len(single_calls) == 2
+    assert len(fallback["draftIds"]) == 2
+    assert fallback["providerError"] == ""
+
+
+def test_ignored_files_stay_out_of_note_refresh_until_included(monkeypatch):
+    _forbid_location_reads(monkeypatch)
+    calls: list[dict] = []
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        calls.append(user_payload)
+        return {"headline": "Fresh", "answer": "From the submission: kept"}, "GEMINI", "gemini-test"
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("note refresh re-read a stored file")
+
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
+    monkeypatch.setattr("app.services.intake_parsers.parse_submission_bytes", boom)
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES"},
+        sectionInstructions={"EXECUTIVE_SUMMARY": "Quote the slip only."},
+    )
+    programme = _create("IgnoreFile")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-keep")
+    noise_id = _add_submission(
+        pid, filename="sov.xlsx", excerpt="IGNORE THIS SOV ROW", source_hash="hash-noise"
+    )
+    toggled = client.post(f"/api/intake/drafts/{noise_id}/ignore", json={"ignored": True})
+    assert toggled.status_code == 200, toggled.text
+    assert toggled.json()["ignoredForNotes"] is True
+    listed = client.get(f"/api/intake/drafts/{noise_id}")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["ignoredForNotes"] is True
+
+    created = refresh_notes_for_new_file(pid, "hash-keep", _STORE)
+    assert len(created) == 1
+    blob = json.dumps(calls)
+    assert "Limit USD 40m." in blob
+    assert "IGNORE THIS SOV ROW" not in blob
+
+    restored = client.post(f"/api/intake/drafts/{noise_id}/ignore", json={"ignored": False})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["ignoredForNotes"] is False
+    calls.clear()
+    again = refresh_notes_for_new_file(pid, "hash-keep", _STORE)
+    assert len(again) == 1
+    assert "IGNORE THIS SOV ROW" in json.dumps(calls)
+    missing = client.post("/api/intake/drafts/missing-file/ignore", json={"ignored": True})
+    assert missing.status_code == 404
+
+
+def test_ignored_for_notes_column_is_added_to_an_existing_table(tmp_path):
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.db.database import init_engine
+
+    url = f"sqlite:///{tmp_path / 'legacy.db'}"
+    raw = create_engine(url)
+    with raw.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE submission_drafts ("
+                "draft_id VARCHAR(80) PRIMARY KEY, "
+                "door VARCHAR(20), "
+                "status VARCHAR(30), "
+                "target_programme_id VARCHAR(80), "
+                "group_id VARCHAR(80), "
+                "source_hash VARCHAR(64))"
+            )
+        )
+    raw.dispose()
+
+    import app.db.database as db_mod
+
+    prev_engine, prev_session = db_mod._engine, db_mod._SessionLocal
+    try:
+        migrated = init_engine(url)
+        cols = {col["name"] for col in inspect(migrated).get_columns("submission_drafts")}
+        assert "ignored_for_notes" in cols
+        init_engine(url)
+        cols_again = {col["name"] for col in inspect(db_mod._engine).get_columns("submission_drafts")}
+        assert "ignored_for_notes" in cols_again
+    finally:
+        db_mod._engine, db_mod._SessionLocal = prev_engine, prev_session
