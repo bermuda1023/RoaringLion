@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { askKraken } from '../ai/deskApi';
 import { destinationForSource, type SourceDestination } from '../ai/sourceLinks';
 import type { AskResponse } from '../ai/types';
@@ -32,7 +32,6 @@ export function AskKrakenWidget({
   onOpenSource: (destination: SourceDestination, programmeId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const cardRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setOpen(false);
   }, [pageKey]);
@@ -64,34 +63,6 @@ export function AskKrakenWidget({
     }
   };
 
-  useLayoutEffect(() => {
-    if (!open) {
-      delete document.body.dataset.askOpen;
-      document.documentElement.style.removeProperty('--ask-card-h');
-      return;
-    }
-    document.body.dataset.askOpen = 'true';
-    const node = cardRef.current;
-    const write = () => {
-      if (!node) return;
-      document.documentElement.style.setProperty('--ask-card-h', `${node.offsetHeight}px`);
-    };
-    write();
-    if (!node || typeof ResizeObserver === 'undefined') {
-      return () => {
-        delete document.body.dataset.askOpen;
-        document.documentElement.style.removeProperty('--ask-card-h');
-      };
-    }
-    const observer = new ResizeObserver(write);
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-      delete document.body.dataset.askOpen;
-      document.documentElement.style.removeProperty('--ask-card-h');
-    };
-  }, [open, askResult, busy, error, question]);
-
   const dealLabel = programme
     ? [programme.cedentName, programme.programmeName].filter(Boolean).join(' — ')
     : '';
@@ -99,7 +70,7 @@ export function AskKrakenWidget({
   return (
     <div className="ask-widget" data-testid="ask-kraken">
       {open ? (
-        <div className="ask-popover" role="dialog" aria-label="Ask Kraken" data-testid="ask-popover" ref={cardRef}>
+        <div className="ask-popover" role="dialog" aria-label="Ask Kraken" data-testid="ask-popover">
           <div className="ask-head">
             <h2>Ask Kraken</h2>
             <button type="button" className="btn btn-ghost" onClick={() => setOpen(false)} aria-label="Close Ask Kraken">

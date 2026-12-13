@@ -37,6 +37,7 @@ describe('Ask Kraken widget', () => {
 
     fireEvent.click(launcher);
     expect(screen.getByRole('dialog', { name: 'Ask Kraken' })).toBeTruthy();
+    expect(document.body.dataset.askOpen).toBeUndefined();
     expect(screen.queryByRole('button', { name: 'Save AI settings' })).toBeNull();
     expect(screen.queryByLabelText('Notes section')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Save instruction' })).toBeNull();

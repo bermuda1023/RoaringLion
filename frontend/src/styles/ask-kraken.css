@@ -1,32 +1,10 @@
 .exposure-frame { min-height: 100vh; }
 
-/* Keep the closed launcher in a gutter so ledger and settings actions stay clickable. */
+/* Keep the closed launcher in a gutter so ledger and settings actions stay clickable.
+   Opening the card does not change this. The card is a fixed overlay. */
 .app-shell .main {
   padding-right: 84px;
   padding-bottom: 84px;
-}
-
-/* While the card is open, the ledger scrolls in the space above it.
-   Row actions stay in that scroll area, so the card does not cover them. */
-body[data-ask-open='true'] .app-shell {
-  height: 100dvh;
-  max-height: 100dvh;
-  overflow: hidden;
-}
-body[data-ask-open='true'] .app-main {
-  height: 100%;
-  min-height: 0;
-  box-sizing: border-box;
-  padding-bottom: calc(96px + var(--ask-card-h, 220px));
-}
-body[data-ask-open='true'] .main {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-  padding-bottom: 16px;
-}
-body[data-ask-open='true'] .kraken-ledger {
-  --ledger-sticky-top: 0px;
 }
 
 .ask-widget {
