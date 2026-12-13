@@ -1,10 +1,12 @@
-"""Screenshot PDFs have no text layer. OCR must supply the excerpt notes draft from.
+"""Screenshot PDFs are read by the configured provider, not a separate OCR engine.
 
 The PDF in these tests is generated here. It is not a customer file.
+The provider reply is mocked. Nothing calls the live API.
 """
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import uuid
@@ -16,12 +18,13 @@ from app.db.models import AiNoteDraftRecord, SubmissionDraftRecord
 from app.models.phase1 import ContractCreate
 from app.services.contracts import ContractStore
 from app.services.intake import intake_files_dir
-from app.services.intake_parsers import parse_submission_bytes
+from app.services.intake_parsers import PICTURES_UNREAD_NO_KEY, parse_submission_bytes
 from app.services.kraken_ask import FALLBACK_OPENING, refresh_notes_for_new_file
 from app.services.lineage import LineageRegistry
-from app.services.llm_router import SECTION_KEYS, AiSettingsUpdateRequest, save_ai_settings
+from app.services.llm_router import GROK_BASE_URL, SECTION_KEYS, AiSettingsUpdateRequest, save_ai_settings
 
-_COMPANY = "Harbourline Mutual"
+_DRAWN = "Harbourline Mutual"
+_READING = "Cedent: Northwind Assurance"
 
 
 def _screenshot_pdf(company: str) -> bytes:
@@ -71,6 +74,13 @@ def _plain_text(raw: bytes) -> str:
     return "\n".join((page.extract_text() or "") for page in reader.pages)
 
 
+def _embedded_jpeg(raw: bytes) -> bytes:
+    image = PdfReader(io.BytesIO(raw)).pages[0].images[0]
+    data = bytes(image.data)
+    assert data.startswith(b"\xff\xd8\xff")
+    return data
+
+
 def _forbid_location_reads(monkeypatch) -> None:
     def _boom(*_args, **_kwargs):
         raise AssertionError("location rows were read")
@@ -83,44 +93,122 @@ def _forbid_location_reads(monkeypatch) -> None:
     monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
 
 
-def test_image_only_pdf_excerpt_is_the_company_name_in_the_picture():
-    raw = _screenshot_pdf(_COMPANY)
-    assert _COMPANY not in _plain_text(raw)
+def _clear_settings() -> None:
+    save_ai_settings(
+        AiSettingsUpdateRequest(
+            provider="AUTO",
+            model="",
+            api_key="",
+            section_modes={key: "OFF" for key in SECTION_KEYS},
+            section_instructions={},
+        )
+    )
 
-    parsed = parse_submission_bytes(raw, filename="harbourline_partial.pdf")
 
-    assert parsed.extracted.cedent_name == _COMPANY
-    assert _COMPANY in parsed.extracted.raw_excerpt
+class _Response:
+    def __init__(self, status_code: int, payload: dict) -> None:
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def _mock_provider(monkeypatch, jpeg: bytes) -> list[dict]:
+    """Mock the existing chat call. Picture requests return the reading. Nothing else is answered."""
+    calls: list[dict] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append({"url": url, "headers": headers or {}, "body": json or {}, "timeout": timeout})
+        content = ((json or {}).get("messages") or [{}, {}])[-1].get("content")
+        if isinstance(content, list) and any(part.get("type") == "image_url" for part in content if isinstance(part, dict)):
+            return _Response(200, {"choices": [{"message": {"content": _READING}}]})
+        return _Response(503, {})
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    return calls
+
+
+def _assert_page_image_was_sent(call: dict, jpeg: bytes) -> None:
+    assert call["url"] == f"{GROK_BASE_URL}/chat/completions"
+    assert call["headers"].get("Authorization") == "Bearer xai-test-key"
+    messages = call["body"]["messages"]
+    assert _DRAWN not in messages[0]["content"]
+    assert "Northwind" not in messages[0]["content"]
+    content = messages[1]["content"]
+    assert isinstance(content, list)
+    assert _DRAWN not in content[0]["text"]
+    assert "Northwind" not in content[0]["text"]
+    image = next(part for part in content if part.get("type") == "image_url")
+    encoded = image["image_url"]["url"].split(",", 1)[1]
+    assert base64.b64decode(encoded) == jpeg
+
+
+def test_screenshot_excerpt_is_the_mocked_vision_reading(monkeypatch):
+    raw = _screenshot_pdf(_DRAWN)
+    assert _DRAWN not in _plain_text(raw)
+    jpeg = _embedded_jpeg(raw)
+    calls = _mock_provider(monkeypatch, jpeg)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="harbourline_partial.pdf")
+    finally:
+        _clear_settings()
+
+    assert len(calls) == 1
+    _assert_page_image_was_sent(calls[0], jpeg)
+    assert parsed.extracted.raw_excerpt == _READING
+    assert parsed.extracted.cedent_name == "Northwind Assurance"
+    assert _DRAWN not in parsed.extracted.raw_excerpt
     assert "25" not in parsed.extracted.raw_excerpt
 
 
-def test_text_pdf_uses_its_text_layer(monkeypatch):
-    def boom(_page):
-        raise AssertionError("OCR ran on a page that already has text")
+def test_screenshot_without_a_saved_key_says_the_pictures_were_not_read(monkeypatch):
+    raw = _screenshot_pdf(_DRAWN)
 
-    monkeypatch.setattr("app.services.intake_parsers._ocr_page_images", boom)
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the provider was called without a saved key")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", boom)
+    save_ai_settings(AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="", section_instructions={}))
+    try:
+        parsed = parse_submission_bytes(raw, filename="harbourline_partial.pdf")
+    finally:
+        _clear_settings()
+
+    assert parsed.extracted.raw_excerpt == PICTURES_UNREAD_NO_KEY
+    assert _DRAWN not in parsed.extracted.raw_excerpt
+    assert "Northwind" not in parsed.extracted.raw_excerpt
+    assert PICTURES_UNREAD_NO_KEY in parsed.extracted.warnings
+
+
+def test_text_pdf_is_not_sent_to_the_provider(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("a text page was sent to the provider")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", boom)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
     sentence = "Cedent: Pelican Bay Assurance writes a Florida wind programme on this slip."
-    parsed = parse_submission_bytes(_text_pdf([sentence]), filename="pelican_slip.pdf")
+    try:
+        parsed = parse_submission_bytes(_text_pdf([sentence]), filename="pelican_slip.pdf")
+    finally:
+        _clear_settings()
     assert "Pelican Bay Assurance" in parsed.extracted.raw_excerpt
 
 
-def test_notes_draft_from_a_stored_screenshot_when_the_excerpt_was_empty(monkeypatch):
+def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
     _forbid_location_reads(monkeypatch)
-    seen: list[dict] = []
-
-    def _no_provider(*, system_prompt, user_payload, timeout_s=22.0):
-        del system_prompt, timeout_s
-        seen.append(user_payload)
-        return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
-
-    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", _no_provider)
     monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
+    raw = _screenshot_pdf(_DRAWN)
+    jpeg = _embedded_jpeg(raw)
+    calls = _mock_provider(monkeypatch, jpeg)
 
-    raw = _screenshot_pdf(_COMPANY)
-    assert _COMPANY not in _plain_text(raw)
-
-    programme_id = f"prog-ocr-{uuid.uuid4().hex[:8]}"
-    draft_id = f"sub-ocr-{uuid.uuid4().hex[:8]}"
+    programme_id = f"prog-vision-{uuid.uuid4().hex[:8]}"
+    draft_id = f"sub-vision-{uuid.uuid4().hex[:8]}"
     source_hash = f"hash-{draft_id}"
     store = ContractStore()
     store.create_contract(
@@ -153,6 +241,9 @@ def test_notes_draft_from_a_stored_screenshot_when_the_excerpt_was_empty(monkeyp
 
     save_ai_settings(
         AiSettingsUpdateRequest(
+            provider="GROK",
+            model="grok-4",
+            api_key="xai-test-key",
             section_modes={key: "ON_NEW_FILES" if key == "EXECUTIVE_SUMMARY" else "OFF" for key in SECTION_KEYS},
             section_instructions={},
         )
@@ -165,18 +256,19 @@ def test_notes_draft_from_a_stored_screenshot_when_the_excerpt_was_empty(monkeyp
             stored = db.get(SubmissionDraftRecord, draft_id)
         assert note is not None and stored is not None
         assert note.body.startswith(FALLBACK_OPENING)
-        assert _COMPANY in note.body
+        assert "Northwind Assurance" in note.body
+        assert _DRAWN not in note.body
         assert "Placeholder" not in note.body
         assert "25" not in note.body
+        assert "No figure was invented." in note.body
         saved = json.loads(stored.extracted_json)
-        assert _COMPANY in saved["rawExcerpt"]
-        assert seen
-        assert _COMPANY in seen[0]["submissionFiles"][0]["excerpt"]
-        assert "25" not in seen[0]["submissionFiles"][0]["excerpt"]
+        assert saved["rawExcerpt"] == _READING
+        picture_calls = [
+            call
+            for call in calls
+            if isinstance(call["body"].get("messages", [{}, {}])[-1].get("content"), list)
+        ]
+        assert len(picture_calls) == 1
+        _assert_page_image_was_sent(picture_calls[0], jpeg)
     finally:
-        save_ai_settings(
-            AiSettingsUpdateRequest(
-                section_modes={key: "OFF" for key in SECTION_KEYS},
-                section_instructions={},
-            )
-        )
+        _clear_settings()

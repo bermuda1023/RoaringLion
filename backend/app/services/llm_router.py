@@ -8,6 +8,7 @@ when no external API key is configured.
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import json
 import os
@@ -283,18 +284,35 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
     return get_ai_settings()
 
 
+def _image_parts_openai(images: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    for mime, data in images:
+        if not data:
+            continue
+        encoded = base64.b64encode(data).decode("ascii")
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+    return parts
+
+
 def complete_json_agnostic(
     *,
     system_prompt: str,
     user_payload: dict[str, Any],
     timeout_s: float = 22.0,
+    images: list[tuple[str, bytes]] | None = None,
 ) -> tuple[dict[str, Any] | None, str, str]:
-    """Call whichever LLM provider is configured and parse structured JSON output."""
+    """Call whichever LLM provider is configured and parse structured JSON output.
+
+    ``images`` are page pictures ``(mime, bytes)``. Grok and the other chat
+    providers receive them on the same call. No image means the user message
+    stays text, as before.
+    """
     prov, model, api_key, base_url = resolve_active_provider()
     if prov == "DATA_SYNTHESIS":
         return None, prov, model
 
     user_str = json.dumps(user_payload, default=str)
+    page_images = [(mime, data) for mime, data in (images or []) if data]
     try:
         if prov in ("OPENAI", "OPENAI_COMPATIBLE", "GROK"):
             url = f"{base_url.rstrip('/')}/chat/completions"
@@ -303,11 +321,14 @@ def complete_json_agnostic(
                 headers["Authorization"] = f"Bearer {api_key}"
             # Grok answers in its own words. Do not demand JSON and do not attach tools.
             instruction = system_prompt if prov == "GROK" else system_prompt + " Respond strictly with valid JSON."
+            user_content: str | list[dict[str, Any]] = user_str
+            if page_images:
+                user_content = [{"type": "text", "text": user_str}, *_image_parts_openai(page_images)]
             body: dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": instruction},
-                    {"role": "user", "content": user_str},
+                    {"role": "user", "content": user_content},
                 ],
             }
             # Some Grok models reject temperature and then the ask path used to
@@ -333,7 +354,29 @@ def complete_json_agnostic(
                     "model": model,
                     "max_tokens": 1800,
                     "system": system_prompt + " Respond strictly with a raw JSON object (no markdown fences).",
-                    "messages": [{"role": "user", "content": user_str}],
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": (
+                                [
+                                    {"type": "text", "text": user_str},
+                                    *[
+                                        {
+                                            "type": "image",
+                                            "source": {
+                                                "type": "base64",
+                                                "media_type": mime,
+                                                "data": base64.b64encode(data).decode("ascii"),
+                                            },
+                                        }
+                                        for mime, data in page_images
+                                    ],
+                                ]
+                                if page_images
+                                else user_str
+                            ),
+                        }
+                    ],
                 },
                 timeout=timeout_s,
             )
@@ -348,7 +391,23 @@ def complete_json_agnostic(
                 headers={"Content-Type": "application/json"},
                 json={
                     "systemInstruction": {"parts": [{"text": system_prompt + " Return strictly valid JSON."}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_str}]}],
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {"text": user_str},
+                                *[
+                                    {
+                                        "inline_data": {
+                                            "mime_type": mime,
+                                            "data": base64.b64encode(data).decode("ascii"),
+                                        }
+                                    }
+                                    for mime, data in page_images
+                                ],
+                            ],
+                        }
+                    ],
                     "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
                 },
                 timeout=timeout_s,

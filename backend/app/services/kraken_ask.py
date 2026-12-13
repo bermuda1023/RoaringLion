@@ -1207,10 +1207,10 @@ def _excerpt_from_extracted(raw: str) -> str:
 
 
 def _excerpt_from_stored_pdf(draft_id: str, filename: str) -> str:
-    """Read a stored PDF when the saved excerpt is empty.
+    """Read a stored PDF when the saved excerpt is empty or the pictures were unread.
 
-    Screenshot submissions keep their wording inside images. This reads those
-    attachment bytes and returns the text. It does not read location rows.
+    Screenshot pages are sent to the configured provider. This does not read
+    location rows.
     """
     from app.services.intake import find_raw_submission_file
     from app.services.intake_parsers import pdf_text_from_bytes
@@ -1241,7 +1241,12 @@ def _remember_recovered_excerpt(db: Any, row: SubmissionDraftRecord, excerpt: st
         return
     if not isinstance(data, dict):
         return
-    if str(data.get("rawExcerpt") or data.get("raw_excerpt") or "").strip():
+    from app.services.intake_parsers import picture_excerpt_is_unread
+
+    current = str(data.get("rawExcerpt") or data.get("raw_excerpt") or "").strip()
+    if current and not picture_excerpt_is_unread(current):
+        return
+    if picture_excerpt_is_unread(current) and picture_excerpt_is_unread(excerpt):
         return
     stored = excerpt[:2000]
     data["rawExcerpt"] = stored
@@ -1256,9 +1261,9 @@ def _remember_recovered_excerpt(db: Any, row: SubmissionDraftRecord, excerpt: st
 def _submission_files(programme_id: str) -> list[dict[str, str]]:
     """Submission text for this programme.
 
-    Uses the stored excerpt. When that excerpt is empty and the file is a PDF,
-    reads the stored attachment and extracts its text, including text inside
-    screenshot images. Does not read location rows.
+    Uses the stored excerpt. When that excerpt is empty, or it only says the
+    pictures were not read, and the file is a PDF, reads the stored attachment.
+    Picture pages go to the configured provider. Does not read location rows.
     """
     with get_session() as db:
         rows = (
@@ -1272,13 +1277,17 @@ def _submission_files(programme_id: str) -> list[dict[str, str]]:
             .order_by(SubmissionDraftRecord.created_at.asc())
             .all()
         )
+        from app.services.intake_parsers import picture_excerpt_is_unread
+
         files: list[dict[str, str]] = []
         for row in rows:
             excerpt = _excerpt_from_extracted(row.extracted_json)
             filename = row.source_filename or "submission"
             file_type = (row.source_file_type or "").upper()
-            if not excerpt and (file_type == "PDF" or filename.lower().endswith(".pdf")):
-                excerpt = _excerpt_from_stored_pdf(row.draft_id, filename)
+            if (not excerpt or picture_excerpt_is_unread(excerpt)) and (
+                file_type == "PDF" or filename.lower().endswith(".pdf")
+            ):
+                excerpt = _excerpt_from_stored_pdf(row.draft_id, filename) or excerpt
                 if excerpt:
                     _remember_recovered_excerpt(db, row, excerpt)
             files.append(

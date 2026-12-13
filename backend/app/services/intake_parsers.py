@@ -687,148 +687,134 @@ def _extract_from_text_blob(
     return extracted, overall
 
 
-# A page this short, or with this little lettering, is treated as image-only.
-# Screenshot submissions paint the form inside an image and have no text layer.
-_OCR_MIN_CHARS = 40
-_OCR_MIN_ALNUM = 20
-_OCR_MIN_SIDE = 80
-_OCR_TARGET_SHORT_SIDE = 1000
-_OCR_MAX_IMAGES_PER_PAGE = 6
-_ocr_unavailable_logged = False
+# A page this short, or with this little lettering, is a picture. Screenshot
+# submissions paint the form inside an image and have no text layer.
+_THIN_TEXT_CHARS = 40
+_THIN_TEXT_ALNUM = 20
+_MAX_PAGE_IMAGES = 8
+PICTURES_UNREAD_NO_KEY = (
+    "The file is stored and the pictures were not read because no AI key is configured."
+)
+PICTURES_UNREAD = "The file is stored and the pictures were not read."
+_VISION_SYSTEM = (
+    "You are reading pictures from a reinsurance submission. "
+    "Transcribe only the wording visible in the images. "
+    "Do not invent a figure, a date, or a name that is not visible. "
+    "If a number is not in the picture, leave it out. "
+    "Return JSON with key answer. The answer is the transcription and nothing else."
+)
+
+
+def picture_excerpt_is_unread(text: str) -> bool:
+    return "the pictures were not read" in (text or "").lower()
 
 
 def _text_is_thin(text: str) -> bool:
     stripped = text.strip()
-    if len(stripped) < _OCR_MIN_CHARS:
+    if len(stripped) < _THIN_TEXT_CHARS:
         return True
     alnum = sum(1 for ch in stripped if ch.isalnum())
-    return alnum < _OCR_MIN_ALNUM
+    return alnum < _THIN_TEXT_ALNUM
 
 
-def _log_ocr_unavailable(reason: str) -> None:
-    global _ocr_unavailable_logged
-    if _ocr_unavailable_logged:
-        return
-    _ocr_unavailable_logged = True
-    logger.warning("%s", reason)
-
-
-def _pil_from_pdf_image(image_file: Any) -> Any | None:
-    try:
-        from PIL import Image
-    except ImportError:
-        _log_ocr_unavailable("Pillow is not installed; image-only PDF pages stay unread.")
-        return None
-    try:
-        image = image_file.image
-        if image is not None:
-            return image
-    except Exception:
-        pass
+def _image_payload(image_file: Any) -> tuple[str, bytes] | None:
     data = getattr(image_file, "data", None)
-    if not data:
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 800:
         return None
-    try:
-        return Image.open(io.BytesIO(data))
-    except Exception:
+    blob = bytes(data)
+    if blob[:3] == b"\xff\xd8\xff":
+        mime = "image/jpeg"
+    elif blob[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+    elif blob[:6] in (b"GIF87a", b"GIF89a"):
+        mime = "image/gif"
+    elif len(blob) >= 12 and blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        mime = "image/webp"
+    else:
         return None
+    return mime, blob
 
 
-def _prepare_ocr_image(image: Any) -> Any | None:
-    from PIL import Image
-
-    if image.mode not in ("L", "RGB"):
-        image = image.convert("RGB")
-    short = min(image.size)
-    if short < _OCR_MIN_SIDE:
-        return None
-    if short < _OCR_TARGET_SHORT_SIDE:
-        scale = _OCR_TARGET_SHORT_SIDE / short
-        image = image.resize(
-            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
-            Image.Resampling.LANCZOS,
-        )
-    return image
-
-
-def _ocr_pil_image(image: Any) -> str:
-    try:
-        import pytesseract
-        from pytesseract import TesseractNotFoundError
-    except ImportError:
-        _log_ocr_unavailable("pytesseract is not installed; image-only PDF pages stay unread.")
-        return ""
-    try:
-        return pytesseract.image_to_string(image, timeout=20) or ""
-    except TesseractNotFoundError:
-        _log_ocr_unavailable("Tesseract is not installed; image-only PDF pages stay unread.")
-        return ""
-    except Exception as exc:
-        logger.warning("OCR failed on a PDF image: %s", type(exc).__name__)
-        return ""
-
-
-def _ocr_page_images(page: Any) -> str:
+def _page_images(page: Any) -> list[tuple[str, bytes]]:
     try:
         images = list(page.images)
     except Exception as exc:
         logger.warning("Could not list PDF page images: %s", type(exc).__name__)
-        return ""
-    parts: list[str] = []
-    seen = 0
+        return []
+    payloads: list[tuple[str, bytes]] = []
     for image_file in images:
-        if seen >= _OCR_MAX_IMAGES_PER_PAGE:
-            break
-        pil = _pil_from_pdf_image(image_file)
-        if pil is None:
-            continue
-        prepared = _prepare_ocr_image(pil)
-        if prepared is None:
-            continue
-        seen += 1
-        text = _ocr_pil_image(prepared).strip()
-        if text:
-            parts.append(text)
-    return "\n".join(parts)
+        payload = _image_payload(image_file)
+        if payload is not None:
+            payloads.append(payload)
+    return payloads
 
 
-def _page_text_with_ocr(page: Any) -> str:
-    txt = page.extract_text() or ""
-    if not _text_is_thin(txt):
-        return txt
-    ocr = _ocr_page_images(page).strip()
-    if not ocr:
-        return txt
-    stripped = txt.strip()
-    if not stripped:
-        return ocr
-    return f"{stripped}\n{ocr}"
+def _read_page_images(images: list[tuple[str, bytes]]) -> str:
+    """Ask the configured provider to read page pictures. Does not invent text.
+
+    A saved AI settings key is required. Grok receives the images on the
+    existing chat call. With no saved key, the pictures are not sent.
+    """
+    from app.services.llm_router import _load_raw_ai_settings, complete_json_agnostic
+
+    saved_key = str(_load_raw_ai_settings().get("api_key") or "").strip()
+    if not saved_key:
+        return PICTURES_UNREAD_NO_KEY
+    parsed, provider, _model = complete_json_agnostic(
+        system_prompt=_VISION_SYSTEM,
+        user_payload={
+            "task": "Transcribe the attached page images. Do not add a figure that is not visible.",
+        },
+        images=images[:_MAX_PAGE_IMAGES],
+        timeout_s=30.0,
+    )
+    if provider == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
+        return PICTURES_UNREAD
+    text = str(parsed.get("answer") or "").strip()
+    return text or PICTURES_UNREAD
 
 
 def pdf_text_from_bytes(raw_bytes: bytes) -> str:
-    """Text of a PDF, including wording painted inside screenshot images.
+    """Text of a PDF. Picture pages are read by the configured AI provider.
 
     A page with a real text layer is used as-is. A page that is only a picture
-    is read with OCR. The result is the text that is in the file.
+    is sent to the provider. The result is that reading, or a line that says
+    the pictures were not read. Nothing is invented.
     """
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw_bytes))
     chunks: list[str] = []
+    images: list[tuple[str, bytes]] = []
     total_chars = 0
     for page in reader.pages[:MAX_PDF_PAGES]:
-        txt = _page_text_with_ocr(page)
-        if total_chars + len(txt) > MAX_TEXT_CHARS:
-            chunks.append(txt[: MAX_TEXT_CHARS - total_chars])
+        txt = page.extract_text() or ""
+        page_images = _page_images(page) if _text_is_thin(txt) else []
+        if page_images:
+            if len(images) < _MAX_PAGE_IMAGES:
+                images.extend(page_images[: _MAX_PAGE_IMAGES - len(images)])
+            continue
+        piece = txt
+        if total_chars + len(piece) > MAX_TEXT_CHARS:
+            chunks.append(piece[: MAX_TEXT_CHARS - total_chars])
             break
-        chunks.append(txt)
-        total_chars += len(txt)
-    return "\n".join(chunks)
+        chunks.append(piece)
+        total_chars += len(piece)
+    text = "\n".join(chunks).strip()
+    if images:
+        reading = _read_page_images(images)
+        text = f"{text}\n{reading}".strip() if text else reading
+    if len(text) > MAX_TEXT_CHARS:
+        text = text[:MAX_TEXT_CHARS]
+    return text
 
 
 def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
     full_text = pdf_text_from_bytes(raw_bytes)
     extracted, confidence = _extract_from_text_blob(full_text, filename=filename, hint_subject=hint_subject)
+    extracted.raw_excerpt = full_text.strip()[:2000]
+    if picture_excerpt_is_unread(full_text):
+        extracted.warnings.append(full_text.strip()[:500])
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.PDF,
         extracted=extracted,
@@ -2211,6 +2197,8 @@ def extract_claims_and_exposure_from_bytes(
 
         if not full_text.strip():
             return [], [], f"PDF '{filename}' contains no extractable text (it may be scanned or image-only).", []
+        if picture_excerpt_is_unread(full_text):
+            return [], [], None, [full_text.strip()]
 
         claims = _extract_claims_from_text_lines(
             full_text,
