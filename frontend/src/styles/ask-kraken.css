@@ -253,6 +253,30 @@
   .ai-settings-grid { grid-template-columns: 1fr; }
 }
 
+/* Phone: the ask card overlays the platform and stays inside the screen.
+   It does not take a gutter out of the page. Wider screens keep that gutter. */
+@media (max-width: 480px) {
+  .app-shell .main {
+    padding-right: 12px;
+  }
+  .ask-widget {
+    right: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    max-width: calc(100% - 24px);
+  }
+  .ask-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    max-width: none;
+    max-height: calc(100dvh - 96px - env(safe-area-inset-bottom, 0px));
+    z-index: 40;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ask-launcher { transition: none; }
 }

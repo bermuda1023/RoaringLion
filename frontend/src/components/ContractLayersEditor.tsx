@@ -647,19 +647,7 @@ export function ContractLayersEditor({
       {savedMsg && <div className="success-banner">{savedMsg}</div>}
 
       {layers.length > 0 && (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
-            gap: 8,
-            marginBottom: 10,
-            padding: '8px 10px',
-            borderRadius: 8,
-            background: 'var(--surface-2)',
-            border: '1px solid var(--surface-3)',
-            fontSize: 11,
-          }}
-        >
+        <div className="layer-summary-grid">
           <div>
             <div style={{ color: 'var(--text-muted)' }}>Layers</div>
             <div style={{ fontWeight: 700, fontSize: 13 }}>{layers.length}</div>

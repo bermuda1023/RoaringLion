@@ -121,7 +121,7 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
 
 /** Identifiers stay on so a filtered book can still be named. */
 const LEDGER_PINNED = new Set(['code', 'cedent', 'programme']);
-/** What fits a laptop desk without clipping the direction menu or the underwriter. */
+/** What fits a laptop screen without clipping the direction menu or the underwriter. */
 const LEDGER_DEFAULT = new Set(['code', 'cedent', 'programme', 'dir', 'type', 'status', 'uw', 'limit']);
 
 interface NewDealLayer {
@@ -1100,7 +1100,7 @@ export function ContractManager({
             >
               <span
                 style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginRight: 2 }}
-                title="Filter deals by operational desk workflow stage (separate from commercial Status)."
+                title="Filter deals by operational platform workflow stage (separate from commercial Status)."
               >
                 Workflow Queue:
               </span>
@@ -1179,7 +1179,7 @@ export function ContractManager({
               </tr>
               <tr className="filter-row">
                 {visibleLedgerColumns.map((col) => (
-                  <th key={col.key} data-col={col.key}>
+                  <th key={col.key} data-col={col.key} data-label={col.label}>
                     {col.kind === 'select' ? (
                       <select
                         className="col-filter"
@@ -1242,7 +1242,7 @@ export function ContractManager({
                       switch (col.key) {
                         case 'code':
                           return (
-                            <td key={col.key} data-col={col.key} className="mono" style={{ color: 'var(--accent-soft)' }}>
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="mono" style={{ color: 'var(--accent-soft)' }}>
                               <span className="row-chevron" aria-hidden="true">{isSelected ? '▾' : '▸'}</span>
                               <button
                                 type="button"
@@ -1260,35 +1260,35 @@ export function ContractManager({
                           );
                         case 'cedent':
                           return (
-                            <td key={col.key} data-col={col.key} style={{ fontWeight: 600 }} title={c.cedentName}>
+                            <td key={col.key} data-col={col.key} data-label={col.label} style={{ fontWeight: 600 }} title={c.cedentName}>
                               <span className="ledger-clip">{c.cedentName}</span>
                             </td>
                           );
                         case 'programme':
                           return (
-                            <td key={col.key} data-col={col.key} title={c.programmeName}>
+                            <td key={col.key} data-col={col.key} data-label={col.label} title={c.programmeName}>
                               <span className="ledger-clip">{c.programmeName}</span>
                             </td>
                           );
                         case 'dir':
                           return (
-                            <td key={col.key} data-col={col.key}>
+                            <td key={col.key} data-col={col.key} data-label={col.label}>
                               <span className="dir-text">{hedge ? 'Hedge' : 'Long'}</span>
                             </td>
                           );
                         case 'type':
                           return (
-                            <td key={col.key} data-col={col.key}>
+                            <td key={col.key} data-col={col.key} data-label={col.label}>
                               <span className={`badge ${typeLbl === 'ILW' ? 'badge-ilw' : ''}`}>{typeLbl}</span>
                             </td>
                           );
                         case 'period':
-                          return <td key={col.key} data-col={col.key}>{c.renewalPeriod}</td>;
+                          return <td key={col.key} data-col={col.key} data-label={col.label}>{c.renewalPeriod}</td>;
                         case 'term':
                           return (
                             <td
                               key={col.key}
-                              data-col={col.key}
+                              data-col={col.key} data-label={col.label}
                               className="mono"
                               title={`Inception: ${c.inceptionDate || '—'} · Expiry: ${c.expiryDate || '—'}`}
                             >
@@ -1298,20 +1298,20 @@ export function ContractManager({
                           );
                         case 'uw':
                           return (
-                            <td key={col.key} data-col={col.key} className="ledger-uw" title={`${c.underwriter} (${c.office})`}>
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="ledger-uw" title={`${c.underwriter} (${c.office})`}>
                               <span className="ledger-uw-name">{c.underwriter}</span>
                               <span className="ledger-uw-office">{c.office}</span>
                             </td>
                           );
                         case 'status':
                           return (
-                            <td key={col.key} data-col={col.key}>
+                            <td key={col.key} data-col={col.key} data-label={col.label}>
                               <span className={`badge status-${String(c.status).toLowerCase()}`}>{c.status}</span>
                             </td>
                           );
                         case 'stage':
                           return (
-                            <td key={col.key} data-col={col.key} onClick={(e) => e.stopPropagation()}>
+                            <td key={col.key} data-col={col.key} data-label={col.label} onClick={(e) => e.stopPropagation()}>
                               <select
                                 aria-label={`Workflow stage for ${c.programmeName}`}
                                 value={effectiveWorkflowStage(c)}
@@ -1333,10 +1333,10 @@ export function ContractManager({
                             </td>
                           );
                         case 'written':
-                          return <td key={col.key} data-col={col.key} className="num">{fmtRatioPct(c.writtenLine, 1)}</td>;
+                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtRatioPct(c.writtenLine, 1)}</td>;
                         case 'estimated':
                           return (
-                            <td key={col.key} data-col={col.key} className="num" onClick={(e) => e.stopPropagation()}>
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" onClick={(e) => e.stopPropagation()}>
                               <input
                                 type="number"
                                 min={0}
@@ -1388,32 +1388,32 @@ export function ContractManager({
                             </td>
                           );
                         case 'signed':
-                          return <td key={col.key} data-col={col.key} className="num">{fmtRatioPct(c.signedLine, 1)}</td>;
+                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtRatioPct(c.signedLine, 1)}</td>;
                         case 'brokerage':
                           return (
-                            <td key={col.key} data-col={col.key} className="num" data-testid={`brokerage-${c.programmeId}`} title="Saved brokerage">
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" data-testid={`brokerage-${c.programmeId}`} title="Saved brokerage">
                               {fmtRatioPct(c.brokeragePct, 1)}
                             </td>
                           );
                         case 'layers':
-                          return <td key={col.key} data-col={col.key} className="num">{layerCount(c)}</td>;
+                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{layerCount(c)}</td>;
                         case 'limit':
-                          return <td key={col.key} data-col={col.key} className="num">{fmtMoneyM(c.limit, 1)}</td>;
+                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtMoneyM(c.limit, 1)}</td>;
                         case 'prem':
-                          return <td key={col.key} data-col={col.key} className="num">{fmtMoneyM(c.depositPremium, 2)}</td>;
+                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtMoneyM(c.depositPremium, 2)}</td>;
                         case 'rol':
-                          return <td key={col.key} data-col={col.key} className="num">{fmtRatioPct(c.rol, 2)}</td>;
+                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtRatioPct(c.rol, 2)}</td>;
                         case 'rarc':
                           return (
-                            <td key={col.key} data-col={col.key} className="num" style={{ color: rarc >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" style={{ color: rarc >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
                               {fmtPct(rarc, 1, { signed: true })}
                             </td>
                           );
                         default:
-                          return <td key={col.key} data-col={col.key} />;
+                          return <td key={col.key} data-col={col.key} data-label={col.label} />;
                       }
                     })}
-                    <td className="num" data-col="actions" onClick={(e) => e.stopPropagation()}>
+                    <td className="num" data-col="actions" data-label="Actions" onClick={(e) => e.stopPropagation()}>
                       <div className="ledger-actions">
                         {c.status !== 'BOUND' && (
                           <button
@@ -1684,7 +1684,7 @@ export function ContractManager({
                   <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 10 }}>
                     Programme Identification, Counterparty &amp; Team
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8 }}>
+                  <div className="field-grid">
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       Direction
                       <select

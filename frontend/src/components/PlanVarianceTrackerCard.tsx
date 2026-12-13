@@ -225,7 +225,7 @@ export function PlanVarianceTrackerCard({
               type="button"
               className="btn btn-ghost"
               onClick={handlePinPlan}
-              title="Pin this Business Plan as the desk's active Target Plan across sessions."
+              title="Pin this Business Plan as the platform's active Target Plan across sessions."
             >
               Pin as Target Plan
             </button>

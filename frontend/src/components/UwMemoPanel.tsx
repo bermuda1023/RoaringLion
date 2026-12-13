@@ -33,7 +33,7 @@ const SECTION_META: readonly { key: keyof UwMemoSections; title: string; placeho
   {
     key: 'executiveSummary',
     title: '1. Executive Summary',
-    placeholder: 'Headline deal terms, limit, deposit, ROL, RARC, modelled ELR, and desk line positioning…',
+    placeholder: 'Headline deal terms, limit, deposit, ROL, RARC, modelled ELR, and platform line positioning…',
     rows: 3,
   },
   {

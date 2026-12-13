@@ -124,7 +124,7 @@ function SliceBuilderCard({
       </div>
 
       <div style={{ display: 'grid', gap: 10 }}>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr auto auto', gap: 8, alignItems: 'end' }}>
+        <div className="compare-controls">
           <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
             Portfolio Label
             <input
@@ -162,7 +162,7 @@ function SliceBuilderCard({
         </div>
 
         {(options.businessPlans?.length ?? 0) > 0 && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8 }}>
+          <div className="compare-plan">
             <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
               Saved Business Plan (optional)
               <select
@@ -276,7 +276,7 @@ function SliceBuilderCard({
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+        <div className="compare-dates">
           <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
             Inception From
             <input

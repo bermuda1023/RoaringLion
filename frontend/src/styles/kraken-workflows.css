@@ -393,3 +393,94 @@
   position: static;
   top: auto;
 }
+
+/* Phone programmes: each programme is one card. The ledger scrolls inside
+   itself on a laptop; here the page stays one column. */
+@media (max-width: 480px) {
+  .kraken-ledger .table-wrap:has(> .ledger-table) {
+    overflow-x: visible;
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table,
+  .kraken-ledger .table-wrap > .ledger-table.dense-table.ledger-expanded,
+  .kraken-ledger .ledger-table.dense-table:not(.ledger-expanded) {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    table-layout: auto;
+  }
+  .kraken-ledger .ledger-table > colgroup,
+  .kraken-ledger .ledger-table > thead {
+    display: none;
+  }
+  .kraken-ledger .ledger-table > tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr:not(.dossier-expand-row) {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--surface);
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr:not(.dossier-expand-row) > td {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    padding: 2px 0;
+    border: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    text-align: left;
+    background: transparent;
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr:not(.dossier-expand-row) > td[data-label]::before {
+    content: attr(data-label);
+    flex: 0 0 auto;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr:not(.dossier-expand-row) > td[data-col="code"] {
+    justify-content: flex-start;
+    font-size: 14px;
+    text-align: left;
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr:not(.dossier-expand-row) > td[data-col="code"]::before {
+    content: none;
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr:not(.dossier-expand-row) > td .ledger-clip {
+    display: block;
+    -webkit-line-clamp: unset;
+    line-clamp: unset;
+    overflow: visible;
+    white-space: normal;
+    text-align: left;
+  }
+  .kraken-ledger .ledger-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr.dossier-expand-row,
+  .kraken-ledger .table-wrap > .ledger-table.dense-table > tbody > tr.dossier-expand-row > td.dossier-expand-cell {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    text-align: left;
+    box-sizing: border-box;
+  }
+}
