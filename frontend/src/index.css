@@ -2146,7 +2146,7 @@ th.sortable:hover { color: var(--text); }
 .ledger-actions .btn { height: 28px; padding: 0 8px; font-size: 13px; }
 .ledger-table .filter-row th { padding: 2px 4px 4px; overflow: visible; }
 .ledger-table .col-filter { min-width: 0; width: 100%; max-width: none; height: 26px; padding: 2px 4px; font-size: 13px; }
-.hedge-compare { margin-bottom: 14px; max-width: 80rem; }
+.hedge-compare { margin-bottom: 14px; }
 .hedge-compare-head {
   display: flex;
   flex-wrap: wrap;
@@ -2179,11 +2179,12 @@ th.sortable:hover { color: var(--text); }
 }
 .hedge-compare-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(16rem, 20rem));
+  grid-template-columns: repeat(auto-fill, minmax(12.2rem, 12.65rem));
   gap: 10px 12px;
   justify-content: start;
 }
 .hedge-compare-card {
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface);
@@ -2211,12 +2212,6 @@ th.sortable:hover { color: var(--text); }
   text-align: right;
   font-variant-numeric: tabular-nums;
   font-weight: 600;
-}
-@media (min-width: 1600px) {
-  .hedge-compare-grid { grid-template-columns: repeat(3, minmax(16rem, 20rem)); }
-}
-@media (min-width: 2200px) {
-  .hedge-compare-grid { grid-template-columns: repeat(4, minmax(16rem, 20rem)); }
 }
 .ledger-line-input {
   width: 4.2rem;
