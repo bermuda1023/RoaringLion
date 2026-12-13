@@ -1184,15 +1184,33 @@ def fetch_public_web(query: str) -> list[WebExcerpt]:
     return []
 
 
+_WEB_DENY = re.compile(
+    r"\b(?:do not|don't|dont)\s+use\s+the\s+(?:web|internet)\b"
+    r"|\bno\s+web\b"
+    r"|\bno\s+internet\b"
+    r"|\bsubmission\s+only\b"
+    r"|\bslip\s+only\b",
+    re.IGNORECASE,
+)
+
+
 def instruction_allows_web(instruction: str) -> bool:
     text = instruction or ""
     return bool(re.search(r"\bweb\b|\binternet\b|public source", text, re.IGNORECASE))
 
 
 def section_may_use_web(section: str, instruction: str) -> bool:
+    if _WEB_DENY.search(instruction or ""):
+        return False
     if section == "EXECUTIVE_SUMMARY":
         return True
     return instruction_allows_web(instruction)
+
+
+def _web_for_section(section: str, instruction: str, cedent: str, name: str) -> list[WebExcerpt]:
+    if not section_may_use_web(section, instruction):
+        return []
+    return list(fetch_public_web(f"{cedent} {name}".strip()))
 
 
 def _excerpt_from_extracted(raw: str) -> str:
@@ -1261,6 +1279,9 @@ def _rewrite_unedited_empty_notes(
     programme_id: str,
     files: list[dict[str, str]],
     settings: Any,
+    *,
+    cedent: str = "",
+    name: str = "",
 ) -> None:
     """Replace a pending fallback that still says nothing was read, unless the reviewer edited it."""
     with get_session() as db:
@@ -1279,18 +1300,19 @@ def _rewrite_unedited_empty_notes(
             if _note_was_edited(row) or not _empty_note_body(row.body):
                 continue
             instruction = settings.section_instructions.get(row.section, "")
+            web = _web_for_section(row.section, instruction, cedent, name)
             headline, body, provider, model, sourced_fallback = _compose_from_files(
                 section=row.section,
                 instruction=instruction,
                 files=files,
-                web=[],
+                web=web,
             )
             row.headline = headline
             row.body = body
             row.provider = provider
             row.model = model
             row.sourced_fallback = sourced_fallback
-            row.sources_json = json.dumps([source.model_dump() for source in _sources_for_files(files, [])])
+            row.sources_json = json.dumps([source.model_dump() for source in _sources_for_files(files, web)])
             row.updated_at = row.created_at
             db.commit()
 
@@ -1511,7 +1533,7 @@ def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: Contr
     name = programme.programme_name if programme is not None else ""
     created: list[str] = []
     files = _submission_files(programme_id)
-    _rewrite_unedited_empty_notes(programme_id, files, settings)
+    _rewrite_unedited_empty_notes(programme_id, files, settings, cedent=cedent, name=name)
     for section in SECTION_KEYS:
         if settings.section_modes.get(section) != "ON_NEW_FILES":
             continue
@@ -1521,9 +1543,7 @@ def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: Contr
             if existing is not None:
                 continue
         instruction = settings.section_instructions.get(section, "")
-        web: list[WebExcerpt] = []
-        if section_may_use_web(section, instruction):
-            web = list(fetch_public_web(f"{cedent} {name}".strip()))
+        web = _web_for_section(section, instruction, cedent, name)
         headline, body, provider, model, sourced_fallback = _compose_from_files(
             section=section,
             instruction=instruction,

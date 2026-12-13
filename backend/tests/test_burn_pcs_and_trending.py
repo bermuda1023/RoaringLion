@@ -33,6 +33,27 @@ from app.services.pcs_catalog import (
 client = TestClient(app)
 
 
+def _prefer_env_openai(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    """Leave Auto-detect with one environment key and no saved SQLite key."""
+    for name in (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ROARING_LION_GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ROARING_LION_ANTHROPIC_API_KEY",
+        "ROARING_LION_OPENAI_API_KEY",
+        "ROARING_LION_AI_PROVIDER",
+        "ROARING_LION_AI_MODEL",
+        "ROARING_LION_AI_BASE_URL",
+        "XAI_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    from app.services.llm_router import AiSettingsUpdateRequest, save_ai_settings
+
+    save_ai_settings(AiSettingsUpdateRequest(provider="AUTO", model="", api_key="", base_url=""))
+
+
 def _make_xlsx(sheets: dict[str, list[list[object]]]) -> bytes:
     import openpyxl
 
@@ -201,10 +222,10 @@ def test_pcs_deterministic_matching_and_endpoints():
 
 def test_pcs_ai_matching_when_key_configured_and_fallback_on_error(monkeypatch: pytest.MonkeyPatch):
     reset_pcs_ai_rate_limit()
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key-123")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    _prefer_env_openai(monkeypatch, "test-key-123")
 
     mock_resp = MagicMock()
+    mock_resp.status_code = 200
     mock_resp.raise_for_status.return_value = None
     mock_resp.json.return_value = {
         "choices": [
@@ -235,7 +256,7 @@ def test_pcs_ai_matching_when_key_configured_and_fallback_on_error(monkeypatch: 
         )
     ]
 
-    with patch("app.services.pcs_catalog.httpx.post", return_value=mock_resp):
+    with patch("app.services.llm_router.httpx.post", return_value=mock_resp):
         res = match_pcs_events(rows, use_ai=True)
     assert res.provider == "OPENAI"
     assert res.matches[0] is not None
@@ -244,7 +265,7 @@ def test_pcs_ai_matching_when_key_configured_and_fallback_on_error(monkeypatch: 
     assert res.matches[0].confidence == pytest.approx(0.97)
 
     # On API error, falls back cleanly to deterministic matcher
-    with patch("app.services.pcs_catalog.httpx.post", side_effect=RuntimeError("timeout")):
+    with patch("app.services.llm_router.httpx.post", side_effect=RuntimeError("timeout")):
         res_fb = match_pcs_events(
             [
                 PcsMatchInputRow(
@@ -264,8 +285,7 @@ def test_pcs_ai_matching_when_key_configured_and_fallback_on_error(monkeypatch: 
 
 def test_pcs_match_request_bounds_and_ai_payload_capping(monkeypatch: pytest.MonkeyPatch):
     reset_pcs_ai_rate_limit()
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key-bounds")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    _prefer_env_openai(monkeypatch, "test-key-bounds")
 
     # 1. Oversized rows list (> MAX_PCS_MATCH_ROWS) rejected with 422
     too_many_rows = [{"year": 2022, "description": f"Loss {i}"} for i in range(MAX_PCS_MATCH_ROWS + 1)]
@@ -295,6 +315,7 @@ def test_pcs_match_request_bounds_and_ai_payload_capping(monkeypatch: pytest.Mon
     def _fake_post(url: str, *, headers: dict, json: dict, timeout: float):  # noqa: A002
         captured_prompts.append(json["messages"][1]["content"])
         m = MagicMock()
+        m.status_code = 200
         m.raise_for_status.return_value = None
         m.json.return_value = {"choices": [{"message": {"content": '{"matches": []}'}}]}
         return m
@@ -319,7 +340,7 @@ def test_pcs_match_request_bounds_and_ai_payload_capping(monkeypatch: pytest.Mon
         ],
     ]
 
-    with patch("app.services.pcs_catalog.httpx.post", side_effect=_fake_post):
+    with patch("app.services.llm_router.httpx.post", side_effect=_fake_post):
         r_ok = client.post("/api/pcs/match", json={"rows": mixed_rows, "useAi": True})
     assert r_ok.status_code == 200
     assert len(captured_prompts) == 1
@@ -338,7 +359,7 @@ def test_pcs_match_request_bounds_and_ai_payload_capping(monkeypatch: pytest.Mon
     monkeypatch.setattr("app.services.pcs_catalog.AI_RATE_LIMIT_MAX_CALLS", 1)
     reset_pcs_ai_rate_limit()
     ambiguous_single = [{"year": 2022, "description": "Unlabelled Gulf Storm", "perilCause": "Windstorm"}]
-    with patch("app.services.pcs_catalog.httpx.post", side_effect=_fake_post) as mock_post:
+    with patch("app.services.llm_router.httpx.post", side_effect=_fake_post) as mock_post:
         r1 = client.post("/api/pcs/match", json={"rows": ambiguous_single, "useAi": True})
         r2 = client.post("/api/pcs/match", json={"rows": ambiguous_single, "useAi": True})
     assert r1.status_code == 200
@@ -800,8 +821,7 @@ def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.M
         reset_exposure_ai_rate_limit,
     )
 
-    monkeypatch.setenv("OPENAI_API_KEY", "test-exp-key")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    _prefer_env_openai(monkeypatch, "test-exp-key")
     monkeypatch.setattr("app.services.intake_parsers.EXPOSURE_AI_RATE_LIMIT_MAX_CALLS", 1)
     reset_exposure_ai_rate_limit()
 
@@ -810,6 +830,7 @@ def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.M
     def _fake_post(url: str, *, headers: dict, json: dict, timeout: float):  # noqa: A002
         captured.append((json["messages"][1]["content"], timeout))
         m = MagicMock()
+        m.status_code = 200
         m.raise_for_status.return_value = None
         m.json.return_value = {
             "choices": [
@@ -823,12 +844,13 @@ def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.M
         return m
 
     huge_text = "Portfolio TIV exposure summary: " + ("x" * 20_000)
-    with patch("httpx.post", side_effect=_fake_post) as mock_post:
+    with patch("app.services.llm_router.httpx.post", side_effect=_fake_post) as mock_post:
         first = _extract_exposure_with_ai(huge_text, filename="memo.txt")
         second = _extract_exposure_with_ai(huge_text, filename="memo.txt")
 
     assert mock_post.call_count == 1
-    assert len(captured[0][0]) <= EXPOSURE_AI_MAX_SNIPPET_CHARS
+    sent = json.loads(captured[0][0])
+    assert len(sent["text"]) <= EXPOSURE_AI_MAX_SNIPPET_CHARS
     assert captured[0][1] == pytest.approx(EXPOSURE_AI_TIMEOUT_SEC)
     assert len(first) == 1
     assert first[0].year == 2023

@@ -1,6 +1,6 @@
 import { fetchJson, postJson, putJson } from '../api/client';
 import { completeSectionModes, isSectionKey, type SectionKey, type SectionMode } from './sections';
-import type { AiGeneration, AiSettings, AskResponse, NoteDraft, NoteScope } from './types';
+import type { AiSettings, AskResponse, NoteDraft, NoteScope } from './types';
 
 function asProvider(value: unknown): AiSettings['provider'] {
   if (value === 'OPENAI' || value === 'ANTHROPIC' || value === 'GEMINI' || value === 'GROK' || value === 'OPENAI_COMPATIBLE') return value;
@@ -51,7 +51,14 @@ export function getAiSettings(): Promise<AiSettings> {
 
 export function saveProviderSettings(
   current: AiSettings,
-  draft: { provider: AiSettings['provider']; model: string; baseUrl: string; automationMode: AiSettings['automationMode']; apiKey: string },
+  draft: {
+    provider: AiSettings['provider'];
+    model: string;
+    baseUrl: string;
+    automationMode: AiSettings['automationMode'];
+    apiKey: string;
+    clearApiKey?: boolean;
+  },
 ): Promise<AiSettings> {
   const next = {
     ...current,
@@ -60,7 +67,7 @@ export function saveProviderSettings(
     baseUrl: draft.baseUrl,
     automationMode: draft.automationMode,
   };
-  const apiKey = draft.apiKey.trim() === '' ? null : draft.apiKey.trim();
+  const apiKey = draft.clearApiKey ? '' : draft.apiKey.trim() === '' ? null : draft.apiKey.trim();
   return putJson<Partial<AiSettings>>('/api/ai/settings', providerFields(next, apiKey)).then(normalizeSettings);
 }
 
@@ -102,13 +109,6 @@ export function askKraken(body: {
   return postJson<AskResponse>('/api/ai/ask', payload);
 }
 
-export async function listGenerations(programmeId: string): Promise<AiGeneration[]> {
-  const query = new URLSearchParams({ programmeId });
-  const raw = await fetchJson<AiGeneration[] | AiGeneration | null>(`/api/ai/generations?${query.toString()}`);
-  if (Array.isArray(raw)) return raw;
-  return raw ? [raw] : [];
-}
-
 export function listDrafts(programmeId: string, status = 'PENDING_REVIEW'): Promise<NoteDraft[]> {
   const query = new URLSearchParams({ programmeId, status });
   return fetchJson<NoteDraft[]>(`/api/ai/drafts?${query.toString()}`);
@@ -116,15 +116,6 @@ export function listDrafts(programmeId: string, status = 'PENDING_REVIEW'): Prom
 
 export function getDraft(draftId: string): Promise<NoteDraft> {
   return fetchJson<NoteDraft>(`/api/ai/drafts/${encodeURIComponent(draftId)}`);
-}
-
-export function createDraft(body: {
-  programmeId: string;
-  section: SectionKey;
-  scope: NoteScope;
-  question: string;
-}): Promise<NoteDraft> {
-  return postJson<NoteDraft>('/api/ai/drafts', body);
 }
 
 export function updateDraft(draftId: string, body: string): Promise<NoteDraft> {

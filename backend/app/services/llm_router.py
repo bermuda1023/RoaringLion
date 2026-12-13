@@ -11,10 +11,13 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from typing import Any, Literal
 
 import httpx
+
+logger = logging.getLogger(__name__)
 from pydantic import Field
 
 from app.db.database import get_session
@@ -136,6 +139,48 @@ def _load_raw_ai_settings() -> dict[str, Any]:
     return {}
 
 
+def _provider_from_model(model: str) -> str | None:
+    name = (model or "").strip().lower()
+    if name.startswith("grok"):
+        return "GROK"
+    if name.startswith("claude"):
+        return "ANTHROPIC"
+    if name.startswith("gemini"):
+        return "GEMINI"
+    if name.startswith("gpt"):
+        return "OPENAI"
+    return None
+
+
+def _provider_from_key(key: str) -> str | None:
+    token = (key or "").strip()
+    if token.startswith("xai-"):
+        return "GROK"
+    if token.startswith("sk-ant-"):
+        return "ANTHROPIC"
+    if token.startswith("AIza"):
+        return "GEMINI"
+    if token.startswith("sk-"):
+        return "OPENAI"
+    return None
+
+
+def _route_saved_key(model: str, stored_key: str, base_url: str) -> tuple[str, str, str, str] | None:
+    """Use a key saved on Auto-detect. A model prefix wins, then the key prefix, then a base URL."""
+    guessed = _provider_from_model(model) or (_provider_from_key(stored_key) if stored_key else None)
+    if guessed == "GROK" and stored_key:
+        return "GROK", (model or DEFAULT_MODELS["GROK"]), stored_key, GROK_BASE_URL
+    if guessed == "ANTHROPIC" and stored_key:
+        return "ANTHROPIC", (model or DEFAULT_MODELS["ANTHROPIC"]), stored_key, "https://api.anthropic.com"
+    if guessed == "GEMINI" and stored_key:
+        return "GEMINI", (model or DEFAULT_MODELS["GEMINI"]), stored_key, "https://generativelanguage.googleapis.com"
+    if guessed == "OPENAI" and stored_key:
+        return "OPENAI", (model or DEFAULT_MODELS["OPENAI"]), stored_key, (base_url or "https://api.openai.com/v1")
+    if base_url:
+        return "OPENAI_COMPATIBLE", (model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]), (stored_key or "local"), base_url
+    return None
+
+
 def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str, str, str]:
     """Return (provider, model, api_key, base_url). Falls back to DATA_SYNTHESIS if unconfigured."""
     cfg = raw if raw is not None else _load_raw_ai_settings()
@@ -163,10 +208,12 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
     if pref_prov == "GEMINI" and (stored_key or gem_key):
         return "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), (stored_key or gem_key), "https://generativelanguage.googleapis.com"
 
-    # Auto-detect still uses a saved key when the chosen model is Grok.
-    # Otherwise a pasted key sits unused and an environment key, if any, is called instead.
-    if pref_prov == "AUTO" and stored_key and pref_model.lower().startswith("grok"):
-        return "GROK", pref_model, stored_key, GROK_BASE_URL
+    # Auto-detect uses a saved key. The model name wins, then the key prefix.
+    # An unrecognized saved key is left unused so an environment key can still match.
+    if pref_prov == "AUTO" and stored_key:
+        routed = _route_saved_key(pref_model, stored_key, pref_url)
+        if routed is not None:
+            return routed
 
     # AUTO resolution across configured environment keys
     if gem_key:
@@ -241,8 +288,8 @@ def _replace_section_instructions(incoming: dict[str, str]) -> dict[str, str]:
 def get_ai_settings() -> AiSettingsOut:
     raw = _load_raw_ai_settings()
     resolved_prov, _, resolved_key, _ = resolve_active_provider(raw)
-    stored_key = str(raw.get("api_key") or "").strip()
-    eff_key = stored_key or resolved_key
+    # Report the key the router will actually send. "local" means an endpoint with no secret.
+    report_key = "" if resolved_key == "local" else resolved_key
     prov_val = str(raw.get("provider") or "AUTO").upper()
     if prov_val not in _KNOWN_PROVIDERS:
         prov_val = "AUTO"
@@ -251,8 +298,8 @@ def get_ai_settings() -> AiSettingsOut:
         provider=prov_val,  # type: ignore[arg-type]
         model=str(raw.get("model") or ""),
         base_url=str(raw.get("base_url") or ""),
-        has_api_key=bool(eff_key),
-        masked_api_key=_mask_key(eff_key),
+        has_api_key=resolved_prov != "DATA_SYNTHESIS" and bool(resolved_key),
+        masked_api_key=_mask_key(report_key),
         automation_mode="AUTO_PIPELINE" if mode_val == "AUTO_PIPELINE" else "COPILOT",
         active_resolved_provider=resolved_prov,
         section_modes=_stored_section_modes(raw),
@@ -341,6 +388,7 @@ def complete_json_agnostic(
             if resp.status_code == 200:
                 message = (resp.json().get("choices") or [{}])[0].get("message") or {}
                 return _provider_reply(message, keep_prose=prov == "GROK"), prov, model
+            logger.warning("AI provider %s returned HTTP %s", prov, resp.status_code)
 
         elif prov == "ANTHROPIC":
             resp = httpx.post(
@@ -383,12 +431,13 @@ def complete_json_agnostic(
             if resp.status_code == 200:
                 txt = resp.json()["content"][0]["text"]
                 return _extract_json_dict(txt), prov, model
+            logger.warning("AI provider %s returned HTTP %s", prov, resp.status_code)
 
         elif prov == "GEMINI":
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             resp = httpx.post(
                 url,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 json={
                     "systemInstruction": {"parts": [{"text": system_prompt + " Return strictly valid JSON."}]},
                     "contents": [
@@ -417,8 +466,10 @@ def complete_json_agnostic(
                 if candidates:
                     txt = candidates[0]["content"]["parts"][0]["text"]
                     return _extract_json_dict(txt), prov, model
-    except Exception:
-        pass
+            else:
+                logger.warning("AI provider %s returned HTTP %s", prov, resp.status_code)
+    except Exception as exc:
+        logger.warning("AI provider %s call failed (%s)", prov, type(exc).__name__)
 
     return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
 
@@ -456,9 +507,10 @@ def _provider_reply(message: Any, *, keep_prose: bool) -> dict[str, Any] | None:
             if not answer:
                 parsed = {**parsed, "answer": headline}
             return parsed
+        return parsed
     if keep_prose and text:
         return {"headline": "", "answer": text}
-    return parsed if isinstance(parsed, dict) else None
+    return None
 
 
 def _extract_json_dict(text: str) -> dict[str, Any] | None:

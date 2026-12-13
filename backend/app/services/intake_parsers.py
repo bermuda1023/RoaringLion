@@ -891,10 +891,12 @@ def _pictures_from_page(page: Any, page_number: int) -> tuple[list[tuple[int, st
     return [], reasons
 
 
-def _saved_provider_key() -> str:
-    from app.services.llm_router import _load_raw_ai_settings
+def _provider_ready() -> bool:
+    """True when the platform AI settings will call a provider, including an environment key."""
+    from app.services.llm_router import resolve_active_provider
 
-    return str(_load_raw_ai_settings().get("api_key") or "").strip()
+    provider, _model, key, _url = resolve_active_provider()
+    return provider != "DATA_SYNTHESIS" and bool(str(key or "").strip())
 
 
 def _confidence(extracted: IntakeExtractedData, key: str) -> float:
@@ -955,7 +957,7 @@ def _call_provider(
     """One chat call. Returns (ok|no-key|failed, parsed JSON). Does not invent a payload."""
     from app.services.llm_router import complete_json_agnostic
 
-    if not _saved_provider_key():
+    if not _provider_ready():
         return "no-key", None
     snippet = (source_text or "").strip()[:_PROVIDER_TEXT_CHARS]
     payload: dict[str, Any] = {
@@ -1325,7 +1327,7 @@ def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], lis
     pictures: list[tuple[int, str, bytes]] = []
     notes: list[str] = []
     gaps: dict[str, list[int]] = {}
-    saw_picture = False
+    truncated_text = False
     total_chars = 0
     for index in range(limit):
         page = reader.pages[index]
@@ -1334,8 +1336,6 @@ def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], lis
             txt = page.extract_text() or ""
             if _text_is_thin(txt):
                 page_pictures, reasons = _pictures_from_page(page, page_number)
-                if page_pictures or reasons:
-                    saw_picture = True
                 pictures.extend(page_pictures)
                 for reason, pages in reasons.items():
                     gaps.setdefault(reason, []).extend(pages)
@@ -1343,14 +1343,18 @@ def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], lis
             piece = txt
             if total_chars < MAX_TEXT_CHARS:
                 room = MAX_TEXT_CHARS - total_chars
+                if len(piece) > room:
+                    truncated_text = True
                 chunks.append(piece[:room])
                 total_chars += min(len(piece), room)
+            elif piece.strip():
+                truncated_text = True
             # Later picture pages are still collected. Text past the cap is not.
         finally:
             del page
     for reason, pages in gaps.items():
         notes.append(_page_warning(pages, reason))
-    if saw_picture and total_pages > _MAX_PICTURE_PAGES:
+    if total_pages > _MAX_PICTURE_PAGES:
         first = _MAX_PICTURE_PAGES + 1
         if first == total_pages:
             notes.append(f"Page {first} was not read. Only the first {_MAX_PICTURE_PAGES} pages are sent.")
@@ -1358,6 +1362,8 @@ def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], lis
             notes.append(
                 f"Pages {first}-{total_pages} were not read. Only the first {_MAX_PICTURE_PAGES} pages are sent."
             )
+    if truncated_text:
+        notes.append(f"The text was cut at {MAX_TEXT_CHARS:,} characters. Later text was not read.")
     return "\n".join(chunks).strip(), pictures, notes
 
 
@@ -2619,18 +2625,17 @@ def _extract_exposure_with_ai(
     filename: str,
     default_currency: str = "USD",
 ) -> list[YearlyExposureFactor]:
-    """Optional AI-assisted yearly exposure extractor when OPENAI_API_KEY or ANTHROPIC_API_KEY is configured."""
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not openai_key and not anthropic_key:
+    """Optional yearly exposure extractor through the platform AI settings."""
+    from app.services.llm_router import complete_json_agnostic, resolve_active_provider
+
+    provider, _model, key, _url = resolve_active_provider()
+    if provider == "DATA_SYNTHESIS" or not str(key or "").strip():
         return []
     if not re.search(r"\b(?:tiv|total\s+insured|policy\s+count|policies|premium|gwp|exposure)\b", text, re.I):
         return []
     if not _consume_exposure_ai_rate_limit_slot():
         logger.warning("Exposure AI extraction rate limit reached for '%s'; falling back to heuristic-only.", filename)
         return []
-
-    import httpx
 
     snippet = text[:EXPOSURE_AI_MAX_SNIPPET_CHARS]
     system_prompt = (
@@ -2641,53 +2646,14 @@ def _extract_exposure_with_ai(
         "Return an empty list if no yearly exposure history is present."
     )
     try:
-        parsed_rows: list[Any] = []
-        if openai_key:
-            model = os.getenv("ROARING_LION_AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-            base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-            resp = httpx.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "temperature": 0.0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": snippet},
-                    ],
-                },
-                timeout=EXPOSURE_AI_TIMEOUT_SEC,
-            )
-            resp.raise_for_status()
-            payload = json.loads(resp.json()["choices"][0]["message"]["content"])
-            parsed_rows = payload.get("exposureHistory", []) if isinstance(payload, dict) else []
-        elif anthropic_key:
-            model = os.getenv("ROARING_LION_ANTHROPIC_MODEL", "claude-3-5-haiku-latest").strip() or "claude-3-5-haiku-latest"
-            resp = httpx.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": anthropic_key,
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "max_tokens": 1200,
-                    "temperature": 0.0,
-                    "system": system_prompt,
-                    "messages": [{"role": "user", "content": snippet}],
-                },
-                timeout=EXPOSURE_AI_TIMEOUT_SEC,
-            )
-            resp.raise_for_status()
-            blocks = resp.json().get("content", [])
-            raw_txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-            m = re.search(r"\{[\s\S]*\}", raw_txt)
-            if m:
-                payload = json.loads(m.group(0))
-                parsed_rows = payload.get("exposureHistory", []) if isinstance(payload, dict) else []
-
+        parsed, used, _used_model = complete_json_agnostic(
+            system_prompt=system_prompt,
+            user_payload={"text": snippet},
+            timeout_s=EXPOSURE_AI_TIMEOUT_SEC,
+        )
+        if used == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
+            return []
+        parsed_rows = parsed.get("exposureHistory", [])
         out: list[YearlyExposureFactor] = []
         for item in parsed_rows:
             if not isinstance(item, dict):
@@ -2714,7 +2680,11 @@ def _extract_exposure_with_ai(
                 )
         return _merge_yearly_exposures(out)
     except Exception as exc:
-        logger.warning("AI exposure extraction failed for '%s'; continuing with heuristic results: %s", filename, exc)
+        logger.warning(
+            "AI exposure extraction failed for '%s' (%s); continuing with heuristic results.",
+            filename,
+            type(exc).__name__,
+        )
         return []
 
 

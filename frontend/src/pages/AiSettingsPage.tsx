@@ -20,7 +20,6 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
   const [model, setModel] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
-  const [automationMode, setAutomationMode] = useState<AiSettings['automationMode']>('COPILOT');
   const [instructions, setInstructions] = useState<Partial<Record<SectionKey, string>>>({});
   const [dirty, setDirty] = useState<Partial<Record<SectionKey, boolean>>>({});
   const dirtyRef = useRef(dirty);
@@ -33,7 +32,6 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
     setProvider(settings.provider);
     setModel(settings.model);
     setBaseUrl(settings.baseUrl);
-    setAutomationMode(settings.automationMode);
     setInstructions((current) => {
       const next = { ...settings.sectionInstructions };
       for (const section of SECTIONS) {
@@ -48,7 +46,35 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
     setBusy('provider');
     setError(null);
     try {
-      await saveProviderSettings(settings, { provider, model, baseUrl, automationMode, apiKey });
+      await saveProviderSettings(settings, {
+        provider,
+        model,
+        baseUrl,
+        automationMode: settings.automationMode,
+        apiKey,
+      });
+      setApiKey('');
+      void qc.invalidateQueries({ queryKey: ['ai-settings'] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onClearKey = async () => {
+    if (!settings) return;
+    setBusy('provider');
+    setError(null);
+    try {
+      await saveProviderSettings(settings, {
+        provider,
+        model,
+        baseUrl,
+        automationMode: settings.automationMode,
+        apiKey: '',
+        clearApiKey: true,
+      });
       setApiKey('');
       void qc.invalidateQueries({ queryKey: ['ai-settings'] });
     } catch (err) {
@@ -163,22 +189,19 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
                 onChange={(event) => setApiKey(event.target.value)}
               />
             </label>
-            <div className="ask-seg" role="radiogroup" aria-label="Automation">
-              {(['COPILOT', 'AUTO_PIPELINE'] as const).map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  role="radio"
-                  aria-checked={automationMode === item}
-                  onClick={() => setAutomationMode(item)}
-                >
-                  {item === 'COPILOT' ? 'Co-pilot' : 'Auto-pipeline'}
-                </button>
-              ))}
+            <div className="ask-actions">
+              <button type="button" className="btn" disabled={busy === 'provider'} onClick={() => void onSaveProvider()}>
+                Save AI settings
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={busy === 'provider' || !settings.hasApiKey}
+                onClick={() => void onClearKey()}
+              >
+                Clear key
+              </button>
             </div>
-            <button type="button" className="btn" disabled={busy === 'provider'} onClick={() => void onSaveProvider()}>
-              Save AI settings
-            </button>
             <p className="ask-muted">Saving the provider does not change section modes or instructions.</p>
           </section>
           <div className="ai-settings-grid">

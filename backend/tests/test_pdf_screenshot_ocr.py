@@ -728,6 +728,89 @@ def test_a_picture_too_large_to_decode_is_named_and_not_loaded(monkeypatch):
     assert sent == [2]
 
 
+def _drop_provider_env(monkeypatch) -> None:
+    for name in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "XAI_API_KEY",
+        "ROARING_LION_OPENAI_API_KEY",
+        "ROARING_LION_ANTHROPIC_API_KEY",
+        "ROARING_LION_GEMINI_API_KEY",
+        "ROARING_LION_AI_PROVIDER",
+        "ROARING_LION_AI_MODEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_an_environment_key_fills_fields_when_nothing_is_saved(monkeypatch):
+    _drop_provider_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-intake-key")
+    calls: list[str] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(url)
+        assert (headers or {}).get("Authorization") == "Bearer sk-env-intake-key"
+        return _Response(
+            200,
+            {"choices": [{"message": {"content": '{"answer": "Cedent: Northwind Assurance"}'}}]},
+        )
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    _clear_settings()
+    try:
+        parsed = parse_submission_bytes(
+            b"Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.\n",
+            filename="slip.txt",
+        )
+    finally:
+        _clear_settings()
+    assert calls
+    assert FIELDS_UNREAD_NO_KEY not in parsed.extracted.warnings
+    assert "pictures were not read" not in " ".join(parsed.extracted.warnings).lower()
+
+
+def test_auto_without_any_key_says_no_key_is_configured(monkeypatch):
+    _drop_provider_env(monkeypatch)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the provider was called without a key")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", boom)
+    _clear_settings()
+    try:
+        parsed = parse_submission_bytes(
+            b"Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.\n",
+            filename="slip.txt",
+        )
+    finally:
+        _clear_settings()
+    assert FIELDS_UNREAD_NO_KEY in parsed.extracted.warnings
+    assert "no AI key is configured" in FIELDS_UNREAD_NO_KEY
+
+
+def test_a_text_pdf_names_pages_and_characters_that_were_cut(monkeypatch):
+    _drop_provider_env(monkeypatch)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("a capped text page was sent to the provider")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", boom)
+    line = "Cedent Northwind Assurance writes a Gulf wind programme with a stated limit and attachment."
+    _clear_settings()
+    try:
+        monkeypatch.setattr("app.services.intake_parsers._MAX_PICTURE_PAGES", 2)
+        paged = parse_submission_bytes(_stack_pdfs([_text_pdf([line]) for _ in range(3)]), filename="paged.pdf")
+        monkeypatch.setattr("app.services.intake_parsers._MAX_PICTURE_PAGES", 48)
+        monkeypatch.setattr("app.services.intake_parsers.MAX_TEXT_CHARS", 30)
+        clipped = parse_submission_bytes(_text_pdf([line]), filename="clipped.pdf")
+    finally:
+        _clear_settings()
+    assert "Page 3 was not read. Only the first 2 pages are sent." in paged.extracted.warnings
+    assert "The text was cut at 30 characters. Later text was not read." in clipped.extracted.warnings
+
+
 def json_lib_answer(answer: str) -> str:
     return json.dumps(
         {

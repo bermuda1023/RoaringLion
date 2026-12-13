@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -561,3 +563,192 @@ def test_rollup_without_a_bound_book_names_the_missing_input():
     assert "portfolio_rollup" in unknown["missing"][0]
     assert "programme_dag" in unknown["missing"][0]
     assert "deal_analytics" in unknown["missing"][0]
+
+
+def test_auto_detect_uses_a_saved_key_from_its_prefix_or_model(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "env-gemini-should-not-win")
+    cases = [
+        ("sk-openai-1234", "", "OPENAI", "sk-openai-1234"),
+        ("sk-ant-anthropic-1234", "", "ANTHROPIC", "sk-ant-anthropic-1234"),
+        ("AIza-gemini-1234", "", "GEMINI", "AIza-gemini-1234"),
+        ("xai-grok-1234", "", "GROK", "xai-grok-1234"),
+        ("sk-openai-1234", "grok-4", "GROK", "sk-openai-1234"),
+        ("xai-grok-1234", "claude-sonnet", "ANTHROPIC", "xai-grok-1234"),
+    ]
+    for key, model, provider, used in cases:
+        got = resolve_active_provider({"provider": "AUTO", "model": model, "api_key": key, "base_url": ""})
+        assert got[0] == provider, key
+        assert got[2] == used
+    mystery = resolve_active_provider({"provider": "AUTO", "model": "", "api_key": "mystery-key", "base_url": ""})
+    assert mystery[0] == "GEMINI"
+    assert mystery[2] == "env-gemini-should-not-win"
+    explicit = resolve_active_provider(
+        {"provider": "OPENAI", "model": "", "api_key": "xai-not-grok", "base_url": ""}
+    )
+    assert explicit[0] == "OPENAI"
+    assert explicit[2] == "xai-not-grok"
+
+
+def test_saved_auto_key_is_reported_as_the_key_that_will_be_used(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "env-gemini-key")
+    try:
+        saved = _put(provider="AUTO", model="", apiKey="sk-test-key-9876")
+        assert saved["provider"] == "AUTO"
+        assert saved["hasApiKey"] is True
+        assert saved["activeResolvedProvider"] == "OPENAI"
+        assert saved["maskedApiKey"].endswith("9876")
+        assert "sk-test-key-9876" not in saved["maskedApiKey"]
+        unused = _put(provider="AUTO", model="", baseUrl="", apiKey="mystery-key-zzzz")
+        assert unused["activeResolvedProvider"] == "GEMINI"
+        assert unused["hasApiKey"] is True
+        assert "zzzz" not in unused["maskedApiKey"]
+        assert unused["maskedApiKey"].endswith("-key")
+    finally:
+        _clear_settings()
+
+
+def test_grok_keeps_structured_json_that_is_not_an_answer(monkeypatch):
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"executive_summary": "Gulf wind."}'}}]}
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(
+        llm_router,
+        "resolve_active_provider",
+        lambda raw=None: ("GROK", "grok-4", "xai-test-key", GROK_BASE_URL),
+    )
+    parsed, provider, _model = complete_json_agnostic(system_prompt="Return JSON.", user_payload={"text": "slip"})
+    assert provider == "GROK"
+    assert parsed == {"executive_summary": "Gulf wind."}
+
+
+def test_grok_wraps_prose_that_is_not_json(monkeypatch):
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "Plain words about the slip."}}]}
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(
+        llm_router,
+        "resolve_active_provider",
+        lambda raw=None: ("GROK", "grok-4", "xai-test-key", GROK_BASE_URL),
+    )
+    parsed, _provider, _model = complete_json_agnostic(system_prompt="Answer.", user_payload={"text": "slip"})
+    assert parsed == {"headline": "", "answer": "Plain words about the slip."}
+
+
+def test_gemini_key_is_sent_as_a_header(monkeypatch):
+    captured: dict = {}
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": '{"answer": "ok"}'}]}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers or {}
+        return Response()
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    monkeypatch.setattr(
+        llm_router,
+        "resolve_active_provider",
+        lambda raw=None: ("GEMINI", "gemini-2.5-flash", "AIza-header-key", "https://generativelanguage.googleapis.com"),
+    )
+    parsed, provider, _model = complete_json_agnostic(system_prompt="Return JSON.", user_payload={"text": "slip"})
+    assert provider == "GEMINI"
+    assert parsed == {"answer": "ok"}
+    assert "key=" not in captured["url"]
+    assert "AIza-header-key" not in captured["url"]
+    assert captured["headers"]["x-goog-api-key"] == "AIza-header-key"
+
+
+def test_failed_provider_calls_are_logged_without_the_key(monkeypatch, caplog):
+    secret = "sk-do-not-log-this-key"
+    monkeypatch.setattr(
+        llm_router,
+        "resolve_active_provider",
+        lambda raw=None: ("OPENAI", "gpt-4o", secret, "https://api.openai.com/v1"),
+    )
+
+    class Denied:
+        status_code = 401
+
+        def json(self):
+            return {"error": secret}
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", lambda *args, **kwargs: Denied())
+    with caplog.at_level(logging.WARNING, logger="app.services.llm_router"):
+        parsed, provider, _model = complete_json_agnostic(system_prompt="Return JSON.", user_payload={"text": "slip"})
+    assert parsed is None
+    assert provider == "DATA_SYNTHESIS"
+    assert "HTTP 401" in caplog.text
+    assert secret not in caplog.text
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError(f"request failed for {secret}")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", explode)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.services.llm_router"):
+        complete_json_agnostic(system_prompt="Return JSON.", user_payload={"text": "slip"})
+    assert "RuntimeError" in caplog.text
+    assert secret not in caplog.text
+
+
+def test_pcs_matching_uses_a_saved_grok_key_and_omits_temperature(monkeypatch):
+    from app.services.pcs_catalog import PcsMatchInputRow, match_pcs_events, reset_pcs_ai_rate_limit
+
+    reset_pcs_ai_rate_limit()
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    captured: dict = {}
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"matches": [{"index": 0, "pcsSerial": "PCS 2258", "confidence": 0.91, "rationale": "Ian"}]}'
+                        }
+                    }
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["body"] = json or {}
+        return Response()
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    try:
+        _put(provider="GROK", model="grok-4", apiKey="xai-pcs-key")
+        result = match_pcs_events(
+            [
+                PcsMatchInputRow(
+                    occurrence_date="2022-09-29",
+                    year=2022,
+                    description="SW FL Cat 4 Landfall",
+                    peril_cause="Windstorm",
+                )
+            ],
+            use_ai=True,
+        )
+    finally:
+        _clear_settings()
+        reset_pcs_ai_rate_limit()
+    assert result.provider == "GROK"
+    assert result.matches[0] is not None
+    assert result.matches[0].pcs_serial == "PCS 2258"
+    assert "temperature" not in captured["body"]
+    assert captured["url"] == f"{GROK_BASE_URL}/chat/completions"

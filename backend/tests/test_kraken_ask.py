@@ -11,7 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.db.database import get_session
-from app.db.models import SubmissionDraftRecord
+from datetime import datetime, timezone
+
+from app.db.models import AiNoteDraftRecord, SubmissionDraftRecord
 from app.exposure.catalog import (
     REGION_PERIL_GEOS,
     _base_tiv_m_for_contract,
@@ -30,6 +32,7 @@ from app.services.kraken_ask import (
     build_comparison,
     refresh_notes_for_new_file,
     schedule_renewal_generations,
+    section_may_use_web,
     tiv_delta,
 )
 
@@ -831,3 +834,81 @@ def test_free_question_uses_the_provider_when_one_is_configured(monkeypatch):
     assert "locationRows" not in captured["payload"]
     dumped = str(captured["payload"])
     assert "build_client_exposure_detail" not in dumped
+
+
+def test_negative_instructions_disable_web_for_every_section():
+    denied = [
+        "Do not use the web.",
+        "Don't use the web.",
+        "Do not use the internet.",
+        "no web",
+        "no internet",
+        "submission only",
+        "Quote the slip only.",
+    ]
+    for text in denied:
+        assert section_may_use_web("EXECUTIVE_SUMMARY", text) is False
+        assert section_may_use_web("KEY_TERMS", text) is False
+    assert section_may_use_web("EXECUTIVE_SUMMARY", "Record the public web separately from the submission.") is True
+    assert section_may_use_web("KEY_TERMS", "Check the public web.") is True
+    assert section_may_use_web("EXECUTIVE_SUMMARY", "See the company website.") is True
+    assert section_may_use_web("KEY_TERMS", "See the company website.") is False
+
+
+def test_an_empty_note_rewrite_includes_gated_web_excerpts(monkeypatch):
+    _forbid_location_reads(monkeypatch)
+    web_calls: list[str] = []
+
+    def fake_web(query: str):
+        web_calls.append(query)
+        return [
+            WebExcerpt(
+                title="Farmers public page",
+                url="https://example.test/farmers",
+                excerpt="The public page names the group and gives no limit.",
+            )
+        ]
+
+    calls: list[dict] = []
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        calls.append(user_payload)
+        lines = [f"From the web ({item['url']}): {item['excerpt']}" for item in user_payload.get("webExcerpts") or []]
+        return {"headline": "Rewritten", "answer": "\n".join(lines) or "No web."}, "GEMINI", "gemini-test"
+
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", fake_web)
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES"},
+        sectionInstructions={"EXECUTIVE_SUMMARY": "Record the public web separately from the submission."},
+    )
+    programme = _create("EmptyRewrite", status="BOUND")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-empty-web")
+    now = datetime.now(timezone.utc)
+    draft_id = f"aid-empty-{uuid.uuid4().hex[:8]}"
+    with get_session() as db:
+        db.add(
+            AiNoteDraftRecord(
+                draft_id=draft_id,
+                programme_id=pid,
+                section="EXECUTIVE_SUMMARY",
+                category="UNDERWRITING",
+                scope="programme",
+                status="PENDING_REVIEW",
+                body="The pictures were not read.",
+                sourced_fallback=True,
+                trigger="FILES",
+                idempotency_key=f"files:{pid}:EXECUTIVE_SUMMARY:hash-empty-web",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.commit()
+    created = refresh_notes_for_new_file(pid, "hash-empty-web", _STORE)
+    assert created == []
+    assert web_calls == [f"{programme['cedentName']} {programme['programmeName']}"]
+    assert calls and calls[0]["webExcerpts"][0]["url"] == "https://example.test/farmers"
+    saved = client.get(f"/api/ai/drafts/{draft_id}").json()
+    assert "From the web (https://example.test/farmers):" in saved["body"]
+    assert any(source["id"] == "web:https://example.test/farmers" for source in saved["sources"])

@@ -151,5 +151,25 @@ describe('AI settings page', () => {
     expect(kept.provider).toBe('GROK');
     expect(kept.model).toBe('grok-4-fast');
     expect(kept.apiKey).toBeNull();
+    expect(screen.queryByRole('radiogroup', { name: 'Automation' })).toBeNull();
+  });
+
+  it('clears a saved key and leaves a blank save as keep', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings')) return json(SETTINGS);
+      return json({});
+    });
+
+    renderPage();
+    expect(await screen.findByRole('button', { name: 'Clear key' })).toBeTruthy();
+    expect(screen.queryByRole('radiogroup', { name: 'Automation' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Clear key' }));
+    await waitFor(() => expect(puts(fetchSpy).length).toBe(1));
+    const cleared = puts(fetchSpy)[0] as Record<string, unknown>;
+    expect(cleared.apiKey).toBe('');
+    expect(cleared.automationMode).toBe('COPILOT');
+    expect(cleared.provider).toBe('GEMINI');
+    expect(cleared).not.toHaveProperty('sectionModes');
   });
 });

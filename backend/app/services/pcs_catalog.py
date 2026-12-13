@@ -4,9 +4,9 @@ Designed to stay lightweight on 2 GB RAM containers (1400 MB process cap):
 - Seeded with major historical US PCS catastrophe events (1992-2025).
 - Supports drop-in external dataset loading via `ROARING_LION_PCS_CATALOG_PATH` (JSON or CSV)
   or programmatic registration via `register_pcs_catalog_loader(fn)` for DB-backed datasets.
-- Uses AI matching (OpenAI / Anthropic via `httpx`, zero extra SDK deps) when an API key
-  is configured, with a strong deterministic fallback (date window + storm/event name fuzzy
-  match + peril + state/region) so it works reliably out of the box without API keys.
+- Uses the platform AI settings when a provider is configured, with a strong deterministic
+  fallback (date window + storm/event name fuzzy match + peril + state/region) so it works
+  reliably out of the box without API keys.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-import httpx
 from pydantic import Field
 
 from app.models.common import CamelModel
@@ -114,9 +113,12 @@ class PcsMatchRequest(CamelModel):
     use_ai: bool = True
 
 
+_MatchProvider = Literal["OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE", "DETERMINISTIC"]
+
+
 class PcsMatchResponse(CamelModel):
     matches: list[PcsEventMatch | None] = Field(default_factory=list)
-    provider: Literal["OPENAI", "ANTHROPIC", "DETERMINISTIC"] = "DETERMINISTIC"
+    provider: _MatchProvider = "DETERMINISTIC"
     catalog_size: int = 0
 
 
@@ -690,20 +692,23 @@ def _top_candidates_for_ai(
     return [ev for _, ev in scored[:max_candidates]]
 
 
-def _active_ai_provider() -> Literal["OPENAI", "ANTHROPIC", "DETERMINISTIC"]:
-    if os.getenv("OPENAI_API_KEY", "").strip():
-        return "OPENAI"
-    if os.getenv("ANTHROPIC_API_KEY", "").strip():
-        return "ANTHROPIC"
+def _configured_match_provider() -> _MatchProvider:
+    """The provider the platform AI settings will actually call."""
+    from app.services.llm_router import resolve_active_provider
+
+    provider, _model, key, _url = resolve_active_provider()
+    if provider == "DATA_SYNTHESIS" or not str(key or "").strip():
+        return "DETERMINISTIC"
+    if provider in ("OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE"):
+        return provider
     return "DETERMINISTIC"
 
 
 def _call_ai_pcs_matcher(
     indexed_rows: list[tuple[int, PcsMatchInputRow]],
     candidates: list[PcsEventRecord],
-    provider: Literal["OPENAI", "ANTHROPIC"],
 ) -> list[dict[str, Any]] | None:
-    """Invoke configured LLM provider (OpenAI or Anthropic) on a bounded slice of ambiguous loss rows."""
+    """Ask the configured platform provider to match a bounded slice of ambiguous loss rows."""
     if not indexed_rows or not candidates:
         return None
 
@@ -749,63 +754,21 @@ def _call_ai_pcs_matcher(
         "ONLY select a pcsSerial from the provided candidate catalog, or null if no event clearly matches. "
         "Return strict JSON: {\"matches\": [{\"index\": 0, \"pcsSerial\": \"PCS 2258\" or null, \"confidence\": 0.0-1.0, \"rationale\": \"short explanation\"}]}"
     )
-    user_prompt = json.dumps({"candidates": catalog_summary, "losses": rows_payload})
+    from app.services.llm_router import complete_json_agnostic
 
     try:
-        if provider == "OPENAI":
-            api_key = os.getenv("OPENAI_API_KEY", "").strip()
-            model = os.getenv("ROARING_LION_AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-            base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-            resp = httpx.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "temperature": 0.0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-                timeout=12.0,
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-            return parsed.get("matches") if isinstance(parsed, dict) else None
-
-        if provider == "ANTHROPIC":
-            api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-            model = os.getenv("ROARING_LION_ANTHROPIC_MODEL", "claude-3-5-haiku-latest").strip() or "claude-3-5-haiku-latest"
-            resp = httpx.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "max_tokens": 1200,
-                    "temperature": 0.0,
-                    "system": system_prompt,
-                    "messages": [{"role": "user", "content": user_prompt}],
-                },
-                timeout=12.0,
-            )
-            resp.raise_for_status()
-            blocks = resp.json().get("content", [])
-            text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-            m = re.search(r"\{[\s\S]*\}", text)
-            if not m:
-                return None
-            parsed = json.loads(m.group(0))
-            return parsed.get("matches") if isinstance(parsed, dict) else None
+        parsed, used, _model = complete_json_agnostic(
+            system_prompt=system_prompt,
+            user_payload={"candidates": catalog_summary, "losses": rows_payload},
+            timeout_s=12.0,
+        )
     except Exception as exc:
-        logger.warning("AI PCS matching failed (%s); falling back to deterministic matcher: %s", provider, exc)
+        logger.warning("AI PCS matching failed (%s); falling back to deterministic matcher.", type(exc).__name__)
         return None
-    return None
+    if used == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
+        return None
+    matches = parsed.get("matches")
+    return matches if isinstance(matches, list) else None
 
 
 def match_pcs_events(
@@ -833,19 +796,19 @@ def match_pcs_events(
     ]
 
     by_serial = {ev.pcs_serial.upper(): ev for ev in events}
-    provider: Literal["OPENAI", "ANTHROPIC", "DETERMINISTIC"] = _active_ai_provider() if use_ai else "DETERMINISTIC"
+    provider: _MatchProvider = _configured_match_provider() if use_ai else "DETERMINISTIC"
 
     ai_by_idx: dict[int, PcsEventMatch | None] = {}
-    used_provider: Literal["OPENAI", "ANTHROPIC", "DETERMINISTIC"] = "DETERMINISTIC"
+    used_provider: _MatchProvider = "DETERMINISTIC"
 
-    if provider in ("OPENAI", "ANTHROPIC") and ambiguous_indexed:
+    if provider != "DETERMINISTIC" and ambiguous_indexed:
         bounded_ambiguous = ambiguous_indexed[:MAX_AI_ROWS_PER_REQUEST]
         ambiguous_idx_set = {idx for idx, _ in bounded_ambiguous}
         if not _consume_ai_rate_limit_slot():
             logger.warning("PCS AI matching rate limit reached; falling back to deterministic matcher.")
         else:
             candidates = _top_candidates_for_ai([r for _, r in bounded_ambiguous], events)
-            ai_results = _call_ai_pcs_matcher(bounded_ambiguous, candidates, provider)
+            ai_results = _call_ai_pcs_matcher(bounded_ambiguous, candidates)
             if isinstance(ai_results, list):
                 used_provider = provider
                 for item in ai_results:

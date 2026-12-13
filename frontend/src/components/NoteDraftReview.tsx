@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { acceptDraft, listDrafts, updateDraft } from '../ai/deskApi';
 import { SECTION_BY_KEY, type SectionKey } from '../ai/sections';
 import type { NoteDraft } from '../ai/types';
@@ -12,11 +12,26 @@ export function NoteDraftReview({ programmeId }: { programmeId: string }) {
   });
   const [text, setText] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const applied = useRef<Record<string, string>>({});
 
   useEffect(() => {
-    const next: Record<string, string> = {};
-    for (const draft of draftsQ.data ?? []) next[draft.draftId] = draft.body;
-    setText(next);
+    const drafts = draftsQ.data ?? [];
+    setText((current) => {
+      const next: Record<string, string> = {};
+      for (const draft of drafts) {
+        const baseline = applied.current[draft.draftId];
+        const local = current[draft.draftId];
+        const unsaved =
+          baseline !== undefined && local !== undefined && local !== baseline && local !== draft.body;
+        if (unsaved) {
+          next[draft.draftId] = local;
+        } else {
+          next[draft.draftId] = draft.body;
+          applied.current[draft.draftId] = draft.body;
+        }
+      }
+      return next;
+    });
   }, [draftsQ.data]);
 
   const acceptMut = useMutation({
@@ -66,6 +81,16 @@ export function NoteDraftReview({ programmeId }: { programmeId: string }) {
             return (
               <div key={draft.draftId} data-testid={`note-draft-${draft.section}`}>
                 <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{label}</div>
+                {draft.sourcedFallback ? (
+                  <p role="status" data-testid={`note-fallback-${draft.section}`}>
+                    Data-only draft. A provider did not write this text.
+                  </p>
+                ) : (
+                  <p className="ask-muted" data-testid={`note-provider-${draft.section}`}>
+                    {draft.provider}
+                    {draft.model ? ` · ${draft.model}` : ''}
+                  </p>
+                )}
                 {draft.sources.length > 0 ? (
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
                     {draft.sources.map((source) => (
