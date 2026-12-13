@@ -586,11 +586,9 @@ def test_section_stays_until_a_new_file_then_the_draft_can_be_edited(monkeypatch
 
     def fake(*, system_prompt, user_payload, timeout_s=22.0):
         calls.append({"system": system_prompt, "payload": user_payload})
-        lines = []
-        for item in user_payload["submissionFiles"]:
-            lines.append(f"From the submission ({item['filename']}): {item['excerpt']}")
+        lines = [f"- **{item['filename']}:** {item['excerpt']}" for item in user_payload["submissionFiles"]]
         for item in user_payload.get("webExcerpts") or []:
-            lines.append(f"From the web ({item['url']}): {item['excerpt']}")
+            lines.append(f"- **Public web context:** {item['excerpt']} ({item['url']}) (public web)")
         return {"headline": user_payload["section"], "answer": "\n".join(lines)}, "GEMINI", "gemini-test"
 
     monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", fake_web)
@@ -625,6 +623,19 @@ def test_section_stays_until_a_new_file_then_the_draft_can_be_edited(monkeypatch
     executive_call = next(item for item in calls if item["payload"]["section"] == "EXECUTIVE_SUMMARY")
     terms_call = next(item for item in calls if item["payload"]["section"] == "KEY_TERMS")
     assert "Do not invent" in executive_call["system"]
+    assert "start it with 'From the submission:'" not in executive_call["system"]
+    assert "start it with 'From the web:'" not in executive_call["system"]
+    assert "bold lead-in" in executive_call["system"]
+    assert "Markdown table" in executive_call["system"]
+    assert "empty string" in executive_call["system"]
+    assert "Public web context" in executive_call["system"]
+    assert "(public web)" in executive_call["system"]
+    assert "disallows the web" in executive_call["system"]
+    assert "Do not use the web" not in executive_call["system"]
+    assert "start it with 'From the submission:'" not in terms_call["system"]
+    assert "Do not use the web" in terms_call["system"]
+    assert "Public web context" not in terms_call["system"]
+    assert "bold lead-in" in terms_call["system"]
     assert executive_call["payload"]["instruction"] == "Record the public web separately from the submission."
     assert executive_call["payload"]["webExcerpts"][0]["url"] == "https://example.test/farmers"
     assert executive_call["payload"]["submissionFiles"][0]["excerpt"] == "Limit USD 40m."
@@ -635,8 +646,10 @@ def test_section_stays_until_a_new_file_then_the_draft_can_be_edited(monkeypatch
     by_section = {item["section"]: item for item in pending}
     assert set(by_section) == {"EXECUTIVE_SUMMARY", "KEY_TERMS"}
     first = by_section["EXECUTIVE_SUMMARY"]
-    assert "From the submission (slip.txt): Limit USD 40m." in first["body"]
-    assert "From the web (https://example.test/farmers): The public page names the group and gives no limit." in first["body"]
+    assert "Limit USD 40m." in first["body"]
+    assert "https://example.test/farmers" in first["body"]
+    assert "The public page names the group and gives no limit." in first["body"]
+    assert "(public web)" in first["body"]
     assert "USD 999" not in first["body"]
     submission_source = next(source for source in first["sources"] if source["id"].startswith("submission:"))
     web_source = next(source for source in first["sources"] if source["id"].startswith("web:"))
@@ -647,7 +660,9 @@ def test_section_stays_until_a_new_file_then_the_draft_can_be_edited(monkeypatch
     assert web_source["id"] != submission_source["id"]
     terms = by_section["KEY_TERMS"]
     assert "From the web" not in terms["body"]
-    assert "From the submission (slip.txt): Limit USD 40m." in terms["body"]
+    assert "(public web)" not in terms["body"]
+    assert "https://example.test" not in terms["body"]
+    assert "Limit USD 40m." in terms["body"]
     assert all(not source["id"].startswith("web:") for source in terms["sources"])
 
     calls_after = len(calls)
@@ -676,14 +691,15 @@ def test_section_stays_until_a_new_file_then_the_draft_can_be_edited(monkeypatch
     assert latest["draftId"] != first["draftId"]
     assert latest["status"] == "PENDING_REVIEW"
     assert "Limit USD 55m." in latest["body"]
-    assert "From the web (https://example.test/farmers):" in latest["body"]
+    assert "https://example.test/farmers" in latest["body"]
+    assert "(public web)" in latest["body"]
     web_ids = [source["id"] for source in latest["sources"] if source["label"] == "Public web"]
     submission_ids = [source["id"] for source in latest["sources"] if source["label"] == "Submission"]
     assert web_ids == ["web:https://example.test/farmers"]
     assert submission_ids and all(item.startswith("submission:") for item in submission_ids)
     assert set(web_ids).isdisjoint(submission_ids)
 
-    edited = "From the submission (slip-2.txt): Limit USD 55m. Underwriter reviewed this before accepting."
+    edited = "- **Limit:** USD 55m. Underwriter reviewed this before accepting."
     patched = client.patch(f"/api/ai/drafts/{latest['draftId']}", json={"body": edited})
     assert patched.status_code == 200, patched.text
     assert patched.json()["body"] == edited
@@ -895,7 +911,10 @@ def test_an_empty_note_rewrite_includes_gated_web_excerpts(monkeypatch):
 
     def fake(*, system_prompt, user_payload, timeout_s=22.0):
         calls.append(user_payload)
-        lines = [f"From the web ({item['url']}): {item['excerpt']}" for item in user_payload.get("webExcerpts") or []]
+        lines = [
+            f"- **Public web context:** {item['excerpt']} ({item['url']}) (public web)"
+            for item in user_payload.get("webExcerpts") or []
+        ]
         return {"headline": "Rewritten", "answer": "\n".join(lines) or "No web."}, "GEMINI", "gemini-test"
 
     monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", fake_web)
@@ -932,7 +951,9 @@ def test_an_empty_note_rewrite_includes_gated_web_excerpts(monkeypatch):
     assert web_calls == [f"{programme['cedentName']} {programme['programmeName']}"]
     assert calls and calls[0]["webExcerpts"][0]["url"] == "https://example.test/farmers"
     saved = client.get(f"/api/ai/drafts/{draft_id}").json()
-    assert "From the web (https://example.test/farmers):" in saved["body"]
+    assert "https://example.test/farmers" in saved["body"]
+    assert "The public page names the group and gives no limit." in saved["body"]
+    assert "(public web)" in saved["body"]
     assert any(source["id"] == "web:https://example.test/farmers" for source in saved["sources"])
 
 
@@ -940,7 +961,7 @@ def test_a_new_reading_of_the_same_file_refreshes_unedited_notes(monkeypatch):
     _forbid_location_reads(monkeypatch)
 
     def fake(*, system_prompt, user_payload, timeout_s=22.0):
-        lines = [f"From the submission ({item['filename']}): {item['excerpt']}" for item in user_payload["submissionFiles"]]
+        lines = [f"- **{item['filename']}:** {item['excerpt']}" for item in user_payload["submissionFiles"]]
         return {"headline": user_payload["section"], "answer": "\n".join(lines)}, "GEMINI", "gemini-test"
 
     monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
@@ -977,7 +998,7 @@ def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error
     def fake(*, system_prompt, user_payload, timeout_s=22.0):
         calls.append(user_payload)
         excerpt = user_payload["submissionFiles"][0]["excerpt"]
-        return {"headline": "Fresh", "answer": f"From the submission: {excerpt}"}, "GEMINI", "gemini-test"
+        return {"headline": "Fresh", "answer": f"- **Limit:** {excerpt}"}, "GEMINI", "gemini-test"
 
     monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
     monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
@@ -1002,7 +1023,7 @@ def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error
     fresh = client.get(f"/api/ai/drafts/{body['draftIds'][0]}").json()
     assert "Limit USD 40m." in fresh["body"]
 
-    edited = "From the submission: Limit USD 40m. Reviewer kept this wording."
+    edited = "- **Limit:** USD 40m. Reviewer kept this wording."
     patched = client.patch(f"/api/ai/drafts/{fresh['draftId']}", json={"body": edited})
     assert patched.status_code == 200, patched.text
     calls_before_edit = len(calls)
@@ -1043,20 +1064,28 @@ def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error
 
 
 def test_manual_refresh_returns_before_the_model_and_reports_progress(monkeypatch):
-    """The click returns while the model is still working, and the status shows sections finishing."""
+    """The click returns while the model is still working.
+
+    Several sections start as one combined call (completed 0, total 1). When that
+    reply is not a full section list, the counter steps through each section.
+    """
     _forbid_location_reads(monkeypatch)
     release = threading.Event()
     entered = threading.Event()
+    combined_gate = threading.Event()
+    saw_combined = threading.Event()
 
     def fake(*, system_prompt, user_payload, timeout_s=22.0):
         if isinstance(user_payload.get("sections"), list):
+            saw_combined.set()
+            assert combined_gate.wait(5)
             return {"headline": "nope", "answer": "not split"}, "GEMINI", "gemini-test"
         if user_payload["section"] == "KEY_TERMS":
             entered.set()
             assert release.wait(5)
         return {
             "headline": user_payload["section"],
-            "answer": "From the submission: Limit USD 40m.",
+            "answer": "- **Limit:** USD 40m.",
         }, "GEMINI", "gemini-test"
 
     def boom(*_args, **_kwargs):
@@ -1081,22 +1110,29 @@ def test_manual_refresh_returns_before_the_model_and_reports_progress(monkeypatc
         body = started.json()
         assert body["state"] == "RUNNING"
         assert body["completed"] == 0
-        assert body["total"] == 2
+        assert body["total"] == 1
         assert body["draftIds"] == []
         again = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
         assert again.status_code == 200, again.text
         assert again.json()["state"] == "RUNNING"
+        assert again.json()["total"] == 1
+        assert saw_combined.wait(5)
+        combined_gate.set()
         assert entered.wait(5)
         seen = 0
+        stepped_total = 0
         deadline = time.time() + 5
         while time.time() < deadline:
             polled = client.get("/api/ai/notes/refresh", params={"programmeId": pid}).json()
             seen = polled["completed"]
-            if seen >= 1 and polled["state"] == "RUNNING":
+            stepped_total = polled["total"]
+            if seen >= 1 and polled["total"] == 2 and polled["state"] == "RUNNING":
                 break
             time.sleep(0.02)
         assert seen >= 1
+        assert stepped_total == 2
     finally:
+        combined_gate.set()
         release.set()
     done: dict = {}
     deadline = time.time() + 5
@@ -1115,15 +1151,17 @@ def test_manual_refresh_returns_before_the_model_and_reports_progress(monkeypatc
 def test_manual_refresh_uses_one_call_and_falls_back_when_the_reply_is_not_split(monkeypatch):
     _forbid_location_reads(monkeypatch)
     calls: list[dict] = []
+    prompts: list[str] = []
 
     def combined(*, system_prompt, user_payload, timeout_s=22.0):
+        prompts.append(system_prompt)
         calls.append(user_payload)
         return {
             "sections": [
                 {
                     "section": item["section"],
                     "headline": item["section"],
-                    "answer": f"From the submission: {item['section']}",
+                    "answer": f"- **{item['section']}:** noted",
                 }
                 for item in user_payload["sections"]
             ]
@@ -1144,6 +1182,15 @@ def test_manual_refresh_uses_one_call_and_falls_back_when_the_reply_is_not_split
     assert len(calls[0]["sections"]) == 2
     assert "Limit USD 40m." in json.dumps(calls)
     assert len(done["draftIds"]) == 2
+    assert done["completed"] == 1
+    assert done["total"] == 1
+    assert prompts
+    combined_prompt = prompts[0]
+    assert "start it with 'From the submission:'" not in combined_prompt
+    assert "bold lead-in" in combined_prompt
+    assert "Markdown table" in combined_prompt
+    assert "empty string" in combined_prompt
+    assert "Do not use the web" in combined_prompt
 
     def unsplit(*, system_prompt, user_payload, timeout_s=22.0):
         calls.append(user_payload)
@@ -1151,7 +1198,7 @@ def test_manual_refresh_uses_one_call_and_falls_back_when_the_reply_is_not_split
             return {"headline": "nope", "answer": "not split"}, "GEMINI", "gemini-test"
         return {
             "headline": user_payload["section"],
-            "answer": f"From the submission: {user_payload['section']}",
+            "answer": f"- **{user_payload['section']}:** noted",
         }, "GEMINI", "gemini-test"
 
     calls.clear()
@@ -1174,7 +1221,7 @@ def test_ignored_files_stay_out_of_note_refresh_until_included(monkeypatch):
 
     def fake(*, system_prompt, user_payload, timeout_s=22.0):
         calls.append(user_payload)
-        return {"headline": "Fresh", "answer": "From the submission: kept"}, "GEMINI", "gemini-test"
+        return {"headline": "Fresh", "answer": "- **Kept:** on file"}, "GEMINI", "gemini-test"
 
     def boom(*_args, **_kwargs):
         raise AssertionError("note refresh re-read a stored file")
@@ -1261,7 +1308,7 @@ def test_topic_boxes_take_the_answer_and_a_saved_edit_is_kept(monkeypatch):
         section = str(user_payload.get("section") or "")
         if section == "KEY_TERMS":
             return {"headline": "Terms", "answer": ""}, "GEMINI", "gemini-test"
-        return {"headline": "Summary", "answer": "From the submission: Limit USD 40m."}, "GEMINI", "gemini-test"
+        return {"headline": "Summary", "answer": "- **Limit:** USD 40m."}, "GEMINI", "gemini-test"
 
     monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
     monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
@@ -1277,10 +1324,17 @@ def test_topic_boxes_take_the_answer_and_a_saved_edit_is_kept(monkeypatch):
     _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-topics")
     refresh_notes_for_new_file(pid, "hash-topics", _STORE)
     memo = client.get(f"/api/programmes/{pid}/uw-memo").json()["sections"]
-    assert memo["executiveSummary"] == "From the submission: Limit USD 40m."
+    assert memo["executiveSummary"] == "- **Limit:** USD 40m."
     assert memo["keyTermsConcerns"] == ""
     assert "Sourced fallback" not in json.dumps(memo)
-    assert any("empty string" in prompt for prompt in prompts)
+    assert prompts
+    for prompt in prompts:
+        assert "start it with 'From the submission:'" not in prompt
+        assert "bold lead-in" in prompt
+        assert "Markdown table" in prompt
+        assert "empty string" in prompt
+        assert "Do not use the web" in prompt
+        assert "Public web context" not in prompt
 
     saved = client.put(
         f"/api/programmes/{pid}/uw-memo",
@@ -1294,15 +1348,15 @@ def test_topic_boxes_take_the_answer_and_a_saved_edit_is_kept(monkeypatch):
     def later(*, system_prompt, user_payload, timeout_s=22.0):
         section = str(user_payload.get("section") or "")
         if section == "KEY_TERMS":
-            return {"headline": "Terms", "answer": "From the submission: exclusion for flood."}, "GEMINI", "gemini-test"
-        return {"headline": "Summary", "answer": "From the submission: this must not replace the edit."}, "GEMINI", "gemini-test"
+            return {"headline": "Terms", "answer": "- **Flood:** exclusion applies."}, "GEMINI", "gemini-test"
+        return {"headline": "Summary", "answer": "- **Limit:** this must not replace the edit."}, "GEMINI", "gemini-test"
 
     monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", later)
     _add_submission(pid, filename="endorsement.txt", excerpt="Flood exclusion.", source_hash="hash-topics-2")
     refresh_notes_for_new_file(pid, "hash-topics-2", _STORE)
     again = client.get(f"/api/programmes/{pid}/uw-memo").json()["sections"]
     assert again["executiveSummary"] == "Underwriter wrote this."
-    assert again["keyTermsConcerns"] == "From the submission: exclusion for flood."
+    assert again["keyTermsConcerns"] == "- **Flood:** exclusion applies."
     assert "Sourced fallback" not in json.dumps(again)
 
     def fail(*, system_prompt, user_payload, timeout_s=22.0):
@@ -1313,5 +1367,5 @@ def test_topic_boxes_take_the_answer_and_a_saved_edit_is_kept(monkeypatch):
     refresh_notes_for_new_file(pid, "hash-topics-3", _STORE)
     held = client.get(f"/api/programmes/{pid}/uw-memo").json()["sections"]
     assert held["executiveSummary"] == "Underwriter wrote this."
-    assert held["keyTermsConcerns"] == "From the submission: exclusion for flood."
+    assert held["keyTermsConcerns"] == "- **Flood:** exclusion applies."
     assert "Sourced fallback" not in json.dumps(held)

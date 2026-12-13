@@ -3094,3 +3094,151 @@ a.retro-buy:focus-visible {
     max-width: 100%;
   }
 }
+
+/* Underwriting committee notes: formatted view, tables, and the editor. */
+.uw-memo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.uw-memo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 148px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #fff;
+}
+.uw-memo-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.uw-memo-card-title {
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: -0.01em;
+  color: var(--accent-soft);
+}
+.uw-memo-icon-btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.uw-memo-view {
+  cursor: text;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  border-radius: 6px;
+}
+.uw-memo-view:hover { background: var(--surface-2); }
+.uw-memo-md p { margin: 0 0 8px; }
+.uw-memo-md p:last-child,
+.uw-memo-md ul:last-child,
+.uw-memo-md ol:last-child,
+.uw-memo-md .uw-memo-table-wrap:last-child { margin-bottom: 0; }
+.uw-memo-md h1,
+.uw-memo-md h2,
+.uw-memo-md h3,
+.uw-memo-md h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-strong);
+}
+.uw-memo-md ul,
+.uw-memo-md ol {
+  margin: 0 0 8px;
+  padding-left: 1.15em;
+}
+.uw-memo-md li { margin: 2px 0; }
+.uw-memo-md strong { font-weight: 600; }
+.uw-memo-table-wrap {
+  overflow-x: auto;
+  margin: 0 0 8px;
+  max-width: 100%;
+}
+.uw-memo-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+.uw-memo-table th,
+.uw-memo-table td {
+  border: 1px solid var(--border);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+.uw-memo-table th {
+  background: var(--surface-2);
+  font-weight: 600;
+  color: var(--text-strong);
+  border-bottom: 1px solid var(--border-strong);
+}
+.uw-memo-table td { background: #fff; color: var(--text); }
+.uw-memo-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1;
+}
+.uw-memo-empty p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.uw-memo-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.uw-memo-toolbar .btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.uw-memo-editor {
+  width: 100%;
+  min-height: 140px;
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.45;
+  font-family: var(--font);
+}
+.uw-memo-editor-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.uw-memo-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: uw-memo-spin 0.7s linear infinite;
+  flex: 0 0 auto;
+}
+@keyframes uw-memo-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .uw-memo-spinner { animation: none; }
+}
+@media (max-width: 800px) {
+  .uw-memo-grid { grid-template-columns: 1fr; }
+}

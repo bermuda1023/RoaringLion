@@ -1465,6 +1465,60 @@ def _file_fallback_body(
     return "\n".join(lines)
 
 
+def _note_system_prompt(*, combined: bool, web_in_prompt: bool) -> str:
+    """Crisp Markdown for the six topic boxes.
+
+    Public-web labels are requested only when this prompt actually includes web excerpts.
+    A missing fact for a topic is an empty string. Figures that are not in the excerpts stay out.
+    """
+    if combined:
+        opening = (
+            "You are writing every enabled section of a reinsurance underwriting committee note in one reply. "
+            "Follow each section instruction. "
+            "Use only the submission file excerpts"
+        )
+        opening += " and, for a section that includes web excerpts, those web excerpts. " if web_in_prompt else ". "
+    else:
+        opening = (
+            "You are writing one section of a reinsurance underwriting committee note. "
+            "Follow the section instruction. "
+            "Use only the submission file excerpts"
+        )
+        opening += " and the web excerpts included in this prompt. " if web_in_prompt else ". "
+    style = (
+        "Write crisp, scannable underwriting committee notes in GitHub-Flavored Markdown. "
+        "Use short bullet points with a **bold lead-in** instead of a long unbroken paragraph. "
+        "Use a Markdown table when the excerpts contain structured numbers, a schedule, "
+        "exposure by peril or region, layer metrics, or loss history. "
+        "Do not invent a figure, a date, or a name that is not in those excerpts. "
+        "Do not start a sentence with 'From the submission:'. "
+        "If an excerpt has no figure, do not add one. "
+    )
+    if web_in_prompt:
+        web = (
+            "When a fact is taken from a public web excerpt included in this prompt, "
+            "mark it with a short Public web context note or a (public web) label. "
+            "Do not put that label on facts taken from the submission files. "
+            "When a section has no web excerpts, do not mention the public web. "
+            "A section instruction that disallows the web still wins: leave its web excerpts unused. "
+        )
+    else:
+        web = "No public web excerpts were provided. Do not use the web, and do not add a public-web label. "
+    if combined:
+        closing = (
+            "Return JSON with key sections, a list of objects with keys section, headline, and answer. "
+            "Each answer is only that topic. Set answer to an empty string when the files have nothing for that topic. "
+            "Do not pad an answer, and do not copy one topic into another."
+        )
+    else:
+        closing = (
+            "Return JSON with keys headline and answer. "
+            "answer is only this topic. If the files have no fact for this topic, set answer to an empty string. "
+            "Do not pad the answer, and do not repeat text that belongs in another topic."
+        )
+    return opening + style + web + closing
+
+
 def _compose_from_files(
     *,
     section: str,
@@ -1481,18 +1535,7 @@ def _compose_from_files(
         payload["webExcerpts"] = [
             {"title": item.title, "url": item.url, "excerpt": item.excerpt} for item in web
         ]
-    system_prompt = (
-        "You are writing one section of a reinsurance programme note. "
-        "Follow the section instruction. "
-        "Use only the submission file excerpts and, when web excerpts are present, those web excerpts. "
-        "Do not invent a figure, a date, or a name that is not in those excerpts. "
-        "When a sentence uses a submission excerpt, start it with 'From the submission:'. "
-        "When a sentence uses a web excerpt, start it with 'From the web:'. "
-        "If an excerpt has no figure, do not add one. "
-        "Return JSON with keys headline and answer. "
-        "answer is only this topic. If the files have no fact for this topic, set answer to an empty string. "
-        "Do not pad the answer, and do not repeat text that belongs in another topic."
-    )
+    system_prompt = _note_system_prompt(combined=False, web_in_prompt=bool(web))
     parsed: dict[str, Any] | None = None
     provider = "DATA_SYNTHESIS"
     model = "actuarial-deterministic-v1"
@@ -1635,6 +1678,14 @@ class _RefreshJob:
     def set_total(self, total: int) -> None:
         with self._lock:
             self._total = total
+            if self._completed > self._total:
+                self._completed = self._total
+
+    def begin_section_steps(self, total: int) -> None:
+        """The combined call did not return every section, so count one step per section."""
+        with self._lock:
+            self._total = total
+            self._completed = 0
 
     def advance(self) -> None:
         with self._lock:
@@ -1851,17 +1902,7 @@ def _try_combined_sections(
             for job in jobs
         ],
     }
-    system_prompt = (
-        "You are writing every enabled section of a reinsurance programme note in one reply. "
-        "Follow each section instruction. "
-        "Use only the submission file excerpts and, when a section includes web excerpts, those web excerpts. "
-        "Do not invent a figure, a date, or a name that is not in those excerpts. "
-        "When a sentence uses a submission excerpt, start it with 'From the submission:'. "
-        "When a sentence uses a web excerpt, start it with 'From the web:'. "
-        "Return JSON with key sections, a list of objects with keys section, headline, and answer. "
-        "Each answer is only that topic. Set answer to an empty string when the files have nothing for that topic. "
-        "Do not pad an answer, and do not copy one topic into another."
-    )
+    system_prompt = _note_system_prompt(combined=True, web_in_prompt=any(job.web for job in jobs))
     parsed: dict[str, Any] | None = None
     provider = "DATA_SYNTHESIS"
     model = "actuarial-deterministic-v1"
@@ -1911,16 +1952,16 @@ def _draft_section_results(
             errors.append(reason)
         if combined is not None:
             if progress is not None:
-                for _job in jobs:
-                    progress.advance()
+                progress.advance()
             return [combined[job.section] for job in jobs], errors
         if failed_call:
             if progress is not None:
-                for _job in jobs:
-                    progress.advance()
+                progress.advance()
             return [
                 _local_file_result(job.section, job.instruction, files, job.web, reason) for job in jobs
             ], errors
+        if progress is not None:
+            progress.begin_section_steps(len(jobs))
 
     if len(jobs) == 1:
         job = jobs[0]
@@ -1997,10 +2038,14 @@ def _refresh_enabled_notes(
             errors=errors,
         )
     jobs = _sections_to_refresh(programme_id, settings, fingerprint, force=force)
-    if progress is not None:
-        progress.set_total(len(jobs))
     if not jobs:
+        if progress is not None:
+            progress.set_total(0)
         return [], "; ".join(errors)
+    if progress is not None:
+        # More than one section starts as one combined call. The step count
+        # becomes the section count only if that call is split apart.
+        progress.set_total(1 if force and len(jobs) > 1 else len(jobs))
     for job in jobs:
         job.web = _web_for_section(job.section, job.instruction, cedent, name)
     results, draft_errors = _draft_section_results(jobs, files, force=force, progress=progress)
@@ -2085,7 +2130,9 @@ def refresh_notes_now(programme_id: str, store: ContractStore) -> NoteRefreshRes
         current = _refresh_jobs.get(pid)
         if current is not None and current.is_running():
             return current.snapshot()
-    total = _manual_section_count(pid)
+    sections = _manual_section_count(pid)
+    # One combined call covers every section, so the first snapshot is a single step.
+    total = 1 if sections > 1 else sections
     job = _RefreshJob(pid, total)
     if total == 0:
         job.finish([], "")
