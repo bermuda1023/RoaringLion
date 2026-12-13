@@ -54,11 +54,11 @@ DEFAULT_MODELS: dict[str, str] = {
     "OPENAI_COMPATIBLE": "llama3.1:70b",
 }
 GROK_BASE_URL = "https://api.x.ai/v1"
-# grok-4 vision on several page images does not finish inside a short chat timeout.
-VISION_TIMEOUT_S = 120.0
 _KNOWN_PROVIDERS = ("AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE")
 _provider_error: contextvars.ContextVar[str] = contextvars.ContextVar("llm_provider_error", default="")
 _SECRET_RE = re.compile(r"(?i)bearer\s+\S+|\b(?:sk-|xai-|AIza)[A-Za-z0-9_\-]{6,}")
+# A slow reasoning model is not cut off mid-answer. Connect still fails fast.
+AI_HTTP_TIMEOUT = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
 
 
 SECTION_KEYS: tuple[str, ...] = (
@@ -416,9 +416,9 @@ def complete_json_agnostic(
 
     user_str = json.dumps(user_payload, default=str)
     page_images = [(mime, data) for mime, data in (images or []) if data]
-    # Picture calls are slower and larger than a text chat. Keep the caller's
-    # timeout for text. Vision uses the longer limit even if the caller passed 30s.
-    call_timeout = VISION_TIMEOUT_S if page_images else timeout_s
+    # timeout_s is kept so existing callers still type-check. The HTTP read is not
+    # limited: a slow model is allowed to finish. Connect, write, and pool still time out.
+    del timeout_s
     secret = api_key if api_key and api_key != "local" else ""
 
     def _fail_http(resp: Any) -> None:
@@ -450,7 +450,7 @@ def complete_json_agnostic(
                 body["temperature"] = 0.2
             if prov == "OPENAI":
                 body["response_format"] = {"type": "json_object"}
-            resp = httpx.post(url, headers=headers, json=body, timeout=call_timeout)
+            resp = httpx.post(url, headers=headers, json=body, timeout=AI_HTTP_TIMEOUT)
             if resp.status_code == 200:
                 message = (resp.json().get("choices") or [{}])[0].get("message") or {}
                 return _provider_reply(message, keep_prose=prov == "GROK"), prov, model
@@ -492,7 +492,7 @@ def complete_json_agnostic(
                         }
                     ],
                 },
-                timeout=call_timeout,
+                timeout=AI_HTTP_TIMEOUT,
             )
             if resp.status_code == 200:
                 txt = resp.json()["content"][0]["text"]
@@ -525,7 +525,7 @@ def complete_json_agnostic(
                     ],
                     "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
                 },
-                timeout=call_timeout,
+                timeout=AI_HTTP_TIMEOUT,
             )
             if resp.status_code == 200:
                 candidates = resp.json().get("candidates") or []
@@ -534,8 +534,12 @@ def complete_json_agnostic(
                     return _extract_json_dict(txt), prov, model
             else:
                 _fail_http(resp)
+    except httpx.ConnectTimeout:
+        reason = "timed out connecting to the provider"
+        _remember_provider_error(reason)
+        logger.warning("AI provider %s %s", prov, reason)
     except httpx.TimeoutException:
-        reason = f"timed out after {int(call_timeout)}s"
+        reason = "the provider timed out"
         _remember_provider_error(reason)
         logger.warning("AI provider %s %s", prov, reason)
     except Exception as exc:

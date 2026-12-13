@@ -33,6 +33,7 @@ from app.db.models import (
     ContractRecord,
     ProgrammeModelRecipeRecord,
     SubmissionDraftRecord,
+    UwMemoRecord,
 )
 from app.exposure.catalog import anchor_state_tiv
 from app.models.common import CamelModel
@@ -45,6 +46,15 @@ from app.services.llm_router import SECTION_KEYS, complete_json_agnostic, consum
 logger = logging.getLogger(__name__)
 
 FALLBACK_OPENING = "Sourced fallback. No provider response was available."
+# The six underwriting-note boxes, in the same order as the section settings.
+_MEMO_FIELD = {
+    "EXECUTIVE_SUMMARY": "executive_summary",
+    "EXPOSURE_TIV": "exposure_tiv_movement",
+    "LOSS_EXPERIENCE": "loss_experience_burn",
+    "STRUCTURE_PRICING": "structure_pricing_ep",
+    "KEY_TERMS": "key_terms_concerns",
+    "LINE_SIZING": "recommendation_line_sizing",
+}
 SECTION_CATEGORY = {
     "EXECUTIVE_SUMMARY": "UNDERWRITING",
     "EXPOSURE_TIV": "MODELING",
@@ -882,7 +892,7 @@ def _compose(
     provider = "DATA_SYNTHESIS"
     model = "actuarial-deterministic-v1"
     try:
-        parsed, provider, model = complete_json_agnostic(system_prompt=system_prompt, user_payload=payload, timeout_s=22.0)
+        parsed, provider, model = complete_json_agnostic(system_prompt=system_prompt, user_payload=payload)
     except Exception:
         parsed = None
     answer = ""
@@ -1329,12 +1339,20 @@ def _rewrite_unedited_empty_notes(
             pending.append((row.draft_id, row.section, settings.section_instructions.get(row.section, "")))
     for draft_id, section, instruction in pending:
         web = _web_for_section(section, instruction, cedent, name)
-        headline, body, provider, model, sourced_fallback, reason = _compose_from_files(
+        headline, body, provider, model, sourced_fallback, reason, accepted = _compose_from_files(
             section=section,
             instruction=instruction,
             files=files,
             web=web,
         )
+        if accepted:
+            _write_memo_topic(
+                programme_id,
+                section,
+                body,
+                provider=provider,
+                fingerprint=fingerprint,
+            )
         if reason and errors is not None and reason not in errors:
             errors.append(reason)
         sources_json = json.dumps([source.model_dump() for source in _sources_for_files(files, web)])
@@ -1471,7 +1489,9 @@ def _compose_from_files(
         "When a sentence uses a submission excerpt, start it with 'From the submission:'. "
         "When a sentence uses a web excerpt, start it with 'From the web:'. "
         "If an excerpt has no figure, do not add one. "
-        "Return JSON with keys headline and answer. The answer is the full note body."
+        "Return JSON with keys headline and answer. "
+        "answer is only this topic. If the files have no fact for this topic, set answer to an empty string. "
+        "Do not pad the answer, and do not repeat text that belongs in another topic."
     )
     parsed: dict[str, Any] | None = None
     provider = "DATA_SYNTHESIS"
@@ -1479,19 +1499,18 @@ def _compose_from_files(
     reason = ""
     try:
         parsed, provider, model = complete_json_agnostic(
-            system_prompt=system_prompt, user_payload=payload, timeout_s=22.0
+            system_prompt=system_prompt, user_payload=payload
         )
         reason = consume_provider_error()
     except Exception:
         parsed = None
         reason = consume_provider_error()
-    answer = ""
-    headline = ""
-    if isinstance(parsed, dict):
+    # An empty answer is a real reply: this topic has nothing to say. A missing
+    # reply is not written into the topic box.
+    if isinstance(parsed, dict) and provider != "DATA_SYNTHESIS" and "answer" in parsed:
         answer = str(parsed.get("answer") or "").strip()
-        headline = str(parsed.get("headline") or "").strip()
-    if answer and provider != "DATA_SYNTHESIS":
-        return headline or _default_headline(section), answer, provider, model, False, reason
+        headline = str(parsed.get("headline") or "").strip() or _default_headline(section)
+        return headline, answer, provider, model, False, reason, True
     return (
         _default_headline(section),
         _file_fallback_body(instruction=instruction, files=files, web=web),
@@ -1499,6 +1518,7 @@ def _compose_from_files(
         "actuarial-deterministic-v1",
         True,
         reason,
+        False,
     )
 
 
@@ -1653,6 +1673,68 @@ _refresh_jobs: dict[str, _RefreshJob] = {}
 _refresh_jobs_guard = threading.Lock()
 
 
+def _edited_memo_fields(programme_id: str) -> set[str]:
+    """Topic boxes a person saved by hand. The session is closed before a model call."""
+    with get_session() as db:
+        row = db.get(UwMemoRecord, programme_id)
+        raw = row.note_meta_json if row is not None else "{}"
+    try:
+        meta = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(meta, dict):
+        return set()
+    return {str(item) for item in (meta.get("edited") or [])}
+
+
+def _write_memo_topic(
+    programme_id: str,
+    section: str,
+    text: str,
+    *,
+    provider: str,
+    fingerprint: str,
+) -> None:
+    """Put one topic into the six boxes. A hand-saved box is left as the person wrote it.
+
+    A provider failure must not call this. An empty string is a real answer.
+    """
+    field = _MEMO_FIELD.get(section)
+    if field is None:
+        return
+    with get_session() as db:
+        row = db.get(UwMemoRecord, programme_id)
+        if row is None:
+            row = UwMemoRecord(programme_id=programme_id, sections_json="{}", note_meta_json="{}")
+            db.add(row)
+        try:
+            sections = json.loads(row.sections_json or "{}")
+        except json.JSONDecodeError:
+            sections = {}
+        if not isinstance(sections, dict):
+            sections = {}
+        try:
+            meta = json.loads(row.note_meta_json or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        edited = {str(item) for item in (meta.get("edited") or [])}
+        if field in edited:
+            return
+        written = meta.get("written") if isinstance(meta.get("written"), dict) else {}
+        sections[field] = text
+        written[field] = {"fingerprint": fingerprint, "text": text}
+        meta["written"] = written
+        meta["edited"] = sorted(edited)
+        row.sections_json = json.dumps(sections)
+        row.note_meta_json = json.dumps(meta)
+        row.provider = provider or row.provider or "MANUAL"
+        row.updated_by = "platform"
+        row.updated_at = _now()
+        db.commit()
+
+
 def _sections_to_refresh(
     programme_id: str,
     settings: Any,
@@ -1661,8 +1743,11 @@ def _sections_to_refresh(
     force: bool,
 ) -> list[_SectionJob]:
     """Enabled sections that still need a draft. The session closes before any model call."""
+    edited_boxes = _edited_memo_fields(programme_id)
     jobs: list[_SectionJob] = []
     for section in SECTION_KEYS:
+        if _MEMO_FIELD.get(section) in edited_boxes:
+            continue
         if settings.section_modes.get(section) != "ON_NEW_FILES":
             continue
         prefix = _note_content_key(programme_id, section, fingerprint)
@@ -1710,10 +1795,13 @@ def _manual_section_count(programme_id: str) -> int:
             .all()
         )
         edited = {row.section for row in pending if _note_was_edited(row)}
+    edited_boxes = _edited_memo_fields(programme_id)
     return sum(
         1
         for section in SECTION_KEYS
-        if settings.section_modes.get(section) == "ON_NEW_FILES" and section not in edited
+        if settings.section_modes.get(section) == "ON_NEW_FILES"
+        and section not in edited
+        and _MEMO_FIELD.get(section) not in edited_boxes
     )
 
 
@@ -1731,6 +1819,7 @@ def _local_file_result(
         "actuarial-deterministic-v1",
         True,
         reason,
+        False,
     )
 
 
@@ -1769,7 +1858,9 @@ def _try_combined_sections(
         "Do not invent a figure, a date, or a name that is not in those excerpts. "
         "When a sentence uses a submission excerpt, start it with 'From the submission:'. "
         "When a sentence uses a web excerpt, start it with 'From the web:'. "
-        "Return JSON with key sections, a list of objects with keys section, headline, and answer."
+        "Return JSON with key sections, a list of objects with keys section, headline, and answer. "
+        "Each answer is only that topic. Set answer to an empty string when the files have nothing for that topic. "
+        "Do not pad an answer, and do not copy one topic into another."
     )
     parsed: dict[str, Any] | None = None
     provider = "DATA_SYNTHESIS"
@@ -1777,7 +1868,7 @@ def _try_combined_sections(
     reason = ""
     try:
         parsed, provider, model = complete_json_agnostic(
-            system_prompt=system_prompt, user_payload=payload, timeout_s=22.0
+            system_prompt=system_prompt, user_payload=payload
         )
         reason = consume_provider_error()
     except Exception:
@@ -1792,8 +1883,8 @@ def _try_combined_sections(
             key = str(item.get("section") or "").strip()
             answer = str(item.get("answer") or "").strip()
             headline = str(item.get("headline") or "").strip()
-            if key and answer and provider != "DATA_SYNTHESIS":
-                found[key] = (headline or _default_headline(key), answer, provider, model, False, reason)
+            if key and "answer" in item and provider != "DATA_SYNTHESIS":
+                found[key] = (headline or _default_headline(key), answer, provider, model, False, reason, True)
     if found and all(job.section in found for job in jobs):
         return found, reason, False
     if reason or provider == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
@@ -1918,7 +2009,15 @@ def _refresh_enabled_notes(
             errors.append(reason)
     created: list[str] = []
     for job, result in zip(jobs, results):
-        headline, body, provider, model, sourced_fallback, _reason = result
+        headline, body, provider, model, sourced_fallback, _reason, accepted = result
+        if accepted and FALLBACK_OPENING not in body:
+            _write_memo_topic(
+                programme_id,
+                job.section,
+                body,
+                provider=provider,
+                fingerprint=fingerprint,
+            )
         token = fingerprint if not force else f"{fingerprint}:manual:{uuid.uuid4().hex[:8]}"
         draft_id = _insert_file_draft(
             programme_id=programme_id,

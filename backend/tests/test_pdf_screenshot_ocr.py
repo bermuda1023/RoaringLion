@@ -11,6 +11,7 @@ import io
 import json
 import uuid
 
+import httpx
 from pypdf import PdfReader
 
 from app.db.database import get_session
@@ -150,7 +151,9 @@ def _assert_page_image_was_sent(call: dict, jpeg: bytes) -> None:
     assert image["image_url"]["url"].startswith("data:image/")
     encoded = image["image_url"]["url"].split(",", 1)[1]
     assert base64.b64decode(encoded) == jpeg
-    assert call["timeout"] == 120.0
+    assert isinstance(call["timeout"], httpx.Timeout)
+    assert call["timeout"].read is None
+    assert call["timeout"].connect == 30.0
     assert "temperature" not in call["body"]
     assert "response_format" not in call["body"]
 
@@ -639,8 +642,8 @@ def test_pages_past_eight_and_over_one_megabyte_are_read_through_intake(monkeypa
     late = next(call for call in calls if 9 in _request_pages(call))
     late_images = _request_images(late)
     assert len(late_images) == 1
-    assert all(len(_request_pages(call)) <= 2 for call in calls)
-    assert all(call["timeout"] == 120.0 for call in calls)
+    assert all(len(_request_pages(call)) == 1 for call in calls)
+    assert all(isinstance(call["timeout"], httpx.Timeout) and call["timeout"].read is None for call in calls)
     assert all("temperature" not in call["body"] and "response_format" not in call["body"] for call in calls)
     assert late_images[0].startswith(b"\xff\xd8\xff")
     assert len(late_images[0]) < 1_500_000
@@ -677,7 +680,7 @@ def test_a_failed_batch_is_named_and_a_later_page_is_still_read(monkeypatch):
         _clear_settings()
     assert parsed.extracted.cedent_name == "Northwind Assurance"
     assert parsed.extracted.layers[0].limit == 40
-    assert all(len(_request_pages(call)) <= 2 for call in calls)
+    assert all(len(_request_pages(call)) == 1 for call in calls)
     assert "Pages 5-8 were not read because the AI call failed: HTTP 503." in parsed.extracted.warnings
     assert not any("Page 9" in warning for warning in parsed.extracted.warnings)
 

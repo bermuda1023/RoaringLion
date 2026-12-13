@@ -602,7 +602,6 @@ def _call_grok(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str, str
         parsed, provider, used_model = llm_router.complete_json_agnostic(
             system_prompt=_GROK_SYSTEM,
             user_payload=payload,
-            timeout_s=60.0,
         )
     except Exception:
         return None, "GROK", ""
@@ -729,7 +728,6 @@ def ask_platform_question(
             parsed, provider, model = llm_router.complete_json_agnostic(
                 system_prompt=system_prompt,
                 user_payload=payload,
-                timeout_s=60.0,
             )
         except Exception:
             parsed = None

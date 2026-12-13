@@ -711,8 +711,8 @@ def _extract_from_text_blob(
 # submissions paint the form inside an image and have no text layer.
 _THIN_TEXT_CHARS = 40
 _THIN_TEXT_ALNUM = 20
-# Two pages per call. Four images on grok-4 blew the timeout and the request size.
-_IMAGE_BATCH = 2
+# One page per call. A slow or failed page does not take its neighbour with it.
+_IMAGE_BATCH = 1
 # A longer screenshot file is reported as partial instead of being cut off quietly.
 _MAX_PICTURE_PAGES = 48
 # An embedded picture under this size is sent as stored. A larger one is downscaled
@@ -1022,7 +1022,7 @@ def _call_provider(
 
     Does not invent a payload. The reason is empty on success and never contains an API key.
     """
-    from app.services.llm_router import VISION_TIMEOUT_S, complete_json_agnostic, consume_provider_error
+    from app.services.llm_router import complete_json_agnostic, consume_provider_error
 
     if not _provider_ready():
         return "no-key", None, ""
@@ -1033,12 +1033,10 @@ def _call_provider(
     }
     if pages:
         payload["pages"] = pages
-    picture_call = bool(images)
     parsed, provider, _model = complete_json_agnostic(
         system_prompt=_STRUCTURED_SYSTEM,
         user_payload=payload,
         images=images or None,
-        timeout_s=VISION_TIMEOUT_S if picture_call else 30.0,
     )
     reason = consume_provider_error()
     if provider == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
@@ -2751,7 +2749,6 @@ def _extract_exposure_from_text_lines(
 EXPOSURE_AI_RATE_LIMIT_MAX_CALLS = int(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_LIMIT", "10"))
 EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC = float(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_WINDOW_SEC", "60"))
 EXPOSURE_AI_MAX_SNIPPET_CHARS = 8_000
-EXPOSURE_AI_TIMEOUT_SEC = 8.0
 
 _exposure_ai_rate_lock = threading.Lock()
 _exposure_ai_call_timestamps: deque[float] = deque()
@@ -2814,7 +2811,6 @@ def _extract_exposure_with_ai(
         parsed, used, _used_model = complete_json_agnostic(
             system_prompt=system_prompt,
             user_payload={"text": snippet},
-            timeout_s=EXPOSURE_AI_TIMEOUT_SEC,
         )
         if used == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
             return []

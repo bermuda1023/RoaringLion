@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { fetchJson } from '../api/client';
+import { noteRefreshStatus, refreshProgrammeNotes } from '../ai/deskApi';
 
 export interface UwMemoSections {
   executiveSummary: string;
@@ -73,6 +74,10 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
   const [draft, setDraft] = useState<UwMemoSections>(EMPTY_SECTIONS);
   const [dirty, setDirty] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<{ completed: number; total: number } | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const dirtyKeys = useRef<Set<keyof UwMemoSections>>(new Set());
+  const refreshRun = useRef(0);
 
   const memoQ = useQuery({
     queryKey: ['uwMemo', programmeId],
@@ -81,13 +86,24 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
   });
 
   useEffect(() => {
-    if (memoQ.data?.sections) {
-      setDraft({ ...EMPTY_SECTIONS, ...memoQ.data.sections });
-      setDirty(false);
-    } else {
-      setDraft(EMPTY_SECTIONS);
-      setDirty(false);
-    }
+    dirtyKeys.current = new Set();
+    refreshRun.current += 1;
+    setRefreshing(null);
+    setRefreshError(null);
+  }, [programmeId]);
+
+  useEffect(() => () => {
+    refreshRun.current += 1;
+  }, []);
+
+  useEffect(() => {
+    const sections = memoQ.data?.sections;
+    setDraft((current) => {
+      const next = { ...EMPTY_SECTIONS, ...(sections ?? {}) };
+      for (const key of dirtyKeys.current) next[key] = current[key];
+      return next;
+    });
+    if (dirtyKeys.current.size === 0) setDirty(false);
     setStatusMsg(null);
   }, [programmeId, memoQ.data]);
 
@@ -98,11 +114,39 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
         body: JSON.stringify({ sections: draft, updatedBy: 'Underwriter' }),
       }),
     onSuccess: (res) => {
+      dirtyKeys.current = new Set();
       qc.setQueryData(['uwMemo', programmeId], res);
       setDirty(false);
       setStatusMsg('Underwriting memo saved to database.');
     },
   });
+
+  const onRefresh = () => {
+    const run = ++refreshRun.current;
+    setRefreshError(null);
+    setRefreshing({ completed: 0, total: 0 });
+    void (async () => {
+      try {
+        let status = await refreshProgrammeNotes(programmeId);
+        if (refreshRun.current !== run) return;
+        setRefreshing({ completed: status.completed, total: status.total });
+        while (status.state === 'RUNNING') {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          if (refreshRun.current !== run) return;
+          status = await noteRefreshStatus(programmeId);
+          if (refreshRun.current !== run) return;
+          setRefreshing({ completed: status.completed, total: status.total });
+        }
+        setRefreshing(null);
+        setRefreshError(status.providerError ? status.providerError : null);
+        void qc.invalidateQueries({ queryKey: ['uwMemo', programmeId] });
+      } catch (err) {
+        if (refreshRun.current !== run) return;
+        setRefreshing(null);
+        setRefreshError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+  };
 
   const memo = memoQ.data;
 
@@ -123,11 +167,23 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
             AI Underwriting Committee Memo
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Synthesizes deal documents, exposure/TIV movements, pricing &amp; EP curves, and burn history into editable sections.
-            Ask Kraken prepares a separate note and does not replace this memo.
+            The platform fills each topic from the programme files. A topic stays empty when the files have nothing for it. An edit you save is kept.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn"
+            data-testid="refresh-notes"
+            disabled={refreshing !== null}
+            onClick={onRefresh}
+          >
+            {refreshing
+              ? refreshing.total > 0
+                ? `Refreshing… ${refreshing.completed}/${refreshing.total}`
+                : 'Refreshing…'
+              : 'Refresh notes'}
+          </button>
           <button
             type="button"
             className="btn btn-ghost"
@@ -155,6 +211,11 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
         </div>
       )}
 
+      {refreshError && (
+        <div className="error-banner" data-testid="uw-memo-refresh-error" style={{ marginBottom: 10 }}>
+          {refreshError}
+        </div>
+      )}
       {statusMsg && <div className="success-banner" style={{ marginBottom: 10 }}>{statusMsg}</div>}
       {(saveMut.isError) && (
         <div className="error-banner" style={{ marginBottom: 10 }}>
@@ -168,10 +229,13 @@ export function UwMemoPanel({ programmeId }: { programmeId: string }) {
             <span style={{ fontWeight: 600, color: 'var(--accent-soft)' }}>{sec.title}</span>
             <textarea
               rows={sec.rows}
+              aria-label={sec.title}
+              data-testid={`uw-memo-${sec.key}`}
               value={draft[sec.key]}
               placeholder={sec.placeholder}
               onChange={(e) => {
                 const v = e.target.value;
+                dirtyKeys.current.add(sec.key);
                 setDraft((prev) => ({ ...prev, [sec.key]: v }));
                 setDirty(true);
                 setStatusMsg(null);

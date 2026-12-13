@@ -1035,6 +1035,9 @@ def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error
     failed = _await_note_refresh(pid)
     assert failed["providerError"] == "HTTP 400: model overloaded [redacted]"
     assert secret not in json.dumps(failed)
+    memo = client.get(f"/api/programmes/{pid}/uw-memo").json()
+    assert "Limit USD 40m." in memo["sections"]["executiveSummary"]
+    assert "Sourced fallback" not in json.dumps(memo["sections"])
     missing = client.post("/api/ai/notes/refresh", json={"programmeId": "missing-programme"})
     assert missing.status_code == 404
 
@@ -1246,3 +1249,69 @@ def test_ignored_for_notes_column_is_added_to_an_existing_table(tmp_path):
         assert "ignored_for_notes" in cols_again
     finally:
         db_mod._engine, db_mod._SessionLocal = prev_engine, prev_session
+
+
+def test_topic_boxes_take_the_answer_and_a_saved_edit_is_kept(monkeypatch):
+    """Each topic is the model's answer, including a blank one. A saved edit stays."""
+    _forbid_location_reads(monkeypatch)
+    prompts: list[str] = []
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        prompts.append(system_prompt)
+        section = str(user_payload.get("section") or "")
+        if section == "KEY_TERMS":
+            return {"headline": "Terms", "answer": ""}, "GEMINI", "gemini-test"
+        return {"headline": "Summary", "answer": "From the submission: Limit USD 40m."}, "GEMINI", "gemini-test"
+
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES", "KEY_TERMS": "ON_NEW_FILES"},
+        sectionInstructions={
+            "EXECUTIVE_SUMMARY": "Quote the slip only.",
+            "KEY_TERMS": "Quote the slip only.",
+        },
+    )
+    programme = _create("TopicBoxes")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-topics")
+    refresh_notes_for_new_file(pid, "hash-topics", _STORE)
+    memo = client.get(f"/api/programmes/{pid}/uw-memo").json()["sections"]
+    assert memo["executiveSummary"] == "From the submission: Limit USD 40m."
+    assert memo["keyTermsConcerns"] == ""
+    assert "Sourced fallback" not in json.dumps(memo)
+    assert any("empty string" in prompt for prompt in prompts)
+
+    saved = client.put(
+        f"/api/programmes/{pid}/uw-memo",
+        json={
+            "updatedBy": "Underwriter",
+            "sections": {**memo, "executiveSummary": "Underwriter wrote this."},
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    def later(*, system_prompt, user_payload, timeout_s=22.0):
+        section = str(user_payload.get("section") or "")
+        if section == "KEY_TERMS":
+            return {"headline": "Terms", "answer": "From the submission: exclusion for flood."}, "GEMINI", "gemini-test"
+        return {"headline": "Summary", "answer": "From the submission: this must not replace the edit."}, "GEMINI", "gemini-test"
+
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", later)
+    _add_submission(pid, filename="endorsement.txt", excerpt="Flood exclusion.", source_hash="hash-topics-2")
+    refresh_notes_for_new_file(pid, "hash-topics-2", _STORE)
+    again = client.get(f"/api/programmes/{pid}/uw-memo").json()["sections"]
+    assert again["executiveSummary"] == "Underwriter wrote this."
+    assert again["keyTermsConcerns"] == "From the submission: exclusion for flood."
+    assert "Sourced fallback" not in json.dumps(again)
+
+    def fail(*, system_prompt, user_payload, timeout_s=22.0):
+        return None
+
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fail)
+    _add_submission(pid, filename="note.txt", excerpt="No new terms.", source_hash="hash-topics-3")
+    refresh_notes_for_new_file(pid, "hash-topics-3", _STORE)
+    held = client.get(f"/api/programmes/{pid}/uw-memo").json()["sections"]
+    assert held["executiveSummary"] == "Underwriter wrote this."
+    assert held["keyTermsConcerns"] == "From the submission: exclusion for flood."
+    assert "Sourced fallback" not in json.dumps(held)

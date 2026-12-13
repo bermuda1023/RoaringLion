@@ -459,6 +459,8 @@ class UwMemoRecord(Base):
     sources_json: Mapped[str] = mapped_column(Text, default="[]")
     updated_by: Mapped[str] = mapped_column(String(120), default="Underwriter")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    # Last AI text per topic, plus which topics a person saved by hand.
+    note_meta_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
 class LayerElBlendRecord(Base):

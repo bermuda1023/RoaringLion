@@ -130,7 +130,9 @@ def test_saved_grok_key_is_sent_on_ask_and_a_prose_reply_is_kept(monkeypatch):
         assert captured[0]["auth"] == "Bearer xai-test-key-1234"
         assert captured[0]["model"] == "grok-4"
         assert captured[0]["temperature"] == "ABSENT"
-        assert captured[0]["timeout"] >= 60
+        assert isinstance(captured[0]["timeout"], httpx.Timeout)
+        assert captured[0]["timeout"].read is None
+        assert captured[0]["timeout"].connect == 30.0
         assert "generativelanguage" not in captured[0]["url"]
     finally:
         _clear_settings()
@@ -737,7 +739,11 @@ def test_vision_failure_is_sanitized_and_uses_the_longer_timeout(monkeypatch):
     )
     assert parsed is None
     assert provider == "DATA_SYNTHESIS"
-    assert captured["timeout"] == 120.0
+    assert isinstance(captured["timeout"], httpx.Timeout)
+    assert captured["timeout"].read is None
+    assert captured["timeout"].connect == 30.0
+    assert captured["timeout"].write == 60.0
+    assert captured["timeout"].pool == 30.0
     assert "temperature" not in captured["body"]
     assert "response_format" not in captured["body"]
     image = next(part for part in captured["body"]["messages"][1]["content"] if part.get("type") == "image_url")
@@ -755,7 +761,8 @@ def test_vision_failure_is_sanitized_and_uses_the_longer_timeout(monkeypatch):
         images=[("image/jpeg", b"\xff\xd8\xff" + b"y" * 32)],
     )
     timed_out = llm_router.consume_provider_error()
-    assert timed_out == "timed out after 120s"
+    assert timed_out == "the provider timed out"
+    assert "22s" not in timed_out and "120s" not in timed_out
     assert secret not in timed_out
 
 

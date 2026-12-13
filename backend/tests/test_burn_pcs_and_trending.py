@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -816,7 +817,6 @@ def test_bugbot_exposure_table_with_peril_column_preserved():
 def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.MonkeyPatch):
     from app.services.intake_parsers import (
         EXPOSURE_AI_MAX_SNIPPET_CHARS,
-        EXPOSURE_AI_TIMEOUT_SEC,
         _extract_exposure_with_ai,
         reset_exposure_ai_rate_limit,
     )
@@ -851,7 +851,10 @@ def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.M
     assert mock_post.call_count == 1
     sent = json.loads(captured[0][0])
     assert len(sent["text"]) <= EXPOSURE_AI_MAX_SNIPPET_CHARS
-    assert captured[0][1] == pytest.approx(EXPOSURE_AI_TIMEOUT_SEC)
+    sent_timeout = captured[0][1]
+    assert isinstance(sent_timeout, httpx.Timeout)
+    assert sent_timeout.read is None
+    assert sent_timeout.connect == 30.0
     assert len(first) == 1
     assert first[0].year == 2023
     assert second == []

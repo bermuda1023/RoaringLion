@@ -67,6 +67,43 @@ def load_uw_memo(programme_id: str) -> UwMemoResponse:
         )
 
 
+def _note_meta(raw: str | None) -> dict[str, Any]:
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _mark_saved_sections(meta: dict[str, Any], sections: UwMemoSections, *, by_hand: bool) -> dict[str, Any]:
+    """A hand save that differs from the last AI text is kept. A matching save is not."""
+    written = meta.get("written") if isinstance(meta.get("written"), dict) else {}
+    edited = {str(item) for item in (meta.get("edited") or [])}
+    for field, value in sections.model_dump().items():
+        text = str(value or "")
+        last = written.get(field)
+        last_text = str(last.get("text")) if isinstance(last, dict) and "text" in last else None
+        if by_hand:
+            if last_text is None:
+                if text.strip():
+                    edited.add(field)
+                else:
+                    edited.discard(field)
+            elif text != last_text:
+                edited.add(field)
+            else:
+                edited.discard(field)
+        else:
+            prior_fp = ""
+            if isinstance(last, dict):
+                prior_fp = str(last.get("fingerprint") or "")
+            written[field] = {"fingerprint": prior_fp, "text": text}
+            edited.discard(field)
+    meta["written"] = written
+    meta["edited"] = sorted(edited)
+    return meta
+
+
 def save_uw_memo(
     programme_id: str,
     sections: UwMemoSections,
@@ -82,6 +119,9 @@ def save_uw_memo(
             row = UwMemoRecord(programme_id=programme_id)
             session.add(row)
         row.sections_json = json.dumps(sections.model_dump())
+        row.note_meta_json = json.dumps(
+            _mark_saved_sections(_note_meta(row.note_meta_json), sections, by_hand=provider == "MANUAL")
+        )
         row.provider = provider
         if sources_used is not None:
             row.sources_json = json.dumps(sources_used)
@@ -134,7 +174,6 @@ def _call_llm_for_memo(context_blob: str) -> tuple[UwMemoSections | None, str]:
     parsed, prov, _ = complete_json_agnostic(
         system_prompt=system_prompt,
         user_payload={"dossierAndPricingContext": context_blob},
-        timeout_s=35.0,
     )
     if parsed and any(parsed.get(k) for k in UwMemoSections.model_fields):
         return UwMemoSections(**{k: str(parsed.get(k) or "") for k in UwMemoSections.model_fields}), prov
@@ -173,10 +212,10 @@ def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
         )
     if est_signed_pct is not None:
         exec_lines.append(
-            f"Current desk positioning: {written_pct:.1f}% written, {float(est_signed_pct):.1f}% est. signed, {signed_pct:.1f}% signed."
+            f"Current platform positioning: {written_pct:.1f}% written, {float(est_signed_pct):.1f}% est. signed, {signed_pct:.1f}% signed."
         )
     else:
-        exec_lines.append(f"Current desk positioning: {written_pct:.1f}% written / {signed_pct:.1f}% signed.")
+        exec_lines.append(f"Current platform positioning: {written_pct:.1f}% written / {signed_pct:.1f}% signed.")
 
     # Exposure & TIV Movement
     if prior:

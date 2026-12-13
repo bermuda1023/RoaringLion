@@ -175,6 +175,11 @@ def init_engine(db_url: str | None = None):
         with _engine.begin() as conn:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_group_id ON submission_drafts (group_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_source_hash ON submission_drafts (source_hash)"))
+    if "uw_memos" in insp.get_table_names():
+        memo_cols = {c["name"] for c in insp.get_columns("uw_memos")}
+        if "note_meta_json" not in memo_cols:
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE uw_memos ADD COLUMN note_meta_json TEXT DEFAULT '{}'"))
     return _engine
 
 
