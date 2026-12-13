@@ -16,4 +16,4 @@ services:
       - key: MALLOC_ARENA_MAX
         value: "2"
       - key: RAYON_NUM_THREADS
-        value: "2"
+        value: "1"

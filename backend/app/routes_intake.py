@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 from typing import Callable
@@ -33,6 +34,7 @@ from app.services.intake import (
     PayloadTooLargeError,
     SubmissionIntakeService,
 )
+from app.services.intake_gate import acquire_ingest_slot, release_ingest_slot, run_exclusive, schedule_note_refresh
 from app.services.lineage import LineageRegistry
 from app.services.sim_sets import SimSetStore
 
@@ -89,20 +91,40 @@ def create_intake_router(
         programme_id: str | None = Form(default=None),
         attach_sim_set_id: str | None = Form(default=None),
     ) -> SubmissionDraftOut:
-        raw = await _read_upload(file)
-        if not raw:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        # Take the single ingest slot before reading the body, so a second upload
+        # waits without a second copy of the file in memory. The wait is in a
+        # worker thread; this coroutine yields, so health and CORS stay live.
+        await asyncio.to_thread(acquire_ingest_slot)
+        scheduled = False
         try:
-            return svc.ingest_file(
-                raw_bytes=raw,
-                filename=file.filename or "submission.bin",
-                door=IntakeDoor.DROP_IN,
-                source_ref=f"Drop-in: {file.filename or 'submission.bin'}",
-                target_programme_id=programme_id or None,
-                attach_sim_set_id=attach_sim_set_id or None,
+            raw = await _read_upload(file)
+            if not raw:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+            try:
+                draft = await asyncio.to_thread(
+                    lambda: svc.ingest_file(
+                        raw_bytes=raw,
+                        filename=file.filename or "submission.bin",
+                        door=IntakeDoor.DROP_IN,
+                        source_ref=f"Drop-in: {file.filename or 'submission.bin'}",
+                        target_programme_id=programme_id or None,
+                        attach_sim_set_id=attach_sim_set_id or None,
+                        refresh_notes=False,
+                        gate_held=True,
+                    )
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            programme_id_for_notes = draft.target_programme_id
+            source_hash = draft.source_hash
+            schedule_note_refresh(
+                lambda: svc._refresh_note_drafts(programme_id_for_notes, source_hash)
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            scheduled = True
+            return draft
+        finally:
+            if not scheduled:
+                release_ingest_slot()
 
     # ── Door 2: Email ──
 
@@ -121,7 +143,7 @@ def create_intake_router(
                 raise HTTPException(status_code=413, detail=str(exc)) from exc
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
         try:
-            return svc.ingest_email_message(msg)
+            return await asyncio.to_thread(svc.ingest_email_message, msg)
         except PayloadTooLargeError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except ValueError as exc:
@@ -234,7 +256,9 @@ def create_intake_router(
         raw = await _read_upload(file)
         if not raw:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        return svc.extract_claims_from_upload(
+        return await asyncio.to_thread(
+            run_exclusive,
+            svc.extract_claims_from_upload,
             raw_bytes=raw,
             filename=file.filename or "claims.bin",
             programme_id=programme_id or None,

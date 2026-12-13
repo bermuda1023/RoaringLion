@@ -1224,37 +1224,58 @@ def _excerpt_from_extracted(raw: str) -> str:
     return text[:2000]
 
 
-def _reread_empty_draft(db: Any, row: SubmissionDraftRecord) -> str:
+@dataclass
+class _StoredDraft:
+    """Plain copy of one submission row. Parsing must not keep the session that loaded it."""
+
+    draft_id: str
+    filename: str
+    file_type: str
+    source_hash: str
+    extracted_json: str
+
+
+def _reread_empty_draft(item: _StoredDraft) -> str:
     """Re-read a stored file when its visible fields are still empty. Keeps reviewer edits.
 
     Does not read location rows. A missing file leaves the stored excerpt as it is.
+    The database session is closed before parse and opened again only to store a change.
     """
     from app.models.intake import IntakeExtractedData
     from app.services.intake import find_raw_submission_file
     from app.services.intake_parsers import extraction_needs_reread, parse_submission_bytes, preserve_edited_fields
 
     try:
-        saved = IntakeExtractedData(**json.loads(row.extracted_json or "{}"))
+        saved = IntakeExtractedData(**json.loads(item.extracted_json or "{}"))
     except (json.JSONDecodeError, ValueError):
         return ""
-    if not extraction_needs_reread(saved, row.source_file_type or ""):
+    if not extraction_needs_reread(saved, item.file_type):
         return (saved.raw_excerpt or "").strip()[:2000]
-    path = find_raw_submission_file(row.draft_id, row.source_filename or "")
+    path = find_raw_submission_file(item.draft_id, item.filename)
     if path is None:
         return (saved.raw_excerpt or "").strip()[:2000]
     try:
-        parsed = parse_submission_bytes(path.read_bytes(), filename=row.source_filename or path.name)
+        parsed = parse_submission_bytes(path.read_bytes(), filename=item.filename or path.name)
     except Exception as exc:
-        logger.warning("Could not re-read stored submission %s: %s", row.draft_id, type(exc).__name__)
+        logger.warning("Could not re-read stored submission %s: %s", item.draft_id, type(exc).__name__)
         return (saved.raw_excerpt or "").strip()[:2000]
     merged = preserve_edited_fields(saved, parsed.extracted)
     if merged.model_dump() != saved.model_dump():
-        row.extracted_json = merged.model_dump_json()
-        row.overall_confidence = parsed.overall_confidence
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
+        with get_session() as db:
+            row = db.get(SubmissionDraftRecord, item.draft_id)
+            if row is not None:
+                try:
+                    current = IntakeExtractedData(**json.loads(row.extracted_json or "{}"))
+                except (json.JSONDecodeError, ValueError):
+                    current = saved
+                merged = preserve_edited_fields(current, parsed.extracted)
+                if merged.model_dump() != current.model_dump():
+                    row.extracted_json = merged.model_dump_json()
+                    row.overall_confidence = parsed.overall_confidence
+                    try:
+                        db.commit()
+                    except Exception:
+                        db.rollback()
     return (merged.raw_excerpt or "").strip()[:2000]
 
 
@@ -1283,7 +1304,10 @@ def _rewrite_unedited_empty_notes(
     cedent: str = "",
     name: str = "",
 ) -> None:
-    """Replace a pending fallback that still says nothing was read, unless the reviewer edited it."""
+    """Replace a pending fallback that still says nothing was read, unless the reviewer edited it.
+
+    The provider call runs with no database session open.
+    """
     with get_session() as db:
         rows = (
             db.query(AiNoteDraftRecord)
@@ -1294,25 +1318,36 @@ def _rewrite_unedited_empty_notes(
             )
             .all()
         )
+        pending: list[tuple[str, str, str]] = []
         for row in rows:
             if settings.section_modes.get(row.section) != "ON_NEW_FILES":
                 continue
             if _note_was_edited(row) or not _empty_note_body(row.body):
                 continue
-            instruction = settings.section_instructions.get(row.section, "")
-            web = _web_for_section(row.section, instruction, cedent, name)
-            headline, body, provider, model, sourced_fallback = _compose_from_files(
-                section=row.section,
-                instruction=instruction,
-                files=files,
-                web=web,
-            )
+            pending.append((row.draft_id, row.section, settings.section_instructions.get(row.section, "")))
+    for draft_id, section, instruction in pending:
+        web = _web_for_section(section, instruction, cedent, name)
+        headline, body, provider, model, sourced_fallback = _compose_from_files(
+            section=section,
+            instruction=instruction,
+            files=files,
+            web=web,
+        )
+        sources_json = json.dumps([source.model_dump() for source in _sources_for_files(files, web)])
+        with get_session() as db:
+            row = db.get(AiNoteDraftRecord, draft_id)
+            if row is None or row.status != "PENDING_REVIEW" or row.trigger != "FILES":
+                continue
+            if settings.section_modes.get(row.section) != "ON_NEW_FILES":
+                continue
+            if _note_was_edited(row) or not _empty_note_body(row.body):
+                continue
             row.headline = headline
             row.body = body
             row.provider = provider
             row.model = model
             row.sourced_fallback = sourced_fallback
-            row.sources_json = json.dumps([source.model_dump() for source in _sources_for_files(files, web)])
+            row.sources_json = sources_json
             row.updated_at = row.created_at
             db.commit()
 
@@ -1322,7 +1357,7 @@ def _submission_files(programme_id: str) -> list[dict[str, str]]:
 
     Uses the stored excerpt. When the visible fields are still empty, re-reads
     the stored PDF, spreadsheet, or text and fills those fields. Reviewer edits
-    stay. Does not read location rows.
+    stay. Does not read location rows. The read session is closed before a re-read.
     """
     with get_session() as db:
         rows = (
@@ -1336,21 +1371,29 @@ def _submission_files(programme_id: str) -> list[dict[str, str]]:
             .order_by(SubmissionDraftRecord.created_at.asc())
             .all()
         )
-        files: list[dict[str, str]] = []
-        for row in rows:
-            excerpt = _excerpt_from_extracted(row.extracted_json)
-            filename = row.source_filename or "submission"
-            file_type = (row.source_file_type or "").upper()
-            if file_type in {"PDF", "EXCEL", "TEXT"}:
-                excerpt = _reread_empty_draft(db, row) or excerpt
-            files.append(
-                {
-                    "filename": filename,
-                    "sourceHash": row.source_hash or "",
-                    "excerpt": excerpt,
-                }
+        stored = [
+            _StoredDraft(
+                draft_id=row.draft_id,
+                filename=row.source_filename or "submission",
+                file_type=(row.source_file_type or "").upper(),
+                source_hash=row.source_hash or "",
+                extracted_json=row.extracted_json or "{}",
             )
-        return files
+            for row in rows
+        ]
+    files: list[dict[str, str]] = []
+    for item in stored:
+        excerpt = _excerpt_from_extracted(item.extracted_json)
+        if item.file_type in {"PDF", "EXCEL", "TEXT"}:
+            excerpt = _reread_empty_draft(item) or excerpt
+        files.append(
+            {
+                "filename": item.filename,
+                "sourceHash": item.source_hash,
+                "excerpt": excerpt,
+            }
+        )
+    return files
 
 
 def _file_fallback_body(

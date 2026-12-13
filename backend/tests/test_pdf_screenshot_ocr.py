@@ -18,6 +18,7 @@ from app.db.models import AiNoteDraftRecord, SubmissionDraftRecord
 from app.models.phase1 import ContractCreate
 from app.services.contracts import ContractStore
 from app.services.intake import intake_files_dir
+from app.services.intake_gate import wait_for_note_refresh
 from app.services.intake_parsers import (
     FIELDS_UNREAD_NO_KEY,
     PICTURES_UNREAD_NO_KEY,
@@ -442,6 +443,7 @@ def test_retry_keeps_a_manual_edit_and_fills_the_unread_fields(monkeypatch):
         assert all(layer["limit"] != 25 for layer in body["extracted"]["layers"])
         assert "Re-read the stored file into this draft." in body["extracted"]["warnings"]
     finally:
+        wait_for_note_refresh()
         _clear_settings()
         client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
 
@@ -506,6 +508,7 @@ def test_two_files_are_quoted_together_and_an_edited_note_stays(monkeypatch):
         assert shot.status_code == 200, shot.text
         assert shot.json()["extracted"]["cedentName"] == "Northwind Assurance"
         assert shot.json()["extracted"]["layers"][0]["limit"] == 40
+        wait_for_note_refresh()
         listed = client.get("/api/ai/drafts", params={"programmeId": programme_id, "status": "PENDING_REVIEW"})
         assert listed.status_code == 200, listed.text
         note = next(item for item in listed.json() if item["section"] == "EXECUTIVE_SUMMARY")
@@ -525,6 +528,7 @@ def test_two_files_are_quoted_together_and_an_edited_note_stays(monkeypatch):
             files={"file": ("extra.txt", b"Cedent: Pelican Bay Assurance\nProgramme: Gulf Wind\n", "text/plain")},
         )
         assert extra.status_code == 200, extra.text
+        wait_for_note_refresh()
         kept = client.get(f"/api/ai/drafts/{note['draftId']}")
         assert kept.json()["status"] == "PENDING_REVIEW"
         assert kept.json()["body"] == edited
@@ -532,6 +536,7 @@ def test_two_files_are_quoted_together_and_an_edited_note_stays(monkeypatch):
         summaries = [item for item in pending.json() if item["section"] == "EXECUTIVE_SUMMARY"]
         assert [item["draftId"] for item in summaries] == [note["draftId"]]
     finally:
+        wait_for_note_refresh()
         _clear_settings()
 
 
@@ -619,6 +624,7 @@ def test_pages_past_eight_and_over_one_megabyte_are_read_through_intake(monkeypa
     try:
         response = client.post("/api/intake/drop-in", files={"file": ("many.pdf", raw, "application/pdf")})
     finally:
+        wait_for_note_refresh()
         _clear_settings()
     assert response.status_code == 200, response.text
     body = response.json()

@@ -957,6 +957,7 @@ class SubmissionIntakeService:
         raw_bytes: bytes,
         filename: str,
         hint_subject: str,
+        refresh_notes: bool = True,
     ) -> SubmissionDraftOut:
         """Return the existing draft. Re-read it when its fields are still empty and unsaved."""
         with get_session() as db:
@@ -1010,7 +1011,8 @@ class SubmissionIntakeService:
             db.commit()
         if file_type in _RAW_DOCUMENT_KINDS:
             self._persist_raw_submission_file(draft_id, filename, raw_bytes)
-        self._refresh_note_drafts(target_id, source_hash)
+        if refresh_notes:
+            self._refresh_note_drafts(target_id, source_hash)
         updated = self.get_draft(draft_id)
         assert updated is not None
         return updated
@@ -1032,8 +1034,74 @@ class SubmissionIntakeService:
         match_candidates: list[ProgrammeMatchCandidate] | None = None,
         skip_auto_match: bool = False,
         explicit_programme_id: str | None = None,
+        refresh_notes: bool = True,
+        gate_held: bool = False,
     ) -> SubmissionDraftOut:
         """Process one submission file through the unified pipeline and save a PENDING_REVIEW draft.
+
+        One file is ingested at a time. ``gate_held`` means the caller already took that
+        slot, which is how the drop-in route returns the draft and refreshes notes after.
+        ``refresh_notes`` False skips that refresh so the caller can run it in the background.
+        """
+        from app.services.intake_gate import ingest_lock
+
+        if gate_held:
+            return self._ingest_file_holding_gate(
+                raw_bytes=raw_bytes,
+                filename=filename,
+                door=door,
+                source_ref=source_ref,
+                target_programme_id=target_programme_id,
+                hint_subject=hint_subject,
+                attach_sim_set_id=attach_sim_set_id,
+                dedup_key=dedup_key,
+                group_id=group_id,
+                group_label=group_label,
+                match_status=match_status,
+                match_candidates=match_candidates,
+                skip_auto_match=skip_auto_match,
+                explicit_programme_id=explicit_programme_id,
+                refresh_notes=refresh_notes,
+            )
+        with ingest_lock:
+            return self._ingest_file_holding_gate(
+                raw_bytes=raw_bytes,
+                filename=filename,
+                door=door,
+                source_ref=source_ref,
+                target_programme_id=target_programme_id,
+                hint_subject=hint_subject,
+                attach_sim_set_id=attach_sim_set_id,
+                dedup_key=dedup_key,
+                group_id=group_id,
+                group_label=group_label,
+                match_status=match_status,
+                match_candidates=match_candidates,
+                skip_auto_match=skip_auto_match,
+                explicit_programme_id=explicit_programme_id,
+                refresh_notes=refresh_notes,
+            )
+
+    def _ingest_file_holding_gate(
+        self,
+        *,
+        raw_bytes: bytes,
+        filename: str,
+        door: IntakeDoor,
+        source_ref: str = "",
+        target_programme_id: str | None = None,
+        hint_subject: str = "",
+        attach_sim_set_id: str | None = None,
+        dedup_key: str | None = None,
+        group_id: str | None = None,
+        group_label: str = "",
+        match_status: str | None = None,
+        match_candidates: list[ProgrammeMatchCandidate] | None = None,
+        skip_auto_match: bool = False,
+        explicit_programme_id: str | None = None,
+        refresh_notes: bool = True,
+    ) -> SubmissionDraftOut:
+        """Ingest one file. Caller holds the one-at-a-time slot.
 
         When `dedup_key` is supplied, the dedup marker and draft are committed in the same
         database transaction; retrying the same key returns the existing draft without
@@ -1055,6 +1123,7 @@ class SubmissionIntakeService:
                     raw_bytes=raw_bytes,
                     filename=filename,
                     hint_subject=hint_subject,
+                    refresh_notes=refresh_notes,
                 )
 
         scoped = self._find_scoped_duplicate(
@@ -1074,6 +1143,7 @@ class SubmissionIntakeService:
                 raw_bytes=raw_bytes,
                 filename=filename,
                 hint_subject=hint_subject,
+                refresh_notes=refresh_notes,
             )
 
         pending_id = self._find_unreadable_pending(
@@ -1087,6 +1157,7 @@ class SubmissionIntakeService:
                 raw_bytes=raw_bytes,
                 filename=filename,
                 hint_subject=hint_subject,
+                refresh_notes=refresh_notes,
             )
         parsed = parse_submission_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
         draft_id = f"sub-{uuid.uuid4().hex[:10]}"
@@ -1270,7 +1341,8 @@ class SubmissionIntakeService:
         if parsed.file_kind.value in _RAW_DOCUMENT_KINDS:
             self._persist_raw_submission_file(draft_id, filename, raw_bytes)
 
-        self._refresh_note_drafts(target_programme_id, source_hash)
+        if refresh_notes:
+            self._refresh_note_drafts(target_programme_id, source_hash)
         gc.collect()
         return self._apply_group_sizes([self._record_to_out(rec)])[0]
 

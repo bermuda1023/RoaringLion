@@ -45,12 +45,26 @@ _SessionLocal = None
 def init_engine(db_url: str | None = None):
     global _engine, _SessionLocal
     url = db_url or get_database_url()
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    # timeout is the sqlite3 busy handler, in seconds. The connect listener also
+    # sets PRAGMA busy_timeout so a pooled connection waits the same 30s.
+    connect_args = {"check_same_thread": False, "timeout": 30.0} if url.startswith("sqlite") else {}
     _engine = create_engine(url, connect_args=connect_args, future=True)
     if url.startswith("sqlite"):
+        # WAL lets a health read proceed during a short write. synchronous=NORMAL
+        # is the usual partner of WAL on a local disk. busy_timeout is milliseconds.
+        # sqlite3 keeps its own transaction mode. A manual BEGIN on every session
+        # deadlocks the other connection in this process.
         # SQLite's own lower() only folds ASCII, so a case-insensitive search would miss "Élan" for "élan".
         @event.listens_for(_engine, "connect")
-        def _unicode_lower(dbapi_connection, _record) -> None:
+        def _sqlite_on_connect(dbapi_connection, _record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.fetchall()
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.fetchall()
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.fetchall()
+            cursor.close()
             dbapi_connection.create_function(
                 "lower", 1, lambda v: v.lower() if isinstance(v, str) else v, deterministic=True
             )

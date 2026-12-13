@@ -42,7 +42,7 @@ ENV PYTHONPATH=/app/backend \
     ROARING_LION_DATA_DIR=/data \
     PORT=8000 \
     MALLOC_ARENA_MAX=2 \
-    RAYON_NUM_THREADS=2
+    RAYON_NUM_THREADS=1
 
 RUN mkdir -p /data
 

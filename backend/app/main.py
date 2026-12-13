@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -69,6 +70,7 @@ from app.services.calc_dispatch import (
     dispatch_programme_dag,
     dispatch_tail_basis,
 )
+from app.services.intake_gate import run_exclusive
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
 from app.services.portfolio_snapshot import (
@@ -208,25 +210,28 @@ async def ingest_yelt_upload(
         raise HTTPException(status_code=413, detail="Upload exceeds 200 MB limit")
     if not 1 <= num_trials <= 1_000_000:
         raise HTTPException(status_code=422, detail="numTrials must be between 1 and 1,000,000")
-    detail = SIM_STORE.ingest_yelt_bytes(
-        raw_bytes=raw,
-        filename=file.filename or "upload.csv",
-        name=name,
-        event_catalog_id=event_catalog_id,
-        num_trials=num_trials,
-        currency=currency,
-        trial_col=trial_col,
-        event_col=event_col,
-        loss_col=loss_col,
-        day_col=day_col,
-        region_peril_col=region_peril_col,
-        default_region_peril=default_region_peril,
-        is_industry_catalog=is_industry_catalog,
-        lineage=LINEAGE,
-        region=region,
-        peril=peril,
-        vendor=vendor,
-    )
+    def _ingest_yelt() -> SimSetDetail:
+        return SIM_STORE.ingest_yelt_bytes(
+            raw_bytes=raw,
+            filename=file.filename or "upload.csv",
+            name=name,
+            event_catalog_id=event_catalog_id,
+            num_trials=num_trials,
+            currency=currency,
+            trial_col=trial_col,
+            event_col=event_col,
+            loss_col=loss_col,
+            day_col=day_col,
+            region_peril_col=region_peril_col,
+            default_region_peril=default_region_peril,
+            is_industry_catalog=is_industry_catalog,
+            lineage=LINEAGE,
+            region=region,
+            peril=peril,
+            vendor=vendor,
+        )
+
+    detail = await asyncio.to_thread(run_exclusive, _ingest_yelt)
     SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
     return detail
 
