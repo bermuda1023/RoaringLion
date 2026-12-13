@@ -580,7 +580,12 @@ def evaluate_programme_dag(
                         combined += (e.sign * e.weight) * node_event_streams[e.source]
                     combined = np.maximum(combined, 0.0)
                 else:
-                    combined = base_losses
+                    # An output with nothing feeding it is empty. A loss source still reads the
+                    # programme loss table in its own branch below.
+                    if node.node_type in (NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT):
+                        combined = np.zeros_like(base_losses)
+                    else:
+                        combined = base_losses
 
                 rip = _ZERO_TRIALS
 

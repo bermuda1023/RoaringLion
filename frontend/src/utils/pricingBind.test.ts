@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GraphSpec } from '../types/contracts';
-import { PRICING_ALREADY_BOUND, PRICING_ALREADY_LINKED, connectNodes, removeEdge } from './pricingBind';
+import { PRICING_ALREADY_BOUND, PRICING_ALREADY_LINKED, bindBlockMessage, connectNodes, removeEdge } from './pricingBind';
 
 function graph(nodes: GraphSpec['nodes'], edges: GraphSpec['edges']): GraphSpec {
   return { graphId: 'g', name: 'g', version: 1, currency: 'USD', nodes, edges, contentHash: '' };
@@ -30,6 +30,28 @@ function pricing(layerNodeId: string) {
     position: { x: 920, y: 40 },
   };
 }
+
+describe('bindBlockMessage', () => {
+  it('requires at least one layer before binding and allows a linked layer', () => {
+    const empty = graph(
+      [
+        { nodeId: 'src', nodeType: 'LOSS_SOURCE', label: 'Loss Source', params: {}, position: { x: 0, y: 0 } },
+        { nodeId: 'out', nodeType: 'YELT_OUTPUT', label: 'Programme YELT', params: { view: 'ADJUSTED' }, position: { x: 400, y: 0 } },
+      ],
+      [{ edgeId: 'e-src', source: 'src', target: 'flt', sign: 1, weight: 1 }],
+    );
+    expect(bindBlockMessage('prog', empty)).toBe('Cannot bind: add at least one layer before binding.');
+    expect(bindBlockMessage('prog', empty, undefined, 'studio')).toBe(
+      'Cannot bind: add at least one layer before binding.',
+    );
+
+    const ready = graph(
+      [layer('lyr-a', 'L1'), pricing('lyr-a')],
+      [{ edgeId: 'e-a', source: 'lyr-a', target: 'px', sign: 1, weight: 1 }],
+    );
+    expect(bindBlockMessage('prog', ready)).toBeNull();
+  });
+});
 
 describe('pricing output binding', () => {
   const base = graph(

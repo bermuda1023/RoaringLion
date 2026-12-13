@@ -54,9 +54,7 @@ export function unlinkedLayersForBind(
 ): UnlinkedLayerInfo[] {
   if (!graph) return [];
   const layerNodes = graph.nodes.filter((n) => LAYER_NODE_TYPE_SET.has(n.nodeType));
-  if (layerNodes.length === 0) {
-    return [{ nodeId: '', layerCode: '', label: 'No layers configured' }];
-  }
+  if (layerNodes.length === 0) return [];
   const linked = new Set<string>();
   const byId = new Map(graph.nodes.map((n) => [n.nodeId, n]));
   for (const px of graph.nodes) {
@@ -108,6 +106,26 @@ export function unlinkedLayersForBind(
       layerCode: typeof n.params.layerCode === 'string' ? n.params.layerCode.trim() : '',
       label: n.label,
     }));
+}
+
+/** Why binding is blocked, or null when the programme can be bound. */
+export function bindBlockMessage(
+  programmeId: string,
+  graph: GraphSpec | null | undefined,
+  allContracts?: readonly { programmeId: string; graph?: GraphSpec | null }[],
+  audience: 'ledger' | 'studio' = 'ledger',
+): string | null {
+  const layerCount = (graph?.nodes ?? []).filter((n) => LAYER_NODE_TYPE_SET.has(n.nodeType)).length;
+  if (layerCount === 0) {
+    return 'Cannot bind: add at least one layer before binding.';
+  }
+  const missing = unlinkedLayersForBind(programmeId, graph, allContracts);
+  if (missing.length === 0) return null;
+  const names = missing.map((m) => m.layerCode || m.label).join(', ');
+  if (audience === 'studio') {
+    return `Cannot bind: link a Pricing Output node to ${names} first.`;
+  }
+  return `Cannot bind: link a Pricing Output node to ${names} in Structuring Studio first.`;
 }
 
 export function removeEdge(graph: GraphSpec, edgeId: string): GraphSpec {

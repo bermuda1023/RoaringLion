@@ -141,6 +141,41 @@ describe('SubmissionReviewCard', () => {
     expect(onConfirmed).toHaveBeenCalledWith(confirmRes);
   });
 
+  it('confirms a submission with no extracted layers without inventing a layer', async () => {
+    const extracted = {
+      ...makeDraft().extracted,
+      layers: [],
+      warnings: ['No layer schedule detected; review and add layers before confirming.'],
+    };
+    const draft = makeDraft({
+      extracted,
+      graph: {
+        ...makeDraft().graph,
+        nodes: [
+          { nodeId: 'src-1', nodeType: 'LOSS_SOURCE', label: 'Loss Source', params: {}, position: { x: 40, y: 100 } },
+          { nodeId: 'out-1', nodeType: 'YELT_OUTPUT', label: 'Programme YELT', params: {}, position: { x: 900, y: 20 } },
+        ],
+        edges: [],
+      },
+    });
+    const confirmRes = {
+      draft: { ...draft, status: 'CONFIRMED', confirmedProgrammeId: 'prog-bare' },
+      contract: { programmeId: 'prog-bare', programmeName: 'Bare Coast 2027', status: 'SUBMISSION' },
+      action: 'CREATED_DRAFT_PROGRAMME',
+      manifest: { manifestId: 'man-bare' },
+    } as unknown as SubmissionConfirmResponse;
+    const confirmSpy = vi.spyOn(intakeApi, 'confirmDraft').mockResolvedValue(confirmRes);
+
+    render(<SubmissionReviewCard draft={draft} onConfirmed={vi.fn()} onDiscarded={vi.fn()} />);
+
+    expect(screen.queryByText(/Extracted Layers/)).toBeNull();
+    fireEvent.click(screen.getByTestId('confirm-draft-btn'));
+
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+    expect(confirmSpy.mock.calls[0][1]?.extracted?.layers).toEqual([]);
+    expect(confirmSpy.mock.calls[0][1]?.mode).toBe('CREATE_NEW');
+  });
+
   it('blocks an ambiguous match until the reviewer chooses, then confirms with reviewedMatch', async () => {
     const draft = makeDraft({
       matchStatus: 'AMBIGUOUS',

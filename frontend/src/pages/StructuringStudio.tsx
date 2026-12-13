@@ -22,7 +22,7 @@ import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
-import { connectNodes, removeEdge, unlinkedLayersForBind } from '../utils/pricingBind';
+import { bindBlockMessage, connectNodes, removeEdge } from '../utils/pricingBind';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
@@ -563,13 +563,7 @@ export function StructuringStudio({
               {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
             </button>
             {(() => {
-              const bindBlockers = unlinkedLayersForBind(selectedProg.programmeId, draftGraph, allProgrammes);
-              const blockedMsg =
-                bindBlockers.length > 0
-                  ? `Cannot bind: link a Pricing Output node to ${bindBlockers
-                      .map((b) => b.layerCode || b.label)
-                      .join(', ')} first.`
-                  : null;
+              const blockedMsg = bindBlockMessage(selectedProg.programmeId, draftGraph, allProgrammes, 'studio');
               return (
                 <button
                   className="btn btn-ghost"

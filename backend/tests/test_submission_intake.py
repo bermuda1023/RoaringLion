@@ -120,10 +120,13 @@ def test_yelt_csv_routes_to_existing_ingest_and_attaches_to_draft():
     sim_sets = client.get("/api/sim-sets").json()
     assert any(s["simSetId"] == draft["simSetId"] for s in sim_sets)
 
-    # Verify sketched graph wires LOSS_SOURCE -> REGION_PERIL_FILTER -> layer -> PRICING_OUTPUT
+    # A YELT with no layer schedule sketches the loss path and does not invent a layer.
     node_types = {n["nodeType"] for n in draft["graph"]["nodes"]}
     assert "LOSS_SOURCE" in node_types
-    assert "PRICING_OUTPUT" in node_types
+    assert "REGION_PERIL_FILTER" in node_types
+    assert "YELT_OUTPUT" in node_types
+    assert "OCC_XL" not in node_types
+    assert "PRICING_OUTPUT" not in node_types
     loss_src = next(n for n in draft["graph"]["nodes"] if n["nodeType"] == "LOSS_SOURCE")
     assert loss_src["params"]["simSetId"] == draft["simSetId"]
 
@@ -205,6 +208,9 @@ def test_pdf_extraction_draft_confirm_and_discard():
     assert body["contract"]["cedentName"] == "Pelican Bay Assurance"
     assert body["draft"]["status"] == "CONFIRMED"
     assert body["manifest"]["runType"] == "SUBMISSION_INTAKE_CONFIRM"
+    confirmed_layers = client.get(f"/api/contracts/{body['contract']['programmeId']}/layers").json()
+    assert len(confirmed_layers) == 2
+    assert confirmed_layers[0]["limit"] == 25.0
 
     # CMS and health counts stay synced
     after_contracts = client.get("/api/contracts").json()
@@ -215,6 +221,96 @@ def test_pdf_extraction_draft_confirm_and_discard():
     # Double-confirm is rejected with 409
     again = client.post(f"/api/intake/drafts/{draft['draftId']}/confirm", json={})
     assert again.status_code == 409
+
+
+def test_confirm_without_extracted_layers_creates_zero_layers_and_bind_requires_one():
+    """A submission with no layer schedule becomes a programme with no placeholder layer."""
+    pdf_bytes = _make_minimal_pdf([
+        "Cedent: Bare Coast Mutual",
+        "Programme: Bare Coast 2027",
+        "Broker: Willis Re",
+        "Inception: 2027-06-01",
+        "Region: Florida Wind US-FL-WS",
+        "No layer schedule in this slip.",
+    ])
+    res = client.post(
+        "/api/intake/drop-in",
+        files={"file": ("bare_coast.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert res.status_code == 200, res.text
+    draft = res.json()
+    assert draft["extracted"]["layers"] == []
+    draft_types = {n["nodeType"] for n in draft["graph"]["nodes"]}
+    assert "LOSS_SOURCE" in draft_types
+    assert "OCC_XL" not in draft_types
+    assert "AGG_XL" not in draft_types
+    assert "PRICING_OUTPUT" not in draft_types
+
+    conf = client.post(f"/api/intake/drafts/{draft['draftId']}/confirm", json={})
+    assert conf.status_code == 200, conf.text
+    contract = conf.json()["contract"]
+    pid = contract["programmeId"]
+    assert contract["status"] == "SUBMISSION"
+    assert contract["limit"] == 0.0
+    assert contract["depositPremium"] == 0.0
+    layer_types = {"OCC_XL", "AGG_XL", "QUOTA_SHARE", "AGG_QUOTA_SHARE", "SURPLUS_SHARE", "ILW_OPTION", "CASCADING_TOWER"}
+    assert not any(n["nodeType"] in layer_types for n in contract["graph"]["nodes"])
+
+    layers = client.get(f"/api/contracts/{pid}/layers")
+    assert layers.status_code == 200, layers.text
+    assert layers.json() == []
+
+    quoted = client.put(f"/api/contracts/{pid}", json={"status": "QUOTED"})
+    assert quoted.status_code == 200, quoted.text
+    assert quoted.json()["status"] == "QUOTED"
+
+    evaluated = client.post(f"/api/programmes/{pid}/evaluate")
+    assert evaluated.status_code == 200, evaluated.text
+    yelt = next(m for m in evaluated.json()["views"]["ADJUSTED"] if m["nodeType"] == "YELT_OUTPUT")
+    assert yelt["el"] == 0.0
+
+    dossier = client.get(f"/api/contracts/{pid}/dossier")
+    assert dossier.status_code == 200, dossier.text
+    assert dossier.json()["pricingLink"]["programmeExpectedLoss"] == 0.0
+
+    rollup = client.post(
+        "/api/portfolio/rollup/slice",
+        json={"portfolioName": "Bare Coast", "programmeIds": [pid], "view": "ADJUSTED", "totalCapital": 100.0},
+    )
+    assert rollup.status_code == 200, rollup.text
+    assert rollup.json()["layerAllocations"] == []
+
+    asked = client.post(
+        "/api/ai/ask",
+        json={"programmeId": pid, "section": "STRUCTURE_PRICING", "question": "What layers are on this programme?"},
+    )
+    assert asked.status_code == 200, asked.text
+
+    blocked = client.post(f"/api/programmes/{pid}/bind")
+    assert blocked.status_code == 422
+    assert "no layers" in blocked.json()["detail"].lower()
+    still_quoted = client.put(f"/api/contracts/{pid}", json={"status": "BOUND"})
+    assert still_quoted.status_code == 422
+    assert "no layers" in still_quoted.json()["detail"].lower()
+    assert client.get(f"/api/programmes/{pid}").json()["status"] == "QUOTED"
+
+    added = client.post(
+        f"/api/contracts/{pid}/layers",
+        json={"name": "Primary", "limit": 20, "attachment": 40, "depositPremium": 3.5, "signedLine": 0.25},
+    )
+    assert added.status_code == 200, added.text
+    added_layers = added.json()
+    assert len(added_layers) == 1
+    assert added_layers[0]["name"] == "Primary"
+    assert added_layers[0]["limit"] == 20
+    graph = client.get(f"/api/contracts/{pid}/dossier").json()["contract"]["graph"]
+    layer_id = added_layers[0]["nodeId"]
+    assert any(e["source"] == layer_id and e["target"] == f"out-{pid}" for e in graph["edges"])
+    assert any(n["nodeType"] == "PRICING_OUTPUT" and n["params"].get("layerNodeId") == layer_id for n in graph["nodes"])
+
+    bound = client.post(f"/api/programmes/{pid}/bind")
+    assert bound.status_code == 200, bound.text
+    assert bound.json()["contract"]["status"] == "BOUND"
 
 
 def test_excel_extraction_and_discard_leaves_cms_unchanged():

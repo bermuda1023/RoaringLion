@@ -87,6 +87,20 @@ const layer2: ContractLayer = {
 };
 
 describe('ContractLayersEditor', () => {
+  it('renders an empty Layers & Lines state when a programme has no layers', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => [] })));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractLayersEditor programmeId="prog-bare" currency="USD" onSaved={() => undefined} />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(/This programme has no layers yet/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '+ Add layer' })).toBeTruthy();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();

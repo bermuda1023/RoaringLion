@@ -12,7 +12,7 @@ import { ProgrammeRateChange, type RateChangeComparison } from '../components/Pr
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import '../styles/kraken-workflows.css';
-import { unlinkedLayersForBind } from '../utils/pricingBind';
+import { bindBlockMessage } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
@@ -1223,13 +1223,7 @@ export function ContractManager({
                 const rarc = c.profile?.rarcTotalPct ?? 0;
                 const hedge = isHedgeContract(c);
                 const typeLbl = contractTypeLabel(c);
-                const missingPricing = unlinkedLayersForBind(c.programmeId, c.graph, contractsQ.data ?? []);
-                const bindBlockedReason =
-                  missingPricing.length > 0
-                    ? `Cannot bind: link a Pricing Output node to ${missingPricing
-                        .map((m) => m.layerCode || m.label)
-                        .join(', ')} in Structuring Studio first.`
-                    : null;
+                const bindBlockedReason = bindBlockMessage(c.programmeId, c.graph, contractsQ.data ?? []);
                 return (
                   <Fragment key={c.programmeId}>
                   <tr

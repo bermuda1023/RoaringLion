@@ -373,12 +373,16 @@ def _ordinal_name(i: int, layer_type: str) -> str:
     return f"{i}{suffix} {kind}"
 
 
-def _contract_layer_specs(c: ContractCreate) -> list[ContractLayerSpec]:
+def _contract_layer_specs(c: ContractCreate, *, allow_empty: bool = False) -> list[ContractLayerSpec]:
     if c.layers:
         return [
             spec if (spec.name or "").strip() else spec.model_copy(update={"name": _ordinal_name(i + 1, spec.layer_type)})
             for i, spec in enumerate(c.layers)
         ]
+    # An omitted layer list still becomes one layer from the programme terms.
+    # Submission intake passes allow_empty when nothing was extracted or added.
+    if allow_empty:
+        return []
     if is_ilw_programme(c.structure, c.instrument):
         ilw_spec = c.ilw_spec or {}
         raw_trig_type = ilw_spec.get("trigger_type") or ilw_spec.get("triggerType")
@@ -545,6 +549,7 @@ def _default_graph_for_contract(
     prog_id: str,
     *,
     all_contracts: list[ContractFull] | None = None,
+    allow_empty_layers: bool = False,
 ) -> GraphSpec:
     """Loss source -> zone/peril filter -> one node per layer, each priced, with a programme-total YELT.
 
@@ -578,7 +583,7 @@ def _default_graph_for_contract(
         ),
     ]
     edges = [GraphEdgeSpec(edge_id=f"e1-{prog_id}", source=src_id, target=flt_id, sign=1, weight=1.0)]
-    specs = _contract_layer_specs(c)
+    specs = _contract_layer_specs(c, allow_empty=allow_empty_layers)
     for i, spec in enumerate(specs):
         lyr_id = f"lyr-{prog_id}" if i == 0 else f"lyr-{prog_id}-{i + 1}"
         y = 20 + i * 140
@@ -596,7 +601,7 @@ def _default_graph_for_contract(
             node_type=NodeType.YELT_OUTPUT,
             label="Programme YELT",
             params={"view": "ADJUSTED"},
-            position={"x": 1220, "y": 20 + (len(specs) - 1) * 70},
+            position={"x": 1220, "y": 20 + max(len(specs) - 1, 0) * 70},
         )
     )
     graph = GraphSpec(
@@ -623,7 +628,8 @@ def add_layer_to_graph(
     programme_id: str = "",
 ) -> str:
     """Add a layer wired like its siblings (same inputs), with its own Pricing Output. A YELT fed by
-    every existing layer is the programme total, so the new layer joins it too."""
+    every existing layer is the programme total, so the new layer joins it too. The first layer on
+    an empty programme feeds the unconnected programme total, or creates one when it is missing."""
     ensure_layer_codes(graph, strict=False)
     layers = [n for n in graph.nodes if n.node_type in _LAYER_TYPES]
     layer_ids = {n.node_id for n in layers}
@@ -664,13 +670,26 @@ def add_layer_to_graph(
     for src, sign, weight in inputs:
         graph.edges.append(GraphEdgeSpec(edge_id=f"e-{uuid.uuid4().hex[:8]}", source=src, target=lyr_id, sign=sign, weight=weight))
     graph.edges.append(GraphEdgeSpec(edge_id=f"e-px-{lyr_id}", source=lyr_id, target=f"px-{lyr_id}", sign=1, weight=1.0))
-    if layer_ids:
-        for out in graph.nodes:
-            if out.node_type != NodeType.YELT_OUTPUT:
-                continue
-            fed_by = {e.source for e in graph.edges if e.target == out.node_id}
-            if fed_by and fed_by == layer_ids:
-                graph.edges.append(GraphEdgeSpec(edge_id=f"e-{uuid.uuid4().hex[:8]}", source=lyr_id, target=out.node_id, sign=1, weight=1.0))
+    programme_outputs = [n for n in graph.nodes if n.node_type == NodeType.YELT_OUTPUT]
+    if not programme_outputs:
+        out_id = f"out-{programme_id}" if programme_id else f"out-{uuid.uuid4().hex[:8]}"
+        if any(n.node_id == out_id for n in graph.nodes):
+            out_id = f"out-{uuid.uuid4().hex[:8]}"
+        created = GraphNodeSpec(
+            node_id=out_id,
+            node_type=NodeType.YELT_OUTPUT,
+            label="Programme YELT",
+            params={"view": "ADJUSTED"},
+            position={"x": x + 620, "y": y},
+        )
+        graph.nodes.append(created)
+        programme_outputs = [created]
+    for out in programme_outputs:
+        fed_by = {e.source for e in graph.edges if e.target == out.node_id}
+        # Equal sets: every current layer already feeds this total, including the empty set
+        # on a programme that has no layers yet.
+        if fed_by == layer_ids:
+            graph.edges.append(GraphEdgeSpec(edge_id=f"e-{uuid.uuid4().hex[:8]}", source=lyr_id, target=out.node_id, sign=1, weight=1.0))
     return lyr_id
 
 
@@ -2125,6 +2144,7 @@ class ContractStore:
         session: Any | None = None,
         commit: bool = True,
         record_lineage: bool = True,
+        allow_empty_layers: bool = False,
     ) -> ContractFull:
         direction = payload.direction
         if payload.is_hedge is True and not is_hedge_direction(direction):
@@ -2207,6 +2227,7 @@ class ContractStore:
                 normalized_payload,
                 prog_id,
                 all_contracts=all_existing,
+                allow_empty_layers=allow_empty_layers,
             )
             if normalized_payload.graph is not None:
                 ensure_layer_codes(graph, strict=True)

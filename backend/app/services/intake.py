@@ -581,20 +581,8 @@ class SubmissionIntakeService:
             GraphEdgeSpec(edge_id=f"e1-{draft_id}", source=src_id, target=flt_id, sign=1, weight=1.0),
         ]
 
-        layers = extracted.layers or [
-            IntakeLayerDraft(
-                layer_code="L1",
-                name="Draft Layer 1",
-                layer_type="OCC_XL",
-                limit=25.0,
-                attachment=50.0,
-                deposit_premium=4.0,
-                rol=0.16,
-                written_line=1.0,
-                signed_line=1.0,
-                confidence=0.35,
-            )
-        ]
+        # Only layers that were extracted or edited onto the draft. No placeholder layer.
+        layers = list(extracted.layers)
 
         for i, lyr in enumerate(layers):
             lyr_id = f"lyr-{draft_id}-{i + 1}"
@@ -2154,19 +2142,24 @@ class SubmissionIntakeService:
                     )
                     for i, lyr in enumerate(extracted.layers)
                 ]
-                total_limit = sum(l.limit for l in extracted.layers) if extracted.layers else 25.0
-                min_att = min(l.attachment for l in extracted.layers) if extracted.layers else 50.0
-                total_prem = (
-                    sum(
+                if extracted.layers:
+                    total_limit = sum(l.limit for l in extracted.layers)
+                    min_att = min(l.attachment for l in extracted.layers)
+                    total_prem = sum(
                         l.deposit_premium if l.deposit_premium > 0 else round(l.limit * (l.rol or 0.0), 4)
                         for l in extracted.layers
                     )
-                    if extracted.layers
-                    else 4.0
-                )
-                eff_rol = round(total_prem / total_limit, 6) if total_limit > 0 else 0.16
-                signed_line = extracted.layers[0].signed_line if extracted.layers else 1.0
-                written_line = extracted.layers[0].written_line if extracted.layers else 1.0
+                    eff_rol = round(total_prem / total_limit, 6) if total_limit > 0 else 0.0
+                    signed_line = extracted.layers[0].signed_line
+                    written_line = extracted.layers[0].written_line
+                else:
+                    # No extracted or added layers: leave the programme at zero terms until a layer is added.
+                    total_limit = 0.0
+                    min_att = 0.0
+                    total_prem = 0.0
+                    eff_rol = 0.0
+                    signed_line = 1.0
+                    written_line = 1.0
 
                 payload = ContractCreate(
                     cedent_name=extracted.cedent_name or "Draft Cedent",
@@ -2190,7 +2183,11 @@ class SubmissionIntakeService:
                     layers=layer_specs,
                     custom_tags=["INTAKE_DRAFT", f"DOOR_{rec.door}"],
                 )
-                contract = self.contract_store.create_contract(payload, self.lineage)
+                contract = self.contract_store.create_contract(
+                    payload,
+                    self.lineage,
+                    allow_empty_layers=not extracted.layers,
+                )
                 action = "CREATED_DRAFT_PROGRAMME"
 
             # Record intake provenance & loss history as an underwriting note on the programme
