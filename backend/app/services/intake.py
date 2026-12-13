@@ -70,8 +70,6 @@ from app.models.phase1 import (
 )
 from app.services.contracts import ContractStore, ensure_layer_codes, relabel_graph
 from app.services.intake_parsers import (
-    MAX_UPLOAD_BYTES,
-    MAX_UPLOAD_MB,
     MAX_YELT_TRIALS,
     MIN_YELT_TRIALS,
     _merge_yearly_exposures,
@@ -102,13 +100,14 @@ class PayloadTooLargeError(ValueError):
     """Raised when an intake payload exceeds bounded size or attachment-count limits (maps to HTTP 413)."""
 
 
-def _max_base64_chars(max_bytes: int) -> int:
-    return ((max_bytes + 2) // 3) * 4
+# Above this declared RFC822 size, poll fetches parts instead of one full message.
+# This is a download strategy. A part is still ingested, whatever its size.
+_IMAP_FULL_MESSAGE_FETCH_BYTES = 25 * 1024 * 1024 + 256 * 1024
 
 
 def _max_imap_message_bytes() -> int:
-    """Maximum raw RFC822 message size (in octets) allowed for a single BODY.PEEK[]."""
-    return MAX_UPLOAD_BYTES + 256 * 1024
+    """Declared RFC822 size above which poll uses BODYSTRUCTURE plus per-part fetch."""
+    return _IMAP_FULL_MESSAGE_FETCH_BYTES
 
 
 @dataclass
@@ -313,10 +312,13 @@ def _safe_lstat_regular_in_root(path: Path, root: Path) -> os.stat_result | None
     return st
 
 
-def _read_regular_file_nofollow(path: Path, root: Path, max_bytes: int) -> tuple[bytes, os.stat_result] | None:
-    """Safely read a regular file inside `root` without following symlinks (lstat + resolve + O_NOFOLLOW)."""
+def _read_regular_file_nofollow(path: Path, root: Path, max_bytes: int | None) -> tuple[bytes, os.stat_result] | None:
+    """Read a regular file inside `root` without following symlinks.
+
+    `max_bytes` is an optional caller cap. Intake passes None so a submission file is not rejected for size.
+    """
     st = _safe_lstat_regular_in_root(path, root)
-    if st is None or st.st_size > max_bytes:
+    if st is None or (max_bytes is not None and st.st_size > max_bytes):
         return None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -326,7 +328,7 @@ def _read_regular_file_nofollow(path: Path, root: Path, max_bytes: int) -> tuple
     fh = None
     try:
         fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+        if not stat.S_ISREG(fst.st_mode) or (max_bytes is not None and fst.st_size > max_bytes):
             os.close(fd)
             return None
         fh = os.fdopen(fd, "rb", closefd=True)
@@ -347,7 +349,7 @@ def _read_regular_file_nofollow(path: Path, root: Path, max_bytes: int) -> tuple
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > max_bytes:
+                if max_bytes is not None and total > max_bytes:
                     return None
                 chunks.append(chunk)
         return b"".join(chunks), fst
@@ -933,9 +935,6 @@ class SubmissionIntakeService:
                 sized = self._apply_group_sizes([existing])[0]
                 return self._mark_reused(sized)
 
-        if len(raw_bytes) > MAX_UPLOAD_BYTES:
-            raise ValueError(f"File '{filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit.")
-
         source_hash = hashlib.sha256(raw_bytes).hexdigest()[:24]
         scoped = self._find_scoped_duplicate(
             source_hash=source_hash,
@@ -1360,7 +1359,7 @@ class SubmissionIntakeService:
                 effective_body = (
                     f"{effective_body}\nRejected oversized attachment(s): {', '.join(rejected_attachments)}"
                 ).strip()
-            raw_body = effective_body.encode("utf-8")[:MAX_UPLOAD_BYTES]
+            raw_body = effective_body.encode("utf-8")
             body_key = f"email:{message_id}:body" if message_id else None
             d = self.ingest_file(
                 raw_bytes=raw_body,
@@ -1377,7 +1376,7 @@ class SubmissionIntakeService:
         extra_warnings: list[str] = []
         if rejected_attachments:
             extra_warnings.append(
-                f"Skipped oversized attachment(s) exceeding {MAX_UPLOAD_MB} MB limit: {', '.join(rejected_attachments)}"
+                f"Skipped attachment(s): {', '.join(rejected_attachments)}"
             )
         if quarantined_notes:
             extra_warnings.append(
@@ -1415,40 +1414,20 @@ class SubmissionIntakeService:
     def ingest_email_message(self, msg: EmailMessageInput) -> list[SubmissionDraftOut]:
         """Process one email message (live or fixture): match programme and file drafts.
 
-        Validates attachment count and encoded payload sizes BEFORE base64 decoding to avoid
-        unbounded memory allocation. Each attachment/body draft commits its dedup key in the
-        same transaction as the draft so retries return existing draft(s) without duplicates.
+        Validates attachment count before decoding. A submission file is not rejected for size.
+        Each attachment/body draft commits its dedup key in the same transaction as the draft
+        so retries return existing draft(s) without duplicates.
         """
         if len(msg.attachments) > MAX_EMAIL_ATTACHMENTS:
             raise PayloadTooLargeError(
                 f"Email contains {len(msg.attachments)} attachments, exceeding the {MAX_EMAIL_ATTACHMENTS}-attachment limit."
             )
 
-        max_b64 = _max_base64_chars(MAX_UPLOAD_BYTES)
         raw_attachments: list[tuple[int, str, bytes]] = []
-        total_decoded = 0
 
         for idx, att in enumerate(msg.attachments):
-            # Guard before base64 decoding so oversized payloads are never allocated.
-            if len(att.content_base64) > max_b64 * 2:
-                raise PayloadTooLargeError(
-                    f"Attachment '{att.filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit."
-                )
             compact = "".join(att.content_base64.split())
-            if len(compact) > max_b64:
-                raise PayloadTooLargeError(
-                    f"Attachment '{att.filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit."
-                )
             raw = base64.b64decode(compact, validate=True)
-            if len(raw) > MAX_UPLOAD_BYTES:
-                raise PayloadTooLargeError(
-                    f"Attachment '{att.filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit."
-                )
-            total_decoded += len(raw)
-            if total_decoded > MAX_UPLOAD_BYTES:
-                raise PayloadTooLargeError(
-                    f"Total email attachment payload exceeds the {MAX_UPLOAD_MB} MB intake limit."
-                )
             raw_attachments.append((idx, att.filename, raw))
 
         return self._ingest_email_parts(
@@ -1467,9 +1446,9 @@ class SubmissionIntakeService:
         """Poll configured IMAP inbox if credentials exist; otherwise report disconnected cleanly.
 
         Uses verified TLS (`ssl.create_default_context()`), fetches with `BODY.PEEK[]` so
-        `\\Seen` is not set prematurely, skips oversized attachments while ingesting valid
-        siblings (without base64 round-tripping), and marks `\\Seen` only after ingest succeeds.
-        Transient parse/ingest errors leave the message `UNSEEN` for retry on the next poll.
+        `\\Seen` is not set prematurely, and marks `\\Seen` only after ingest succeeds.
+        A submission file is not skipped for size. Transient parse/ingest errors leave the
+        message `UNSEEN` for retry on the next poll.
         """
         status = self.get_email_status()
         if not status.connected:
@@ -1489,7 +1468,6 @@ class SubmissionIntakeService:
         drafts: list[SubmissionDraftOut] = []
         processed = 0
         skipped = 0
-        max_b64 = _max_base64_chars(MAX_UPLOAD_BYTES)
         ssl_ctx = ssl.create_default_context()
 
         with imaplib.IMAP4_SSL(host, port, ssl_context=ssl_ctx) as imap:
@@ -1500,9 +1478,9 @@ class SubmissionIntakeService:
             for num in ids:
                 try:
                     # Check RFC822.SIZE before downloading the full message body.
-                    # Messages within the single-poll cap (~33 MB) can use BODY.PEEK[].
-                    # Larger messages NEVER call BODY.PEEK[]; instead they inspect BODYSTRUCTURE
-                    # and download only individual in-limit parts via BODY.PEEK[<section>].
+                    # A message above the full-fetch threshold uses BODYSTRUCTURE and
+                    # per-part BODY.PEEK. Parts are ingested whatever their size.
+                    # A missing size never falls back to BODY.PEEK[].
                     _, size_data = imap.fetch(num, "(RFC822.SIZE)")
                     msg_size = _parse_rfc822_size(size_data)
                     max_single_fetch = _max_imap_message_bytes()
@@ -1512,11 +1490,10 @@ class SubmissionIntakeService:
                     rejected_attachments: list[str] = []
                     has_deferred_in_limit = False
                     already_stored_attachments = 0
-                    total_bytes = 0
                     att_idx = 0
 
-                    # Fail-closed: if RFC822.SIZE is missing/unparsable OR exceeds the single-poll octet cap,
-                    # NEVER call BODY.PEEK[] — always use BODYSTRUCTURE + per-part BODY.PEEK[<section>].
+                    # A missing size, or a message above the full-fetch threshold, uses
+                    # BODYSTRUCTURE and per-part fetch. A part is not skipped for size.
                     if msg_size is None or msg_size > max_single_fetch:
                         _, hdr_data = imap.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT)])")
                         hdr_bytes = _extract_fetch_payload(hdr_data)
@@ -1529,9 +1506,8 @@ class SubmissionIntakeService:
                         parts = _parse_imap_bodystructure(bs_data)
                         if not parts:
                             logger.warning(
-                                "Skipping oversized IMAP message %s (%d bytes): BODYSTRUCTURE unavailable; marking \\Seen",
+                                "Skipping IMAP message %s: BODYSTRUCTURE unavailable; marking \\Seen",
                                 num,
-                                msg_size,
                             )
                             imap.store(num, "+FLAGS", "\\Seen")
                             skipped += 1
@@ -1568,19 +1544,7 @@ class SubmissionIntakeService:
                                 att_idx += 1
                                 continue
 
-                            est_decoded = (bp.size_octets * 3) // 4 if bp.encoding == "base64" else bp.size_octets
-                            if est_decoded > MAX_UPLOAD_BYTES or bp.size_octets > max_b64 * 2:
-                                logger.warning(
-                                    "Skipping oversized IMAP part '%s' (%d octets) on message %s without downloading",
-                                    safe_name,
-                                    bp.size_octets,
-                                    num,
-                                )
-                                rejected_attachments.append(safe_name)
-                                att_idx += 1
-                                continue
-
-                            if len(raw_attachments) >= MAX_EMAIL_ATTACHMENTS or (total_bytes + est_decoded) > MAX_UPLOAD_BYTES:
+                            if len(raw_attachments) >= MAX_EMAIL_ATTACHMENTS:
                                 has_deferred_in_limit = True
                                 att_idx += 1
                                 continue
@@ -1591,15 +1555,6 @@ class SubmissionIntakeService:
                                 att_idx += 1
                                 continue
                             payload = _decode_imap_part_bytes(raw_p, bp.encoding)
-                            if len(payload) > MAX_UPLOAD_BYTES:
-                                rejected_attachments.append(safe_name)
-                                att_idx += 1
-                                continue
-                            if (total_bytes + len(payload)) > MAX_UPLOAD_BYTES:
-                                has_deferred_in_limit = True
-                                att_idx += 1
-                                continue
-                            total_bytes += len(payload)
                             raw_attachments.append((att_idx, safe_name, payload))
                             att_idx += 1
                     else:
@@ -1633,34 +1588,15 @@ class SubmissionIntakeService:
                                     already_stored_attachments += 1
                                     att_idx += 1
                                     continue
-                                # Check per-file encoded length before decoding to avoid allocating oversized buffers
-                                raw_encoded = part.get_payload(decode=False)
-                                if isinstance(raw_encoded, str) and len(raw_encoded) > max_b64 * 2:
-                                    logger.warning("Skipping oversized attachment '%s' on IMAP message %s", safe_name, num)
-                                    rejected_attachments.append(safe_name)
-                                    att_idx += 1
-                                    continue
                                 payload = part.get_payload(decode=True)
                                 if payload is None:
                                     att_idx += 1
                                     continue
-                                if len(payload) > MAX_UPLOAD_BYTES:
-                                    logger.warning(
-                                        "Skipping oversized attachment '%s' (%d bytes) on IMAP message %s",
-                                        safe_name,
-                                        len(payload),
-                                        num,
-                                    )
-                                    rejected_attachments.append(safe_name)
-                                    att_idx += 1
-                                    continue
-                                # In-limit attachment: if this poll's batch count or byte budget is full,
-                                # defer it to the next poll and keep the message UNSEEN (never drop or mislabel it).
-                                if len(raw_attachments) >= MAX_EMAIL_ATTACHMENTS or (total_bytes + len(payload)) > MAX_UPLOAD_BYTES:
+                                # Attachment count defers the rest of this poll. Size does not.
+                                if len(raw_attachments) >= MAX_EMAIL_ATTACHMENTS:
                                     has_deferred_in_limit = True
                                     att_idx += 1
                                     continue
-                                total_bytes += len(payload)
                                 raw_attachments.append((att_idx, safe_name, payload))
                                 att_idx += 1
                             elif part.get_content_type() == "text/plain":
@@ -1845,14 +1781,14 @@ class SubmissionIntakeService:
                 if p.name.startswith(".") or p.suffix.lower() not in SUPPORTED_INTAKE_EXTS:
                     continue
                 st = _safe_lstat_regular_in_root(p, root)
-                if st is None or st.st_size > MAX_UPLOAD_BYTES:
+                if st is None:
                     skipped += 1
                     continue
                 ext_key = f"folder:{c.programme_id}:{p.name}:{st.st_mtime_ns}:{st.st_size}"
                 if ext_key in ingested_keys:
                     skipped += 1
                     continue
-                read_res = _read_regular_file_nofollow(p, root, MAX_UPLOAD_BYTES)
+                read_res = _read_regular_file_nofollow(p, root, None)
                 if read_res is None:
                     skipped += 1
                     continue
@@ -1895,7 +1831,7 @@ class SubmissionIntakeService:
             email=self.get_email_status(),
             folder=self.get_folder_status(),
             pending_count=pending_count,
-            max_upload_mb=MAX_UPLOAD_MB,
+            max_upload_mb=0,
         )
 
     def list_drafts(

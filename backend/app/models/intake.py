@@ -14,8 +14,6 @@ from .domain import GraphSpec, RunManifest
 from .phase1 import ContractFull, LossFileRecord
 from app.services.pcs_catalog import PcsEventMatch
 
-_SCHEMA_MAX_UPLOAD_BYTES = int(os.getenv("ROARING_LION_INTAKE_MAX_MB", "25")) * 1024 * 1024
-_SCHEMA_MAX_BASE64_CHARS = ((_SCHEMA_MAX_UPLOAD_BYTES + 2) // 3) * 4 + 4096
 _SCHEMA_MAX_ATTACHMENTS = int(os.getenv("ROARING_LION_INTAKE_MAX_ATTACHMENTS", "10"))
 
 
@@ -159,7 +157,7 @@ class SubmissionConfirmResponse(CamelModel):
 
 class EmailAttachmentInput(CamelModel):
     filename: str = Field(max_length=260)
-    content_base64: str = Field(max_length=_SCHEMA_MAX_BASE64_CHARS)
+    content_base64: str
     content_type: str | None = Field(default=None, max_length=120)
 
 
@@ -217,7 +215,8 @@ class IntakeStatusResponse(CamelModel):
     email: EmailDoorStatus
     folder: FolderDoorStatus
     pending_count: int = 0
-    max_upload_mb: int = 25
+    # 0: the application does not reject a submission file for size.
+    max_upload_mb: int = 0
 
 
 class ExtractedClaimRow(CamelModel):

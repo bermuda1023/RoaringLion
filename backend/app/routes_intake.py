@@ -32,57 +32,30 @@ from app.services.intake import (
     DraftValidationError,
     PayloadTooLargeError,
     SubmissionIntakeService,
-    _max_base64_chars,
 )
-import app.services.intake as intake_service_mod
-from app.services.intake_parsers import MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 from app.services.lineage import LineageRegistry
 from app.services.sim_sets import SimSetStore
 
 CHUNK_SIZE = 256 * 1024  # 256 KB bounded streaming chunks
 
 
-async def _read_request_body_bounded(request: Request, max_bytes: int) -> bytes:
-    """Reject oversized JSON bodies on Content-Length or while streaming before Pydantic parses them."""
-    cl_header = request.headers.get("content-length")
-    if cl_header is not None:
-        try:
-            if int(cl_header) > max_bytes:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"Email ingest payload exceeds the {max_bytes} byte request limit.",
-                )
-        except ValueError:
-            pass
+async def _read_request_body(request: Request) -> bytes:
+    """Read a JSON body. Submission files are not rejected for size."""
     chunks: list[bytes] = []
-    total = 0
     async for chunk in request.stream():
         if not chunk:
             continue
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Email ingest payload exceeds the {max_bytes} byte request limit.",
-            )
         chunks.append(chunk)
     return b"".join(chunks)
 
 
-async def _read_upload_bounded(upload: UploadFile) -> bytes:
-    """Read an UploadFile in bounded chunks to protect the 2 GB RAM Render host (1400 MB process cap)."""
+async def _read_upload(upload: UploadFile) -> bytes:
+    """Read an UploadFile in chunks. A submission file is not rejected for size."""
     chunks: list[bytes] = []
-    total = 0
     while True:
         chunk = await upload.read(CHUNK_SIZE)
         if not chunk:
             break
-        total += len(chunk)
-        if total > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Upload '{upload.filename}' exceeds the {MAX_UPLOAD_MB} MB intake size limit.",
-            )
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -116,7 +89,7 @@ def create_intake_router(
         programme_id: str | None = Form(default=None),
         attach_sim_set_id: str | None = Form(default=None),
     ) -> SubmissionDraftOut:
-        raw = await _read_upload_bounded(file)
+        raw = await _read_upload(file)
         if not raw:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
         try:
@@ -140,8 +113,7 @@ def create_intake_router(
     @router.post("/email/ingest", response_model=list[SubmissionDraftOut])
     async def email_ingest_message(request: Request) -> list[SubmissionDraftOut]:
         """Ingest an email message (live webhook or fixture test message) through the unified pipeline."""
-        max_req_bytes = _max_base64_chars(intake_service_mod.MAX_UPLOAD_BYTES) + 256 * 1024
-        raw_body = await _read_request_body_bounded(request, max_req_bytes)
+        raw_body = await _read_request_body(request)
         try:
             msg = EmailMessageInput.model_validate_json(raw_body)
         except ValidationError as exc:
@@ -259,7 +231,7 @@ def create_intake_router(
         file: UploadFile = File(...),
         programme_id: str | None = Form(default=None),
     ) -> IntakeClaimsPullResponse:
-        raw = await _read_upload_bounded(file)
+        raw = await _read_upload(file)
         if not raw:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
         return svc.extract_claims_from_upload(

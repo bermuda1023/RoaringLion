@@ -402,10 +402,9 @@ def test_watched_folder_door_pickup_and_idempotency(tmp_path: Path, monkeypatch)
     client.put("/api/intake/programmes/prog-farmers-us-27/watched-folder", json={"watchedFolder": None})
 
 
-def test_poll_email_inbox_uses_body_peek_verified_tls_and_handles_oversized_and_transient_errors(monkeypatch):
-    """Bugbot #1 + #7 + #9: IMAP uses verified TLS (CERT_REQUIRED + check_hostname), fetches with
-    BODY.PEEK[], skips oversized attachments while ingesting valid siblings and marking \\Seen,
-    and leaves transient ingest failures UNSEEN for retry."""
+def test_poll_email_inbox_uses_body_peek_verified_tls_and_handles_transient_errors(monkeypatch):
+    """IMAP uses verified TLS, fetches with BODY.PEEK[], ingests every attachment, and leaves
+    transient ingest failures UNSEEN for retry. A file is not skipped for size."""
     import ssl
     from email.message import EmailMessage
 
@@ -422,13 +421,24 @@ def test_poll_email_inbox_uses_body_peek_verified_tls_and_handles_oversized_and_
     msg_transient["Subject"] = "Transient failure message"
     msg_transient.set_content("Body that triggers transient error")
 
-    # Message 2: oversized attachment + valid sibling YELT -> skip oversized, ingest sibling, mark \Seen
+    # Message 2: PDF and sibling YELT are both ingested. Size is not a reason to skip the PDF.
     msg_mixed = EmailMessage()
     msg_mixed["Message-ID"] = "<imap-mixed-002@test>"
     msg_mixed["From"] = "broker@example.com"
-    msg_mixed["Subject"] = "Mixed oversized and valid sibling"
-    msg_mixed.set_content("Contains one oversized PDF and one valid YELT CSV.")
-    msg_mixed.add_attachment(b"x" * 400, maintype="application", subtype="pdf", filename="huge_slip.pdf")
+    msg_mixed["Subject"] = "PDF and valid sibling"
+    msg_mixed.set_content("Contains one PDF and one valid YELT CSV.")
+    msg_mixed.add_attachment(
+        _make_minimal_pdf([
+            "Cedent: Sibling Slip Mutual",
+            "Programme: Sibling Slip XL 2027",
+            "Inception: 2027-01-01",
+            "Region: US-FL-WS",
+            "Layer 1: $10M xs $20M | Premium $2.0M",
+        ]),
+        maintype="application",
+        subtype="pdf",
+        filename="huge_slip.pdf",
+    )
     msg_mixed.add_attachment(
         b"trial_id,event_id,day_of_year,loss_amount\n1,1001,240,25.0\n",
         maintype="text",
@@ -496,8 +506,6 @@ def test_poll_email_inbox_uses_body_peek_verified_tls_and_handles_oversized_and_
 
     monkeypatch.setattr(intake_mod.imaplib, "IMAP4_SSL", FakeIMAP)
     monkeypatch.setattr(intake_mod.SubmissionIntakeService, "_ingest_email_parts", flaky_parts)
-    # Cap at 200 bytes so 400-byte huge_slip.pdf is skipped while valid_sibling.csv & msg_ok succeed
-    monkeypatch.setattr(intake_mod, "MAX_UPLOAD_BYTES", 200)
 
     res = client.post("/api/intake/email/poll", headers={"X-Intake-Poll-Secret": "ops-secret-123"})
     assert res.status_code == 200, res.text
@@ -520,17 +528,24 @@ def test_poll_email_inbox_uses_body_peek_verified_tls_and_handles_oversized_and_
     # Message 1 (transient error) remains UNSEEN; Messages 2 & 3 are marked \Seen
     assert marked_seen == [b"2", b"3"]
 
-    # Message 2 ingested the valid sibling CSV and recorded a warning about huge_slip.pdf
+    # Message 2 ingested both the PDF and the sibling CSV. Neither was rejected for size.
+    names = {d["sourceFilename"] for d in body["drafts"]}
+    assert "huge_slip.pdf" in names
+    assert "valid_sibling.csv" in names
     sibling_draft = next(d for d in body["drafts"] if d["sourceFilename"] == "valid_sibling.csv")
     assert sibling_draft["sourceFileType"] == "YELT"
-    assert any("huge_slip.pdf" in w for w in sibling_draft["extracted"]["warnings"])
+    assert not any(
+        "size limit" in w.lower() or "intake limit" in w.lower()
+        for d in body["drafts"]
+        for w in d["extracted"]["warnings"]
+    )
 
     for d in body["drafts"]:
         client.post(f"/api/intake/drafts/{d['draftId']}/discard")
 
 
-def test_email_ingest_caps_attachment_count_and_rejects_oversized_before_decode(monkeypatch):
-    """Bugbot #8: /api/intake/email/ingest returns 413 on attachment-count or pre-decode size overflow."""
+def test_email_ingest_caps_attachment_count(monkeypatch):
+    """Attachment count still returns 413. File size does not."""
     import app.services.intake as intake_mod
 
     # 1. Attachment count limit -> 413
@@ -549,30 +564,6 @@ def test_email_ingest_caps_attachment_count_and_rejects_oversized_before_decode(
         },
     )
     assert too_many.status_code == 413
-
-    # 2. Oversized payload rejected BEFORE base64.b64decode is called -> 413
-    monkeypatch.setattr(intake_mod, "MAX_UPLOAD_BYTES", 64)
-    decode_called = {"n": 0}
-    orig_b64decode = intake_mod.base64.b64decode
-
-    def spy_b64decode(*args, **kwargs):
-        decode_called["n"] += 1
-        return orig_b64decode(*args, **kwargs)
-
-    monkeypatch.setattr(intake_mod.base64, "b64decode", spy_b64decode)
-
-    oversized_b64 = "A" * 200  # > max_base64_chars(64) = 88
-    too_big = client.post(
-        "/api/intake/email/ingest",
-        json={
-            "messageId": "cap-size-002",
-            "sender": "broker@example.com",
-            "subject": "Oversized attachment",
-            "attachments": [{"filename": "huge.pdf", "contentBase64": oversized_b64}],
-        },
-    )
-    assert too_big.status_code == 413
-    assert decode_called["n"] == 0
 
 
 def test_email_poll_requires_poll_secret_and_refuses_imap_without_it(monkeypatch):
@@ -951,25 +942,25 @@ def test_imap_poll_checks_rfc822_size_and_skips_oversized_message_without_fetchi
         client.post(f"/api/intake/drafts/{d['draftId']}/discard")
 
 
-def test_email_ingest_rejects_oversized_raw_body_before_pydantic_parses(monkeypatch):
-    """Finding #4: POST /api/intake/email/ingest rejects oversized JSON bodies with 413 before Pydantic parses."""
-    import app.routes_intake as routes_mod
-    import app.services.intake as intake_mod
-
-    monkeypatch.setattr(intake_mod, "MAX_UPLOAD_BYTES", 64)
-    parse_calls = {"n": 0}
-    orig_validate = routes_mod.EmailMessageInput.model_validate_json
-
-    def spy_validate(*args, **kwargs):
-        parse_calls["n"] += 1
-        return orig_validate(*args, **kwargs)
-
-    monkeypatch.setattr(routes_mod.EmailMessageInput, "model_validate_json", spy_validate)
-
-    huge_json = ('{"sender":"a@b.com","subject":"big","bodyText":"' + ("x" * 300_000) + '"}').encode("utf-8")
-    res = client.post("/api/intake/email/ingest", content=huge_json, headers={"Content-Type": "application/json"})
-    assert res.status_code == 413
-    assert parse_calls["n"] == 0
+def test_email_ingest_does_not_pre_reject_a_body_for_the_removed_upload_cap():
+    """Email JSON is not refused before parsing because of the old upload-size request cap."""
+    res = client.post(
+        "/api/intake/email/ingest",
+        json={
+            "messageId": "no-request-cap-001",
+            "sender": "broker@example.com",
+            "subject": "Body within the field limit",
+            "bodyText": (
+                "Cedent: Capless Re\nProgramme: Capless XL 2027\n"
+                "Inception: 2027-01-01\nRegion: US-FL-WS\n"
+                "Layer 1: $10M xs $20M | Premium $2.0M\n"
+            ) + ("note " * 400),
+            "attachments": [],
+        },
+    )
+    assert res.status_code == 200, res.text
+    for d in res.json():
+        client.post(f"/api/intake/drafts/{d['draftId']}/discard")
 
 
 def test_yelt_trial_id_above_1m_is_rejected_without_storing_sim_set():
@@ -1066,8 +1057,8 @@ def test_message_id_with_sql_wildcard_does_not_retarget_unrelated_pending_draft(
     client.post(f"/api/intake/drafts/{wild_draft['draftId']}/discard")
 
 
-def test_imap_bodystructure_fetches_only_small_pdf_and_skips_500mb_part(monkeypatch):
-    """Bugbot: Large IMAP message uses BODYSTRUCTURE + per-part BODY.PEEK[section], never loading oversized parts."""
+def test_imap_bodystructure_fetches_declared_large_part_and_small_pdf(monkeypatch):
+    """A part whose BODYSTRUCTURE size is far above 25 MB is still fetched and ingested."""
     import app.services.intake as intake_mod
 
     monkeypatch.setenv("ROARING_LION_SUBMISSIONS_EMAIL", "submissions@roaringlion.test")
@@ -1083,7 +1074,15 @@ def test_imap_bodystructure_fetches_only_small_pdf_and_skips_500mb_part(monkeypa
         "Region: US-FL-WS",
         "Layer 1: $15M xs $30M | Premium $2.7M",
     ])
+    large_declared_pdf = _make_minimal_pdf([
+        "Cedent: Declared Large Mutual",
+        "Programme: Declared Large Cat XL 2027",
+        "Inception: 2027-01-01",
+        "Region: US-FL-WS",
+        "Layer 1: $12M xs $24M | Premium $2.2M",
+    ])
     small_pdf_b64 = base64.b64encode(small_pdf)
+    large_declared_b64 = base64.b64encode(large_declared_pdf)
     plain_body = b"Please review attached Florida Cat XL slip."
 
     bs_response = (
@@ -1127,9 +1126,11 @@ def test_imap_bodystructure_fetches_only_small_pdf_and_skips_500mb_part(monkeypa
                 return ("OK", [bs_response])
             if cmd == "(BODY.PEEK[1])":
                 return ("OK", [(b"1 (BODY[1] {43})", plain_body)])
+            if cmd == "(BODY.PEEK[2])":
+                return ("OK", [(b"1 (BODY[2] {999})", large_declared_b64)])
             if cmd == "(BODY.PEEK[3])":
                 return ("OK", [(b"1 (BODY[3] {999})", small_pdf_b64)])
-            raise AssertionError(f"Unexpected IMAP fetch command (must not download full message or 500MB part 2): {cmd}")
+            raise AssertionError(f"Unexpected IMAP fetch command (must not download the full message): {cmd}")
 
         def store(self, num: bytes, op: str, flags: str):
             if "+FLAGS" in op and "Seen" in flags:
@@ -1142,20 +1143,24 @@ def test_imap_bodystructure_fetches_only_small_pdf_and_skips_500mb_part(monkeypa
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["processedCount"] == 1
-    assert len(body["drafts"]) == 1
+    assert len(body["drafts"]) == 2
 
-    # Never downloaded full message or 500 MB part 2
+    # Declared size does not skip the part, and the full message is not downloaded in one fetch.
     assert "(BODY.PEEK[])" not in fetched_cmds
-    assert "(BODY.PEEK[2])" not in fetched_cmds
+    assert "(BODY.PEEK[2])" in fetched_cmds
     assert "(BODY.PEEK[3])" in fetched_cmds
 
-    draft = body["drafts"][0]
-    assert draft["sourceFilename"] == "small_slip.pdf"
-    assert draft["extracted"]["cedentName"] == "Bodystructure Mutual"
-    assert any("giant_500mb.pdf" in w for w in draft["extracted"]["warnings"])
+    names = sorted(d["sourceFilename"] for d in body["drafts"])
+    assert names == ["giant_500mb.pdf", "small_slip.pdf"]
+    assert not any(
+        "size limit" in w.lower() or "intake limit" in w.lower()
+        for d in body["drafts"]
+        for w in d["extracted"]["warnings"]
+    )
     assert marked_seen == [b"1"]
 
-    client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
+    for draft in body["drafts"]:
+        client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
 
 
 def test_elt_enormous_annual_rate_is_rejected_before_poisson_and_stores_no_sim_set():
@@ -1319,7 +1324,7 @@ def test_imap_bodystructure_ignores_html_alternative_and_unnamed_inline_parts(mo
 
 
 def test_imap_bodystructure_recurses_into_forwarded_message_rfc822(monkeypatch):
-    """Bugbot: Forwarded message/rfc822 wrapper in BODYSTRUCTURE must be walked so inner small PDFs are fetched."""
+    """A forwarded wrapper is walked, and an inner part is fetched even when its declared size is large."""
     import app.services.intake as intake_mod
 
     monkeypatch.setenv("ROARING_LION_SUBMISSIONS_EMAIL", "submissions@roaringlion.test")
@@ -1335,13 +1340,21 @@ def test_imap_bodystructure_recurses_into_forwarded_message_rfc822(monkeypatch):
         "Region: US-FL-WS",
         "Layer 1: $20M xs $40M | Premium $3.6M",
     ])
+    declared_large_pdf = _make_minimal_pdf([
+        "Cedent: Forwarded Large Mutual",
+        "Programme: Forwarded Large Wind XL 2027",
+        "Inception: 2027-01-01",
+        "Region: US-TX-WS",
+        "Layer 1: $18M xs $36M | Premium $3.1M",
+    ])
     inner_pdf_b64 = base64.b64encode(inner_pdf)
+    declared_large_b64 = base64.b64encode(declared_large_pdf)
 
     # Outer multipart/mixed:
     #   1: text/plain ("FYI forwarding")
-    #   2: message/rfc822 (size 500MB wrapper!) containing inner multipart/mixed:
-    #        2.1: giant_forwarded.pdf (500MB - skipped without downloading)
-    #        2.2: inner_slip.pdf (small valid PDF - fetched via BODY.PEEK[2.2])
+    #   2: message/rfc822 wrapper containing inner multipart/mixed:
+    #        2.1: giant_forwarded.pdf (declared 500MB, still fetched)
+    #        2.2: inner_slip.pdf (fetched via BODY.PEEK[2.2])
     bs_response = (
         b'1 (BODYSTRUCTURE ('
         b'("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 15 1 NIL NIL NIL)'
@@ -1386,9 +1399,11 @@ def test_imap_bodystructure_recurses_into_forwarded_message_rfc822(monkeypatch):
                 return ("OK", [bs_response])
             if cmd == "(BODY.PEEK[1])":
                 return ("OK", [(b"1 (BODY[1] {15})", b"FYI forwarding.")])
+            if cmd == "(BODY.PEEK[2.1])":
+                return ("OK", [(b"1 (BODY[2.1] {999})", declared_large_b64)])
             if cmd == "(BODY.PEEK[2.2])":
                 return ("OK", [(b"1 (BODY[2.2] {999})", inner_pdf_b64)])
-            raise AssertionError(f"Must not download full message, wrapper 2, or oversized 2.1: {cmd}")
+            raise AssertionError(f"Must not download the full message or the wrapper part: {cmd}")
 
         def store(self, num: bytes, op: str, flags: str):
             if "+FLAGS" in op and "Seen" in flags:
@@ -1399,15 +1414,21 @@ def test_imap_bodystructure_recurses_into_forwarded_message_rfc822(monkeypatch):
     res = client.post("/api/intake/email/poll", headers={"X-Intake-Poll-Secret": "fwd-secret"})
     assert res.status_code == 200, res.text
     drafts = res.json()["drafts"]
-    assert len(drafts) == 1
-    assert drafts[0]["sourceFilename"] == "inner_slip.pdf"
-    assert drafts[0]["extracted"]["cedentName"] == "Forwarded Mutual"
-    assert any("giant_forwarded.pdf" in w for w in drafts[0]["extracted"]["warnings"])
+    names = sorted(d["sourceFilename"] for d in drafts)
+    assert names == ["giant_forwarded.pdf", "inner_slip.pdf"]
+    assert all(d["extracted"]["cedentName"] in {"Forwarded Mutual", "Forwarded Large Mutual"} for d in drafts)
+    assert "(BODY.PEEK[2.1])" in fetched_cmds
     assert "(BODY.PEEK[2.2])" in fetched_cmds
-    assert "(BODY.PEEK[2.1])" not in fetched_cmds
     assert "(BODY.PEEK[2])" not in fetched_cmds
+    assert "(BODY.PEEK[])" not in fetched_cmds
+    assert not any(
+        "size limit" in w.lower() or "intake limit" in w.lower()
+        for d in drafts
+        for w in d["extracted"]["warnings"]
+    )
     assert marked_seen == [b"1"]
-    client.post(f"/api/intake/drafts/{drafts[0]['draftId']}/discard")
+    for draft in drafts:
+        client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
 
 
 def test_imap_quarantines_deterministic_invalid_message_so_second_poll_advances_to_valid_mail(monkeypatch):
@@ -2114,3 +2135,46 @@ def test_renewal_years_and_conflicting_ids_stay_unassigned():
 
     client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
     client.post(f"/api/intake/drafts/{choice['draftId']}/discard")
+
+
+def test_drop_in_accepts_generated_file_over_25mb():
+    """Intake accepts a generated file larger than 25 MB. Size is not a rejection.
+
+    The fixture is built in memory. It is not a customer file. The text parser reads a
+    short prefix only, so this path does not load a location table.
+    """
+    from app.db.database import get_data_dir
+
+    header = (
+        "Cedent: Generated Fixture Mutual\n"
+        "Programme: Generated Fixture Cat XL 2027\n"
+        "Inception: 2027-01-01\n"
+        "Region: US-FL-WS\n"
+        "Layer 1: $10M xs $20M | Premium $2.0M\n"
+    ).encode("utf-8")
+    raw = header + (b"x" * (25 * 1024 * 1024 + 1 - len(header)))
+    assert len(raw) > 25 * 1024 * 1024
+
+    res = client.post(
+        "/api/intake/drop-in",
+        files={"file": ("generated_oversize_slip.txt", raw, "text/plain")},
+    )
+    assert res.status_code == 200, res.text
+    draft = res.json()
+    draft_id = draft["draftId"]
+    stored = get_data_dir() / "intake_files" / f"{draft_id}.txt"
+    try:
+        assert draft["status"] == "PENDING_REVIEW"
+        assert draft["door"] == "DROP_IN"
+        assert draft["sourceFileType"] == "TEXT"
+        assert draft["sourceFilename"] == "generated_oversize_slip.txt"
+        assert draft["extracted"]["cedentName"] == "Generated Fixture Mutual"
+        lowered = res.text.lower()
+        assert "size limit" not in lowered
+        assert "intake limit" not in lowered
+        assert stored.is_file()
+        assert stored.stat().st_size == len(raw)
+    finally:
+        client.post(f"/api/intake/drafts/{draft_id}/discard")
+        if stored.is_file():
+            stored.unlink()

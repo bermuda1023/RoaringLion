@@ -33,8 +33,6 @@ from app.models.phase1 import EltRowInput
 
 logger = logging.getLogger(__name__)
 
-MAX_UPLOAD_MB = int(os.getenv("ROARING_LION_INTAKE_MAX_MB", "25"))
-MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MAX_PDF_PAGES = 40
 MAX_EXCEL_SHEETS = 12
 MAX_EXCEL_ROWS_PER_SHEET = 2_000
@@ -888,10 +886,8 @@ def parse_submission_bytes(
     """Classify and parse an uploaded submission file in bounded memory.
 
     YELT and ELT modelling files are detected deterministically and never sent to any LLM.
+    A submission file is not rejected for its size.
     """
-    if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        raise ValueError(f"Submission file '{filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit.")
-
     ext = Path(filename).suffix.lower()
 
     if ext == ".parquet":
@@ -2019,8 +2015,6 @@ def extract_claims_and_exposure_from_bytes(
     """
     if not raw_bytes:
         return [], [], f"Document '{filename}' is empty.", []
-    if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        return [], [], f"Document '{filename}' exceeds the {MAX_UPLOAD_MB} MB intake limit.", []
 
     ext = Path(filename).suffix.lower()
     warnings: list[str] = []

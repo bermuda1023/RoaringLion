@@ -42,7 +42,6 @@ from app.models.program_watch import (
 )
 from app.services.contracts import ContractStore
 from app.services.intake import (
-    MAX_UPLOAD_BYTES,
     PayloadTooLargeError,
     SubmissionIntakeService,
     SUPPORTED_INTAKE_EXTS,
@@ -56,7 +55,6 @@ from app.services.program_watch_scheduler import (
     deployment_opt_in,
     synthetic_enabled,
 )
-from app.services.intake_parsers import MAX_UPLOAD_MB
 from app.services.lineage import LineageRegistry
 from app.services.program_watch_store import (
     ProgramWatchCursorRecord,
@@ -238,8 +236,6 @@ class ProgramWatchService:
         name = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:32] + ".queued.json"
         path = spool / name
         raw = msg.model_dump_json()
-        if len(raw.encode("utf-8")) > MAX_UPLOAD_BYTES + 1024 * 1024:
-            raise PayloadTooLargeError(f"Synthetic email exceeds the {MAX_UPLOAD_MB} MB intake limit.")
         path.write_text(raw, encoding="utf-8")
         return ProgramWatchQueueResult(queued=True, message_id=message_id, spool_name=name)
 
@@ -403,9 +399,6 @@ class ProgramWatchService:
         return processed, failed, retried
 
     def _ingest_spool_file(self, path: Path) -> None:
-        size = path.stat().st_size
-        if size > MAX_UPLOAD_BYTES + 1024 * 1024:
-            raise PayloadTooLargeError(f"Spool file exceeds the {MAX_UPLOAD_MB} MB intake limit.")
         msg = EmailMessageInput.model_validate_json(path.read_text(encoding="utf-8"))
         attachments = [(att.filename, _decode_attachment(att.content_base64)) for att in msg.attachments]
         body_only = not attachments
@@ -465,13 +458,13 @@ class ProgramWatchService:
             if path.name.startswith(".") or path.suffix.lower() not in SUPPORTED_INTAKE_EXTS:
                 continue
             st = _safe_lstat_regular_in_root(path, root)
-            if st is None or st.st_size > MAX_UPLOAD_BYTES:
+            if st is None:
                 continue
             ext_key = f"folder:{programme_id}:{path.name}:{st.st_mtime_ns}:{st.st_size}"
             if ext_key in known or ext_key in rejected:
                 continue
             examined += 1
-            read_res = _read_regular_file_nofollow(path, root, MAX_UPLOAD_BYTES)
+            read_res = _read_regular_file_nofollow(path, root, None)
             if read_res is None:
                 continue
             raw, _st_after = read_res
