@@ -68,6 +68,8 @@ from app.services.kraken_ask import (
     AskKrakenResponse,
     KrakenAskError,
     ManualDraftRequest,
+    NoteRefreshRequest,
+    NoteRefreshResponse,
     UpdateDraftRequest,
     accept_draft,
     ask_kraken,
@@ -77,6 +79,7 @@ from app.services.kraken_ask import (
     list_drafts,
     list_generations,
     log_draft_error,
+    refresh_notes_now,
     run_renewal_generation,
     schedule_renewal_generations,
     update_draft_body,
@@ -2223,6 +2226,14 @@ def create_extended_router(
 
     def _raise_kraken(exc: KrakenAskError) -> None:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/api/ai/notes/refresh", response_model=NoteRefreshResponse)
+    def post_refresh_notes(req: NoteRefreshRequest) -> NoteRefreshResponse:
+        """Re-run enabled underwriting notes from the programme's files."""
+        try:
+            return refresh_notes_now(req.programme_id, contract_store)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
 
     @router.post("/api/ai/ask", response_model=AskKrakenResponse)
     def post_ask_kraken(req: AskKrakenRequest) -> AskKrakenResponse:

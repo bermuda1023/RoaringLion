@@ -282,10 +282,11 @@ export const intakeApi = {
 
   getDraft: (draftId: string) => fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}`),
 
-  uploadDropIn: async (file: File, programmeId?: string | null): Promise<SubmissionDraftOut> => {
+  uploadDropIn: async (file: File, programmeId?: string | null, attach?: boolean): Promise<SubmissionDraftOut> => {
     const fd = new FormData();
     fd.append('file', file);
     if (programmeId) fd.append('programme_id', programmeId);
+    if (attach) fd.append('attach', 'true');
     const res = await fetch(apiUrl('/api/intake/drop-in'), {
       method: 'POST',
       body: fd,
@@ -321,6 +322,9 @@ export const intakeApi = {
 
   discardDraft: (draftId: string) =>
     postJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/discard`, {}),
+
+  rereadDraft: (draftId: string) =>
+    postJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/reread`, {}),
 
   setWatchedFolder: (programmeId: string, watchedFolder: string | null) =>
     putJson<ContractFull>(`/api/intake/programmes/${programmeId}/watched-folder`, { watchedFolder }),

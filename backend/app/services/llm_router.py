@@ -9,10 +9,12 @@ when no external API key is configured.
 from __future__ import annotations
 
 import base64
+import contextvars
 from datetime import datetime, timezone
 import json
 import logging
 import os
+import re
 from typing import Any, Literal
 
 import httpx
@@ -52,7 +54,11 @@ DEFAULT_MODELS: dict[str, str] = {
     "OPENAI_COMPATIBLE": "llama3.1:70b",
 }
 GROK_BASE_URL = "https://api.x.ai/v1"
+# grok-4 vision on several page images does not finish inside a short chat timeout.
+VISION_TIMEOUT_S = 120.0
 _KNOWN_PROVIDERS = ("AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE")
+_provider_error: contextvars.ContextVar[str] = contextvars.ContextVar("llm_provider_error", default="")
+_SECRET_RE = re.compile(r"(?i)bearer\s+\S+|\b(?:sk-|xai-|AIza)[A-Za-z0-9_\-]{6,}")
 
 
 SECTION_KEYS: tuple[str, ...] = (
@@ -331,7 +337,55 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
     return get_ai_settings()
 
 
+def consume_provider_error() -> str:
+    """Sanitized reason from the last provider call on this task. Cleared after it is read."""
+    reason = _provider_error.get()
+    _provider_error.set("")
+    return reason
+
+
+def sanitize_provider_detail(text: str, secret: str = "") -> str:
+    """Short provider text safe to show on a file or a note. API keys are removed."""
+    cleaned = " ".join(str(text or "").split())
+    if secret:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = _SECRET_RE.sub("[redacted]", cleaned)
+    return cleaned[:180]
+
+
+def _remember_provider_error(reason: str) -> None:
+    _provider_error.set(" ".join((reason or "").split())[:220])
+
+
+def _http_failure_reason(resp: Any, *, secret: str) -> str:
+    snippet = ""
+    payload: Any = None
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            snippet = str(err.get("message") or err.get("code") or err.get("type") or "")
+        elif isinstance(err, str):
+            snippet = err
+        elif payload.get("message"):
+            snippet = str(payload.get("message"))
+    elif isinstance(payload, str):
+        snippet = payload
+    if not snippet:
+        raw = getattr(resp, "text", "")
+        snippet = raw if isinstance(raw, str) else ""
+    snippet = sanitize_provider_detail(snippet, secret)
+    status = getattr(resp, "status_code", "?")
+    if snippet and snippet != "[redacted]":
+        return f"HTTP {status}: {snippet}"[:220]
+    return f"HTTP {status}"
+
+
 def _image_parts_openai(images: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
+    """OpenAI-compatible vision parts. xAI Grok accepts this data-URI shape and rejects extra fields."""
     parts: list[dict[str, Any]] = []
     for mime, data in images:
         if not data:
@@ -352,20 +406,32 @@ def complete_json_agnostic(
 
     ``images`` are page pictures ``(mime, bytes)``. Grok and the other chat
     providers receive them on the same call. No image means the user message
-    stays text, as before.
+    stays text, as before. A failed call leaves a sanitized reason for
+    ``consume_provider_error``. The reason never includes an API key.
     """
     prov, model, api_key, base_url = resolve_active_provider()
+    _provider_error.set("")
     if prov == "DATA_SYNTHESIS":
         return None, prov, model
 
     user_str = json.dumps(user_payload, default=str)
     page_images = [(mime, data) for mime, data in (images or []) if data]
+    # Picture calls are slower and larger than a text chat. Keep the caller's
+    # timeout for text. Vision uses the longer limit even if the caller passed 30s.
+    call_timeout = VISION_TIMEOUT_S if page_images else timeout_s
+    secret = api_key if api_key and api_key != "local" else ""
+
+    def _fail_http(resp: Any) -> None:
+        reason = _http_failure_reason(resp, secret=secret)
+        _remember_provider_error(reason)
+        logger.warning("AI provider %s returned %s", prov, reason)
+
     try:
         if prov in ("OPENAI", "OPENAI_COMPATIBLE", "GROK"):
             url = f"{base_url.rstrip('/')}/chat/completions"
             headers = {"Content-Type": "application/json"}
-            if api_key and api_key != "local":
-                headers["Authorization"] = f"Bearer {api_key}"
+            if secret:
+                headers["Authorization"] = f"Bearer {secret}"
             # Grok answers in its own words. Do not demand JSON and do not attach tools.
             instruction = system_prompt if prov == "GROK" else system_prompt + " Respond strictly with valid JSON."
             user_content: str | list[dict[str, Any]] = user_str
@@ -378,17 +444,17 @@ def complete_json_agnostic(
                     {"role": "user", "content": user_content},
                 ],
             }
-            # Some Grok models reject temperature and then the ask path used to
-            # discard the whole call. Leave sampling at the provider default.
+            # Grok rejects temperature and response_format on current models, and a
+            # rejection used to discard the whole call. Leave those fields off.
             if prov != "GROK":
                 body["temperature"] = 0.2
             if prov == "OPENAI":
                 body["response_format"] = {"type": "json_object"}
-            resp = httpx.post(url, headers=headers, json=body, timeout=timeout_s)
+            resp = httpx.post(url, headers=headers, json=body, timeout=call_timeout)
             if resp.status_code == 200:
                 message = (resp.json().get("choices") or [{}])[0].get("message") or {}
                 return _provider_reply(message, keep_prose=prov == "GROK"), prov, model
-            logger.warning("AI provider %s returned HTTP %s", prov, resp.status_code)
+            _fail_http(resp)
 
         elif prov == "ANTHROPIC":
             resp = httpx.post(
@@ -426,12 +492,12 @@ def complete_json_agnostic(
                         }
                     ],
                 },
-                timeout=timeout_s,
+                timeout=call_timeout,
             )
             if resp.status_code == 200:
                 txt = resp.json()["content"][0]["text"]
                 return _extract_json_dict(txt), prov, model
-            logger.warning("AI provider %s returned HTTP %s", prov, resp.status_code)
+            _fail_http(resp)
 
         elif prov == "GEMINI":
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -459,7 +525,7 @@ def complete_json_agnostic(
                     ],
                     "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
                 },
-                timeout=timeout_s,
+                timeout=call_timeout,
             )
             if resp.status_code == 200:
                 candidates = resp.json().get("candidates") or []
@@ -467,9 +533,16 @@ def complete_json_agnostic(
                     txt = candidates[0]["content"]["parts"][0]["text"]
                     return _extract_json_dict(txt), prov, model
             else:
-                logger.warning("AI provider %s returned HTTP %s", prov, resp.status_code)
+                _fail_http(resp)
+    except httpx.TimeoutException:
+        reason = f"timed out after {int(call_timeout)}s"
+        _remember_provider_error(reason)
+        logger.warning("AI provider %s %s", prov, reason)
     except Exception as exc:
-        logger.warning("AI provider %s call failed (%s)", prov, type(exc).__name__)
+        detail = sanitize_provider_detail(str(exc), secret)
+        reason = type(exc).__name__ if not detail or detail == "[redacted]" else f"{type(exc).__name__}: {detail}"
+        _remember_provider_error(reason)
+        logger.warning("AI provider %s call failed (%s)", prov, reason)
 
     return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
 

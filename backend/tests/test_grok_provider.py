@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -701,6 +702,61 @@ def test_failed_provider_calls_are_logged_without_the_key(monkeypatch, caplog):
         complete_json_agnostic(system_prompt="Return JSON.", user_payload={"text": "slip"})
     assert "RuntimeError" in caplog.text
     assert secret not in caplog.text
+
+
+def test_vision_failure_is_sanitized_and_uses_the_longer_timeout(monkeypatch):
+    secret = "xai-do-not-show-key"
+    monkeypatch.setattr(
+        llm_router,
+        "resolve_active_provider",
+        lambda raw=None: ("GROK", "grok-4", secret, "https://api.x.ai/v1"),
+    )
+    captured: dict = {}
+
+    class BadRequest:
+        status_code = 400
+        text = secret
+
+        def json(self):
+            return {"error": {"message": f"model overloaded {secret}"}}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["timeout"] = timeout
+        captured["body"] = json or {}
+        captured["headers"] = headers or {}
+        if captured.get("mode") == "timeout":
+            raise httpx.TimeoutException("timed out")
+        return BadRequest()
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    parsed, provider, _model = complete_json_agnostic(
+        system_prompt="Read the page.",
+        user_payload={"pages": [1]},
+        timeout_s=30.0,
+        images=[("image/jpeg", b"\xff\xd8\xff" + b"x" * 32)],
+    )
+    assert parsed is None
+    assert provider == "DATA_SYNTHESIS"
+    assert captured["timeout"] == 120.0
+    assert "temperature" not in captured["body"]
+    assert "response_format" not in captured["body"]
+    image = next(part for part in captured["body"]["messages"][1]["content"] if part.get("type") == "image_url")
+    assert set(image["image_url"]) == {"url"}
+    assert secret not in captured["headers"].get("Authorization", "").replace(f"Bearer {secret}", "")
+    reason = llm_router.consume_provider_error()
+    assert reason == "HTTP 400: model overloaded [redacted]"
+    assert secret not in reason
+
+    captured["mode"] = "timeout"
+    complete_json_agnostic(
+        system_prompt="Read the page.",
+        user_payload={"pages": [1]},
+        timeout_s=30.0,
+        images=[("image/jpeg", b"\xff\xd8\xff" + b"y" * 32)],
+    )
+    timed_out = llm_router.consume_provider_error()
+    assert timed_out == "timed out after 120s"
+    assert secret not in timed_out
 
 
 def test_pcs_matching_uses_a_saved_grok_key_and_omits_temperature(monkeypatch):

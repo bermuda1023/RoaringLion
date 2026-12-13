@@ -530,6 +530,9 @@ def _add_submission(programme_id: str, *, filename: str, excerpt: str, source_ha
                 source_ref=filename,
                 source_hash=source_hash,
                 extracted_json=json.dumps({"rawExcerpt": excerpt, "cedentName": "Farmers"}),
+                graph_json=json.dumps(
+                    {"graphId": f"g-{source_hash}", "name": filename, "nodes": [], "edges": []}
+                ),
             )
         )
         db.commit()
@@ -912,3 +915,110 @@ def test_an_empty_note_rewrite_includes_gated_web_excerpts(monkeypatch):
     saved = client.get(f"/api/ai/drafts/{draft_id}").json()
     assert "From the web (https://example.test/farmers):" in saved["body"]
     assert any(source["id"] == "web:https://example.test/farmers" for source in saved["sources"])
+
+
+def test_a_new_reading_of_the_same_file_refreshes_unedited_notes(monkeypatch):
+    _forbid_location_reads(monkeypatch)
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        lines = [f"From the submission ({item['filename']}): {item['excerpt']}" for item in user_payload["submissionFiles"]]
+        return {"headline": user_payload["section"], "answer": "\n".join(lines)}, "GEMINI", "gemini-test"
+
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES"},
+        sectionInstructions={"EXECUTIVE_SUMMARY": "Quote the slip only."},
+    )
+    programme = _create("RereadNote")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-same-bytes")
+    first_ids = refresh_notes_for_new_file(pid, "hash-same-bytes", _STORE)
+    assert len(first_ids) == 1
+    with get_session() as db:
+        row = db.query(SubmissionDraftRecord).filter(SubmissionDraftRecord.source_hash == "hash-same-bytes").one()
+        data = json.loads(row.extracted_json)
+        data["rawExcerpt"] = "Limit USD 55m transcribed from the picture."
+        row.extracted_json = json.dumps(data)
+        db.commit()
+    second_ids = refresh_notes_for_new_file(pid, "hash-same-bytes", _STORE)
+    assert len(second_ids) == 1
+    assert second_ids != first_ids
+    superseded = client.get(f"/api/ai/drafts/{first_ids[0]}").json()
+    assert superseded["status"] == "SUPERSEDED"
+    latest = client.get(f"/api/ai/drafts/{second_ids[0]}").json()
+    assert "Limit USD 55m transcribed from the picture." in latest["body"]
+    assert refresh_notes_for_new_file(pid, "hash-same-bytes", _STORE) == []
+
+
+def test_refresh_notes_runs_again_and_keeps_an_edit_and_reports_a_provider_error(monkeypatch):
+    _forbid_location_reads(monkeypatch)
+    calls: list[dict] = []
+
+    def fake(*, system_prompt, user_payload, timeout_s=22.0):
+        calls.append(user_payload)
+        excerpt = user_payload["submissionFiles"][0]["excerpt"]
+        return {"headline": "Fresh", "answer": f"From the submission: {excerpt}"}, "GEMINI", "gemini-test"
+
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", lambda query: [])
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES"},
+        sectionInstructions={"EXECUTIVE_SUMMARY": "Quote the slip only."},
+    )
+    programme = _create("ManualRefresh")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-manual")
+    created = refresh_notes_for_new_file(pid, "hash-manual", _STORE)
+    assert len(created) == 1
+    calls_after = len(calls)
+
+    refreshed = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
+    assert refreshed.status_code == 200, refreshed.text
+    body = refreshed.json()
+    assert body["programmeId"] == pid
+    assert body["providerError"] == ""
+    assert len(body["draftIds"]) == 1
+    assert body["draftIds"][0] != created[0]
+    assert len(calls) == calls_after + 1
+    assert client.get(f"/api/ai/drafts/{created[0]}").json()["status"] == "SUPERSEDED"
+    fresh = client.get(f"/api/ai/drafts/{body['draftIds'][0]}").json()
+    assert "Limit USD 40m." in fresh["body"]
+
+    edited = "From the submission: Limit USD 40m. Reviewer kept this wording."
+    patched = client.patch(f"/api/ai/drafts/{fresh['draftId']}", json={"body": edited})
+    assert patched.status_code == 200, patched.text
+    calls_before_edit = len(calls)
+    held = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
+    assert held.status_code == 200, held.text
+    assert held.json()["draftIds"] == []
+    assert len(calls) == calls_before_edit
+    kept = client.get(f"/api/ai/drafts/{fresh['draftId']}").json()
+    assert kept["status"] == "PENDING_REVIEW"
+    assert kept["body"] == edited
+
+    secret = "xai-do-not-show-key"
+    from app.services.llm_router import complete_json_agnostic
+
+    monkeypatch.setattr(
+        "app.services.llm_router.resolve_active_provider",
+        lambda raw=None: ("GROK", "grok-4", secret, "https://api.x.ai/v1"),
+    )
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", complete_json_agnostic)
+
+    class Denied:
+        status_code = 400
+        text = secret
+
+        def json(self):
+            return {"error": {"message": f"model overloaded {secret}"}}
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", lambda *args, **kwargs: Denied())
+    # The edited draft blocks a replacement. Clear it so the failed call is the one that runs.
+    client.post(f"/api/ai/drafts/{fresh['draftId']}/accept", json={"author": "Underwriter"})
+    failed = client.post("/api/ai/notes/refresh", json={"programmeId": pid})
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["providerError"] == "HTTP 400: model overloaded [redacted]"
+    assert secret not in failed.text
+    missing = client.post("/api/ai/notes/refresh", json={"programmeId": "missing-programme"})
+    assert missing.status_code == 404

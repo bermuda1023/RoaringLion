@@ -92,4 +92,35 @@ describe('Note draft review', () => {
     expect(screen.getByTestId('note-provider-KEY_TERMS').textContent).toContain('GROK');
     expect(screen.getByTestId('note-provider-KEY_TERMS').textContent).toContain('grok-4');
   });
+
+  it('refreshes notes from the programme files and shows a provider error', async () => {
+    let rows = [draft({ draftId: 'draft-a', section: 'EXECUTIVE_SUMMARY', body: 'Old summary' })];
+    let release: (value: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.includes('/api/ai/notes/refresh')) {
+        const body = JSON.parse(String(init?.body)) as { programmeId: string };
+        expect(body.programmeId).toBe('p1');
+        rows = [draft({ draftId: 'draft-b', section: 'EXECUTIVE_SUMMARY', body: 'Fresh summary' })];
+        return pending;
+      }
+      if (url.includes('/api/ai/drafts')) return json(rows);
+      return json({});
+    });
+
+    renderReview();
+    expect(await screen.findByDisplayValue('Old summary')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('refresh-notes'));
+    await waitFor(() => expect(screen.getByTestId('refresh-notes').textContent).toBe('Refreshing notes…'));
+    expect((screen.getByTestId('refresh-notes') as HTMLButtonElement).disabled).toBe(true);
+    release(json({ programmeId: 'p1', draftIds: ['draft-b'], providerError: 'HTTP 400: model overloaded' }));
+    await waitFor(() => expect(screen.getByDisplayValue('Fresh summary')).toBeTruthy());
+    expect(screen.getByText('HTTP 400: model overloaded')).toBeTruthy();
+    expect(screen.getByTestId('refresh-notes').textContent).toBe('Refresh notes');
+  });
 });

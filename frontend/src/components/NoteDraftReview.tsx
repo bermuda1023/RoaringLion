@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { acceptDraft, listDrafts, updateDraft } from '../ai/deskApi';
+import { acceptDraft, listDrafts, refreshProgrammeNotes, updateDraft } from '../ai/deskApi';
 import { SECTION_BY_KEY, type SectionKey } from '../ai/sections';
 import type { NoteDraft } from '../ai/types';
 
@@ -49,6 +49,15 @@ export function NoteDraftReview({ programmeId }: { programmeId: string }) {
     onError: (err) => setError(err instanceof Error ? err.message : String(err)),
   });
 
+  const refreshMut = useMutation({
+    mutationFn: () => refreshProgrammeNotes(programmeId),
+    onSuccess: (result) => {
+      setError(result.providerError ? result.providerError : null);
+      void qc.invalidateQueries({ queryKey: ['ai-drafts', programmeId] });
+    },
+    onError: (err) => setError(err instanceof Error ? err.message : String(err)),
+  });
+
   const saveMut = useMutation({
     mutationFn: async (draft: NoteDraft) => updateDraft(draft.draftId, (text[draft.draftId] ?? draft.body).trim()),
     onSuccess: () => {
@@ -62,11 +71,20 @@ export function NoteDraftReview({ programmeId }: { programmeId: string }) {
 
   return (
     <div className="panel" data-testid="note-draft-review">
-      <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 6 }}>
-        Section drafts
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+        <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>Section drafts</div>
+        <button
+          type="button"
+          className="btn"
+          data-testid="refresh-notes"
+          disabled={refreshMut.isPending}
+          onClick={() => refreshMut.mutate()}
+        >
+          {refreshMut.isPending ? 'Refreshing notes…' : 'Refresh notes'}
+        </button>
       </div>
       <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 0 }}>
-        A section stays as it is until a new submission file arrives. Edit the text, then accept. Accept appends this exact text as a note.
+        A section refreshes when a file is added or you choose Refresh notes. An edit you saved is kept. Accept appends this exact text as a note.
       </p>
       {error ? <div className="error-banner" style={{ marginBottom: 8 }}>{error}</div> : null}
       {draftsQ.isError ? (

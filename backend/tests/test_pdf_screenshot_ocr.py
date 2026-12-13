@@ -146,8 +146,13 @@ def _assert_page_image_was_sent(call: dict, jpeg: bytes) -> None:
     assert _DRAWN not in content[0]["text"]
     assert "Northwind" not in content[0]["text"]
     image = next(part for part in content if part.get("type") == "image_url")
+    assert set(image["image_url"]) == {"url"}
+    assert image["image_url"]["url"].startswith("data:image/")
     encoded = image["image_url"]["url"].split(",", 1)[1]
     assert base64.b64decode(encoded) == jpeg
+    assert call["timeout"] == 120.0
+    assert "temperature" not in call["body"]
+    assert "response_format" not in call["body"]
 
 
 def test_screenshot_excerpt_is_the_mocked_vision_reading(monkeypatch):
@@ -248,6 +253,9 @@ def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
                 source_ref="partial_submission.pdf",
                 source_hash=source_hash,
                 extracted_json=json.dumps({"rawExcerpt": "", "cedentName": ""}),
+                graph_json=json.dumps(
+                    {"graphId": f"g-{draft_id}", "name": "partial_submission.pdf", "nodes": [], "edges": []}
+                ),
             )
         )
         db.commit()
@@ -633,6 +641,9 @@ def test_pages_past_eight_and_over_one_megabyte_are_read_through_intake(monkeypa
     late = next(call for call in calls if 9 in _request_pages(call))
     late_images = _request_images(late)
     assert len(late_images) == 1
+    assert all(len(_request_pages(call)) <= 2 for call in calls)
+    assert all(call["timeout"] == 120.0 for call in calls)
+    assert all("temperature" not in call["body"] and "response_format" not in call["body"] for call in calls)
     assert late_images[0].startswith(b"\xff\xd8\xff")
     assert len(late_images[0]) < 1_500_000
     assert len(late_images[0]) < original_bytes
@@ -652,13 +663,13 @@ def test_a_failed_batch_is_named_and_a_later_page_is_still_read(monkeypatch):
     raw = _stack_pdfs([*[_screenshot_pdf(f"Page {number}") for number in range(1, 9)], large_pdf])
 
     def answers_for(pages: list[int]) -> str | None:
-        if pages == [5, 6, 7, 8]:
+        if pages and set(pages) <= {5, 6, 7, 8}:
             return None
         if 9 in pages:
             return json_lib_answer("Cedent: Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.")
         return "No figures on this page."
 
-    _mock_pages(monkeypatch, answers_for)
+    calls = _mock_pages(monkeypatch, answers_for)
     save_ai_settings(
         AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
     )
@@ -668,7 +679,8 @@ def test_a_failed_batch_is_named_and_a_later_page_is_still_read(monkeypatch):
         _clear_settings()
     assert parsed.extracted.cedent_name == "Northwind Assurance"
     assert parsed.extracted.layers[0].limit == 40
-    assert "Pages 5-8 were not read because the AI call failed." in parsed.extracted.warnings
+    assert all(len(_request_pages(call)) <= 2 for call in calls)
+    assert "Pages 5-8 were not read because the AI call failed: HTTP 503." in parsed.extracted.warnings
     assert not any("Page 9" in warning for warning in parsed.extracted.warnings)
 
 

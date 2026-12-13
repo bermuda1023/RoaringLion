@@ -109,6 +109,12 @@ export function askKraken(body: {
   return postJson<AskResponse>('/api/ai/ask', payload);
 }
 
+export function refreshProgrammeNotes(
+  programmeId: string,
+): Promise<{ programmeId: string; draftIds: string[]; providerError: string }> {
+  return postJson('/api/ai/notes/refresh', { programmeId });
+}
+
 export function listDrafts(programmeId: string, status = 'PENDING_REVIEW'): Promise<NoteDraft[]> {
   const query = new URLSearchParams({ programmeId, status });
   return fetchJson<NoteDraft[]>(`/api/ai/drafts?${query.toString()}`);

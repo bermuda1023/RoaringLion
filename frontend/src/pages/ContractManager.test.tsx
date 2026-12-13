@@ -634,6 +634,11 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(secondRow.nextElementSibling).toBe(secondExpanded);
     expect(screen.queryByTestId('dossier-row-prog-farmers-us-27')).toBeNull();
 
+    fireEvent.click(screen.getByRole('button', { name: 'Files' }));
+    expect(await screen.findByText(/attached to this programme and read on the platform/)).toBeTruthy();
+    expect(screen.queryByTestId('submission-review-card')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Watched folder' })).toBeNull();
+
     // Burn & Claims tab is embedded right inside the deal dossier
     fireEvent.click(await screen.findByRole('button', { name: /Burn & Claims/ }));
     expect(await screen.findByTestId('burn-claims-prog-pacific-27')).toBeTruthy();

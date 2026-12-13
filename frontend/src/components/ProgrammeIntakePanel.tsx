@@ -1,8 +1,8 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { intakeApi, type SubmissionConfirmResponse, type SubmissionDraftOut } from '../api/intake';
+import { intakeApi, type SubmissionDraftOut } from '../api/intake';
 import { SubmissionDropZone } from './SubmissionDropZone';
-import { SubmissionReviewCard } from './SubmissionReviewCard';
+import { programmeFileRead } from './programmeFileStatus';
 
 export function ProgrammeIntakePanel({
   programmeId,
@@ -19,13 +19,18 @@ export function ProgrammeIntakePanel({
   const [folderInput, setFolderInput] = useState(watchedFolder ?? '');
   const [folderMsg, setFolderMsg] = useState<string | null>(null);
   const [folderBusy, setFolderBusy] = useState(false);
-  const [activeDraft, setActiveDraft] = useState<SubmissionDraftOut | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
+  const [readingId, setReadingId] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     setFolderInput(watchedFolder ?? '');
     setFolderMsg(null);
-    setActiveDraft(null);
+    setBanner(null);
+    setReadingId(null);
+    setUploading(false);
+    setActionError(null);
   }, [programmeId, watchedFolder]);
 
   const draftsQ = useQuery({
@@ -34,8 +39,7 @@ export function ProgrammeIntakePanel({
     enabled: Boolean(programmeId),
   });
 
-  const pendingDrafts = (draftsQ.data ?? []).filter((d) => d.status === 'PENDING_REVIEW');
-  const displayedDraft = activeDraft ?? pendingDrafts[0] ?? null;
+  const files = (draftsQ.data ?? []).filter((draft) => draft.status !== 'DISCARDED');
 
   const invalidateAll = () => {
     qc.invalidateQueries({ queryKey: ['intakeDrafts'] });
@@ -43,6 +47,7 @@ export function ProgrammeIntakePanel({
     qc.invalidateQueries({ queryKey: ['contracts'] });
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
+    qc.invalidateQueries({ queryKey: ['ai-drafts', programmeId] });
     qc.invalidateQueries({ queryKey: ['health'] });
     onProgrammeUpdated?.();
   };
@@ -72,10 +77,9 @@ export function ProgrammeIntakePanel({
       const res = await intakeApi.scanFolders(programmeId);
       setFolderMsg(
         res.pickedUpCount > 0
-          ? `Picked up ${res.pickedUpCount} new file(s) into the draft review queue.`
+          ? `Picked up ${res.pickedUpCount} new file(s). Review them in Submissions.`
           : `No new files found (${res.skippedCount} already processed).`,
       );
-      if (res.drafts.length > 0) setActiveDraft(res.drafts[0]);
       invalidateAll();
     } catch (err) {
       setFolderMsg(err instanceof Error ? err.message : 'Folder scan failed.');
@@ -84,7 +88,19 @@ export function ProgrammeIntakePanel({
     }
   };
 
-  const programmeFiles = (draftsQ.data ?? []).filter((draft) => draft.status !== 'DISCARDED');
+  const handleRetry = async (draft: SubmissionDraftOut) => {
+    setActionError(null);
+    setReadingId(draft.draftId);
+    try {
+      await intakeApi.rereadDraft(draft.draftId);
+      setBanner(`Re-read ${draft.sourceFilename}.`);
+      invalidateAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Could not read the file again.');
+    } finally {
+      setReadingId(null);
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="programme-files-section">
@@ -97,13 +113,14 @@ export function ProgrammeIntakePanel({
 
       <SubmissionDropZone
         compact
+        attachToProgramme
         programmeId={programmeId}
         programmeLabel={programmeLabel}
+        onBusyChange={setUploading}
         onDraftCreated={(draft) => {
-          setActiveDraft(draft);
-          setBanner(null);
-          qc.invalidateQueries({ queryKey: ['intakeDrafts'] });
-          qc.invalidateQueries({ queryKey: ['intakeStatus'] });
+          setBanner(`Attached ${draft.sourceFilename}.`);
+          setActionError(null);
+          invalidateAll();
         }}
       />
 
@@ -133,7 +150,7 @@ export function ProgrammeIntakePanel({
           </button>
         </div>
         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 6 }}>
-          Relative folder under the configured submissions root. New PDF, Excel, CSV, text, and picture files are queued as drafts for this programme.
+          Relative folder under the configured submissions root. Scanned files are reviewed in Submissions. Files dropped here are attached to this programme.
         </div>
         {folderMsg && (
           <div style={{ marginTop: 6, fontSize: 'var(--fs-xs)', color: 'var(--accent-soft)' }}>{folderMsg}</div>
@@ -144,40 +161,69 @@ export function ProgrammeIntakePanel({
         <div className="card-title">
           <span>Files on this programme</span>
         </div>
+        {uploading ? (
+          <div data-testid="programme-file-reading" style={{ fontSize: 'var(--fs-sm)', marginBottom: 8 }}>
+            Reading…
+          </div>
+        ) : null}
         {draftsQ.isLoading ? (
           <p style={{ margin: 0, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>Loading files.</p>
-        ) : programmeFiles.length === 0 ? (
+        ) : files.length === 0 && !uploading ? (
           <p style={{ margin: 0, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }} data-testid="programme-files-empty">
             No files are on this programme yet.
           </p>
         ) : (
           <ul data-testid="programme-files" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-            {programmeFiles.map((file) => (
-              <li
-                key={file.draftId}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  alignItems: 'center',
-                  padding: '6px 0',
-                  borderBottom: '1px solid var(--border)',
-                }}
-              >
-                {file.status === 'PENDING_REVIEW' ? (
-                  <button type="button" className="btn btn-ghost" onClick={() => setActiveDraft(file)}>
-                    {file.sourceFilename}
-                  </button>
-                ) : (
-                  <span>{file.sourceFilename}</span>
-                )}
-                <span style={{ color: 'var(--text-muted)', fontSize: 'var(--fs-xs)' }}>
-                  {file.sourceFileType} · {file.status === 'CONFIRMED' ? 'On this programme' : 'Pending review'}
-                </span>
-              </li>
-            ))}
+            {files.map((file) => {
+              const reading = readingId === file.draftId;
+              const read = programmeFileRead(file);
+              const label = reading ? 'Reading' : read.label;
+              return (
+                <li
+                  key={file.draftId}
+                  data-testid={`programme-file-${file.draftId}`}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    alignItems: 'flex-start',
+                    flexWrap: 'wrap',
+                    padding: '6px 0',
+                    borderBottom: '1px solid var(--border)',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>{file.sourceFilename}</div>
+                    <div
+                      data-testid={`programme-file-status-${file.draftId}`}
+                      style={{ fontSize: 'var(--fs-xs)', color: read.failed && !reading ? 'var(--negative)' : 'var(--text-muted)' }}
+                    >
+                      {label}
+                      {file.status === 'CONFIRMED' ? ' · On this programme' : ''}
+                      {!reading && read.reason ? ` — ${read.reason}` : ''}
+                    </div>
+                  </div>
+                  {read.failed ? (
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      data-testid={`programme-file-retry-${file.draftId}`}
+                      disabled={reading}
+                      onClick={() => void handleRetry(file)}
+                    >
+                      {reading ? 'Reading…' : 'Retry read'}
+                    </button>
+                  ) : null}
+                </li>
+              );
+            })}
           </ul>
         )}
+        {actionError ? (
+          <div role="alert" style={{ marginTop: 8, fontSize: 'var(--fs-xs)', color: 'var(--negative)' }}>
+            {actionError}
+          </div>
+        ) : null}
       </div>
 
       {banner && (
@@ -192,28 +238,6 @@ export function ProgrammeIntakePanel({
         >
           {banner}
         </div>
-      )}
-
-      {displayedDraft && (
-        <SubmissionReviewCard
-          draft={displayedDraft}
-          allowCreateProgramme={false}
-          lockedProgrammeId={programmeId}
-          onConfirmed={(res: SubmissionConfirmResponse) => {
-            setBanner(
-              res.action === 'CREATED_DRAFT_PROGRAMME'
-                ? `Confirmed: created draft programme ${res.contract.programmeName} (${res.contract.status}).`
-                : `Confirmed: attached submission to ${res.contract.programmeName} (status remains ${res.contract.status}).`,
-            );
-            setActiveDraft(null);
-            invalidateAll();
-          }}
-          onDiscarded={() => {
-            setBanner('Draft discarded. The programme was not changed.');
-            setActiveDraft(null);
-            invalidateAll();
-          }}
-        />
       )}
     </div>
   );

@@ -1861,6 +1861,71 @@ def test_confirm_attach_existing_two_layers_succeeds_atomically():
     assert len(after_layers) == before_layers + 2
 
 
+def test_in_programme_drop_attaches_the_file_and_does_not_change_the_programme():
+    """A file dropped on a programme is stored and read. It does not add layers or overwrite terms."""
+    base_pdf = _make_minimal_pdf([
+        "Cedent: Harbor Attach Re",
+        "Programme: Harbor Base Cat XL 2027",
+        "Inception: 2027-01-01",
+        "Region: US-FL-WS",
+        "Layer 1: $10M xs $20M | Premium $2.0M | Line 10%",
+    ])
+    d0 = client.post("/api/intake/drop-in", files={"file": ("base.pdf", base_pdf, "application/pdf")}).json()
+    confirmed = client.post(f"/api/intake/drafts/{d0['draftId']}/confirm", json={}).json()
+    prog_id = confirmed["contract"]["programmeId"]
+    before = next(row for row in client.get("/api/contracts").json() if row["programmeId"] == prog_id)
+    before_layers = client.get(f"/api/contracts/{prog_id}/layers").json()
+
+    extra = _make_minimal_pdf([
+        "Cedent: Someone Else",
+        "Programme: A Different Tower",
+        "Inception: 2028-06-01",
+        "Region: US-TX-HU",
+        "Layer 1: $99M xs $5M | Premium $9.0M | Line 50%",
+    ])
+    dropped = client.post(
+        "/api/intake/drop-in",
+        data={"programme_id": prog_id, "attach": "true"},
+        files={"file": ("extra.pdf", extra, "application/pdf")},
+    )
+    assert dropped.status_code == 200, dropped.text
+    attached = dropped.json()
+    assert attached["status"] == "CONFIRMED"
+    assert attached["confirmedProgrammeId"] == prog_id
+    assert attached["targetProgrammeId"] == prog_id
+    after = next(row for row in client.get("/api/contracts").json() if row["programmeId"] == prog_id)
+    assert after["cedentName"] == before["cedentName"]
+    assert after["programmeName"] == before["programmeName"]
+    assert after["inceptionDate"] == before["inceptionDate"]
+    assert client.get(f"/api/contracts/{prog_id}/layers").json() == before_layers
+
+    review = _make_minimal_pdf([
+        "Cedent: Still Pending",
+        "Programme: Review Me",
+        "Inception: 2027-01-01",
+        "Layer 1: $12M xs $30M | Premium $3.0M | Line 10%",
+    ])
+    pending = client.post(
+        "/api/intake/drop-in",
+        data={"programme_id": prog_id},
+        files={"file": ("review.pdf", review, "application/pdf")},
+    )
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["status"] == "PENDING_REVIEW"
+
+    missing = client.post(
+        "/api/intake/drop-in",
+        data={"programme_id": "no-such-programme", "attach": "true"},
+        files={"file": ("missing.pdf", extra, "application/pdf")},
+    )
+    assert missing.status_code == 404
+
+    reread = client.post(f"/api/intake/drafts/{attached['draftId']}/reread")
+    assert reread.status_code == 200, reread.text
+    assert any("Re-read the stored file" in warning for warning in reread.json()["extracted"]["warnings"])
+    assert client.get(f"/api/contracts/{prog_id}/layers").json() == before_layers
+
+
 def test_confirm_edited_premium_wins_over_stale_rol():
     """Bugbot #4: User-edited depositPremium on confirm must be stored in CMS (not overwritten by stale rol)."""
     pdf_bytes = _make_minimal_pdf([

@@ -1034,6 +1034,7 @@ class SubmissionIntakeService:
         match_candidates: list[ProgrammeMatchCandidate] | None = None,
         skip_auto_match: bool = False,
         explicit_programme_id: str | None = None,
+        attach_to_programme: bool = False,
         refresh_notes: bool = True,
         gate_held: bool = False,
     ) -> SubmissionDraftOut:
@@ -1061,6 +1062,7 @@ class SubmissionIntakeService:
                 match_candidates=match_candidates,
                 skip_auto_match=skip_auto_match,
                 explicit_programme_id=explicit_programme_id,
+                attach_to_programme=attach_to_programme,
                 refresh_notes=refresh_notes,
             )
         with ingest_lock:
@@ -1079,6 +1081,7 @@ class SubmissionIntakeService:
                 match_candidates=match_candidates,
                 skip_auto_match=skip_auto_match,
                 explicit_programme_id=explicit_programme_id,
+                attach_to_programme=attach_to_programme,
                 refresh_notes=refresh_notes,
             )
 
@@ -1099,6 +1102,7 @@ class SubmissionIntakeService:
         match_candidates: list[ProgrammeMatchCandidate] | None = None,
         skip_auto_match: bool = False,
         explicit_programme_id: str | None = None,
+        attach_to_programme: bool = False,
         refresh_notes: bool = True,
     ) -> SubmissionDraftOut:
         """Ingest one file. Caller holds the one-at-a-time slot.
@@ -1114,16 +1118,27 @@ class SubmissionIntakeService:
         if door == IntakeDoor.DROP_IN and explicit_programme_id is None:
             explicit_programme_id = target_programme_id
 
+        attach_programme_id = explicit_programme_id if attach_to_programme else None
+        if attach_programme_id and self.contract_store.get_contract(attach_programme_id) is None:
+            raise KeyError(f"Programme not found: {attach_programme_id}")
+
+        def _present(draft: SubmissionDraftOut) -> SubmissionDraftOut:
+            if not attach_programme_id:
+                return draft
+            return self._mark_file_attached(draft.draft_id, attach_programme_id)
+
         source_hash = hashlib.sha256(raw_bytes).hexdigest()[:24]
         if dedup_key:
             existing = self._get_draft_by_dedup_key(dedup_key)
             if existing is not None:
-                return self._reuse_or_reread(
-                    existing.draft_id,
-                    raw_bytes=raw_bytes,
-                    filename=filename,
-                    hint_subject=hint_subject,
-                    refresh_notes=refresh_notes,
+                return _present(
+                    self._reuse_or_reread(
+                        existing.draft_id,
+                        raw_bytes=raw_bytes,
+                        filename=filename,
+                        hint_subject=hint_subject,
+                        refresh_notes=refresh_notes,
+                    )
                 )
 
         scoped = self._find_scoped_duplicate(
@@ -1138,12 +1153,14 @@ class SubmissionIntakeService:
                 external_key=dedup_key,
                 draft_id=scoped.draft_id,
             )
-            return self._reuse_or_reread(
-                scoped.draft_id,
-                raw_bytes=raw_bytes,
-                filename=filename,
-                hint_subject=hint_subject,
-                refresh_notes=refresh_notes,
+            return _present(
+                self._reuse_or_reread(
+                    scoped.draft_id,
+                    raw_bytes=raw_bytes,
+                    filename=filename,
+                    hint_subject=hint_subject,
+                    refresh_notes=refresh_notes,
+                )
             )
 
         pending_id = self._find_unreadable_pending(
@@ -1152,12 +1169,14 @@ class SubmissionIntakeService:
             target_programme_id=explicit_programme_id if explicit_programme_id is not None else target_programme_id,
         )
         if pending_id is not None:
-            return self._reuse_or_reread(
-                pending_id,
-                raw_bytes=raw_bytes,
-                filename=filename,
-                hint_subject=hint_subject,
-                refresh_notes=refresh_notes,
+            return _present(
+                self._reuse_or_reread(
+                    pending_id,
+                    raw_bytes=raw_bytes,
+                    filename=filename,
+                    hint_subject=hint_subject,
+                    refresh_notes=refresh_notes,
+                )
             )
         parsed = parse_submission_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
         draft_id = f"sub-{uuid.uuid4().hex[:10]}"
@@ -1333,7 +1352,7 @@ class SubmissionIntakeService:
                     existing = self._get_draft_by_dedup_key(dedup_key)
                     if existing is not None:
                         sized = self._apply_group_sizes([existing])[0]
-                        return self._mark_reused(sized)
+                        return _present(self._mark_reused(sized))
                 raise
 
         # Persist raw document bytes for non-YELT/ELT submissions so downstream hooks
@@ -1344,7 +1363,86 @@ class SubmissionIntakeService:
         if refresh_notes:
             self._refresh_note_drafts(target_programme_id, source_hash)
         gc.collect()
-        return self._apply_group_sizes([self._record_to_out(rec)])[0]
+        return _present(self._apply_group_sizes([self._record_to_out(rec)])[0])
+
+    def _mark_file_attached(self, draft_id: str, programme_id: str) -> SubmissionDraftOut:
+        """File the draft on the programme without copying placeholder fields onto it.
+
+        Dropping a file inside a programme stores and reads it. It does not add layers,
+        change the loss source, or overwrite cedent, dates, or region.
+        """
+        now = _utcnow()
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if rec is None:
+                raise KeyError(draft_id)
+            if rec.status == IntakeDraftStatus.DISCARDED.value:
+                raise ValueError(f"Draft '{draft_id}' was discarded and was not attached.")
+            owned_here = not rec.target_programme_id or rec.target_programme_id == programme_id
+            if owned_here and (
+                rec.status != IntakeDraftStatus.CONFIRMED.value or rec.confirmed_programme_id != programme_id
+            ):
+                rec.status = IntakeDraftStatus.CONFIRMED.value
+                rec.confirmed_programme_id = programme_id
+                rec.target_programme_id = rec.target_programme_id or programme_id
+                rec.decided_at = rec.decided_at or now
+                rec.updated_at = now
+                db.commit()
+        attached = self.get_draft(draft_id)
+        assert attached is not None
+        return attached
+
+    def reread_draft(self, draft_id: str) -> SubmissionDraftOut:
+        """Read a stored PDF, spreadsheet, or text file again and refresh notes if the reading changes.
+
+        Reviewer edits on the extraction are kept. Modelling files are left as stored.
+        Location rows are not read.
+        """
+        from app.services.intake_parsers import parse_submission_bytes, preserve_edited_fields
+
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if rec is None:
+                raise KeyError(draft_id)
+            if rec.status == IntakeDraftStatus.DISCARDED.value:
+                raise ValueError(f"Draft '{draft_id}' was discarded and cannot be read again.")
+            if rec.source_file_type in (IntakeFileKind.YELT.value, IntakeFileKind.ELT.value):
+                raise ValueError("Modelling files are stored as a loss source and are not re-read as pictures.")
+            filename = rec.source_filename or "submission"
+            file_type = rec.source_file_type
+            target_id = rec.confirmed_programme_id or rec.target_programme_id
+            source_hash = rec.source_hash
+        path = self._find_raw_submission_file(draft_id, filename)
+        if path is None:
+            raise FileNotFoundError("The stored file is no longer available to read again.")
+        parsed = parse_submission_bytes(path.read_bytes(), filename=filename)
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if rec is None or rec.status == IntakeDraftStatus.DISCARDED.value:
+                raise KeyError(draft_id)
+            current_saved = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+            merged = preserve_edited_fields(current_saved, parsed.extracted)
+            if "Re-read the stored file into this draft." not in merged.warnings:
+                merged.warnings.append("Re-read the stored file into this draft.")
+            rec.extracted_json = merged.model_dump_json()
+            rec.overall_confidence = parsed.overall_confidence
+            sim_id = rec.sim_set_id or self.base_sim_id
+            _, loss_files = self._sim_set_metadata(sim_id)
+            graph = self.sketch_draft_graph(
+                draft_id=rec.draft_id,
+                extracted=merged,
+                sim_set_id=sim_id,
+                loss_files=loss_files,
+                target_programme_id=rec.target_programme_id,
+            )
+            rec.graph_json = graph.model_dump_json()
+            rec.updated_at = _utcnow()
+            db.commit()
+        if file_type in _RAW_DOCUMENT_KINDS:
+            self._refresh_note_drafts(target_id, source_hash)
+        updated = self.get_draft(draft_id)
+        assert updated is not None
+        return updated
 
     def _refresh_note_drafts(self, programme_id: str | None, source_hash: str) -> None:
         """Refresh note sections after a new file is stored. A failure does not undo the file."""

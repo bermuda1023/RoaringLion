@@ -340,7 +340,8 @@ describe('ProgrammeIntakePanel', () => {
     expect(files.textContent).toContain('schedule.xlsx');
     expect(files.textContent).toContain('On this programme');
     expect(screen.queryByText(/Create a new programme/i)).toBeNull();
-    expect(screen.getByTestId('programme-attach-only').textContent).toContain('does not create a programme');
+    expect(screen.queryByTestId('submission-review-card')).toBeNull();
+    expect(screen.getByTestId('submission-drop-zone').textContent).toContain('attached to this programme');
     const input = screen.getByTestId('submission-file-input') as HTMLInputElement;
     expect(input.accept).toContain('.png');
     expect(input.accept).toContain('.xls');

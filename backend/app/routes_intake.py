@@ -90,6 +90,7 @@ def create_intake_router(
         file: UploadFile = File(...),
         programme_id: str | None = Form(default=None),
         attach_sim_set_id: str | None = Form(default=None),
+        attach: bool = Form(default=False),
     ) -> SubmissionDraftOut:
         # Take the single ingest slot before reading the body, so a second upload
         # waits without a second copy of the file in memory. The wait is in a
@@ -109,13 +110,16 @@ def create_intake_router(
                         source_ref=f"Drop-in: {file.filename or 'submission.bin'}",
                         target_programme_id=programme_id or None,
                         attach_sim_set_id=attach_sim_set_id or None,
+                        attach_to_programme=bool(attach and programme_id),
                         refresh_notes=False,
                         gate_held=True,
                     )
                 )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            programme_id_for_notes = draft.target_programme_id
+            programme_id_for_notes = draft.confirmed_programme_id or draft.target_programme_id
             source_hash = draft.source_hash
             schedule_note_refresh(
                 lambda: svc._refresh_note_drafts(programme_id_for_notes, source_hash)
@@ -225,6 +229,18 @@ def create_intake_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except DraftValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/drafts/{draft_id}/reread", response_model=SubmissionDraftOut)
+    async def reread_draft(draft_id: str) -> SubmissionDraftOut:
+        """Read a stored file again. Used when a picture read failed."""
+        try:
+            return await asyncio.to_thread(run_exclusive, svc.reread_draft, draft_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Submission draft not found") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

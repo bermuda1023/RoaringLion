@@ -711,8 +711,8 @@ def _extract_from_text_blob(
 # submissions paint the form inside an image and have no text layer.
 _THIN_TEXT_CHARS = 40
 _THIN_TEXT_ALNUM = 20
-# Pictures are sent a few at a time. Stopping at eight pages left the rest unread.
-_IMAGE_BATCH = 4
+# Two pages per call. Four images on grok-4 blew the timeout and the request size.
+_IMAGE_BATCH = 2
 # A longer screenshot file is reported as partial instead of being cut off quietly.
 _MAX_PICTURE_PAGES = 48
 # An embedded picture under this size is sent as stored. A larger one is downscaled
@@ -1003,16 +1003,29 @@ def preserve_edited_fields(saved: IntakeExtractedData, fresh: IntakeExtractedDat
     return fresh
 
 
+def _failure_because(reason: str) -> str:
+    """The 'because' clause for a page that the provider did not read."""
+    text = " ".join((reason or "").split())
+    if not text or text.lower() == "the ai call failed":
+        return "the AI call failed"
+    if text.lower().startswith("the ai call failed"):
+        return "the AI call failed" + text[len("the AI call failed") :]
+    return f"the AI call failed: {text}"
+
+
 def _call_provider(
     source_text: str,
     images: list[tuple[str, bytes]],
     pages: list[int] | None = None,
-) -> tuple[str, dict[str, Any] | None]:
-    """One chat call. Returns (ok|no-key|failed, parsed JSON). Does not invent a payload."""
-    from app.services.llm_router import complete_json_agnostic
+) -> tuple[str, dict[str, Any] | None, str]:
+    """One chat call. Returns (ok|no-key|failed, parsed JSON, sanitized reason).
+
+    Does not invent a payload. The reason is empty on success and never contains an API key.
+    """
+    from app.services.llm_router import VISION_TIMEOUT_S, complete_json_agnostic, consume_provider_error
 
     if not _provider_ready():
-        return "no-key", None
+        return "no-key", None, ""
     snippet = (source_text or "").strip()[:_PROVIDER_TEXT_CHARS]
     payload: dict[str, Any] = {
         "task": "Read the submission text and any attached pictures. Copy only visible values.",
@@ -1020,15 +1033,17 @@ def _call_provider(
     }
     if pages:
         payload["pages"] = pages
+    picture_call = bool(images)
     parsed, provider, _model = complete_json_agnostic(
         system_prompt=_STRUCTURED_SYSTEM,
         user_payload=payload,
         images=images or None,
-        timeout_s=30.0,
+        timeout_s=VISION_TIMEOUT_S if picture_call else 30.0,
     )
+    reason = consume_provider_error()
     if provider == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
-        return "failed", None
-    return "ok", parsed
+        return "failed", None, reason or "the AI call failed"
+    return "ok", parsed, ""
 
 
 def _append_warning(extracted: IntakeExtractedData, warning: str) -> None:
@@ -1293,8 +1308,8 @@ def _picture_batches(
     return [pictures[start : start + _IMAGE_BATCH] for start in range(0, len(pictures), _IMAGE_BATCH)]
 
 
-def _note_failed_pages(pages: list[int]) -> str:
-    return _page_warning(pages, "the AI call failed")
+def _remember_failed_pages(bucket: dict[str, list[int]], pages: list[int], reason: str) -> None:
+    bucket.setdefault(_failure_because(reason), []).extend(pages)
 
 
 def fill_placeholders(
@@ -1313,12 +1328,16 @@ def fill_placeholders(
         return extracted, confidence
     image_only = bool(pictures) and not source_text.strip()
     if not pictures:
-        status, reading = _call_provider(source_text, [])
+        status, reading, reason = _call_provider(source_text, [])
         if status == "no-key":
             _append_warning(extracted, FIELDS_UNREAD_NO_KEY)
             return extracted, confidence
         if status != "ok" or reading is None:
-            _append_warning(extracted, FIELDS_UNREAD)
+            detail = _failure_because(reason)
+            if detail == "the AI call failed":
+                _append_warning(extracted, FIELDS_UNREAD)
+            else:
+                _append_warning(extracted, f"{FIELDS_UNREAD.rstrip('.')} ({detail}).")
             return extracted, confidence
         if _apply_provider_fields(extracted, reading, source_text, from_pictures=False):
             _append_warning(extracted, _READING_NOTE)
@@ -1330,11 +1349,11 @@ def fill_placeholders(
         return extracted, confidence
 
     applied = False
-    failed_pages: list[int] = []
+    failed_by_reason: dict[str, list[int]] = {}
     saw_failure = False
     for batch in _picture_batches(pictures):
         pages = [page for page, _mime, _data in batch]
-        status, reading = _call_provider(
+        status, reading, reason = _call_provider(
             source_text,
             [(mime, data) for _page, mime, data in batch],
             pages,
@@ -1347,7 +1366,7 @@ def fill_placeholders(
             return extracted, confidence
         if status != "ok" or reading is None:
             saw_failure = True
-            failed_pages.extend(pages)
+            _remember_failed_pages(failed_by_reason, pages, reason)
             continue
         if _apply_provider_fields(extracted, reading, source_text, from_pictures=True):
             applied = True
@@ -1359,8 +1378,8 @@ def fill_placeholders(
         if image_only:
             extracted.raw_excerpt = sentence
         _append_warning(extracted, sentence)
-    if failed_pages:
-        _append_warning(extracted, _note_failed_pages(failed_pages))
+    for because, pages in failed_by_reason.items():
+        _append_warning(extracted, _page_warning(pages, because))
     if not extracted.raw_excerpt.strip():
         extracted.raw_excerpt = (source_text or "")[:2000]
     return extracted, confidence
@@ -1433,17 +1452,17 @@ def pdf_text_from_bytes(raw_bytes: bytes) -> str:
         parts = [part for part in (text, *notes) if part]
         return "\n".join(parts)[:MAX_TEXT_CHARS]
     answers: list[str] = []
-    failed_pages: list[int] = []
+    failed_by_reason: dict[str, list[int]] = {}
     no_key = False
     any_ok = False
     for batch in _picture_batches(pictures):
         pages = [page for page, _mime, _data in batch]
-        status, reading = _call_provider(text, [(mime, data) for _page, mime, data in batch], pages)
+        status, reading, reason = _call_provider(text, [(mime, data) for _page, mime, data in batch], pages)
         if status == "no-key":
             no_key = True
             break
         if status != "ok" or not isinstance(reading, dict):
-            failed_pages.extend(pages)
+            _remember_failed_pages(failed_by_reason, pages, reason)
             continue
         any_ok = True
         answer = str(reading.get("answer") or "").strip()
@@ -1455,8 +1474,8 @@ def pdf_text_from_bytes(raw_bytes: bytes) -> str:
         line = PICTURES_UNREAD
     else:
         line = "\n".join(answers)
-    if failed_pages:
-        notes.append(_note_failed_pages(failed_pages))
+    for because, pages in failed_by_reason.items():
+        notes.append(_page_warning(pages, because))
     parts = [part for part in (text, line, *notes) if part]
     return "\n".join(parts)[:MAX_TEXT_CHARS]
 

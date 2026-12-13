@@ -9,11 +9,16 @@ export function SubmissionDropZone({
   programmeLabel,
   onDraftCreated,
   compact = false,
+  attachToProgramme = false,
+  onBusyChange,
 }: {
   programmeId?: string | null;
   programmeLabel?: string | null;
   onDraftCreated: (draft: SubmissionDraftOut) => void;
   compact?: boolean;
+  /** Inside a programme, the file is attached and read. Submissions keeps the review step. */
+  attachToProgramme?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -24,15 +29,17 @@ export function SubmissionDropZone({
     if (!files || files.length === 0) return;
     setError(null);
     setBusy(true);
+    onBusyChange?.(true);
     try {
       for (const file of Array.from(files)) {
-        const draft = await intakeApi.uploadDropIn(file, programmeId);
+        const draft = await intakeApi.uploadDropIn(file, programmeId, attachToProgramme);
         onDraftCreated(draft);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Submission upload failed.');
     } finally {
       setBusy(false);
+      onBusyChange?.(false);
       if (inputRef.current) inputRef.current.value = '';
     }
   };
@@ -76,16 +83,24 @@ export function SubmissionDropZone({
         />
         <div style={{ fontWeight: 600, color: 'var(--text-strong)', marginBottom: 4 }}>
           {busy
-            ? 'Ingesting submission into draft queue…'
+            ? attachToProgramme
+              ? 'Reading the file…'
+              : 'Ingesting submission into draft queue…'
             : programmeLabel
               ? `Drop PDF, Excel, CSV, text, or pictures for ${programmeLabel}`
               : 'Drop a submission PDF, Excel schedule, CSV, text file, or picture here'}
         </div>
         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-          Accepts PDF, Excel (<code>.xlsx</code>, <code>.xls</code>), CSV, text (<code>.txt</code>, <code>.md</code>), and pictures (<code>.png</code>, <code>.jpg</code>, <code>.jpeg</code>, <code>.webp</code>, <code>.gif</code>, <code>.heic</code>). Draft only.{' '}
-          {programmeLabel
-            ? 'Confirming attaches the file to this programme.'
-            : 'Nothing is written to a programme until you confirm.'}
+          {attachToProgramme ? (
+            <>The file is attached to this programme and read on the platform.</>
+          ) : (
+            <>
+              Accepts PDF, Excel (<code>.xlsx</code>, <code>.xls</code>), CSV, text (<code>.txt</code>, <code>.md</code>), and pictures (<code>.png</code>, <code>.jpg</code>, <code>.jpeg</code>, <code>.webp</code>, <code>.gif</code>, <code>.heic</code>). Draft only.{' '}
+              {programmeLabel
+                ? 'Confirming attaches the file to this programme.'
+                : 'Nothing is written to a programme until you confirm.'}
+            </>
+          )}
         </div>
       </div>
       {error && (

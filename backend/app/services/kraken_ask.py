@@ -9,6 +9,7 @@ It does not read location rows.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -37,7 +38,7 @@ from app.models.domain import BreadcrumbStep
 from app.models.enums import ProgrammeStatus
 from app.models.phase1 import ContractFull
 from app.services.contracts import ContractStore, contract_layers
-from app.services.llm_router import SECTION_KEYS, complete_json_agnostic, get_ai_settings
+from app.services.llm_router import SECTION_KEYS, complete_json_agnostic, consume_provider_error, get_ai_settings
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,16 @@ class AskKrakenRequest(CamelModel):
     question: str
     # Open programme when the question says "this deal" and does not name another one.
     context_programme_id: str | None = None
+
+
+class NoteRefreshRequest(CamelModel):
+    programme_id: str
+
+
+class NoteRefreshResponse(CamelModel):
+    programme_id: str
+    draft_ids: list[str] = Field(default_factory=list)
+    provider_error: str = ""
 
 
 class AskKrakenResponse(CamelModel):
@@ -1296,6 +1307,30 @@ def _empty_note_body(body: str) -> bool:
     )
 
 
+def _files_fingerprint(files: list[dict[str, str]]) -> str:
+    """Changes when a file is added or its stored reading changes. The byte hash alone does not."""
+    payload = json.dumps(
+        [
+            {
+                "filename": item.get("filename") or "",
+                "sourceHash": item.get("sourceHash") or "",
+                "excerpt": item.get("excerpt") or "",
+            }
+            for item in files
+        ],
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+
+def _note_content_key(programme_id: str, section: str, fingerprint: str) -> str:
+    return f"files:{programme_id}:{section}:{fingerprint}"
+
+
+def _note_matches_content(idempotency_key: str, prefix: str) -> bool:
+    return idempotency_key == prefix or idempotency_key.startswith(prefix + ":")
+
+
 def _rewrite_unedited_empty_notes(
     programme_id: str,
     files: list[dict[str, str]],
@@ -1303,6 +1338,8 @@ def _rewrite_unedited_empty_notes(
     *,
     cedent: str = "",
     name: str = "",
+    fingerprint: str = "",
+    errors: list[str] | None = None,
 ) -> None:
     """Replace a pending fallback that still says nothing was read, unless the reviewer edited it.
 
@@ -1327,12 +1364,14 @@ def _rewrite_unedited_empty_notes(
             pending.append((row.draft_id, row.section, settings.section_instructions.get(row.section, "")))
     for draft_id, section, instruction in pending:
         web = _web_for_section(section, instruction, cedent, name)
-        headline, body, provider, model, sourced_fallback = _compose_from_files(
+        headline, body, provider, model, sourced_fallback, reason = _compose_from_files(
             section=section,
             instruction=instruction,
             files=files,
             web=web,
         )
+        if reason and errors is not None and reason not in errors:
+            errors.append(reason)
         sources_json = json.dumps([source.model_dump() for source in _sources_for_files(files, web)])
         with get_session() as db:
             row = db.get(AiNoteDraftRecord, draft_id)
@@ -1348,6 +1387,18 @@ def _rewrite_unedited_empty_notes(
             row.model = model
             row.sourced_fallback = sourced_fallback
             row.sources_json = sources_json
+            if fingerprint:
+                new_key = _note_content_key(programme_id, row.section, fingerprint)
+                clash = (
+                    db.query(AiNoteDraftRecord)
+                    .filter(
+                        AiNoteDraftRecord.idempotency_key == new_key,
+                        AiNoteDraftRecord.draft_id != row.draft_id,
+                    )
+                    .first()
+                )
+                if clash is None:
+                    row.idempotency_key = new_key
             row.updated_at = row.created_at
             db.commit()
 
@@ -1428,7 +1479,7 @@ def _compose_from_files(
     instruction: str,
     files: list[dict[str, str]],
     web: list[WebExcerpt],
-) -> tuple[str, str, str, str, bool]:
+) -> tuple[str, str, str, str, bool, str]:
     payload: dict[str, Any] = {
         "section": section,
         "instruction": instruction,
@@ -1451,25 +1502,29 @@ def _compose_from_files(
     parsed: dict[str, Any] | None = None
     provider = "DATA_SYNTHESIS"
     model = "actuarial-deterministic-v1"
+    reason = ""
     try:
         parsed, provider, model = complete_json_agnostic(
             system_prompt=system_prompt, user_payload=payload, timeout_s=22.0
         )
+        reason = consume_provider_error()
     except Exception:
         parsed = None
+        reason = consume_provider_error()
     answer = ""
     headline = ""
     if isinstance(parsed, dict):
         answer = str(parsed.get("answer") or "").strip()
         headline = str(parsed.get("headline") or "").strip()
     if answer and provider != "DATA_SYNTHESIS":
-        return headline or _default_headline(section), answer, provider, model, False
+        return headline or _default_headline(section), answer, provider, model, False, reason
     return (
         _default_headline(section),
         _file_fallback_body(instruction=instruction, files=files, web=web),
         "DATA_SYNTHESIS",
         "actuarial-deterministic-v1",
         True,
+        reason,
     )
 
 
@@ -1499,8 +1554,9 @@ def _insert_file_draft(
     sourced_fallback: bool,
     instruction: str,
     sources: list[AiSourceRef],
+    allow_repeat: bool = False,
 ) -> str | None:
-    """Write one pending draft for this file hash. The same hash does not rewrite it."""
+    """Write one pending draft. The same content key does not rewrite it unless this is an explicit refresh."""
     key = f"files:{programme_id}:{section}:{source_hash}"
     now = _now()
     draft_id = f"aid-{uuid.uuid4().hex[:8]}"
@@ -1510,9 +1566,10 @@ def _insert_file_draft(
         unavailable_reason="Draft refreshed from submission files. No renewal comparison was loaded.",
     )
     with get_session() as db:
-        existing = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.idempotency_key == key).first()
-        if existing is not None:
-            return None
+        if not allow_repeat:
+            existing = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.idempotency_key == key).first()
+            if existing is not None:
+                return None
         pending = (
             db.query(AiNoteDraftRecord)
             .filter(
@@ -1561,42 +1618,68 @@ def _insert_file_draft(
         return draft_id
 
 
-def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: ContractStore) -> list[str]:
-    """Refresh on sections when a new submission file arrives.
+def _refresh_enabled_notes(programme_id: str, store: ContractStore, *, force: bool) -> tuple[list[str], str]:
+    """Refresh ON_NEW_FILES sections from every attached file.
 
-    The same source hash does not rewrite a section. Off sections are left untouched.
-    Listing drafts does not call this. Location rows are not read.
+    Automatic runs skip a section whose pending draft already matches the current
+    readings. An explicit refresh does not. A reviewer-edited draft is kept either way.
+    Location rows are not read.
     """
-    file_hash = (source_hash or "").strip()
-    if not file_hash or store.get_contract(programme_id) is None:
-        return []
     settings = get_ai_settings()
     programme = store.get_contract(programme_id)
     cedent = programme.cedent_name if programme is not None else ""
     name = programme.programme_name if programme is not None else ""
-    created: list[str] = []
     files = _submission_files(programme_id)
-    _rewrite_unedited_empty_notes(programme_id, files, settings, cedent=cedent, name=name)
+    fingerprint = _files_fingerprint(files)
+    errors: list[str] = []
+    if not force:
+        _rewrite_unedited_empty_notes(
+            programme_id,
+            files,
+            settings,
+            cedent=cedent,
+            name=name,
+            fingerprint=fingerprint,
+            errors=errors,
+        )
+    created: list[str] = []
     for section in SECTION_KEYS:
         if settings.section_modes.get(section) != "ON_NEW_FILES":
             continue
-        key = f"files:{programme_id}:{section}:{file_hash}"
+        prefix = _note_content_key(programme_id, section, fingerprint)
         with get_session() as db:
-            existing = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.idempotency_key == key).first()
-            if existing is not None:
+            pending = (
+                db.query(AiNoteDraftRecord)
+                .filter(
+                    AiNoteDraftRecord.programme_id == programme_id,
+                    AiNoteDraftRecord.section == section,
+                    AiNoteDraftRecord.status == "PENDING_REVIEW",
+                )
+                .all()
+            )
+            if any(_note_was_edited(row) for row in pending):
                 continue
+            if not force and any(_note_matches_content(row.idempotency_key or "", prefix) for row in pending):
+                continue
+            if not force:
+                existing = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.idempotency_key == prefix).first()
+                if existing is not None:
+                    continue
         instruction = settings.section_instructions.get(section, "")
         web = _web_for_section(section, instruction, cedent, name)
-        headline, body, provider, model, sourced_fallback = _compose_from_files(
+        headline, body, provider, model, sourced_fallback, reason = _compose_from_files(
             section=section,
             instruction=instruction,
             files=files,
             web=web,
         )
+        if reason and reason not in errors:
+            errors.append(reason)
+        token = fingerprint if not force else f"{fingerprint}:manual:{uuid.uuid4().hex[:8]}"
         draft_id = _insert_file_draft(
             programme_id=programme_id,
             section=section,
-            source_hash=file_hash,
+            source_hash=token,
             headline=headline,
             body=body,
             provider=provider,
@@ -1604,10 +1687,41 @@ def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: Contr
             sourced_fallback=sourced_fallback,
             instruction=instruction,
             sources=_sources_for_files(files, web),
+            allow_repeat=force,
         )
         if draft_id:
             created.append(draft_id)
+    return created, "; ".join(errors)
+
+
+def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: ContractStore) -> list[str]:
+    """Refresh on sections when a file is added or its reading changes.
+
+    The same stored text does not rewrite a section. A new file, or a read that
+    newly succeeds, does. An edited pending draft is left as the reviewer saved it.
+    Off sections are left untouched. Listing drafts does not call this.
+    Location rows are not read.
+    """
+    file_hash = (source_hash or "").strip()
+    if not file_hash or store.get_contract(programme_id) is None:
+        return []
+    created, _error = _refresh_enabled_notes(programme_id, store, force=False)
     return created
+
+
+def refresh_notes_now(programme_id: str, store: ContractStore) -> NoteRefreshResponse:
+    """Re-run enabled sections from the programme's files.
+
+    An explicit click ignores the same-content skip. A reviewer-edited pending
+    draft is not replaced. A provider failure is returned as sanitized text.
+    """
+    programme = _require_programme(store, programme_id)
+    created, error = _refresh_enabled_notes(programme.programme_id, store, force=True)
+    return NoteRefreshResponse(
+        programme_id=programme.programme_id,
+        draft_ids=created,
+        provider_error=error,
+    )
 
 
 def schedule_renewal_generations(programme_id: str, store: ContractStore) -> list[str]:
