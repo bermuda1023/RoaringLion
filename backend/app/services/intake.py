@@ -70,8 +70,11 @@ from app.models.phase1 import (
 )
 from app.services.contracts import ContractStore, ensure_layer_codes, relabel_graph
 from app.services.intake_parsers import (
+    EXCEL_INTAKE_EXTS,
+    IMAGE_INTAKE_EXTS,
     MAX_YELT_TRIALS,
     MIN_YELT_TRIALS,
+    TEXT_INTAKE_EXTS,
     _merge_yearly_exposures,
     extract_claims_and_exposure_from_bytes,
     extraction_needs_reread,
@@ -82,7 +85,13 @@ from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
 from app.services.sim_sets import SimSetStore
 
-SUPPORTED_INTAKE_EXTS = {".pdf", ".xlsx", ".xlsm", ".csv", ".parquet", ".txt"}
+SUPPORTED_INTAKE_EXTS = EXCEL_INTAKE_EXTS | IMAGE_INTAKE_EXTS | TEXT_INTAKE_EXTS | {".pdf", ".csv", ".parquet"}
+_RAW_DOCUMENT_KINDS = {
+    IntakeFileKind.PDF.value,
+    IntakeFileKind.EXCEL.value,
+    IntakeFileKind.TEXT.value,
+    IntakeFileKind.IMAGE.value,
+}
 MAX_EMAIL_ATTACHMENTS = int(os.getenv("ROARING_LION_INTAKE_MAX_ATTACHMENTS", "10"))
 _MATCH_SCORE_MIN = 3.0
 _MATCH_GAP = 1.5
@@ -999,7 +1008,7 @@ class SubmissionIntakeService:
                 merged.warnings.append("Re-read the stored file into this draft.")
                 rec.extracted_json = merged.model_dump_json()
             db.commit()
-        if file_type in (IntakeFileKind.PDF.value, IntakeFileKind.EXCEL.value, IntakeFileKind.TEXT.value):
+        if file_type in _RAW_DOCUMENT_KINDS:
             self._persist_raw_submission_file(draft_id, filename, raw_bytes)
         self._refresh_note_drafts(target_id, source_hash)
         updated = self.get_draft(draft_id)
@@ -1258,7 +1267,7 @@ class SubmissionIntakeService:
 
         # Persist raw document bytes for non-YELT/ELT submissions so downstream hooks
         # (e.g. per-client claims extraction) can re-parse the original Excel/PDF/text file.
-        if parsed.file_kind in (IntakeFileKind.PDF, IntakeFileKind.EXCEL, IntakeFileKind.TEXT):
+        if parsed.file_kind.value in _RAW_DOCUMENT_KINDS:
             self._persist_raw_submission_file(draft_id, filename, raw_bytes)
 
         self._refresh_note_drafts(target_programme_id, source_hash)
@@ -2536,9 +2545,11 @@ class SubmissionIntakeService:
         ext = Path(filename).suffix.lower()
         file_type = (
             IntakeFileKind.EXCEL.value
-            if ext in (".xlsx", ".xlsm")
+            if ext in EXCEL_INTAKE_EXTS
             else IntakeFileKind.PDF.value
             if ext == ".pdf"
+            else IntakeFileKind.IMAGE.value
+            if ext in IMAGE_INTAKE_EXTS
             else IntakeFileKind.TEXT.value
         )
 

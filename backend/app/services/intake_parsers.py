@@ -1,4 +1,4 @@
-"""Bounded, streaming-safe parsers for submission intake (YELT/ELT, PDF, Excel, Text).
+"""Bounded, streaming-safe parsers for submission intake (YELT/ELT, PDF, Excel, text, pictures).
 
 Heavy document libraries (`pypdf`, `openpyxl`, `Pillow`) are imported lazily inside their
 parser functions so startup RSS on 2 GB RAM containers (1400 MB process cap) stays minimal.
@@ -45,6 +45,24 @@ MAX_ELT_ANNUAL_RATE = 1_000.0
 MAX_ELT_EXPECTED_EVENTS = 2_000_000
 MIN_YELT_TRIALS = 1
 MAX_YELT_TRIALS = 1_000_000
+
+EXCEL_INTAKE_EXTS = {".xlsx", ".xlsm", ".xls"}
+TEXT_INTAKE_EXTS = {".txt", ".md", ".markdown", ".text", ".log", ".rst"}
+IMAGE_INTAKE_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".jpe",
+    ".jfif",
+    ".webp",
+    ".gif",
+    ".heic",
+    ".heif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".avif",
+}
 
 _TRIAL_COLS = {"trial_id", "trial", "sim_year", "simulation_year", "year_id"}
 _EVENT_COLS = {"event_id", "eventid", "event", "evt_id"}
@@ -756,6 +774,16 @@ def _image_kind(blob: bytes) -> str | None:
         return "gif"
     if len(blob) >= 12 and blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
         return "webp"
+    if blob[:2] == b"BM":
+        return "bmp"
+    if blob[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    if len(blob) >= 12 and blob[4:8] == b"ftyp":
+        brand = blob[8:12]
+        if brand in {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"}:
+            return "heic"
+        if brand in {b"avif", b"avis"}:
+            return "avif"
     return None
 
 
@@ -846,16 +874,42 @@ def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
         Image.MAX_IMAGE_PIXELS = previous_limit
 
 
+_DIRECT_IMAGE_MIME = {
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "webp": "image/webp",
+}
+_PICTURE_REASON = {
+    "tiny": "the picture was too small to use",
+    "format": "the picture format is not supported",
+    "too-large": "the picture is too large to decode within the memory limit",
+    "decode": "the picture could not be decoded",
+}
+
+
 def _prepare_image(blob: bytes) -> tuple[str, bytes] | str:
-    """Return a provider payload, or a reason token when the picture cannot be sent."""
+    """Return a provider payload, or a reason token when the picture cannot be sent.
+
+    JPEG, PNG, GIF, and WebP under the send cap are passed through. Anything larger,
+    and HEIC, BMP, TIFF, or AVIF, is downscaled to one JPEG and the bitmap is released.
+    """
     if len(blob) < 800:
         return "tiny"
     kind = _image_kind(blob)
     if kind is None:
         return "format"
-    mime = {"jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}[kind]
-    if len(blob) <= _SEND_IMAGE_BYTES:
+    mime = _DIRECT_IMAGE_MIME.get(kind)
+    if mime is not None and len(blob) <= _SEND_IMAGE_BYTES:
         return mime, bytes(blob)
+    return _downscale_image(blob)
+
+
+def _prepare_standalone_picture(blob: bytes) -> tuple[str, bytes] | str:
+    """Prepare one uploaded picture. A format Pillow can open still goes through the downscale path."""
+    prepared = _prepare_image(blob)
+    if prepared != "format":
+        return prepared
     return _downscale_image(blob)
 
 
@@ -931,7 +985,7 @@ def extraction_needs_reread(extracted: IntakeExtractedData, file_type: str) -> b
     """A pending submission whose visible fields were never read. Modelling files are left alone."""
     if file_type in {"YELT", "ELT"}:
         return False
-    if file_type not in {"PDF", "EXCEL", "TEXT"}:
+    if file_type not in {"PDF", "EXCEL", "TEXT", "IMAGE"}:
         return False
     if picture_excerpt_is_unread(extracted.raw_excerpt) or not (extracted.raw_excerpt or "").strip():
         return True
@@ -1597,6 +1651,92 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
     )
 
 
+def _legacy_xls_to_xlsx_bytes(raw_bytes: bytes) -> bytes:
+    """Read one legacy workbook into an xlsx byte string. The sheet grid is not a location table."""
+    import xlrd
+    import openpyxl
+
+    book = xlrd.open_workbook(file_contents=raw_bytes)
+    out = openpyxl.Workbook()
+    try:
+        for index, sheet in enumerate(book.sheets()[:MAX_EXCEL_SHEETS]):
+            ws = out.active if index == 0 else out.create_sheet()
+            ws.title = (sheet.name or f"Sheet{index + 1}")[:31]
+            for row_index in range(min(sheet.nrows, MAX_EXCEL_ROWS_PER_SHEET)):
+                vals: list[Any] = []
+                for col_index in range(min(sheet.ncols, MAX_EXCEL_COLS)):
+                    cell = sheet.cell(row_index, col_index)
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            vals.append(xlrd.xldate_as_datetime(cell.value, book.datemode))
+                        except Exception:
+                            vals.append(cell.value)
+                    elif cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                        vals.append(None)
+                    else:
+                        vals.append(cell.value)
+                ws.append(vals)
+        buf = io.BytesIO()
+        out.save(buf)
+        return buf.getvalue()
+    finally:
+        out.close()
+        book.release_resources()
+
+
+def _parse_xls_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
+    """Accept a .xls upload. A mislabeled xlsx is read as-is. A BIFF workbook is converted once."""
+    if raw_bytes.startswith(b"PK\x03\x04"):
+        return _parse_excel_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
+    try:
+        converted = _legacy_xls_to_xlsx_bytes(raw_bytes)
+    except Exception as exc:
+        logger.warning("Could not read legacy workbook '%s': %s", filename, type(exc).__name__)
+        extracted, confidence = _extract_from_text_blob("", filename=filename, hint_subject=hint_subject)
+        _append_warning(
+            extracted,
+            "This .xls workbook was stored and could not be read. Save it as .xlsx and upload it again.",
+        )
+        return ParsedSubmissionFile(
+            file_kind=IntakeFileKind.EXCEL,
+            extracted=extracted,
+            overall_confidence=confidence,
+        )
+    return _parse_excel_bytes(converted, filename=filename, hint_subject=hint_subject)
+
+
+def _parse_image_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
+    """Read one uploaded picture with the same downscale and provider path as a PDF picture page.
+
+    The decoded bitmap is released before the provider is called. YELT and ELT files never reach here.
+    """
+    prepared = _prepare_standalone_picture(raw_bytes)
+    pictures: list[tuple[int, str, bytes]] = []
+    notes: list[str] = []
+    if isinstance(prepared, tuple):
+        mime, data = prepared
+        pictures.append((1, mime, data))
+    else:
+        notes.append(f"The picture was not read because {_PICTURE_REASON.get(prepared, _PICTURE_REASON['decode'])}.")
+    extracted, confidence = _extract_from_text_blob("", filename=filename, hint_subject=hint_subject)
+    for note in notes:
+        _append_warning(extracted, note)
+    extracted, confidence = fill_placeholders(
+        extracted,
+        confidence,
+        source_text="",
+        images=pictures,
+    )
+    del pictures
+    if not extracted.raw_excerpt.strip() and notes:
+        extracted.raw_excerpt = " ".join(notes)[:2000]
+    return ParsedSubmissionFile(
+        file_kind=IntakeFileKind.IMAGE,
+        extracted=extracted,
+        overall_confidence=confidence,
+    )
+
+
 def parse_submission_bytes(
     raw_bytes: bytes,
     *,
@@ -1636,10 +1776,16 @@ def parse_submission_bytes(
     if ext == ".pdf":
         return _parse_pdf_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
 
+    if ext == ".xls":
+        return _parse_xls_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
+
     if ext in (".xlsx", ".xlsm"):
         return _parse_excel_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
 
-    # Plain text / fallback CSV / slip text
+    if ext in IMAGE_INTAKE_EXTS:
+        return _parse_image_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
+
+    # Plain text / fallback CSV / slip text. Pictures are handled above and are not decoded as text.
     text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
     extracted, confidence = _extract_from_text_blob(text, filename=filename, hint_subject=hint_subject)
     extracted, confidence = fill_placeholders(extracted, confidence, source_text=text, images=[])
@@ -2703,6 +2849,15 @@ def extract_claims_and_exposure_from_bytes(
 
     ext = Path(filename).suffix.lower()
     warnings: list[str] = []
+
+    if ext == ".xls" and not raw_bytes.startswith(b"PK\x03\x04"):
+        try:
+            raw_bytes = _legacy_xls_to_xlsx_bytes(raw_bytes)
+        except Exception as exc:
+            return [], [], f"Could not parse Excel file '{filename}': {exc}", []
+        ext = ".xlsx"
+    elif ext == ".xls":
+        ext = ".xlsx"
 
     if ext in (".xlsx", ".xlsm"):
         try:

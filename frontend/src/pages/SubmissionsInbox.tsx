@@ -392,7 +392,7 @@ export function SubmissionsInbox({
                     ))}
                   </ul>
                 ) : (
-                  <p>No programme has a watched folder yet. Set one in Programs, on the Watched folder tab.</p>
+                  <p>No programme has a watched folder yet. Set one in Programs, on the Files tab.</p>
                 )}
               </>
             )}

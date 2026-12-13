@@ -1497,7 +1497,7 @@ export function ContractManager({
                 className={`tab ${dossierTab === 'intake' ? 'active' : ''}`}
                 onClick={() => setDossierTab('intake')}
               >
-                Watched folder
+                Files
               </button>
               <button
                 type="button"
@@ -1605,8 +1605,9 @@ export function ContractManager({
             );
           })()}
 
-          {/* Executive Programme KPI Ribbon */}
-          <div className="grid-kpi">
+          {/* Executive Programme KPI Ribbon. The Files tab stays on the files themselves. */}
+          {dossierTab !== 'intake' && (
+          <div className="grid-kpi" data-testid="programme-summary-metrics">
             <div className="kpi" title="100% treaty limit across active layers, with our signed-share exposure shown underneath.">
               <div className="kpi-label">Exposure / Limit</div>
               <div className="kpi-val">{fmtMoneyM(d.contract.limit, 1)}</div>
@@ -1648,6 +1649,7 @@ export function ContractManager({
               </div>
             </div>
           </div>
+          )}
 
           {(dossierTab === 'layers' || dossierTab === 'pricing') && (
             <ContractLayersEditor

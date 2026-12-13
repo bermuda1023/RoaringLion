@@ -886,3 +886,58 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(createdPayloads[0]).not.toHaveProperty('brokeragePct');
   });
 });
+
+describe('ContractManager Files tab', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('renames the section to Files and hides the six summary metrics', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/api/contracts')) return { ok: true, json: async () => [contractFixture] };
+        if (url.includes('/dossier')) return { ok: true, json: async () => dossierFixture };
+        if (url.includes('/layers')) return { ok: true, json: async () => [] };
+        return { ok: true, json: async () => [] };
+      }),
+    );
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
+    expect(await screen.findByTestId('programme-summary-metrics')).toBeTruthy();
+    expect(screen.getByText('Exposure / Limit')).toBeTruthy();
+    expect(screen.getByText('GWP / Deposit')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Watched folder' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Files' }));
+
+    expect(await screen.findByTestId('programme-files-section')).toBeTruthy();
+    expect(screen.queryByTestId('programme-summary-metrics')).toBeNull();
+    expect(screen.queryByText('Exposure / Limit')).toBeNull();
+    expect(screen.queryByText('GWP / Deposit')).toBeNull();
+    expect(screen.queryByText('ROL / Loss Ratio')).toBeNull();
+    expect(screen.queryByText('Risk-Adj Rate Change (RARC)')).toBeNull();
+    expect(screen.queryByText('Modelled EL (Adj)')).toBeNull();
+    expect(screen.queryByText('Signed / Written')).toBeNull();
+    expect(screen.queryByText(/Create a new programme/i)).toBeNull();
+    const section = screen.getByTestId('programme-files-section');
+    expect(section.textContent).toContain('the platform');
+    expect(section.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);
+    const input = screen.getByTestId('submission-file-input') as HTMLInputElement;
+    expect(input.accept).toContain('.png');
+    expect(input.accept).toContain('.xls');
+    expect(input.accept).toContain('.md');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Programme Profile' }));
+    expect(await screen.findByTestId('programme-summary-metrics')).toBeTruthy();
+    expect(screen.getByText('Exposure / Limit')).toBeTruthy();
+  });
+});

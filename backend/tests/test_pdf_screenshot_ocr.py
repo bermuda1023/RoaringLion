@@ -811,6 +811,170 @@ def test_a_text_pdf_names_pages_and_characters_that_were_cut(monkeypatch):
     assert "The text was cut at 30 characters. Later text was not read." in clipped.extracted.warnings
 
 
+def _png_bytes(width: int, height: int, *, noise: bool = False) -> bytes:
+    import os
+
+    from PIL import Image
+
+    if noise:
+        image = Image.frombytes("RGB", (width, height), os.urandom(width * height * 3))
+    else:
+        image = Image.new("RGB", (width, height), "white")
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    image.close()
+    return buf.getvalue()
+
+
+def _sent_image(call: dict) -> tuple[str, bytes]:
+    content = call["body"]["messages"][-1]["content"]
+    image = next(part for part in content if isinstance(part, dict) and part.get("type") == "image_url")
+    header, encoded = image["image_url"]["url"].split(",", 1)
+    mime = header.split(":", 1)[1].split(";", 1)[0]
+    return mime, base64.b64decode(encoded)
+
+
+def test_standalone_png_is_read_by_the_saved_provider(monkeypatch):
+    raw = _png_bytes(900, 400)
+    assert len(raw) > 800
+    calls = _mock_provider(monkeypatch, raw)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="harbourline.png")
+    finally:
+        _clear_settings()
+
+    assert parsed.file_kind.value == "IMAGE"
+    assert len(calls) == 1
+    mime, sent = _sent_image(calls[0])
+    assert mime == "image/png"
+    assert sent == raw
+    assert parsed.extracted.raw_excerpt == _READING
+    assert parsed.extracted.cedent_name == "Northwind Assurance"
+
+
+def test_large_standalone_png_is_downscaled_one_at_a_time(monkeypatch):
+    raw = _png_bytes(1800, 1800, noise=True)
+    assert len(raw) > 1_500_000
+    calls = _mock_provider(monkeypatch, b"")
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="large-photo.png")
+    finally:
+        _clear_settings()
+
+    assert parsed.file_kind.value == "IMAGE"
+    assert len(calls) == 1
+    mime, sent = _sent_image(calls[0])
+    assert mime == "image/jpeg"
+    assert sent.startswith(b"\xff\xd8\xff")
+    assert len(sent) <= 1_500_000
+    assert len(sent) < len(raw)
+
+
+def test_unreadable_heic_is_a_picture_and_is_not_decoded_as_text(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the provider was called for a picture that could not be decoded")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", boom)
+    _clear_settings()
+    blob = b"\x00\x00\x00\x18ftypheic" + b"\x00" * 900
+    parsed = parse_submission_bytes(blob, filename="photo.heic")
+    assert parsed.file_kind.value == "IMAGE"
+    joined = " ".join(parsed.extracted.warnings).lower()
+    assert "could not be decoded" in joined or "not supported" in joined
+    assert "\x00" not in parsed.extracted.raw_excerpt
+
+
+def test_yelt_csv_and_markdown_are_not_treated_as_pictures(monkeypatch):
+    calls: list[str] = []
+
+    def dead(*_args, **_kwargs):
+        calls.append("post")
+
+        class _Dead:
+            status_code = 503
+
+            def json(self):
+                return {}
+
+        return _Dead()
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", dead)
+    _clear_settings()
+    yelt = parse_submission_bytes(
+        b"trial_id,event_id,loss_amount\n1,10,1000\n",
+        filename="losses.csv",
+    )
+    assert calls == []
+    note = parse_submission_bytes(
+        b"Cedent: Northwind Assurance\nProgramme: Gulf Wind\n",
+        filename="slip.md",
+    )
+    assert yelt.file_kind.value == "YELT"
+    assert yelt.yelt_spec is not None
+    assert note.file_kind.value == "TEXT"
+    assert note.extracted.cedent_name == "Northwind Assurance"
+
+
+def test_xls_name_on_an_xlsx_workbook_stays_excel(monkeypatch):
+    import openpyxl
+
+    def dead(*_args, **_kwargs):
+        class _Dead:
+            status_code = 503
+
+            def json(self):
+                return {}
+
+        return _Dead()
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", dead)
+    _clear_settings()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["Cedent", "Northwind Assurance"])
+    buf = io.BytesIO()
+    book.save(buf)
+    book.close()
+    parsed = parse_submission_bytes(buf.getvalue(), filename="schedule.xls")
+    assert parsed.file_kind.value == "EXCEL"
+    assert parsed.extracted.cedent_name == "Northwind Assurance"
+
+
+def test_legacy_xls_workbook_is_read_as_excel(monkeypatch):
+    from pathlib import Path
+
+    def dead(*_args, **_kwargs):
+        class _Dead:
+            status_code = 503
+
+            def json(self):
+                return {}
+
+        return _Dead()
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", dead)
+    _clear_settings()
+    raw = Path(__file__).parent.joinpath("fixtures", "tiny_schedule.xls").read_bytes()
+    assert not raw.startswith(b"PK")
+    parsed = parse_submission_bytes(raw, filename="tiny_schedule.xls")
+    assert parsed.file_kind.value == "EXCEL"
+    assert parsed.extracted.cedent_name == "Northwind Assurance"
+
+
+def test_picture_extensions_are_accepted_by_folder_watch():
+    from app.services.intake import SUPPORTED_INTAKE_EXTS
+
+    for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".xls", ".md", ".pdf", ".csv", ".parquet"):
+        assert ext in SUPPORTED_INTAKE_EXTS
+
+
+
 def json_lib_answer(answer: str) -> str:
     return json.dumps(
         {

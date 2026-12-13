@@ -29,7 +29,7 @@ function scorePercent(score: number): string {
   return `${Math.round(score * 100)}%`;
 }
 
-function matchCopy(draft: SubmissionDraftOut): { title: string; detail: string } {
+function matchCopy(draft: SubmissionDraftOut, allowCreateProgramme: boolean): { title: string; detail: string } {
   const label = draft.targetProgrammeLabel || draft.targetProgrammeId || '';
   switch (draft.matchStatus) {
     case 'EXPLICIT':
@@ -49,12 +49,16 @@ function matchCopy(draft: SubmissionDraftOut): { title: string; detail: string }
     case 'AMBIGUOUS':
       return {
         title: 'More than one programme fits',
-        detail: 'Choose one programme or create a new one. Confirm stays blocked until you do.',
+        detail: allowCreateProgramme
+          ? 'Choose one programme or create a new one. Confirm stays blocked until you do.'
+          : 'Choose one programme. Confirm stays blocked until you do.',
       };
     case 'UNMATCHED':
       return {
         title: 'No programme matched',
-        detail: 'Nothing in the file reached the match bar. Confirming creates a new programme.',
+        detail: allowCreateProgramme
+          ? 'Nothing in the file reached the match bar. Confirming creates a new programme.'
+          : 'Nothing in the file reached the match bar. Confirming attaches this file to the open programme.',
       };
     default:
       return label
@@ -95,6 +99,8 @@ export function SubmissionReviewCard({
   onSelectDraft,
   onConfirmed,
   onDiscarded,
+  allowCreateProgramme = true,
+  lockedProgrammeId = null,
 }: {
   draft: SubmissionDraftOut;
   groupDrafts?: SubmissionDraftOut[];
@@ -102,10 +108,13 @@ export function SubmissionReviewCard({
   onSelectDraft?: (draftId: string) => void;
   onConfirmed: (res: SubmissionConfirmResponse) => void;
   onDiscarded: (draft: SubmissionDraftOut) => void;
+  /** Submission queue only. A programme Files tab never offers a new programme. */
+  allowCreateProgramme?: boolean;
+  lockedProgrammeId?: string | null;
 }) {
   const [extracted, setExtracted] = useState<IntakeExtractedData>(draft.extracted);
   const [confirmMode, setConfirmMode] = useState<'CREATE_NEW' | 'ATTACH_EXISTING'>(
-    draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW',
+    !allowCreateProgramme || draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW',
   );
   const [ambiguousChoice, setAmbiguousChoice] = useState<string | null>(null);
   const [busy, setBusy] = useState<'confirm' | 'discard' | 'save' | null>(null);
@@ -154,11 +163,11 @@ export function SubmissionReviewCard({
 
   useEffect(() => {
     setExtracted(draft.extracted);
-    setConfirmMode(draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW');
+    setConfirmMode(!allowCreateProgramme || draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW');
     setAmbiguousChoice(null);
     setError(null);
     setSavedMsg(null);
-  }, [draft.draftId, draft.updatedAt, draft.matchStatus]);
+  }, [draft.draftId, draft.updatedAt, draft.matchStatus, allowCreateProgramme, draft.targetProgrammeId]);
 
   const tone = confidenceTone(draft.overallConfidence);
   const isPending = draft.status === 'PENDING_REVIEW';
@@ -180,18 +189,22 @@ export function SubmissionReviewCard({
     setError(null);
     const ambiguous = draft.matchStatus === 'AMBIGUOUS';
     if (ambiguous && !ambiguousChoice) {
-      setError('Choose a programme or create a new one before confirming.');
+      setError(allowCreateProgramme ? 'Choose a programme or create a new one before confirming.' : 'Choose a programme before confirming.');
       setBusy(null);
       return;
     }
-    const createNew = ambiguous ? ambiguousChoice === 'new' : confirmMode === 'CREATE_NEW';
-    const targetProgrammeId = ambiguous
-      ? createNew
-        ? null
-        : ambiguousChoice
-      : createNew
-        ? null
-        : draft.targetProgrammeId;
+    const createNew = allowCreateProgramme && (ambiguous ? ambiguousChoice === 'new' : confirmMode === 'CREATE_NEW');
+    const targetProgrammeId = !allowCreateProgramme
+      ? ambiguous && ambiguousChoice && ambiguousChoice !== 'new'
+        ? ambiguousChoice
+        : lockedProgrammeId || draft.targetProgrammeId
+      : ambiguous
+        ? createNew
+          ? null
+          : ambiguousChoice
+        : createNew
+          ? null
+          : draft.targetProgrammeId;
     try {
       const res = await intakeApi.confirmDraft(draft.draftId, {
         mode: createNew ? 'CREATE_NEW' : 'ATTACH_EXISTING',
@@ -238,21 +251,23 @@ export function SubmissionReviewCard({
   const graphPricingCount = draft.graph.nodes.filter((n) => n.nodeType === 'PRICING_OUTPUT').length;
   const ambiguous = draft.matchStatus === 'AMBIGUOUS';
   const candidates = draft.matchCandidates ?? [];
-  const outcome = matchCopy(draft);
+  const outcome = matchCopy(draft, allowCreateProgramme);
   const scores = Object.entries(extracted.fieldConfidence ?? {});
   const groupCount = draft.groupSize ?? (groupDrafts?.length || 1);
   const confirmLabel =
     busy === 'confirm'
       ? 'Writing…'
-      : ambiguous
-        ? !ambiguousChoice
-          ? 'Choose a programme to confirm'
-          : ambiguousChoice === 'new'
-            ? 'Confirm as a new programme'
-            : 'Confirm and attach to programme'
-        : confirmMode === 'ATTACH_EXISTING' && draft.targetProgrammeId
-          ? 'Confirm and attach to programme'
-          : 'Confirm into Programs';
+      : !allowCreateProgramme
+        ? 'Confirm and attach to programme'
+        : ambiguous
+          ? !ambiguousChoice
+            ? 'Choose a programme to confirm'
+            : ambiguousChoice === 'new'
+              ? 'Confirm as a new programme'
+              : 'Confirm and attach to programme'
+          : confirmMode === 'ATTACH_EXISTING' && draft.targetProgrammeId
+            ? 'Confirm and attach to programme'
+            : 'Confirm into Programs';
 
   return (
     <div
@@ -372,6 +387,7 @@ export function SubmissionReviewCard({
                 </span>
               </label>
             ))}
+            {allowCreateProgramme && (
             <label>
               <input
                 type="radio"
@@ -381,9 +397,10 @@ export function SubmissionReviewCard({
               />
               <span>Create a new programme</span>
             </label>
+            )}
           </fieldset>
         )}
-        {!ambiguous && draft.targetProgrammeId && isPending && (
+        {!ambiguous && allowCreateProgramme && draft.targetProgrammeId && isPending && (
           <fieldset className="inbox-choice">
             <legend>What to write</legend>
             <label>
@@ -405,6 +422,11 @@ export function SubmissionReviewCard({
               Create a new programme instead.
             </label>
           </fieldset>
+        )}
+        {!ambiguous && !allowCreateProgramme && isPending && (
+          <p className="inbox-note" data-testid="programme-attach-only">
+            Confirming attaches this file to {draft.targetProgrammeLabel || lockedProgrammeId || 'this programme'}. It does not create a programme.
+          </p>
         )}
         {scores.length > 0 ? (
           <ul className="inbox-scores" data-testid="field-scores">

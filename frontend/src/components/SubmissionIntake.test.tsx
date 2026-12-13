@@ -4,7 +4,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { intakeApi, type SubmissionConfirmResponse, type SubmissionDraftOut } from '../api/intake';
 import { SubmissionsInbox } from '../pages/SubmissionsInbox';
-import { SubmissionDropZone } from './SubmissionDropZone';
+import { ProgrammeIntakePanel } from './ProgrammeIntakePanel';
+import { ACCEPTED_EXTS, SubmissionDropZone } from './SubmissionDropZone';
 import { SubmissionReviewCard } from './SubmissionReviewCard';
 
 afterEach(() => {
@@ -105,6 +106,29 @@ describe('SubmissionDropZone', () => {
 
     await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
     expect(onCreated).toHaveBeenCalledWith(draft);
+    expect((input as HTMLInputElement).accept).toBe(ACCEPTED_EXTS);
+    expect(ACCEPTED_EXTS).toContain('.png');
+    expect(ACCEPTED_EXTS).toContain('.jpg');
+    expect(ACCEPTED_EXTS).toContain('.heic');
+    expect(ACCEPTED_EXTS).toContain('.xls');
+    expect(ACCEPTED_EXTS).toContain('.md');
+  });
+
+  it('uploads a picture for the open programme', async () => {
+    const draft = makeDraft({ sourceFilename: 'slip.png', sourceFileType: 'IMAGE' });
+    const uploadSpy = vi.spyOn(intakeApi, 'uploadDropIn').mockResolvedValue(draft);
+    const onCreated = vi.fn();
+
+    render(<SubmissionDropZone programmeId="prog-farmers-us-27" programmeLabel="Farmers" onDraftCreated={onCreated} />);
+    const input = screen.getByTestId('submission-file-input');
+    const file = new File([new Uint8Array([137, 80, 78, 71])], 'slip.png', { type: 'image/png' });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
+    expect(uploadSpy.mock.calls[0][0]).toBe(file);
+    expect(uploadSpy.mock.calls[0][1]).toBe('prog-farmers-us-27');
+    expect(screen.getByTestId('submission-drop-zone').textContent).toContain('pictures');
+    expect(screen.getByTestId('submission-drop-zone').textContent).toMatch(/\.png/);
   });
 });
 
@@ -258,6 +282,70 @@ describe('SubmissionReviewCard', () => {
     await waitFor(() => expect(discardSpy).toHaveBeenCalledWith('sub-test-001'));
     expect(onDiscarded).toHaveBeenCalledWith(discarded);
   });
+
+  it('offers a new programme when the submission queue already has a target', () => {
+    render(
+      <SubmissionReviewCard
+        draft={makeDraft({
+          targetProgrammeId: 'prog-1',
+          targetProgrammeLabel: 'Pelican',
+          matchStatus: 'MATCHED',
+        })}
+        onConfirmed={vi.fn()}
+        onDiscarded={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Create a new programme instead.')).toBeTruthy();
+  });
+});
+
+describe('ProgrammeIntakePanel', () => {
+  it('names the section Files, lists programme files, and does not offer a new programme', async () => {
+    const draft = makeDraft({
+      targetProgrammeId: 'prog-farmers-us-27',
+      targetProgrammeLabel: 'Farmers Group — US Wind',
+      matchStatus: 'EXPLICIT',
+      sourceFilename: 'slip.png',
+      sourceFileType: 'IMAGE',
+    });
+    vi.spyOn(intakeApi, 'listDrafts').mockResolvedValue([
+      draft,
+      makeDraft({
+        draftId: 'sub-confirmed',
+        status: 'CONFIRMED',
+        sourceFilename: 'schedule.xlsx',
+        sourceFileType: 'EXCEL',
+        targetProgrammeId: 'prog-farmers-us-27',
+      }),
+    ]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ProgrammeIntakePanel
+          programmeId="prog-farmers-us-27"
+          programmeLabel="Farmers Group — US Wind"
+          watchedFolder="farmers-2027"
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Files' })).toBeTruthy();
+    const section = screen.getByTestId('programme-files-section');
+    expect(section.textContent).toContain('the platform');
+    expect(section.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);
+    expect(screen.queryByText('Watched folder')).toBeNull();
+    expect(screen.getByLabelText('Folder to watch')).toBeTruthy();
+    const files = await screen.findByTestId('programme-files');
+    expect(files.textContent).toContain('slip.png');
+    expect(files.textContent).toContain('schedule.xlsx');
+    expect(files.textContent).toContain('On this programme');
+    expect(screen.queryByText(/Create a new programme/i)).toBeNull();
+    expect(screen.getByTestId('programme-attach-only').textContent).toContain('does not create a programme');
+    const input = screen.getByTestId('submission-file-input') as HTMLInputElement;
+    expect(input.accept).toContain('.png');
+    expect(input.accept).toContain('.xls');
+    expect(input.accept).toContain('.md');
+  });
 });
 
 describe('SubmissionsInbox', () => {
@@ -291,5 +379,39 @@ describe('SubmissionsInbox', () => {
       expect(screen.getByTestId('submission-review-card')).toBeTruthy();
     });
     expect(screen.queryByRole('button', { name: /poll inbox/i })).toBeNull();
+  });
+
+  it('still offers create a new programme from the submission queue', async () => {
+    vi.spyOn(intakeApi, 'getStatus').mockResolvedValue({
+      email: {
+        connected: false,
+        inboxAddress: null,
+        provider: 'NONE',
+        message: 'Submissions email inbox is not connected.',
+      },
+      folder: {
+        rootDir: '/tmp/submissions_watch',
+        exists: true,
+        watchedProgrammes: [],
+      },
+      pendingCount: 1,
+      maxUploadMb: 25,
+    });
+    vi.spyOn(intakeApi, 'listDrafts').mockResolvedValue([
+      makeDraft({
+        targetProgrammeId: 'prog-1',
+        targetProgrammeLabel: 'Pelican',
+        matchStatus: 'MATCHED',
+      }),
+    ]);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <SubmissionsInbox />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Create a new programme instead.')).toBeTruthy();
   });
 });

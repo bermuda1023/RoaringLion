@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react';
 import { intakeApi, type SubmissionDraftOut } from '../api/intake';
 
-const ACCEPTED_EXTS = '.pdf,.xlsx,.xlsm,.csv,.parquet,.txt';
+export const ACCEPTED_EXTS =
+  '.pdf,.xlsx,.xlsm,.xls,.csv,.parquet,.txt,.md,.markdown,.text,.log,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif,.bmp,.tif,.tiff';
 
 export function SubmissionDropZone({
   programmeId,
@@ -77,11 +78,14 @@ export function SubmissionDropZone({
           {busy
             ? 'Ingesting submission into draft queue…'
             : programmeLabel
-              ? `Drop PDF, Excel, or YELT/ELT files for ${programmeLabel}`
-              : 'Drop submission PDF, Excel schedule, or YELT/ELT CSV here'}
+              ? `Drop PDF, Excel, CSV, text, or pictures for ${programmeLabel}`
+              : 'Drop a submission PDF, Excel schedule, CSV, text file, or picture here'}
         </div>
         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-          Accepts <code>.pdf</code>, <code>.xlsx</code>, <code>.xlsm</code>, <code>.csv</code>, <code>.parquet</code>, <code>.txt</code>. Draft only. Nothing is written to a programme until you confirm.
+          Accepts PDF, Excel (<code>.xlsx</code>, <code>.xls</code>), CSV, text (<code>.txt</code>, <code>.md</code>), and pictures (<code>.png</code>, <code>.jpg</code>, <code>.jpeg</code>, <code>.webp</code>, <code>.gif</code>, <code>.heic</code>). Draft only.{' '}
+          {programmeLabel
+            ? 'Confirming attaches the file to this programme.'
+            : 'Nothing is written to a programme until you confirm.'}
         </div>
       </div>
       {error && (

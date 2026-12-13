@@ -3,7 +3,7 @@ import type { GraphSpec, RunManifest } from '../types/contracts';
 
 export type IntakeDoor = 'DROP_IN' | 'EMAIL' | 'FOLDER';
 export type IntakeDraftStatus = 'PENDING_REVIEW' | 'CONFIRMED' | 'DISCARDED';
-export type IntakeFileKind = 'YELT' | 'ELT' | 'PDF' | 'EXCEL' | 'TEXT';
+export type IntakeFileKind = 'YELT' | 'ELT' | 'PDF' | 'EXCEL' | 'TEXT' | 'IMAGE';
 
 export interface IntakeLayerDraft {
   layerCode: string;

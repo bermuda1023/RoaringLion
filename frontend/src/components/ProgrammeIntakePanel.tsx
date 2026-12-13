@@ -54,12 +54,12 @@ export function ProgrammeIntakePanel({
       const updated = await intakeApi.setWatchedFolder(programmeId, folderInput.trim() || null);
       setFolderMsg(
         updated.watchedFolder
-          ? `Watched folder saved: ${updated.watchedFolder}`
-          : 'Watched folder cleared.',
+          ? `Folder watch saved: ${updated.watchedFolder}`
+          : 'Folder watch cleared.',
       );
       invalidateAll();
     } catch (err) {
-      setFolderMsg(err instanceof Error ? err.message : 'Failed to save watched folder.');
+      setFolderMsg(err instanceof Error ? err.message : 'Failed to save the folder watch.');
     } finally {
       setFolderBusy(false);
     }
@@ -84,8 +84,17 @@ export function ProgrammeIntakePanel({
     }
   };
 
+  const programmeFiles = (draftsQ.data ?? []).filter((draft) => draft.status !== 'DISCARDED');
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="programme-files-section">
+      <div>
+        <h2 style={{ margin: '0 0 4px', fontSize: 16 }}>Files</h2>
+        <p style={{ margin: 0, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Upload a file or tell the platform which folder to watch. These files belong to {programmeLabel}.
+        </p>
+      </div>
+
       <SubmissionDropZone
         compact
         programmeId={programmeId}
@@ -98,14 +107,14 @@ export function ProgrammeIntakePanel({
         }}
       />
 
-      <div className="card" style={{ margin: 0 }}>
+      <div className="card" style={{ margin: 0 }} data-testid="folder-watch">
         <div className="card-title">
-          <span>Watched folder</span>
+          <span>Folders to watch</span>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <input
             type="text"
-            aria-label="Watched folder path"
+            aria-label="Folder to watch"
             placeholder="e.g. farmers-2027"
             value={folderInput}
             onChange={(e) => setFolderInput(e.target.value)}
@@ -124,10 +133,50 @@ export function ProgrammeIntakePanel({
           </button>
         </div>
         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 6 }}>
-          Relative folder under the configured submissions root. New PDF, Excel, or YELT/ELT files are queued as drafts for this programme.
+          Relative folder under the configured submissions root. New PDF, Excel, CSV, text, and picture files are queued as drafts for this programme.
         </div>
         {folderMsg && (
           <div style={{ marginTop: 6, fontSize: 'var(--fs-xs)', color: 'var(--accent-soft)' }}>{folderMsg}</div>
+        )}
+      </div>
+
+      <div className="card" style={{ margin: 0 }}>
+        <div className="card-title">
+          <span>Files on this programme</span>
+        </div>
+        {draftsQ.isLoading ? (
+          <p style={{ margin: 0, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>Loading files.</p>
+        ) : programmeFiles.length === 0 ? (
+          <p style={{ margin: 0, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }} data-testid="programme-files-empty">
+            No files are on this programme yet.
+          </p>
+        ) : (
+          <ul data-testid="programme-files" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+            {programmeFiles.map((file) => (
+              <li
+                key={file.draftId}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  alignItems: 'center',
+                  padding: '6px 0',
+                  borderBottom: '1px solid var(--border)',
+                }}
+              >
+                {file.status === 'PENDING_REVIEW' ? (
+                  <button type="button" className="btn btn-ghost" onClick={() => setActiveDraft(file)}>
+                    {file.sourceFilename}
+                  </button>
+                ) : (
+                  <span>{file.sourceFilename}</span>
+                )}
+                <span style={{ color: 'var(--text-muted)', fontSize: 'var(--fs-xs)' }}>
+                  {file.sourceFileType} · {file.status === 'CONFIRMED' ? 'On this programme' : 'Pending review'}
+                </span>
+              </li>
+            ))}
+          </ul>
         )}
       </div>
 
@@ -148,6 +197,8 @@ export function ProgrammeIntakePanel({
       {displayedDraft && (
         <SubmissionReviewCard
           draft={displayedDraft}
+          allowCreateProgramme={false}
+          lockedProgrammeId={programmeId}
           onConfirmed={(res: SubmissionConfirmResponse) => {
             setBanner(
               res.action === 'CREATED_DRAFT_PROGRAMME'

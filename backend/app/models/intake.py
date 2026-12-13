@@ -42,6 +42,7 @@ class IntakeFileKind(str, Enum):
     PDF = "PDF"
     EXCEL = "EXCEL"
     TEXT = "TEXT"
+    IMAGE = "IMAGE"
 
 
 class IntakeLayerDraft(CamelModel):
