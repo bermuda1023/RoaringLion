@@ -20,6 +20,7 @@ import quopri
 import re
 import ssl
 import stat
+import threading
 import uuid
 import zipfile
 from dataclasses import dataclass
@@ -75,10 +76,13 @@ from app.services.intake_parsers import (
     MAX_YELT_TRIALS,
     MIN_YELT_TRIALS,
     TEXT_INTAKE_EXTS,
+    _extract_exposure_with_ai,
     _merge_yearly_exposures,
     extract_claims_and_exposure_from_bytes,
+    extract_claims_and_exposure_from_text,
     extraction_needs_reread,
     parse_submission_bytes,
+    picture_excerpt_is_unread,
     preserve_edited_fields,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
@@ -520,6 +524,311 @@ def find_raw_submission_file(draft_id: str, filename: str) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+_EXPOSURE_HINT = re.compile(
+    r"\b(?:tiv|total\s+insured|policy\s+count|policies|premium|gwp|exposure)\b",
+    re.I,
+)
+
+
+@dataclass
+class _ScanDraft:
+    """Plain copy of one submission row. The session is closed before it is read."""
+
+    draft_id: str
+    filename: str
+    file_type: str
+    source_hash: str
+    ignored: bool
+    extracted_json: str
+
+
+class _ClaimsScanJob:
+    """One programme scan. The HTTP handler returns its snapshot and does not wait."""
+
+    def __init__(self, *, programme_id: str | None, cedent_name: str | None, total: int) -> None:
+        self._lock = threading.Lock()
+        self._state = "RUNNING"
+        self._completed = 0
+        self._total = max(0, total)
+        self._response = IntakeClaimsPullResponse(
+            programme_id=programme_id,
+            cedent_name=cedent_name or None,
+            state="RUNNING",
+            completed=0,
+            total=self._total,
+        )
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._state == "RUNNING"
+
+    @property
+    def total(self) -> int:
+        with self._lock:
+            return self._total
+
+    def advance(self) -> None:
+        with self._lock:
+            if self._total:
+                self._completed = min(self._total, self._completed + 1)
+            self._response = self._response.model_copy(
+                update={"completed": self._completed, "state": self._state, "total": self._total}
+            )
+
+    def finish(self, response: IntakeClaimsPullResponse) -> None:
+        with self._lock:
+            self._state = "DONE"
+            self._completed = self._total
+            self._response = response.model_copy(
+                update={"state": "DONE", "completed": self._total, "total": self._total}
+            )
+
+    def fail(self, message: str) -> None:
+        with self._lock:
+            self._state = "DONE"
+            self._completed = self._total
+            self._response = self._response.model_copy(
+                update={
+                    "state": "DONE",
+                    "completed": self._total,
+                    "total": self._total,
+                    "provider_error": message,
+                    "errors": [message],
+                }
+            )
+
+    def snapshot(self) -> IntakeClaimsPullResponse:
+        with self._lock:
+            return self._response.model_copy(
+                update={"state": self._state, "completed": self._completed, "total": self._total}
+            )
+
+
+_claims_jobs: dict[str, _ClaimsScanJob] = {}
+_claims_jobs_guard = threading.Lock()
+
+
+def reset_claims_scan_jobs() -> None:
+    """Drop in-memory scan progress. Tests use this."""
+    with _claims_jobs_guard:
+        _claims_jobs.clear()
+
+
+def _claims_scan_key(
+    programme_id: str | None,
+    cedent_name: str | None,
+    draft_ids: list[str] | None = None,
+) -> str:
+    if programme_id:
+        return f"programme:{programme_id}"
+    cedent = (cedent_name or "").strip().lower()
+    if cedent:
+        return f"cedent:{cedent}"
+    if draft_ids:
+        return "drafts:" + ",".join(sorted(draft_ids))
+    return "unscoped"
+
+
+def _ignored_scan_doc(draft: _ScanDraft) -> DocumentClaimExtractStatus:
+    return DocumentClaimExtractStatus(
+        draft_id=draft.draft_id,
+        filename=draft.filename,
+        file_type=draft.file_type,
+        status="NO_CLAIMS_FOUND",
+        claims_count=0,
+        exposure_rows_count=0,
+        warnings=["Ignored for notes; not scanned."],
+    )
+
+
+def _select_scan_drafts(
+    drafts: list[_ScanDraft],
+) -> tuple[list[_ScanDraft], list[DocumentClaimExtractStatus]]:
+    """Keep the newest copy of each file. Ignored files and YELT/ELT sims are not parsed."""
+    work: list[_ScanDraft] = []
+    ignored_docs: list[DocumentClaimExtractStatus] = []
+    seen_hash: set[str] = set()
+    for draft in drafts:
+        if draft.file_type in (IntakeFileKind.YELT.value, IntakeFileKind.ELT.value):
+            continue
+        digest = (draft.source_hash or "").strip()
+        if digest:
+            if digest in seen_hash:
+                continue
+            seen_hash.add(digest)
+        if draft.ignored:
+            ignored_docs.append(_ignored_scan_doc(draft))
+            continue
+        work.append(draft)
+    return work, ignored_docs
+
+
+def _claims_from_history(
+    draft: _ScanDraft,
+    extracted: IntakeExtractedData,
+    currency: str,
+) -> list[ExtractedClaimRow]:
+    return [
+        ExtractedClaimRow(
+            occurrence_date=lh.occurrence_date,
+            year=lh.year,
+            amount_m=lh.ground_up_loss_m,
+            currency=lh.currency or currency,
+            peril_cause=lh.region_peril_key,
+            region_peril_key=lh.region_peril_key,
+            description=lh.event_name,
+            source_draft_id=draft.draft_id,
+            source_filename=draft.filename,
+            confidence=0.80,
+        )
+        for lh in extracted.loss_history
+        if lh.ground_up_loss_m > 0
+    ]
+
+
+def _stamp_claims(draft: _ScanDraft, claims: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
+    return [
+        row.model_copy(update={"source_draft_id": draft.draft_id, "source_filename": draft.filename})
+        for row in claims
+    ]
+
+
+def _scan_doc(
+    draft: _ScanDraft,
+    *,
+    claims: list[ExtractedClaimRow],
+    exposures: list[YearlyExposureFactor],
+    warnings: list[str] | None = None,
+    error: str | None = None,
+) -> DocumentClaimExtractStatus:
+    if error:
+        status = "FAILED"
+    elif claims or exposures:
+        status = "EXTRACTED"
+    else:
+        status = "NO_CLAIMS_FOUND"
+    return DocumentClaimExtractStatus(
+        draft_id=draft.draft_id,
+        filename=draft.filename,
+        file_type=draft.file_type,
+        status=status,  # type: ignore[arg-type]
+        claims_count=0 if error else len(claims),
+        exposure_rows_count=0 if error else len(exposures),
+        error=error,
+        warnings=list(warnings or []),
+    )
+
+
+def _exposure_snippet(text: str, exposures: list[YearlyExposureFactor]) -> str:
+    if exposures or not text or not _EXPOSURE_HINT.search(text):
+        return ""
+    return text[:8000]
+
+
+def _read_local_submission(
+    draft: _ScanDraft,
+    currency: str,
+) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str | None, list[str], bool]:
+    """Parse a stored spreadsheet or text file. PDFs use the text layer only, never picture vision."""
+    path = find_raw_submission_file(draft.draft_id, draft.filename)
+    if path is None:
+        return [], [], None, [], False
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return [], [], f"Could not read stored submission file '{draft.filename}': {exc}", [], True
+    try:
+        claims, exposures, err, warnings = extract_claims_and_exposure_from_bytes(
+            raw,
+            filename=draft.filename,
+            default_currency=currency,
+            allow_exposure_ai=False,
+        )
+    finally:
+        del raw
+    return claims, exposures, err, warnings, True
+
+
+def _extract_stored_draft(
+    draft: _ScanDraft,
+    *,
+    default_currency: str,
+) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], DocumentClaimExtractStatus, str]:
+    """Claims from the reading saved at ingest. A PDF is not sent back through vision."""
+    filename = draft.filename
+    try:
+        payload = json.loads(draft.extracted_json or "{}")
+        if not isinstance(payload, dict):
+            payload = {}
+        extracted = IntakeExtractedData(**payload)
+    except Exception:
+        logger.warning("Stored reading for draft %s could not be used", draft.draft_id)
+        return (
+            [],
+            [],
+            _scan_doc(draft, claims=[], exposures=[], error=f"Stored reading for '{filename}' could not be used."),
+            "",
+        )
+
+    currency = extracted.currency or default_currency
+    ext = Path(filename).suffix.lower()
+    stored_text = (extracted.raw_excerpt or "").strip()
+    if picture_excerpt_is_unread(stored_text):
+        stored_text = ""
+    history_claims = _claims_from_history(draft, extracted, currency)
+    history_exp = list(extracted.exposure_history)
+    claims: list[ExtractedClaimRow] = []
+    exposures: list[YearlyExposureFactor] = []
+    warnings: list[str] = []
+    error: str | None = None
+    found_file = False
+
+    def _fill_gaps() -> None:
+        nonlocal claims, exposures, error
+        if not claims and history_claims:
+            claims = history_claims
+            error = None
+        if not exposures and history_exp:
+            exposures = list(history_exp)
+            error = None
+
+    if ext == ".pdf" and stored_text:
+        claims, exposures, error, warnings = extract_claims_and_exposure_from_text(
+            stored_text,
+            filename=filename,
+            default_currency=currency,
+            allow_exposure_ai=False,
+        )
+        if error is None:
+            _fill_gaps()
+            if claims or exposures:
+                stamped = _stamp_claims(draft, claims)
+                merged = _merge_yearly_exposures(exposures)
+                return (
+                    stamped,
+                    merged,
+                    _scan_doc(draft, claims=stamped, exposures=merged, warnings=warnings),
+                    _exposure_snippet(stored_text, merged),
+                )
+
+    file_claims, file_exp, file_err, file_warnings, found_file = _read_local_submission(draft, currency)
+    if file_err and not history_claims and not history_exp:
+        return [], [], _scan_doc(draft, claims=[], exposures=[], error=file_err, warnings=file_warnings), ""
+    if file_err is None and found_file:
+        claims, exposures, warnings = file_claims, file_exp, list(file_warnings)
+    _fill_gaps()
+    if not claims and not exposures and not found_file:
+        warnings = [f"No raw document file or extracted loss history found for '{filename}'."]
+    stamped = _stamp_claims(draft, claims)
+    merged = _merge_yearly_exposures(exposures)
+    return (
+        stamped,
+        merged,
+        _scan_doc(draft, claims=stamped, exposures=merged, warnings=warnings),
+        _exposure_snippet(stored_text, merged),
+    )
 
 
 class SubmissionIntakeService:
@@ -2467,23 +2776,97 @@ class SubmissionIntakeService:
     def _find_raw_submission_file(self, draft_id: str, filename: str) -> Path | None:
         return find_raw_submission_file(draft_id, filename)
 
-    def pull_claims_for_client(
+    def claims_pull_status(
+        self,
+        *,
+        programme_id: str | None = None,
+        cedent_name: str | None = None,
+    ) -> IntakeClaimsPullResponse:
+        """Latest scan for this programme or cedent. Idle when a click has not started one."""
+        key = _claims_scan_key(programme_id, cedent_name)
+        with _claims_jobs_guard:
+            job = _claims_jobs.get(key)
+        if job is None:
+            return IntakeClaimsPullResponse(
+                programme_id=programme_id,
+                cedent_name=(cedent_name or "").strip() or None,
+                state="IDLE",
+            )
+        return job.snapshot()
+
+    def start_claims_pull(
         self,
         *,
         programme_id: str | None = None,
         cedent_name: str | None = None,
         draft_ids: list[str] | None = None,
     ) -> IntakeClaimsPullResponse:
-        """Pull and extract claim rows from submission documents already ingested for a client/programme.
+        """Start a claims scan and return while it is still running.
 
-        Reads stored submission documents (Excel, PDF, CSV, TXT) behind the intake pipeline
-        and extracts claim rows without requiring a fixed template. Never invents claim rows
-        or mutates live claims/contracts.
+        The scan reuses text stored at ingest, skips ignored and duplicate files,
+        and does not hold a database session or the ingest slot across the optional
+        exposure call. A second click while the first is running returns that progress.
         """
+        key = _claims_scan_key(programme_id, cedent_name, draft_ids)
+        with _claims_jobs_guard:
+            current = _claims_jobs.get(key)
+            if current is not None and current.is_running():
+                return current.snapshot()
+
+        loaded = self._load_scan_drafts(
+            programme_id=programme_id,
+            cedent_name=cedent_name,
+            draft_ids=draft_ids,
+        )
+        if isinstance(loaded, IntakeClaimsPullResponse):
+            return loaded
+        drafts, resolved_cedent, default_currency = loaded
+        work, ignored_docs = _select_scan_drafts(drafts)
+        job = _ClaimsScanJob(
+            programme_id=programme_id,
+            cedent_name=resolved_cedent or None,
+            total=len(work),
+        )
+        if not work:
+            job.finish(
+                IntakeClaimsPullResponse(
+                    programme_id=programme_id,
+                    cedent_name=resolved_cedent or None,
+                    documents_scanned=len(ignored_docs),
+                    documents=ignored_docs,
+                    state="DONE",
+                    completed=0,
+                    total=0,
+                )
+            )
+            with _claims_jobs_guard:
+                _claims_jobs[key] = job
+            return job.snapshot()
+
+        with _claims_jobs_guard:
+            current = _claims_jobs.get(key)
+            if current is not None and current.is_running():
+                return current.snapshot()
+            _claims_jobs[key] = job
+        threading.Thread(
+            target=self._run_claims_scan,
+            args=(job, work, ignored_docs, programme_id, resolved_cedent, default_currency),
+            daemon=True,
+            name="claims-scan",
+        ).start()
+        return job.snapshot()
+
+    def _load_scan_drafts(
+        self,
+        *,
+        programme_id: str | None,
+        cedent_name: str | None,
+        draft_ids: list[str] | None,
+    ) -> IntakeClaimsPullResponse | tuple[list[_ScanDraft], str, str]:
+        """Copy the draft rows and close the session before any parsing."""
         contract = self.contract_store.get_contract(programme_id) if programme_id else None
         resolved_cedent = (cedent_name or (contract.cedent_name if contract else "") or "").strip()
         default_currency = contract.currency if contract else "USD"
-
         if not programme_id and not resolved_cedent and not draft_ids:
             return IntakeClaimsPullResponse(
                 programme_id=None,
@@ -2492,6 +2875,7 @@ class SubmissionIntakeService:
                 claims=[],
                 documents=[],
                 errors=["Provide programmeId, cedentName, or draftIds to pull claims from submission documents."],
+                state="DONE",
             )
 
         with get_session() as db:
@@ -2518,7 +2902,6 @@ class SubmissionIntakeService:
                     ),
                 )
             else:
-                # Cedent-only lookup: narrow in SQL via exact-cedent contracts or JSON cedent match
                 cedent_norm = resolved_cedent.lower()
                 exact_prog_ids = [
                     c.programme_id
@@ -2538,146 +2921,108 @@ class SubmissionIntakeService:
                     cedent_filters.append(SubmissionDraftRecord.confirmed_programme_id.in_(exact_prog_ids))
                 q = q.filter(or_(*cedent_filters))
 
-            recs = q.order_by(SubmissionDraftRecord.created_at.desc()).all()
+            copied: list[_ScanDraft] = []
+            for rec in q.order_by(SubmissionDraftRecord.created_at.desc()).all():
+                if not draft_ids and not programme_id:
+                    try:
+                        payload = json.loads(rec.extracted_json or "{}")
+                    except json.JSONDecodeError:
+                        payload = {}
+                    ext_ced = ""
+                    if isinstance(payload, dict):
+                        ext_ced = str(payload.get("cedent_name") or payload.get("cedentName") or "").strip().lower()
+                    if ext_ced != resolved_cedent.lower():
+                        continue
+                copied.append(
+                    _ScanDraft(
+                        draft_id=rec.draft_id,
+                        filename=rec.source_filename,
+                        file_type=rec.source_file_type,
+                        source_hash=rec.source_hash or "",
+                        ignored=bool(rec.ignored_for_notes),
+                        extracted_json=rec.extracted_json or "{}",
+                    )
+                )
+        return copied, resolved_cedent, default_currency
 
-        cedent_norm = resolved_cedent.lower()
-        matched_recs: list[tuple[SubmissionDraftRecord, IntakeExtractedData]] = []
-        for rec in recs:
-            extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
-            if draft_ids or programme_id:
-                matched_recs.append((rec, extracted))
-                continue
-            ext_ced = (extracted.cedent_name or "").strip().lower()
-            if ext_ced == cedent_norm:
-                matched_recs.append((rec, extracted))
+    def _run_claims_scan(
+        self,
+        job: _ClaimsScanJob,
+        work: list[_ScanDraft],
+        ignored_docs: list[DocumentClaimExtractStatus],
+        programme_id: str | None,
+        cedent: str,
+        currency: str,
+    ) -> None:
+        """Parse stored readings off the request. The session is already closed."""
+        from app.services.llm_router import consume_provider_error
 
-        all_claims: list[ExtractedClaimRow] = []
-        all_exposures: list[YearlyExposureFactor] = []
-        doc_statuses: list[DocumentClaimExtractStatus] = []
-        errors: list[str] = []
-
-        for rec, extracted in matched_recs:
-            # Skip pure stochastic YELT/ELT sim files unless explicitly targeted by draft_ids
-            if rec.source_file_type in (IntakeFileKind.YELT.value, IntakeFileKind.ELT.value):
-                continue
-
-            raw_path = self._find_raw_submission_file(rec.draft_id, rec.source_filename)
-            if raw_path is not None:
+        try:
+            all_claims: list[ExtractedClaimRow] = []
+            all_exposures: list[YearlyExposureFactor] = []
+            documents: list[DocumentClaimExtractStatus] = list(ignored_docs)
+            errors: list[str] = []
+            snippets: list[str] = []
+            for draft in work:
                 try:
-                    raw_bytes = raw_path.read_bytes()
-                except OSError as exc:
-                    err_msg = f"Could not read stored submission file '{rec.source_filename}': {exc}"
-                    doc_statuses.append(
-                        DocumentClaimExtractStatus(
-                            draft_id=rec.draft_id,
-                            filename=rec.source_filename,
-                            file_type=rec.source_file_type,
-                            status="FAILED",
-                            claims_count=0,
-                            exposure_rows_count=0,
-                            error=err_msg,
-                        )
+                    claims, exposures, status, snippet = _extract_stored_draft(
+                        draft,
+                        default_currency=currency,
                     )
-                    errors.append(err_msg)
-                    continue
+                    all_claims.extend(claims)
+                    all_exposures.extend(exposures)
+                    documents.append(status)
+                    if status.error:
+                        errors.append(status.error)
+                    if snippet:
+                        snippets.append(snippet)
+                except Exception:
+                    logger.warning("Claims scan failed for draft %s", draft.draft_id)
+                    message = f"Could not read '{draft.filename}'."
+                    documents.append(_scan_doc(draft, claims=[], exposures=[], error=message))
+                    errors.append(message)
+                finally:
+                    job.advance()
 
-                rows, exp_rows, err_msg, warnings = extract_claims_and_exposure_from_bytes(
-                    raw_bytes,
-                    filename=rec.source_filename,
-                    default_currency=extracted.currency or default_currency,
+            merged = _merge_yearly_exposures(all_exposures)
+            provider_error = ""
+            if not merged and snippets:
+                try:
+                    ai_rows = _extract_exposure_with_ai(
+                        "\n".join(snippets)[:8000],
+                        filename="submissions",
+                        default_currency=currency,
+                    )
+                except Exception:
+                    ai_rows = []
+                reason = consume_provider_error()
+                if ai_rows:
+                    merged = _merge_yearly_exposures([*merged, *ai_rows])
+                elif reason:
+                    provider_error = reason
+            enriched = self._attach_pcs_matches(all_claims, use_ai=False)
+            gc.collect()
+            job.finish(
+                IntakeClaimsPullResponse(
+                    programme_id=programme_id,
+                    cedent_name=cedent or None,
+                    documents_scanned=len(documents),
+                    claims=enriched,
+                    exposure_history=merged,
+                    documents=documents,
+                    errors=errors,
+                    state="DONE",
+                    completed=job.total,
+                    total=job.total,
+                    provider_error=provider_error,
                 )
-                if err_msg:
-                    doc_statuses.append(
-                        DocumentClaimExtractStatus(
-                            draft_id=rec.draft_id,
-                            filename=rec.source_filename,
-                            file_type=rec.source_file_type,
-                            status="FAILED",
-                            claims_count=0,
-                            exposure_rows_count=0,
-                            error=err_msg,
-                            warnings=warnings,
-                        )
-                    )
-                    errors.append(err_msg)
-                    continue
-
-                stamped = [
-                    r.model_copy(update={"source_draft_id": rec.draft_id, "source_filename": rec.source_filename})
-                    for r in rows
-                ]
-                all_claims.extend(stamped)
-                all_exposures.extend(exp_rows)
-                doc_statuses.append(
-                    DocumentClaimExtractStatus(
-                        draft_id=rec.draft_id,
-                        filename=rec.source_filename,
-                        file_type=rec.source_file_type,
-                        status="EXTRACTED" if (stamped or exp_rows) else "NO_CLAIMS_FOUND",
-                        claims_count=len(stamped),
-                        exposure_rows_count=len(exp_rows),
-                        warnings=warnings,
-                    )
-                )
-            elif extracted.loss_history or extracted.exposure_history:
-                stamped = [
-                    ExtractedClaimRow(
-                        occurrence_date=lh.occurrence_date,
-                        year=lh.year,
-                        amount_m=lh.ground_up_loss_m,
-                        currency=lh.currency or default_currency,
-                        peril_cause=lh.region_peril_key,
-                        region_peril_key=lh.region_peril_key,
-                        description=lh.event_name,
-                        source_draft_id=rec.draft_id,
-                        source_filename=rec.source_filename,
-                        confidence=0.80,
-                    )
-                    for lh in extracted.loss_history
-                    if lh.ground_up_loss_m > 0
-                ]
-                all_claims.extend(stamped)
-                all_exposures.extend(extracted.exposure_history)
-                doc_statuses.append(
-                    DocumentClaimExtractStatus(
-                        draft_id=rec.draft_id,
-                        filename=rec.source_filename,
-                        file_type=rec.source_file_type,
-                        status="EXTRACTED" if (stamped or extracted.exposure_history) else "NO_CLAIMS_FOUND",
-                        claims_count=len(stamped),
-                        exposure_rows_count=len(extracted.exposure_history),
-                    )
-                )
-            else:
-                doc_statuses.append(
-                    DocumentClaimExtractStatus(
-                        draft_id=rec.draft_id,
-                        filename=rec.source_filename,
-                        file_type=rec.source_file_type,
-                        status="NO_CLAIMS_FOUND",
-                        claims_count=0,
-                        exposure_rows_count=0,
-                        warnings=[
-                            f"No raw document file or extracted loss history found for '{rec.source_filename}'."
-                        ],
-                    )
-                )
-
-        enriched_claims = self._attach_pcs_matches(all_claims)
-        merged_exposures = _merge_yearly_exposures(all_exposures)
-        gc.collect()
-        return IntakeClaimsPullResponse(
-            programme_id=programme_id,
-            cedent_name=resolved_cedent or None,
-            documents_scanned=len(doc_statuses),
-            claims=enriched_claims,
-            exposure_history=merged_exposures,
-            documents=doc_statuses,
-            errors=errors,
-        )
+            )
+        except Exception:
+            logger.warning("Claims scan stopped")
+            job.fail("The submission scan stopped.")
 
     @staticmethod
-    def _attach_pcs_matches(claims: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
+    def _attach_pcs_matches(claims: list[ExtractedClaimRow], *, use_ai: bool = False) -> list[ExtractedClaimRow]:
         if not claims:
             return []
         match_inputs: list[PcsMatchInputRow] = []
@@ -2707,7 +3052,7 @@ class SubmissionIntakeService:
         matched_by_idx: dict[int, PcsEventMatch | None] = {}
         if match_inputs:
             try:
-                res = match_pcs_events(match_inputs, use_ai=True)
+                res = match_pcs_events(match_inputs, use_ai=use_ai)
                 for local_i, orig_idx in enumerate(valid_indices):
                     if local_i < len(res.matches):
                         matched_by_idx[orig_idx] = res.matches[local_i]
@@ -2745,7 +3090,7 @@ class SubmissionIntakeService:
             filename=filename,
             default_currency=default_currency,
         )
-        enriched_rows = self._attach_pcs_matches(rows)
+        enriched_rows = self._attach_pcs_matches(rows, use_ai=False)
         gc.collect()
 
         if err_msg:

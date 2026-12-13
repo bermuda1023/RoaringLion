@@ -258,9 +258,34 @@ function formatIndustryLoss(lossM: number | null | undefined): string {
   return `$${lossM.toFixed(0)}M`;
 }
 
+const SCAN_POLL_MS = 400;
+const SCAN_POLL_LIMIT = 150;
+
+function describeScan(res: IntakeClaimsPullResponse): string | null {
+  if ((res.documentsScanned ?? 0) === 0) return null;
+  const claims = res.claims?.length ?? 0;
+  const exposure = res.exposureHistory?.length ?? 0;
+  if (claims === 0 && exposure === 0) return 'No claims or exposure tables found.';
+  const bits: string[] = [];
+  if (claims > 0) bits.push(`${claims} claim${claims === 1 ? '' : 's'}`);
+  if (exposure > 0) bits.push(`${exposure} exposure year${exposure === 1 ? '' : 's'}`);
+  return `Extracted ${bits.join(' and ')}.`;
+}
+
+function readableScanError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Scanning submissions failed.');
+  const cleaned = raw
+    .replace(/bearer\s+\S+/gi, 'bearer [redacted]')
+    .replace(/\b(?:sk-|xai-|AIza)[A-Za-z0-9_-]{6,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.slice(0, 240) || 'Scanning submissions failed.';
+}
+
 export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme }) {
   const qc = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const scanRun = useRef(0);
 
   const [trend, setTrend] = useState(0.035);
   const [credWeight, setCredWeight] = useState(0.3);
@@ -288,6 +313,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [claimRp, setClaimRp] = useState('');
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
+  const [scanning, setScanning] = useState<{ completed: number; total: number } | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [burnSubTab, setBurnSubTab] = useState<'burn' | 'pareto' | 'claims'>('burn');
   const [extractSort, setExtractSort] = useState<TableSort | null>(null);
@@ -457,13 +485,43 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     }
   };
 
-  const pullClaimsMut = useMutation({
-    mutationFn: () =>
-      intakeApi.pullClaims({
-        programmeId: programme.programmeId,
-      }),
-    onSuccess: applyPullResponse,
-  });
+  const onPullClaims = () => {
+    const run = ++scanRun.current;
+    setScanError(null);
+    setScanNotice(null);
+    setScanning({ completed: 0, total: 0 });
+    void (async () => {
+      try {
+        let status = await intakeApi.pullClaims({ programmeId: programme.programmeId });
+        if (scanRun.current !== run) return;
+        setScanning({ completed: status.completed ?? 0, total: status.total ?? 0 });
+        let polls = 0;
+        while (status.state === 'RUNNING') {
+          if (polls >= SCAN_POLL_LIMIT) {
+            throw new Error('Scanning submissions timed out before a result came back.');
+          }
+          polls += 1;
+          await new Promise((resolve) => setTimeout(resolve, SCAN_POLL_MS));
+          if (scanRun.current !== run) return;
+          status = await intakeApi.claimsPullStatus(programme.programmeId);
+          if (scanRun.current !== run) return;
+          setScanning({ completed: status.completed ?? 0, total: status.total ?? 0 });
+          if (status.state === 'IDLE') {
+            throw new Error('The submission scan did not finish. Try again.');
+          }
+        }
+        if (scanRun.current !== run) return;
+        setScanning(null);
+        applyPullResponse(status);
+        setScanNotice(describeScan(status));
+        if (status.providerError) setScanError(status.providerError);
+      } catch (err) {
+        if (scanRun.current !== run) return;
+        setScanning(null);
+        setScanError(readableScanError(err));
+      }
+    })();
+  };
 
   const uploadClaimsMut = useMutation({
     mutationFn: (file: File) => intakeApi.extractClaimsFile(file, programme.programmeId),
@@ -578,6 +636,10 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   useEffect(() => {
     const seeded = splitRegionPeril(programme.regionPerils[0] ?? 'US-FL-WS');
+    scanRun.current += 1;
+    setScanning(null);
+    setScanError(null);
+    setScanNotice(null);
     setPullResult(null);
     setUseExtractedHistory(false);
     setImportNotice(null);
@@ -683,7 +745,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     addClaimMut.error ??
     evalClaimsMut.error ??
     claimsQ.error ??
-    pullClaimsMut.error ??
     uploadClaimsMut.error ??
     remapPcsMut.error ??
     importExtractedMut.error;
@@ -939,7 +1000,17 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       {activeError && (
         <div className="error-banner">{String((activeError as Error).message)}</div>
       )}
+      {scanError && (
+        <div className="error-banner" data-testid="claims-scan-error" role="alert">
+          {scanError}
+        </div>
+      )}
       {importNotice && <div className="success-banner">{importNotice}</div>}
+      {scanNotice && (
+        <div className="success-banner" data-testid="claims-scan-notice">
+          {scanNotice}
+        </div>
+      )}
 
       {burnSubTab === 'burn' && (
         <>
@@ -967,13 +1038,18 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             <button
               type="button"
               className="btn btn-ghost"
-              onClick={() => pullClaimsMut.mutate()}
-              disabled={pullClaimsMut.isPending}
+              data-testid="pull-claims"
+              aria-busy={scanning !== null}
+              onClick={onPullClaims}
+              disabled={scanning !== null || uploadClaimsMut.isPending}
             >
-              {pullClaimsMut.isPending ? 'Scanning Submissions…' : 'Pull Claims from Submissions'}
+              {scanning
+                ? `Scanning Submissions…${scanning.total > 0 ? ` ${scanning.completed}/${scanning.total}` : ''}`
+                : 'Pull Claims from Submissions'}
             </button>
             <input
               ref={fileInputRef}
+              data-testid="upload-loss-run-input"
               type="file"
               accept=".xlsx,.xlsm,.pdf,.csv,.txt"
               style={{ display: 'none' }}
@@ -985,8 +1061,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             <button
               type="button"
               className="btn"
+              data-testid="upload-loss-run"
               onClick={() => fileInputRef.current?.click()}
-              disabled={uploadClaimsMut.isPending}
+              disabled={uploadClaimsMut.isPending || scanning !== null}
             >
               {uploadClaimsMut.isPending ? 'Extracting…' : 'Upload Loss Run (Excel / PDF)'}
             </button>

@@ -267,11 +267,20 @@ def create_intake_router(
 
     @router.post("/claims/pull", response_model=IntakeClaimsPullResponse)
     def pull_client_claims(req: IntakeClaimsPullRequest) -> IntakeClaimsPullResponse:
-        return svc.pull_claims_for_client(
+        """Start a scan and return while it is still running."""
+        return svc.start_claims_pull(
             programme_id=req.programme_id,
             cedent_name=req.cedent_name,
             draft_ids=req.draft_ids,
         )
+
+    @router.get("/claims/pull", response_model=IntakeClaimsPullResponse)
+    def get_claims_pull(
+        programme_id: str | None = Query(default=None, alias="programmeId"),
+        cedent_name: str | None = Query(default=None, alias="cedentName"),
+    ) -> IntakeClaimsPullResponse:
+        """Progress for a scan started for this programme or cedent. Idle when none has run."""
+        return svc.claims_pull_status(programme_id=programme_id, cedent_name=cedent_name)
 
     @router.post("/claims/extract", response_model=IntakeClaimsPullResponse)
     async def extract_claims_upload(
@@ -281,8 +290,9 @@ def create_intake_router(
         raw = await _read_upload(file)
         if not raw:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        # Local parse only. Do not wait on the ingest slot, and do not hold this
+        # request open for a provider read of the PDF.
         return await asyncio.to_thread(
-            run_exclusive,
             svc.extract_claims_from_upload,
             raw_bytes=raw,
             filename=file.filename or "claims.bin",

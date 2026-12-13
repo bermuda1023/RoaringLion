@@ -401,6 +401,7 @@ def complete_json_agnostic(
     user_payload: dict[str, Any],
     timeout_s: float = 22.0,
     images: list[tuple[str, bytes]] | None = None,
+    read_timeout_s: float | None = None,
 ) -> tuple[dict[str, Any] | None, str, str]:
     """Call whichever LLM provider is configured and parse structured JSON output.
 
@@ -420,6 +421,11 @@ def complete_json_agnostic(
     # limited: a slow model is allowed to finish. Connect, write, and pool still time out.
     del timeout_s
     secret = api_key if api_key and api_key != "local" else ""
+    # Notes keep an unlimited read so a slow model can finish. A claims scan passes
+    # read_timeout_s so one exposure call cannot hold a worker open for minutes.
+    request_timeout = AI_HTTP_TIMEOUT
+    if read_timeout_s is not None and read_timeout_s > 0:
+        request_timeout = httpx.Timeout(connect=10.0, read=float(read_timeout_s), write=30.0, pool=10.0)
 
     def _fail_http(resp: Any) -> None:
         reason = _http_failure_reason(resp, secret=secret)
@@ -450,7 +456,7 @@ def complete_json_agnostic(
                 body["temperature"] = 0.2
             if prov == "OPENAI":
                 body["response_format"] = {"type": "json_object"}
-            resp = httpx.post(url, headers=headers, json=body, timeout=AI_HTTP_TIMEOUT)
+            resp = httpx.post(url, headers=headers, json=body, timeout=request_timeout)
             if resp.status_code == 200:
                 message = (resp.json().get("choices") or [{}])[0].get("message") or {}
                 return _provider_reply(message, keep_prose=prov == "GROK"), prov, model
@@ -492,7 +498,7 @@ def complete_json_agnostic(
                         }
                     ],
                 },
-                timeout=AI_HTTP_TIMEOUT,
+                timeout=request_timeout,
             )
             if resp.status_code == 200:
                 txt = resp.json()["content"][0]["text"]
@@ -525,7 +531,7 @@ def complete_json_agnostic(
                     ],
                     "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
                 },
-                timeout=AI_HTTP_TIMEOUT,
+                timeout=request_timeout,
             )
             if resp.status_code == 200:
                 candidates = resp.json().get("candidates") or []

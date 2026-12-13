@@ -1478,6 +1478,28 @@ def pdf_text_from_bytes(raw_bytes: bytes) -> str:
     return "\n".join(parts)[:MAX_TEXT_CHARS]
 
 
+def pdf_text_layer_from_bytes(raw_bytes: bytes) -> str:
+    """Text already stored in the PDF. Does not open pictures or call a provider."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    chunks: list[str] = []
+    total_chars = 0
+    limit = min(len(reader.pages), MAX_PDF_PAGES)
+    for index in range(limit):
+        page = reader.pages[index]
+        try:
+            piece = page.extract_text() or ""
+        finally:
+            del page
+        if not piece or total_chars >= MAX_TEXT_CHARS:
+            continue
+        room = MAX_TEXT_CHARS - total_chars
+        chunks.append(piece[:room])
+        total_chars += min(len(piece), room)
+    return "\n".join(chunks).strip()[:MAX_TEXT_CHARS]
+
+
 def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
     full_text, pictures, notes = _pdf_parts(raw_bytes)
     extracted, confidence = _extract_from_text_blob(full_text, filename=filename, hint_subject=hint_subject)
@@ -2749,6 +2771,8 @@ def _extract_exposure_from_text_lines(
 EXPOSURE_AI_RATE_LIMIT_MAX_CALLS = int(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_LIMIT", "10"))
 EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC = float(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_WINDOW_SEC", "60"))
 EXPOSURE_AI_MAX_SNIPPET_CHARS = 8_000
+# One exposure call must finish. Notes keep an unlimited read; this path does not.
+EXPOSURE_AI_READ_TIMEOUT_S = 20.0
 
 _exposure_ai_rate_lock = threading.Lock()
 _exposure_ai_call_timestamps: deque[float] = deque()
@@ -2781,13 +2805,86 @@ def _consume_exposure_ai_rate_limit_slot(
         return True
 
 
+def _positive_metric(raw: Any) -> float | None:
+    """A positive exposure figure. Grok often returns the number as a string."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        return value if value > 0 and value == value else None
+    if isinstance(raw, str):
+        cleaned = raw.replace(",", "").strip()
+        if not cleaned:
+            return None
+        try:
+            value = float(cleaned)
+        except ValueError:
+            return None
+        return value if value > 0 else None
+    return None
+
+
+def _exposure_items_from_ai_payload(parsed: Any, *, depth: int = 0) -> list[Any]:
+    """Rows from a provider payload, including a Grok prose reply that wraps JSON."""
+    from app.services.llm_router import _extract_json_dict
+
+    if depth > 3:
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    if not isinstance(parsed, dict):
+        return []
+    for key in ("exposureHistory", "exposure_history", "yearlyExposure", "yearly_exposure"):
+        value = parsed.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            return [value]
+    answer = parsed.get("answer")
+    if isinstance(answer, (dict, list)):
+        return _exposure_items_from_ai_payload(answer, depth=depth + 1)
+    if isinstance(answer, str) and answer.strip():
+        nested = _extract_json_dict(answer)
+        if isinstance(nested, dict) and nested is not parsed:
+            rows = _exposure_items_from_ai_payload(nested, depth=depth + 1)
+            if rows:
+                return rows
+        return _exposure_items_from_embedded_json(answer, depth=depth + 1)
+    return []
+
+
+def _exposure_items_from_embedded_json(text: str, *, depth: int) -> list[Any]:
+    """A Grok reply may mention a brace before the JSON object. Take the first object that has rows."""
+    decoder = json.JSONDecoder()
+    index = 0
+    while index < len(text):
+        start = text.find("{", index)
+        if start < 0:
+            return []
+        try:
+            value, end = decoder.raw_decode(text[start:])
+        except json.JSONDecodeError:
+            index = start + 1
+            continue
+        index = start + max(end, 1)
+        if isinstance(value, dict):
+            rows = _exposure_items_from_ai_payload(value, depth=depth + 1)
+            if rows:
+                return rows
+    return []
+
+
 def _extract_exposure_with_ai(
     text: str,
     *,
     filename: str,
     default_currency: str = "USD",
 ) -> list[YearlyExposureFactor]:
-    """Optional yearly exposure extractor through the platform AI settings."""
+    """Optional yearly exposure extractor through the platform AI settings.
+
+    A missing key, a prose reply, or a provider failure returns no rows. The
+    caller keeps the deterministic parse.
+    """
     from app.services.llm_router import complete_json_agnostic, resolve_active_provider
 
     provider, _model, key, _url = resolve_active_provider()
@@ -2811,10 +2908,11 @@ def _extract_exposure_with_ai(
         parsed, used, _used_model = complete_json_agnostic(
             system_prompt=system_prompt,
             user_payload={"text": snippet},
+            read_timeout_s=EXPOSURE_AI_READ_TIMEOUT_S,
         )
-        if used == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
+        if used == "DATA_SYNTHESIS" or parsed is None:
             return []
-        parsed_rows = parsed.get("exposureHistory", [])
+        parsed_rows = _exposure_items_from_ai_payload(parsed)
         out: list[YearlyExposureFactor] = []
         for item in parsed_rows:
             if not isinstance(item, dict):
@@ -2825,8 +2923,8 @@ def _extract_exposure_with_ai(
             pc = _parse_policy_count(item.get("policyCount") if "policyCount" in item else item.get("policy_count"))
             pm_raw = item.get("premiumM") if "premiumM" in item else item.get("premium_m")
             tm_raw = item.get("tivM") if "tivM" in item else item.get("tiv_m")
-            pm = float(pm_raw) if isinstance(pm_raw, (int, float)) and pm_raw > 0 else None
-            tm = float(tm_raw) if isinstance(tm_raw, (int, float)) and tm_raw > 0 else None
+            pm = _positive_metric(pm_raw)
+            tm = _positive_metric(tm_raw)
             if pc is not None or pm is not None or tm is not None:
                 out.append(
                     YearlyExposureFactor(
@@ -2849,15 +2947,43 @@ def _extract_exposure_with_ai(
         return []
 
 
+def extract_claims_and_exposure_from_text(
+    text: str,
+    *,
+    filename: str,
+    default_currency: str = "USD",
+    allow_exposure_ai: bool = False,
+) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str | None, list[str]]:
+    """Deterministic claims and exposure from text that is already in memory.
+
+    Does not open a file and does not call a provider unless ``allow_exposure_ai`` is set.
+    """
+    warnings: list[str] = []
+    body = (text or "").strip()
+    if not body:
+        return [], [], None, [f"No stored text for '{filename}'."]
+    if picture_excerpt_is_unread(body):
+        return [], [], None, [body]
+    claims = _extract_claims_from_text_lines(body, filename=filename, default_currency=default_currency)
+    exposures = _extract_exposure_from_text_lines(body, filename=filename, default_currency=default_currency)
+    if not exposures and allow_exposure_ai:
+        exposures = _extract_exposure_with_ai(body, filename=filename, default_currency=default_currency)
+    if not claims and not exposures:
+        warnings.append(f"No recognizable claim rows were found in '{filename}'.")
+    return claims, exposures, None, warnings
+
+
 def extract_claims_and_exposure_from_bytes(
     raw_bytes: bytes,
     *,
     filename: str,
     default_currency: str = "USD",
+    allow_exposure_ai: bool = False,
 ) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str | None, list[str]]:
     """Extract both claim rows and historical yearly exposure factors (Policy Count, Premium, TIV) in one pass.
 
     Returns `(claims, exposure_history, error_message, warnings)`. Never invents rows on failure.
+    PDF text is the text layer only. Picture pages are not sent to a provider from this path.
     """
     if not raw_bytes:
         return [], [], f"Document '{filename}' is empty.", []
@@ -2921,7 +3047,7 @@ def extract_claims_and_exposure_from_bytes(
             wb.close()
 
         merged_exposures = _merge_yearly_exposures(all_exposures)
-        if not merged_exposures and text_preview:
+        if allow_exposure_ai and not merged_exposures and text_preview:
             merged_exposures = _extract_exposure_with_ai(
                 "\n".join(text_preview),
                 filename=filename,
@@ -2933,30 +3059,18 @@ def extract_claims_and_exposure_from_bytes(
 
     if ext == ".pdf":
         try:
-            full_text = pdf_text_from_bytes(raw_bytes)
+            full_text = pdf_text_layer_from_bytes(raw_bytes)
         except Exception as exc:
             return [], [], f"Could not parse PDF '{filename}': {exc}", []
 
         if not full_text.strip():
             return [], [], f"PDF '{filename}' contains no extractable text (it may be scanned or image-only).", []
-        if picture_excerpt_is_unread(full_text):
-            return [], [], None, [full_text.strip()]
-
-        claims = _extract_claims_from_text_lines(
+        return extract_claims_and_exposure_from_text(
             full_text,
             filename=filename,
             default_currency=default_currency,
+            allow_exposure_ai=allow_exposure_ai,
         )
-        exposures = _extract_exposure_from_text_lines(
-            full_text,
-            filename=filename,
-            default_currency=default_currency,
-        )
-        if not exposures:
-            exposures = _extract_exposure_with_ai(full_text, filename=filename, default_currency=default_currency)
-        if not claims and not exposures:
-            warnings.append(f"No recognizable claim rows were found in PDF '{filename}'.")
-        return claims, exposures, None, warnings
 
     if ext == ".csv":
         try:
@@ -2968,7 +3082,7 @@ def extract_claims_and_exposure_from_bytes(
         if not claims:
             claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
         exposures = _extract_exposure_from_tabular_rows(rows, filename=filename, default_currency=default_currency)
-        if not exposures:
+        if allow_exposure_ai and not exposures:
             exposures = _extract_exposure_with_ai(text, filename=filename, default_currency=default_currency)
         if not claims and not exposures:
             warnings.append(f"No recognizable claim rows were found in CSV '{filename}'.")
@@ -2978,7 +3092,7 @@ def extract_claims_and_exposure_from_bytes(
         text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
         claims = _extract_claims_from_text_lines(text, filename=filename, default_currency=default_currency)
         exposures = _extract_exposure_from_text_lines(text, filename=filename, default_currency=default_currency)
-        if not exposures:
+        if allow_exposure_ai and not exposures:
             exposures = _extract_exposure_with_ai(text, filename=filename, default_currency=default_currency)
         if not claims and not exposures:
             warnings.append(f"No recognizable claim rows were found in text file '{filename}'.")

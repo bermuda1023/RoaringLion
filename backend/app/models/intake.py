@@ -268,4 +268,10 @@ class IntakeClaimsPullResponse(CamelModel):
     exposure_history: list[YearlyExposureFactor] = []
     documents: list[DocumentClaimExtractStatus] = []
     errors: list[str] = []
+    # IDLE: no scan has been started. RUNNING: the scan is off the request.
+    # DONE: claims and exposure rows are ready, including an empty result.
+    state: Literal["IDLE", "RUNNING", "DONE"] = "DONE"
+    completed: int = 0
+    total: int = 0
+    provider_error: str = ""
 

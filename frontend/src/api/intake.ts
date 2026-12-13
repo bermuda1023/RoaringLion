@@ -236,6 +236,10 @@ export interface IntakeClaimsPullResponse {
   exposureHistory?: YearlyExposureFactor[];
   documents: DocumentClaimExtractStatus[];
   errors: string[];
+  state?: 'IDLE' | 'RUNNING' | 'DONE';
+  completed?: number;
+  total?: number;
+  providerError?: string;
 }
 
 export interface PcsMatchResponse {
@@ -343,14 +347,35 @@ export const intakeApi = {
   pullClaims: (params: { programmeId?: string; cedentName?: string; draftIds?: string[] }) =>
     postJson<IntakeClaimsPullResponse>('/api/intake/claims/pull', params),
 
+  claimsPullStatus: (programmeId: string) =>
+    fetchJson<IntakeClaimsPullResponse>(
+      `/api/intake/claims/pull?programmeId=${encodeURIComponent(programmeId)}`,
+    ),
+
   extractClaimsFile: async (file: File, programmeId?: string | null): Promise<IntakeClaimsPullResponse> => {
     const fd = new FormData();
     fd.append('file', file);
     if (programmeId) fd.append('programme_id', programmeId);
-    const res = await fetch(apiUrl('/api/intake/claims/extract'), {
-      method: 'POST',
-      body: fd,
-    });
+    let signal: AbortSignal | undefined;
+    try {
+      signal = AbortSignal.timeout(45_000);
+    } catch {
+      signal = undefined;
+    }
+    let res: Response;
+    try {
+      res = await fetch(apiUrl('/api/intake/claims/extract'), {
+        method: 'POST',
+        body: fd,
+        signal,
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'TimeoutError' || name === 'AbortError') {
+        throw new Error('Loss run extraction timed out. The file was not imported.');
+      }
+      throw err instanceof Error ? err : new Error('Loss run extraction failed.');
+    }
     if (!res.ok) {
       const text = await res.text();
       let msg = `Claims extraction failed (${res.status}): ${text}`;

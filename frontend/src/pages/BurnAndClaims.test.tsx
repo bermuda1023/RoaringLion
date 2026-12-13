@@ -609,4 +609,242 @@ describe('BurnAndClaims per-deal behaviour', () => {
     });
     expect(screen.getByText(/Benchmark 1990/)).toBeTruthy();
   });
+
+  it('polls a running scan, shows the extracted rows, and clears Scanning Submissions', async () => {
+    let polls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27', eventRows: [] }), { status: 200 });
+        }
+        if (url.includes('/api/intake/claims/pull') && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              state: 'RUNNING',
+              completed: 0,
+              total: 2,
+              documentsScanned: 0,
+              claims: [],
+              documents: [],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/intake/claims/pull')) {
+          polls += 1;
+          if (polls === 1) {
+            return new Response(
+              JSON.stringify({
+                programmeId: 'prog-farmers-us-27',
+                state: 'RUNNING',
+                completed: 1,
+                total: 2,
+                documentsScanned: 0,
+                claims: [],
+                documents: [],
+                errors: [],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              state: 'DONE',
+              completed: 2,
+              total: 2,
+              documentsScanned: 1,
+              claims: [
+                {
+                  occurrenceDate: '2022-09-28',
+                  year: 2022,
+                  amountM: 40,
+                  currency: 'USD',
+                  description: 'Hurricane Helene',
+                  sourceFilename: 'amfam.pdf',
+                  confidence: 0.9,
+                },
+              ],
+              exposureHistory: [{ year: 2022, tivM: 1000 }],
+              documents: [
+                {
+                  draftId: 'sub-9',
+                  filename: 'amfam.pdf',
+                  fileType: 'PDF',
+                  status: 'EXTRACTED',
+                  claimsCount: 1,
+                  exposureRowsCount: 1,
+                  warnings: [],
+                },
+              ],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'American Family',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId('pull-claims'));
+    expect((await screen.findByTestId('pull-claims')).textContent).toMatch(/Scanning Submissions/);
+    expect(await screen.findByText('Hurricane Helene')).toBeTruthy();
+    expect(screen.getByTestId('claims-scan-notice').textContent).toMatch(/Extracted 1 claim and 1 exposure year/);
+    const button = screen.getByTestId('pull-claims') as HTMLButtonElement;
+    expect(button.textContent).toBe('Pull Claims from Submissions');
+    expect(button.disabled).toBe(false);
+    expect(polls).toBeGreaterThanOrEqual(2);
+  });
+
+  it('clears Scanning Submissions when the scan request fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27' }), { status: 200 });
+        }
+        if (url.includes('/api/intake/claims/pull')) {
+          throw new TypeError('Failed to fetch');
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'American Family',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId('pull-claims'));
+    expect(await screen.findByTestId('claims-scan-error')).toBeTruthy();
+    expect(screen.getByTestId('claims-scan-error').textContent).toMatch(/Could not reach backend API|Failed to fetch/);
+    const button = screen.getByTestId('pull-claims') as HTMLButtonElement;
+    expect(button.textContent).toBe('Pull Claims from Submissions');
+    expect(button.disabled).toBe(false);
+  });
+
+  it('reports an empty scan and a provider error without leaving the button busy', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27' }), { status: 200 });
+        }
+        if (url.includes('/api/intake/claims/pull')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              state: 'DONE',
+              completed: 1,
+              total: 1,
+              documentsScanned: 1,
+              claims: [],
+              exposureHistory: [],
+              documents: [
+                {
+                  filename: 'empty.pdf',
+                  fileType: 'PDF',
+                  status: 'NO_CLAIMS_FOUND',
+                  claimsCount: 0,
+                  exposureRowsCount: 0,
+                  warnings: [],
+                },
+              ],
+              errors: [],
+              providerError: 'HTTP 429: rate limit',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'American Family',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId('pull-claims'));
+    expect(await screen.findByTestId('claims-scan-notice')).toBeTruthy();
+    expect(screen.getByTestId('claims-scan-notice').textContent).toBe('No claims or exposure tables found.');
+    expect(screen.getByTestId('claims-scan-error').textContent).toBe('HTTP 429: rate limit');
+    const button = screen.getByTestId('pull-claims') as HTMLButtonElement;
+    expect(button.textContent).toBe('Pull Claims from Submissions');
+    expect(button.disabled).toBe(false);
+  });
+
+  it('clears Extracting when the loss-run upload fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27' }), { status: 200 });
+        }
+        if (url.includes('/api/intake/claims/extract')) {
+          return new Response(JSON.stringify({ detail: 'Could not parse the loss run.' }), { status: 400 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'American Family',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    const input = screen.getByTestId('upload-loss-run-input') as HTMLInputElement;
+    const file = new File(['not a workbook'], 'loss.pdf', { type: 'application/pdf' });
+    fireEvent.change(input, { target: { files: [file] } });
+    expect(await screen.findByText('Could not parse the loss run.')).toBeTruthy();
+    const button = screen.getByTestId('upload-loss-run') as HTMLButtonElement;
+    expect(button.textContent).toBe('Upload Loss Run (Excel / PDF)');
+    expect(button.disabled).toBe(false);
+  });
 });

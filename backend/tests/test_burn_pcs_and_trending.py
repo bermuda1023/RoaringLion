@@ -853,11 +853,58 @@ def test_exposure_ai_extraction_rate_limit_and_snippet_cap(monkeypatch: pytest.M
     assert len(sent["text"]) <= EXPOSURE_AI_MAX_SNIPPET_CHARS
     sent_timeout = captured[0][1]
     assert isinstance(sent_timeout, httpx.Timeout)
-    assert sent_timeout.read is None
-    assert sent_timeout.connect == 30.0
+    assert sent_timeout.read == 20.0
+    assert sent_timeout.connect == 10.0
     assert len(first) == 1
     assert first[0].year == 2023
     assert second == []
+    reset_exposure_ai_rate_limit()
+
+
+def test_exposure_ai_parses_grok_wrapped_json_and_falls_back(monkeypatch: pytest.MonkeyPatch):
+    from app.services.intake_parsers import _extract_exposure_with_ai, reset_exposure_ai_rate_limit
+
+    _prefer_env_openai(monkeypatch, "test-grok-key")
+    reset_exposure_ai_rate_limit()
+    monkeypatch.setattr("app.services.intake_parsers.EXPOSURE_AI_RATE_LIMIT_MAX_CALLS", 8)
+    answers = [
+        (
+            {
+                "answer": 'Note {see appendix}.\n{"exposureHistory": [{"year": 2021, "premiumM": "4.5"}]}',
+            },
+            "GROK",
+            "grok-4",
+        ),
+        ({"exposure_history": [{"year": 2019, "tiv_m": 12}]}, "GROK", "grok-4"),
+        ({"answer": "I could not find a yearly table."}, "GROK", "grok-4"),
+        (None, "GROK", "grok-4"),
+    ]
+
+    def _fake(**_kwargs):
+        return answers.pop(0)
+
+    monkeypatch.setattr("app.services.llm_router.complete_json_agnostic", _fake)
+    text = "Historical TIV and premium exposure."
+    wrapped = _extract_exposure_with_ai(text, filename="wrapped.txt")
+    snake = _extract_exposure_with_ai(text, filename="snake.txt")
+    prose = _extract_exposure_with_ai(text, filename="prose.txt")
+    empty = _extract_exposure_with_ai(text, filename="empty.txt")
+
+    def _boom(**_kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr("app.services.llm_router.complete_json_agnostic", _boom)
+    failed = _extract_exposure_with_ai(text, filename="failed.txt")
+
+    assert len(wrapped) == 1
+    assert wrapped[0].year == 2021
+    assert wrapped[0].premium_m == pytest.approx(4.5)
+    assert len(snake) == 1
+    assert snake[0].year == 2019
+    assert snake[0].tiv_m == pytest.approx(12.0)
+    assert prose == []
+    assert empty == []
+    assert failed == []
     reset_exposure_ai_rate_limit()
 
 
