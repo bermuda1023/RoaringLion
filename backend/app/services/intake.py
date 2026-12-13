@@ -490,6 +490,27 @@ def _valid_peril_codes(raw_perils: list[str], region_perils: list[str]) -> list[
     return out or [PerilCode.WS]
 
 
+def intake_files_dir() -> Path:
+    """Directory of original submission bytes. Not the location table."""
+    root = get_data_dir() / "intake_files"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def find_raw_submission_file(draft_id: str, filename: str) -> Path | None:
+    """Stored attachment for one draft, or None when the bytes were not kept."""
+    root = intake_files_dir()
+    ext = Path(filename or "").suffix.lower()
+    if ext and re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+        candidate = root / f"{draft_id}{ext}"
+        if candidate.is_file():
+            return candidate
+    for candidate in root.glob(f"{draft_id}.*"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 class SubmissionIntakeService:
     """Single intake pipeline backing Drop-in, Email, and Watched Folder doors."""
 
@@ -2101,16 +2122,14 @@ class SubmissionIntakeService:
 
     @staticmethod
     def _intake_files_dir() -> Path:
-        root = get_data_dir() / "intake_files"
-        root.mkdir(parents=True, exist_ok=True)
-        return root
+        return intake_files_dir()
 
     def _persist_raw_submission_file(self, draft_id: str, filename: str, raw_bytes: bytes) -> Path | None:
         ext = Path(filename).suffix.lower() or ".bin"
         if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
             ext = ".bin"
         try:
-            dest = self._intake_files_dir() / f"{draft_id}{ext}"
+            dest = intake_files_dir() / f"{draft_id}{ext}"
             dest.write_bytes(raw_bytes)
             return dest
         except OSError as exc:
@@ -2118,16 +2137,7 @@ class SubmissionIntakeService:
             return None
 
     def _find_raw_submission_file(self, draft_id: str, filename: str) -> Path | None:
-        root = self._intake_files_dir()
-        ext = Path(filename).suffix.lower()
-        if ext and re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
-            candidate = root / f"{draft_id}{ext}"
-            if candidate.is_file():
-                return candidate
-        for candidate in root.glob(f"{draft_id}.*"):
-            if candidate.is_file():
-                return candidate
-        return None
+        return find_raw_submission_file(draft_id, filename)
 
     def pull_claims_for_client(
         self,

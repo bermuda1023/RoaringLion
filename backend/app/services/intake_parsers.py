@@ -687,20 +687,147 @@ def _extract_from_text_blob(
     return extracted, overall
 
 
-def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
+# A page this short, or with this little lettering, is treated as image-only.
+# Screenshot submissions paint the form inside an image and have no text layer.
+_OCR_MIN_CHARS = 40
+_OCR_MIN_ALNUM = 20
+_OCR_MIN_SIDE = 80
+_OCR_TARGET_SHORT_SIDE = 1000
+_OCR_MAX_IMAGES_PER_PAGE = 6
+_ocr_unavailable_logged = False
+
+
+def _text_is_thin(text: str) -> bool:
+    stripped = text.strip()
+    if len(stripped) < _OCR_MIN_CHARS:
+        return True
+    alnum = sum(1 for ch in stripped if ch.isalnum())
+    return alnum < _OCR_MIN_ALNUM
+
+
+def _log_ocr_unavailable(reason: str) -> None:
+    global _ocr_unavailable_logged
+    if _ocr_unavailable_logged:
+        return
+    _ocr_unavailable_logged = True
+    logger.warning("%s", reason)
+
+
+def _pil_from_pdf_image(image_file: Any) -> Any | None:
+    try:
+        from PIL import Image
+    except ImportError:
+        _log_ocr_unavailable("Pillow is not installed; image-only PDF pages stay unread.")
+        return None
+    try:
+        image = image_file.image
+        if image is not None:
+            return image
+    except Exception:
+        pass
+    data = getattr(image_file, "data", None)
+    if not data:
+        return None
+    try:
+        return Image.open(io.BytesIO(data))
+    except Exception:
+        return None
+
+
+def _prepare_ocr_image(image: Any) -> Any | None:
+    from PIL import Image
+
+    if image.mode not in ("L", "RGB"):
+        image = image.convert("RGB")
+    short = min(image.size)
+    if short < _OCR_MIN_SIDE:
+        return None
+    if short < _OCR_TARGET_SHORT_SIDE:
+        scale = _OCR_TARGET_SHORT_SIDE / short
+        image = image.resize(
+            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    return image
+
+
+def _ocr_pil_image(image: Any) -> str:
+    try:
+        import pytesseract
+        from pytesseract import TesseractNotFoundError
+    except ImportError:
+        _log_ocr_unavailable("pytesseract is not installed; image-only PDF pages stay unread.")
+        return ""
+    try:
+        return pytesseract.image_to_string(image, timeout=20) or ""
+    except TesseractNotFoundError:
+        _log_ocr_unavailable("Tesseract is not installed; image-only PDF pages stay unread.")
+        return ""
+    except Exception as exc:
+        logger.warning("OCR failed on a PDF image: %s", type(exc).__name__)
+        return ""
+
+
+def _ocr_page_images(page: Any) -> str:
+    try:
+        images = list(page.images)
+    except Exception as exc:
+        logger.warning("Could not list PDF page images: %s", type(exc).__name__)
+        return ""
+    parts: list[str] = []
+    seen = 0
+    for image_file in images:
+        if seen >= _OCR_MAX_IMAGES_PER_PAGE:
+            break
+        pil = _pil_from_pdf_image(image_file)
+        if pil is None:
+            continue
+        prepared = _prepare_ocr_image(pil)
+        if prepared is None:
+            continue
+        seen += 1
+        text = _ocr_pil_image(prepared).strip()
+        if text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def _page_text_with_ocr(page: Any) -> str:
+    txt = page.extract_text() or ""
+    if not _text_is_thin(txt):
+        return txt
+    ocr = _ocr_page_images(page).strip()
+    if not ocr:
+        return txt
+    stripped = txt.strip()
+    if not stripped:
+        return ocr
+    return f"{stripped}\n{ocr}"
+
+
+def pdf_text_from_bytes(raw_bytes: bytes) -> str:
+    """Text of a PDF, including wording painted inside screenshot images.
+
+    A page with a real text layer is used as-is. A page that is only a picture
+    is read with OCR. The result is the text that is in the file.
+    """
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw_bytes))
     chunks: list[str] = []
     total_chars = 0
     for page in reader.pages[:MAX_PDF_PAGES]:
-        txt = page.extract_text() or ""
+        txt = _page_text_with_ocr(page)
         if total_chars + len(txt) > MAX_TEXT_CHARS:
             chunks.append(txt[: MAX_TEXT_CHARS - total_chars])
             break
         chunks.append(txt)
         total_chars += len(txt)
-    full_text = "\n".join(chunks)
+    return "\n".join(chunks)
+
+
+def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
+    full_text = pdf_text_from_bytes(raw_bytes)
     extracted, confidence = _extract_from_text_blob(full_text, filename=filename, hint_subject=hint_subject)
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.PDF,
@@ -2078,19 +2205,7 @@ def extract_claims_and_exposure_from_bytes(
 
     if ext == ".pdf":
         try:
-            from pypdf import PdfReader
-
-            reader = PdfReader(io.BytesIO(raw_bytes))
-            chunks: list[str] = []
-            total_chars = 0
-            for page in reader.pages[:MAX_PDF_PAGES]:
-                txt = page.extract_text() or ""
-                if total_chars + len(txt) > MAX_TEXT_CHARS:
-                    chunks.append(txt[: MAX_TEXT_CHARS - total_chars])
-                    break
-                chunks.append(txt)
-                total_chars += len(txt)
-            full_text = "\n".join(chunks)
+            full_text = pdf_text_from_bytes(raw_bytes)
         except Exception as exc:
             return [], [], f"Could not parse PDF '{filename}': {exc}", []
 

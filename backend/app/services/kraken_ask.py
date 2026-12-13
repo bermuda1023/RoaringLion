@@ -1206,8 +1206,60 @@ def _excerpt_from_extracted(raw: str) -> str:
     return text[:2000]
 
 
+def _excerpt_from_stored_pdf(draft_id: str, filename: str) -> str:
+    """Read a stored PDF when the saved excerpt is empty.
+
+    Screenshot submissions keep their wording inside images. This reads those
+    attachment bytes and returns the text. It does not read location rows.
+    """
+    from app.services.intake import find_raw_submission_file
+    from app.services.intake_parsers import pdf_text_from_bytes
+
+    path = find_raw_submission_file(draft_id, filename)
+    if path is None:
+        return ""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        logger.warning("Could not read stored submission %s", draft_id)
+        return ""
+    if not raw:
+        return ""
+    try:
+        text = pdf_text_from_bytes(raw)
+    except Exception as exc:
+        logger.warning("Could not read text from stored PDF %s: %s", draft_id, type(exc).__name__)
+        return ""
+    return text.strip()[:2000]
+
+
+def _remember_recovered_excerpt(db: Any, row: SubmissionDraftRecord, excerpt: str) -> None:
+    """Write a recovered excerpt back onto the draft. Leaves every other field."""
+    try:
+        data = json.loads(row.extracted_json or "{}")
+    except json.JSONDecodeError:
+        return
+    if not isinstance(data, dict):
+        return
+    if str(data.get("rawExcerpt") or data.get("raw_excerpt") or "").strip():
+        return
+    stored = excerpt[:2000]
+    data["rawExcerpt"] = stored
+    data["raw_excerpt"] = stored
+    row.extracted_json = json.dumps(data)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 def _submission_files(programme_id: str) -> list[dict[str, str]]:
-    """Submission text already stored for this programme. Does not read location rows."""
+    """Submission text for this programme.
+
+    Uses the stored excerpt. When that excerpt is empty and the file is a PDF,
+    reads the stored attachment and extracts its text, including text inside
+    screenshot images. Does not read location rows.
+    """
     with get_session() as db:
         rows = (
             db.query(SubmissionDraftRecord)
@@ -1222,11 +1274,18 @@ def _submission_files(programme_id: str) -> list[dict[str, str]]:
         )
         files: list[dict[str, str]] = []
         for row in rows:
+            excerpt = _excerpt_from_extracted(row.extracted_json)
+            filename = row.source_filename or "submission"
+            file_type = (row.source_file_type or "").upper()
+            if not excerpt and (file_type == "PDF" or filename.lower().endswith(".pdf")):
+                excerpt = _excerpt_from_stored_pdf(row.draft_id, filename)
+                if excerpt:
+                    _remember_recovered_excerpt(db, row, excerpt)
             files.append(
                 {
-                    "filename": row.source_filename or "submission",
+                    "filename": filename,
                     "sourceHash": row.source_hash or "",
-                    "excerpt": _excerpt_from_extracted(row.extracted_json),
+                    "excerpt": excerpt,
                 }
             )
         return files
