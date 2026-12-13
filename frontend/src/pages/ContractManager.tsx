@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProfile } from '../api/client';
 import { CedentSuggestInput } from '../components/CedentSuggestInput';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
+import { NoteDraftReview } from '../components/NoteDraftReview';
 import { UwMemoPanel } from '../components/UwMemoPanel';
 import { SortableTh } from '../components/SortableTh';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
@@ -2199,6 +2200,7 @@ export function ContractManager({
           {dossierTab === 'notes' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <UwMemoPanel programmeId={d.contract.programmeId} />
+              <NoteDraftReview programmeId={d.contract.programmeId} />
               <div className="grid-2">
                 <div className="panel">
                 <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 8 }}>

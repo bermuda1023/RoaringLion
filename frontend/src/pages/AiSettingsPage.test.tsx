@@ -6,7 +6,7 @@ import { AiSettingsPage } from './AiSettingsPage';
 
 const MODES = {
   EXECUTIVE_SUMMARY: 'OFF',
-  EXPOSURE_TIV: 'DRAFT_ON_RENEWAL',
+  EXPOSURE_TIV: 'ON_NEW_FILES',
   STRUCTURE_PRICING: 'OFF',
   LOSS_EXPERIENCE: 'OFF',
   KEY_TERMS: 'OFF',
@@ -74,7 +74,7 @@ describe('AI settings page', () => {
     expect(providerBody.apiKey).toBeNull();
 
     const exposure = screen.getByTestId('ai-section-EXPOSURE_TIV');
-    fireEvent.click(within(exposure).getByRole('radio', { name: 'Manual' }));
+    fireEvent.click(within(exposure).getByRole('radio', { name: 'Off' }));
     await waitFor(() => expect(puts(fetchSpy).length).toBe(2));
     const modeBody = puts(fetchSpy)[1] as { sectionModes: Record<string, string> };
     expect(Object.keys(modeBody.sectionModes).sort()).toEqual([
@@ -85,8 +85,13 @@ describe('AI settings page', () => {
       'LOSS_EXPERIENCE',
       'STRUCTURE_PRICING',
     ]);
-    expect(modeBody.sectionModes.EXPOSURE_TIV).toBe('MANUAL');
+    expect(modeBody.sectionModes.EXPOSURE_TIV).toBe('OFF');
     expect(modeBody.sectionModes.EXECUTIVE_SUMMARY).toBe('OFF');
+    const summary = screen.getByTestId('ai-section-EXECUTIVE_SUMMARY');
+    fireEvent.click(within(summary).getByRole('radio', { name: 'When new files arrive' }));
+    await waitFor(() => expect(puts(fetchSpy).length).toBe(3));
+    const onBody = puts(fetchSpy)[2] as { sectionModes: Record<string, string> };
+    expect(onBody.sectionModes.EXECUTIVE_SUMMARY).toBe('ON_NEW_FILES');
     expect(modeBody).not.toHaveProperty('sectionInstructions');
   });
 

@@ -9,7 +9,7 @@ export const SECTION_KEYS = [
 
 export type SectionKey = (typeof SECTION_KEYS)[number];
 
-export type SectionMode = 'OFF' | 'MANUAL' | 'DRAFT_ON_RENEWAL';
+export type SectionMode = 'OFF' | 'ON_NEW_FILES';
 
 export type NoteCategory = 'UNDERWRITING' | 'MODELING' | 'PRICING' | 'CLAIMS';
 
@@ -31,12 +31,12 @@ export function isSectionKey(value: string): value is SectionKey {
 }
 
 export function completeSectionModes(
-  partial: Partial<Record<SectionKey, SectionMode>> | null | undefined,
+  partial: Partial<Record<SectionKey, string>> | null | undefined,
 ): Record<SectionKey, SectionMode> {
   const modes = {} as Record<SectionKey, SectionMode>;
   for (const key of SECTION_KEYS) {
     const value = partial?.[key];
-    modes[key] = value === 'MANUAL' || value === 'DRAFT_ON_RENEWAL' ? value : 'OFF';
+    modes[key] = value === 'ON_NEW_FILES' || value === 'MANUAL' || value === 'DRAFT_ON_RENEWAL' ? 'ON_NEW_FILES' : 'OFF';
   }
   return modes;
 }

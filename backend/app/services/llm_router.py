@@ -59,7 +59,10 @@ SECTION_KEYS: tuple[str, ...] = (
     "KEY_TERMS",
     "LINE_SIZING",
 )
-DRAFT_MODES: tuple[str, ...] = ("OFF", "MANUAL", "DRAFT_ON_RENEWAL")
+DRAFT_MODES: tuple[str, ...] = ("OFF", "ON_NEW_FILES")
+# Older settings used two switches for the same idea. Both mean the section
+# refreshes when a new submission file arrives, and stays put until then.
+_LEGACY_SECTION_MODES = {"MANUAL": "ON_NEW_FILES", "DRAFT_ON_RENEWAL": "ON_NEW_FILES"}
 
 
 class AiSettingsOut(CamelModel):
@@ -177,13 +180,21 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
     return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
 
 
+def _canonical_section_mode(value: object) -> str | None:
+    mode = str(value or "").strip().upper()
+    mapped = _LEGACY_SECTION_MODES.get(mode, mode)
+    if mapped in DRAFT_MODES:
+        return mapped
+    return None
+
+
 def _stored_section_modes(raw: dict[str, Any]) -> dict[str, str]:
     stored = raw.get("section_modes")
     modes = {key: "OFF" for key in SECTION_KEYS}
     if isinstance(stored, dict):
         for key, value in stored.items():
-            mode = str(value or "").strip().upper()
-            if key in modes and mode in DRAFT_MODES:
+            mode = _canonical_section_mode(value)
+            if key in modes and mode is not None:
                 modes[key] = mode
     return modes
 
@@ -205,8 +216,8 @@ def _replace_section_modes(incoming: dict[str, str]) -> dict[str, str]:
     for key, value in incoming.items():
         if key not in modes:
             raise ValueError(f"Unknown section: {key}")
-        mode = str(value or "").strip().upper()
-        if mode not in DRAFT_MODES:
+        mode = _canonical_section_mode(value)
+        if mode is None:
             raise ValueError(f"Invalid section mode: {key}")
         modes[key] = mode
     return modes

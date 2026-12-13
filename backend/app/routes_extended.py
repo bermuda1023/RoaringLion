@@ -68,6 +68,7 @@ from app.services.kraken_ask import (
     AskKrakenResponse,
     KrakenAskError,
     ManualDraftRequest,
+    UpdateDraftRequest,
     accept_draft,
     ask_kraken,
     create_manual_draft,
@@ -78,6 +79,7 @@ from app.services.kraken_ask import (
     log_draft_error,
     run_renewal_generation,
     schedule_renewal_generations,
+    update_draft_body,
 )
 from app.services.llm_router import (
     AiAgentRunRequest,
@@ -2250,6 +2252,13 @@ def create_extended_router(
     def get_kraken_draft(draft_id: str) -> AiNoteDraftOut:
         try:
             return get_draft(draft_id)
+        except KrakenAskError as exc:
+            _raise_kraken(exc)
+
+    @router.patch("/api/ai/drafts/{draft_id}", response_model=AiNoteDraftOut)
+    def patch_kraken_draft(draft_id: str, req: UpdateDraftRequest) -> AiNoteDraftOut:
+        try:
+            return update_draft_body(draft_id, req.body)
         except KrakenAskError as exc:
             _raise_kraken(exc)
 

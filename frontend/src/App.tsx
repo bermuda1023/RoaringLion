@@ -90,7 +90,7 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   benchmarks: { title: 'Audit & Benchmarks', subtitle: 'Run history, freshness, and performance' },
   aisettings: {
     title: 'AI settings',
-    subtitle: 'Process flow for notes: sections, Off / Manual / Draft on renewal, and skill-style instructions',
+    subtitle: 'Process flow for notes: Off or when new files arrive, and a skill-style instruction per section',
   },
 };
 

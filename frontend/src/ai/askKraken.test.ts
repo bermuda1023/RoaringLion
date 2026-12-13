@@ -80,7 +80,9 @@ describe('draft review', () => {
 describe('settings and sources', () => {
   it('fills every section mode and links sources to the desk view that holds them', () => {
     expect(completeSectionModes({ EXPOSURE_TIV: 'DRAFT_ON_RENEWAL' }).LINE_SIZING).toBe('OFF');
-    expect(completeSectionModes({ EXPOSURE_TIV: 'DRAFT_ON_RENEWAL' }).EXPOSURE_TIV).toBe('DRAFT_ON_RENEWAL');
+    expect(completeSectionModes({ EXPOSURE_TIV: 'DRAFT_ON_RENEWAL' }).EXPOSURE_TIV).toBe('ON_NEW_FILES');
+    expect(completeSectionModes({ EXPOSURE_TIV: 'MANUAL' }).EXPOSURE_TIV).toBe('ON_NEW_FILES');
+    expect(completeSectionModes({ EXPOSURE_TIV: 'ON_NEW_FILES' }).EXPOSURE_TIV).toBe('ON_NEW_FILES');
     expect(destinationForSource('contract.limit')?.subView).toBe('profile');
     expect(destinationForSource('layer.rol')?.subView).toBe('layers');
     expect(destinationForSource('claims.count')?.subView).toBe('burnclaims');

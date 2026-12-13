@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.db.database import get_session
-from app.db.models import AiGenerationRecord
+from app.db.models import SubmissionDraftRecord
 from app.exposure.catalog import (
     REGION_PERIL_GEOS,
     _base_tiv_m_for_contract,
@@ -24,8 +26,9 @@ from app.services.kraken_ask import (
     _compose,
     _fallback_body,
     _format_metric,
+    WebExcerpt,
     build_comparison,
-    run_renewal_generation,
+    refresh_notes_for_new_file,
     schedule_renewal_generations,
     tiv_delta,
 )
@@ -187,7 +190,8 @@ def test_settings_are_per_section_and_omitted_fields_stay():
         sectionModes={"EXPOSURE_TIV": "DRAFT_ON_RENEWAL", "STRUCTURE_PRICING": "MANUAL"},
         sectionInstructions={"EXPOSURE_TIV": "Lead with Florida."},
     )
-    assert saved["sectionModes"]["EXPOSURE_TIV"] == "DRAFT_ON_RENEWAL"
+    assert saved["sectionModes"]["EXPOSURE_TIV"] == "ON_NEW_FILES"
+    assert saved["sectionModes"]["STRUCTURE_PRICING"] == "ON_NEW_FILES"
     assert saved["sectionModes"]["EXECUTIVE_SUMMARY"] == "OFF"
     assert saved["sectionInstructions"]["EXPOSURE_TIV"] == "Lead with Florida."
 
@@ -196,12 +200,13 @@ def test_settings_are_per_section_and_omitted_fields_stay():
         json={"provider": "AUTO", "model": "", "baseUrl": "", "automationMode": "COPILOT"},
     )
     assert kept.status_code == 200, kept.text
-    assert kept.json()["sectionModes"]["EXPOSURE_TIV"] == "DRAFT_ON_RENEWAL"
+    assert kept.json()["sectionModes"]["EXPOSURE_TIV"] == "ON_NEW_FILES"
+    assert kept.json()["sectionModes"]["STRUCTURE_PRICING"] == "ON_NEW_FILES"
     assert kept.json()["sectionInstructions"]["EXPOSURE_TIV"] == "Lead with Florida."
 
-    replaced = _settings(sectionModes={"STRUCTURE_PRICING": "MANUAL"})
+    replaced = _settings(sectionModes={"STRUCTURE_PRICING": "ON_NEW_FILES"})
     assert replaced["sectionModes"]["EXPOSURE_TIV"] == "OFF"
-    assert replaced["sectionModes"]["STRUCTURE_PRICING"] == "MANUAL"
+    assert replaced["sectionModes"]["STRUCTURE_PRICING"] == "ON_NEW_FILES"
 
     unknown = client.put(
         "/api/ai/settings",
@@ -509,145 +514,196 @@ def _expected_state_tiv(programme: ContractFull, state: str) -> float:
     return total
 
 
-def test_renewal_calls_the_provider_without_waiting_in_the_response(monkeypatch):
-    instruction = "Name the cedent before the limit."
-    answer = "Name the cedent before the limit. Provider wrote this renewal note."
+def _add_submission(programme_id: str, *, filename: str, excerpt: str, source_hash: str) -> None:
+    with get_session() as db:
+        db.add(
+            SubmissionDraftRecord(
+                draft_id=f"sub-{uuid.uuid4().hex[:10]}",
+                door="DROP_IN",
+                status="PENDING_REVIEW",
+                target_programme_id=programme_id,
+                source_filename=filename,
+                source_file_type="TEXT",
+                source_ref=filename,
+                source_hash=source_hash,
+                extracted_json=json.dumps({"rawExcerpt": excerpt, "cedentName": "Farmers"}),
+            )
+        )
+        db.commit()
+
+
+def _forbid_location_reads(monkeypatch) -> None:
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("location rows were read")
+
+    monkeypatch.setattr("app.exposure.overlays.industry_rows_by_state", _boom)
+    monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", _boom)
+    monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
+    monkeypatch.setattr("app.exposure.catalog.build_client_exposure_detail", _boom)
+    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
+
+
+def test_section_stays_until_a_new_file_then_the_draft_can_be_edited(monkeypatch):
+    _forbid_location_reads(monkeypatch)
+    web_calls: list[str] = []
+
+    def fake_web(query: str):
+        web_calls.append(query)
+        return [
+            WebExcerpt(
+                title="Farmers public page",
+                url="https://example.test/farmers",
+                excerpt="The public page names the group and gives no limit.",
+            )
+        ]
+
     calls: list[dict] = []
 
     def fake(*, system_prompt, user_payload, timeout_s=22.0):
         calls.append({"system": system_prompt, "payload": user_payload})
-        return {"headline": "Renewal note", "answer": answer}, "GEMINI", "gemini-2.5-flash"
+        lines = []
+        for item in user_payload["submissionFiles"]:
+            lines.append(f"From the submission ({item['filename']}): {item['excerpt']}")
+        for item in user_payload.get("webExcerpts") or []:
+            lines.append(f"From the web ({item['url']}): {item['excerpt']}")
+        return {"headline": user_payload["section"], "answer": "\n".join(lines)}, "GEMINI", "gemini-test"
 
+    monkeypatch.setattr("app.services.kraken_ask.fetch_public_web", fake_web)
     monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
     _settings(
-        sectionModes={"EXPOSURE_TIV": "DRAFT_ON_RENEWAL"},
-        sectionInstructions={"EXPOSURE_TIV": instruction},
+        sectionModes={
+            "EXECUTIVE_SUMMARY": "ON_NEW_FILES",
+            "KEY_TERMS": "ON_NEW_FILES",
+            "LINE_SIZING": "OFF",
+        },
+        sectionInstructions={
+            "EXECUTIVE_SUMMARY": "Record the public web separately from the submission.",
+            "KEY_TERMS": "Quote the slip only.",
+        },
     )
-    bound = _create("ProviderPrior", status="BOUND", limit=40, treatyYear=2026, renewalPeriod="J26")
-    created = schedule_renewal_generations(bound["programmeId"], _STORE)
-    assert created
-    assert calls == []
-    run_renewal_generation(created[0])
-    assert len(calls) == 1
-    assert calls[0]["payload"]["instruction"] == instruction
-    assert "Follow the section instruction" in calls[0]["system"]
-    assert "USD 50m" in calls[0]["system"]
-    assert "never 50 USD" in calls[0]["system"]
-    assert "percentage points" in calls[0]["system"]
-    assert "delta_pct" in calls[0]["system"]
-    assert "USD 50m" in calls[0]["payload"]["units"]["money"]
-    assert "percentage points" in calls[0]["payload"]["units"]["rates"]
-
-    renewed = client.post(f"/api/contracts/{bound['programmeId']}/renew", json={})
+    programme = _create("FileStable", status="BOUND")
+    pid = programme["programmeId"]
+    assert schedule_renewal_generations(pid, _STORE) == []
+    renewed = client.post(f"/api/contracts/{pid}/renew", json={})
     assert renewed.status_code == 200, renewed.text
-    assert answer not in renewed.text
     new_id = renewed.json()["programmeId"]
-    generations = client.get("/api/ai/generations", params={"programmeId": new_id})
-    assert generations.status_code == 200, generations.text
-    rows = generations.json()
-    assert [row["section"] for row in rows] == ["EXPOSURE_TIV"]
-    assert rows[0]["state"] == "READY"
-    assert rows[0]["draftId"]
-    draft = client.get(f"/api/ai/drafts/{rows[0]['draftId']}").json()
-    assert draft["body"] == answer
-    assert draft["sourcedFallback"] is False
-    assert draft["provider"] == "GEMINI"
-    assert draft["instruction"] == instruction
-    assert draft["trigger"] == "RENEWAL"
-    assert draft["priorProgrammeId"] == bound["programmeId"]
-    calls_before_repeat = len(calls)
-    assert schedule_renewal_generations(new_id, _STORE) == []
-    assert len(calls) == calls_before_repeat
-    accepted = client.post(f"/api/ai/drafts/{draft['draftId']}/accept", json={"author": "Underwriter"})
-    assert accepted.status_code == 200, accepted.text
-    notes = client.get(f"/api/contracts/{new_id}/notes").json()
-    saved = next(note for note in notes if note["noteId"] == accepted.json()["acceptedNoteId"])
-    assert saved["body"] == answer
+    assert client.get("/api/ai/drafts", params={"programmeId": new_id, "status": "PENDING_REVIEW"}).json() == []
+    assert calls == []
+    assert web_calls == []
+    assert client.get("/api/ai/drafts", params={"programmeId": pid, "status": "PENDING_REVIEW"}).json() == []
 
+    _add_submission(pid, filename="slip.txt", excerpt="Limit USD 40m.", source_hash="hash-slip-40")
+    created = refresh_notes_for_new_file(pid, "hash-slip-40", _STORE)
+    assert len(created) == 2
+    assert len(calls) == 2
+    assert web_calls == [f"{programme['cedentName']} {programme['programmeName']}"]
+    executive_call = next(item for item in calls if item["payload"]["section"] == "EXECUTIVE_SUMMARY")
+    terms_call = next(item for item in calls if item["payload"]["section"] == "KEY_TERMS")
+    assert "Do not invent" in executive_call["system"]
+    assert executive_call["payload"]["instruction"] == "Record the public web separately from the submission."
+    assert executive_call["payload"]["webExcerpts"][0]["url"] == "https://example.test/farmers"
+    assert executive_call["payload"]["submissionFiles"][0]["excerpt"] == "Limit USD 40m."
+    assert "webExcerpts" not in terms_call["payload"]
+    assert "location" not in executive_call["system"].lower()
 
-def test_late_provider_result_does_not_replace_manual_or_accepted_work(monkeypatch):
-    answer = "Late provider text that must not be saved."
-    _settings(
-        sectionModes={"STRUCTURE_PRICING": "DRAFT_ON_RENEWAL"},
-        sectionInstructions={"STRUCTURE_PRICING": "Keep the pricing sentence."},
-    )
-    programme = _create("LateManual", status="BOUND", limit=40)
-    generation_ids = schedule_renewal_generations(programme["programmeId"], _STORE)
-    manual = _manual(programme["programmeId"], "STRUCTURE_PRICING", question="I already wrote this.")
-    assert manual["body"].startswith(FALLBACK_OPENING)
-    assert answer not in manual["body"]
+    pending = client.get("/api/ai/drafts", params={"programmeId": pid, "status": "PENDING_REVIEW"}).json()
+    by_section = {item["section"]: item for item in pending}
+    assert set(by_section) == {"EXECUTIVE_SUMMARY", "KEY_TERMS"}
+    first = by_section["EXECUTIVE_SUMMARY"]
+    assert "From the submission (slip.txt): Limit USD 40m." in first["body"]
+    assert "From the web (https://example.test/farmers): The public page names the group and gives no limit." in first["body"]
+    assert "USD 999" not in first["body"]
+    submission_source = next(source for source in first["sources"] if source["id"].startswith("submission:"))
+    web_source = next(source for source in first["sources"] if source["id"].startswith("web:"))
+    assert submission_source["label"] == "Submission"
+    assert "Limit USD 40m." in submission_source["detail"]
+    assert web_source["label"] == "Public web"
+    assert web_source["id"] == "web:https://example.test/farmers"
+    assert web_source["id"] != submission_source["id"]
+    terms = by_section["KEY_TERMS"]
+    assert "From the web" not in terms["body"]
+    assert "From the submission (slip.txt): Limit USD 40m." in terms["body"]
+    assert all(not source["id"].startswith("web:") for source in terms["sources"])
 
-    def fake(*, system_prompt, user_payload, timeout_s=22.0):
-        return {"headline": "Late", "answer": answer}, "GEMINI", "gemini-2.5-flash"
-
-    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
-    with get_session() as db:
-        row = db.get(AiGenerationRecord, generation_ids[0])
-        assert row is not None
-        row.state = "RUNNING"
-        row.finished_at = None
-        db.commit()
-    run_renewal_generation(generation_ids[0])
-    reread = client.get(f"/api/ai/drafts/{manual['draftId']}").json()
+    calls_after = len(calls)
+    web_after = len(web_calls)
+    assert refresh_notes_for_new_file(pid, "hash-slip-40", _STORE) == []
+    assert len(calls) == calls_after
+    assert len(web_calls) == web_after
+    reread = client.get(f"/api/ai/drafts/{first['draftId']}").json()
     assert reread["status"] == "PENDING_REVIEW"
-    assert reread["body"] == manual["body"]
-    assert answer not in reread["body"]
-    pending = client.get("/api/ai/drafts", params={"programmeId": programme["programmeId"], "status": "PENDING_REVIEW"}).json()
-    assert [item["draftId"] for item in pending] == [manual["draftId"]]
-    generation = client.get("/api/ai/generations", params={"programmeId": programme["programmeId"]}).json()[0]
-    assert generation["state"] == "DISCARDED"
-    assert generation["draftId"] is None
+    assert reread["body"] == first["body"]
+    listed = client.get("/api/ai/drafts", params={"programmeId": pid, "status": "PENDING_REVIEW"}).json()
+    assert [item["draftId"] for item in listed if item["section"] == "EXECUTIVE_SUMMARY"] == [first["draftId"]]
+    assert len(calls) == calls_after
 
-    with get_session() as db:
-        row = db.get(AiGenerationRecord, generation_ids[0])
-        assert row is not None
-        row.state = "RUNNING"
-        row.finished_at = None
-        row.draft_id = None
-        db.commit()
-    accepted = client.post(f"/api/ai/drafts/{manual['draftId']}/accept", json={"author": "Underwriter"})
+    _add_submission(pid, filename="slip-2.txt", excerpt="Limit USD 55m.", source_hash="hash-slip-55")
+    second = refresh_notes_for_new_file(pid, "hash-slip-55", _STORE)
+    assert len(second) == 2
+    assert len(calls) == calls_after + 2
+    superseded = client.get(f"/api/ai/drafts/{first['draftId']}").json()
+    assert superseded["status"] == "SUPERSEDED"
+    assert superseded["body"] == first["body"]
+    stale = client.patch(f"/api/ai/drafts/{first['draftId']}", json={"body": "This edit must not land."})
+    assert stale.status_code == 409
+    pending_now = client.get("/api/ai/drafts", params={"programmeId": pid, "status": "PENDING_REVIEW"}).json()
+    latest = next(item for item in pending_now if item["section"] == "EXECUTIVE_SUMMARY")
+    assert latest["draftId"] != first["draftId"]
+    assert latest["status"] == "PENDING_REVIEW"
+    assert "Limit USD 55m." in latest["body"]
+    assert "From the web (https://example.test/farmers):" in latest["body"]
+    web_ids = [source["id"] for source in latest["sources"] if source["label"] == "Public web"]
+    submission_ids = [source["id"] for source in latest["sources"] if source["label"] == "Submission"]
+    assert web_ids == ["web:https://example.test/farmers"]
+    assert submission_ids and all(item.startswith("submission:") for item in submission_ids)
+    assert set(web_ids).isdisjoint(submission_ids)
+
+    edited = "From the submission (slip-2.txt): Limit USD 55m. Underwriter reviewed this before accepting."
+    patched = client.patch(f"/api/ai/drafts/{latest['draftId']}", json={"body": edited})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["body"] == edited
+    accepted = client.post(f"/api/ai/drafts/{latest['draftId']}/accept", json={"author": "Underwriter"})
     assert accepted.status_code == 200, accepted.text
-    run_renewal_generation(generation_ids[0])
-    notes = client.get(f"/api/contracts/{programme['programmeId']}/notes").json()
+    notes = client.get(f"/api/contracts/{pid}/notes").json()
     saved = next(note for note in notes if note["noteId"] == accepted.json()["acceptedNoteId"])
-    assert saved["body"] == manual["body"]
-    assert answer not in saved["body"]
-    still = client.get(f"/api/ai/drafts/{manual['draftId']}").json()
-    assert still["status"] == "ACCEPTED"
-    assert still["body"] == manual["body"]
-    final_gen = client.get("/api/ai/generations", params={"programmeId": programme["programmeId"]}).json()[0]
-    assert final_gen["state"] == "DISCARDED"
+    assert saved["body"] == edited
 
 
-def test_late_provider_result_does_not_replace_a_dismissed_draft(monkeypatch):
-    answer = "Late provider text after dismiss."
-    _settings(sectionModes={"KEY_TERMS": "DRAFT_ON_RENEWAL"}, sectionInstructions={"KEY_TERMS": "Keep the terms."})
-    programme = _create("LateDismiss", status="BOUND", limit=40)
-    notes_before = client.get(f"/api/contracts/{programme['programmeId']}/notes").json()
-    generation_ids = schedule_renewal_generations(programme["programmeId"], _STORE)
-    manual = _manual(programme["programmeId"], "KEY_TERMS", question="Dismiss this draft.")
-    dismissed = client.post(f"/api/ai/drafts/{manual['draftId']}/dismiss")
-    assert dismissed.status_code == 200, dismissed.text
+def test_file_refresh_without_a_provider_quotes_sources_and_does_not_invent(monkeypatch):
+    _forbid_location_reads(monkeypatch)
 
-    def fake(*, system_prompt, user_payload, timeout_s=22.0):
-        return {"headline": "Late", "answer": answer}, "GEMINI", "gemini-2.5-flash"
+    def fail(*, system_prompt, user_payload, timeout_s=22.0):
+        return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
 
-    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fake)
-    with get_session() as db:
-        row = db.get(AiGenerationRecord, generation_ids[0])
-        assert row is not None
-        row.state = "RUNNING"
-        row.finished_at = None
-        db.commit()
-    run_renewal_generation(generation_ids[0])
-    reread = client.get(f"/api/ai/drafts/{manual['draftId']}").json()
-    assert reread["status"] == "DISMISSED"
-    assert reread["body"] == manual["body"]
-    assert answer not in reread["body"]
-    assert client.get(f"/api/contracts/{programme['programmeId']}/notes").json() == notes_before
-    generation = client.get("/api/ai/generations", params={"programmeId": programme["programmeId"]}).json()[0]
-    assert generation["state"] == "DISCARDED"
-    assert generation["draftId"] is None
+    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fail)
+    monkeypatch.setattr(
+        "app.services.kraken_ask.fetch_public_web",
+        lambda query: [WebExcerpt(title="Page", url="https://example.test/page", excerpt="Web line with no limit.")],
+    )
+    _settings(
+        sectionModes={"EXECUTIVE_SUMMARY": "ON_NEW_FILES", "LOSS_EXPERIENCE": "ON_NEW_FILES"},
+        sectionInstructions={
+            "EXECUTIVE_SUMMARY": "Record the public web separately from the submission.",
+            "LOSS_EXPERIENCE": "Use the submission only.",
+        },
+    )
+    programme = _create("FileFallback")
+    pid = programme["programmeId"]
+    _add_submission(pid, filename="loss.txt", excerpt="One claim of USD 3m.", source_hash="hash-loss-3")
+    refresh_notes_for_new_file(pid, "hash-loss-3", _STORE)
+    pending = client.get("/api/ai/drafts", params={"programmeId": pid, "status": "PENDING_REVIEW"}).json()
+    executive = next(item for item in pending if item["section"] == "EXECUTIVE_SUMMARY")
+    loss = next(item for item in pending if item["section"] == "LOSS_EXPERIENCE")
+    assert executive["sourcedFallback"] is True
+    assert executive["body"].startswith(FALLBACK_OPENING)
+    assert "From the submission (loss.txt): One claim of USD 3m." in executive["body"]
+    assert "From the web (https://example.test/page): Web line with no limit." in executive["body"]
+    assert "USD 999" not in executive["body"]
+    assert {source["label"] for source in executive["sources"]} == {"Submission", "Public web"}
+    assert "From the web" not in loss["body"]
+    assert "No public web excerpt was used." in loss["body"]
+    assert "One claim of USD 3m." in loss["body"]
+    assert all(source["label"] == "Submission" for source in loss["sources"])
 
 
 def test_renewal_survives_a_drafting_error_without_logging_note_text(monkeypatch, caplog):
@@ -665,25 +721,6 @@ def test_renewal_survives_a_drafting_error_without_logging_note_text(monkeypatch
     assert secret not in caplog.text
     assert "RuntimeError" in caplog.text
     assert renewed.json()["programmeId"] != programme["programmeId"]
-
-
-def test_provider_failure_on_renewal_stores_a_fallback_draft(monkeypatch):
-    def fail(*, system_prompt, user_payload, timeout_s=22.0):
-        return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
-
-    monkeypatch.setattr("app.services.kraken_ask.complete_json_agnostic", fail)
-    _settings(sectionModes={"LOSS_EXPERIENCE": "DRAFT_ON_RENEWAL"}, sectionInstructions={"LOSS_EXPERIENCE": "Mention claims only."})
-    programme = _create("FallbackRenew", status="BOUND", treatyYear=2026, renewalPeriod="J26")
-    renewed = client.post(f"/api/contracts/{programme['programmeId']}/renew", json={})
-    assert renewed.status_code == 200, renewed.text
-    new_id = renewed.json()["programmeId"]
-    generation = client.get("/api/ai/generations", params={"programmeId": new_id}).json()[0]
-    assert generation["state"] == "FALLBACK"
-    draft = client.get(f"/api/ai/drafts/{generation['draftId']}").json()
-    assert draft["sourcedFallback"] is True
-    assert draft["provider"] == "DATA_SYNTHESIS"
-    assert draft["body"].startswith(FALLBACK_OPENING)
-    assert "Mention claims only." in draft["body"]
 
 
 def test_free_question_without_provider_uses_stored_line_and_contribution(monkeypatch):

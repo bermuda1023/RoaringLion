@@ -9,8 +9,7 @@ const OTHER_DEFAULT_MODELS = new Set(['gpt-4o', 'claude-sonnet-4-20250514', 'gem
 
 const MODE_OPTIONS: { value: SectionMode; label: string }[] = [
   { value: 'OFF', label: 'Off' },
-  { value: 'MANUAL', label: 'Manual' },
-  { value: 'DRAFT_ON_RENEWAL', label: 'Draft on renewal' },
+  { value: 'ON_NEW_FILES', label: 'When new files arrive' },
 ];
 
 export function AiSettingsPage({ onBack }: { onBack: () => void }) {
@@ -108,7 +107,7 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
       </div>
       <h2>AI settings</h2>
       <p className="ask-muted">
-        Process flow for notes on the platform. Each section can be Off, Manual, or Draft on renewal. Instructions are the skill-style text for that section.
+        Each section is Off, or it refreshes when a new submission file arrives for that programme. The draft stays as it is until then, including across page loads. The instruction is the skill-style text for that section. The executive summary may use the submission and the public web. Another section uses the web only when its instruction says so.
       </p>
       <p className="ask-muted">Provider choices stay separate from section modes. A blank API key keeps the saved key.</p>
       {settingsQ.isError ? <div className="error-banner">{String((settingsQ.error as Error).message)}</div> : null}

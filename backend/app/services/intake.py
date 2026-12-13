@@ -1133,8 +1133,22 @@ class SubmissionIntakeService:
         if parsed.file_kind in (IntakeFileKind.PDF, IntakeFileKind.EXCEL, IntakeFileKind.TEXT):
             self._persist_raw_submission_file(draft_id, filename, raw_bytes)
 
+        self._refresh_note_drafts(target_programme_id, source_hash)
         gc.collect()
         return self._apply_group_sizes([self._record_to_out(rec)])[0]
+
+    def _refresh_note_drafts(self, programme_id: str | None, source_hash: str) -> None:
+        """Refresh note sections after a new file is stored. A failure does not undo the file."""
+        if not programme_id or not source_hash:
+            return
+        try:
+            from app.services.kraken_ask import refresh_notes_for_new_file
+
+            refresh_notes_for_new_file(programme_id, source_hash, self.contract_store)
+        except Exception as exc:
+            from app.services.kraken_ask import log_draft_error
+
+            log_draft_error(programme_id, "submission", exc, trigger="FILES")
 
     # ─────────────────────────── Door 2: Email ───────────────────────────
 
@@ -2139,6 +2153,7 @@ class SubmissionIntakeService:
             if self.on_cms_mutated:
                 self.on_cms_mutated()
 
+            self._refresh_note_drafts(contract.programme_id, rec.source_hash)
             return SubmissionConfirmResponse(
                 draft=self._record_to_out(rec),
                 contract=contract,

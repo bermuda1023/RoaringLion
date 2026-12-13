@@ -127,6 +127,13 @@ export function createDraft(body: {
   return postJson<NoteDraft>('/api/ai/drafts', body);
 }
 
+export function updateDraft(draftId: string, body: string): Promise<NoteDraft> {
+  return fetchJson<NoteDraft>(`/api/ai/drafts/${encodeURIComponent(draftId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ body }),
+  });
+}
+
 export function acceptDraft(draftId: string, author: string): Promise<NoteDraft> {
   return postJson<NoteDraft>(`/api/ai/drafts/${encodeURIComponent(draftId)}/accept`, { author });
 }

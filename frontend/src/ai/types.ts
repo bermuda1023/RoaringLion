@@ -4,7 +4,7 @@ export type AiProviderType = 'AUTO' | 'OPENAI' | 'ANTHROPIC' | 'GEMINI' | 'GROK'
 export type AutomationMode = 'COPILOT' | 'AUTO_PIPELINE';
 export type NoteScope = 'programme' | 'cedent';
 export type DraftStatus = 'PENDING_REVIEW' | 'DISMISSED' | 'ACCEPTED' | 'SUPERSEDED';
-export type DraftTrigger = 'MANUAL' | 'RENEWAL';
+export type DraftTrigger = 'MANUAL' | 'RENEWAL' | 'FILES';
 export type GenerationState = 'RUNNING' | 'READY' | 'FALLBACK' | 'DISCARDED';
 
 export interface AiGeneration {

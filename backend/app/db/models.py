@@ -546,7 +546,7 @@ class ProgrammeModelRecipeRecord(Base):
 
 
 class AiNoteDraftRecord(Base):
-    """Reviewable Ask Kraken note draft. Body is immutable after insert."""
+    """Reviewable Ask Kraken note draft. The body can be edited while it is pending review."""
 
     __tablename__ = "ai_note_drafts"
 

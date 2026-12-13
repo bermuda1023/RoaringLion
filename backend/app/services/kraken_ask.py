@@ -1,20 +1,24 @@
-"""Contextual Ask Kraken and per-section renewal drafts.
+"""Contextual Ask Kraken and per-section note drafts.
 
-Comparisons use stored programme terms, claim counts, recipe peril TIV, and the
-anchor-state exposure aggregate. They do not run the loss model or read location rows.
-Draft bodies are immutable. Renewal calls the configured provider after commit, on a
-background task with its own database session.
+A section that is on stays as it is until a new submission file arrives for that
+programme, then its pending draft is refreshed from the submission text. Off writes
+nothing. The pending body can be edited, and accepting appends that exact text to a
+note. File refresh uses submission excerpts and, when allowed, public web excerpts.
+It does not read location rows.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import Field
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
@@ -25,6 +29,7 @@ from app.db.models import (
     ContractNoteRecord,
     ContractRecord,
     ProgrammeModelRecipeRecord,
+    SubmissionDraftRecord,
 )
 from app.exposure.catalog import anchor_state_tiv
 from app.models.common import CamelModel
@@ -205,6 +210,10 @@ class AcceptDraftRequest(CamelModel):
     author: str = "Underwriter"
 
 
+class UpdateDraftRequest(CamelModel):
+    body: str
+
+
 class AiNoteDraftOut(CamelModel):
     draft_id: str
     programme_id: str
@@ -241,12 +250,13 @@ class AiGenerationOut(CamelModel):
     finished_at: str | None = None
 
 
-def log_draft_error(programme_id: str, section: str, exc: BaseException) -> None:
-    """Log a renewal drafting failure without note text, prompts, or credentials."""
+def log_draft_error(programme_id: str, section: str, exc: BaseException, *, trigger: str = "RENEWAL") -> None:
+    """Log a drafting failure without note text, prompts, or credentials."""
     logger.warning(
-        "renewal draft failed programme=%s section=%s trigger=RENEWAL error=%s",
+        "note draft failed programme=%s section=%s trigger=%s error=%s",
         programme_id,
         section,
+        trigger,
         type(exc).__name__,
     )
 
@@ -1157,40 +1167,288 @@ def list_generations(programme_id: str, store: ContractStore) -> list[AiGenerati
         return [_generation_out(row) for row in rows]
 
 
-def schedule_renewal_generations(programme_id: str, store: ContractStore) -> list[str]:
-    """Create RUNNING generation rows. Does not call a provider."""
-    programme = store.get_contract(programme_id)
-    if programme is None:
-        return []
-    settings = get_ai_settings()
-    prior, _skipped = _find_prior_bound(store, programme)
-    prior_id = prior.programme_id if prior else None
-    created: list[str] = []
-    now = _now()
+@dataclass(frozen=True)
+class WebExcerpt:
+    title: str
+    url: str
+    excerpt: str
+
+
+def fetch_public_web(query: str) -> list[WebExcerpt]:
+    """Public web excerpts for a note section.
+
+    The default does not call the network. A deployment can replace this function.
+    Tests pass a fixture instead of calling the live web.
+    """
+    del query
+    return []
+
+
+def instruction_allows_web(instruction: str) -> bool:
+    text = instruction or ""
+    return bool(re.search(r"\bweb\b|\binternet\b|public source", text, re.IGNORECASE))
+
+
+def section_may_use_web(section: str, instruction: str) -> bool:
+    if section == "EXECUTIVE_SUMMARY":
+        return True
+    return instruction_allows_web(instruction)
+
+
+def _excerpt_from_extracted(raw: str) -> str:
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    text = str(data.get("rawExcerpt") or data.get("raw_excerpt") or "").strip()
+    return text[:2000]
+
+
+def _submission_files(programme_id: str) -> list[dict[str, str]]:
+    """Submission text already stored for this programme. Does not read location rows."""
     with get_session() as db:
-        for section in SECTION_KEYS:
-            if settings.section_modes.get(section) != "DRAFT_ON_RENEWAL":
-                continue
-            key = f"renewal:{programme_id}:{prior_id or 'none'}:{section}"
-            existing = db.query(AiGenerationRecord).filter(AiGenerationRecord.idempotency_key == key).first()
-            if existing is not None:
-                continue
-            generation_id = f"aig-{uuid.uuid4().hex[:8]}"
-            db.add(
-                AiGenerationRecord(
-                    generation_id=generation_id,
-                    programme_id=programme_id,
-                    prior_programme_id=prior_id,
-                    section=section,
-                    trigger="RENEWAL",
-                    state="RUNNING",
-                    idempotency_key=key,
-                    started_at=now,
+        rows = (
+            db.query(SubmissionDraftRecord)
+            .filter(
+                or_(
+                    SubmissionDraftRecord.target_programme_id == programme_id,
+                    SubmissionDraftRecord.confirmed_programme_id == programme_id,
                 )
             )
-            created.append(generation_id)
-        db.commit()
+            .order_by(SubmissionDraftRecord.created_at.asc())
+            .all()
+        )
+        files: list[dict[str, str]] = []
+        for row in rows:
+            files.append(
+                {
+                    "filename": row.source_filename or "submission",
+                    "sourceHash": row.source_hash or "",
+                    "excerpt": _excerpt_from_extracted(row.extracted_json),
+                }
+            )
+        return files
+
+
+def _file_fallback_body(
+    *,
+    instruction: str,
+    files: list[dict[str, str]],
+    web: list[WebExcerpt],
+) -> str:
+    lines = [FALLBACK_OPENING, "No figure was invented."]
+    if instruction:
+        lines.append(f"Section instruction on file: {instruction}")
+    if not files:
+        lines.append("From the submission: no submission text is stored for this programme.")
+    for item in files:
+        excerpt = item["excerpt"].strip()
+        name = item["filename"]
+        if excerpt:
+            lines.append(f"From the submission ({name}): {excerpt}")
+        else:
+            lines.append(f"From the submission ({name}): the file is on file and no figures were extracted.")
+    if web:
+        for item in web:
+            lines.append(f"From the web ({item.url}): {item.excerpt}")
+    else:
+        lines.append("No public web excerpt was used.")
+    return "\n".join(lines)
+
+
+def _compose_from_files(
+    *,
+    section: str,
+    instruction: str,
+    files: list[dict[str, str]],
+    web: list[WebExcerpt],
+) -> tuple[str, str, str, str, bool]:
+    payload: dict[str, Any] = {
+        "section": section,
+        "instruction": instruction,
+        "submissionFiles": files,
+    }
+    if web:
+        payload["webExcerpts"] = [
+            {"title": item.title, "url": item.url, "excerpt": item.excerpt} for item in web
+        ]
+    system_prompt = (
+        "You are writing one section of a reinsurance programme note. "
+        "Follow the section instruction. "
+        "Use only the submission file excerpts and, when web excerpts are present, those web excerpts. "
+        "Do not invent a figure, a date, or a name that is not in those excerpts. "
+        "When a sentence uses a submission excerpt, start it with 'From the submission:'. "
+        "When a sentence uses a web excerpt, start it with 'From the web:'. "
+        "If an excerpt has no figure, do not add one. "
+        "Return JSON with keys headline and answer. The answer is the full note body."
+    )
+    parsed: dict[str, Any] | None = None
+    provider = "DATA_SYNTHESIS"
+    model = "actuarial-deterministic-v1"
+    try:
+        parsed, provider, model = complete_json_agnostic(
+            system_prompt=system_prompt, user_payload=payload, timeout_s=22.0
+        )
+    except Exception:
+        parsed = None
+    answer = ""
+    headline = ""
+    if isinstance(parsed, dict):
+        answer = str(parsed.get("answer") or "").strip()
+        headline = str(parsed.get("headline") or "").strip()
+    if answer and provider != "DATA_SYNTHESIS":
+        return headline or _default_headline(section), answer, provider, model, False
+    return (
+        _default_headline(section),
+        _file_fallback_body(instruction=instruction, files=files, web=web),
+        "DATA_SYNTHESIS",
+        "actuarial-deterministic-v1",
+        True,
+    )
+
+
+def _sources_for_files(files: list[dict[str, str]], web: list[WebExcerpt]) -> list[AiSourceRef]:
+    sources = [
+        AiSourceRef(
+            id=f"submission:{item['sourceHash'] or item['filename']}",
+            label="Submission",
+            detail=f"{item['filename']}: {item['excerpt'][:240]}",
+        )
+        for item in files
+    ]
+    for item in web:
+        sources.append(AiSourceRef(id=f"web:{item.url}", label="Public web", detail=item.excerpt[:240]))
+    return sources
+
+
+def _insert_file_draft(
+    *,
+    programme_id: str,
+    section: str,
+    source_hash: str,
+    headline: str,
+    body: str,
+    provider: str,
+    model: str,
+    sourced_fallback: bool,
+    instruction: str,
+    sources: list[AiSourceRef],
+) -> str | None:
+    """Write one pending draft for this file hash. The same hash does not rewrite it."""
+    key = f"files:{programme_id}:{section}:{source_hash}"
+    now = _now()
+    draft_id = f"aid-{uuid.uuid4().hex[:8]}"
+    comparison = PriorBoundComparison(
+        current_programme_id=programme_id,
+        comparable=False,
+        unavailable_reason="Draft refreshed from submission files. No renewal comparison was loaded.",
+    )
+    with get_session() as db:
+        existing = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.idempotency_key == key).first()
+        if existing is not None:
+            return None
+        pending = (
+            db.query(AiNoteDraftRecord)
+            .filter(
+                AiNoteDraftRecord.programme_id == programme_id,
+                AiNoteDraftRecord.section == section,
+                AiNoteDraftRecord.status == "PENDING_REVIEW",
+            )
+            .order_by(AiNoteDraftRecord.created_at.desc())
+            .all()
+        )
+        supersedes = pending[0].draft_id if pending else None
+        for row in pending:
+            row.status = "SUPERSEDED"
+            row.updated_at = now
+        draft = AiNoteDraftRecord(
+            draft_id=draft_id,
+            programme_id=programme_id,
+            prior_programme_id=None,
+            section=section,
+            category=SECTION_CATEGORY[section],
+            scope="programme",
+            status="PENDING_REVIEW",
+            body=body,
+            sourced_fallback=sourced_fallback,
+            question="",
+            instruction=instruction,
+            headline=headline,
+            sources_json=json.dumps([source.model_dump() for source in sources]),
+            comparison_json=comparison.model_dump_json(),
+            provider=provider,
+            model=model,
+            trigger="FILES",
+            idempotency_key=key,
+            supersedes_draft_id=supersedes,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(draft)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return None
+        return draft_id
+
+
+def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: ContractStore) -> list[str]:
+    """Refresh on sections when a new submission file arrives.
+
+    The same source hash does not rewrite a section. Off sections are left untouched.
+    Listing drafts does not call this. Location rows are not read.
+    """
+    file_hash = (source_hash or "").strip()
+    if not file_hash or store.get_contract(programme_id) is None:
+        return []
+    settings = get_ai_settings()
+    programme = store.get_contract(programme_id)
+    cedent = programme.cedent_name if programme is not None else ""
+    name = programme.programme_name if programme is not None else ""
+    created: list[str] = []
+    files = _submission_files(programme_id)
+    for section in SECTION_KEYS:
+        if settings.section_modes.get(section) != "ON_NEW_FILES":
+            continue
+        key = f"files:{programme_id}:{section}:{file_hash}"
+        with get_session() as db:
+            existing = db.query(AiNoteDraftRecord).filter(AiNoteDraftRecord.idempotency_key == key).first()
+            if existing is not None:
+                continue
+        instruction = settings.section_instructions.get(section, "")
+        web: list[WebExcerpt] = []
+        if section_may_use_web(section, instruction):
+            web = list(fetch_public_web(f"{cedent} {name}".strip()))
+        headline, body, provider, model, sourced_fallback = _compose_from_files(
+            section=section,
+            instruction=instruction,
+            files=files,
+            web=web,
+        )
+        draft_id = _insert_file_draft(
+            programme_id=programme_id,
+            section=section,
+            source_hash=file_hash,
+            headline=headline,
+            body=body,
+            provider=provider,
+            model=model,
+            sourced_fallback=sourced_fallback,
+            instruction=instruction,
+            sources=_sources_for_files(files, web),
+        )
+        if draft_id:
+            created.append(draft_id)
     return created
+
+
+def schedule_renewal_generations(programme_id: str, store: ContractStore) -> list[str]:
+    """Renewal does not draft notes. A new submission file refreshes a section that is on."""
+    del programme_id, store
+    return []
 
 
 def _mark_generation(generation_id: str, state: str, draft_id: str | None = None) -> None:
@@ -1333,6 +1591,29 @@ def run_renewal_generation(generation_id: str) -> None:
             _mark_generation(generation_id, "DISCARDED")
         except Exception as mark_exc:
             log_draft_error(programme_id or "unknown", section or "unknown", mark_exc)
+
+
+def update_draft_body(draft_id: str, body: str) -> AiNoteDraftOut:
+    """Replace the pending draft text. Accept then appends this exact text to a note."""
+    text = (body or "").strip()
+    if not text:
+        raise KrakenAskError(422, "Draft text is empty.")
+    if len(text) > 20000:
+        raise KrakenAskError(422, "Draft text is too long.")
+    now = _now()
+    with get_session() as db:
+        row = db.get(AiNoteDraftRecord, draft_id)
+        if row is None:
+            raise KrakenAskError(404, "Draft not found")
+        if row.status == "SUPERSEDED":
+            raise KrakenAskError(409, "This draft was superseded by a later run.")
+        if row.status != "PENDING_REVIEW":
+            raise KrakenAskError(409, "This draft can no longer be edited.")
+        row.body = text
+        row.updated_at = now
+        db.commit()
+        db.refresh(row)
+        return _draft_out(row)
 
 
 def accept_draft(draft_id: str, author: str, store: ContractStore) -> AiNoteDraftOut:
