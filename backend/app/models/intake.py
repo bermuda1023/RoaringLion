@@ -96,6 +96,8 @@ class IntakeExtractedData(CamelModel):
     field_confidence: dict[str, float] = {}
     warnings: list[str] = []
     raw_excerpt: str = ""
+    # Field names the reviewer saved. A later read must not overwrite them.
+    edited_fields: list[str] = []
 
 
 class ProgrammeMatchCandidate(CamelModel):

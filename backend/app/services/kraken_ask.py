@@ -1206,64 +1206,101 @@ def _excerpt_from_extracted(raw: str) -> str:
     return text[:2000]
 
 
-def _excerpt_from_stored_pdf(draft_id: str, filename: str) -> str:
-    """Read a stored PDF when the saved excerpt is empty or the pictures were unread.
+def _reread_empty_draft(db: Any, row: SubmissionDraftRecord) -> str:
+    """Re-read a stored file when its visible fields are still empty. Keeps reviewer edits.
 
-    Screenshot pages are sent to the configured provider. This does not read
-    location rows.
+    Does not read location rows. A missing file leaves the stored excerpt as it is.
     """
+    from app.models.intake import IntakeExtractedData
     from app.services.intake import find_raw_submission_file
-    from app.services.intake_parsers import pdf_text_from_bytes
+    from app.services.intake_parsers import extraction_needs_reread, parse_submission_bytes, preserve_edited_fields
 
-    path = find_raw_submission_file(draft_id, filename)
+    try:
+        saved = IntakeExtractedData(**json.loads(row.extracted_json or "{}"))
+    except (json.JSONDecodeError, ValueError):
+        return ""
+    if not extraction_needs_reread(saved, row.source_file_type or ""):
+        return (saved.raw_excerpt or "").strip()[:2000]
+    path = find_raw_submission_file(row.draft_id, row.source_filename or "")
     if path is None:
-        return ""
+        return (saved.raw_excerpt or "").strip()[:2000]
     try:
-        raw = path.read_bytes()
-    except OSError:
-        logger.warning("Could not read stored submission %s", draft_id)
-        return ""
-    if not raw:
-        return ""
-    try:
-        text = pdf_text_from_bytes(raw)
+        parsed = parse_submission_bytes(path.read_bytes(), filename=row.source_filename or path.name)
     except Exception as exc:
-        logger.warning("Could not read text from stored PDF %s: %s", draft_id, type(exc).__name__)
-        return ""
-    return text.strip()[:2000]
+        logger.warning("Could not re-read stored submission %s: %s", row.draft_id, type(exc).__name__)
+        return (saved.raw_excerpt or "").strip()[:2000]
+    merged = preserve_edited_fields(saved, parsed.extracted)
+    if merged.model_dump() != saved.model_dump():
+        row.extracted_json = merged.model_dump_json()
+        row.overall_confidence = parsed.overall_confidence
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+    return (merged.raw_excerpt or "").strip()[:2000]
 
 
-def _remember_recovered_excerpt(db: Any, row: SubmissionDraftRecord, excerpt: str) -> None:
-    """Write a recovered excerpt back onto the draft. Leaves every other field."""
-    try:
-        data = json.loads(row.extracted_json or "{}")
-    except json.JSONDecodeError:
-        return
-    if not isinstance(data, dict):
-        return
-    from app.services.intake_parsers import picture_excerpt_is_unread
+def _note_was_edited(row: AiNoteDraftRecord) -> bool:
+    return row.updated_at != row.created_at
 
-    current = str(data.get("rawExcerpt") or data.get("raw_excerpt") or "").strip()
-    if current and not picture_excerpt_is_unread(current):
-        return
-    if picture_excerpt_is_unread(current) and picture_excerpt_is_unread(excerpt):
-        return
-    stored = excerpt[:2000]
-    data["rawExcerpt"] = stored
-    data["raw_excerpt"] = stored
-    row.extracted_json = json.dumps(data)
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
+
+def _empty_note_body(body: str) -> bool:
+    text = (body or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "no figures were extracted",
+            "pictures were not read",
+            "unread fields were not filled",
+            "no submission text is stored",
+        )
+    )
+
+
+def _rewrite_unedited_empty_notes(
+    programme_id: str,
+    files: list[dict[str, str]],
+    settings: Any,
+) -> None:
+    """Replace a pending fallback that still says nothing was read, unless the reviewer edited it."""
+    with get_session() as db:
+        rows = (
+            db.query(AiNoteDraftRecord)
+            .filter(
+                AiNoteDraftRecord.programme_id == programme_id,
+                AiNoteDraftRecord.status == "PENDING_REVIEW",
+                AiNoteDraftRecord.trigger == "FILES",
+            )
+            .all()
+        )
+        for row in rows:
+            if settings.section_modes.get(row.section) != "ON_NEW_FILES":
+                continue
+            if _note_was_edited(row) or not _empty_note_body(row.body):
+                continue
+            instruction = settings.section_instructions.get(row.section, "")
+            headline, body, provider, model, sourced_fallback = _compose_from_files(
+                section=row.section,
+                instruction=instruction,
+                files=files,
+                web=[],
+            )
+            row.headline = headline
+            row.body = body
+            row.provider = provider
+            row.model = model
+            row.sourced_fallback = sourced_fallback
+            row.sources_json = json.dumps([source.model_dump() for source in _sources_for_files(files, [])])
+            row.updated_at = row.created_at
+            db.commit()
 
 
 def _submission_files(programme_id: str) -> list[dict[str, str]]:
     """Submission text for this programme.
 
-    Uses the stored excerpt. When that excerpt is empty, or it only says the
-    pictures were not read, and the file is a PDF, reads the stored attachment.
-    Picture pages go to the configured provider. Does not read location rows.
+    Uses the stored excerpt. When the visible fields are still empty, re-reads
+    the stored PDF, spreadsheet, or text and fills those fields. Reviewer edits
+    stay. Does not read location rows.
     """
     with get_session() as db:
         rows = (
@@ -1277,19 +1314,13 @@ def _submission_files(programme_id: str) -> list[dict[str, str]]:
             .order_by(SubmissionDraftRecord.created_at.asc())
             .all()
         )
-        from app.services.intake_parsers import picture_excerpt_is_unread
-
         files: list[dict[str, str]] = []
         for row in rows:
             excerpt = _excerpt_from_extracted(row.extracted_json)
             filename = row.source_filename or "submission"
             file_type = (row.source_file_type or "").upper()
-            if (not excerpt or picture_excerpt_is_unread(excerpt)) and (
-                file_type == "PDF" or filename.lower().endswith(".pdf")
-            ):
-                excerpt = _excerpt_from_stored_pdf(row.draft_id, filename) or excerpt
-                if excerpt:
-                    _remember_recovered_excerpt(db, row, excerpt)
+            if file_type in {"PDF", "EXCEL", "TEXT"}:
+                excerpt = _reread_empty_draft(db, row) or excerpt
             files.append(
                 {
                     "filename": filename,
@@ -1427,6 +1458,8 @@ def _insert_file_draft(
             .order_by(AiNoteDraftRecord.created_at.desc())
             .all()
         )
+        if any(_note_was_edited(row) for row in pending):
+            return None
         supersedes = pending[0].draft_id if pending else None
         for row in pending:
             row.status = "SUPERSEDED"
@@ -1478,6 +1511,7 @@ def refresh_notes_for_new_file(programme_id: str, source_hash: str, store: Contr
     name = programme.programme_name if programme is not None else ""
     created: list[str] = []
     files = _submission_files(programme_id)
+    _rewrite_unedited_empty_notes(programme_id, files, settings)
     for section in SECTION_KEYS:
         if settings.section_modes.get(section) != "ON_NEW_FILES":
             continue

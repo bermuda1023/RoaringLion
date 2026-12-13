@@ -432,6 +432,13 @@ export function SubmissionReviewCard({
         )}
       </section>
 
+      {extracted.rawExcerpt && (
+        <section className="inbox-mapping" data-testid="submission-reading">
+          <h3>Reading</h3>
+          <p className="inbox-note">{extracted.rawExcerpt}</p>
+        </section>
+      )}
+
       <div
         style={{
           display: 'grid',

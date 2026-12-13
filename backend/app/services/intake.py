@@ -74,7 +74,9 @@ from app.services.intake_parsers import (
     MIN_YELT_TRIALS,
     _merge_yearly_exposures,
     extract_claims_and_exposure_from_bytes,
+    extraction_needs_reread,
     parse_submission_bytes,
+    preserve_edited_fields,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
@@ -919,6 +921,103 @@ class SubmissionIntakeService:
                 return self._record_to_out(rec)
         return None
 
+    def _find_unreadable_pending(
+        self,
+        *,
+        source_hash: str,
+        door: IntakeDoor,
+        target_programme_id: str | None,
+    ) -> str | None:
+        """Pending draft of these same bytes whose fields were never read."""
+        if not source_hash:
+            return None
+        with get_session() as db:
+            rows = (
+                db.query(SubmissionDraftRecord)
+                .filter(
+                    SubmissionDraftRecord.source_hash == source_hash,
+                    SubmissionDraftRecord.door == door.value,
+                    SubmissionDraftRecord.status == IntakeDraftStatus.PENDING_REVIEW.value,
+                )
+                .order_by(SubmissionDraftRecord.created_at.asc())
+                .all()
+            )
+            for rec in rows:
+                if (rec.target_programme_id or None) != (target_programme_id or None):
+                    continue
+                try:
+                    extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if extraction_needs_reread(extracted, rec.source_file_type):
+                    return rec.draft_id
+        return None
+
+    def _reuse_or_reread(
+        self,
+        draft_id: str,
+        *,
+        raw_bytes: bytes,
+        filename: str,
+        hint_subject: str,
+    ) -> SubmissionDraftOut:
+        """Return the existing draft. Re-read it when its fields are still empty and unsaved."""
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if rec is None:
+                raise KeyError(draft_id)
+            status = rec.status
+            file_type = rec.source_file_type
+            target_id = rec.target_programme_id
+            source_hash = rec.source_hash
+            try:
+                saved = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+            except (json.JSONDecodeError, ValueError):
+                saved = IntakeExtractedData()
+        if status != IntakeDraftStatus.PENDING_REVIEW.value or not extraction_needs_reread(saved, file_type):
+            current = self.get_draft(draft_id)
+            assert current is not None
+            return self._mark_reused(current)
+
+        parsed = parse_submission_bytes(raw_bytes, filename=filename or "submission", hint_subject=hint_subject)
+        fresh = preserve_edited_fields(saved, parsed.extracted)
+        if fresh.model_dump() == saved.model_dump():
+            current = self.get_draft(draft_id)
+            assert current is not None
+            return self._mark_reused(current)
+
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if rec is None or rec.status != IntakeDraftStatus.PENDING_REVIEW.value:
+                current = self.get_draft(draft_id)
+                assert current is not None
+                return self._mark_reused(current)
+            current_saved = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+            merged = preserve_edited_fields(current_saved, parsed.extracted)
+            rec.extracted_json = merged.model_dump_json()
+            rec.overall_confidence = parsed.overall_confidence
+            sim_id = rec.sim_set_id or self.base_sim_id
+            _, loss_files = self._sim_set_metadata(sim_id)
+            graph = self.sketch_draft_graph(
+                draft_id=rec.draft_id,
+                extracted=merged,
+                sim_set_id=sim_id,
+                loss_files=loss_files,
+                target_programme_id=rec.target_programme_id,
+            )
+            rec.graph_json = graph.model_dump_json()
+            rec.updated_at = _utcnow()
+            if "Re-read the stored file into this draft." not in merged.warnings:
+                merged.warnings.append("Re-read the stored file into this draft.")
+                rec.extracted_json = merged.model_dump_json()
+            db.commit()
+        if file_type in (IntakeFileKind.PDF.value, IntakeFileKind.EXCEL.value, IntakeFileKind.TEXT.value):
+            self._persist_raw_submission_file(draft_id, filename, raw_bytes)
+        self._refresh_note_drafts(target_id, source_hash)
+        updated = self.get_draft(draft_id)
+        assert updated is not None
+        return updated
+
     def ingest_file(
         self,
         *,
@@ -950,13 +1049,17 @@ class SubmissionIntakeService:
         if door == IntakeDoor.DROP_IN and explicit_programme_id is None:
             explicit_programme_id = target_programme_id
 
+        source_hash = hashlib.sha256(raw_bytes).hexdigest()[:24]
         if dedup_key:
             existing = self._get_draft_by_dedup_key(dedup_key)
             if existing is not None:
-                sized = self._apply_group_sizes([existing])[0]
-                return self._mark_reused(sized)
+                return self._reuse_or_reread(
+                    existing.draft_id,
+                    raw_bytes=raw_bytes,
+                    filename=filename,
+                    hint_subject=hint_subject,
+                )
 
-        source_hash = hashlib.sha256(raw_bytes).hexdigest()[:24]
         scoped = self._find_scoped_duplicate(
             source_hash=source_hash,
             group_id=group_id,
@@ -969,8 +1072,25 @@ class SubmissionIntakeService:
                 external_key=dedup_key,
                 draft_id=scoped.draft_id,
             )
-            sized = self._apply_group_sizes([scoped])[0]
-            return self._mark_reused(sized)
+            return self._reuse_or_reread(
+                scoped.draft_id,
+                raw_bytes=raw_bytes,
+                filename=filename,
+                hint_subject=hint_subject,
+            )
+
+        pending_id = self._find_unreadable_pending(
+            source_hash=source_hash,
+            door=door,
+            target_programme_id=explicit_programme_id if explicit_programme_id is not None else target_programme_id,
+        )
+        if pending_id is not None:
+            return self._reuse_or_reread(
+                pending_id,
+                raw_bytes=raw_bytes,
+                filename=filename,
+                hint_subject=hint_subject,
+            )
         parsed = parse_submission_bytes(raw_bytes, filename=filename, hint_subject=hint_subject)
         draft_id = f"sub-{uuid.uuid4().hex[:10]}"
 
@@ -1913,7 +2033,22 @@ class SubmissionIntakeService:
                 rec.sim_set_id = patch.sim_set_id
                 re_sketch = True
             if patch.extracted is not None:
-                extracted = patch.extracted
+                incoming = patch.extracted
+                edited = set(extracted.edited_fields)
+                for name in (
+                    "cedent_name",
+                    "programme_name",
+                    "broker",
+                    "inception_date",
+                    "region_perils",
+                    "layers",
+                    "loss_history",
+                    "raw_excerpt",
+                ):
+                    if getattr(incoming, name) != getattr(extracted, name):
+                        edited.add(name)
+                incoming.edited_fields = sorted(edited)
+                extracted = incoming
                 rec.extracted_json = extracted.model_dump_json()
                 re_sketch = True
 

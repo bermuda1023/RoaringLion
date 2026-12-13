@@ -18,7 +18,12 @@ from app.db.models import AiNoteDraftRecord, SubmissionDraftRecord
 from app.models.phase1 import ContractCreate
 from app.services.contracts import ContractStore
 from app.services.intake import intake_files_dir
-from app.services.intake_parsers import PICTURES_UNREAD_NO_KEY, parse_submission_bytes
+from app.services.intake_parsers import (
+    FIELDS_UNREAD_NO_KEY,
+    PICTURES_UNREAD_NO_KEY,
+    _READING_NOTE,
+    parse_submission_bytes,
+)
 from app.services.kraken_ask import FALLBACK_OPENING, refresh_notes_for_new_file
 from app.services.lineage import LineageRegistry
 from app.services.llm_router import GROK_BASE_URL, SECTION_KEYS, AiSettingsUpdateRequest, save_ai_settings
@@ -192,12 +197,19 @@ def test_text_pdf_is_not_sent_to_the_provider(monkeypatch):
     save_ai_settings(
         AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
     )
-    sentence = "Cedent: Pelican Bay Assurance writes a Florida wind programme on this slip."
+    lines = [
+        "Cedent: Pelican Bay Assurance",
+        "Programme: Gulf Wind",
+        "Inception: 2027-01-01",
+        "Region: Florida wind",
+        "Layer 1: 10m xs 20m",
+    ]
     try:
-        parsed = parse_submission_bytes(_text_pdf([sentence]), filename="pelican_slip.pdf")
+        parsed = parse_submission_bytes(_text_pdf(lines), filename="pelican_slip.pdf")
     finally:
         _clear_settings()
-    assert "Pelican Bay Assurance" in parsed.extracted.raw_excerpt
+    assert parsed.extracted.cedent_name == "Pelican Bay Assurance"
+    assert parsed.extracted.layers[0].limit == 10.0
 
 
 def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
@@ -262,7 +274,8 @@ def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
         assert "25" not in note.body
         assert "No figure was invented." in note.body
         saved = json.loads(stored.extracted_json)
-        assert saved["rawExcerpt"] == _READING
+        assert (saved.get("rawExcerpt") or saved.get("raw_excerpt")) == _READING
+        assert (saved.get("cedentName") or saved.get("cedent_name")) == "Northwind Assurance"
         picture_calls = [
             call
             for call in calls
@@ -272,3 +285,265 @@ def test_notes_draft_from_the_mocked_vision_reading(monkeypatch):
         _assert_page_image_was_sent(picture_calls[0], jpeg)
     finally:
         _clear_settings()
+
+
+def _mock_structured(monkeypatch) -> list[dict]:
+    """Image calls return a reading. Text calls return the same reading when the file has no pictures."""
+    calls: list[dict] = []
+    answer = "Cedent: Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10."
+    payload = {
+        "answer": answer,
+        "cedentName": "Northwind Assurance",
+        "programmeName": "Gulf Wind",
+        "layers": [
+            {"layerCode": "L1", "limit": 40, "attachment": 10, "depositPremium": 7},
+            {"layerCode": "L9", "limit": 25, "attachment": 5, "depositPremium": 1},
+        ],
+    }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append({"url": url, "headers": headers or {}, "body": json or {}, "timeout": timeout})
+        encoded = __import__("json").dumps(payload)
+        return _Response(200, {"choices": [{"message": {"content": encoded}}]})
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    return calls
+
+
+def test_provider_json_fills_visible_fields_and_drops_figures_not_in_the_reading(monkeypatch):
+    raw = _screenshot_pdf(_DRAWN)
+    calls = _mock_structured(monkeypatch)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="harbourline_partial.pdf")
+    finally:
+        _clear_settings()
+    assert calls
+    content = calls[0]["body"]["messages"][-1]["content"]
+    request_text = content[0]["text"] if isinstance(content, list) else str(content)
+    assert _DRAWN not in request_text
+    assert "25" not in request_text
+    assert parsed.extracted.cedent_name == "Northwind Assurance"
+    assert parsed.extracted.programme_name == "Gulf Wind"
+    assert len(parsed.extracted.layers) == 1
+    assert parsed.extracted.layers[0].limit == 40
+    assert parsed.extracted.layers[0].attachment == 10
+    assert parsed.extracted.layers[0].deposit_premium == 0
+    assert "25" not in parsed.extracted.raw_excerpt
+    assert _READING_NOTE in parsed.extracted.warnings
+
+
+def test_spreadsheet_and_text_use_the_same_reading(monkeypatch):
+    import openpyxl
+
+    _mock_structured(monkeypatch)
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["Narrative", "Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10."])
+    buf = io.BytesIO()
+    book.save(buf)
+    book.close()
+    prose = b"Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.\n"
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        excel = parse_submission_bytes(buf.getvalue(), filename="schedule.xlsx")
+        text = parse_submission_bytes(prose, filename="slip.txt")
+    finally:
+        _clear_settings()
+    for parsed in (excel, text):
+        assert parsed.extracted.cedent_name == "Northwind Assurance"
+        assert parsed.extracted.layers[0].limit == 40
+        assert all(layer.limit != 25 for layer in parsed.extracted.layers)
+
+
+def test_mixed_pdf_keeps_the_text_layer_and_reads_the_picture(monkeypatch):
+    from pypdf import PdfReader, PdfWriter
+
+    calls = _mock_structured(monkeypatch)
+    text = _text_pdf(
+        [
+            "Cedent: Pelican Bay Assurance",
+            "Programme: Gulf Wind",
+            "Inception: 2027-01-01",
+            "Region: Florida wind",
+        ]
+    )
+    writer = PdfWriter()
+    writer.append(PdfReader(io.BytesIO(text)))
+    writer.append(PdfReader(io.BytesIO(_screenshot_pdf(_DRAWN))))
+    mixed = io.BytesIO()
+    writer.write(mixed)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(mixed.getvalue(), filename="mixed.pdf")
+    finally:
+        _clear_settings()
+    assert calls
+    assert parsed.extracted.cedent_name == "Pelican Bay Assurance"
+    assert parsed.extracted.layers[0].limit == 40
+    assert all(layer.limit != 25 for layer in parsed.extracted.layers)
+
+
+def test_text_without_a_key_reports_the_gap_and_does_not_invent(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the provider was called without a saved key")
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", boom)
+    save_ai_settings(AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="", section_instructions={}))
+    try:
+        parsed = parse_submission_bytes(
+            b"Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10.\n",
+            filename="slip.txt",
+        )
+    finally:
+        _clear_settings()
+    assert parsed.extracted.raw_excerpt
+    assert "Northwind Assurance" not in parsed.extracted.cedent_name
+    assert parsed.extracted.layers == []
+    assert FIELDS_UNREAD_NO_KEY in parsed.extracted.warnings
+
+
+def test_retry_keeps_a_manual_edit_and_fills_the_unread_fields(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    raw = _screenshot_pdf(_DRAWN)
+    _clear_settings()
+    first = client.post("/api/intake/drop-in", files={"file": ("shot.pdf", raw, "application/pdf")})
+    assert first.status_code == 200, first.text
+    draft = first.json()
+    assert PICTURES_UNREAD_NO_KEY in draft["extracted"]["warnings"]
+    patched = client.patch(
+        f"/api/intake/drafts/{draft['draftId']}",
+        json={"extracted": {**draft["extracted"], "cedentName": "Manual Cedent"}},
+    )
+    assert patched.status_code == 200, patched.text
+    _mock_structured(monkeypatch)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        second = client.post("/api/intake/drop-in", files={"file": ("shot.pdf", raw, "application/pdf")})
+        assert second.status_code == 200, second.text
+        body = second.json()
+        assert body["draftId"] == draft["draftId"]
+        assert body["reusedExisting"] is False
+        assert body["extracted"]["cedentName"] == "Manual Cedent"
+        assert body["extracted"]["programmeName"] == "Gulf Wind"
+        assert body["extracted"]["layers"][0]["limit"] == 40
+        assert all(layer["limit"] != 25 for layer in body["extracted"]["layers"])
+        assert "Re-read the stored file into this draft." in body["extracted"]["warnings"]
+    finally:
+        _clear_settings()
+        client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
+
+
+def test_two_files_are_quoted_together_and_an_edited_note_stays(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    _forbid_location_reads(monkeypatch)
+    client = TestClient(app)
+    created = client.post(
+        "/api/contracts",
+        json={"cedentName": "Placeholder Cedent", "programmeName": "Partial XL", "limit": 25},
+    )
+    assert created.status_code == 200, created.text
+    programme_id = created.json()["programmeId"]
+    slip = _text_pdf(
+        [
+            "Cedent: Pelican Bay Assurance",
+            "Programme: Gulf Wind",
+            "Inception: 2027-01-01",
+            "Region: Florida wind",
+            "Layer 1: 10m xs 20m",
+        ]
+    )
+    text_drop = client.post(
+        "/api/intake/drop-in",
+        data={"programme_id": programme_id},
+        files={"file": ("pelican_slip.pdf", slip, "application/pdf")},
+    )
+    assert text_drop.status_code == 200, text_drop.text
+    assert text_drop.json()["extracted"]["cedentName"] == "Pelican Bay Assurance"
+
+    calls: list[dict] = []
+    answer = "Cedent: Northwind Assurance\nProgramme: Gulf Wind\nCover 40 excess 10."
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append({"body": json or {}})
+        content = ((json or {}).get("messages") or [{}, {}])[-1].get("content")
+        text = content if isinstance(content, str) else ""
+        if "submissionFiles" in text:
+            return _Response(503, {})
+        return _Response(200, {"choices": [{"message": {"content": json_lib_answer(answer)}}]})
+
+    monkeypatch.setattr("app.services.llm_router.httpx.post", fake_post)
+    save_ai_settings(
+        AiSettingsUpdateRequest(
+            provider="GROK",
+            model="grok-4",
+            api_key="xai-test-key",
+            section_modes={key: "ON_NEW_FILES" if key == "EXECUTIVE_SUMMARY" else "OFF" for key in SECTION_KEYS},
+            section_instructions={},
+        )
+    )
+    try:
+        shot = client.post(
+            "/api/intake/drop-in",
+            data={"programme_id": programme_id},
+            files={"file": ("shot.pdf", _screenshot_pdf(_DRAWN), "application/pdf")},
+        )
+        assert shot.status_code == 200, shot.text
+        assert shot.json()["extracted"]["cedentName"] == "Northwind Assurance"
+        assert shot.json()["extracted"]["layers"][0]["limit"] == 40
+        listed = client.get("/api/ai/drafts", params={"programmeId": programme_id, "status": "PENDING_REVIEW"})
+        assert listed.status_code == 200, listed.text
+        note = next(item for item in listed.json() if item["section"] == "EXECUTIVE_SUMMARY")
+        assert "Northwind Assurance" in note["body"]
+        assert "Pelican Bay Assurance" in note["body"]
+        assert "Placeholder" not in note["body"]
+        assert "25" not in note["body"]
+        edited = "Underwriter kept this sentence about the submission."
+        patched = client.patch(f"/api/ai/drafts/{note['draftId']}", json={"body": edited})
+        assert patched.status_code == 200, patched.text
+        refresh_notes_for_new_file(programme_id, shot.json()["sourceHash"], ContractStore())
+        again = client.get(f"/api/ai/drafts/{note['draftId']}")
+        assert again.json()["body"] == edited
+        extra = client.post(
+            "/api/intake/drop-in",
+            data={"programme_id": programme_id},
+            files={"file": ("extra.txt", b"Cedent: Pelican Bay Assurance\nProgramme: Gulf Wind\n", "text/plain")},
+        )
+        assert extra.status_code == 200, extra.text
+        kept = client.get(f"/api/ai/drafts/{note['draftId']}")
+        assert kept.json()["status"] == "PENDING_REVIEW"
+        assert kept.json()["body"] == edited
+        pending = client.get("/api/ai/drafts", params={"programmeId": programme_id, "status": "PENDING_REVIEW"})
+        summaries = [item for item in pending.json() if item["section"] == "EXECUTIVE_SUMMARY"]
+        assert [item["draftId"] for item in summaries] == [note["draftId"]]
+    finally:
+        _clear_settings()
+
+
+def json_lib_answer(answer: str) -> str:
+    return json.dumps(
+        {
+            "answer": answer,
+            "cedentName": "Northwind Assurance",
+            "programmeName": "Gulf Wind",
+            "layers": [
+                {"layerCode": "L1", "limit": 40, "attachment": 10, "depositPremium": 7},
+                {"layerCode": "L9", "limit": 25, "attachment": 5, "depositPremium": 1},
+            ],
+        }
+    )

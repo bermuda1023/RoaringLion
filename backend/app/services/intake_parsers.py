@@ -692,16 +692,36 @@ def _extract_from_text_blob(
 _THIN_TEXT_CHARS = 40
 _THIN_TEXT_ALNUM = 20
 _MAX_PAGE_IMAGES = 8
+_MAX_IMAGE_BYTES = 1_500_000
+_PROVIDER_TEXT_CHARS = 8_000
 PICTURES_UNREAD_NO_KEY = (
     "The file is stored and the pictures were not read because no AI key is configured."
 )
 PICTURES_UNREAD = "The file is stored and the pictures were not read."
-_VISION_SYSTEM = (
-    "You are reading pictures from a reinsurance submission. "
-    "Transcribe only the wording visible in the images. "
-    "Do not invent a figure, a date, or a name that is not visible. "
-    "If a number is not in the picture, leave it out. "
-    "Return JSON with key answer. The answer is the transcription and nothing else."
+FIELDS_UNREAD_NO_KEY = (
+    "The file is stored and the unread fields were not filled because no AI key is configured."
+)
+FIELDS_UNREAD = "The file is stored and the unread fields were not filled."
+_READING_NOTE = "Filled from the saved AI reading. Confirm the figures before accepting."
+_STRUCTURED_SYSTEM = (
+    "You are reading a reinsurance submission. "
+    "Use only wording that is visible in the text or the attached pictures. "
+    "Return JSON with keys answer, cedentName, programmeName, broker, inceptionDate, currency, "
+    "regionPerils, layers, and lossHistory. "
+    "answer is a transcription of the visible wording. "
+    "layers is a list of objects with layerCode, limit, attachment, and depositPremium, in millions. "
+    "lossHistory is a list of objects with year, eventName, and groundUpLossM. "
+    "Leave a key empty when that value is not visible. Do not invent a figure, a date, or a name."
+)
+_EDITABLE_FIELDS = (
+    "cedent_name",
+    "programme_name",
+    "broker",
+    "inception_date",
+    "region_perils",
+    "layers",
+    "loss_history",
+    "raw_excerpt",
 )
 
 
@@ -722,6 +742,8 @@ def _image_payload(image_file: Any) -> tuple[str, bytes] | None:
     if not isinstance(data, (bytes, bytearray)) or len(data) < 800:
         return None
     blob = bytes(data)
+    if len(blob) > _MAX_IMAGE_BYTES:
+        return None
     if blob[:3] == b"\xff\xd8\xff":
         mime = "image/jpeg"
     elif blob[:8] == b"\x89PNG\r\n\x1a\n":
@@ -749,38 +771,371 @@ def _page_images(page: Any) -> list[tuple[str, bytes]]:
     return payloads
 
 
-def _read_page_images(images: list[tuple[str, bytes]]) -> str:
-    """Ask the configured provider to read page pictures. Does not invent text.
+def _saved_provider_key() -> str:
+    from app.services.llm_router import _load_raw_ai_settings
 
-    A saved AI settings key is required. Grok receives the images on the
-    existing chat call. With no saved key, the pictures are not sent.
-    """
-    from app.services.llm_router import _load_raw_ai_settings, complete_json_agnostic
+    return str(_load_raw_ai_settings().get("api_key") or "").strip()
 
-    saved_key = str(_load_raw_ai_settings().get("api_key") or "").strip()
-    if not saved_key:
-        return PICTURES_UNREAD_NO_KEY
+
+def _confidence(extracted: IntakeExtractedData, key: str) -> float:
+    try:
+        return float(extracted.field_confidence.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_placeholder(extracted: IntakeExtractedData, key: str) -> bool:
+    return _confidence(extracted, key) < 0.6
+
+
+def provider_read_needed(extracted: IntakeExtractedData, source_text: str, images: list[tuple[str, bytes]]) -> bool:
+    """True when a visible field is still a placeholder and the file has something to read."""
+    if images:
+        return True
+    if sum(1 for ch in source_text if ch.isalnum()) < _THIN_TEXT_ALNUM:
+        return False
+    if any(_is_placeholder(extracted, key) for key in ("cedentName", "programmeName", "inceptionDate", "regionPerils")):
+        return True
+    if not extracted.layers and re.search(r"\b(?:limit|xs|excess|attachment)\b", source_text, re.I):
+        return True
+    if not extracted.loss_history and re.search(r"\b(?:19|20)\d{2}\b", source_text) and re.search(
+        r"\b(?:loss|hurricane|claim)\b", source_text, re.I
+    ):
+        return True
+    return False
+
+
+def extraction_needs_reread(extracted: IntakeExtractedData, file_type: str) -> bool:
+    """A pending submission whose visible fields were never read. Modelling files are left alone."""
+    if file_type in {"YELT", "ELT"}:
+        return False
+    if file_type not in {"PDF", "EXCEL", "TEXT"}:
+        return False
+    if picture_excerpt_is_unread(extracted.raw_excerpt) or not (extracted.raw_excerpt or "").strip():
+        return True
+    return _confidence(extracted, "cedentName") < 0.6 and not extracted.layers
+
+
+def preserve_edited_fields(saved: IntakeExtractedData, fresh: IntakeExtractedData) -> IntakeExtractedData:
+    """Keep reviewer edits. A new reading may fill only the fields they did not save."""
+    for name in saved.edited_fields:
+        if hasattr(fresh, name):
+            setattr(fresh, name, getattr(saved, name))
+    fresh.edited_fields = list(saved.edited_fields)
+    return fresh
+
+
+def _call_provider(source_text: str, images: list[tuple[str, bytes]]) -> tuple[str, dict[str, Any] | None]:
+    """One chat call. Returns (ok|no-key|failed, parsed JSON). Does not invent a payload."""
+    from app.services.llm_router import complete_json_agnostic
+
+    if not _saved_provider_key():
+        return "no-key", None
+    snippet = (source_text or "").strip()[:_PROVIDER_TEXT_CHARS]
     parsed, provider, _model = complete_json_agnostic(
-        system_prompt=_VISION_SYSTEM,
+        system_prompt=_STRUCTURED_SYSTEM,
         user_payload={
-            "task": "Transcribe the attached page images. Do not add a figure that is not visible.",
+            "task": "Read the submission text and any attached pictures. Copy only visible values.",
+            "text": snippet,
         },
-        images=images[:_MAX_PAGE_IMAGES],
+        images=images[:_MAX_PAGE_IMAGES] or None,
         timeout_s=30.0,
     )
     if provider == "DATA_SYNTHESIS" or not isinstance(parsed, dict):
-        return PICTURES_UNREAD
-    text = str(parsed.get("answer") or "").strip()
-    return text or PICTURES_UNREAD
+        return "failed", None
+    return "ok", parsed
 
 
-def pdf_text_from_bytes(raw_bytes: bytes) -> str:
-    """Text of a PDF. Picture pages are read by the configured AI provider.
+def _append_warning(extracted: IntakeExtractedData, warning: str) -> None:
+    if warning and warning not in extracted.warnings:
+        extracted.warnings.append(warning)
 
-    A page with a real text layer is used as-is. A page that is only a picture
-    is sent to the provider. The result is that reading, or a line that says
-    the pictures were not read. Nothing is invented.
+
+def _number_in_source(value: float, source: str) -> bool:
+    token = f"{value:g}"
+    if not token:
+        return False
+    return re.search(rf"(?<!\d){re.escape(token)}(?!\d)", source) is not None
+
+
+def _as_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        match = re.search(r"-?\d+(?:\.\d+)?", str(value).replace(",", ""))
+        if not match:
+            return None
+        number = float(match.group(0))
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _name_in_source(name: str, source: str) -> bool:
+    cleaned = " ".join(str(name or "").split())
+    return len(cleaned) >= 3 and cleaned.lower() in source.lower()
+
+
+def _date_in_source(iso_date: str, source: str) -> bool:
+    if iso_date and iso_date in source:
+        return True
+    try:
+        parsed = date.fromisoformat(iso_date)
+    except ValueError:
+        return False
+    if str(parsed.year) not in source:
+        return False
+    month = parsed.strftime("%B").lower()
+    return month in source.lower() or f"{parsed.month:02d}" in source or str(parsed.day) in source
+
+
+def _recompute_confidence(extracted: IntakeExtractedData) -> float:
+    weights = {
+        "cedentName": 0.25,
+        "programmeName": 0.15,
+        "inceptionDate": 0.15,
+        "regionPerils": 0.15,
+        "layers": 0.25,
+        "lossHistory": 0.05,
+    }
+    return round(sum(_confidence(extracted, key) * weight for key, weight in weights.items()), 2)
+
+
+def _apply_provider_fields(
+    extracted: IntakeExtractedData,
+    reading: dict[str, Any],
+    source: str,
+    *,
+    from_pictures: bool,
+) -> bool:
+    """Copy provider fields that are still placeholders and that the file supports.
+
+    A picture has no text layer, so a value may come from the model's transcription.
+    A text or spreadsheet value has to appear in the file itself. A figure that
+    appears only in the model's reply, and not in the file or a picture reading
+    we asked for, is dropped.
     """
+    changed = False
+    answer = str(reading.get("answer") or "").strip()
+    visible = f"{source}\n{answer}".strip() if from_pictures else source
+    if answer:
+        reread, _reread_confidence = _extract_from_text_blob(answer, filename="reading.txt")
+        if _is_placeholder(extracted, "cedentName") and not _is_placeholder(reread, "cedentName"):
+            if _name_in_source(reread.cedent_name, visible):
+                extracted.cedent_name = reread.cedent_name
+                extracted.field_confidence["cedentName"] = reread.field_confidence.get("cedentName", 0.8)
+                changed = True
+        if _is_placeholder(extracted, "programmeName") and not _is_placeholder(reread, "programmeName"):
+            if _name_in_source(reread.programme_name, visible):
+                extracted.programme_name = reread.programme_name
+                extracted.field_confidence["programmeName"] = 0.8
+                changed = True
+        if _is_placeholder(extracted, "inceptionDate") and not _is_placeholder(reread, "inceptionDate"):
+            if reread.inception_date and _date_in_source(reread.inception_date, visible):
+                extracted.inception_date = reread.inception_date
+                extracted.treaty_year = reread.treaty_year
+                extracted.renewal_period = reread.renewal_period
+                extracted.field_confidence["inceptionDate"] = 0.8
+                changed = True
+        if _is_placeholder(extracted, "regionPerils") and not _is_placeholder(reread, "regionPerils"):
+            extracted.region_perils = list(reread.region_perils)
+            extracted.perils = list(reread.perils)
+            extracted.field_confidence["regionPerils"] = 0.8
+            changed = True
+        if not extracted.layers and reread.layers:
+            kept = [
+                layer
+                for layer in reread.layers
+                if _number_in_source(layer.limit, visible) and _number_in_source(layer.attachment, visible)
+            ]
+            if kept:
+                extracted.layers = kept
+                extracted.field_confidence["layers"] = reread.field_confidence.get("layers", 0.75)
+                changed = True
+        if not extracted.loss_history and reread.loss_history:
+            kept_losses = [
+                row
+                for row in reread.loss_history
+                if row.year is not None
+                and _number_in_source(float(row.year), visible)
+                and _number_in_source(row.ground_up_loss_m, visible)
+                and _name_in_source(row.event_name, visible)
+            ]
+            if kept_losses:
+                extracted.loss_history = kept_losses
+                extracted.field_confidence["lossHistory"] = 0.8
+                changed = True
+
+    if _is_placeholder(extracted, "cedentName"):
+        name = str(reading.get("cedentName") or reading.get("cedent_name") or "").strip()
+        if _name_in_source(name, visible):
+            extracted.cedent_name = name
+            extracted.field_confidence["cedentName"] = 0.8
+            changed = True
+    if _is_placeholder(extracted, "programmeName"):
+        name = str(reading.get("programmeName") or reading.get("programme_name") or "").strip()
+        if _name_in_source(name, visible):
+            extracted.programme_name = name
+            extracted.field_confidence["programmeName"] = 0.8
+            changed = True
+    if (extracted.broker or "Direct") == "Direct":
+        broker = str(reading.get("broker") or "").strip()
+        if broker and broker.lower() != "direct" and _name_in_source(broker, visible):
+            extracted.broker = broker
+            changed = True
+    if _is_placeholder(extracted, "inceptionDate"):
+        raw_date = str(reading.get("inceptionDate") or reading.get("inception_date") or "").strip()
+        parsed_date = _parse_date_str(raw_date) if raw_date else None
+        if parsed_date and _date_in_source(parsed_date, visible):
+            extracted.inception_date = parsed_date
+            year, period = _renewal_period_from_date(parsed_date)
+            extracted.treaty_year = year
+            extracted.renewal_period = period
+            extracted.field_confidence["inceptionDate"] = 0.8
+            changed = True
+    if _is_placeholder(extracted, "regionPerils"):
+        found, perils = _extract_region_perils(visible)
+        if found:
+            extracted.region_perils = found
+            extracted.perils = perils
+            extracted.field_confidence["regionPerils"] = 0.8
+            changed = True
+    if not extracted.layers:
+        layers: list[IntakeLayerDraft] = []
+        raw_layers = reading.get("layers")
+        if isinstance(raw_layers, list):
+            for item in raw_layers:
+                if not isinstance(item, dict):
+                    continue
+                limit = _as_float(item.get("limit"))
+                attachment = _as_float(item.get("attachment"))
+                if limit is None or limit <= 0 or attachment is None or attachment < 0:
+                    continue
+                if not _number_in_source(limit, visible) or not _number_in_source(attachment, visible):
+                    continue
+                premium = _as_float(item.get("depositPremium") if "depositPremium" in item else item.get("deposit_premium"))
+                if premium is None or premium < 0 or not _number_in_source(premium, visible):
+                    premium = 0.0
+                code = str(item.get("layerCode") or item.get("layer_code") or f"L{len(layers) + 1}").strip() or f"L{len(layers) + 1}"
+                layers.append(
+                    IntakeLayerDraft(
+                        layer_code=code[:40],
+                        name=f"Layer {len(layers) + 1} ({limit:g}M xs {attachment:g}M)",
+                        limit=round(limit, 4),
+                        attachment=round(attachment, 4),
+                        deposit_premium=round(premium, 4),
+                        rol=round(premium / limit, 4) if premium and limit else None,
+                        confidence=0.75,
+                    )
+                )
+        if not layers:
+            layers = _extract_layers_from_text(visible)
+        if layers:
+            extracted.layers = layers
+            extracted.field_confidence["layers"] = round(sum(layer.confidence for layer in layers) / len(layers), 2)
+            changed = True
+    if not extracted.loss_history:
+        losses: list[IntakeLossHistoryRow] = []
+        raw_losses = reading.get("lossHistory") or reading.get("loss_history")
+        if isinstance(raw_losses, list):
+            for item in raw_losses:
+                if not isinstance(item, dict):
+                    continue
+                year = _as_float(item.get("year"))
+                amount = _as_float(item.get("groundUpLossM") if "groundUpLossM" in item else item.get("ground_up_loss_m"))
+                event = str(item.get("eventName") or item.get("event_name") or "").strip()
+                if year is None or amount is None or amount <= 0 or not event:
+                    continue
+                year_i = int(year)
+                if not _number_in_source(float(year_i), visible) or not _number_in_source(amount, visible):
+                    continue
+                if not _name_in_source(event, visible):
+                    continue
+                losses.append(
+                    IntakeLossHistoryRow(
+                        year=year_i,
+                        occurrence_date=f"{year_i}-09-01",
+                        event_name=event,
+                        ground_up_loss_m=round(amount, 4),
+                        currency=extracted.currency or "USD",
+                    )
+                )
+        if not losses:
+            losses = _extract_loss_history_from_text(visible, default_currency=extracted.currency or "USD")
+        if losses:
+            extracted.loss_history = losses
+            extracted.field_confidence["lossHistory"] = 0.8
+            changed = True
+    if answer:
+        combined = answer if not source.strip() else f"{source.strip()}\n{answer}".strip()
+        extracted.raw_excerpt = combined[:2000]
+    if changed:
+        _drop_stale_warnings(extracted)
+    return changed
+
+
+def _drop_stale_warnings(extracted: IntakeExtractedData) -> None:
+    """Remove the placeholder warnings for fields a reading has since filled."""
+    drop: list[str] = []
+    if not _is_placeholder(extracted, "cedentName"):
+        drop.append("Cedent name was not explicitly labelled")
+    if not _is_placeholder(extracted, "inceptionDate"):
+        drop.append("Inception date not detected")
+    if not _is_placeholder(extracted, "regionPerils"):
+        drop.append("Region/peril not explicitly detected")
+    if extracted.layers:
+        drop.append("No layer schedule detected")
+    if not drop:
+        return
+    extracted.warnings = [warning for warning in extracted.warnings if not any(warning.startswith(prefix) for prefix in drop)]
+
+
+def fill_placeholders(
+    extracted: IntakeExtractedData,
+    confidence: float,
+    *,
+    source_text: str,
+    images: list[tuple[str, bytes]] | None = None,
+) -> tuple[IntakeExtractedData, float]:
+    """Ask the saved provider to fill placeholder fields. Local values stay. Nothing is invented."""
+    page_images = list(images or [])[:_MAX_PAGE_IMAGES]
+    if not provider_read_needed(extracted, source_text, page_images):
+        return extracted, confidence
+    status, reading = _call_provider(source_text, page_images)
+    image_only = bool(page_images) and not source_text.strip()
+    if status == "no-key":
+        sentence = PICTURES_UNREAD_NO_KEY if image_only else FIELDS_UNREAD_NO_KEY
+        if image_only:
+            extracted.raw_excerpt = sentence
+        _append_warning(extracted, sentence)
+        return extracted, confidence
+    if status != "ok" or reading is None:
+        sentence = PICTURES_UNREAD if image_only else FIELDS_UNREAD
+        if image_only:
+            extracted.raw_excerpt = sentence
+        _append_warning(extracted, sentence)
+        return extracted, confidence
+    if _apply_provider_fields(extracted, reading, source_text, from_pictures=bool(page_images)):
+        _append_warning(extracted, _READING_NOTE)
+        confidence = _recompute_confidence(extracted)
+    else:
+        answer = str(reading.get("answer") or "").strip()
+        if image_only and not answer:
+            extracted.raw_excerpt = PICTURES_UNREAD
+            _append_warning(extracted, PICTURES_UNREAD)
+        elif not answer:
+            _append_warning(extracted, FIELDS_UNREAD)
+    if not extracted.raw_excerpt.strip():
+        extracted.raw_excerpt = (source_text or "")[:2000]
+    return extracted, confidence
+
+
+def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[str, bytes]]]:
+    """Text layer and picture payloads. Does not call the provider."""
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw_bytes))
@@ -800,21 +1155,40 @@ def pdf_text_from_bytes(raw_bytes: bytes) -> str:
             break
         chunks.append(piece)
         total_chars += len(piece)
-    text = "\n".join(chunks).strip()
-    if images:
-        reading = _read_page_images(images)
-        text = f"{text}\n{reading}".strip() if text else reading
-    if len(text) > MAX_TEXT_CHARS:
-        text = text[:MAX_TEXT_CHARS]
-    return text
+    return "\n".join(chunks).strip(), images
+
+
+def pdf_text_from_bytes(raw_bytes: bytes) -> str:
+    """Text of a PDF. Picture pages are read by the configured AI provider.
+
+    A page with a real text layer is used as-is. A page that is only a picture
+    is sent to the provider. The result is that reading, or a line that says
+    the pictures were not read. Nothing is invented.
+    """
+    text, images = _pdf_parts(raw_bytes)
+    if not images:
+        return text
+    status, reading = _call_provider(text, images)
+    if status == "no-key":
+        line = PICTURES_UNREAD_NO_KEY
+    elif status != "ok" or not reading:
+        line = PICTURES_UNREAD
+    else:
+        line = str(reading.get("answer") or "").strip() or PICTURES_UNREAD
+    combined = f"{text}\n{line}".strip() if text else line
+    return combined[:MAX_TEXT_CHARS]
 
 
 def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
-    full_text = pdf_text_from_bytes(raw_bytes)
+    full_text, images = _pdf_parts(raw_bytes)
     extracted, confidence = _extract_from_text_blob(full_text, filename=filename, hint_subject=hint_subject)
     extracted.raw_excerpt = full_text.strip()[:2000]
-    if picture_excerpt_is_unread(full_text):
-        extracted.warnings.append(full_text.strip()[:500])
+    extracted, confidence = fill_placeholders(
+        extracted,
+        confidence,
+        source_text=full_text,
+        images=images,
+    )
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.PDF,
         extracted=extracted,
@@ -983,6 +1357,7 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
         preset_losses=losses,
         preset_exposures=_merge_yearly_exposures(exposures),
     )
+    extracted, confidence = fill_placeholders(extracted, confidence, source_text=full_text, images=[])
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.EXCEL,
         extracted=extracted,
@@ -1035,6 +1410,7 @@ def parse_submission_bytes(
     # Plain text / fallback CSV / slip text
     text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")
     extracted, confidence = _extract_from_text_blob(text, filename=filename, hint_subject=hint_subject)
+    extracted, confidence = fill_placeholders(extracted, confidence, source_text=text, images=[])
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.TEXT,
         extracted=extracted,
