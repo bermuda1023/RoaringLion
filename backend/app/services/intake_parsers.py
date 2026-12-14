@@ -37,7 +37,8 @@ from app.models.phase1 import EltRowInput
 
 logger = logging.getLogger(__name__)
 
-MAX_PDF_PAGES = 40
+# Text pages only. Picture pages stay on the smaller vision cap so bitmaps are not piled up.
+MAX_PDF_PAGES = 120
 MAX_EXCEL_SHEETS = 12
 MAX_EXCEL_ROWS_PER_SHEET = 2_000
 MAX_EXCEL_COLS = 30
@@ -1339,7 +1340,7 @@ def _apply_provider_fields(
             combined = f"{source_strip}\n{answer}"
         else:
             combined = answer
-        extracted.raw_excerpt = combined[:2000]
+        extracted.raw_excerpt = combined[:MAX_TEXT_CHARS]
     if changed:
         _drop_stale_warnings(extracted)
     return changed
@@ -1441,7 +1442,7 @@ def fill_placeholders(
         elif not str(reading.get("answer") or "").strip():
             _append_warning(extracted, FIELDS_UNREAD)
         if not extracted.raw_excerpt.strip():
-            extracted.raw_excerpt = (source_text or "")[:2000]
+            extracted.raw_excerpt = (source_text or "")[:MAX_TEXT_CHARS]
         return extracted, confidence
 
     applied = False
@@ -1471,7 +1472,7 @@ def fill_placeholders(
     for because, pages in failed_by_reason.items():
         _append_warning(extracted, _page_warning(pages, because))
     if not extracted.raw_excerpt.strip():
-        extracted.raw_excerpt = (source_text or "")[:2000]
+        extracted.raw_excerpt = (source_text or "")[:MAX_TEXT_CHARS]
     return extracted, confidence
 
 
@@ -1583,25 +1584,47 @@ def pdf_text_layer_from_bytes(raw_bytes: bytes) -> str:
     reader = PdfReader(io.BytesIO(raw_bytes))
     chunks: list[str] = []
     total_chars = 0
-    limit = min(len(reader.pages), MAX_PDF_PAGES)
+    total_pages = len(reader.pages)
+    limit = min(total_pages, MAX_PDF_PAGES)
+    unread_note = ""
     for index in range(limit):
         page = reader.pages[index]
         try:
             piece = page.extract_text() or ""
         finally:
             del page
-        if not piece or total_chars >= MAX_TEXT_CHARS:
+        if not piece:
             continue
+        if total_chars >= MAX_TEXT_CHARS:
+            unread_note = (
+                f"Pages {index + 1}-{total_pages} were not read. "
+                f"The text was cut at {MAX_TEXT_CHARS:,} characters."
+            )
+            break
         room = MAX_TEXT_CHARS - total_chars
         chunks.append(piece[:room])
         total_chars += min(len(piece), room)
-    return "\n".join(chunks).strip()[:MAX_TEXT_CHARS]
+        if len(piece) > room:
+            unread_note = (
+                f"Pages {index + 1}-{total_pages} were not read. "
+                f"The text was cut at {MAX_TEXT_CHARS:,} characters."
+            )
+            break
+    if not unread_note and total_pages > limit:
+        unread_note = (
+            f"Pages {limit + 1}-{total_pages} were not read. "
+            f"Only the first {limit} pages of text were read."
+        )
+    text = "\n".join(chunks).strip()
+    if unread_note:
+        text = f"{text}\n{unread_note}".strip()
+    return text
 
 
 def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "") -> ParsedSubmissionFile:
     full_text, pictures, notes = _pdf_parts(raw_bytes)
     extracted, confidence = _extract_from_text_blob(full_text, filename=filename, hint_subject=hint_subject)
-    extracted.raw_excerpt = full_text.strip()[:2000]
+    extracted.raw_excerpt = full_text.strip()[:MAX_TEXT_CHARS]
     for note in notes:
         _append_warning(extracted, note)
     extracted, confidence = fill_placeholders(
@@ -1611,7 +1634,7 @@ def _parse_pdf_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "")
         images=pictures,
     )
     if not extracted.raw_excerpt.strip() and notes:
-        extracted.raw_excerpt = " ".join(notes)[:2000]
+        extracted.raw_excerpt = " ".join(notes)[:MAX_TEXT_CHARS]
     return ParsedSubmissionFile(
         file_kind=IntakeFileKind.PDF,
         extracted=extracted,
@@ -1961,7 +1984,8 @@ _CLAIM_DESC_HEADERS = {
 }
 _CLAIM_NO_HEADERS = {
     "claim_no", "claim_number", "claim_id", "claim_ref", "ref", "reference",
-    "cat_code", "pcs", "pcs_code", "claim", "id",
+    "cat_code", "pcs", "pcs_code", "pcs_number", "pcs_no", "pcs_num", "pcs_serial", "pcs_id",
+    "claim", "id",
 }
 _CLAIM_STATUS_HEADERS = {"status", "claim_status", "state", "open_closed"}
 
@@ -2166,11 +2190,167 @@ def _match_header_role(raw_header: str) -> str | None:
         return "peril"
     if norm in _CLAIM_DESC_HEADERS or any(tok in norm for tok in ("description", "event_name", "catastrophe", "narrative")):
         return "description"
-    if norm in _CLAIM_NO_HEADERS or "claim_no" in norm or "claim_id" in norm or "claim_num" in norm:
+    if (
+        norm in _CLAIM_NO_HEADERS
+        or "claim_no" in norm
+        or "claim_id" in norm
+        or "claim_num" in norm
+        or norm.startswith("pcs")
+    ):
         return "claim_no"
     if norm in _CLAIM_STATUS_HEADERS or "status" in norm:
         return "status"
     return None
+
+
+_YEAR_ONLY_DATE_HEADERS = {
+    "year", "yr", "ay", "loss_year", "cat_year", "uw_year", "accident_year",
+}
+# Premium, revenue, surplus, and exposure totals are yearly metrics, never claims.
+_PORTFOLIO_SUMMARY_RE = re.compile(
+    r"\b(?:"
+    r"direct\s+premium(?:\s+written)?"
+    r"|premium\s+written"
+    r"|written\s+premium"
+    r"|gross\s+written(?:\s+premium)?"
+    r"|earned\s+premium"
+    r"|net\s+written\s+premium"
+    r"|in[- ]force\s+premium"
+    r"|dpw|gwp|nwp|gep"
+    r"|policyholder\s+surplus"
+    r"|policy\s*holders?\s+surplus"
+    r"|shareholders?'\s+equity"
+    r"|total\s+revenue"
+    r"|net\s+income"
+    r"|policy\s+counts?"
+    r"|policies\s+in\s+force"
+    r"|total\s+insured\s+value"
+    r"|tiv"
+    r")\b",
+    re.I,
+)
+_EVENT_LOSS_RE = re.compile(
+    r"\b(?:"
+    r"pcs\s*#?\s*\d"
+    r"|hurricane|typhoon|cyclone|earthquake|wildfire|tornado|hailstorm"
+    r"|ultimate\s+net\s+incurred"
+    r"|ground[\s-]*up(?:\s+loss)?"
+    r"|incurred\s+loss"
+    r")\b",
+    re.I,
+)
+_PCS_EVENT_LINE_RE = re.compile(
+    r"^(?P<year>19\d{2}|20\d{2})\s+"
+    r"(?:PCS\s*)?(?P<pcs>\d{3,6})\s+"
+    r"(?P<date>\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-](?:19|20)\d{2})\s+"
+    r"(?P<state>[A-Z]{2})\s+"
+    r"(?P<rest>.+)$",
+    re.I,
+)
+_TRAILING_AMOUNT_RE = re.compile(
+    r"(?P<amt>\$?\s*[\d,]+(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?)\s*$",
+    re.I,
+)
+_PREMIUM_YEAR_AMOUNT_RE = re.compile(
+    r"\b(19\d{2}|20\d{2})\b(?:\s+[^\s$€£]+){0,3}\s+"
+    r"((?:USD|EUR|GBP|\$|€|£)\s*[\d,]+(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?)",
+    re.I,
+)
+
+
+def _date_header_rank(header: str) -> int:
+    """A real date column outranks a year column when a PCS table has both."""
+    if _norm_col(header) in _YEAR_ONLY_DATE_HEADERS:
+        return 1
+    return 2
+
+
+def _line_is_portfolio_summary(text: str) -> bool:
+    """Direct Premium Written, surplus, revenue, policy count, and TIV lines are not claims."""
+    if not text or not _PORTFOLIO_SUMMARY_RE.search(text):
+        return False
+    if _EVENT_LOSS_RE.search(text):
+        return False
+    return True
+
+
+def _pcs_amount_to_millions(token: str) -> float | None:
+    """PCS ultimates are either currency (including $17.2B) or a bare number.
+
+    A bare figure of 100,000 or more is dollars. A smaller bare figure is already
+    in millions, which is how many event lists print Ultimate Net Incurred.
+    """
+    if re.search(r"[$€£]|\b(?:b|bn|billion|m|mm|mn|million|k|thousand)\b", token, re.I):
+        return _parse_claim_amount_m(token)
+    cleaned = token.replace(",", "").replace("$", "").strip()
+    try:
+        number = float(cleaned)
+    except ValueError:
+        return None
+    if number <= 0 or number != number:
+        return None
+    if number >= 100_000:
+        return round(number / 1_000_000.0, 6)
+    return round(number, 6)
+
+
+def _split_pcs_description(rest: str) -> tuple[str, str | None]:
+    body = " ".join(rest.split())
+    parts = body.split()
+    known = {
+        "hurricane", "wind", "windstorm", "flood", "hail", "tornado",
+        "wildfire", "earthquake", "fire", "convective",
+    }
+    if len(parts) >= 2 and parts[-1].lower() in known:
+        description = " ".join(parts[:-1]).strip()
+        return description or body, _detect_peril_cause(parts[-1])
+    return body, _detect_peril_cause(body)
+
+
+def _claim_from_pcs_event_line(
+    line: str,
+    *,
+    filename: str,
+    default_currency: str,
+) -> ExtractedClaimRow | None:
+    """One Enterprise Historical PCS Event List row: Year, PCS #, Date, State, Description, Peril, Ultimate."""
+    if _line_is_portfolio_summary(line):
+        return None
+    match = _PCS_EVENT_LINE_RE.match(line.strip())
+    if not match:
+        return None
+    amount_match = _TRAILING_AMOUNT_RE.search(match.group("rest"))
+    if not amount_match:
+        return None
+    amount = _pcs_amount_to_millions(amount_match.group("amt"))
+    if amount is None or amount <= 0:
+        return None
+    rest = match.group("rest")[: amount_match.start("amt")].strip(" -|,;")
+    description, peril = _split_pcs_description(rest)
+    if len(description) < 2:
+        return None
+    occurrence, year = _parse_claim_date_value(match.group("date"))
+    if year is None:
+        try:
+            year = int(match.group("year"))
+        except ValueError:
+            return None
+    if occurrence is None and year is not None:
+        occurrence = f"{year:04d}-01-01"
+    state = match.group("state").upper()
+    region, _ = _extract_region_perils(f"{state} {description} {peril or ''}")
+    return ExtractedClaimRow(
+        occurrence_date=occurrence,
+        year=year,
+        amount_m=amount,
+        currency=default_currency,
+        peril_cause=peril,
+        region_peril_key=region[0] if region else None,
+        description=description[:250],
+        claim_no=f"PCS {match.group('pcs')}",
+        source_filename=filename,
+        confidence=0.9,
+    )
 
 
 def _extract_claims_from_tabular_rows(
@@ -2222,6 +2402,11 @@ def _extract_claims_from_tabular_rows(
             if not cell_s or len(cell_s) > 60:
                 continue
             role = _match_header_role(cell_s)
+            if role == "date" and "date" in candidate_roles:
+                previous = str(vals[candidate_roles["date"]] or "")
+                if _date_header_rank(cell_s) > _date_header_rank(previous):
+                    candidate_roles["date"] = idx
+                continue
             if role and role not in candidate_roles:
                 candidate_roles[role] = idx
                 if role == "amount":
@@ -2266,6 +2451,8 @@ def _extract_claims_from_tabular_rows(
                 status = _normalize_claim_status(vals[col_roles["status"]])
 
             row_text = " ".join(str(v).strip() for v in non_empty)
+            if _line_is_portfolio_summary(row_text):
+                continue
             rps, _ = _extract_region_perils(f"{peril_raw} {desc} {row_text}")
             peril_cause = peril_raw or _detect_peril_cause(f"{desc} {row_text}")
             if not desc:
@@ -2316,6 +2503,8 @@ def _extract_claims_from_tabular_rows(
 
             if occ_date and amt_m and amt_m > 0 and text_cells:
                 joined = " ".join(text_cells)
+                if _line_is_portfolio_summary(joined) or _line_is_portfolio_summary(" ".join(str(v) for v in vals if v is not None)):
+                    continue
                 if re.search(r"\b(?:xs|x/s|excess|inception|expiry|attachment|brokerage)\b", joined, re.I):
                     continue
                 rps, _ = _extract_region_perils(joined)
@@ -2391,14 +2580,6 @@ def _extract_claims_from_text_lines(
     )
     claim_no_pat = re.compile(r"\b((?:CLM|CLAIM|CAT|PCS)[-#:\s]*[A-Z0-9-]{2,20})\b", re.I)
 
-    exposure_summary_re = re.compile(
-        r"\b(?:tiv|total\s+insured\s+value|policy\s+count|policies\s+in\s+force|written\s+premium|earned\s+premium|gwp|premium\s+paid)\b",
-        re.I,
-    )
-    claim_signal_re = re.compile(
-        r"\b(?:loss|losses|incurred|claims?|ground[\s-]*up|gu\s+loss|loss\s+paid|paid\s+loss|indemnity|damage)\b",
-        re.I,
-    )
     labeled_loss_amount_re = re.compile(
         r"\b(?:loss(?:\s+paid)?|incurred(?:\s+loss)?|paid\s+loss|ground[\s-]*up(?:\s+loss)?|claim(?:\s+amount)?|indemnity|damage)\s*[:=\-]?\s*"
         r"((?:USD|EUR|GBP|\$|€|£)\s*\d[\d,]*(?:\.\d+)?\s*(?:b|bn|billion|m|mm|mn|million|k|thousand)?|\d+(?:\.\d+)?\s*(?:m|mm|mn|million|k|thousand)\b)",
@@ -2409,14 +2590,15 @@ def _extract_claims_from_text_lines(
     for ln in lines:
         if _TOTAL_ROW_RE.match(ln):
             continue
+        if _line_is_portfolio_summary(ln):
+            continue
+        if _PCS_EVENT_LINE_RE.match(ln):
+            continue
         if re.search(
             r"\b(?:xs|x/s|excess\s+of|inception|expiry|expiration|attachment|deposit\s+premium|rol|signed\s+line)\b",
             ln,
             re.I,
         ):
-            continue
-        # Only skip exposure-summary lines when they do NOT also carry a claim/loss/event signal
-        if exposure_summary_re.search(ln) and not claim_signal_re.search(ln):
             continue
 
         dm = date_pat.search(ln)
@@ -2469,12 +2651,26 @@ def _extract_claims_from_text_lines(
             )
         )
 
-    # Prefer table_claims if it yielded structured rows, then merge any additional unique narrative rows
-    combined = list(table_claims)
+    pcs_claims = [
+        row
+        for row in (
+            _claim_from_pcs_event_line(ln, filename=filename, default_currency=default_currency)
+            for ln in lines
+        )
+        if row is not None
+    ]
+
+    # Prefer PCS rows and table rows, then any additional narrative rows.
+    combined = list(pcs_claims)
     seen = {
         (c.occurrence_date or str(c.year or ""), round(c.amount_m, 3))
         for c in combined
     }
+    for row in table_claims:
+        key = (row.occurrence_date or str(row.year or ""), round(row.amount_m, 3))
+        if key not in seen:
+            seen.add(key)
+            combined.append(row)
     for nc in narrative_claims:
         key = (nc.occurrence_date or str(nc.year or ""), round(nc.amount_m, 3))
         if key not in seen:
@@ -2863,14 +3059,31 @@ def _extract_exposure_from_text_lines(
                     confidence=0.80,
                 )
             )
+        if re.search(r"\b(?:direct\s+premium|premium\s+written|written\s+premium|dpw|gwp)\b", ln, re.I):
+            for year_match in _PREMIUM_YEAR_AMOUNT_RE.finditer(ln):
+                premium = _parse_claim_amount_m(year_match.group(2))
+                if premium is None or premium <= 0:
+                    continue
+                inline_rows.append(
+                    YearlyExposureFactor(
+                        year=int(year_match.group(1)),
+                        premium_m=premium,
+                        currency=default_currency,
+                        source_filename=filename,
+                        confidence=0.84,
+                    )
+                )
     return _merge_yearly_exposures(inline_rows)
 
 
 EXPOSURE_AI_RATE_LIMIT_MAX_CALLS = int(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_LIMIT", "10"))
 EXPOSURE_AI_RATE_LIMIT_WINDOW_SEC = float(os.getenv("ROARING_LION_EXPOSURE_AI_RATE_WINDOW_SEC", "60"))
 EXPOSURE_AI_MAX_SNIPPET_CHARS = 8_000
-# Claims and exposure use the shared provider timeout (read is not limited).
-_CLAIMS_AI_SNIPPET_CHARS = 12_000
+# One claims call reads this much. Later text is a further call, not discarded.
+_CLAIMS_AI_CHUNK_CHARS = 12_000
+_CLAIMS_AI_CHUNK_OVERLAP = 500
+# Enough for a page of PCS rows. The caller's model is unchanged.
+_CLAIMS_AI_MAX_OUTPUT_TOKENS = 8_192
 
 _exposure_ai_rate_lock = threading.Lock()
 _exposure_ai_call_timestamps: deque[float] = deque()
@@ -3062,7 +3275,7 @@ def _ai_loss_millions(raw: Any) -> float | None:
 
 def _claim_items_from_ai_payload(parsed: Any, *, depth: int = 0) -> list[Any]:
     """Claim rows from a provider payload, including a prose reply that wraps JSON."""
-    from app.services.llm_router import _extract_json_dict
+    from app.services.llm_router import _extract_json_value
 
     if depth > 3:
         return []
@@ -3070,7 +3283,7 @@ def _claim_items_from_ai_payload(parsed: Any, *, depth: int = 0) -> list[Any]:
         return parsed
     if not isinstance(parsed, dict):
         return []
-    for key in ("claims", "lossHistory", "loss_history", "claimHistory", "claim_history"):
+    for key in ("claims", "lossHistory", "loss_history", "claimHistory", "claim_history", "events"):
         value = parsed.get(key)
         if isinstance(value, list):
             return value
@@ -3080,7 +3293,9 @@ def _claim_items_from_ai_payload(parsed: Any, *, depth: int = 0) -> list[Any]:
     if isinstance(answer, (dict, list)):
         return _claim_items_from_ai_payload(answer, depth=depth + 1)
     if isinstance(answer, str) and answer.strip():
-        nested = _extract_json_dict(answer)
+        nested = _extract_json_value(answer)
+        if isinstance(nested, list):
+            return nested
         if isinstance(nested, dict) and nested is not parsed:
             rows = _claim_items_from_ai_payload(nested, depth=depth + 1)
             if rows:
@@ -3127,8 +3342,12 @@ def _claim_from_ai_item(
         "amount_m",
         "groundUpLossM",
         "ground_up_loss_m",
+        "ultimateNetIncurredM",
+        "ultimate_net_incurred_m",
         "incurredM",
         "incurred_m",
+        "paidM",
+        "paid_m",
         "lossM",
         "loss_m",
     ):
@@ -3136,13 +3355,32 @@ def _claim_from_ai_item(
             amount = _ai_loss_millions(item.get(key))
             if amount is not None:
                 break
+    if amount is None:
+        for key in ("ultimateNetIncurred", "ultimate_net_incurred", "incurred", "paid", "groundUpLoss", "ground_up_loss"):
+            if key in item:
+                amount = _pcs_amount_to_millions(str(item.get(key)))
+                if amount is not None:
+                    break
     description = str(
         item.get("description") or item.get("eventName") or item.get("event_name") or ""
     ).strip()
     if year is None or amount is None or amount <= 0 or not description:
         return None
+    if _line_is_portfolio_summary(description):
+        return None
     peril = str(item.get("peril") or item.get("perilCause") or item.get("peril_cause") or "").strip() or None
     region = str(item.get("regionPerilKey") or item.get("region_peril_key") or "").strip() or None
+    pcs = str(
+        item.get("pcsNumber")
+        or item.get("pcs_number")
+        or item.get("pcsSerial")
+        or item.get("pcs")
+        or item.get("claimNo")
+        or item.get("claim_no")
+        or ""
+    ).strip()
+    if pcs.isdigit():
+        pcs = f"PCS {pcs}"
     return ExtractedClaimRow(
         occurrence_date=occurrence[:32] or None,
         year=year,
@@ -3151,26 +3389,113 @@ def _claim_from_ai_item(
         peril_cause=peril[:120] if peril else None,
         region_peril_key=region[:64] if region else None,
         description=description[:250],
+        claim_no=pcs[:40] or None,
         source_filename=filename,
         confidence=0.84,
     )
 
 
 def _merge_claim_rows(rows: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
-    """Keep the first row for the same year, description, and amount."""
-    seen: set[tuple[int | None, str, float]] = set()
+    """Keep the first row for the same event across chunks and parsers.
+
+    A PCS number plus year and amount is the same event even when one description
+    is shorter. Year, description, and amount still collapse a repeated row.
+    """
+    seen_desc: set[tuple[int | None, str, float]] = set()
+    seen_pcs: set[tuple[str, int | None, float]] = set()
     kept: list[ExtractedClaimRow] = []
     for row in rows:
-        key = (
-            row.year,
-            " ".join((row.description or "").lower().split()),
-            round(float(row.amount_m), 2),
-        )
-        if key in seen:
+        if _line_is_portfolio_summary(row.description or ""):
             continue
-        seen.add(key)
+        amount = round(float(row.amount_m), 2)
+        desc = re.sub(r"\bpcs\s*#?\s*\d+\b", " ", (row.description or "").lower())
+        desc = " ".join(desc.split())
+        desc_key = (row.year, desc, amount)
+        pcs = " ".join((row.claim_no or "").lower().split())
+        pcs_key = (pcs, row.year, amount) if pcs else None
+        if desc_key in seen_desc or (pcs_key is not None and pcs_key in seen_pcs):
+            continue
+        seen_desc.add(desc_key)
+        if pcs_key is not None:
+            seen_pcs.add(pcs_key)
         kept.append(row)
     return kept
+
+
+def _claims_text_chunks(text: str) -> list[str]:
+    """Split a long submission so a later PCS page is not cut off at 12,000 characters."""
+    body = (text or "").strip()
+    if not body:
+        return []
+    size = _CLAIMS_AI_CHUNK_CHARS
+    if len(body) <= size:
+        return [body]
+    overlap = _CLAIMS_AI_CHUNK_OVERLAP
+    chunks: list[str] = []
+    start = 0
+    while start < len(body):
+        end = min(len(body), start + size)
+        if end < len(body):
+            newline = body.rfind("\n", start + size // 2, end)
+            if newline > start:
+                end = newline
+        piece = body[start:end].strip()
+        if piece:
+            chunks.append(piece)
+        if end >= len(body):
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
+
+
+_CLAIMS_AI_SYSTEM_PROMPT = (
+    "Extract historical insurance claims and yearly exposure from this reinsurance submission text. "
+    "Return one JSON object with keys claims and exposureHistory. "
+    "claims is every catastrophe and PCS event row in this part of the document, including an "
+    "Enterprise Historical PCS Event List or any table with Year, PCS number, Date, State, "
+    "Description or Event, Peril, and Ultimate Net Incurred, Paid, Incurred, or Ground-Up Loss. "
+    "Each claim has year, occurrenceDate, pcsNumber, state, eventName, description, peril, "
+    "and amountM (ultimate net incurred, incurred, paid, or ground-up loss, in millions). "
+    "Include every event row. Do not stop after a sample. Do not drop rows to shorten the JSON. "
+    "Do not put premium, direct premium written, DPW, written premium, earned premium, revenue, "
+    "policyholder surplus, policy count, or exposure totals into claims. "
+    "exposureHistory is yearly portfolio metrics only: year, policyCount, premiumM, and tivM "
+    "(premium and TIV in millions). Map Direct Premium Written, written premium, and GWP to "
+    "exposureHistory premiumM, not to claims. "
+    "Use only figures visible in the text. Use empty lists when that section is absent from this part."
+)
+
+
+def _exposure_rows_from_ai_items(
+    items: list[Any],
+    *,
+    filename: str,
+    default_currency: str,
+) -> list[YearlyExposureFactor]:
+    exposures: list[YearlyExposureFactor] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        yr = _parse_year_cell(item.get("year"))
+        if yr is None:
+            continue
+        pc = _parse_policy_count(item.get("policyCount") if "policyCount" in item else item.get("policy_count"))
+        pm = _positive_metric(item.get("premiumM") if "premiumM" in item else item.get("premium_m"))
+        tm = _positive_metric(item.get("tivM") if "tivM" in item else item.get("tiv_m"))
+        if pc is None and pm is None and tm is None:
+            continue
+        exposures.append(
+            YearlyExposureFactor(
+                year=yr,
+                policy_count=round(pc, 2) if pc is not None else None,
+                premium_m=round(pm, 4) if pm is not None else None,
+                tiv_m=round(tm, 4) if tm is not None else None,
+                currency=default_currency,
+                source_filename=filename,
+                confidence=0.86,
+            )
+        )
+    return exposures
 
 
 def _extract_claims_and_exposure_with_ai(
@@ -3179,78 +3504,70 @@ def _extract_claims_and_exposure_with_ai(
     filename: str,
     default_currency: str = "USD",
 ) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str]:
-    """One platform AI call for claims and yearly exposure. A missing key returns no rows.
+    """Platform AI claims and exposure. Long documents are read in chunks.
 
-    Uses the shared provider timeout. The read is not cut off. A prose or failed
-    reply leaves the deterministic rows the caller already has.
+    Uses the model selected in AI Settings. A missing key returns no rows.
+    A failed chunk is reported. It does not invent a claim from premium text.
     """
     from app.services.llm_router import complete_json_agnostic, consume_provider_error, resolve_active_provider
 
     provider, _model, key, _url = resolve_active_provider()
     if provider == "DATA_SYNTHESIS" or not str(key or "").strip():
         return [], [], ""
-    body = (text or "").strip()
-    if not body:
+    chunks = _claims_text_chunks(text)
+    if not chunks:
         return [], [], ""
-    snippet = body[:_CLAIMS_AI_SNIPPET_CHARS]
-    system_prompt = (
-        "Extract historical insurance claims and yearly exposure from this reinsurance text. "
-        "Return JSON with keys claims and exposureHistory. "
-        "claims is a list of objects with year, occurrenceDate, eventName, description, peril, "
-        "and amountM (ground-up, incurred, or ultimate loss in millions). "
-        "exposureHistory is a list of objects with year, policyCount, premiumM, and tivM "
-        "(premium and TIV in millions). "
-        "Use only figures that are visible in the text. Return empty lists when a table is not present."
-    )
-    try:
-        parsed, used, _used_model = complete_json_agnostic(
-            system_prompt=system_prompt,
-            user_payload={"text": snippet, "filename": filename},
-        )
-        reason = consume_provider_error()
-        if used == "DATA_SYNTHESIS" or parsed is None:
-            return [], [], reason
-        claims = [
-            row
-            for row in (
-                _claim_from_ai_item(item, filename=filename, default_currency=default_currency)
-                for item in _claim_items_from_ai_payload(parsed)
+    claims: list[ExtractedClaimRow] = []
+    exposures: list[YearlyExposureFactor] = []
+    errors: list[str] = []
+    for index, snippet in enumerate(chunks):
+        try:
+            parsed, used, _used_model = complete_json_agnostic(
+                system_prompt=_CLAIMS_AI_SYSTEM_PROMPT,
+                user_payload={
+                    "text": snippet,
+                    "filename": filename,
+                    "part": index + 1,
+                    "parts": len(chunks),
+                },
+                max_output_tokens=_CLAIMS_AI_MAX_OUTPUT_TOKENS,
             )
-            if row is not None
-        ]
-        exposures: list[YearlyExposureFactor] = []
-        for item in _exposure_items_from_ai_payload(parsed):
-            if not isinstance(item, dict):
+            reason = consume_provider_error()
+            if used == "DATA_SYNTHESIS" or parsed is None:
+                if reason:
+                    errors.append(reason)
+                elif parsed is None:
+                    errors.append("The AI reply was not usable JSON.")
                 continue
-            yr = _parse_year_cell(item.get("year"))
-            if yr is None:
-                continue
-            pc = _parse_policy_count(item.get("policyCount") if "policyCount" in item else item.get("policy_count"))
-            pm = _positive_metric(item.get("premiumM") if "premiumM" in item else item.get("premium_m"))
-            tm = _positive_metric(item.get("tivM") if "tivM" in item else item.get("tiv_m"))
-            if pc is None and pm is None and tm is None:
-                continue
-            exposures.append(
-                YearlyExposureFactor(
-                    year=yr,
-                    policy_count=round(pc, 2) if pc is not None else None,
-                    premium_m=round(pm, 4) if pm is not None else None,
-                    tiv_m=round(tm, 4) if tm is not None else None,
-                    currency=default_currency,
-                    source_filename=filename,
-                    confidence=0.86,
+            claims.extend(
+                row
+                for row in (
+                    _claim_from_ai_item(item, filename=filename, default_currency=default_currency)
+                    for item in _claim_items_from_ai_payload(parsed)
+                )
+                if row is not None
+            )
+            exposures.extend(
+                _exposure_rows_from_ai_items(
+                    _exposure_items_from_ai_payload(parsed),
+                    filename=filename,
+                    default_currency=default_currency,
                 )
             )
-        return claims, _merge_yearly_exposures(exposures), "" if (claims or exposures) else reason
-    except Exception as exc:
-        logger.warning(
-            "AI claims extraction failed for '%s' (%s); continuing with heuristic results.",
-            filename,
-            type(exc).__name__,
-        )
-        from app.services.llm_router import consume_provider_error
+        except Exception as exc:
+            logger.warning(
+                "AI claims extraction failed for '%s' part %s (%s).",
+                filename,
+                index + 1,
+                type(exc).__name__,
+            )
+            from app.services.llm_router import consume_provider_error as _consume
 
-        return [], [], consume_provider_error() or "The AI call failed."
+            errors.append(_consume() or "The AI call failed.")
+    unique_errors = list(dict.fromkeys(error for error in errors if error))
+    # A failed call stays visible even when another chunk, or the local parser, found rows.
+    reported = unique_errors[0] if unique_errors else ""
+    return _merge_claim_rows(claims), _merge_yearly_exposures(exposures), reported
 
 
 def image_text_from_bytes(raw_bytes: bytes) -> str:
@@ -3300,6 +3617,54 @@ def _reading_unusable(text: str) -> bool:
     return body.startswith("The file is stored") or body.startswith("The picture was not read")
 
 
+def excerpt_needs_file_reread(text: str) -> bool:
+    """True when a saved preview cannot be trusted as the whole submission.
+
+    Ingest used to keep 2,000 characters, and a vision read used to stop with
+    ``Pages 3-4 were not read``. Pull Claims has to open the stored file.
+    """
+    body = (text or "").strip()
+    if not body or _reading_unusable(body):
+        return True
+    lowered = body.lower()
+    if "not read" in lowered and ("page" in lowered or "picture" in lowered):
+        return True
+    if "text was cut" in lowered or "later text was not read" in lowered:
+        return True
+    return False
+
+
+def prefer_full_document_text(stored: str, file_text: str) -> str:
+    """Use the file text when the saved excerpt is a truncated prefix or an unread-page note."""
+    stored_body = "" if _reading_unusable(stored) else (stored or "").strip()
+    file_body = "" if _reading_unusable(file_text) else (file_text or "").strip()
+    if not file_body:
+        return stored_body
+    if not stored_body or excerpt_needs_file_reread(stored or ""):
+        if _text_is_thin(file_body) and stored_body and not _reading_unusable(stored_body):
+            return stored_body
+        return file_body
+    if len(file_body) <= len(stored_body) + 40:
+        return stored_body
+    prefix = stored_body[:160]
+    if prefix and file_body.startswith(prefix):
+        return file_body
+    # Older saves cut the excerpt at 2,000 characters, or a picture reading at 12,000.
+    if len(stored_body) in {2_000, 12_000}:
+        head = stored_body[:80].strip()
+        if head and head in file_body[:800]:
+            return file_body
+    return stored_body
+
+
+def _unread_pages_note(text: str) -> str:
+    for line in (text or "").splitlines():
+        lowered = line.lower()
+        if "not read" in lowered and "page" in lowered:
+            return " ".join(line.split())
+    return ""
+
+
 def extract_claims_and_exposure_from_text(
     text: str,
     *,
@@ -3310,9 +3675,10 @@ def extract_claims_and_exposure_from_text(
 ) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], str | None, list[str]]:
     """Deterministic claims and exposure from text that is already in memory.
 
-    When ``allow_ai`` is set and a provider key is configured, one platform AI call
-    also extracts claims and yearly exposure. Those rows are merged with the
-    deterministic ones. The call uses the shared provider timeout.
+    When ``allow_ai`` is set and a provider key is configured, the platform model
+    also extracts claims and yearly exposure, in chunks when the text is long.
+    Those rows are merged with the deterministic ones. Premium summary lines are
+    not claims. A failed model call is returned or attached as a warning.
     """
     warnings: list[str] = []
     body = (text or "").strip()
@@ -3320,6 +3686,9 @@ def extract_claims_and_exposure_from_text(
         return [], [], None, [f"No stored text for '{filename}'."]
     if _reading_unusable(body):
         return [], [], body, []
+    unread = _unread_pages_note(body)
+    if unread:
+        warnings.append(unread)
     claims = _extract_claims_from_text_lines(body, filename=filename, default_currency=default_currency)
     exposures = _extract_exposure_from_text_lines(body, filename=filename, default_currency=default_currency)
     if allow_ai or allow_exposure_ai:
@@ -3334,6 +3703,8 @@ def extract_claims_and_exposure_from_text(
             return [], [], provider_error, warnings
         if provider_error:
             warnings.append(provider_error)
+    else:
+        claims = _merge_claim_rows(claims)
     if not claims and not exposures:
         warnings.append(f"No recognizable claim rows were found in '{filename}'.")
     return claims, exposures, None, warnings

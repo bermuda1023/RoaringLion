@@ -357,6 +357,14 @@ def _remember_provider_error(reason: str) -> None:
     _provider_error.set(" ".join((reason or "").split())[:220])
 
 
+def _grok_rejects_max_tokens(reason: str) -> bool:
+    """True when Grok refused max_tokens and named the replacement field."""
+    text = (reason or "").lower()
+    if "max_tokens" not in text:
+        return False
+    return "max_completion_tokens" in text or "not supported" in text or "unsupported" in text or "unknown" in text
+
+
 def _http_failure_reason(resp: Any, *, secret: str) -> str:
     snippet = ""
     payload: Any = None
@@ -402,6 +410,7 @@ def complete_json_agnostic(
     timeout_s: float = 22.0,
     images: list[tuple[str, bytes]] | None = None,
     read_timeout_s: float | None = None,
+    max_output_tokens: int | None = None,
 ) -> tuple[dict[str, Any] | None, str, str]:
     """Call whichever LLM provider is configured and parse structured JSON output.
 
@@ -446,13 +455,23 @@ def complete_json_agnostic(
                     {"role": "user", "content": user_content},
                 ],
             }
-            # Grok rejects temperature and response_format on current models, and a
-            # rejection used to discard the whole call. Leave those fields off.
+            # Grok rejects temperature and response_format on current models, including
+            # grok-4 and grok-4-fast-non-reasoning, and a rejection used to discard the
+            # whole call. Leave those fields off. A long extraction may set max_tokens;
+            # if that model wants max_completion_tokens instead, retry once.
             if prov != "GROK":
                 body["temperature"] = 0.2
             if prov == "OPENAI":
                 body["response_format"] = {"type": "json_object"}
+            if max_output_tokens and max_output_tokens > 0:
+                body["max_tokens"] = int(max_output_tokens)
             resp = httpx.post(url, headers=headers, json=body, timeout=request_timeout)
+            if resp.status_code == 400 and prov == "GROK" and body.get("max_tokens"):
+                reason = _http_failure_reason(resp, secret=secret)
+                if _grok_rejects_max_tokens(reason):
+                    body.pop("max_tokens", None)
+                    body["max_completion_tokens"] = int(max_output_tokens or 0)
+                    resp = httpx.post(url, headers=headers, json=body, timeout=request_timeout)
             if resp.status_code == 200:
                 message = (resp.json().get("choices") or [{}])[0].get("message") or {}
                 return _provider_reply(message, keep_prose=prov == "GROK"), prov, model
@@ -468,7 +487,7 @@ def complete_json_agnostic(
                 },
                 json={
                     "model": model,
-                    "max_tokens": 1800,
+                    "max_tokens": int(max_output_tokens) if max_output_tokens and max_output_tokens > 0 else 1800,
                     "system": system_prompt + " Respond strictly with a raw JSON object (no markdown fences).",
                     "messages": [
                         {
@@ -525,7 +544,15 @@ def complete_json_agnostic(
                             ],
                         }
                     ],
-                    "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+                    "generationConfig": {
+                        "temperature": 0.2,
+                        "responseMimeType": "application/json",
+                        **(
+                            {"maxOutputTokens": int(max_output_tokens)}
+                            if max_output_tokens and max_output_tokens > 0
+                            else {}
+                        ),
+                    },
                 },
                 timeout=request_timeout,
             )
@@ -592,21 +619,124 @@ def _provider_reply(message: Any, *, keep_prose: bool) -> dict[str, Any] | None:
     return None
 
 
-def _extract_json_dict(text: str) -> dict[str, Any] | None:
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
+
+
+def _json_candidates(text: str) -> list[str]:
+    """Fenced blocks first, then the raw reply. A fence may sit after a sentence."""
     cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    found: list[str] = []
+    for match in _JSON_FENCE_RE.finditer(cleaned):
+        block = match.group(1).strip()
+        if block:
+            found.append(block)
     if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        if cleaned.lower().startswith("json"):
-            cleaned = cleaned[4:].strip()
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start >= 0 and end > start:
+        stripped = re.sub(r"^```(?:json)?\s*", "", cleaned, count=1, flags=re.I)
+        stripped = re.sub(r"\s*```\s*$", "", stripped).strip()
+        if stripped and stripped not in found:
+            found.append(stripped)
+    if cleaned not in found:
+        found.append(cleaned)
+    return found
+
+
+def _salvage_truncated_json(fragment: str) -> Any:
+    """Keep complete objects when a long claims list was cut off mid-row.
+
+    The fragment must start with ``{`` or ``[``. An unfinished trailing element
+    is dropped and the containers that were still open are closed.
+    """
+    if not fragment or fragment[0] not in "{[":
+        return None
+    in_string = False
+    escape = False
+    stack: list[str] = []
+    last_good = -1
+    stack_at_good: list[str] = []
+    index = 0
+    while index < len(fragment):
+        char = fragment[index]
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            index += 1
+            continue
+        if char in "{[":
+            stack.append(char)
+            index += 1
+            continue
+        if char in "}]":
+            if not stack:
+                break
+            opener = stack.pop()
+            if (char == "}" and opener != "{") or (char == "]" and opener != "["):
+                break
+            if not stack:
+                try:
+                    return json.loads(fragment[: index + 1])
+                except json.JSONDecodeError:
+                    return None
+            last_good = index
+            stack_at_good = list(stack)
+            index += 1
+            continue
+        index += 1
+    if last_good < 0 or not stack_at_good:
+        return None
+    closing = "".join("}" if opener == "{" else "]" for opener in reversed(stack_at_good))
+    try:
+        return json.loads(fragment[: last_good + 1] + closing)
+    except json.JSONDecodeError:
+        return None
+
+
+def _parse_json_value(candidate: str) -> Any:
+    """A complete JSON value, or the longest complete prefix of a cut-off value."""
+    stripped = (candidate or "").strip()
+    if not stripped:
+        return None
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(stripped):
+        if char not in "{[":
+            continue
         try:
-            parsed = json.loads(cleaned[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            return None
+            value, _end = decoder.raw_decode(stripped[index:])
+        except json.JSONDecodeError:
+            salvaged = _salvage_truncated_json(stripped[index:])
+            if salvaged is not None:
+                return salvaged
+            continue
+        return value
+    return None
+
+
+def _extract_json_value(text: str) -> Any:
+    """JSON object or array from a reply, including fenced, wrapped, or truncated JSON."""
+    for candidate in _json_candidates(text):
+        value = _parse_json_value(candidate)
+        if isinstance(value, (dict, list)):
+            return value
+    return None
+
+
+def _extract_json_dict(text: str) -> dict[str, Any] | None:
+    value = _extract_json_value(text)
+    if isinstance(value, dict):
+        return value
     return None
 
 

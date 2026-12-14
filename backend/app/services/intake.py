@@ -76,9 +76,12 @@ from app.services.intake_parsers import (
     MAX_YELT_TRIALS,
     MIN_YELT_TRIALS,
     TEXT_INTAKE_EXTS,
+    MAX_TEXT_CHARS,
     _merge_yearly_exposures,
     _pages_phrase,
     _reading_unusable,
+    _text_is_thin,
+    excerpt_needs_file_reread,
     excerpt_without_page_gaps,
     extract_claims_and_exposure_from_bytes,
     extract_claims_and_exposure_from_text,
@@ -88,7 +91,10 @@ from app.services.intake_parsers import (
     page_gap_lines,
     parse_submission_bytes,
     pdf_text_from_bytes,
+    pdf_text_layer_from_bytes,
+    prefer_full_document_text,
     preserve_edited_fields,
+    _line_is_portfolio_summary,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
@@ -734,7 +740,7 @@ def _claims_from_history(
             confidence=0.80,
         )
         for lh in extracted.loss_history
-        if lh.ground_up_loss_m > 0
+        if lh.ground_up_loss_m > 0 and not _line_is_portfolio_summary(lh.event_name or "")
     ]
 
 
@@ -771,7 +777,7 @@ def _scan_doc(
     )
 
 
-_STORED_READING_CHARS = 12_000
+_STORED_READING_CHARS = MAX_TEXT_CHARS
 
 
 def _persist_stored_reading(
@@ -809,7 +815,11 @@ def _merge_page_reread(kept: str, fresh: str) -> str:
 
 def _warnings_after_full_read(existing: list[str], fresh: str) -> list[str]:
     """A full read replaces every old unread-page note."""
-    kept = [warning for warning in existing if not failed_picture_pages(warning)]
+    kept = [
+        warning
+        for warning in existing
+        if not failed_picture_pages(warning) and not excerpt_needs_file_reread(warning)
+    ]
     for line in page_gap_lines(fresh):
         if line not in kept:
             kept.append(line)
@@ -837,6 +847,23 @@ def _warnings_after_page_reread(
         if line not in kept:
             kept.append(line)
     return kept
+
+
+def _read_pdf_text_layer(draft: _ScanDraft) -> tuple[str, str | None]:
+    """Text already in the PDF. Does not decode pictures or call the model."""
+    path = find_raw_submission_file(draft.draft_id, draft.filename)
+    if path is None:
+        return "", None
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return "", f"Could not read stored submission file '{draft.filename}': {exc}"
+    try:
+        return pdf_text_layer_from_bytes(raw), None
+    except Exception as exc:
+        return "", f"Could not parse PDF '{draft.filename}': {exc}"
+    finally:
+        del raw
 
 
 def _read_picture_submission(
@@ -961,11 +988,28 @@ def _extract_stored_draft(
     picture = ext == ".pdf" or ext in IMAGE_INTAKE_EXTS
     if picture:
         raw_excerpt = (extracted.raw_excerpt or "").strip()
+        text = stored_text
+        file_text = ""
+        warning_blob = "\n".join(extracted.warnings)
+        # A finished transcription is reused. Open the stored PDF when the excerpt is
+        # missing, names unread pages, the saved warnings do, or it is an old
+        # 2,000 / 12,000 character cap. Empty warnings must not count as unread.
+        excerpt_was_capped = len(raw_excerpt) in {2_000, 12_000}
+        warnings_need_reread = bool(warning_blob.strip()) and excerpt_needs_file_reread(warning_blob)
+        if ext == ".pdf" and (
+            not stored_text
+            or excerpt_needs_file_reread(raw_excerpt)
+            or warnings_need_reread
+            or excerpt_was_capped
+        ):
+            file_text, _file_err = _read_pdf_text_layer(draft)
+            if file_text and not _text_is_thin(file_text):
+                text = prefer_full_document_text(raw_excerpt, file_text)
         failed_pages = failed_picture_pages(raw_excerpt, *extracted.warnings)
-        kept = excerpt_without_page_gaps(raw_excerpt)
         if failed_pages:
             tell(f"Reading pages {_pages_phrase(failed_pages)} of {filename}...")
             fresh, read_error = _read_picture_submission(draft, only_pages=set(failed_pages))
+            kept = excerpt_without_page_gaps(text or raw_excerpt)
             if read_error and not kept:
                 return [], [], _scan_doc(draft, claims=[], exposures=[], error=read_error), ""
             if read_error:
@@ -986,10 +1030,13 @@ def _extract_stored_draft(
             if not text:
                 message = read_error or f"Could not read '{filename}'."
                 return [], [], _scan_doc(draft, claims=[], exposures=[], error=message), ""
-        elif kept and not _reading_unusable(raw_excerpt):
-            text = raw_excerpt
-        elif kept:
-            text = kept
+        elif text and not _text_is_thin(text) and not _reading_unusable(text):
+            if text != stored_text:
+                _persist_stored_reading(
+                    draft.draft_id,
+                    text,
+                    warnings=_warnings_after_full_read(list(extracted.warnings), text),
+                )
         else:
             tell(f"Reading {filename}...")
             text, error = _read_picture_submission(draft)
@@ -1000,13 +1047,16 @@ def _extract_stored_draft(
                 text,
                 warnings=_warnings_after_full_read(list(extracted.warnings), text),
             )
+        if error and not text:
+            return [], [], _scan_doc(draft, claims=[], exposures=[], error=error), ""
         tell(f"Extracting claims & exposure from {filename}...")
-        claims, exposures, error, warnings = extract_claims_and_exposure_from_text(
+        claims, exposures, error, parsed_warnings = extract_claims_and_exposure_from_text(
             text,
             filename=filename,
             default_currency=currency,
             allow_ai=True,
         )
+        warnings.extend(parsed_warnings)
         if error and not history_claims and not history_exp:
             return [], [], _scan_doc(draft, claims=[], exposures=[], error=error, warnings=warnings), ""
         if error is None:
