@@ -205,9 +205,12 @@ from app.services.optimizer_dispatch import OptimizerOperation, dispatch_optimiz
 from app.services.claims import (
     ClaimBatchImportRequest,
     ClaimBatchImportResponse,
+    ClaimConflictError,
     ClaimCreate,
+    ClaimNotFound,
     ClaimOut,
     ClaimRevision,
+    ClaimUpdate,
     ClaimsService,
 )
 from app.services.contracts import (
@@ -809,6 +812,33 @@ def create_extended_router(
     @router.post("/api/claims/{claim_id}/revise", response_model=ClaimOut)
     def revise_claim(claim_id: str, rev: ClaimRevision) -> ClaimOut:
         out = claims_svc.revise_claim(claim_id, rev)
+        if not out:
+            raise HTTPException(status_code=404, detail="Claim not found")
+        return out
+
+    def _update_claim(claim_id: str, payload: ClaimUpdate) -> ClaimOut:
+        check_permission("underwriter", "update", "claim")
+        try:
+            return claims_svc.update_claim(claim_id, payload)
+        except ClaimNotFound:
+            raise HTTPException(status_code=404, detail="Claim not found") from None
+        except ClaimConflictError as exc:
+            raise HTTPException(status_code=409, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.patch("/api/claims/{claim_id}", response_model=ClaimOut)
+    def patch_claim(claim_id: str, payload: ClaimUpdate) -> ClaimOut:
+        return _update_claim(claim_id, payload)
+
+    @router.put("/api/claims/{claim_id}", response_model=ClaimOut)
+    def put_claim(claim_id: str, payload: ClaimUpdate) -> ClaimOut:
+        return _update_claim(claim_id, payload)
+
+    @router.delete("/api/claims/{claim_id}", response_model=ClaimOut)
+    def delete_claim(claim_id: str) -> ClaimOut:
+        check_permission("underwriter", "delete", "claim")
+        out = claims_svc.delete_claim(claim_id)
         if not out:
             raise HTTPException(status_code=404, detail="Claim not found")
         return out

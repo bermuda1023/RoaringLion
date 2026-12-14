@@ -72,3 +72,137 @@ def test_burn_cost_and_live_claims_versioning():
     r_eval = client.post("/api/claims/evaluate/prog-farmers-us-27")
     assert r_eval.status_code == 200
     assert r_eval.json()["totalCeded"] > 0.0
+
+
+def _history(name: str, loss: float, year: int = 2018) -> dict:
+    return {
+        "year": year,
+        "eventName": name,
+        "occurrenceDatetime": f"{year}-09-14T12:00:00Z",
+        "regionPerilKey": "US-TX-WS",
+        "groundUpLoss": loss,
+    }
+
+
+def _burn(client: TestClient, history: list[dict]) -> dict:
+    response = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "startYear": 2018,
+            "endYear": 2018,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": history,
+        },
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_edit_all_claim_fields_delete_and_recalculate_burn():
+    client = TestClient(app)
+    created = client.post(
+        "/api/claims",
+        json={
+            "claimNo": "CLM-EDIT-BASE",
+            "programmeId": "prog-farmers-us-27",
+            "eventName": "Hurricane Original",
+            "occurrenceDatetime": "2017-09-10T12:00:00Z",
+            "regionPerilKey": "US-FL-WS",
+            "groundUpLoss": 80.0,
+            "status": "ESTIMATE",
+            "currency": "USD",
+            "note": "Initial advice",
+        },
+    )
+    assert created.status_code == 200
+    cid = created.json()["claimId"]
+    other = client.post(
+        "/api/claims",
+        json={
+            "claimNo": "CLM-EDIT-OTHER",
+            "programmeId": "prog-farmers-us-27",
+            "eventName": "Other storm",
+            "occurrenceDatetime": "2019-08-01T12:00:00Z",
+            "regionPerilKey": "US-FL-WS",
+            "groundUpLoss": 5.0,
+            "status": "OPEN",
+            "note": "Hold",
+        },
+    )
+    assert other.status_code == 200
+    other_id = other.json()["claimId"]
+    try:
+        patched = client.patch(
+            f"/api/claims/{cid}",
+            json={
+                "claimNo": "CLM-EDIT-ALL",
+                "eventName": "Hurricane Edited",
+                "occurrenceDatetime": "2018-09-14T08:30:00Z",
+                "regionPerilKey": "US-TX-WS",
+                "currency": "EUR",
+                "groundUpLoss": 42.5,
+                "status": "PAID",
+                "note": "Updated after bordereau",
+                "layer": "L1",
+            },
+        )
+        assert patched.status_code == 200
+        body = patched.json()
+        assert body["claimNo"] == "CLM-EDIT-ALL"
+        assert body["eventName"] == "Hurricane Edited"
+        assert body["occurrenceDatetime"] == "2018-09-14T08:30:00Z"
+        assert body["regionPerilKey"] == "US-TX-WS"
+        assert body["currency"] == "EUR"
+        assert body["latestStatus"] == "PAID"
+        assert body["latestGroundUpLoss"] == pytest.approx(42.5)
+        assert body["currentVersion"] == 2
+        assert body["versions"][0]["groundUpLoss"] == pytest.approx(80.0)
+        assert body["versions"][0]["note"] == "Initial advice"
+        assert body["versions"][-1]["note"] == "Updated after bordereau"
+        assert body["versions"][-1]["status"] == "PAID"
+
+        renamed = client.put(f"/api/claims/{cid}", json={"eventName": "Hurricane Renamed"})
+        assert renamed.status_code == 200
+        assert renamed.json()["eventName"] == "Hurricane Renamed"
+        assert renamed.json()["currentVersion"] == 2
+        assert renamed.json()["latestGroundUpLoss"] == pytest.approx(42.5)
+        assert renamed.json()["latestStatus"] == "PAID"
+        assert renamed.json()["claimNo"] == "CLM-EDIT-ALL"
+
+        reloaded = TestClient(app).get("/api/claims", params={"programmeId": "prog-farmers-us-27"})
+        assert reloaded.status_code == 200
+        stored = next(row for row in reloaded.json() if row["claimId"] == cid)
+        assert stored["eventName"] == "Hurricane Renamed"
+        assert stored["currency"] == "EUR"
+        assert stored["latestGroundUpLoss"] == pytest.approx(42.5)
+
+        clash = client.patch(f"/api/claims/{cid}", json={"claimNo": "CLM-EDIT-OTHER"})
+        assert clash.status_code == 409
+        blank = client.patch(f"/api/claims/{cid}", json={"eventName": "  "})
+        assert blank.status_code == 422
+        assert client.patch(f"/api/claims/{cid}", json={"groundUpLoss": -1}).status_code == 422
+
+        high = _burn(client, [_history("Hurricane Renamed", 150.0)])
+        low = _burn(client, [_history("Hurricane Renamed", 90.0)])
+        assert high["eventRows"][0]["rawGroundUp"] == pytest.approx(150.0)
+        assert low["eventRows"][0]["rawGroundUp"] == pytest.approx(90.0)
+        assert high["yearlyRows"][0]["rawGroundUp"] != low["yearlyRows"][0]["rawGroundUp"]
+        assert high["yearlyRows"][0]["cededLoss"] > low["yearlyRows"][0]["cededLoss"]
+        assert high["averageAnnualBurnM"] > low["averageAnnualBurnM"]
+        cleared = _burn(client, [])
+        assert cleared["eventRows"] == []
+        assert cleared["yearlyRows"][0]["rawGroundUp"] == pytest.approx(0.0)
+        assert cleared["yearlyRows"][0]["eventsCount"] == 0
+        assert cleared["averageAnnualBurnM"] < high["averageAnnualBurnM"]
+
+        removed = client.delete(f"/api/claims/{cid}")
+        assert removed.status_code == 200
+        assert removed.json()["claimId"] == cid
+        gone = client.get("/api/claims", params={"programmeId": "prog-farmers-us-27"})
+        assert all(row["claimId"] != cid for row in gone.json())
+        assert client.delete(f"/api/claims/{cid}").status_code == 404
+        assert client.put(f"/api/claims/{cid}", json={"eventName": "Missing"}).status_code == 404
+    finally:
+        client.delete(f"/api/claims/{cid}")
+        client.delete(f"/api/claims/{other_id}")

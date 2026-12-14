@@ -36,6 +36,32 @@ class ClaimRevision(CamelModel):
     note: str = ""
 
 
+ClaimStatus = Literal["ESTIMATE", "CASE_RESERVE", "PAID", "FINAL", "OPEN"]
+
+
+class ClaimUpdate(CamelModel):
+    """Partial update. Omitted fields stay as stored. `layer` is ignored so older clients keep working."""
+
+    claim_no: str | None = None
+    event_name: str | None = None
+    occurrence_datetime: str | None = None
+    region_peril_key: str | None = None
+    currency: str | None = None
+    ground_up_loss: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    status: ClaimStatus | None = None
+    note: str | None = None
+
+
+class ClaimNotFound(Exception):
+    """No claim row for this id."""
+
+
+class ClaimConflictError(Exception):
+    def __init__(self, detail: str) -> None:
+        self.detail = detail
+        super().__init__(detail)
+
+
 class ClaimVersionOut(CamelModel):
     version: int
     status: str
@@ -224,6 +250,96 @@ class ClaimsService:
                 skipped_count=skipped,
                 claims=created_out,
             )
+
+    def _require_text(self, value: str, *, field: str, max_len: int) -> str:
+        text = value.strip()
+        if not text or len(text) > max_len:
+            raise ValueError(f"{field} must be 1–{max_len} characters")
+        return text
+
+    def update_claim(self, claim_id: str, patch: ClaimUpdate) -> ClaimOut:
+        """Update any stored claim field. Loss, status, and note append a version when they change."""
+        now = datetime.now(timezone.utc)
+        changes = patch.model_dump(exclude_unset=True)
+        with get_session() as db:
+            rec = db.get(ClaimRecord, claim_id)
+            if not rec:
+                raise ClaimNotFound()
+            if "claim_no" in changes:
+                claim_no = self._require_text(str(changes["claim_no"] or ""), field="Claim number", max_len=80)
+                clash = (
+                    db.query(ClaimRecord)
+                    .filter(
+                        ClaimRecord.programme_id == rec.programme_id,
+                        ClaimRecord.claim_no == claim_no,
+                        ClaimRecord.claim_id != claim_id,
+                    )
+                    .first()
+                )
+                if clash:
+                    raise ClaimConflictError(f"Claim {claim_no} already exists for this programme; revise it instead")
+                rec.claim_no = claim_no
+            if "event_name" in changes:
+                rec.event_name = self._require_text(str(changes["event_name"] or ""), field="Event name", max_len=160)
+            if "occurrence_datetime" in changes:
+                rec.occurrence_datetime = self._require_text(
+                    str(changes["occurrence_datetime"] or ""),
+                    field="Occurrence date",
+                    max_len=40,
+                )
+            if "region_peril_key" in changes:
+                rec.region_peril_key = self._require_text(
+                    str(changes["region_peril_key"] or ""),
+                    field="Region peril",
+                    max_len=40,
+                )
+            if "currency" in changes:
+                rec.currency = self._require_text(str(changes["currency"] or ""), field="Currency", max_len=8)
+            latest = (
+                db.query(ClaimVersionRecord)
+                .filter(ClaimVersionRecord.claim_id == claim_id)
+                .order_by(ClaimVersionRecord.version.desc())
+                .first()
+            )
+            previous_loss = latest.ground_up_loss if latest else 0.0
+            previous_status = latest.status if latest else "ESTIMATE"
+            previous_note = latest.note if latest else ""
+            next_loss = float(changes["ground_up_loss"]) if "ground_up_loss" in changes else previous_loss
+            next_status = str(changes["status"]) if "status" in changes else previous_status
+            next_note = str(changes["note"]).strip() if "note" in changes and changes["note"] is not None else previous_note
+            version_changed = (
+                latest is None
+                or ("ground_up_loss" in changes and round(next_loss, 6) != round(previous_loss, 6))
+                or ("status" in changes and next_status != previous_status)
+                or ("note" in changes and next_note != previous_note)
+            )
+            if version_changed:
+                rec.current_version = int(rec.current_version or 0) + 1
+                db.add(
+                    ClaimVersionRecord(
+                        claim_id=claim_id,
+                        version=rec.current_version,
+                        status=next_status,
+                        ground_up_loss=next_loss,
+                        note=next_note,
+                        advised_at=now,
+                    )
+                )
+            db.commit()
+            return self._hydrate(db, rec)
+
+    def delete_claim(self, claim_id: str) -> ClaimOut | None:
+        with get_session() as db:
+            rec = db.get(ClaimRecord, claim_id)
+            if not rec:
+                return None
+            snapshot = self._hydrate(db, rec)
+            db.query(ClaimVersionRecord).filter(ClaimVersionRecord.claim_id == claim_id).delete(
+                synchronize_session=False
+            )
+            db.delete(rec)
+            db.commit()
+            return snapshot
 
     def revise_claim(self, claim_id: str, rev: ClaimRevision) -> ClaimOut | None:
         now = datetime.now(timezone.utc)

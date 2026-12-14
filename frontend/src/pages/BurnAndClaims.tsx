@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { fetchJson, postJson } from '../api/client';
+import { fetchJson, postJson, putJson } from '../api/client';
 import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
 import { SortableTh } from '../components/SortableTh';
 import {
@@ -34,6 +34,8 @@ interface BurnRunOverrides {
   trendRefYear?: number | null;
   /** null omits manual events. An array, including empty, is the manual burn. */
   events?: ManualBurnPayload[] | null;
+  /** When set, including an empty list, burn uses these rows instead of the benchmark. */
+  claimHistory?: ClaimHistoryRow[];
 }
 
 interface ManualBurnEvent {
@@ -55,6 +57,73 @@ interface ManualBurnPayload {
   groundUpLoss: number;
   pcsId?: string;
   industryLossM?: number;
+}
+
+interface ClaimHistoryRow {
+  year: number;
+  eventName: string;
+  occurrenceDatetime: string;
+  regionPerilKey: string;
+  groundUpLoss: number;
+  ldf?: number;
+  overrideLoss?: number;
+}
+
+interface ClaimDraft {
+  claimNo: string;
+  eventName: string;
+  occurrenceDate: string;
+  regionPerilKey: string;
+  currency: string;
+  status: string;
+  groundUpLoss: string;
+  note: string;
+}
+
+interface HistoryDraft {
+  occurrenceDate: string;
+  description: string;
+  perilCause: string;
+  regionPerilKey: string;
+  amountM: string;
+  currency: string;
+  claimNo: string;
+  status: string;
+  note: string;
+}
+
+const CLAIM_STATUSES = ['ESTIMATE', 'CASE_RESERVE', 'PAID', 'FINAL', 'OPEN'] as const;
+
+function claimStatus(raw: string | null | undefined): string {
+  const normalized = (raw || 'ESTIMATE').toUpperCase();
+  return (CLAIM_STATUSES as readonly string[]).includes(normalized) ? normalized : 'ESTIMATE';
+}
+
+function claimYear(occurrence: string | null | undefined, fallback = 2024): number {
+  const year = Number(String(occurrence ?? '').slice(0, 4));
+  return Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : fallback;
+}
+
+function occurrenceStamp(date: string, year: number): string {
+  const day = (date || '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return `${day}T12:00:00Z`;
+  return `${year}-09-01T12:00:00Z`;
+}
+
+function latestClaimNote(claim: { versions?: { note?: string }[] }): string {
+  const versions = claim.versions ?? [];
+  if (!versions.length) return '';
+  return versions[versions.length - 1]?.note ?? '';
+}
+
+function shiftKeyed<T>(source: Record<number, T>, removed: number): Record<number, T> {
+  const next: Record<number, T> = {};
+  Object.entries(source).forEach(([key, value]) => {
+    const index = Number(key);
+    if (!Number.isInteger(index) || index === removed) return;
+    next[index > removed ? index - 1 : index] = value;
+  });
+  return next;
 }
 
 interface BurnEventResult {
@@ -311,6 +380,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [claimLoss, setClaimLoss] = useState<number | ''>('');
   const [claimDate, setClaimDate] = useState('2027-09-05');
   const [claimRp, setClaimRp] = useState('');
+  const [editingClaimId, setEditingClaimId] = useState<string | null>(null);
+  const [claimDraft, setClaimDraft] = useState<ClaimDraft | null>(null);
+  const [claimNotice, setClaimNotice] = useState<string | null>(null);
+  const [historyEditIdx, setHistoryEditIdx] = useState<number | null>(null);
+  const [historyDraft, setHistoryDraft] = useState<HistoryDraft | null>(null);
+  const [historyClaimIds, setHistoryClaimIds] = useState<Record<number, string>>({});
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
   const [scanning, setScanning] = useState<{ completed: number; total: number; label: string } | null>(null);
@@ -403,9 +478,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         ? []
         : (opts?.customRows ?? (activeUseExtracted ? pullResult?.claims ?? [] : []));
       const activeOverrides = opts?.overrideLosses ?? overrideLosses;
-      const customOwnHistory =
-        sourceRows.length > 0 ? toCustomHistory(sourceRows, activeOverrides) : undefined;
-      const eventsBody = useManual ? (explicitEvents ?? eventPayload(manualEvents)) : undefined;
+      const useClaimLedger = Boolean(opts && 'claimHistory' in opts);
+      const customOwnHistory = useClaimLedger
+        ? (opts?.claimHistory ?? [])
+        : sourceRows.length > 0
+          ? toCustomHistory(sourceRows, activeOverrides)
+          : undefined;
+      const eventsBody = useClaimLedger || !useManual ? undefined : (explicitEvents ?? eventPayload(manualEvents));
 
       const sYr = opts?.startYear ?? startYear;
       const eYr = opts?.endYear ?? endYear;
@@ -467,6 +546,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setImportNotice(null);
     setOverrideLosses({});
     setPcsOverrides({});
+    setHistoryEditIdx(null);
+    setHistoryDraft(null);
+    setHistoryClaimIds({});
 
     const pulledExp = res.exposureHistory ?? [];
     if (pulledExp.length > 0) {
@@ -701,6 +783,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setEndYear(2025);
     setManualEvents([]);
     setEditorActive(false);
+    setEditingClaimId(null);
+    setClaimDraft(null);
+    setClaimNotice(null);
+    setHistoryEditIdx(null);
+    setHistoryDraft(null);
+    setHistoryClaimIds({});
     setFormError(null);
     setDraftYear('');
     setDraftName('');
@@ -789,9 +877,251 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   const bc = burnMut.data;
   const extractedClaims = pullResult?.claims ?? [];
+
+  const publishClaimHistory = (rows: ClaimHistoryRow[], extra?: Partial<BurnRunOverrides>) => {
+    const years = rows.map((row) => row.year);
+    const minYr = years.length ? Math.min(...years) : startYear;
+    const maxYr = years.length ? Math.max(...years) : endYear;
+    if (years.length) {
+      setStartYear(minYr);
+      setEndYear(maxYr);
+    }
+    setEditorActive(false);
+    burnMut.mutate({
+      claimHistory: rows,
+      events: null,
+      startYear: minYr,
+      endYear: maxYr,
+      ...extra,
+    });
+  };
+
+  const ledgerToHistory = (claims: any[]): ClaimHistoryRow[] =>
+    claims.flatMap((claim) => {
+      const loss = Number(claim.latestGroundUpLoss);
+      if (!Number.isFinite(loss) || loss < 0) return [];
+      const occurrence = String(claim.occurrenceDatetime || '');
+      const year = claimYear(occurrence);
+      return [
+        {
+          year,
+          eventName: String(claim.eventName || 'Claim'),
+          occurrenceDatetime: occurrenceStamp(occurrence, year),
+          regionPerilKey: String(claim.regionPerilKey || defaultRp),
+          groundUpLoss: loss,
+          ldf: 1,
+        },
+      ];
+    });
+
+  const extractedToHistory = (rows: ExtractedClaimRow[], overrides: Record<number, string>): ClaimHistoryRow[] =>
+    toCustomHistory(rows, overrides).map((row) => ({
+      year: row.year,
+      eventName: row.eventName,
+      occurrenceDatetime: row.occurrenceDatetime,
+      regionPerilKey: row.regionPerilKey,
+      groundUpLoss: row.overrideLoss ?? row.groundUpLoss,
+      ldf: row.ldf,
+    }));
+
+  const rememberClaims = (next: any[]) => {
+    qc.setQueryData(['claims', programme.programmeId], next);
+    qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
+    qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });
+  };
+
+  const saveClaimMut = useMutation({
+    mutationFn: (args: { claimId: string; body: Record<string, unknown> }) =>
+      putJson<any>(`/api/claims/${encodeURIComponent(args.claimId)}`, args.body),
+    onSuccess: (saved) => {
+      const current = qc.getQueryData<any[]>(['claims', programme.programmeId]) ?? claimsQ.data ?? [];
+      const next = current.some((row) => row.claimId === saved.claimId)
+        ? current.map((row) => (row.claimId === saved.claimId ? saved : row))
+        : [...current, saved];
+      rememberClaims(next);
+      setEditingClaimId(null);
+      setClaimDraft(null);
+      setClaimNotice(`Saved claim ${saved.claimNo}.`);
+      publishClaimHistory(ledgerToHistory(next));
+    },
+  });
+
+  const deleteClaimMut = useMutation({
+    mutationFn: (claim: { claimId: string; claimNo: string }) =>
+      fetchJson<any>(`/api/claims/${encodeURIComponent(claim.claimId)}`, { method: 'DELETE' }),
+    onSuccess: (_saved, claim) => {
+      const current = qc.getQueryData<any[]>(['claims', programme.programmeId]) ?? claimsQ.data ?? [];
+      const next = current.filter((row) => row.claimId !== claim.claimId);
+      rememberClaims(next);
+      if (editingClaimId === claim.claimId) {
+        setEditingClaimId(null);
+        setClaimDraft(null);
+      }
+      setClaimNotice(`Deleted claim ${claim.claimNo}.`);
+      publishClaimHistory(ledgerToHistory(next));
+    },
+  });
+
+  const saveHistoryMut = useMutation({
+    mutationFn: (args: { idx: number; row: ExtractedClaimRow; claimId?: string; note: string }) => {
+      const year = args.row.year ?? claimYear(args.row.occurrenceDate, 2024);
+      const payload = {
+        claimNo: args.row.claimNo || stableClaimKey(args.row, year),
+        programmeId: programme.programmeId,
+        eventName: args.row.description,
+        occurrenceDatetime: occurrenceStamp(args.row.occurrenceDate || '', year),
+        regionPerilKey: args.row.regionPerilKey || defaultRp,
+        groundUpLoss: args.row.amountM,
+        status: claimStatus(args.row.status),
+        currency: args.row.currency || programme.currency || 'USD',
+        note: args.note,
+      };
+      if (args.claimId) return putJson<any>(`/api/claims/${encodeURIComponent(args.claimId)}`, payload);
+      return postJson<any>('/api/claims', payload);
+    },
+    onSuccess: (saved, args) => {
+      const stored = { ...args.row, claimNo: saved.claimNo || args.row.claimNo };
+      const claims = (pullResult?.claims ?? []).map((row, idx) => (idx === args.idx ? stored : row));
+      setPullResult((prev) => (prev ? { ...prev, claims } : prev));
+      setHistoryClaimIds((prev) => ({ ...prev, [args.idx]: saved.claimId }));
+      setHistoryEditIdx(null);
+      setHistoryDraft(null);
+      setClaimNotice(`Saved claim ${saved.claimNo}.`);
+      const current = qc.getQueryData<any[]>(['claims', programme.programmeId]) ?? claimsQ.data ?? [];
+      rememberClaims(current.some((row) => row.claimId === saved.claimId) ? current.map((row) => (row.claimId === saved.claimId ? saved : row)) : [...current, saved]);
+      setUseExtractedHistory(true);
+      publishClaimHistory(extractedToHistory(claims, overrideLosses), {
+        customRows: claims,
+        useExtracted: true,
+        overrideLosses,
+      });
+    },
+  });
+
+  const deleteHistoryMut = useMutation({
+    mutationFn: async (args: { idx: number; claimId?: string; label: string; nextClaims: ExtractedClaimRow[]; nextOverrides: Record<number, string> }) => {
+      if (args.claimId) {
+        await fetchJson(`/api/claims/${encodeURIComponent(args.claimId)}`, { method: 'DELETE' });
+      }
+      return args;
+    },
+    onSuccess: (args) => {
+      const nextPcs = shiftKeyed(pcsOverrides, args.idx);
+      setPullResult((prev) => (prev ? { ...prev, claims: args.nextClaims } : prev));
+      setOverrideLosses(args.nextOverrides);
+      setPcsOverrides(nextPcs);
+      setHistoryClaimIds((prev) => shiftKeyed(prev, args.idx));
+      if (historyEditIdx === args.idx) {
+        setHistoryEditIdx(null);
+        setHistoryDraft(null);
+      } else if (historyEditIdx != null && historyEditIdx > args.idx) {
+        setHistoryEditIdx(historyEditIdx - 1);
+      }
+      setClaimNotice(`Deleted claim ${args.label}.`);
+      setUseExtractedHistory(args.nextClaims.length > 0);
+      publishClaimHistory(extractedToHistory(args.nextClaims, args.nextOverrides), {
+        customRows: args.nextClaims,
+        useExtracted: args.nextClaims.length > 0,
+        overrideLosses: args.nextOverrides,
+      });
+      qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
+    },
+  });
+
+  const beginClaimEdit = (claim: any) => {
+    setEditingClaimId(claim.claimId);
+    setClaimDraft({
+      claimNo: claim.claimNo ?? '',
+      eventName: claim.eventName ?? '',
+      occurrenceDate: String(claim.occurrenceDatetime || '').slice(0, 10),
+      regionPerilKey: claim.regionPerilKey || defaultRp,
+      currency: claim.currency || programme.currency || 'USD',
+      status: claimStatus(claim.latestStatus),
+      groundUpLoss: String(claim.latestGroundUpLoss ?? ''),
+      note: latestClaimNote(claim),
+    });
+    setClaimNotice(null);
+  };
+
+  const saveClaimEdit = (claimId: string) => {
+    if (!claimDraft) return;
+    const loss = Number(claimDraft.groundUpLoss);
+    if (!claimDraft.claimNo.trim() || !claimDraft.eventName.trim() || !Number.isFinite(loss) || loss < 0) return;
+    const year = claimYear(claimDraft.occurrenceDate);
+    saveClaimMut.mutate({
+      claimId,
+      body: {
+        claimNo: claimDraft.claimNo.trim(),
+        eventName: claimDraft.eventName.trim(),
+        occurrenceDatetime: occurrenceStamp(claimDraft.occurrenceDate, year),
+        regionPerilKey: claimDraft.regionPerilKey || defaultRp,
+        currency: (claimDraft.currency.trim() || 'USD').slice(0, 8),
+        groundUpLoss: loss,
+        status: claimStatus(claimDraft.status),
+        note: claimDraft.note.trim(),
+      },
+    });
+  };
+
+  const beginHistoryEdit = (idx: number, row: ExtractedClaimRow) => {
+    const year = row.year ?? claimYear(row.occurrenceDate, 2024);
+    setHistoryEditIdx(idx);
+    setHistoryDraft({
+      occurrenceDate: (row.occurrenceDate || `${year}-09-01`).slice(0, 10),
+      description: row.description,
+      perilCause: row.perilCause || '',
+      regionPerilKey: row.regionPerilKey || defaultRp,
+      amountM: String(row.amountM),
+      currency: row.currency || programme.currency || 'USD',
+      claimNo: row.claimNo || '',
+      status: claimStatus(row.status),
+      note: '',
+    });
+    setClaimNotice(null);
+  };
+
+  const saveHistoryEdit = (idx: number, row: ExtractedClaimRow) => {
+    if (!historyDraft || historyEditIdx !== idx) return;
+    const loss = Number(historyDraft.amountM);
+    if (!historyDraft.description.trim() || !Number.isFinite(loss) || loss < 0) return;
+    const year = claimYear(historyDraft.occurrenceDate, row.year ?? 2024);
+    const updated: ExtractedClaimRow = {
+      ...row,
+      occurrenceDate: historyDraft.occurrenceDate || null,
+      year,
+      description: historyDraft.description.trim(),
+      perilCause: historyDraft.perilCause.trim() || null,
+      regionPerilKey: historyDraft.regionPerilKey || row.regionPerilKey || defaultRp,
+      amountM: loss,
+      currency: (historyDraft.currency.trim() || row.currency || 'USD').slice(0, 8),
+      claimNo: historyDraft.claimNo.trim() || row.claimNo,
+      status: claimStatus(historyDraft.status),
+    };
+    saveHistoryMut.mutate({
+      idx,
+      row: updated,
+      claimId: historyClaimIds[idx],
+      note: historyDraft.note.trim(),
+    });
+  };
+
+  const deleteHistoryRow = (idx: number, row: ExtractedClaimRow) => {
+    deleteHistoryMut.mutate({
+      idx,
+      claimId: historyClaimIds[idx],
+      label: row.description || row.claimNo || 'claim',
+      nextClaims: extractedClaims.filter((_, index) => index !== idx),
+      nextOverrides: shiftKeyed(overrideLosses, idx),
+    });
+  };
+
   const activeError =
     burnMut.error ??
     addClaimMut.error ??
+    saveClaimMut.error ??
+    deleteClaimMut.error ??
+    saveHistoryMut.error ??
+    deleteHistoryMut.error ??
     evalClaimsMut.error ??
     claimsQ.error ??
     remapPcsMut.error ??
@@ -1054,6 +1384,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         </div>
       )}
       {importNotice && <div className="success-banner">{importNotice}</div>}
+      {claimNotice && (
+        <div className="success-banner" data-testid="claim-action-notice">
+          {claimNotice}
+        </div>
+      )}
       {scanNotice && (
         <div className="success-banner" data-testid="claims-scan-notice">
           {scanNotice}
@@ -1203,6 +1538,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         <SortableTh column="reported" sort={extractSort} onSort={onExtractSort} className="num">Reported Loss ($M)</SortableTh>
                         <SortableTh column="override" sort={extractSort} onSort={onExtractSort} className="num">Override Loss ($M)</SortableTh>
                         <SortableTh column="source" sort={extractSort} onSort={onExtractSort}>Source</SortableTh>
+                        <th>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1231,10 +1567,65 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         const rawOverride = overrideLosses[idx] ?? '';
                         const parsedOverride = parseOverrideInput(rawOverride);
                         const hasOverride = parsedOverride !== undefined;
+                        const draft = historyEditIdx === idx ? historyDraft : null;
+                        const regionChoices = [draft?.regionPerilKey, row.regionPerilKey, defaultRp, ...(programme.regionPerils ?? [])]
+                          .filter((value, index, all): value is string => Boolean(value) && all.indexOf(value) === index);
                         return (
                           <tr key={`${row.sourceFilename}-${idx}`}>
-                            <td className="mono">{row.occurrenceDate || row.year || '—'}</td>
-                            <td>{row.description}</td>
+                            <td className="mono">
+                              {draft ? (
+                                <input
+                                  type="date"
+                                  aria-label={`Loss history date for ${row.description}`}
+                                  value={draft.occurrenceDate}
+                                  onChange={(e) => setHistoryDraft({ ...draft, occurrenceDate: e.target.value })}
+                                />
+                              ) : (
+                                row.occurrenceDate || row.year || '—'
+                              )}
+                            </td>
+                            <td>
+                              {draft ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                  <input
+                                    aria-label={`Loss history description for ${row.description}`}
+                                    value={draft.description}
+                                    onChange={(e) => setHistoryDraft({ ...draft, description: e.target.value })}
+                                  />
+                                  <input
+                                    aria-label={`Loss history claim number for ${row.description}`}
+                                    placeholder="Claim number"
+                                    value={draft.claimNo}
+                                    onChange={(e) => setHistoryDraft({ ...draft, claimNo: e.target.value })}
+                                  />
+                                  <select
+                                    aria-label={`Loss history status for ${row.description}`}
+                                    value={draft.status}
+                                    onChange={(e) => setHistoryDraft({ ...draft, status: e.target.value })}
+                                  >
+                                    {CLAIM_STATUSES.map((status) => (
+                                      <option key={status} value={status}>
+                                        {status}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    aria-label={`Loss history currency for ${row.description}`}
+                                    value={draft.currency}
+                                    onChange={(e) => setHistoryDraft({ ...draft, currency: e.target.value })}
+                                    style={{ width: 72 }}
+                                  />
+                                  <input
+                                    aria-label={`Loss history note for ${row.description}`}
+                                    placeholder="Note"
+                                    value={draft.note}
+                                    onChange={(e) => setHistoryDraft({ ...draft, note: e.target.value })}
+                                  />
+                                </div>
+                              ) : (
+                                row.description
+                              )}
+                            </td>
                             <td style={{ minWidth: 220 }}>
                               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                                 {pcs ? (
@@ -1284,7 +1675,30 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                 </select>
                               </div>
                             </td>
-                            <td>{row.perilCause || row.regionPerilKey || '—'}</td>
+                            <td>
+                              {draft ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                  <input
+                                    aria-label={`Loss history peril for ${row.description}`}
+                                    value={draft.perilCause}
+                                    onChange={(e) => setHistoryDraft({ ...draft, perilCause: e.target.value })}
+                                  />
+                                  <select
+                                    aria-label={`Loss history region for ${row.description}`}
+                                    value={draft.regionPerilKey}
+                                    onChange={(e) => setHistoryDraft({ ...draft, regionPerilKey: e.target.value })}
+                                  >
+                                    {regionChoices.map((rp) => (
+                                      <option key={rp} value={rp}>
+                                        {rp}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              ) : (
+                                row.perilCause || row.regionPerilKey || '—'
+                              )}
+                            </td>
                             <td
                               className="num"
                               style={{
@@ -1293,7 +1707,19 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                 color: hasOverride ? 'var(--text-muted)' : undefined,
                               }}
                             >
-                              {fmtMoneyM(row.amountM, 2)}
+                              {draft ? (
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  aria-label={`Loss history reported loss for ${row.description}`}
+                                  value={draft.amountM}
+                                  onChange={(e) => setHistoryDraft({ ...draft, amountM: e.target.value })}
+                                  style={{ width: 88, textAlign: 'right' }}
+                                />
+                              ) : (
+                                fmtMoneyM(row.amountM, 2)
+                              )}
                             </td>
                             <td className="num">
                               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -1327,6 +1753,47 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                               </div>
                             </td>
                             <td style={{ fontSize: 11, color: 'var(--text-muted)' }}>{row.sourceFilename}</td>
+                            <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              {draft ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    disabled={saveHistoryMut.isPending || !draft.description.trim()}
+                                    onClick={() => saveHistoryEdit(idx, row)}
+                                  >
+                                    Save loss history {row.description}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost"
+                                    onClick={() => {
+                                      setHistoryEditIdx(null);
+                                      setHistoryDraft(null);
+                                    }}
+                                  >
+                                    Cancel loss history {row.description}
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  onClick={() => beginHistoryEdit(idx, row)}
+                                >
+                                  Edit loss history {row.description}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                style={{ marginLeft: 4 }}
+                                disabled={deleteHistoryMut.isPending}
+                                onClick={() => deleteHistoryRow(idx, row)}
+                              >
+                                Delete loss history {row.description}
+                              </button>
+                            </td>
                           </tr>
                         );
                       })}
@@ -1865,7 +2332,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         </SortableTh>
                       )}
                       <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ($M)</SortableTh>
-                      <SortableTh column="layer" sort={eventSort} onSort={onEventSort}>Layer</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
@@ -1889,8 +2355,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                           return row.priorYearRawGroundUp;
                         case 'trended':
                           return row.trendedGroundUp;
-                        case 'layer':
-                          return row.structureIncluded ? 1 : 0;
                         default:
                           return null;
                       }
@@ -1916,12 +2380,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                           <td className="num">{fmtMoneyM(row.priorYearRawGroundUp, 2)}</td>
                         )}
                         <td className="num">{fmtMoneyM(row.trendedGroundUp, 2)}</td>
-                        <td>
-                          {row.structureIncluded ? 'Included' : 'Excluded'}
-                          <span className="num" style={{ marginLeft: 6 }}>
-                            {fmtMoneyM(row.cededLoss, 2)}
-                          </span>
-                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -2018,21 +2476,24 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           </button>
         </div>
         <div className="table-wrap">
-          <table>
+          <table data-testid="claims-ledger-table">
             <thead>
               <tr>
                 <SortableTh column="claim" sort={claimSort} onSort={onClaimSort}>Claim No</SortableTh>
                 <SortableTh column="event" sort={claimSort} onSort={onClaimSort}>Event</SortableTh>
+                <SortableTh column="date" sort={claimSort} onSort={onClaimSort}>Date</SortableTh>
                 <SortableTh column="peril" sort={claimSort} onSort={onClaimSort}>Region-Peril</SortableTh>
                 <SortableTh column="version" sort={claimSort} onSort={onClaimSort}>Version</SortableTh>
                 <SortableTh column="status" sort={claimSort} onSort={onClaimSort}>Status</SortableTh>
                 <SortableTh column="loss" sort={claimSort} onSort={onClaimSort} className="num">Ground-Up ($M)</SortableTh>
+                <SortableTh column="note" sort={claimSort} onSort={onClaimSort}>Note</SortableTh>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
               {(claimsQ.data?.length ?? 0) === 0 ? (
                 <tr>
-                  <td colSpan={6} className="empty-cell">
+                  <td colSpan={9} className="empty-cell">
                     No claims logged for this programme yet.
                   </td>
                 </tr>
@@ -2043,6 +2504,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                       return c.claimNo;
                     case 'event':
                       return c.eventName;
+                    case 'date':
+                      return c.occurrenceDatetime;
                     case 'peril':
                       return c.regionPerilKey;
                     case 'version':
@@ -2051,23 +2514,174 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                       return c.latestStatus;
                     case 'loss':
                       return c.latestGroundUpLoss;
+                    case 'note':
+                      return latestClaimNote(c);
                     default:
                       return null;
                   }
-                }).map((c) => (
-                  <tr key={c.claimId}>
-                    <td style={{ fontFamily: 'var(--mono)' }}>{c.claimNo}</td>
-                    <td>{c.eventName}</td>
-                    <td>{c.regionPerilKey}</td>
-                    <td>v{c.currentVersion}</td>
-                    <td>
-                      <span className={`badge status-${String(c.latestStatus).toLowerCase()}`}>
-                        {c.latestStatus}
-                      </span>
-                    </td>
-                    <td className="num">{fmtMoneyM(c.latestGroundUpLoss, 2)}</td>
-                  </tr>
-                ))
+                }).map((c) => {
+                  const draft = editingClaimId === c.claimId ? claimDraft : null;
+                  const regionChoices = [draft?.regionPerilKey, c.regionPerilKey, defaultRp, ...(programme.regionPerils ?? [])]
+                    .filter((value, index, all): value is string => Boolean(value) && all.indexOf(value) === index);
+                  return (
+                    <tr key={c.claimId}>
+                      <td style={{ fontFamily: 'var(--mono)' }}>
+                        {draft ? (
+                          <input
+                            aria-label={`Claim number for ${c.claimNo}`}
+                            value={draft.claimNo}
+                            onChange={(e) => setClaimDraft({ ...draft, claimNo: e.target.value })}
+                            style={{ width: 120 }}
+                          />
+                        ) : (
+                          c.claimNo
+                        )}
+                      </td>
+                      <td>
+                        {draft ? (
+                          <input
+                            aria-label={`Event for ${c.claimNo}`}
+                            value={draft.eventName}
+                            onChange={(e) => setClaimDraft({ ...draft, eventName: e.target.value })}
+                            style={{ width: 160 }}
+                          />
+                        ) : (
+                          c.eventName
+                        )}
+                      </td>
+                      <td className="mono">
+                        {draft ? (
+                          <input
+                            type="date"
+                            aria-label={`Occurrence date for ${c.claimNo}`}
+                            value={draft.occurrenceDate}
+                            onChange={(e) => setClaimDraft({ ...draft, occurrenceDate: e.target.value })}
+                          />
+                        ) : (
+                          String(c.occurrenceDatetime || '').slice(0, 10) || '—'
+                        )}
+                      </td>
+                      <td>
+                        {draft ? (
+                          <select
+                            aria-label={`Region peril for ${c.claimNo}`}
+                            value={draft.regionPerilKey}
+                            onChange={(e) => setClaimDraft({ ...draft, regionPerilKey: e.target.value })}
+                          >
+                            {regionChoices.map((rp) => (
+                              <option key={rp} value={rp}>
+                                {rp}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          c.regionPerilKey
+                        )}
+                      </td>
+                      <td>v{c.currentVersion}</td>
+                      <td>
+                        {draft ? (
+                          <select
+                            aria-label={`Status for ${c.claimNo}`}
+                            value={draft.status}
+                            onChange={(e) => setClaimDraft({ ...draft, status: e.target.value })}
+                          >
+                            {CLAIM_STATUSES.map((status) => (
+                              <option key={status} value={status}>
+                                {status}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className={`badge status-${String(c.latestStatus).toLowerCase()}`}>
+                            {c.latestStatus}
+                          </span>
+                        )}
+                      </td>
+                      <td className="num">
+                        {draft ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              aria-label={`Ground-up loss for ${c.claimNo}`}
+                              value={draft.groundUpLoss}
+                              onChange={(e) => setClaimDraft({ ...draft, groundUpLoss: e.target.value })}
+                              style={{ width: 90, textAlign: 'right' }}
+                            />
+                            <input
+                              aria-label={`Currency for ${c.claimNo}`}
+                              value={draft.currency}
+                              onChange={(e) => setClaimDraft({ ...draft, currency: e.target.value })}
+                              style={{ width: 72 }}
+                            />
+                          </div>
+                        ) : (
+                          <>
+                            {fmtMoneyM(c.latestGroundUpLoss, 2)}
+                            <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{c.currency || 'USD'}</div>
+                          </>
+                        )}
+                      </td>
+                      <td>
+                        {draft ? (
+                          <input
+                            aria-label={`Note for ${c.claimNo}`}
+                            value={draft.note}
+                            onChange={(e) => setClaimDraft({ ...draft, note: e.target.value })}
+                            style={{ width: 160 }}
+                          />
+                        ) : (
+                          latestClaimNote(c) || '—'
+                        )}
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        {draft ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={
+                                saveClaimMut.isPending ||
+                                !draft.claimNo.trim() ||
+                                !draft.eventName.trim() ||
+                                !Number.isFinite(Number(draft.groundUpLoss)) ||
+                                Number(draft.groundUpLoss) < 0
+                              }
+                              onClick={() => saveClaimEdit(c.claimId)}
+                            >
+                              Save claim {c.claimNo}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              onClick={() => {
+                                setEditingClaimId(null);
+                                setClaimDraft(null);
+                              }}
+                            >
+                              Cancel claim {c.claimNo}
+                            </button>
+                          </>
+                        ) : (
+                          <button type="button" className="btn btn-ghost" onClick={() => beginClaimEdit(c)}>
+                            Edit claim {c.claimNo}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          style={{ marginLeft: 4 }}
+                          disabled={deleteClaimMut.isPending}
+                          onClick={() => deleteClaimMut.mutate({ claimId: c.claimId, claimNo: c.claimNo })}
+                        >
+                          Delete claim {c.claimNo}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

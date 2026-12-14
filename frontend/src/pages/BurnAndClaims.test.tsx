@@ -460,7 +460,8 @@ describe('BurnAndClaims per-deal behaviour', () => {
 
     expect(await screen.findByText('Known')).toBeTruthy();
     expect(screen.getAllByText('PCS 44').length).toBeGreaterThan(0);
-    expect(screen.getByText('Included')).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
+    expect(screen.queryByText('Included')).toBeNull();
     expect(screen.queryByRole('columnheader', { name: 'Last year raw GU ($M)' })).toBeNull();
 
     const fetchMock = vi.mocked(globalThis.fetch);
@@ -504,7 +505,9 @@ describe('BurnAndClaims per-deal behaviour', () => {
     expect(screen.getAllByText('$100.00m').length).toBeGreaterThan(0);
     expect(screen.getByText('$40.00m')).toBeTruthy();
     expect(screen.getByText('Unmapped')).toBeTruthy();
-    expect(screen.getByText('Excluded')).toBeTruthy();
+    expect(screen.getAllByText('California Quake').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
+    expect(screen.queryByText('Excluded')).toBeNull();
     await waitFor(() => {
       const latest = burnCalls().at(-1);
       const init = latest?.[1] as RequestInit;
@@ -1032,5 +1035,323 @@ describe('BurnAndClaims per-deal behaviour', () => {
     expect(button.disabled).toBe(false);
     expect(sawSignal).toBe(false);
     expect(polls).toBeGreaterThanOrEqual(2);
+  });
+
+  it('edits every live claim field, saves, deletes, and hides the Layer column', async () => {
+    const calls: { url: string; method: string; body: any }[] = [];
+    let ledger = [
+      {
+        claimId: 'clm-1',
+        claimNo: 'CLM-100',
+        programmeId: 'prog-farmers-us-27',
+        eventName: 'Hurricane Irma',
+        occurrenceDatetime: '2017-09-10T12:00:00Z',
+        regionPerilKey: 'US-FL-WS',
+        currency: 'USD',
+        currentVersion: 1,
+        latestStatus: 'ESTIMATE',
+        latestGroundUpLoss: 62,
+        versions: [
+          { version: 1, status: 'ESTIMATE', groundUpLoss: 62, note: 'Initial', advisedAt: '2017-09-11T00:00:00Z' },
+        ],
+      },
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+        if (url.includes('/api/burn-cost/evaluate')) {
+          const useHistory = Array.isArray(body?.customOwnHistory);
+          const history = useHistory ? body.customOwnHistory : [];
+          const eventRows = useHistory
+            ? history.map((row: any) => ({
+                year: row.year,
+                eventName: row.eventName,
+                pcsId: null,
+                pcsStatus: 'UNMAPPED',
+                region: 'US-FL',
+                peril: 'WS',
+                rawGroundUp: row.groundUpLoss,
+                trendedGroundUp: row.groundUpLoss,
+                structureIncluded: true,
+                cededLoss: 1,
+              }))
+            : [
+                {
+                  year: 2017,
+                  eventName: 'Shown Storm',
+                  pcsId: null,
+                  pcsStatus: 'UNMAPPED',
+                  region: 'US-FL',
+                  peril: 'WS',
+                  rawGroundUp: 10,
+                  trendedGroundUp: 11,
+                  structureIncluded: true,
+                  cededLoss: 4,
+                },
+              ];
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              startYear: body?.startYear ?? 1990,
+              endYear: body?.endYear ?? 2025,
+              numYears: 1,
+              averageAnnualBurnM: history.length ? history[0].groundUpLoss : 10,
+              eventRows,
+              yearlyRows: [],
+              hasPriorYearBurn: false,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/claims/clm-1') && (method === 'PUT' || method === 'PATCH')) {
+          ledger = [
+            {
+              ...ledger[0],
+              claimNo: body.claimNo,
+              eventName: body.eventName,
+              occurrenceDatetime: body.occurrenceDatetime,
+              regionPerilKey: body.regionPerilKey,
+              currency: body.currency,
+              latestStatus: body.status,
+              latestGroundUpLoss: body.groundUpLoss,
+              currentVersion: 2,
+              versions: [
+                ledger[0].versions[0],
+                { version: 2, status: body.status, groundUpLoss: body.groundUpLoss, note: body.note, advisedAt: '2018-09-14T00:00:00Z' },
+              ],
+            },
+          ];
+          return new Response(JSON.stringify(ledger[0]), { status: 200 });
+        }
+        if (url.includes('/api/claims/clm-1') && method === 'DELETE') {
+          const removed = ledger[0];
+          ledger = [];
+          return new Response(JSON.stringify(removed), { status: 200 });
+        }
+        if (url.includes('/api/claims')) {
+          return new Response(JSON.stringify(ledger), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'Farmers Group',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS', 'US-TX-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Shown Storm')).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
+    expect(screen.queryByText('Included')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
+    expect(await screen.findByRole('button', { name: 'Edit claim CLM-100' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit claim CLM-100' }));
+    fireEvent.change(screen.getByLabelText('Claim number for CLM-100'), { target: { value: 'CLM-200' } });
+    fireEvent.change(screen.getByLabelText('Event for CLM-100'), { target: { value: 'Hurricane Edited' } });
+    fireEvent.change(screen.getByLabelText('Occurrence date for CLM-100'), { target: { value: '2018-09-14' } });
+    fireEvent.change(screen.getByLabelText('Region peril for CLM-100'), { target: { value: 'US-TX-WS' } });
+    fireEvent.change(screen.getByLabelText('Status for CLM-100'), { target: { value: 'PAID' } });
+    fireEvent.change(screen.getByLabelText('Ground-up loss for CLM-100'), { target: { value: '42.5' } });
+    fireEvent.change(screen.getByLabelText('Currency for CLM-100'), { target: { value: 'EUR' } });
+    fireEvent.change(screen.getByLabelText('Note for CLM-100'), { target: { value: 'Updated after bordereau' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save claim CLM-100' }));
+
+    expect(await screen.findByTestId('claim-action-notice')).toHaveProperty('textContent', 'Saved claim CLM-200.');
+    const saved = calls.filter((call) => call.method === 'PUT' && call.url.includes('/api/claims/clm-1'));
+    expect(saved).toHaveLength(1);
+    expect(saved[0].body).toEqual({
+      claimNo: 'CLM-200',
+      eventName: 'Hurricane Edited',
+      occurrenceDatetime: '2018-09-14T12:00:00Z',
+      regionPerilKey: 'US-TX-WS',
+      currency: 'EUR',
+      groundUpLoss: 42.5,
+      status: 'PAID',
+      note: 'Updated after bordereau',
+    });
+    await waitFor(() => {
+      const burnCalls = calls.filter((call) => call.url.includes('/api/burn-cost/evaluate') && call.body?.customOwnHistory);
+      const latest = burnCalls[burnCalls.length - 1];
+      expect(latest.body.customOwnHistory).toEqual([
+        {
+          year: 2018,
+          eventName: 'Hurricane Edited',
+          occurrenceDatetime: '2018-09-14T12:00:00Z',
+          regionPerilKey: 'US-TX-WS',
+          groundUpLoss: 42.5,
+          ldf: 1,
+        },
+      ]);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete claim CLM-200' }));
+    expect(await screen.findByText('Deleted claim CLM-200.')).toBeTruthy();
+    expect(calls.some((call) => call.method === 'DELETE' && call.url.includes('/api/claims/clm-1'))).toBe(true);
+    expect(screen.queryByText('CLM-200')).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Pareto \/ GPD Curve Fitting \(0\)/ })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Historical Burn & Trending' }));
+    expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
+  });
+
+  it('edits and deletes a historical loss-history row and persists the claim', async () => {
+    const calls: { url: string; method: string; body: any }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              eventRows: [
+                {
+                  year: 2022,
+                  eventName: 'Shown Storm',
+                  region: 'US-FL',
+                  peril: 'WS',
+                  rawGroundUp: 1,
+                  trendedGroundUp: 1,
+                  structureIncluded: true,
+                  cededLoss: 0,
+                },
+              ],
+              yearlyRows: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/intake/claims/pull')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              documentsScanned: 1,
+              claims: [
+                {
+                  occurrenceDate: '2022-09-28',
+                  year: 2022,
+                  amountM: 85.5,
+                  currency: 'USD',
+                  perilCause: 'Windstorm',
+                  regionPerilKey: 'US-FL-WS',
+                  description: 'Hurricane Ian',
+                  claimNo: 'CLM-IAN',
+                  status: 'ESTIMATE',
+                  sourceFilename: 'farmers_loss_run.xlsx',
+                  confidence: 0.9,
+                },
+              ],
+              documents: [],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === 'POST' && url.includes('/api/claims') && !url.includes('/api/claims/')) {
+          return new Response(
+            JSON.stringify({
+              claimId: 'clm-hist',
+              claimNo: body.claimNo,
+              programmeId: body.programmeId,
+              eventName: body.eventName,
+              occurrenceDatetime: body.occurrenceDatetime,
+              regionPerilKey: body.regionPerilKey,
+              currency: body.currency,
+              currentVersion: 1,
+              latestStatus: body.status,
+              latestGroundUpLoss: body.groundUpLoss,
+              versions: [{ version: 1, status: body.status, groundUpLoss: body.groundUpLoss, note: body.note }],
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === 'DELETE' && url.includes('/api/claims/clm-hist')) {
+          return new Response(JSON.stringify({ claimId: 'clm-hist', claimNo: 'CLM-HIST' }), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'Farmers Group',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS', 'US-TX-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Shown Storm')).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Pull Claims from Submissions' }));
+    expect(await screen.findByRole('button', { name: 'Edit loss history Hurricane Ian' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit loss history Hurricane Ian' }));
+    fireEvent.change(screen.getByLabelText('Loss history date for Hurricane Ian'), { target: { value: '2019-10-01' } });
+    fireEvent.change(screen.getByLabelText('Loss history description for Hurricane Ian'), { target: { value: 'Hurricane Edited' } });
+    fireEvent.change(screen.getByLabelText('Loss history claim number for Hurricane Ian'), { target: { value: 'CLM-HIST' } });
+    fireEvent.change(screen.getByLabelText('Loss history status for Hurricane Ian'), { target: { value: 'PAID' } });
+    fireEvent.change(screen.getByLabelText('Loss history currency for Hurricane Ian'), { target: { value: 'EUR' } });
+    fireEvent.change(screen.getByLabelText('Loss history note for Hurricane Ian'), { target: { value: 'Bordereau note' } });
+    fireEvent.change(screen.getByLabelText('Loss history peril for Hurricane Ian'), { target: { value: 'Flood' } });
+    fireEvent.change(screen.getByLabelText('Loss history region for Hurricane Ian'), { target: { value: 'US-TX-WS' } });
+    fireEvent.change(screen.getByLabelText('Loss history reported loss for Hurricane Ian'), { target: { value: '33.25' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save loss history Hurricane Ian' }));
+
+    expect(await screen.findByText('Saved claim CLM-HIST.')).toBeTruthy();
+    const created = calls.filter((call) => call.method === 'POST' && /\/api\/claims$/.test(call.url.split('?')[0]));
+    expect(created).toHaveLength(1);
+    expect(created[0].body).toMatchObject({
+      claimNo: 'CLM-HIST',
+      eventName: 'Hurricane Edited',
+      occurrenceDatetime: '2019-10-01T12:00:00Z',
+      regionPerilKey: 'US-TX-WS',
+      groundUpLoss: 33.25,
+      status: 'PAID',
+      currency: 'EUR',
+      note: 'Bordereau note',
+    });
+    await waitFor(() => {
+      const burnCalls = calls.filter((call) => call.url.includes('/api/burn-cost/evaluate') && Array.isArray(call.body?.customOwnHistory));
+      const latest = burnCalls[burnCalls.length - 1];
+      expect(latest.body.customOwnHistory[0]).toMatchObject({
+        year: 2019,
+        eventName: 'Hurricane Edited',
+        groundUpLoss: 33.25,
+        regionPerilKey: 'US-TX-WS',
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete loss history Hurricane Edited' }));
+    expect(await screen.findByText('Deleted claim Hurricane Edited.')).toBeTruthy();
+    expect(calls.some((call) => call.method === 'DELETE' && call.url.includes('/api/claims/clm-hist'))).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Delete loss history Hurricane Edited' })).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
   });
 });
