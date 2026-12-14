@@ -349,7 +349,9 @@ describe('BurnAndClaims per-deal behaviour', () => {
 
     // 7. Editing an exposure field immediately triggers burn recalculation (Bugbot #6)
     const beforeEditCount = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate')).length;
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Premium for 2020' }));
     fireEvent.change(screen.getByLabelText('Premium for 2020'), { target: { value: '80' } });
+    fireEvent.blur(screen.getByLabelText('Premium for 2020'));
     await waitFor(() => {
       const burnCalls = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate'));
       expect(burnCalls.length).toBeGreaterThan(beforeEditCount);
@@ -360,7 +362,9 @@ describe('BurnAndClaims per-deal behaviour', () => {
 
     // 8. Entering customFactor=0 while basis is PREMIUM omits customFactor instead of sending invalid 0 (Bugbot #5)
     const beforeCustomZero = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate')).length;
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Custom factor for 2020' }));
     fireEvent.change(screen.getByLabelText('Custom factor for 2020'), { target: { value: '0' } });
+    fireEvent.blur(screen.getByLabelText('Custom factor for 2020'));
     await waitFor(() => {
       const burnCalls = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate'));
       expect(burnCalls.length).toBeGreaterThan(beforeCustomZero);
@@ -1540,5 +1544,432 @@ describe('BurnAndClaims per-deal behaviour', () => {
     fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
     expect(await screen.findByText(/No claims logged for this programme yet/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Delete claim/ })).toBeNull();
+  });
+
+  it('double-click edits as-if cells, cancels with Escape, and reloads the saved events', async () => {
+    let storedEvents: any[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        if (url.includes('/api/burn-cost/events') && method === 'GET') {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27', events: storedEvents }), { status: 200 });
+        }
+        if (url.includes('/api/burn-cost/evaluate')) {
+          if (Array.isArray(body?.events)) {
+            storedEvents = body.events.map((event: any) => ({
+              year: event.year,
+              eventName: event.eventName,
+              occurrenceDatetime: `${event.year}-09-01T12:00:00Z`,
+              region: event.region,
+              peril: event.peril,
+              regionPerilKey: `${event.region}-${event.peril}`,
+              groundUpLoss: event.groundUpLoss,
+              ldf: 1,
+              pcsId: event.pcsId ?? null,
+              pcsStatus: event.pcsId ? 'KNOWN' : 'UNMAPPED',
+              industryLossM: event.industryLossM ?? null,
+            }));
+          }
+          const events = Array.isArray(body?.events) ? body.events : [];
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              averageAnnualBurnM: events.length ? 4 : 0,
+              eventRows: events.map((event: any) => ({
+                year: event.year,
+                eventName: event.eventName,
+                region: event.region,
+                peril: event.peril,
+                pcsId: event.pcsId ?? null,
+                pcsStatus: event.pcsId ? 'KNOWN' : 'UNMAPPED',
+                rawGroundUp: event.groundUpLoss,
+                trendedGroundUp: event.groundUpLoss,
+                structureIncluded: true,
+                cededLoss: 1,
+              })),
+              yearlyRows: [],
+              hasPriorYearBurn: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const programme = {
+      programmeId: 'prog-farmers-us-27',
+      cedentName: 'Farmers Group',
+      programmeName: 'US Wind',
+      regionPerils: ['US-FL-WS'],
+      currency: 'USD',
+    };
+    const mount = () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <BurnAndClaims programme={programme} />
+        </QueryClientProvider>,
+      );
+    };
+
+    const first = mount();
+    fireEvent.change(screen.getByLabelText('As-if event year'), { target: { value: '2018' } });
+    fireEvent.change(screen.getByLabelText('As-if event name'), { target: { value: 'Bob' } });
+    fireEvent.change(screen.getByLabelText('As-if region'), { target: { value: 'US-FL' } });
+    fireEvent.change(screen.getByLabelText('As-if peril'), { target: { value: 'WS' } });
+    fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: '12' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));
+    expect(await screen.findByRole('button', { name: 'As-if event name Bob' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Remove as-if event Bob' })).toBeTruthy();
+    await screen.findByText('Saved');
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'As-if event name Bob' }));
+    const nameInput = screen.getByLabelText('As-if event name Bob');
+    fireEvent.change(nameInput, { target: { value: 'Charles' } });
+    fireEvent.keyDown(nameInput, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'As-if event name Bob' })).toBeTruthy();
+    expect(storedEvents.some((event) => event.eventName === 'Charles')).toBe(false);
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'As-if event name Bob' }));
+    const renamed = screen.getByLabelText('As-if event name Bob');
+    fireEvent.change(renamed, { target: { value: 'Charles' } });
+    fireEvent.blur(renamed);
+    await waitFor(() => {
+      expect(storedEvents.some((event) => event.eventName === 'Charles' && event.groundUpLoss === 12)).toBe(true);
+    });
+    expect(await screen.findByRole('button', { name: 'As-if event name Charles' })).toBeTruthy();
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'As-if raw ground-up for Charles' }));
+    const lossInput = screen.getByLabelText('As-if raw ground-up for Charles');
+    fireEvent.change(lossInput, { target: { value: '18' } });
+    fireEvent.keyDown(lossInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(storedEvents.some((event) => event.eventName === 'Charles' && event.groundUpLoss === 18)).toBe(true);
+    });
+
+    first.unmount();
+    const second = mount();
+    expect(await screen.findByRole('button', { name: 'As-if event name Charles' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Remove as-if event Charles' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove as-if event Charles' }));
+    await waitFor(() => {
+      expect(storedEvents).toEqual([]);
+    });
+    second.unmount();
+    mount();
+    await waitFor(() => {
+      expect(screen.queryByTestId('as-if-events-table')).toBeNull();
+    });
+  });
+
+  it('saves extracted exposure rows and reloads them after Burn & Claims unmounts', async () => {
+    let exposure = {
+      programmeId: 'prog-farmers-us-27',
+      exposureTrendBasis: 'NONE' as string,
+      trendReferenceYear: null as number | null,
+      rows: [] as any[],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        if (url.includes('/api/burn-cost/exposure') && method === 'PUT') {
+          const incoming = Array.isArray(body?.rows) ? body.rows : [];
+          if (body?.mode === 'merge') {
+            const byYear = new Map(exposure.rows.map((row) => [row.year, { ...row }]));
+            for (const row of incoming) {
+              const prev = byYear.get(row.year) ?? {};
+              byYear.set(row.year, {
+                ...prev,
+                ...row,
+                policyCount: row.policyCount ?? prev.policyCount ?? null,
+                premiumM: row.premiumM ?? prev.premiumM ?? null,
+                tivM: row.tivM ?? prev.tivM ?? null,
+              });
+            }
+            exposure = {
+              programmeId: 'prog-farmers-us-27',
+              exposureTrendBasis: body.exposureTrendBasis ?? exposure.exposureTrendBasis,
+              trendReferenceYear: body.trendReferenceYear ?? exposure.trendReferenceYear,
+              rows: [...byYear.values()].sort((a, b) => a.year - b.year),
+            };
+          } else {
+            exposure = {
+              programmeId: 'prog-farmers-us-27',
+              exposureTrendBasis: body.exposureTrendBasis ?? 'NONE',
+              trendReferenceYear: body.trendReferenceYear ?? null,
+              rows: incoming,
+            };
+          }
+          return new Response(JSON.stringify(exposure), { status: 200 });
+        }
+        if (url.includes('/api/burn-cost/exposure')) {
+          return new Response(JSON.stringify(exposure), { status: 200 });
+        }
+        if (url.includes('/api/intake/claims/pull')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              documentsScanned: 1,
+              claims: [
+                {
+                  occurrenceDate: '2022-09-28',
+                  year: 2022,
+                  amountM: 40,
+                  currency: 'USD',
+                  description: 'Hurricane Ian',
+                  perilCause: 'Wind',
+                  regionPerilKey: 'US-FL-WS',
+                  sourceFilename: 'loss.xlsx',
+                  confidence: 0.8,
+                },
+              ],
+              exposureHistory: [
+                { year: 2019, premiumM: 40, tivM: 1000, currency: 'USD', sourceFilename: 'loss.xlsx' },
+                { year: 2020, premiumM: 55, tivM: 1500, currency: 'USD', sourceFilename: 'loss.xlsx' },
+              ],
+              documents: [
+                {
+                  filename: 'loss.xlsx',
+                  fileType: 'xlsx',
+                  status: 'EXTRACTED',
+                  claimsCount: 1,
+                  exposureRowsCount: 2,
+                  warnings: [],
+                },
+              ],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/claims') && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              claimId: 'clm-hist',
+              claimNo: body.claimNo,
+              eventName: body.eventName,
+              occurrenceDatetime: body.occurrenceDatetime,
+              regionPerilKey: body.regionPerilKey,
+              currency: body.currency,
+              latestStatus: body.status,
+              latestGroundUpLoss: body.groundUpLoss,
+              currentVersion: 1,
+              versions: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/evaluate')) {
+          const history = Array.isArray(body?.customOwnHistory) ? body.customOwnHistory : [];
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              averageAnnualBurnM: history.length ? 3 : 0,
+              eventRows: history.map((row: any) => ({
+                year: row.year,
+                eventName: row.eventName,
+                sourceRef: row.sourceRef ?? null,
+                region: 'US-FL',
+                peril: 'WS',
+                pcsStatus: 'UNMAPPED',
+                rawGroundUp: row.groundUpLoss,
+                trendedGroundUp: row.groundUpLoss,
+                structureIncluded: true,
+                cededLoss: 1,
+              })),
+              yearlyRows: [],
+              hasPriorYearBurn: false,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/claims')) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const programme = {
+      programmeId: 'prog-farmers-us-27',
+      cedentName: 'Farmers Group',
+      programmeName: 'US Wind',
+      regionPerils: ['US-FL-WS'],
+      currency: 'USD',
+    };
+    const mount = () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <BurnAndClaims programme={programme} />
+        </QueryClientProvider>,
+      );
+    };
+
+    const first = mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Pull Claims from Submissions' }));
+    expect(await screen.findByRole('button', { name: 'Premium for 2019' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Premium for 2020' })).toBeTruthy();
+    await waitFor(() => {
+      expect(exposure.rows.map((row) => row.year)).toEqual([2019, 2020]);
+      expect(exposure.exposureTrendBasis).toBe('TIV');
+    });
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Premium for 2020' }));
+    const premium = screen.getByLabelText('Premium for 2020');
+    fireEvent.change(premium, { target: { value: '1' } });
+    fireEvent.keyDown(premium, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'Premium for 2020' }).textContent).toBe('55');
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Premium for 2020' }));
+    const premiumEdit = screen.getByLabelText('Premium for 2020');
+    fireEvent.change(premiumEdit, { target: { value: '77' } });
+    fireEvent.blur(premiumEdit);
+    await waitFor(() => {
+      expect(exposure.rows.find((row) => row.year === 2020).premiumM).toBe(77);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '+ Add Year' }));
+    await waitFor(() => {
+      expect(exposure.rows.some((row) => row.year === 2021)).toBe(true);
+    });
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Loss history description for Hurricane Ian' }));
+    const description = screen.getByLabelText('Loss history description for Hurricane Ian');
+    fireEvent.change(description, { target: { value: 'Temp storm' } });
+    fireEvent.keyDown(description, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'Loss history description for Hurricane Ian' })).toBeTruthy();
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Loss history description for Hurricane Ian' }));
+    const descriptionEdit = screen.getByLabelText('Loss history description for Hurricane Ian');
+    fireEvent.change(descriptionEdit, { target: { value: 'Hurricane Ian revised' } });
+    fireEvent.keyDown(descriptionEdit, { key: 'Enter' });
+    await waitFor(() => {
+      const posts = vi.mocked(globalThis.fetch).mock.calls.filter((call) => {
+        const init = call[1] as RequestInit | undefined;
+        return String(call[0]).includes('/api/claims') && init?.method === 'POST';
+      });
+      const sent = JSON.parse(String((posts.at(-1)?.[1] as RequestInit).body));
+      expect(sent.eventName).toBe('Hurricane Ian revised');
+    });
+
+    first.unmount();
+    mount();
+    expect(await screen.findByRole('button', { name: 'Premium for 2019' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Premium for 2020' }).textContent).toBe('77');
+    expect(screen.getByRole('button', { name: 'Premium for 2021' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Remove exposure year 2021' })).toBeTruthy();
+  });
+
+  it('double-clicks a live claim and a burn event cell to save', async () => {
+    const calls: { url: string; method: string; body: any }[] = [];
+    let ledger = [
+      {
+        claimId: 'clm-1',
+        claimNo: 'CLM-100',
+        programmeId: 'prog-farmers-us-27',
+        eventName: 'Hurricane Irma',
+        occurrenceDatetime: '2017-09-10T12:00:00Z',
+        regionPerilKey: 'US-FL-WS',
+        currency: 'USD',
+        currentVersion: 1,
+        latestStatus: 'ESTIMATE',
+        latestGroundUpLoss: 62,
+        versions: [{ version: 1, status: 'ESTIMATE', groundUpLoss: 62, note: 'Initial', advisedAt: '2017-09-11T00:00:00Z' }],
+      },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+        if (url.includes('/api/burn-cost/evaluate')) {
+          const history = Array.isArray(body?.customOwnHistory) ? body.customOwnHistory : [];
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-farmers-us-27',
+              averageAnnualBurnM: 1,
+              eventRows: history.map((row: any) => ({
+                year: row.year,
+                eventName: row.eventName,
+                sourceRef: row.sourceRef,
+                region: 'US-FL',
+                peril: 'WS',
+                pcsStatus: 'UNMAPPED',
+                rawGroundUp: row.groundUpLoss,
+                trendedGroundUp: row.groundUpLoss,
+                structureIncluded: true,
+                cededLoss: 1,
+              })),
+              yearlyRows: [],
+              hasPriorYearBurn: false,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/claims/clm-1') && method === 'PUT') {
+          ledger = [{ ...ledger[0], eventName: body.eventName, latestGroundUpLoss: body.groundUpLoss, currentVersion: 2 }];
+          return new Response(JSON.stringify(ledger[0]), { status: 200 });
+        }
+        if (url.includes('/api/claims')) {
+          return new Response(JSON.stringify(ledger), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'Farmers Group',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole('button', { name: 'Burn event name 2017 Hurricane Irma' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete burn event 2017 Hurricane Irma' })).toBeTruthy();
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Burn raw ground-up 2017 Hurricane Irma' }));
+    const raw = screen.getByLabelText('Burn raw ground-up 2017 Hurricane Irma');
+    fireEvent.change(raw, { target: { value: '1' } });
+    fireEvent.keyDown(raw, { key: 'Escape' });
+    expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(0);
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Burn event name 2017 Hurricane Irma' }));
+    const eventName = screen.getByLabelText('Burn event name 2017 Hurricane Irma');
+    fireEvent.change(eventName, { target: { value: 'Irma revised' } });
+    fireEvent.blur(eventName);
+    await waitFor(() => {
+      const saved = calls.filter((call) => call.method === 'PUT' && call.url.includes('/api/claims/clm-1'));
+      expect(saved.at(-1)?.body.eventName).toBe('Irma revised');
+      expect(saved.at(-1)?.body.groundUpLoss).toBe(62);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
+    expect(await screen.findByRole('button', { name: 'Claim event CLM-100' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete claim CLM-100' })).toBeTruthy();
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'Claim note CLM-100' }));
+    const note = screen.getByLabelText('Claim note CLM-100');
+    fireEvent.change(note, { target: { value: 'Bordereau update' } });
+    fireEvent.keyDown(note, { key: 'Enter' });
+    await waitFor(() => {
+      const saved = calls.filter((call) => call.method === 'PUT' && call.url.includes('/api/claims/clm-1'));
+      expect(saved.at(-1)?.body.note).toBe('Bordereau update');
+    });
   });
 });

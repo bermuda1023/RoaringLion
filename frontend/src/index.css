@@ -2411,6 +2411,21 @@ tr.total-row td { font-weight: 600; border-top: 1px solid var(--border-strong); 
 .table-wrap > table.claim-actions-table > tbody > tr:hover > td.col-actions { background: var(--surface-2); }
 .row-actions { display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
 .row-actions .btn { padding: 2px 8px; font-size: 11px; }
+button.editable-cell {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: text;
+  border-radius: 3px;
+  padding: 1px 3px;
+  max-width: 100%;
+}
+button.editable-cell:hover {
+  background: var(--surface-2);
+  outline: 1px dashed var(--border-strong);
+}
 
 /* Layer add / remove */
 .icon-btn {

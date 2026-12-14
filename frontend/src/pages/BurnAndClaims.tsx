@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson, putJson } from '../api/client';
+import { EditableCell } from '../components/EditableCell';
 import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
 import { SortableTh } from '../components/SortableTh';
 import {
@@ -232,6 +233,35 @@ function parseStoredEvents(data: unknown): ManualBurnEvent[] {
   });
 }
 
+function mergeExposureRows(current: YearlyExposureFactor[], incoming: YearlyExposureFactor[]): YearlyExposureFactor[] {
+  const byYear = new Map<number, YearlyExposureFactor>();
+  for (const row of current) byYear.set(row.year, { ...row });
+  for (const row of incoming) {
+    const prev = byYear.get(row.year);
+    if (!prev) {
+      byYear.set(row.year, { ...row });
+      continue;
+    }
+    byYear.set(row.year, {
+      ...prev,
+      policyCount: row.policyCount ?? prev.policyCount,
+      premiumM: row.premiumM ?? prev.premiumM,
+      tivM: row.tivM ?? prev.tivM,
+      customFactor: row.customFactor ?? prev.customFactor,
+      currency: row.currency || prev.currency,
+      sourceFilename: row.sourceFilename || prev.sourceFilename,
+    });
+  }
+  return [...byYear.values()].sort((a, b) => a.year - b.year);
+}
+
+interface ExposureTrendDocument {
+  programmeId: string;
+  exposureTrendBasis: ExposureTrendBasis;
+  trendReferenceYear: number | null;
+  rows: YearlyExposureFactor[];
+}
+
 function computeDerivedExposureFactors(
   rows: YearlyExposureFactor[],
   basis: ExposureTrendBasis,
@@ -423,6 +453,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [editingClaimId, setEditingClaimId] = useState<string | null>(null);
   const [claimDraft, setClaimDraft] = useState<ClaimDraft | null>(null);
   const [claimNotice, setClaimNotice] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<string | null>(null);
+  const saveFlash = useRef(false);
+  const exposureTouched = useRef(false);
+  const exposureSaveSeq = useRef(0);
+  const programmeIdRef = useRef(programme.programmeId);
+  programmeIdRef.current = programme.programmeId;
   const [historyEditIdx, setHistoryEditIdx] = useState<number | null>(null);
   const [historyDraft, setHistoryDraft] = useState<HistoryDraft | null>(null);
   const [historyClaimIds, setHistoryClaimIds] = useState<Record<number, string>>({});
@@ -534,7 +570,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           ? toCustomHistory(sourceRows, activeOverrides)
           : undefined;
       const eventsBody = useClaimLedger || !useManual ? undefined : (explicitEvents ?? eventPayload(manualEvents));
-      const historyBody = eventsBody
+      const sendingEvents = Array.isArray(eventsBody);
+      const historyBody = sendingEvents
         ? undefined
         : useClaimLedger
           ? (opts?.claimHistory ?? [])
@@ -561,7 +598,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         annualSeverityTrend: trend,
         credibilityWeightBurn: credWeight,
         ...(historyBody !== undefined ? { customOwnHistory: historyBody } : {}),
-        ...(eventsBody ? { events: eventsBody } : {}),
+        ...(sendingEvents ? { events: eventsBody } : {}),
         ...(includeExposure
           ? {
               exposureTrendBasis: activeBasis,
@@ -588,12 +625,58 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           : {}),
       });
     },
+    onSuccess: () => {
+      if (!saveFlash.current) return;
+      saveFlash.current = false;
+      setSaveStatus('Saved');
+    },
+    onError: () => {
+      if (!saveFlash.current) return;
+      saveFlash.current = false;
+      setSaveStatus('Could not save');
+    },
   });
 
   const claimsQ = useQuery({
     queryKey: ['claims', programme.programmeId],
     queryFn: () => fetchJson<any[]>(`/api/claims?programmeId=${encodeURIComponent(programme.programmeId)}`),
   });
+
+  const noteSave = () => {
+    saveFlash.current = true;
+    setSaveStatus('Saving…');
+  };
+
+  const persistExposure = async (
+    rows: YearlyExposureFactor[],
+    basis: ExposureTrendBasis,
+    refYear: number | null,
+    mode: 'replace' | 'merge',
+  ) => {
+    exposureTouched.current = true;
+    const seq = ++exposureSaveSeq.current;
+    const savedFor = programme.programmeId;
+    setSaveStatus('Saving…');
+    try {
+      const saved = await putJson<ExposureTrendDocument>('/api/burn-cost/exposure', {
+        programmeId: savedFor,
+        mode,
+        exposureTrendBasis: basis,
+        trendReferenceYear: refYear,
+        rows,
+      });
+      if (seq !== exposureSaveSeq.current || programmeIdRef.current !== savedFor) return;
+      if (saved && Array.isArray(saved.rows)) {
+        setExposureRows(saved.rows);
+        if (saved.exposureTrendBasis) setExposureBasis(saved.exposureTrendBasis);
+        setTrendRefYear(saved.trendReferenceYear ?? null);
+      }
+      setSaveStatus('Saved');
+    } catch {
+      if (seq !== exposureSaveSeq.current || programmeIdRef.current !== savedFor) return;
+      setSaveStatus('Could not save');
+    }
+  };
 
   const applyPullResponse = (res: IntakeClaimsPullResponse) => {
     setPullResult(res);
@@ -606,18 +689,17 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
     const pulledExp = res.exposureHistory ?? [];
     if (pulledExp.length > 0) {
-      setExposureRows(pulledExp);
-      const latestYr = Math.max(...pulledExp.map((r) => r.year));
-      setTrendRefYear(latestYr);
+      let nextBasis: ExposureTrendBasis = exposureBasis;
       if (exposureBasis === 'NONE') {
-        if (pulledExp.some((r) => (r.tivM ?? 0) > 0)) {
-          setExposureBasis('TIV');
-        } else if (pulledExp.some((r) => (r.premiumM ?? 0) > 0)) {
-          setExposureBasis('PREMIUM');
-        } else if (pulledExp.some((r) => (r.policyCount ?? 0) > 0)) {
-          setExposureBasis('POLICY_COUNT');
-        }
+        if (pulledExp.some((r) => (r.tivM ?? 0) > 0)) nextBasis = 'TIV';
+        else if (pulledExp.some((r) => (r.premiumM ?? 0) > 0)) nextBasis = 'PREMIUM';
+        else if (pulledExp.some((r) => (r.policyCount ?? 0) > 0)) nextBasis = 'POLICY_COUNT';
       }
+      const latestYr = Math.max(...pulledExp.map((r) => r.year));
+      setExposureBasis(nextBasis);
+      setTrendRefYear(latestYr);
+      setExposureRows((prev) => mergeExposureRows(prev, pulledExp));
+      void persistExposure(pulledExp, nextBasis, latestYr, 'merge');
     }
   };
 
@@ -840,6 +922,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setImportNotice(null);
     setOverrideLosses({});
     setPcsOverrides({});
+    exposureTouched.current = false;
+    setSaveStatus(null);
     setExposureRows([]);
     setExposureBasis('NONE');
     setTrendRefYear(null);
@@ -921,6 +1005,27 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     };
   }, [programme.programmeId, claimsQ.isSuccess, claimsQ.data]);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetchJson<ExposureTrendDocument>(
+      `/api/burn-cost/exposure?programmeId=${encodeURIComponent(programme.programmeId)}`,
+    )
+      .then((doc) => {
+        if (cancelled || exposureTouched.current) return;
+        if (!doc || !Array.isArray(doc.rows)) return;
+        if (doc.rows.length === 0 && (doc.exposureTrendBasis ?? 'NONE') === 'NONE' && doc.trendReferenceYear == null) {
+          return;
+        }
+        setExposureRows(doc.rows);
+        if (doc.exposureTrendBasis) setExposureBasis(doc.exposureTrendBasis);
+        setTrendRefYear(doc.trendReferenceYear ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [programme.programmeId]);
+
   const addManualEvent = () => {
     const name = draftName.trim();
     const groundUp = Number(draftGroundUp);
@@ -947,20 +1052,23 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       return;
     }
     setFormError(null);
+    const added: ManualBurnEvent = {
+      localId: `manual-${manualEvents.length}-${name}-${Date.now()}`,
+      year: draftYear,
+      eventName: name,
+      pcsId: draftPcs.trim(),
+      region: selectedRegion,
+      peril: selectedPeril,
+      industryLoss: industry,
+      groundUp: String(groundUp),
+    };
+    const next = [...manualEvents, added];
+    editorActiveRef.current = true;
+    manualEventsRef.current = next;
     setEditorActive(true);
-    setManualEvents((prev) => [
-      ...prev,
-      {
-        localId: `manual-${prev.length}-${name}`,
-        year: draftYear,
-        eventName: name,
-        pcsId: draftPcs.trim(),
-        region: selectedRegion,
-        peril: selectedPeril,
-        industryLoss: industry,
-        groundUp: String(groundUp),
-      },
-    ]);
+    setManualEvents(next);
+    noteSave();
+    burnMut.mutate({ events: eventPayload(next) });
     setDraftName('');
     setDraftPcs('');
     setDraftIndustry('');
@@ -969,14 +1077,69 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   const deleteAsIfEvent = (localId: string, name: string) => {
     const next = manualEvents.filter((ev) => ev.localId !== localId);
+    editorActiveRef.current = true;
+    manualEventsRef.current = next;
     setEditorActive(true);
     setManualEvents(next);
     if (asIfEditId === localId) {
       setAsIfEditId(null);
       setAsIfDraft(null);
     }
+    noteSave();
     burnMut.mutate({ events: eventPayload(next) });
     setClaimNotice(`Deleted as-if event ${name}.`);
+  };
+
+  const commitManualField = (localId: string, field: keyof ManualBurnEvent, raw: string) => {
+    const current = manualEvents.find((ev) => ev.localId === localId);
+    if (!current) return;
+    const updated: ManualBurnEvent = { ...current };
+    if (field === 'year') {
+      const year = Number(raw);
+      if (!Number.isFinite(year) || year < 1900 || year > 2100) {
+        setFormError('Enter a year from 1900 to 2100.');
+        return;
+      }
+      updated.year = Math.trunc(year);
+    } else if (field === 'eventName') {
+      const name = raw.trim();
+      if (!name) {
+        setFormError('Enter an event name.');
+        return;
+      }
+      updated.eventName = name;
+    } else if (field === 'pcsId') {
+      updated.pcsId = raw.trim();
+    } else if (field === 'region') {
+      updated.region = raw;
+      const perils = perilsFor(regionPairs, raw);
+      if (perils.length > 0 && !perils.includes(updated.peril)) updated.peril = perils[0];
+    } else if (field === 'peril') {
+      updated.peril = raw;
+    } else if (field === 'industryLoss') {
+      if (raw.trim() !== '' && (!Number.isFinite(Number(raw)) || Number(raw) < 0)) {
+        setFormError('Industry loss must be blank or zero or more.');
+        return;
+      }
+      updated.industryLoss = raw.trim();
+    } else if (field === 'groundUp') {
+      const groundUp = Number(raw);
+      if (!Number.isFinite(groundUp) || groundUp < 0) {
+        setFormError('Enter a raw ground-up of zero or more.');
+        return;
+      }
+      updated.groundUp = String(groundUp);
+    } else {
+      return;
+    }
+    setFormError(null);
+    const next = manualEvents.map((ev) => (ev.localId === localId ? updated : ev));
+    editorActiveRef.current = true;
+    manualEventsRef.current = next;
+    setManualEvents(next);
+    setEditorActive(true);
+    noteSave();
+    burnMut.mutate({ events: eventPayload(next) });
   };
 
   const saveAsIfEdit = () => {
@@ -990,6 +1153,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setEditorActive(true);
     setAsIfEditId(null);
     setAsIfDraft(null);
+    noteSave();
     burnMut.mutate({ events: eventPayload(next) });
     setClaimNotice(`Saved as-if event ${name}.`);
   };
@@ -1380,6 +1544,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     const trimmed = raw.trim();
     const num = trimmed === '' ? null : Number(trimmed);
     if (num !== null && !Number.isFinite(num)) return;
+    if (field === 'year' && (num === null || num < 1900 || num > 2100)) return;
+    if (field !== 'year' && num !== null && num < 0) return;
     const nextRows = exposureRows.map((row, i) => {
       if (i !== idx) return row;
       if (field === 'year') {
@@ -1388,9 +1554,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       return { ...row, [field]: num };
     });
     setExposureRows(nextRows);
+    void persistExposure(nextRows, exposureBasis, trendRefYear, 'replace');
     if (exposureBasis !== 'NONE') {
-      if (field === 'year' && (num === null || num < 1900 || num > 2100)) return;
-      if (field !== 'year' && num !== null && num < 0) return;
+      noteSave();
       burnMut.mutate({ exposureRows: nextRows });
     }
   };
@@ -1413,24 +1579,31 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       },
     ];
     setExposureRows(nextRows);
+    void persistExposure(nextRows, exposureBasis, trendRefYear, 'replace');
   };
 
   const handleRemoveExposureYear = (idx: number) => {
     const nextRows = exposureRows.filter((_, i) => i !== idx);
     setExposureRows(nextRows);
+    void persistExposure(nextRows, exposureBasis, trendRefYear, 'replace');
     if (exposureBasis !== 'NONE') {
+      noteSave();
       burnMut.mutate({ exposureRows: nextRows });
     }
   };
 
   const handleBasisChange = (nextBasis: ExposureTrendBasis) => {
     setExposureBasis(nextBasis);
+    void persistExposure(exposureRows, nextBasis, trendRefYear, 'replace');
+    noteSave();
     burnMut.mutate({ exposureBasis: nextBasis });
   };
 
   const handleRefYearChange = (nextRefYear: number | null) => {
     setTrendRefYear(nextRefYear);
+    void persistExposure(exposureRows, exposureBasis, nextRefYear, 'replace');
     if (exposureBasis !== 'NONE') {
+      noteSave();
       burnMut.mutate({ trendRefYear: nextRefYear });
     }
   };
@@ -1494,6 +1667,136 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       .filter((ev) => Number.isFinite(ev.lossM) && ev.lossM > 0);
   }, [bc, pullResult, manualEvents, claimsQ.data]);
 
+  const commitClaimCell = (
+    claim: any,
+    patch: {
+      claimNo?: string;
+      eventName?: string;
+      occurrenceDate?: string;
+      regionPerilKey?: string;
+      currency?: string;
+      status?: string;
+      groundUpLoss?: string;
+      note?: string;
+    },
+  ) => {
+    const occurrence = patch.occurrenceDate ?? String(claim.occurrenceDatetime || '').slice(0, 10);
+    const year = claimYear(occurrence);
+    const loss = patch.groundUpLoss != null ? Number(patch.groundUpLoss) : Number(claim.latestGroundUpLoss);
+    const claimNo = (patch.claimNo ?? claim.claimNo ?? '').trim();
+    const eventName = (patch.eventName ?? claim.eventName ?? '').trim();
+    if (!claimNo || !eventName || !Number.isFinite(loss) || loss < 0) return;
+    noteSave();
+    saveClaimMut.mutate({
+      claimId: claim.claimId,
+      body: {
+        claimNo,
+        eventName,
+        occurrenceDatetime: occurrenceStamp(occurrence, year),
+        regionPerilKey: patch.regionPerilKey ?? claim.regionPerilKey ?? defaultRp,
+        currency: String(patch.currency ?? claim.currency ?? programme.currency ?? 'USD').trim().slice(0, 8) || 'USD',
+        groundUpLoss: loss,
+        status: claimStatus(patch.status ?? claim.latestStatus),
+        note: patch.note != null ? patch.note.trim() : latestClaimNote(claim),
+      },
+    });
+  };
+
+  const commitHistoryCell = (
+    idx: number,
+    row: ExtractedClaimRow,
+    patch: Partial<ExtractedClaimRow> & { note?: string },
+  ) => {
+    const occurrenceDate = patch.occurrenceDate ?? row.occurrenceDate ?? null;
+    const year = patch.year ?? row.year ?? claimYear(occurrenceDate, 2024);
+    const description = (patch.description ?? row.description).trim();
+    const amountM = patch.amountM ?? row.amountM;
+    if (!description || !Number.isFinite(amountM) || amountM < 0) return;
+    const updated: ExtractedClaimRow = {
+      ...row,
+      ...patch,
+      occurrenceDate,
+      year,
+      description,
+      amountM,
+      perilCause: patch.perilCause !== undefined ? patch.perilCause : row.perilCause,
+      regionPerilKey: patch.regionPerilKey || row.regionPerilKey || defaultRp,
+      currency: (patch.currency || row.currency || programme.currency || 'USD').slice(0, 8),
+      claimNo: patch.claimNo !== undefined ? patch.claimNo : row.claimNo,
+      status: claimStatus(patch.status ?? row.status),
+    };
+    noteSave();
+    saveHistoryMut.mutate({
+      idx,
+      row: updated,
+      claimId: historyClaimIds[idx],
+      note: patch.note ?? `Edited ${description}`,
+    });
+  };
+
+  const commitBurnField = (
+    row: BurnEventResult,
+    field: 'year' | 'event' | 'pcs' | 'region' | 'peril' | 'raw',
+    raw: string,
+  ) => {
+    const backing = backingForEvent(row);
+    if (!backing) return;
+    if (backing.kind === 'asif') {
+      const key = {
+        year: 'year',
+        event: 'eventName',
+        pcs: 'pcsId',
+        region: 'region',
+        peril: 'peril',
+        raw: 'groundUp',
+      } as const;
+      commitManualField(backing.event.localId, key[field], raw);
+      return;
+    }
+    if (backing.kind === 'claim') {
+      const claim = backing.claim;
+      const rp = splitRegionPeril(String(claim.regionPerilKey || defaultRp));
+      if (field === 'year') {
+        const year = Number(raw);
+        if (!Number.isFinite(year)) return;
+        const date = String(claim.occurrenceDatetime || '').slice(0, 10);
+        const monthDay = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(5) : '01-01';
+        commitClaimCell(claim, { occurrenceDate: `${Math.trunc(year)}-${monthDay}` });
+      } else if (field === 'event') {
+        commitClaimCell(claim, { eventName: raw });
+      } else if (field === 'region') {
+        commitClaimCell(claim, { regionPerilKey: `${raw}-${rp.peril}` });
+      } else if (field === 'peril') {
+        commitClaimCell(claim, { regionPerilKey: `${rp.region}-${raw}` });
+      } else if (field === 'raw') {
+        commitClaimCell(claim, { groundUpLoss: raw });
+      }
+      return;
+    }
+    const history = backing.row;
+    const rp = splitRegionPeril(String(history.regionPerilKey || defaultRp));
+    if (field === 'year') {
+      const year = Number(raw);
+      if (!Number.isFinite(year)) return;
+      const date = String(history.occurrenceDate || '').slice(0, 10);
+      const monthDay = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(5) : '01-01';
+      commitHistoryCell(backing.idx, history, {
+        year: Math.trunc(year),
+        occurrenceDate: `${Math.trunc(year)}-${monthDay}`,
+      });
+    } else if (field === 'event') {
+      commitHistoryCell(backing.idx, history, { description: raw });
+    } else if (field === 'region') {
+      commitHistoryCell(backing.idx, history, { regionPerilKey: `${raw}-${rp.peril}` });
+    } else if (field === 'peril') {
+      commitHistoryCell(backing.idx, history, { perilCause: raw });
+    } else if (field === 'raw') {
+      const loss = Number(raw);
+      if (!Number.isFinite(loss)) return;
+      commitHistoryCell(backing.idx, history, { amountM: loss });
+    }
+  };
+
   return (
     <div data-testid={`burn-claims-${programme.programmeId}`}>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
@@ -1532,6 +1835,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       {claimNotice && (
         <div className="success-banner" data-testid="claim-action-notice">
           {claimNotice}
+        </div>
+      )}
+      {saveStatus && (
+        <div className="deal-sub" data-testid="burn-save-status" style={{ marginBottom: 8 }}>
+          {saveStatus}
         </div>
       )}
       {scanNotice && (
@@ -1741,7 +2049,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                   onChange={(e) => setHistoryDraft({ ...draft, occurrenceDate: e.target.value })}
                                 />
                               ) : (
-                                row.occurrenceDate || row.year || '—'
+                                <EditableCell
+                                  value={(row.occurrenceDate || '').slice(0, 10)}
+                                  display={row.occurrenceDate || row.year || '—'}
+                                  ariaLabel={`Loss history date for ${row.description}`}
+                                  kind="date"
+                                  onCommit={(next) => commitHistoryCell(idx, row, { occurrenceDate: next || null, year: claimYear(next, row.year ?? 2024) })}
+                                />
                               )}
                             </td>
                             <td>
@@ -1783,7 +2097,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                   />
                                 </div>
                               ) : (
-                                row.description
+                                <EditableCell
+                                  value={row.description}
+                                  display={row.description}
+                                  ariaLabel={`Loss history description for ${row.description}`}
+                                  onCommit={(next) => commitHistoryCell(idx, row, { description: next })}
+                                />
                               )}
                             </td>
                             <td style={{ minWidth: 220 }}>
@@ -1856,7 +2175,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                   </select>
                                 </div>
                               ) : (
-                                row.perilCause || row.regionPerilKey || '—'
+                                <EditableCell
+                                  value={row.perilCause || ''}
+                                  display={row.perilCause || row.regionPerilKey || '—'}
+                                  ariaLabel={`Loss history peril for ${row.description}`}
+                                  onCommit={(next) => commitHistoryCell(idx, row, { perilCause: next || null })}
+                                />
                               )}
                             </td>
                             <td
@@ -1878,7 +2202,16 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                   style={{ width: 88, textAlign: 'right' }}
                                 />
                               ) : (
-                                fmtMoneyM(row.amountM, 2)
+                                <EditableCell
+                                  value={String(row.amountM)}
+                                  display={fmtMoneyM(row.amountM, 2)}
+                                  ariaLabel={`Loss history reported loss for ${row.description}`}
+                                  kind="number"
+                                  step="0.01"
+                                  min="0"
+                                  inputStyle={{ width: 88, textAlign: 'right' }}
+                                  onCommit={(next) => commitHistoryCell(idx, row, { amountM: Number(next) })}
+                                />
                               )}
                             </td>
                             <td className="num">
@@ -1989,7 +2322,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               Yearly Exposure &amp; Trending Factors
             </div>
             <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              Auto-extracted from submission documents when present, or edit Policy Count, Premium, and TIV by calendar year.
+              Auto-extracted from submission documents when present. Double-click a cell to edit. Enter or clicking away saves.
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -2040,7 +2373,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="compact-table">
+            <table className="compact-table" data-testid="exposure-factors-table">
               <thead>
                 <tr>
                   <SortableTh column="year" sort={exposureSort} onSort={onExposureSort}>Year</SortableTh>
@@ -2078,60 +2411,62 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                   return (
                     <tr key={`${row.year}-${idx}`}>
                       <td>
-                        <input
-                          type="number"
-                          aria-label={`Exposure year row ${idx + 1}`}
-                          value={row.year}
-                          onChange={(e) => handleExposureFieldChange(idx, 'year', e.target.value)}
-                          style={{ width: 68 }}
+                        <EditableCell
+                          value={String(row.year)}
+                          display={row.year}
+                          ariaLabel={`Exposure year row ${idx + 1}`}
+                          kind="number"
+                          min="1900"
+                          inputStyle={{ width: 68 }}
+                          onCommit={(next) => handleExposureFieldChange(idx, 'year', next)}
                         />
                       </td>
                       <td className="num">
-                        <input
-                          type="number"
+                        <EditableCell
+                          value={row.policyCount == null ? '' : String(row.policyCount)}
+                          display={row.policyCount ?? '—'}
+                          ariaLabel={`Policy count for ${row.year}`}
+                          kind="number"
                           step="1"
                           min="0"
-                          aria-label={`Policy count for ${row.year}`}
-                          placeholder="—"
-                          value={row.policyCount ?? ''}
-                          onChange={(e) => handleExposureFieldChange(idx, 'policyCount', e.target.value)}
-                          style={{ width: 92, textAlign: 'right' }}
+                          inputStyle={{ width: 92, textAlign: 'right' }}
+                          onCommit={(next) => handleExposureFieldChange(idx, 'policyCount', next)}
                         />
                       </td>
                       <td className="num">
-                        <input
-                          type="number"
+                        <EditableCell
+                          value={row.premiumM == null ? '' : String(row.premiumM)}
+                          display={row.premiumM ?? '—'}
+                          ariaLabel={`Premium for ${row.year}`}
+                          kind="number"
                           step="0.1"
                           min="0"
-                          aria-label={`Premium for ${row.year}`}
-                          placeholder="—"
-                          value={row.premiumM ?? ''}
-                          onChange={(e) => handleExposureFieldChange(idx, 'premiumM', e.target.value)}
-                          style={{ width: 88, textAlign: 'right' }}
+                          inputStyle={{ width: 88, textAlign: 'right' }}
+                          onCommit={(next) => handleExposureFieldChange(idx, 'premiumM', next)}
                         />
                       </td>
                       <td className="num">
-                        <input
-                          type="number"
+                        <EditableCell
+                          value={row.tivM == null ? '' : String(row.tivM)}
+                          display={row.tivM ?? '—'}
+                          ariaLabel={`TIV for ${row.year}`}
+                          kind="number"
                           step="1"
                           min="0"
-                          aria-label={`TIV for ${row.year}`}
-                          placeholder="—"
-                          value={row.tivM ?? ''}
-                          onChange={(e) => handleExposureFieldChange(idx, 'tivM', e.target.value)}
-                          style={{ width: 96, textAlign: 'right' }}
+                          inputStyle={{ width: 96, textAlign: 'right' }}
+                          onCommit={(next) => handleExposureFieldChange(idx, 'tivM', next)}
                         />
                       </td>
                       <td className="num">
-                        <input
-                          type="number"
+                        <EditableCell
+                          value={row.customFactor == null ? '' : String(row.customFactor)}
+                          display={row.customFactor ?? '—'}
+                          ariaLabel={`Custom factor for ${row.year}`}
+                          kind="number"
                           step="0.01"
-                          min="0.01"
-                          aria-label={`Custom factor for ${row.year}`}
-                          placeholder="—"
-                          value={row.customFactor ?? ''}
-                          onChange={(e) => handleExposureFieldChange(idx, 'customFactor', e.target.value)}
-                          style={{ width: 76, textAlign: 'right' }}
+                          min="0"
+                          inputStyle={{ width: 76, textAlign: 'right' }}
+                          onCommit={(next) => handleExposureFieldChange(idx, 'customFactor', next)}
                         />
                       </td>
                       <td className="num mono" style={{ fontWeight: 600, color: factor ? 'var(--accent)' : 'var(--text-muted)' }}>
@@ -2250,6 +2585,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         <div style={{ marginBottom: 12 }}>
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8 }}>
             Enter each event with a name, an optional PCS id, a region, a peril, an optional industry loss, and raw ground-up.
+            Double-click a cell to edit it. Enter or clicking away saves. Escape cancels.
             A blank PCS id is estimated only when the industry catalogue has one matching name and year. The catalogue is empty until that download is loaded, so a blank PCS stays unmapped.
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
@@ -2353,7 +2689,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           )}
           {manualEvents.length > 0 && (
             <div className="table-wrap" style={{ marginTop: 8 }}>
-              <table className="compact-table">
+              <table className="compact-table" data-testid="as-if-events-table">
                 <thead>
                   <tr>
                     <th>Year</th>
@@ -2369,13 +2705,75 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 <tbody>
                   {manualEvents.map((ev) => (
                     <tr key={ev.localId}>
-                      <td className="mono">{ev.year}</td>
-                      <td>{ev.eventName}</td>
-                      <td className="mono" style={{ whiteSpace: 'pre' }}>{ev.pcsId || '—'}</td>
-                      <td className="mono">{ev.region}</td>
-                      <td className="mono">{ev.peril}</td>
-                      <td className="num">{ev.industryLoss === '' ? '—' : ev.industryLoss}</td>
-                      <td className="num">{ev.groundUp}</td>
+                      <td className="mono">
+                        <EditableCell
+                          value={String(ev.year)}
+                          display={ev.year}
+                          ariaLabel={`As-if year for ${ev.eventName}`}
+                          kind="number"
+                          min="1900"
+                          inputStyle={{ width: 72 }}
+                          onCommit={(next) => commitManualField(ev.localId, 'year', next)}
+                        />
+                      </td>
+                      <td>
+                        <EditableCell
+                          value={ev.eventName}
+                          display={ev.eventName}
+                          ariaLabel={`As-if event name ${ev.eventName}`}
+                          onCommit={(next) => commitManualField(ev.localId, 'eventName', next)}
+                        />
+                      </td>
+                      <td className="mono">
+                        <EditableCell
+                          value={ev.pcsId}
+                          display={ev.pcsId || '—'}
+                          ariaLabel={`As-if PCS for ${ev.eventName}`}
+                          onCommit={(next) => commitManualField(ev.localId, 'pcsId', next)}
+                        />
+                      </td>
+                      <td className="mono">
+                        <EditableCell
+                          value={ev.region}
+                          display={ev.region}
+                          ariaLabel={`As-if region for ${ev.eventName}`}
+                          kind="select"
+                          options={regionOptions.map((region) => ({ value: region, label: region }))}
+                          onCommit={(next) => commitManualField(ev.localId, 'region', next)}
+                        />
+                      </td>
+                      <td className="mono">
+                        <EditableCell
+                          value={ev.peril}
+                          display={ev.peril}
+                          ariaLabel={`As-if peril for ${ev.eventName}`}
+                          kind="select"
+                          options={perilsFor(regionPairs, ev.region).map((peril) => ({ value: peril, label: peril }))}
+                          onCommit={(next) => commitManualField(ev.localId, 'peril', next)}
+                        />
+                      </td>
+                      <td className="num">
+                        <EditableCell
+                          value={ev.industryLoss}
+                          display={ev.industryLoss === '' ? '—' : ev.industryLoss}
+                          ariaLabel={`As-if industry loss for ${ev.eventName}`}
+                          kind="number"
+                          min="0"
+                          inputStyle={{ width: 90, textAlign: 'right' }}
+                          onCommit={(next) => commitManualField(ev.localId, 'industryLoss', next)}
+                        />
+                      </td>
+                      <td className="num">
+                        <EditableCell
+                          value={ev.groundUp}
+                          display={ev.groundUp}
+                          ariaLabel={`As-if raw ground-up for ${ev.eventName}`}
+                          kind="number"
+                          min="0"
+                          inputStyle={{ width: 90, textAlign: 'right' }}
+                          onCommit={(next) => commitManualField(ev.localId, 'groundUp', next)}
+                        />
+                      </td>
                       <td style={{ textAlign: 'right' }}>
                         <button
                           type="button"
@@ -2566,6 +2964,16 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                               onChange={(e) => setAsIfDraft({ ...asIfHere, year: Number(e.target.value) })}
                               style={{ width: 72 }}
                             />
+                          ) : backing ? (
+                            <EditableCell
+                              value={String(row.year)}
+                              display={row.year}
+                              ariaLabel={`Burn year ${actionName}`}
+                              kind="number"
+                              min="1900"
+                              inputStyle={{ width: 72 }}
+                              onCommit={(next) => commitBurnField(row, 'year', next)}
+                            />
                           ) : (
                             row.year
                           )}
@@ -2631,6 +3039,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                               value={asIfHere.eventName}
                               onChange={(e) => setAsIfDraft({ ...asIfHere, eventName: e.target.value })}
                             />
+                          ) : backing ? (
+                            <EditableCell
+                              value={row.eventName}
+                              display={row.eventName}
+                              ariaLabel={`Burn event name ${actionName}`}
+                              onCommit={(next) => commitBurnField(row, 'event', next)}
+                            />
                           ) : (
                             row.eventName
                           )}
@@ -2643,6 +3058,22 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                               onChange={(e) => setAsIfDraft({ ...asIfHere, pcsId: e.target.value })}
                               style={{ width: 88 }}
                             />
+                          ) : backing?.kind === 'asif' ? (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <EditableCell
+                                value={backing.event.pcsId}
+                                display={row.pcsId || '—'}
+                                ariaLabel={`Burn event PCS ${actionName}`}
+                                onCommit={(next) => commitBurnField(row, 'pcs', next)}
+                              />
+                              <span className="badge">
+                                {row.pcsId && row.pcsStatus === 'ESTIMATED'
+                                  ? 'Estimated'
+                                  : row.pcsId && row.pcsStatus !== 'UNMAPPED'
+                                    ? 'Known'
+                                    : 'Unmapped'}
+                              </span>
+                            </span>
                           ) : row.pcsStatus === 'UNMAPPED' || !row.pcsId ? (
                             <span className="badge">Unmapped</span>
                           ) : (
@@ -2683,6 +3114,15 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                 <option key={region} value={region}>{region}</option>
                               ))}
                             </select>
+                          ) : backing ? (
+                            <EditableCell
+                              value={backing.kind === 'asif' ? backing.event.region : row.region}
+                              display={row.region}
+                              ariaLabel={`Burn region ${actionName}`}
+                              kind="select"
+                              options={regionOptions.map((region) => ({ value: region, label: region }))}
+                              onCommit={(next) => commitBurnField(row, 'region', next)}
+                            />
                           ) : (
                             row.region
                           )}
@@ -2704,6 +3144,18 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                 <option key={peril} value={peril}>{peril}</option>
                               ))}
                             </select>
+                          ) : backing ? (
+                            <EditableCell
+                              value={backing.kind === 'asif' ? backing.event.peril : row.peril}
+                              display={row.peril}
+                              ariaLabel={`Burn peril ${actionName}`}
+                              kind="select"
+                              options={(backing.kind === 'asif'
+                                ? perilsFor(regionPairs, backing.event.region)
+                                : [...new Set([row.peril, ...regionChoices.map((key) => splitRegionPeril(key).peril)])]
+                              ).map((peril) => ({ value: peril, label: peril }))}
+                              onCommit={(next) => commitBurnField(row, 'peril', next)}
+                            />
                           ) : (
                             row.peril
                           )}
@@ -2755,6 +3207,17 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                               value={asIfHere.groundUp}
                               onChange={(e) => setAsIfDraft({ ...asIfHere, groundUp: e.target.value })}
                               style={{ width: 88, textAlign: 'right' }}
+                            />
+                          ) : backing ? (
+                            <EditableCell
+                              value={String(row.rawGroundUp)}
+                              display={fmtMoneyM(row.rawGroundUp, 2)}
+                              ariaLabel={`Burn raw ground-up ${actionName}`}
+                              kind="number"
+                              step="0.01"
+                              min="0"
+                              inputStyle={{ width: 88, textAlign: 'right' }}
+                              onCommit={(next) => commitBurnField(row, 'raw', next)}
                             />
                           ) : (
                             fmtMoneyM(row.rawGroundUp, 2)
@@ -2975,7 +3438,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             style={{ width: 120 }}
                           />
                         ) : (
-                          c.claimNo
+                          <EditableCell
+                            value={c.claimNo}
+                            display={c.claimNo}
+                            ariaLabel={`Claim number ${c.claimNo}`}
+                            onCommit={(next) => commitClaimCell(c, { claimNo: next })}
+                          />
                         )}
                       </td>
                       <td>
@@ -2987,7 +3455,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             style={{ width: 160 }}
                           />
                         ) : (
-                          c.eventName
+                          <EditableCell
+                            value={c.eventName}
+                            display={c.eventName}
+                            ariaLabel={`Claim event ${c.claimNo}`}
+                            onCommit={(next) => commitClaimCell(c, { eventName: next })}
+                          />
                         )}
                       </td>
                       <td className="mono">
@@ -2999,7 +3472,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             onChange={(e) => setClaimDraft({ ...draft, occurrenceDate: e.target.value })}
                           />
                         ) : (
-                          String(c.occurrenceDatetime || '').slice(0, 10) || '—'
+                          <EditableCell
+                            value={String(c.occurrenceDatetime || '').slice(0, 10)}
+                            display={String(c.occurrenceDatetime || '').slice(0, 10) || '—'}
+                            ariaLabel={`Claim date ${c.claimNo}`}
+                            kind="date"
+                            onCommit={(next) => commitClaimCell(c, { occurrenceDate: next })}
+                          />
                         )}
                       </td>
                       <td>
@@ -3016,7 +3495,14 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             ))}
                           </select>
                         ) : (
-                          c.regionPerilKey
+                          <EditableCell
+                            value={c.regionPerilKey || defaultRp}
+                            display={c.regionPerilKey}
+                            ariaLabel={`Claim region peril ${c.claimNo}`}
+                            kind="select"
+                            options={regionChoices.map((rp) => ({ value: rp, label: rp }))}
+                            onCommit={(next) => commitClaimCell(c, { regionPerilKey: next })}
+                          />
                         )}
                       </td>
                       <td>v{c.currentVersion}</td>
@@ -3034,9 +3520,18 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             ))}
                           </select>
                         ) : (
-                          <span className={`badge status-${String(c.latestStatus).toLowerCase()}`}>
-                            {c.latestStatus}
-                          </span>
+                          <EditableCell
+                            value={claimStatus(c.latestStatus)}
+                            display={
+                              <span className={`badge status-${String(c.latestStatus).toLowerCase()}`}>
+                                {c.latestStatus}
+                              </span>
+                            }
+                            ariaLabel={`Claim status ${c.claimNo}`}
+                            kind="select"
+                            options={CLAIM_STATUSES.map((status) => ({ value: status, label: status }))}
+                            onCommit={(next) => commitClaimCell(c, { status: next })}
+                          />
                         )}
                       </td>
                       <td className="num">
@@ -3060,8 +3555,22 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                           </div>
                         ) : (
                           <>
-                            {fmtMoneyM(c.latestGroundUpLoss, 2)}
-                            <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{c.currency || 'USD'}</div>
+                            <EditableCell
+                              value={String(c.latestGroundUpLoss ?? '')}
+                              display={fmtMoneyM(c.latestGroundUpLoss, 2)}
+                              ariaLabel={`Claim ground-up ${c.claimNo}`}
+                              kind="number"
+                              step="0.01"
+                              min="0"
+                              inputStyle={{ width: 90, textAlign: 'right' }}
+                              onCommit={(next) => commitClaimCell(c, { groundUpLoss: next })}
+                            />
+                            <EditableCell
+                              value={c.currency || 'USD'}
+                              display={<span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{c.currency || 'USD'}</span>}
+                              ariaLabel={`Claim currency ${c.claimNo}`}
+                              onCommit={(next) => commitClaimCell(c, { currency: next })}
+                            />
                           </>
                         )}
                       </td>
@@ -3074,7 +3583,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             style={{ width: 160 }}
                           />
                         ) : (
-                          latestClaimNote(c) || '—'
+                          <EditableCell
+                            value={latestClaimNote(c)}
+                            display={latestClaimNote(c) || '—'}
+                            ariaLabel={`Claim note ${c.claimNo}`}
+                            onCommit={(next) => commitClaimCell(c, { note: next })}
+                          />
                         )}
                       </td>
                       <td className="col-actions">

@@ -333,6 +333,37 @@ class AsIfBurnEventRecord(Base):
     ldf: Mapped[float] = mapped_column(Float, default=1.0)
 
 
+class YearlyExposureFactorRecord(Base):
+    """One calendar year of policy count, premium, and TIV for a programme.
+
+    Created by ``Base.metadata.create_all`` on startup, so an existing SQLite file
+    gains the table the next time the platform starts. Rows are never invented.
+    """
+
+    __tablename__ = "yearly_exposure_factors"
+    __table_args__ = (Index("uq_exposure_programme_year", "programme_id", "year", unique=True),)
+
+    factor_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    year: Mapped[int] = mapped_column(Integer)
+    policy_count: Mapped[float | None] = mapped_column(Float, nullable=True)
+    premium_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tiv_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    custom_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    source_filename: Mapped[str] = mapped_column(String(300), default="")
+
+
+class ExposureTrendSettingRecord(Base):
+    """Trend basis and target year for one programme's exposure table."""
+
+    __tablename__ = "exposure_trend_settings"
+
+    programme_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    basis: Mapped[str] = mapped_column(String(20), default="NONE")
+    reference_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
 class WatchedIngestionRecord(Base):
     __tablename__ = "watched_ingestions"
 

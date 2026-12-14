@@ -112,6 +112,12 @@ from app.services.cat_model_recipes import (
 )
 from app.engine.sim_generator import REGION_PERILS
 from app.services.as_if_burn import load_as_if_burn_events, save_as_if_burn_events
+from app.services.exposure_trend import (
+    ExposureTrendDocument,
+    ExposureTrendSaveRequest,
+    load_exposure_trend,
+    save_exposure_trend,
+)
 from app.services.pcs_catalog import (
     PcsEventRecord,
     PcsMatchRequest,
@@ -727,6 +733,18 @@ def create_extended_router(
         if not contract_store.get_contract(programme_id):
             raise HTTPException(status_code=404, detail="Programme not found")
         return AsIfBurnEventsResponse(programme_id=programme_id, events=load_as_if_burn_events(programme_id))
+
+    @router.get("/api/burn-cost/exposure", response_model=ExposureTrendDocument)
+    def get_exposure_trend(programme_id: str = Query(alias="programmeId")) -> ExposureTrendDocument:
+        if not contract_store.get_contract(programme_id):
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return load_exposure_trend(programme_id)
+
+    @router.put("/api/burn-cost/exposure", response_model=ExposureTrendDocument)
+    def put_exposure_trend(req: ExposureTrendSaveRequest) -> ExposureTrendDocument:
+        if not contract_store.get_contract(req.programme_id):
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return save_exposure_trend(req)
 
     @router.post("/api/burn-cost/evaluate", response_model=BurnCostResponse)
     def run_burn_cost(req: BurnCostRequest) -> BurnCostResponse:
