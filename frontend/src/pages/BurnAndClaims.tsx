@@ -35,7 +35,7 @@ interface BurnRunOverrides {
   trendRefYear?: number | null;
   /** null omits manual events. An array, including empty, is the manual burn. */
   events?: ManualBurnPayload[] | null;
-  /** When set, including an empty list, burn uses these rows instead of the benchmark. */
+  /** When set, including an empty list, burn uses these stored rows and nothing else. */
   claimHistory?: ClaimHistoryRow[];
 }
 
@@ -68,6 +68,7 @@ interface ClaimHistoryRow {
   groundUpLoss: number;
   ldf?: number;
   overrideLoss?: number;
+  sourceRef?: string;
 }
 
 interface ClaimDraft {
@@ -141,6 +142,7 @@ interface BurnEventResult {
   priorYearRawGroundUp?: number | null;
   structureIncluded?: boolean;
   cededLoss?: number;
+  sourceRef?: string | null;
 }
 
 /** Same codes as the structuring region/peril filter. The API list replaces this when it loads. */
@@ -398,7 +400,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [credWeight, setCredWeight] = useState(0.3);
   const [useExtractedHistory, setUseExtractedHistory] = useState(false);
 
-  // Adjustable burn-cost year range (defaults to 1990-2025 for benchmark, min/max claim years for client history)
+  // Adjustable burn-cost year range. Empty programmes stay empty; claim years narrow the window.
   const [startYear, setStartYear] = useState(1990);
   const [endYear, setEndYear] = useState(2025);
 
@@ -424,6 +426,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [historyEditIdx, setHistoryEditIdx] = useState<number | null>(null);
   const [historyDraft, setHistoryDraft] = useState<HistoryDraft | null>(null);
   const [historyClaimIds, setHistoryClaimIds] = useState<Record<number, string>>({});
+  const [editSurface, setEditSurface] = useState<'claim-ledger' | 'claim-burn' | 'history-table' | 'history-burn' | null>(null);
+  const [asIfEditId, setAsIfEditId] = useState<string | null>(null);
+  const [asIfDraft, setAsIfDraft] = useState<ManualBurnEvent | null>(null);
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
   const [scanning, setScanning] = useState<{
@@ -497,6 +502,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           groundUpLoss: r.amountM,
           ...(ov !== undefined ? { overrideLoss: ov } : {}),
           ldf: 1.0,
+          sourceRef: `history:${idx}`,
         };
       })
       .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -528,6 +534,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           ? toCustomHistory(sourceRows, activeOverrides)
           : undefined;
       const eventsBody = useClaimLedger || !useManual ? undefined : (explicitEvents ?? eventPayload(manualEvents));
+      const historyBody = eventsBody
+        ? undefined
+        : useClaimLedger
+          ? (opts?.claimHistory ?? [])
+          : customOwnHistory ?? [];
 
       const sYr = opts?.startYear ?? startYear;
       const eYr = opts?.endYear ?? endYear;
@@ -549,7 +560,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         endYear: safeEnd,
         annualSeverityTrend: trend,
         credibilityWeightBurn: credWeight,
-        ...(customOwnHistory ? { customOwnHistory } : {}),
+        ...(historyBody !== undefined ? { customOwnHistory: historyBody } : {}),
         ...(eventsBody ? { events: eventsBody } : {}),
         ...(includeExposure
           ? {
@@ -809,9 +820,18 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     mutationFn: () => postJson<any>(`/api/claims/evaluate/${encodeURIComponent(programme.programmeId)}`),
   });
 
+  const editorActiveRef = useRef(false);
+  const manualEventsRef = useRef<ManualBurnEvent[]>([]);
+  const bootedProgramme = useRef<string | null>(null);
+  editorActiveRef.current = editorActive;
+  manualEventsRef.current = manualEvents;
+
   useEffect(() => {
     const seeded = splitRegionPeril(programme.regionPerils[0] ?? 'US-FL-WS');
     scanRun.current += 1;
+    bootedProgramme.current = null;
+    editorActiveRef.current = false;
+    manualEventsRef.current = [];
     setScanning(null);
     setScanError(null);
     setScanNotice(null);
@@ -833,6 +853,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setHistoryEditIdx(null);
     setHistoryDraft(null);
     setHistoryClaimIds({});
+    setEditSurface(null);
+    setAsIfEditId(null);
+    setAsIfDraft(null);
     setFormError(null);
     setDraftYear('');
     setDraftName('');
@@ -841,32 +864,62 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setDraftGroundUp('');
     setDraftRegion(seeded.region);
     setDraftPeril(seeded.peril);
-    const benchmarkRun = {
-      customRows: [] as ExtractedClaimRow[],
-      useExtracted: false,
-      startYear: 1990,
-      endYear: 2025,
-      exposureRows: [] as YearlyExposureFactor[],
-      exposureBasis: 'NONE' as const,
-      trendRefYear: null,
-      events: null,
-    };
-    burnMut.mutate(benchmarkRun);
+  }, [programme.programmeId]);
+
+  useEffect(() => {
+    if (!claimsQ.isSuccess) return;
+    if (bootedProgramme.current === programme.programmeId) return;
+    bootedProgramme.current = programme.programmeId;
+    if (editorActiveRef.current || manualEventsRef.current.length > 0) return;
     let cancelled = false;
+    const claims = claimsQ.data ?? [];
     fetchJson<unknown>(`/api/burn-cost/events?programmeId=${encodeURIComponent(programme.programmeId)}`)
       .then((data) => {
-        if (cancelled) return;
+        if (cancelled || editorActiveRef.current || manualEventsRef.current.length > 0) return;
         const stored = parseStoredEvents(data);
-        if (stored.length === 0) return;
-        setManualEvents(stored);
-        setEditorActive(true);
-        burnMut.mutate({ ...benchmarkRun, events: eventPayload(stored) });
+        if (stored.length > 0) {
+          setManualEvents(stored);
+          setEditorActive(true);
+          burnMut.mutate({
+            events: eventPayload(stored),
+            customRows: [],
+            useExtracted: false,
+            startYear: 1990,
+            endYear: 2025,
+          });
+          return;
+        }
+        if (claims.length > 0) {
+          const rows = ledgerToHistory(claims);
+          const years = rows.map((row) => row.year);
+          const minYr = Math.min(...years);
+          const maxYr = Math.max(...years);
+          setStartYear(minYr);
+          setEndYear(maxYr);
+          setEditorActive(false);
+          burnMut.mutate({ claimHistory: rows, events: null, startYear: minYr, endYear: maxYr });
+          return;
+        }
+        burnMut.mutate({
+          claimHistory: [],
+          events: null,
+          customRows: [],
+          useExtracted: false,
+          startYear: 1990,
+          endYear: 2025,
+          exposureRows: [],
+          exposureBasis: 'NONE',
+          trendRefYear: null,
+        });
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (cancelled) return;
+        burnMut.mutate({ claimHistory: [], events: null, startYear: 1990, endYear: 2025 });
+      });
     return () => {
       cancelled = true;
     };
-  }, [programme.programmeId]);
+  }, [programme.programmeId, claimsQ.isSuccess, claimsQ.data]);
 
   const addManualEvent = () => {
     const name = draftName.trim();
@@ -914,13 +967,64 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setDraftGroundUp('');
   };
 
-  const removeManualEvent = (localId: string) => {
+  const deleteAsIfEvent = (localId: string, name: string) => {
+    const next = manualEvents.filter((ev) => ev.localId !== localId);
     setEditorActive(true);
-    setManualEvents((prev) => prev.filter((ev) => ev.localId !== localId));
+    setManualEvents(next);
+    if (asIfEditId === localId) {
+      setAsIfEditId(null);
+      setAsIfDraft(null);
+    }
+    burnMut.mutate({ events: eventPayload(next) });
+    setClaimNotice(`Deleted as-if event ${name}.`);
+  };
+
+  const saveAsIfEdit = () => {
+    if (!asIfDraft) return;
+    const name = asIfDraft.eventName.trim();
+    const groundUp = Number(asIfDraft.groundUp);
+    if (!name || !Number.isFinite(groundUp) || groundUp < 0) return;
+    const saved = { ...asIfDraft, eventName: name, groundUp: String(groundUp) };
+    const next = manualEvents.map((ev) => (ev.localId === saved.localId ? saved : ev));
+    setManualEvents(next);
+    setEditorActive(true);
+    setAsIfEditId(null);
+    setAsIfDraft(null);
+    burnMut.mutate({ events: eventPayload(next) });
+    setClaimNotice(`Saved as-if event ${name}.`);
+  };
+
+  const removeManualEvent = (localId: string) => {
+    const name = manualEvents.find((ev) => ev.localId === localId)?.eventName ?? 'event';
+    deleteAsIfEvent(localId, name);
   };
 
   const bc = burnMut.data;
   const extractedClaims = pullResult?.claims ?? [];
+
+  const backingForEvent = (row: BurnEventResult) => {
+    const ref = row.sourceRef || '';
+    if (ref.startsWith('claim:')) {
+      const claim = (claimsQ.data ?? []).find((item) => item.claimId === ref.slice('claim:'.length));
+      if (claim) return { kind: 'claim' as const, claim };
+    }
+    if (ref.startsWith('history:')) {
+      const idx = Number(ref.slice('history:'.length));
+      const history = extractedClaims[idx];
+      if (history) return { kind: 'history' as const, idx, row: history };
+    }
+    const claim = (claimsQ.data ?? []).find(
+      (item) => item.eventName === row.eventName && claimYear(item.occurrenceDatetime) === row.year,
+    );
+    if (claim) return { kind: 'claim' as const, claim };
+    const idx = extractedClaims.findIndex(
+      (item) => item.description === row.eventName && (item.year === row.year || claimYear(item.occurrenceDate) === row.year),
+    );
+    if (idx >= 0) return { kind: 'history' as const, idx, row: extractedClaims[idx] };
+    const asif = manualEvents.find((ev) => ev.eventName === row.eventName && ev.year === row.year);
+    if (asif) return { kind: 'asif' as const, event: asif };
+    return null;
+  };
 
   const publishClaimHistory = (rows: ClaimHistoryRow[], extra?: Partial<BurnRunOverrides>) => {
     const years = rows.map((row) => row.year);
@@ -954,6 +1058,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           regionPerilKey: String(claim.regionPerilKey || defaultRp),
           groundUpLoss: loss,
           ldf: 1,
+          sourceRef: `claim:${claim.claimId}`,
         },
       ];
     });
@@ -1072,7 +1177,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     },
   });
 
-  const beginClaimEdit = (claim: any) => {
+  const beginClaimEdit = (claim: any, surface: 'claim-ledger' | 'claim-burn' = 'claim-ledger') => {
+    setEditSurface(surface);
+    setHistoryEditIdx(null);
+    setHistoryDraft(null);
+    setAsIfEditId(null);
+    setAsIfDraft(null);
     setEditingClaimId(claim.claimId);
     setClaimDraft({
       claimNo: claim.claimNo ?? '',
@@ -1107,7 +1217,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     });
   };
 
-  const beginHistoryEdit = (idx: number, row: ExtractedClaimRow) => {
+  const beginHistoryEdit = (idx: number, row: ExtractedClaimRow, surface: 'history-table' | 'history-burn' = 'history-table') => {
+    setEditSurface(surface);
+    setEditingClaimId(null);
+    setClaimDraft(null);
+    setAsIfEditId(null);
+    setAsIfDraft(null);
     const year = row.year ?? claimYear(row.occurrenceDate, 2024);
     setHistoryEditIdx(idx);
     setHistoryDraft({
@@ -1253,20 +1368,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       startYear: minYr,
       endYear: maxYr,
       overrideLosses,
-      events: null,
-    });
-  };
-
-  const handleUseBenchmark = () => {
-    setUseExtractedHistory(false);
-    setEditorActive(false);
-    setStartYear(1990);
-    setEndYear(2025);
-    burnMut.mutate({
-      customRows: [],
-      useExtracted: false,
-      startYear: 1990,
-      endYear: 2025,
       events: null,
     });
   };
@@ -1587,7 +1688,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                   )}
                 </div>
                 <div className="table-wrap">
-                  <table className="compact-table">
+                  <table className="compact-table claim-actions-table">
                     <thead>
                       <tr>
                         <SortableTh column="date" sort={extractSort} onSort={onExtractSort}>Date / Year</SortableTh>
@@ -1597,7 +1698,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         <SortableTh column="reported" sort={extractSort} onSort={onExtractSort} className="num">Reported Loss ($M)</SortableTh>
                         <SortableTh column="override" sort={extractSort} onSort={onExtractSort} className="num">Override Loss ($M)</SortableTh>
                         <SortableTh column="source" sort={extractSort} onSort={onExtractSort}>Source</SortableTh>
-                        <th>Actions</th>
+                        <th className="col-actions">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1626,7 +1727,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         const rawOverride = overrideLosses[idx] ?? '';
                         const parsedOverride = parseOverrideInput(rawOverride);
                         const hasOverride = parsedOverride !== undefined;
-                        const draft = historyEditIdx === idx ? historyDraft : null;
+                        const draft = historyEditIdx === idx && editSurface === 'history-table' ? historyDraft : null;
                         const regionChoices = [draft?.regionPerilKey, row.regionPerilKey, defaultRp, ...(programme.regionPerils ?? [])]
                           .filter((value, index, all): value is string => Boolean(value) && all.indexOf(value) === index);
                         return (
@@ -1812,46 +1913,52 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                               </div>
                             </td>
                             <td style={{ fontSize: 11, color: 'var(--text-muted)' }}>{row.sourceFilename}</td>
-                            <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                            <td className="col-actions">
+                              <div className="row-actions">
                               {draft ? (
                                 <>
                                   <button
                                     type="button"
                                     className="btn"
+                                    aria-label={`Save loss history ${row.description}`}
                                     disabled={saveHistoryMut.isPending || !draft.description.trim()}
                                     onClick={() => saveHistoryEdit(idx, row)}
                                   >
-                                    Save loss history {row.description}
+                                    Save
                                   </button>
                                   <button
                                     type="button"
                                     className="btn btn-ghost"
+                                    aria-label={`Cancel loss history ${row.description}`}
                                     onClick={() => {
                                       setHistoryEditIdx(null);
                                       setHistoryDraft(null);
+                                      setEditSurface(null);
                                     }}
                                   >
-                                    Cancel loss history {row.description}
+                                    Cancel
                                   </button>
                                 </>
                               ) : (
                                 <button
                                   type="button"
                                   className="btn btn-ghost"
+                                  aria-label={`Edit loss history ${row.description}`}
                                   onClick={() => beginHistoryEdit(idx, row)}
                                 >
-                                  Edit loss history {row.description}
+                                  Edit
                                 </button>
                               )}
                               <button
                                 type="button"
                                 className="btn btn-danger"
-                                style={{ marginLeft: 4 }}
+                                aria-label={`Delete loss history ${row.description}`}
                                 disabled={deleteHistoryMut.isPending}
                                 onClick={() => deleteHistoryRow(idx, row)}
                               >
-                                Delete loss history {row.description}
+                                Delete
                               </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -2068,10 +2175,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             </span>
             <span className="badge">
               {editorActive
-                ? `Manual events (${manualEvents.length})`
+                ? `As-if events (${manualEvents.length})`
                 : useExtractedHistory && extractedClaims.length > 0
                   ? `Client Loss Run (${extractedClaims.length} rows · ${startYear}–${endYear})`
-                  : `Benchmark ${startYear}–${endYear}`}
+                  : (claimsQ.data?.length ?? 0) > 0
+                    ? `Programme claims (${claimsQ.data?.length ?? 0})`
+                    : 'No loss history'}
             </span>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -2119,25 +2228,20 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 style={{ width: 65, marginLeft: 4 }}
               />
             </label>
-            {useExtractedHistory && (
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={handleUseBenchmark}
-              >
-                Use Benchmark
-              </button>
-            )}
             <button
               type="button"
               className="btn"
-              onClick={() =>
-                burnMut.mutate(
-                  editorActive || manualEvents.length > 0
-                    ? { events: eventPayload(manualEvents) }
-                    : { events: null },
-                )
-              }
+              onClick={() => {
+                if (editorActive || manualEvents.length > 0) {
+                  burnMut.mutate({ events: eventPayload(manualEvents) });
+                  return;
+                }
+                if (useExtractedHistory && extractedClaims.length > 0) {
+                  handlePushExtracted();
+                  return;
+                }
+                burnMut.mutate({ claimHistory: ledgerToHistory(claimsQ.data ?? []), events: null });
+              }}
             >
               Run Burn Cost
             </button>
@@ -2322,7 +2426,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 </div>
               </div>
             </div>
-            {Array.isArray(bc.yearlyRows) && bc.yearlyRows.length > 0 && (
+            {Array.isArray(bc.yearlyRows) && bc.yearlyRows.some((yr: { eventsCount?: number }) => Number(yr.eventsCount) > 0) && (
               <div className="table-wrap table-scroll">
                 <table className="compact-table">
                   <thead>
@@ -2373,9 +2477,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 </table>
               </div>
             )}
-            {Array.isArray(bc.eventRows) && bc.eventRows.length > 0 && (
+            {Array.isArray(bc.eventRows) && bc.eventRows.length > 0 ? (
               <div className="table-wrap table-scroll" style={{ marginTop: 10 }}>
-                <table className="compact-table">
+                <table className="compact-table claim-actions-table" data-testid="burn-event-table">
                   <thead>
                     <tr>
                       <SortableTh column="year" sort={eventSort} onSort={onEventSort}>Year</SortableTh>
@@ -2391,6 +2495,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         </SortableTh>
                       )}
                       <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ($M)</SortableTh>
+                      <th className="col-actions">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2417,12 +2522,128 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         default:
                           return null;
                       }
-                    }).map((row, index) => (
+                    }).map((row, index) => {
+                      const backing = backingForEvent(row);
+                      const claim = backing?.kind === 'claim' ? backing.claim : null;
+                      const history = backing?.kind === 'history' ? backing : null;
+                      const asif = backing?.kind === 'asif' ? backing.event : null;
+                      const claimDraftHere =
+                        claim && editingClaimId === claim.claimId && editSurface === 'claim-burn' ? claimDraft : null;
+                      const historyDraftHere =
+                        history && historyEditIdx === history.idx && editSurface === 'history-burn' ? historyDraft : null;
+                      const asIfHere = asif && asIfEditId === asif.localId ? asIfDraft : null;
+                      const regionChoices = [
+                        claimDraftHere?.regionPerilKey,
+                        historyDraftHere?.regionPerilKey,
+                        claim?.regionPerilKey,
+                        history?.row.regionPerilKey,
+                        defaultRp,
+                        ...(programme.regionPerils ?? []),
+                      ].filter((value, choiceIndex, all): value is string => Boolean(value) && all.indexOf(value) === choiceIndex);
+                      const actionName = `${row.year} ${row.eventName}`;
+                      return (
                       <tr key={`${row.year}-${row.eventName}-${index}`}>
-                        <td className="mono">{row.year}</td>
-                        <td>{row.eventName}</td>
+                        <td className="mono">
+                          {claimDraftHere ? (
+                            <input
+                              type="date"
+                              aria-label={`Occurrence date for ${claim.claimNo}`}
+                              value={claimDraftHere.occurrenceDate}
+                              onChange={(e) => setClaimDraft({ ...claimDraftHere, occurrenceDate: e.target.value })}
+                            />
+                          ) : history && historyDraftHere ? (
+                            <input
+                              type="date"
+                              aria-label={`Loss history date for ${history.row.description}`}
+                              value={historyDraftHere.occurrenceDate}
+                              onChange={(e) => setHistoryDraft({ ...historyDraftHere, occurrenceDate: e.target.value })}
+                            />
+                          ) : asIfHere ? (
+                            <input
+                              type="number"
+                              aria-label={`Burn event year for ${actionName}`}
+                              value={asIfHere.year}
+                              onChange={(e) => setAsIfDraft({ ...asIfHere, year: Number(e.target.value) })}
+                              style={{ width: 72 }}
+                            />
+                          ) : (
+                            row.year
+                          )}
+                        </td>
                         <td>
-                          {row.pcsStatus === 'UNMAPPED' || !row.pcsId ? (
+                          {claimDraftHere ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <input
+                                aria-label={`Event for ${claim.claimNo}`}
+                                value={claimDraftHere.eventName}
+                                onChange={(e) => setClaimDraft({ ...claimDraftHere, eventName: e.target.value })}
+                              />
+                              <input
+                                aria-label={`Claim number for ${claim.claimNo}`}
+                                value={claimDraftHere.claimNo}
+                                onChange={(e) => setClaimDraft({ ...claimDraftHere, claimNo: e.target.value })}
+                              />
+                              <select
+                                aria-label={`Status for ${claim.claimNo}`}
+                                value={claimDraftHere.status}
+                                onChange={(e) => setClaimDraft({ ...claimDraftHere, status: e.target.value })}
+                              >
+                                {CLAIM_STATUSES.map((status) => (
+                                  <option key={status} value={status}>{status}</option>
+                                ))}
+                              </select>
+                              <input
+                                aria-label={`Note for ${claim.claimNo}`}
+                                value={claimDraftHere.note}
+                                onChange={(e) => setClaimDraft({ ...claimDraftHere, note: e.target.value })}
+                              />
+                            </div>
+                          ) : history && historyDraftHere ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <input
+                                aria-label={`Loss history description for ${history.row.description}`}
+                                value={historyDraftHere.description}
+                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, description: e.target.value })}
+                              />
+                              <input
+                                aria-label={`Loss history claim number for ${history.row.description}`}
+                                value={historyDraftHere.claimNo}
+                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, claimNo: e.target.value })}
+                              />
+                              <select
+                                aria-label={`Loss history status for ${history.row.description}`}
+                                value={historyDraftHere.status}
+                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, status: e.target.value })}
+                              >
+                                {CLAIM_STATUSES.map((status) => (
+                                  <option key={status} value={status}>{status}</option>
+                                ))}
+                              </select>
+                              <input
+                                aria-label={`Loss history note for ${history.row.description}`}
+                                value={historyDraftHere.note}
+                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, note: e.target.value })}
+                              />
+                            </div>
+                          ) : asIfHere ? (
+                            <input
+                              aria-label={`Burn event name for ${actionName}`}
+                              value={asIfHere.eventName}
+                              onChange={(e) => setAsIfDraft({ ...asIfHere, eventName: e.target.value })}
+                            />
+                          ) : (
+                            row.eventName
+                          )}
+                        </td>
+                        <td>
+                          {asIfHere ? (
+                            <input
+                              aria-label={`Burn event PCS for ${actionName}`}
+                              value={asIfHere.pcsId}
+                              onChange={(e) => setAsIfDraft({ ...asIfHere, pcsId: e.target.value })}
+                              style={{ width: 88 }}
+                            />
+                          ) : row.pcsStatus === 'UNMAPPED' || !row.pcsId ? (
                             <span className="badge">Unmapped</span>
                           ) : (
                             <span>
@@ -2431,19 +2652,180 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             </span>
                           )}
                         </td>
-                        <td className="mono">{row.region}</td>
-                        <td className="mono">{row.peril}</td>
+                        <td className="mono">
+                          {claimDraftHere ? (
+                            <select
+                              aria-label={`Region peril for ${claim.claimNo}`}
+                              value={claimDraftHere.regionPerilKey}
+                              onChange={(e) => setClaimDraft({ ...claimDraftHere, regionPerilKey: e.target.value })}
+                            >
+                              {regionChoices.map((rp) => (
+                                <option key={rp} value={rp}>{rp}</option>
+                              ))}
+                            </select>
+                          ) : history && historyDraftHere ? (
+                            <select
+                              aria-label={`Loss history region for ${history.row.description}`}
+                              value={historyDraftHere.regionPerilKey}
+                              onChange={(e) => setHistoryDraft({ ...historyDraftHere, regionPerilKey: e.target.value })}
+                            >
+                              {regionChoices.map((rp) => (
+                                <option key={rp} value={rp}>{rp}</option>
+                              ))}
+                            </select>
+                          ) : asIfHere ? (
+                            <select
+                              aria-label={`Burn event region for ${actionName}`}
+                              value={asIfHere.region}
+                              onChange={(e) => setAsIfDraft({ ...asIfHere, region: e.target.value })}
+                            >
+                              {regionsOf(regionPairs).map((region) => (
+                                <option key={region} value={region}>{region}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            row.region
+                          )}
+                        </td>
+                        <td className="mono">
+                          {history && historyDraftHere ? (
+                            <input
+                              aria-label={`Loss history peril for ${history.row.description}`}
+                              value={historyDraftHere.perilCause}
+                              onChange={(e) => setHistoryDraft({ ...historyDraftHere, perilCause: e.target.value })}
+                            />
+                          ) : asIfHere ? (
+                            <select
+                              aria-label={`Burn event peril for ${actionName}`}
+                              value={asIfHere.peril}
+                              onChange={(e) => setAsIfDraft({ ...asIfHere, peril: e.target.value })}
+                            >
+                              {perilsFor(regionPairs, asIfHere.region).map((peril) => (
+                                <option key={peril} value={peril}>{peril}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            row.peril
+                          )}
+                        </td>
                         <td className="num mono">{Number(row.exposureFactor ?? 1).toFixed(3)}×</td>
-                        <td className="num">{fmtMoneyM(row.rawGroundUp, 2)}</td>
+                        <td className="num">
+                          {claimDraftHere ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                aria-label={`Ground-up loss for ${claim.claimNo}`}
+                                value={claimDraftHere.groundUpLoss}
+                                onChange={(e) => setClaimDraft({ ...claimDraftHere, groundUpLoss: e.target.value })}
+                                style={{ width: 90, textAlign: 'right' }}
+                              />
+                              <input
+                                aria-label={`Currency for ${claim.claimNo}`}
+                                value={claimDraftHere.currency}
+                                onChange={(e) => setClaimDraft({ ...claimDraftHere, currency: e.target.value })}
+                                style={{ width: 72 }}
+                              />
+                            </div>
+                          ) : history && historyDraftHere ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                aria-label={`Loss history reported loss for ${history.row.description}`}
+                                value={historyDraftHere.amountM}
+                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, amountM: e.target.value })}
+                                style={{ width: 88, textAlign: 'right' }}
+                              />
+                              <input
+                                aria-label={`Loss history currency for ${history.row.description}`}
+                                value={historyDraftHere.currency}
+                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, currency: e.target.value })}
+                                style={{ width: 72 }}
+                              />
+                            </div>
+                          ) : asIfHere ? (
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              aria-label={`Burn event ground-up for ${actionName}`}
+                              value={asIfHere.groundUp}
+                              onChange={(e) => setAsIfDraft({ ...asIfHere, groundUp: e.target.value })}
+                              style={{ width: 88, textAlign: 'right' }}
+                            />
+                          ) : (
+                            fmtMoneyM(row.rawGroundUp, 2)
+                          )}
+                        </td>
                         {bc.hasPriorYearBurn === true && (
                           <td className="num">{fmtMoneyM(row.priorYearRawGroundUp, 2)}</td>
                         )}
                         <td className="num">{fmtMoneyM(row.trendedGroundUp, 2)}</td>
+                        <td className="col-actions">
+                          {backing ? (
+                            <div className="row-actions">
+                              {claimDraftHere ? (
+                                <>
+                                  <button type="button" className="btn" aria-label={`Save claim ${claim.claimNo}`} onClick={() => saveClaimEdit(claim.claimId)}>Save</button>
+                                  <button type="button" className="btn btn-ghost" aria-label={`Cancel claim ${claim.claimNo}`} onClick={() => { setEditingClaimId(null); setClaimDraft(null); setEditSurface(null); }}>Cancel</button>
+                                </>
+                              ) : history && historyDraftHere ? (
+                                <>
+                                  <button type="button" className="btn" aria-label={`Save loss history ${history.row.description}`} onClick={() => saveHistoryEdit(history.idx, history.row)}>Save</button>
+                                  <button type="button" className="btn btn-ghost" aria-label={`Cancel loss history ${history.row.description}`} onClick={() => { setHistoryEditIdx(null); setHistoryDraft(null); setEditSurface(null); }}>Cancel</button>
+                                </>
+                              ) : asIfHere ? (
+                                <>
+                                  <button type="button" className="btn" aria-label={`Save burn event ${actionName}`} onClick={saveAsIfEdit}>Save</button>
+                                  <button type="button" className="btn btn-ghost" aria-label={`Cancel burn event ${actionName}`} onClick={() => { setAsIfEditId(null); setAsIfDraft(null); }}>Cancel</button>
+                                </>
+                              ) : claim ? (
+                                <button type="button" className="btn btn-ghost" aria-label={`Edit burn event ${actionName}`} onClick={() => beginClaimEdit(claim, 'claim-burn')}>Edit</button>
+                              ) : history ? (
+                                <button type="button" className="btn btn-ghost" aria-label={`Edit burn event ${actionName}`} onClick={() => beginHistoryEdit(history.idx, history.row, 'history-burn')}>Edit</button>
+                              ) : asif ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  aria-label={`Edit burn event ${actionName}`}
+                                  onClick={() => {
+                                    setEditSurface(null);
+                                    setEditingClaimId(null);
+                                    setClaimDraft(null);
+                                    setHistoryEditIdx(null);
+                                    setHistoryDraft(null);
+                                    setAsIfEditId(asif.localId);
+                                    setAsIfDraft(asif);
+                                  }}
+                                >
+                                  Edit
+                                </button>
+                              ) : null}
+                              {claim ? (
+                                <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} disabled={deleteClaimMut.isPending} onClick={() => deleteClaimMut.mutate({ claimId: claim.claimId, claimNo: claim.claimNo })}>Delete</button>
+                              ) : history ? (
+                                <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} disabled={deleteHistoryMut.isPending} onClick={() => deleteHistoryRow(history.idx, history.row)}>Delete</button>
+                              ) : asif ? (
+                                <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} onClick={() => deleteAsIfEvent(asif.localId, asif.eventName)}>Delete</button>
+                              ) : null}
+                            </div>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
+            ) : (
+              <p className="deal-sub" data-testid="burn-events-empty">
+                No loss history on this programme. Historical burn and as-if results stay empty until a claim or event is entered.
+              </p>
             )}
           </>
         )}
@@ -2535,7 +2917,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           </button>
         </div>
         <div className="table-wrap">
-          <table data-testid="claims-ledger-table">
+          <table className="compact-table claim-actions-table" data-testid="claims-ledger-table">
             <thead>
               <tr>
                 <SortableTh column="claim" sort={claimSort} onSort={onClaimSort}>Claim No</SortableTh>
@@ -2546,7 +2928,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 <SortableTh column="status" sort={claimSort} onSort={onClaimSort}>Status</SortableTh>
                 <SortableTh column="loss" sort={claimSort} onSort={onClaimSort} className="num">Ground-Up ($M)</SortableTh>
                 <SortableTh column="note" sort={claimSort} onSort={onClaimSort}>Note</SortableTh>
-                <th>Actions</th>
+                <th className="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -2695,12 +3077,14 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                           latestClaimNote(c) || '—'
                         )}
                       </td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <td className="col-actions">
+                        <div className="row-actions">
                         {draft ? (
                           <>
                             <button
                               type="button"
                               className="btn"
+                              aria-label={`Save claim ${c.claimNo}`}
                               disabled={
                                 saveClaimMut.isPending ||
                                 !draft.claimNo.trim() ||
@@ -2710,33 +3094,36 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                               }
                               onClick={() => saveClaimEdit(c.claimId)}
                             >
-                              Save claim {c.claimNo}
+                              Save
                             </button>
                             <button
                               type="button"
                               className="btn btn-ghost"
+                              aria-label={`Cancel claim ${c.claimNo}`}
                               onClick={() => {
                                 setEditingClaimId(null);
                                 setClaimDraft(null);
+                                setEditSurface(null);
                               }}
                             >
-                              Cancel claim {c.claimNo}
+                              Cancel
                             </button>
                           </>
                         ) : (
-                          <button type="button" className="btn btn-ghost" onClick={() => beginClaimEdit(c)}>
-                            Edit claim {c.claimNo}
+                          <button type="button" className="btn btn-ghost" aria-label={`Edit claim ${c.claimNo}`} onClick={() => beginClaimEdit(c)}>
+                            Edit
                           </button>
                         )}
                         <button
                           type="button"
                           className="btn btn-danger"
-                          style={{ marginLeft: 4 }}
+                          aria-label={`Delete claim ${c.claimNo}`}
                           disabled={deleteClaimMut.isPending}
                           onClick={() => deleteClaimMut.mutate({ claimId: c.claimId, claimNo: c.claimNo })}
                         >
-                          Delete claim {c.claimNo}
+                          Delete
                         </button>
+                        </div>
                       </td>
                     </tr>
                   );

@@ -459,6 +459,8 @@ describe('BurnAndClaims per-deal behaviour', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Run Burn Cost' }));
 
     expect(await screen.findByText('Known')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Edit burn event 2022 Hurricane Ian' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete burn event 2022 Hurricane Ian' })).toBeTruthy();
     expect(screen.getAllByText('PCS 44').length).toBeGreaterThan(0);
     expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
     expect(screen.queryByText('Included')).toBeNull();
@@ -601,16 +603,10 @@ describe('BurnAndClaims per-deal behaviour', () => {
       expect(latest.events).toBeUndefined();
     });
     expect(screen.getByText(/Client Loss Run/)).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Use Benchmark' }));
-    await waitFor(() => {
-      const latest = burnBodies().at(-1);
-      expect(latest.events).toBeUndefined();
-      expect(latest.customOwnHistory).toBeUndefined();
-      expect(latest.startYear).toBe(1990);
-      expect(latest.endYear).toBe(2025);
-    });
-    expect(screen.getByText(/Benchmark 1990/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Use Benchmark' })).toBeNull();
+    expect(screen.queryByText(/Benchmark/)).toBeNull();
+    expect(screen.queryByText(/Hurricane Andrew/)).toBeNull();
+    expect(burnBodies().some((body) => body.events === undefined && body.customOwnHistory === undefined)).toBe(false);
   });
 
   it('polls a running scan, shows the extracted rows, and clears Scanning Submissions', async () => {
@@ -1155,13 +1151,14 @@ describe('BurnAndClaims per-deal behaviour', () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText('Shown Storm')).toBeTruthy();
+    expect(await screen.findByText('Hurricane Irma')).toBeTruthy();
+    expect(screen.queryByText('Shown Storm')).toBeNull();
+    expect(screen.queryByText(/Hurricane Andrew/)).toBeNull();
     expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
     expect(screen.queryByText('Included')).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
-    expect(await screen.findByRole('button', { name: 'Edit claim CLM-100' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Edit claim CLM-100' }));
+    expect(await screen.findByRole('button', { name: 'Edit burn event 2017 Hurricane Irma' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete burn event 2017 Hurricane Irma' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit burn event 2017 Hurricane Irma' }));
     fireEvent.change(screen.getByLabelText('Claim number for CLM-100'), { target: { value: 'CLM-200' } });
     fireEvent.change(screen.getByLabelText('Event for CLM-100'), { target: { value: 'Hurricane Edited' } });
     fireEvent.change(screen.getByLabelText('Occurrence date for CLM-100'), { target: { value: '2018-09-14' } });
@@ -1196,10 +1193,15 @@ describe('BurnAndClaims per-deal behaviour', () => {
           regionPerilKey: 'US-TX-WS',
           groundUpLoss: 42.5,
           ldf: 1,
+          sourceRef: 'claim:clm-1',
         },
       ]);
     });
 
+    expect(await screen.findByRole('button', { name: 'Delete burn event 2018 Hurricane Edited' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
+    expect(await screen.findByRole('button', { name: 'Edit claim CLM-200' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete claim CLM-200' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Delete claim CLM-200' }));
     expect(await screen.findByText('Deleted claim CLM-200.')).toBeTruthy();
     expect(calls.some((call) => call.method === 'DELETE' && call.url.includes('/api/claims/clm-1'))).toBe(true);
@@ -1459,5 +1461,84 @@ describe('BurnAndClaims per-deal behaviour', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps a new programme with no claims empty and shows edit controls only for real rows', async () => {
+    const calls: { url: string; body: any }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, body });
+        if (url.includes('/api/burn-cost/evaluate')) {
+          const history = Array.isArray(body?.customOwnHistory) ? body.customOwnHistory : [];
+          const events = Array.isArray(body?.events) ? body.events : [];
+          const rows = history.length ? history : events;
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-amfam',
+              averageAnnualBurnM: 0,
+              eventRows: rows.map((row: any) => ({
+                year: row.year,
+                eventName: row.eventName,
+                sourceRef: row.sourceRef ?? null,
+                region: row.region ?? 'US-FL',
+                peril: row.peril ?? 'WS',
+                pcsStatus: 'UNMAPPED',
+                rawGroundUp: row.groundUpLoss,
+                trendedGroundUp: row.groundUpLoss,
+                structureIncluded: true,
+                cededLoss: 0,
+              })),
+              yearlyRows: [],
+              hasPriorYearBurn: false,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/events')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-amfam', events: [] }), { status: 200 });
+        }
+        if (url.includes('/api/claims')) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-amfam',
+            cedentName: 'American Family',
+            programmeName: 'XOL SUBMISSION',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId('burn-events-empty')).toBeTruthy();
+    expect(screen.getByText('No loss history')).toBeTruthy();
+    expect(screen.queryByText(/Hurricane Andrew/)).toBeNull();
+    expect(screen.queryByText(/Northridge/)).toBeNull();
+    expect(screen.queryByText(/Katrina/)).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Use Benchmark' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Edit burn event/ })).toBeNull();
+    await waitFor(() => {
+      const burn = calls.filter((call) => call.url.includes('/api/burn-cost/evaluate'));
+      expect(burn.length).toBeGreaterThan(0);
+      expect(burn[0].body.customOwnHistory).toEqual([]);
+      expect(burn[0].body.events).toBeUndefined();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
+    expect(await screen.findByText(/No claims logged for this programme yet/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Delete claim/ })).toBeNull();
   });
 });

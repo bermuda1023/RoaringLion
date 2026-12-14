@@ -39,7 +39,12 @@ def test_burn_cost_and_live_claims_versioning():
     assert r_bc.status_code == 200
     bc = r_bc.json()
     assert bc["numYears"] == 36
-    assert bc["averageAnnualBurnM"] > 0.0
+    assert bc["eventRows"] == []
+    assert bc["averageAnnualBurnM"] == 0.0
+    assert "Andrew" not in r_bc.text
+    assert "Northridge" not in r_bc.text
+    assert "Katrina" not in r_bc.text
+    assert "Wilma" not in r_bc.text
     assert bc["credibilityBlendedElM"] is not None
     assert bc["recommendedTechnicalRolPct"] > 0.0
 
@@ -206,3 +211,96 @@ def test_edit_all_claim_fields_delete_and_recalculate_burn():
     finally:
         client.delete(f"/api/claims/{cid}")
         client.delete(f"/api/claims/{other_id}")
+
+
+def test_new_programme_with_no_claims_has_no_fabricated_burn_events():
+    client = TestClient(app)
+    created = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "American Family",
+            "programmeName": "XOL SUBMISSION",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "limit": 25.0,
+            "attachment": 50.0,
+            "depositPremium": 4.0,
+            "regionPerils": ["US-FL-WS"],
+        },
+    )
+    assert created.status_code == 200, created.text
+    programme_id = created.json()["programmeId"]
+
+    claims = client.get("/api/claims", params={"programmeId": programme_id})
+    assert claims.status_code == 200
+    assert claims.json() == []
+    notes = client.get(f"/api/contracts/{programme_id}/notes")
+    assert notes.status_code == 200
+    assert notes.json() == []
+
+    omitted = client.post(
+        "/api/burn-cost/evaluate",
+        json={"programmeId": programme_id, "startYear": 1990, "endYear": 2025, "annualSeverityTrend": 0.03},
+    )
+    assert omitted.status_code == 200, omitted.text
+    body = omitted.json()
+    assert body["eventRows"] == []
+    assert body["averageAnnualBurnM"] == 0.0
+    assert all(row["eventsCount"] == 0 and row["rawGroundUp"] == 0.0 for row in body["yearlyRows"])
+    for name in ("Andrew", "Northridge", "Kobe", "Lothar", "Charley", "Frances", "Katrina", "Wilma"):
+        assert name not in omitted.text
+
+    explicit = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": programme_id,
+            "startYear": 2018,
+            "endYear": 2018,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": [],
+        },
+    )
+    assert explicit.status_code == 200
+    assert explicit.json()["eventRows"] == []
+
+    echoed = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": programme_id,
+            "startYear": 2018,
+            "endYear": 2018,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": [
+                {
+                    "year": 2018,
+                    "eventName": "Real Storm",
+                    "occurrenceDatetime": "2018-09-14T12:00:00Z",
+                    "regionPerilKey": "US-FL-WS",
+                    "groundUpLoss": 150.0,
+                    "sourceRef": "claim:abc",
+                }
+            ],
+        },
+    )
+    assert echoed.status_code == 200, echoed.text
+    row = echoed.json()["eventRows"][0]
+    assert row["eventName"] == "Real Storm"
+    assert row["rawGroundUp"] == pytest.approx(150.0)
+    assert row["sourceRef"] == "claim:abc"
+    cleared = client.post(
+        "/api/burn-cost/evaluate",
+        json={
+            "programmeId": programme_id,
+            "startYear": 2018,
+            "endYear": 2018,
+            "annualSeverityTrend": 0.0,
+            "customOwnHistory": [],
+        },
+    )
+    assert cleared.json()["eventRows"] == []
+    assert cleared.json()["averageAnnualBurnM"] == 0.0
+
+    backtest = client.post("/api/backtest/matrix", json={"startYear": 1992, "endYear": 1992})
+    assert backtest.status_code == 200, backtest.text
+    assert backtest.json()["years"][0]["events"] == []
+    assert "Andrew" not in backtest.text

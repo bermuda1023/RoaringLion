@@ -56,23 +56,18 @@ def test_catalogue_ships_empty_and_region_codes_match_the_filter():
     assert "EQ" in body["perils"]
 
 
-def test_benchmark_event_stays_unmapped_without_inventing_a_pcs_id():
+def test_omitted_history_does_not_invent_benchmark_events():
     response = client.post(
         "/api/burn-cost/evaluate",
-        json={"programmeId": "prog-farmers-us-26", "startYear": 2022, "endYear": 2022, "annualSeverityTrend": 0},
+        json={"programmeId": "prog-farmers-us-26", "startYear": 1990, "endYear": 2025, "annualSeverityTrend": 0},
     )
     assert response.status_code == 200
     body = response.json()
+    assert body["eventRows"] == []
+    assert body["averageAnnualBurnM"] == 0.0
     assert body["hasPriorYearBurn"] is False
-    ian = _by_name(body["eventRows"], "Hurricane Ian (2022)")
-    assert ian["pcsId"] is None
-    assert ian["pcsStatus"] == "UNMAPPED"
-    assert ian["region"] == "US-FL"
-    assert ian["peril"] == "WS"
-    assert ian["regionPerilKey"] == "US-FL-WS"
-    assert ian["industryLossM"] is None
-    assert ian["rawGroundUp"] == pytest.approx(156.0)
-    assert ian["structureIncluded"] is True
+    for name in ("Andrew", "Northridge", "Kobe", "Lothar", "Charley", "Frances", "Katrina", "Wilma", "Hurricane Ian"):
+        assert name not in response.text
     stored = client.get("/api/burn-cost/events", params={"programmeId": "prog-farmers-us-26"})
     assert stored.json()["events"] == []
 

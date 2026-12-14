@@ -15,29 +15,6 @@ from app.models.domain import BreadcrumbStep, DeterministicLossRow, Deterministi
 from app.models.enums import LossSourceType, ViewOfRisk
 from app.services.lineage import LineageRegistry, canonical_hash
 
-# Benchmark Historical Catastrophe Event Catalog (1990-2025, representative cedent ground-up losses in $M)
-HISTORICAL_BENCHMARK_EVENTS: list[dict[str, Any]] = [
-    {"year": 1992, "eventId": "HIST-1992-ANDREW", "eventName": "Hurricane Andrew (1992)", "date": "1992-08-24T12:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 148.0, "category": "US_HURRICANE"},
-    {"year": 1994, "eventId": "HIST-1994-NORTHRIDGE", "eventName": "Northridge Earthquake (1994)", "date": "1994-01-17T12:00:00Z", "regionPerilKey": "US-CA-EQ", "groundUpLoss": 112.0, "category": "INTERNATIONAL_OTHER"},
-    {"year": 1995, "eventId": "HIST-1995-KOBE", "eventName": "Kobe Earthquake (1995)", "date": "1995-01-17T06:00:00Z", "regionPerilKey": "JP-KANTO-EQ", "groundUpLoss": 96.0, "category": "INTERNATIONAL_OTHER"},
-    {"year": 1999, "eventId": "HIST-1999-LOTHAR", "eventName": "Windstorm Lothar (1999)", "date": "1999-12-26T09:00:00Z", "regionPerilKey": "EU-DE-WS", "groundUpLoss": 68.0, "category": "INTERNATIONAL_OTHER"},
-    {"year": 2004, "eventId": "HIST-2004-CHARLEY", "eventName": "Hurricane Charley (2004)", "date": "2004-08-13T18:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 92.0, "category": "US_HURRICANE"},
-    {"year": 2004, "eventId": "HIST-2004-FRANCES", "eventName": "Hurricane Frances (2004)", "date": "2004-09-05T06:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 64.0, "category": "US_HURRICANE"},
-    {"year": 2005, "eventId": "HIST-2005-KATRINA", "eventName": "Hurricane Katrina (2005)", "date": "2005-08-29T12:00:00Z", "regionPerilKey": "US-SE-WS", "groundUpLoss": 175.0, "category": "US_HURRICANE"},
-    {"year": 2005, "eventId": "HIST-2005-WILMA", "eventName": "Hurricane Wilma (2005)", "date": "2005-10-24T12:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 110.0, "category": "US_HURRICANE"},
-    {"year": 2007, "eventId": "HIST-2007-KYRILL", "eventName": "Windstorm Kyrill (2007)", "date": "2007-01-18T18:00:00Z", "regionPerilKey": "EU-DE-WS", "groundUpLoss": 74.0, "category": "INTERNATIONAL_OTHER"},
-    {"year": 2008, "eventId": "HIST-2008-IKE", "eventName": "Hurricane Ike (2008)", "date": "2008-09-13T08:00:00Z", "regionPerilKey": "US-TX-WS", "groundUpLoss": 122.0, "category": "US_HURRICANE"},
-    {"year": 2011, "eventId": "HIST-2011-TOHOKU", "eventName": "Tohoku Earthquake (2011)", "date": "2011-03-11T06:00:00Z", "regionPerilKey": "JP-KANTO-EQ", "groundUpLoss": 135.0, "category": "INTERNATIONAL_OTHER"},
-    {"year": 2012, "eventId": "HIST-2012-SANDY", "eventName": "Superstorm Sandy (2012)", "date": "2012-10-29T22:00:00Z", "regionPerilKey": "US-SE-WS", "groundUpLoss": 88.0, "category": "US_HURRICANE"},
-    {"year": 2017, "eventId": "HIST-2017-HARVEY", "eventName": "Hurricane Harvey (2017)", "date": "2017-08-26T04:00:00Z", "regionPerilKey": "US-TX-WS", "groundUpLoss": 118.0, "category": "US_HURRICANE"},
-    {"year": 2017, "eventId": "HIST-2017-IRMA", "eventName": "Hurricane Irma (2017)", "date": "2017-09-10T14:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 132.0, "category": "US_HURRICANE"},
-    {"year": 2018, "eventId": "HIST-2018-MICHAEL", "eventName": "Hurricane Michael (2018)", "date": "2018-10-10T18:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 86.0, "category": "US_HURRICANE"},
-    {"year": 2021, "eventId": "HIST-2021-IDA", "eventName": "Hurricane Ida (2021)", "date": "2021-08-29T17:00:00Z", "regionPerilKey": "US-SE-WS", "groundUpLoss": 124.0, "category": "US_HURRICANE"},
-    {"year": 2022, "eventId": "HIST-2022-IAN", "eventName": "Hurricane Ian (2022)", "date": "2022-09-28T19:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 156.0, "category": "US_HURRICANE"},
-    {"year": 2024, "eventId": "HIST-2024-HELENE", "eventName": "Hurricane Helene (2024)", "date": "2024-09-27T03:00:00Z", "regionPerilKey": "US-SE-WS", "groundUpLoss": 94.0, "category": "US_HURRICANE"},
-    {"year": 2024, "eventId": "HIST-2024-MILTON", "eventName": "Hurricane Milton (2024)", "date": "2024-10-10T01:00:00Z", "regionPerilKey": "US-FL-WS", "groundUpLoss": 128.0, "category": "US_HURRICANE"},
-]
-
 
 def group_by_hours_clause(losses: list[DeterministicLossRow], hours_clause: int) -> list[DeterministicLossRow]:
     """Group chronologically close losses of the same region_peril_key within `hours_clause` into single occurrences."""
@@ -78,6 +55,7 @@ class HistoricalLossInput(CamelModel):
     ground_up_loss: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
     override_loss: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     ldf: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)  # Loss development factor (IBNR/development)
+    source_ref: str | None = Field(default=None, max_length=120)
 
 
 PcsStatus = Literal["KNOWN", "ESTIMATED", "UNMAPPED"]
@@ -178,6 +156,7 @@ class BurnEventRow(CamelModel):
     prior_year_raw_ground_up: float | None = None
     structure_included: bool = True
     ceded_loss: float = 0.0
+    source_ref: str | None = None
 
 
 def canonical_region_peril(region: str, peril: str) -> str:
@@ -443,12 +422,12 @@ def evaluate_burning_cost(
     resolved_events: list[StoredAsIfEvent] | None = None,
     prior_events: list[StoredAsIfEvent] | None = None,
 ) -> BurnCostResponse:
-    """Run historical events (or programme's own history) year-by-year through current terms with trend/on-level/LDF.
+    """Run this programme's own events year-by-year through current terms with trend/on-level/LDF.
 
-    ``events`` on the request, or ``resolved_events``, replace the benchmark catalogue
-    for this run. Pricing formulas are unchanged: the same trend multiplier and the
-    same deterministic layer pass produce ceded loss. A region/peril filter includes
-    or excludes each event by the structuring-filter key.
+    Events come from ``events`` / ``resolved_events`` or from ``custom_own_history``.
+    When both are omitted, the burn is empty. Pricing formulas are unchanged: the same
+    trend multiplier and the same deterministic layer pass produce ceded loss. A
+    region/peril filter includes or excludes each event by the structuring-filter key.
     """
     target_year = programme.treaty_year
     exposure_multipliers = compute_yearly_exposure_multipliers(
@@ -491,18 +470,13 @@ def evaluate_burning_cost(
                 "regionPerilKey": h.region_peril_key,
                 "groundUpLoss": h.override_loss if h.override_loss is not None else h.ground_up_loss,
                 "ldf": h.ldf,
+                "sourceRef": h.source_ref,
             }
             source_events.append(
                 _annotate_identity(row, typed_pcs_id=None, industry_loss_m=None, catalogue_empty=catalogue_empty)
             )
     else:
         source_events = []
-        for ev in HISTORICAL_BENCHMARK_EVENTS:
-            if req.start_year <= ev["year"] <= req.end_year:
-                row = {**ev, "ldf": 1.0}
-                source_events.append(
-                    _annotate_identity(row, typed_pcs_id=None, industry_loss_m=None, catalogue_empty=catalogue_empty)
-                )
 
     has_prior = bool(prior_events)
     if has_prior and prior_events is not None:
@@ -595,6 +569,7 @@ def evaluate_burning_cost(
                     prior_year_raw_ground_up=e.get("priorRaw") if has_prior else None,
                     structure_included=region_peril_reaches_layer(programme, e["regionPerilKey"], sim_files),
                     ceded_loss=round(ceded_by_id.get(e["eventId"], 0.0), 4),
+                    source_ref=e.get("sourceRef") or None,
                 )
             )
         # evaluate_deterministic_run outputs ceded losses on our placed/signed share; match limit basis

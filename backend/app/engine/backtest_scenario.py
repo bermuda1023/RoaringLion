@@ -11,7 +11,6 @@ from pydantic import Field, model_validator
 
 from app.db.database import get_session
 from app.db.models import ScenarioRecord
-from app.engine.burn_cost import HISTORICAL_BENCHMARK_EVENTS, group_by_hours_clause
 from app.engine.slice_runner import evaluate_deterministic_run
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, DeterministicLossRow, DeterministicRunRequest, ProgrammeDeal, RunManifest
@@ -67,10 +66,9 @@ def run_all_direction_backtest(
     gross_prem_br = sum(p.deposit_premium * p.signed_line for p in branch_progs) if branch_progs else 0.0
     yield_m = req.total_capital * 0.03
 
+    # A year with no stored programme claims stays empty. Industry PCS names are a
+    # matching catalogue, not this book's loss history.
     by_year: dict[int, list[dict[str, Any]]] = {y: [] for y in range(req.start_year, req.end_year + 1)}
-    for ev in HISTORICAL_BENCHMARK_EVENTS:
-        if req.start_year <= ev["year"] <= req.end_year:
-            by_year[ev["year"]].append(ev)
 
     cells: list[BacktestYearCell] = []
     for yr in range(req.start_year, req.end_year + 1):
@@ -134,7 +132,7 @@ def run_all_direction_backtest(
         parameters=req.model_dump(),
         output_payload={"baseline_avg_roc_pct": round(base_avg, 2), "worst_year": worst.year},
         breadcrumb=[
-            BreadcrumbStep(entity_type="BACKTEST_CATALOG", entity_id="hist-1990-2025", label="Historical Benchmark Catalog 1990-2025"),
+            BreadcrumbStep(entity_type="BACKTEST", entity_id="open-years", label="Historical window awaiting programme claims"),
             BreadcrumbStep(entity_type="PORTFOLIO", entity_id=branch.branch_id if branch else "fund-main-j27", label=branch.name if branch else "RoaringLion Bound Baseline"),
         ],
     )
