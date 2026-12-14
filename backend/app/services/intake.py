@@ -77,11 +77,15 @@ from app.services.intake_parsers import (
     MIN_YELT_TRIALS,
     TEXT_INTAKE_EXTS,
     _merge_yearly_exposures,
+    _pages_phrase,
     _reading_unusable,
+    excerpt_without_page_gaps,
     extract_claims_and_exposure_from_bytes,
     extract_claims_and_exposure_from_text,
     extraction_needs_reread,
+    failed_picture_pages,
     image_text_from_bytes,
+    page_gap_lines,
     parse_submission_bytes,
     pdf_text_from_bytes,
     preserve_edited_fields,
@@ -592,6 +596,19 @@ class _ClaimsScanJob:
                 }
             )
 
+    def set_documents(self, documents: list[DocumentClaimExtractStatus]) -> None:
+        """Files in this scan, including ones still running and ones left out."""
+        with self._lock:
+            self._response = self._response.model_copy(
+                update={
+                    "documents": list(documents),
+                    "documents_scanned": len(documents),
+                    "state": self._state,
+                    "completed": self._completed,
+                    "total": self._total,
+                }
+            )
+
     def finish(self, response: IntakeClaimsPullResponse) -> None:
         with self._lock:
             self._state = "DONE"
@@ -658,10 +675,21 @@ def _ignored_scan_doc(draft: _ScanDraft) -> DocumentClaimExtractStatus:
         draft_id=draft.draft_id,
         filename=draft.filename,
         file_type=draft.file_type,
-        status="NO_CLAIMS_FOUND",
+        status="IGNORED",
         claims_count=0,
         exposure_rows_count=0,
-        warnings=["Ignored for notes; not scanned."],
+        warnings=["Ignored for notes and claims scanning; not scanned."],
+    )
+
+
+def _scanning_doc(draft: _ScanDraft) -> DocumentClaimExtractStatus:
+    return DocumentClaimExtractStatus(
+        draft_id=draft.draft_id,
+        filename=draft.filename,
+        file_type=draft.file_type,
+        status="SCANNING",
+        claims_count=0,
+        exposure_rows_count=0,
     )
 
 
@@ -746,7 +774,12 @@ def _scan_doc(
 _STORED_READING_CHARS = 12_000
 
 
-def _persist_stored_reading(draft_id: str, text: str) -> None:
+def _persist_stored_reading(
+    draft_id: str,
+    text: str,
+    *,
+    warnings: list[str] | None = None,
+) -> None:
     """Save a fresh picture reading onto the draft. The session is closed before the next AI call."""
     body = (text or "").strip()[:_STORED_READING_CHARS]
     if not body or _reading_unusable(body):
@@ -762,12 +795,60 @@ def _persist_stored_reading(draft_id: str, text: str) -> None:
         if not isinstance(payload, dict):
             payload = {}
         payload["raw_excerpt"] = body
+        if warnings is not None:
+            payload["warnings"] = list(warnings)
         rec.extracted_json = json.dumps(payload)
         db.commit()
 
 
-def _read_picture_submission(draft: _ScanDraft) -> tuple[str, str | None]:
-    """Vision-read one stored PDF or picture. The file bytes are released before return."""
+def _merge_page_reread(kept: str, fresh: str) -> str:
+    """Keep the reading that already worked and append only the retried pages."""
+    parts = [excerpt_without_page_gaps(kept), excerpt_without_page_gaps(fresh), *page_gap_lines(fresh)]
+    return "\n".join(part for part in parts if part).strip()
+
+
+def _warnings_after_full_read(existing: list[str], fresh: str) -> list[str]:
+    """A full read replaces every old unread-page note."""
+    kept = [warning for warning in existing if not failed_picture_pages(warning)]
+    for line in page_gap_lines(fresh):
+        if line not in kept:
+            kept.append(line)
+    return kept
+
+
+def _warnings_after_page_reread(
+    existing: list[str],
+    retried: set[int],
+    fresh: str,
+) -> list[str]:
+    """Drop gap notes for pages that were retried, then keep any that still failed.
+
+    A retry that produced no reading leaves the old notes in place.
+    """
+    still_failed = set(failed_picture_pages(fresh))
+    nothing_read = not excerpt_without_page_gaps(fresh)
+    kept: list[str] = []
+    for warning in existing:
+        named = set(failed_picture_pages(warning))
+        if named and named & retried and not (nothing_read and not still_failed):
+            continue
+        kept.append(warning)
+    for line in page_gap_lines(fresh):
+        if line not in kept:
+            kept.append(line)
+    return kept
+
+
+def _read_picture_submission(
+    draft: _ScanDraft,
+    *,
+    only_pages: set[int] | None = None,
+) -> tuple[str, str | None]:
+    """Vision-read one stored PDF or picture. The file bytes are released before return.
+
+    ``only_pages`` reads just those PDF pages and returns their text even when some
+    of them fail, so the caller can keep pages that were already read.
+    """
     path = find_raw_submission_file(draft.draft_id, draft.filename)
     if path is None:
         return "", f"No raw document file found for '{draft.filename}'."
@@ -779,14 +860,21 @@ def _read_picture_submission(draft: _ScanDraft) -> tuple[str, str | None]:
         ext = Path(draft.filename).suffix.lower()
         if ext == ".pdf":
             try:
-                text = pdf_text_from_bytes(raw)
+                if only_pages is None:
+                    text = pdf_text_from_bytes(raw)
+                else:
+                    text = pdf_text_from_bytes(raw, only_pages=only_pages)
             except Exception as exc:
                 return "", f"Could not parse PDF '{draft.filename}': {exc}"
+        elif only_pages is not None and 1 not in only_pages:
+            return "", None
         else:
             text = image_text_from_bytes(raw)
     finally:
         del raw
     body = (text or "").strip()
+    if only_pages is not None:
+        return body, None
     if _reading_unusable(body):
         return "", body or f"Could not read '{draft.filename}'."
     return body, None
@@ -826,8 +914,9 @@ def _extract_stored_draft(
 ) -> tuple[list[ExtractedClaimRow], list[YearlyExposureFactor], DocumentClaimExtractStatus, str]:
     """Claims and exposure from stored text, or a fresh picture reading when that text is missing.
 
-    A PDF that was already transcribed is not sent through vision again. An image-only
-    PDF with no usable reading is read one page at a time and the transcription is saved.
+    A PDF that was already transcribed is not sent through vision again. When only some
+    pages failed, those pages are read and the pages that already succeeded stay.
+    An image-only PDF with no usable reading is read one page at a time and saved.
     """
     filename = draft.filename
 
@@ -871,14 +960,47 @@ def _extract_stored_draft(
 
     picture = ext == ".pdf" or ext in IMAGE_INTAKE_EXTS
     if picture:
-        text = stored_text
-        if not text:
+        raw_excerpt = (extracted.raw_excerpt or "").strip()
+        failed_pages = failed_picture_pages(raw_excerpt, *extracted.warnings)
+        kept = excerpt_without_page_gaps(raw_excerpt)
+        if failed_pages:
+            tell(f"Reading pages {_pages_phrase(failed_pages)} of {filename}...")
+            fresh, read_error = _read_picture_submission(draft, only_pages=set(failed_pages))
+            if read_error and not kept:
+                return [], [], _scan_doc(draft, claims=[], exposures=[], error=read_error), ""
+            if read_error:
+                text = kept
+            else:
+                text = _merge_page_reread(kept, fresh)
+                if text and not _reading_unusable(text):
+                    _persist_stored_reading(
+                        draft.draft_id,
+                        text,
+                        warnings=_warnings_after_page_reread(
+                            list(extracted.warnings),
+                            set(failed_pages),
+                            fresh,
+                        ),
+                    )
+                text = text or kept
+            if not text:
+                message = read_error or f"Could not read '{filename}'."
+                return [], [], _scan_doc(draft, claims=[], exposures=[], error=message), ""
+        elif kept and not _reading_unusable(raw_excerpt):
+            text = raw_excerpt
+        elif kept:
+            text = kept
+        else:
             tell(f"Reading {filename}...")
             text, error = _read_picture_submission(draft)
             if error:
                 return [], [], _scan_doc(draft, claims=[], exposures=[], error=error), ""
-            _persist_stored_reading(draft.draft_id, text)
-        tell("Extracting claims & exposure with AI...")
+            _persist_stored_reading(
+                draft.draft_id,
+                text,
+                warnings=_warnings_after_full_read(list(extracted.warnings), text),
+            )
+        tell(f"Extracting claims & exposure from {filename}...")
         claims, exposures, error, warnings = extract_claims_and_exposure_from_text(
             text,
             filename=filename,
@@ -2942,6 +3064,7 @@ class SubmissionIntakeService:
                 _claims_jobs[key] = job
             return job.snapshot()
 
+        job.set_documents([*ignored_docs, *[_scanning_doc(draft) for draft in work]])
         with _claims_jobs_guard:
             current = _claims_jobs.get(key)
             if current is not None and current.is_running():
@@ -3106,26 +3229,40 @@ class SubmissionIntakeService:
         try:
             all_claims: list[ExtractedClaimRow] = []
             all_exposures: list[YearlyExposureFactor] = []
-            documents: list[DocumentClaimExtractStatus] = list(ignored_docs)
+            documents: list[DocumentClaimExtractStatus] = [
+                *ignored_docs,
+                *[_scanning_doc(draft) for draft in work],
+            ]
+            offset = len(ignored_docs)
             errors: list[str] = []
-            for draft in work:
+            job.set_documents(documents)
+            for index, draft in enumerate(work):
+                def _progress(message: str, name: str = draft.filename) -> None:
+                    text = (message or "").strip()
+                    if text and name not in text:
+                        job.set_progress(f"{name}: {text}")
+                    else:
+                        job.set_progress(text or f"Scanning {name}...")
+
+                job.set_progress(f"Scanning {draft.filename}...")
                 try:
                     claims, exposures, status, _text = _extract_stored_draft(
                         draft,
                         default_currency=currency,
-                        on_progress=job.set_progress,
+                        on_progress=_progress,
                     )
                     all_claims.extend(claims)
                     all_exposures.extend(exposures)
-                    documents.append(status)
+                    documents[offset + index] = status
                     if status.error:
                         errors.append(status.error)
                 except Exception:
                     logger.warning("Claims scan failed for draft %s", draft.draft_id)
                     message = f"Could not read '{draft.filename}'."
-                    documents.append(_scan_doc(draft, claims=[], exposures=[], error=message))
+                    documents[offset + index] = _scan_doc(draft, claims=[], exposures=[], error=message)
                     errors.append(message)
                 finally:
+                    job.set_documents(documents)
                     job.advance()
 
             merged = _merge_yearly_exposures(all_exposures)

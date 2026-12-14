@@ -247,7 +247,7 @@ class DocumentClaimExtractStatus(CamelModel):
     draft_id: str | None = None
     filename: str
     file_type: str
-    status: Literal["EXTRACTED", "NO_CLAIMS_FOUND", "FAILED"]
+    status: Literal["EXTRACTED", "NO_CLAIMS_FOUND", "FAILED", "IGNORED", "SCANNING"]
     claims_count: int = 0
     exposure_rows_count: int = 0
     error: str | None = None

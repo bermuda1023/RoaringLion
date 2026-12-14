@@ -1354,4 +1354,110 @@ describe('BurnAndClaims per-deal behaviour', () => {
     expect(screen.queryByRole('button', { name: 'Delete loss history Hurricane Edited' })).toBeNull();
     expect(screen.queryByRole('columnheader', { name: 'Layer' })).toBeNull();
   });
+
+  it('badges ignored files as skipped and names the files being scanned', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (url.includes('/api/burn-cost/evaluate')) {
+            return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27' }), { status: 200 });
+          }
+          if (url.includes('/api/intake/claims/pull') && method === 'POST') {
+            return new Response(
+              JSON.stringify({
+                state: 'RUNNING',
+                completed: 0,
+                total: 1,
+                progress: 'Scanning loss.pdf...',
+                documentsScanned: 2,
+                claims: [],
+                exposureHistory: [],
+                documents: [
+                  {
+                    filename: 'notes.pdf',
+                    fileType: 'PDF',
+                    status: 'IGNORED',
+                    claimsCount: 0,
+                    warnings: ['Ignored for notes and claims scanning; not scanned.'],
+                  },
+                  {
+                    filename: 'loss.pdf',
+                    fileType: 'PDF',
+                    status: 'SCANNING',
+                    claimsCount: 0,
+                    warnings: [],
+                  },
+                ],
+                errors: [],
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes('/api/intake/claims/pull')) {
+            return new Response(
+              JSON.stringify({
+                state: 'DONE',
+                completed: 1,
+                total: 1,
+                progress: '',
+                documentsScanned: 2,
+                claims: [],
+                exposureHistory: [],
+                documents: [
+                  {
+                    filename: 'notes.pdf',
+                    fileType: 'PDF',
+                    status: 'IGNORED',
+                    claimsCount: 0,
+                    warnings: ['Ignored for notes and claims scanning; not scanned.'],
+                  },
+                  {
+                    filename: 'loss.pdf',
+                    fileType: 'PDF',
+                    status: 'EXTRACTED',
+                    claimsCount: 1,
+                    exposureRowsCount: 0,
+                    warnings: [],
+                  },
+                ],
+                errors: [],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        }),
+      );
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <BurnAndClaims
+            programme={{
+              programmeId: 'prog-farmers-us-27',
+              cedentName: 'American Family',
+              programmeName: 'US Wind',
+              regionPerils: ['US-FL-WS'],
+              currency: 'USD',
+            }}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByTestId('pull-claims'));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(screen.getByText('notes.pdf: Ignored (skipped)')).toBeTruthy();
+      expect(screen.getByText('loss.pdf: Scanning')).toBeTruthy();
+      expect(screen.queryByText('notes.pdf: No claims found')).toBeNull();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(screen.getByText('notes.pdf: Ignored (skipped)')).toBeTruthy();
+      expect(screen.getByText('loss.pdf: 1 claim')).toBeTruthy();
+      expect(screen.queryByText('loss.pdf: Scanning')).toBeNull();
+      expect(screen.queryByText('notes.pdf: No claims found')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

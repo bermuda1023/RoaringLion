@@ -1340,6 +1340,8 @@ label { color: var(--text-muted); }
 .badge.status-case_reserve, .badge.status-estimate, .badge.status-scheduled { background: var(--warning-bg); color: var(--warning); border-color: rgba(146, 64, 14, 0.28); }
 .badge.status-expired, .badge.status-ntu { background: transparent; color: var(--warning); border-color: transparent; font-weight: 700; }
 .badge.status-declined, .badge.status-failed { background: var(--negative-bg); color: var(--negative); border-color: rgba(153, 27, 27, 0.28); }
+.badge.status-ignored { background: transparent; color: var(--text-muted); border-color: var(--border-strong); }
+.badge.status-scanning { background: var(--accent-bg); color: var(--navy); border-color: var(--border-strong); }
 
 /* Optimizer: deal status selection & status call-outs */
 .status-filter { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px 12px; margin: 0 0 12px; min-width: 0; }

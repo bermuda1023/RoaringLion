@@ -5,6 +5,7 @@ import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
 import { SortableTh } from '../components/SortableTh';
 import {
   intakeApi,
+  type DocumentClaimExtractStatus,
   type ExposureTrendBasis,
   type ExtractedClaimRow,
   type IntakeClaimsPullResponse,
@@ -330,6 +331,43 @@ function formatIndustryLoss(lossM: number | null | undefined): string {
 const SCAN_POLL_MS = 400;
 const SCAN_POLL_MISSES = 5;
 
+function scanFileLabel(doc: DocumentClaimExtractStatus): { text: string; className: string; title: string } {
+  if (doc.status === 'IGNORED') {
+    return {
+      text: 'Ignored (skipped)',
+      className: 'badge status-ignored',
+      title: doc.warnings.join('; ') || 'Left out of AI notes and claims scanning.',
+    };
+  }
+  if (doc.status === 'SCANNING') {
+    return {
+      text: 'Scanning',
+      className: 'badge status-scanning',
+      title: 'This file is being scanned.',
+    };
+  }
+  if (doc.status === 'EXTRACTED') {
+    const exposure = (doc.exposureRowsCount ?? 0) > 0 ? ` · ${doc.exposureRowsCount} exp yrs` : '';
+    return {
+      text: `${doc.claimsCount} claim${doc.claimsCount === 1 ? '' : 's'}${exposure}`,
+      className: 'badge status-bound',
+      title: doc.warnings.join('; ') || `${doc.claimsCount} claims extracted`,
+    };
+  }
+  if (doc.status === 'FAILED') {
+    return {
+      text: 'Failed',
+      className: 'badge status-declined',
+      title: doc.error || doc.warnings.join('; ') || 'This file could not be read.',
+    };
+  }
+  return {
+    text: 'No claims found',
+    className: 'badge status-submission',
+    title: doc.error || doc.warnings.join('; ') || 'Scanned. No claims found.',
+  };
+}
+
 function describeScan(res: IntakeClaimsPullResponse): string | null {
   if ((res.documentsScanned ?? 0) === 0) return null;
   const claims = res.claims?.length ?? 0;
@@ -388,7 +426,12 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [historyClaimIds, setHistoryClaimIds] = useState<Record<number, string>>({});
 
   const [pullResult, setPullResult] = useState<IntakeClaimsPullResponse | null>(null);
-  const [scanning, setScanning] = useState<{ completed: number; total: number; label: string } | null>(null);
+  const [scanning, setScanning] = useState<{
+    completed: number;
+    total: number;
+    label: string;
+    documents: DocumentClaimExtractStatus[];
+  } | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
@@ -572,6 +615,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       completed: status.completed ?? 0,
       total: status.total ?? 0,
       label: (status.progress || '').trim(),
+      documents: status.documents ?? [],
     });
   };
 
@@ -618,7 +662,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     const run = ++scanRun.current;
     setScanError(null);
     setScanNotice(null);
-    setScanning({ completed: 0, total: 0, label: '' });
+    setScanning({ completed: 0, total: 0, label: '', documents: [] });
     void (async () => {
       try {
         const started = await intakeApi.pullClaims({ programmeId: programme.programmeId });
@@ -640,7 +684,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     const run = ++scanRun.current;
     setScanError(null);
     setScanNotice(null);
-    setScanning({ completed: 0, total: 1, label: `Reading ${file.name}...` });
+    setScanning({ completed: 0, total: 1, label: `Reading ${file.name}...`, documents: [] });
     void (async () => {
       try {
         const started = await intakeApi.extractClaimsFile(file, programme.programmeId);
@@ -1454,7 +1498,28 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           </div>
         </div>
 
-        {pullResult && (
+        {scanning && scanning.documents.length > 0 && (
+          <div
+            data-testid="claims-scan-files"
+            style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}
+          >
+            {scanning.documents.map((doc, idx) => {
+              const badge = scanFileLabel(doc);
+              return (
+                <span
+                  key={`${doc.draftId ?? doc.filename}-${idx}`}
+                  className={badge.className}
+                  title={badge.title}
+                  data-testid="claims-scan-file"
+                >
+                  {doc.filename}: {badge.text}
+                </span>
+              );
+            })}
+          </div>
+        )}
+
+        {pullResult && !scanning && (
           <div>
             {pullResult.errors.length > 0 && (
               <div className="error-banner" role="alert">
@@ -1468,29 +1533,23 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 Upload a loss run above or drop a document in Submissions Intake.
               </div>
             ) : (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                {pullResult.documents.map((doc, idx) => (
-                  <span
-                    key={`${doc.draftId ?? doc.filename}-${idx}`}
-                    className={`badge ${
-                      doc.status === 'EXTRACTED'
-                        ? 'status-bound'
-                        : doc.status === 'FAILED'
-                          ? 'status-declined'
-                          : 'status-submission'
-                    }`}
-                    title={doc.error || doc.warnings.join('; ') || `${doc.claimsCount} claims extracted`}
-                  >
-                    {doc.filename}:{' '}
-                    {doc.status === 'EXTRACTED'
-                      ? `${doc.claimsCount} claim${doc.claimsCount === 1 ? '' : 's'}${
-                          (doc.exposureRowsCount ?? 0) > 0 ? ` · ${doc.exposureRowsCount} exp yrs` : ''
-                        }`
-                      : doc.status === 'FAILED'
-                        ? 'Failed'
-                        : 'No claims found'}
-                  </span>
-                ))}
+              <div
+                data-testid="claims-scan-files"
+                style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}
+              >
+                {pullResult.documents.map((doc, idx) => {
+                  const badge = scanFileLabel(doc);
+                  return (
+                    <span
+                      key={`${doc.draftId ?? doc.filename}-${idx}`}
+                      className={badge.className}
+                      title={badge.title}
+                      data-testid="claims-scan-file"
+                    >
+                      {doc.filename}: {badge.text}
+                    </span>
+                  );
+                })}
               </div>
             )}
 

@@ -2,8 +2,9 @@
 
 Heavy document libraries (`pypdf`, `openpyxl`, `Pillow`) are imported lazily inside their
 parser functions so startup RSS on 2 GB RAM containers (1400 MB process cap) stays minimal.
-Pillow is used only to downscale one oversized picture at a time, and that bitmap is
-released before the next page is opened.
+Every picture is downscaled to one JPEG before it is sent. One page is decoded at a time,
+and that bitmap is released before the next page is opened. Page vision calls then run
+together; they only wait on the network.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import re
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -711,12 +713,13 @@ def _extract_from_text_blob(
 # submissions paint the form inside an image and have no text layer.
 _THIN_TEXT_CHARS = 40
 _THIN_TEXT_ALNUM = 20
-# One page per call. A slow or failed page does not take its neighbour with it.
+# One picture per call. A slow or failed page does not take its neighbour with it.
+# Several of those calls run at once; the combined text stays in page order.
 _IMAGE_BATCH = 1
+_VISION_WORKERS = 4
 # A longer screenshot file is reported as partial instead of being cut off quietly.
 _MAX_PICTURE_PAGES = 48
-# An embedded picture under this size is sent as stored. A larger one is downscaled
-# until it fits, or the page is named as unread.
+# A downscaled JPEG over this size is named unread. Smaller originals are still shrunk.
 _SEND_IMAGE_BYTES = 1_500_000
 _DOWNSCALE_MAX_SIDE = 1280
 # One decoded bitmap stays under this. 16 megapixels of RGB is about 48 MB.
@@ -816,6 +819,72 @@ def _page_warning(pages: list[int], because: str) -> str:
     return f"Pages {_pages_phrase(unique)} were not read because {because}."
 
 
+_PAGE_NOT_READ_RE = re.compile(
+    r"\bPages?\s+([0-9][0-9,\sand\-]*?)\s+(?:was|were)\s+not\s+read\b",
+    re.IGNORECASE,
+)
+_PAGE_CAP_NOTE_RE = re.compile(r"Only the first \d+ pages are sent", re.IGNORECASE)
+
+
+def failed_picture_pages(*texts: str) -> list[int]:
+    """Page numbers named as unread. The cap note is not a retry list."""
+    found: list[int] = []
+    seen: set[int] = set()
+    for text in texts:
+        for line in (text or "").splitlines():
+            if _PAGE_CAP_NOTE_RE.search(line):
+                continue
+            match = _PAGE_NOT_READ_RE.search(line)
+            if match is None:
+                continue
+            for part in re.split(r"\s*(?:,|and)\s*", match.group(1)):
+                token = part.strip()
+                if not token:
+                    continue
+                bounds = token.split("-", 1)
+                if len(bounds) == 2 and bounds[0].isdigit() and bounds[1].isdigit():
+                    start, end = int(bounds[0]), int(bounds[1])
+                    if end < start:
+                        start, end = end, start
+                    numbers = range(start, end + 1)
+                elif token.isdigit():
+                    numbers = (int(token),)
+                else:
+                    continue
+                for number in numbers:
+                    if number < 1 or number > _MAX_PICTURE_PAGES or number in seen:
+                        continue
+                    seen.add(number)
+                    found.append(number)
+    return found
+
+
+def excerpt_without_page_gaps(text: str) -> str:
+    """Stored reading with unread-page notes and the unread-picture sentence removed."""
+    kept: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _PAGE_NOT_READ_RE.search(stripped) or _PAGE_CAP_NOTE_RE.search(stripped):
+            continue
+        lowered = stripped.lower()
+        if lowered.startswith("the file is stored") or lowered.startswith("the picture was not read"):
+            continue
+        kept.append(stripped)
+    return "\n".join(kept).strip()
+
+
+def page_gap_lines(text: str) -> list[str]:
+    """Lines that name pages the provider did not read."""
+    lines: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped and _PAGE_NOT_READ_RE.search(stripped) and not _PAGE_CAP_NOTE_RE.search(stripped):
+            lines.append(stripped)
+    return lines
+
+
 def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
     """Shrink one picture to a JPEG the provider can take. The bitmap is not kept.
 
@@ -850,16 +919,17 @@ def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
         image.thumbnail((_DOWNSCALE_MAX_SIDE, _DOWNSCALE_MAX_SIDE))
         converted = image if image.mode == "RGB" else image.convert("RGB")
         data = b""
-        for quality in (70, 50, 35, 20):
+        # 82 stays readable on a loss-run page. Lower qualities are only for a JPEG
+        # that is still over the send cap after the 1280px shrink.
+        for quality in (82, 70, 50, 35, 20):
             out = io.BytesIO()
             converted.save(out, format="JPEG", quality=quality)
             data = out.getvalue()
+            out.close()
             if len(data) <= _SEND_IMAGE_BYTES:
                 break
         if len(data) > _SEND_IMAGE_BYTES:
             return "too-large"
-        if len(data) < 800:
-            return "tiny"
         return "image/jpeg", data
     except Exception as exc:
         if exc.__class__.__name__ == "DecompressionBombError":
@@ -874,12 +944,6 @@ def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
         Image.MAX_IMAGE_PIXELS = previous_limit
 
 
-_DIRECT_IMAGE_MIME = {
-    "jpeg": "image/jpeg",
-    "png": "image/png",
-    "gif": "image/gif",
-    "webp": "image/webp",
-}
 _PICTURE_REASON = {
     "tiny": "the picture was too small to use",
     "format": "the picture format is not supported",
@@ -889,19 +953,16 @@ _PICTURE_REASON = {
 
 
 def _prepare_image(blob: bytes) -> tuple[str, bytes] | str:
-    """Return a provider payload, or a reason token when the picture cannot be sent.
+    """Return a JPEG the provider can take, or a reason token when it cannot.
 
-    JPEG, PNG, GIF, and WebP under the send cap are passed through. Anything larger,
-    and HEIC, BMP, TIFF, or AVIF, is downscaled to one JPEG and the bitmap is released.
+    Every picture is downscaled to a longest side of 1280px, including one that is
+    already under the send cap. The decoded bitmap is released before return.
     """
     if len(blob) < 800:
         return "tiny"
     kind = _image_kind(blob)
     if kind is None:
         return "format"
-    mime = _DIRECT_IMAGE_MIME.get(kind)
-    if mime is not None and len(blob) <= _SEND_IMAGE_BYTES:
-        return mime, bytes(blob)
     return _downscale_image(blob)
 
 
@@ -1310,6 +1371,42 @@ def _remember_failed_pages(bucket: dict[str, list[int]], pages: list[int], reaso
     bucket.setdefault(_failure_because(reason), []).extend(pages)
 
 
+def _vision_reads(
+    source_text: str,
+    pictures: list[tuple[int, str, bytes]],
+) -> list[tuple[str, dict[str, Any] | None, str, list[int]]]:
+    """One provider call per picture. Up to four calls run at once.
+
+    Results stay in picture order. The read timeout is the shared provider
+    timeout, so a user-selected model is not cut off. No bitmap is decoded here.
+    """
+    batches = _picture_batches(pictures)
+    if not batches:
+        return []
+
+    def run(batch: list[tuple[int, str, bytes]]) -> tuple[str, dict[str, Any] | None, str, list[int]]:
+        pages = [page for page, _mime, _data in batch]
+        images = [(mime, data) for _page, mime, data in batch]
+        status, reading, reason = _call_provider(source_text, images, pages)
+        return status, reading, reason, pages
+
+    if len(batches) == 1:
+        return [run(batches[0])]
+
+    ordered: list[tuple[str, dict[str, Any] | None, str, list[int]] | None] = [None] * len(batches)
+    with ThreadPoolExecutor(max_workers=_VISION_WORKERS) as pool:
+        futures = {pool.submit(run, batch): index for index, batch in enumerate(batches)}
+        for future in as_completed(futures):
+            index = futures[future]
+            try:
+                ordered[index] = future.result()
+            except Exception as exc:
+                pages = [page for page, _mime, _data in batches[index]]
+                logger.warning("Picture read failed: %s", type(exc).__name__)
+                ordered[index] = ("failed", None, "the AI call failed", pages)
+    return [item for item in ordered if item is not None]
+
+
 def fill_placeholders(
     extracted: IntakeExtractedData,
     confidence: float,
@@ -1319,7 +1416,8 @@ def fill_placeholders(
 ) -> tuple[IntakeExtractedData, float]:
     """Ask the saved provider to fill placeholder fields. Local values stay. Nothing is invented.
 
-    Picture pages are sent in batches. A failed batch is named. Later batches still run.
+    Picture pages are sent one at a time, several at once. A failed page is named.
+    Later pages still run. Results are applied in page order.
     """
     pictures = list(images or [])
     if not provider_read_needed(extracted, source_text, pictures):
@@ -1349,13 +1447,7 @@ def fill_placeholders(
     applied = False
     failed_by_reason: dict[str, list[int]] = {}
     saw_failure = False
-    for batch in _picture_batches(pictures):
-        pages = [page for page, _mime, _data in batch]
-        status, reading, reason = _call_provider(
-            source_text,
-            [(mime, data) for _page, mime, data in batch],
-            pages,
-        )
+    for status, reading, reason, pages in _vision_reads(source_text, pictures):
         if status == "no-key":
             sentence = PICTURES_UNREAD_NO_KEY if image_only else FIELDS_UNREAD_NO_KEY
             if image_only:
@@ -1383,11 +1475,16 @@ def fill_placeholders(
     return extracted, confidence
 
 
-def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], list[str]]:
+def _pdf_parts(
+    raw_bytes: bytes,
+    *,
+    only_pages: set[int] | None = None,
+) -> tuple[str, list[tuple[int, str, bytes]], list[str]]:
     """Text layer, downscaled pictures, and pages that could not be prepared.
 
-    One picture is decoded at a time. The embedded bytes are dropped before the next
-    page is opened. Does not call the provider.
+    One picture is decoded at a time and shrunk to a 1280px JPEG. The bitmap is
+    released before the next page is opened. Does not call the provider.
+    ``only_pages`` skips every other page so a retry does not decode them.
     """
     from pypdf import PdfReader
 
@@ -1401,8 +1498,10 @@ def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], lis
     truncated_text = False
     total_chars = 0
     for index in range(limit):
-        page = reader.pages[index]
         page_number = index + 1
+        if only_pages is not None and page_number not in only_pages:
+            continue
+        page = reader.pages[index]
         try:
             txt = page.extract_text() or ""
             if _text_is_thin(txt):
@@ -1425,7 +1524,7 @@ def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], lis
             del page
     for reason, pages in gaps.items():
         notes.append(_page_warning(pages, reason))
-    if total_pages > _MAX_PICTURE_PAGES:
+    if only_pages is None and total_pages > _MAX_PICTURE_PAGES:
         first = _MAX_PICTURE_PAGES + 1
         if first == total_pages:
             notes.append(f"Page {first} was not read. Only the first {_MAX_PICTURE_PAGES} pages are sent.")
@@ -1438,14 +1537,15 @@ def _pdf_parts(raw_bytes: bytes) -> tuple[str, list[tuple[int, str, bytes]], lis
     return "\n".join(chunks).strip(), pictures, notes
 
 
-def pdf_text_from_bytes(raw_bytes: bytes) -> str:
+def pdf_text_from_bytes(raw_bytes: bytes, *, only_pages: set[int] | None = None) -> str:
     """Text of a PDF. Picture pages are read by the configured AI provider.
 
-    A page with a real text layer is used as-is. Picture pages are downscaled and
-    sent in batches. A page that cannot be read is named in the result. Nothing
-    is invented.
+    A page with a real text layer is used as-is. Picture pages are downscaled, then
+    read several at a time. The combined text stays in page order. A page that
+    cannot be read is named in the result. Nothing is invented.
+    ``only_pages`` reads just those pages, for a retry that already kept the rest.
     """
-    text, pictures, notes = _pdf_parts(raw_bytes)
+    text, pictures, notes = _pdf_parts(raw_bytes, only_pages=only_pages)
     if not pictures:
         parts = [part for part in (text, *notes) if part]
         return "\n".join(parts)[:MAX_TEXT_CHARS]
@@ -1453,9 +1553,7 @@ def pdf_text_from_bytes(raw_bytes: bytes) -> str:
     failed_by_reason: dict[str, list[int]] = {}
     no_key = False
     any_ok = False
-    for batch in _picture_batches(pictures):
-        pages = [page for page, _mime, _data in batch]
-        status, reading, reason = _call_provider(text, [(mime, data) for _page, mime, data in batch], pages)
+    for status, reading, reason, pages in _vision_reads(text, pictures):
         if status == "no-key":
             no_key = True
             break

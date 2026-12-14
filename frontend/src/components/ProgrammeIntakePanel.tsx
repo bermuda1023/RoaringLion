@@ -215,7 +215,7 @@ export function ProgrammeIntakePanel({
                     >
                       {label}
                       {file.status === 'CONFIRMED' ? ' · On this programme' : ''}
-                      {file.ignoredForNotes ? ' · Ignored for notes' : ''}
+                      {file.ignoredForNotes ? ' · Ignored — left out of AI notes and claims scanning' : ''}
                       {!reading && read.reason ? ` — ${read.reason}` : ''}
                     </div>
                   </div>
@@ -225,7 +225,11 @@ export function ProgrammeIntakePanel({
                       className="btn secondary"
                       data-testid={`programme-file-ignore-${file.draftId}`}
                       aria-pressed={Boolean(file.ignoredForNotes)}
-                      title={file.ignoredForNotes ? 'Include this file in notes' : 'Leave this file out of notes'}
+                      title={
+                        file.ignoredForNotes
+                          ? 'Include this file in AI notes and claims scanning'
+                          : 'Leave this file out of AI notes and claims scanning'
+                      }
                       disabled={ignoringId === file.draftId}
                       onClick={() => void handleIgnore(file)}
                     >

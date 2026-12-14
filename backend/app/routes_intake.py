@@ -236,7 +236,7 @@ def create_intake_router(
 
     @router.post("/drafts/{draft_id}/ignore", response_model=SubmissionDraftOut)
     def ignore_draft_for_notes(draft_id: str, req: FileNotesIgnoreRequest) -> SubmissionDraftOut:
-        """Leave this file out of underwriting notes, or include it again."""
+        """Leave this file out of AI notes and claims scanning, or include it again."""
         try:
             return svc.set_ignored_for_notes(draft_id, req.ignored)
         except KeyError as exc:

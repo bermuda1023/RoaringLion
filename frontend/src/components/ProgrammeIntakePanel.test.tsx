@@ -66,6 +66,9 @@ describe('Programme files', () => {
     expect(upload.mock.calls[0][1]).toBe('prog-1');
     expect(upload.mock.calls[0][2]).toBe(true);
     expect(screen.getByTestId('programme-file-ignore-file-1').textContent).toBe('Ignore');
+    expect(screen.getByTestId('programme-file-ignore-file-1').getAttribute('title')).toBe(
+      'Leave this file out of AI notes and claims scanning',
+    );
   });
 
   it('ignores a file for notes and shows a file that is already ignored', async () => {
@@ -76,7 +79,10 @@ describe('Programme files', () => {
 
     const button = await screen.findByTestId('programme-file-ignore-file-1');
     expect(button.textContent).toBe('Ignored');
-    expect(screen.getByTestId('programme-file-status-file-1').textContent).toContain('Ignored for notes');
+    expect(button.getAttribute('title')).toBe('Include this file in AI notes and claims scanning');
+    expect(screen.getByTestId('programme-file-status-file-1').textContent).toContain(
+      'Ignored — left out of AI notes and claims scanning',
+    );
     fireEvent.click(button);
     await waitFor(() => expect(toggle).toHaveBeenCalledWith('file-1', false));
   });

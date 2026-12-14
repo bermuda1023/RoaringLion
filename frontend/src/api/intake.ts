@@ -221,7 +221,7 @@ export interface DocumentClaimExtractStatus {
   draftId?: string | null;
   filename: string;
   fileType: string;
-  status: 'EXTRACTED' | 'NO_CLAIMS_FOUND' | 'FAILED';
+  status: 'EXTRACTED' | 'NO_CLAIMS_FOUND' | 'FAILED' | 'IGNORED' | 'SCANNING';
   claimsCount: number;
   exposureRowsCount?: number;
   error?: string | null;

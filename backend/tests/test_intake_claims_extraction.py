@@ -427,6 +427,7 @@ def test_scan_reuses_stored_text_skips_ignored_and_duplicate_files(monkeypatch):
     assert all("Ignored Cyclone" not in c["description"] for c in body["claims"])
     ignored_docs = [d for d in body["documents"] if d["filename"] == "ignored_cyclone.xlsx"]
     assert len(ignored_docs) == 1
+    assert ignored_docs[0]["status"] == "IGNORED"
     assert "Ignored for notes" in " ".join(ignored_docs[0]["warnings"])
     pdf_names = [d["filename"] for d in body["documents"] if d["filename"].endswith(".pdf")]
     assert pdf_names == ["copy_zelda_loss.pdf"]
@@ -661,24 +662,150 @@ def test_scan_visions_unread_image_pdf_and_saves_the_reading(monkeypatch):
     assert "pictures were not read" not in saved["raw_excerpt"].lower()
 
 
-def test_pdf_vision_reads_one_page_per_call(monkeypatch):
+def _set_warnings(draft_id: str, warnings: list[str]) -> None:
+    import json
+
+    from app.db.database import get_session
+    from app.db.models import SubmissionDraftRecord
+
+    with get_session() as db:
+        rec = db.get(SubmissionDraftRecord, draft_id)
+        assert rec is not None
+        payload = json.loads(rec.extracted_json or "{}")
+        payload["warnings"] = warnings
+        rec.extracted_json = json.dumps(payload)
+        db.commit()
+
+
+def test_scan_rereads_only_failed_pages_and_keeps_the_rest(monkeypatch):
+    draft_id = _upload_pdf("partial_loss.pdf", ["Schedule"])
+    _set_excerpt(draft_id, "10/10/2024 | Hurricane Helene | Windstorm | $40.0M | Open")
+    _set_warnings(draft_id, ["Pages 3-4 were not read because the AI call failed."])
+    seen: list[set[int]] = []
+
+    def _vision(raw, only_pages=None):
+        seen.append(set(only_pages or []))
+        assert raw.startswith(b"%PDF")
+        return "09/09/2024 | Hurricane Milton | Windstorm | $12.0M | Open"
+
+    monkeypatch.setattr("app.services.intake.pdf_text_from_bytes", _vision)
+    body = _await_claims_pull({"programmeId": "prog-farmers-us-27", "draftIds": [draft_id]})
+    assert seen == [{3, 4}]
+    assert body["errors"] == []
+    descriptions = " ".join(claim["description"] for claim in body["claims"])
+    assert "Helene" in descriptions
+    assert "Milton" in descriptions
+    from app.db.database import get_session
+    from app.db.models import SubmissionDraftRecord
+    import json
+
+    with get_session() as db:
+        rec = db.get(SubmissionDraftRecord, draft_id)
+        saved = json.loads(rec.extracted_json)
+    assert "Helene" in saved["raw_excerpt"]
+    assert "Milton" in saved["raw_excerpt"]
+    assert not any("Pages 3-4 were not read" in warning for warning in saved.get("warnings") or [])
+
+
+def test_pull_shows_ignored_and_scanning_files_while_it_runs(monkeypatch):
+    import app.services.intake as intake_mod
+
+    xlsx = _make_sample_xlsx(
+        [
+            ["Loss Year", "Event Name", "GU Loss ($M)"],
+            [2019, "Slow Storm", 8.0],
+        ]
+    )
+    uploaded = client.post(
+        "/api/intake/drop-in",
+        files={
+            "file": (
+                "slow_scan.xlsx",
+                xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"programme_id": "prog-farmers-us-27"},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    slow_id = uploaded.json()["draftId"]
+    ignored_xlsx = _make_sample_xlsx(
+        [
+            ["Loss Year", "Event Name", "GU Loss ($M)"],
+            [2020, "Ignored Cyclone", 12.3],
+        ]
+    )
+    ignored_upload = client.post(
+        "/api/intake/drop-in",
+        files={
+            "file": (
+                "ignored_during_scan.xlsx",
+                ignored_xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"programme_id": "prog-farmers-us-27"},
+    )
+    assert ignored_upload.status_code == 200, ignored_upload.text
+    ignored_id = ignored_upload.json()["draftId"]
+    ignored = client.post(f"/api/intake/drafts/{ignored_id}/ignore", json={"ignored": True})
+    assert ignored.status_code == 200, ignored.text
+    real = intake_mod._extract_stored_draft
+
+    def _slow(draft, *, default_currency, on_progress=None):
+        time.sleep(1.2)
+        return real(draft, default_currency=default_currency, on_progress=on_progress)
+
+    monkeypatch.setattr(intake_mod, "_extract_stored_draft", _slow)
+    payload = {"programmeId": "prog-farmers-us-27", "draftIds": [slow_id, ignored_id]}
+    response = client.post("/api/intake/claims/pull", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["state"] == "RUNNING"
+    by_name = {doc["filename"]: doc["status"] for doc in body["documents"]}
+    assert by_name["ignored_during_scan.xlsx"] == "IGNORED"
+    assert by_name["slow_scan.xlsx"] == "SCANNING"
+    finished = _await_claims_pull(payload, timeout_s=6.0)
+    finished_by_name = {doc["filename"]: doc["status"] for doc in finished["documents"]}
+    assert finished_by_name["ignored_during_scan.xlsx"] == "IGNORED"
+    assert finished_by_name["slow_scan.xlsx"] == "EXTRACTED"
+    assert "Ignored for notes" in " ".join(
+        doc["warnings"][0] for doc in finished["documents"] if doc["filename"] == "ignored_during_scan.xlsx"
+    )
+
+
+def test_pdf_vision_reads_one_page_per_call_and_keeps_order(monkeypatch):
+    import threading
+
     from app.services.intake_parsers import pdf_text_from_bytes
 
     pages: list[list[int]] = []
+    state = {"active": 0, "max": 0}
+    lock = threading.Lock()
 
-    def _parts(_raw):
-        return "", [(1, "image/jpeg", b"a" * 900), (2, "image/jpeg", b"b" * 900)], []
+    def _parts(_raw, only_pages=None):
+        return "", [(1, "image/jpeg", b"a" * 900), (2, "image/jpeg", b"b" * 900), (3, "image/jpeg", b"c" * 900)], []
 
     def _call(_text, images, page_numbers=None):
         assert len(images) == 1
-        pages.append(list(page_numbers or []))
-        return "ok", {"answer": f"page {page_numbers[0]} loss $1M"}, ""
+        page = (page_numbers or [0])[0]
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+            pages.append(list(page_numbers or []))
+        try:
+            time.sleep(0.2 if page == 1 else 0.05)
+            return "ok", {"answer": f"page {page} loss $1M"}, ""
+        finally:
+            with lock:
+                state["active"] -= 1
 
     monkeypatch.setattr("app.services.intake_parsers._pdf_parts", _parts)
     monkeypatch.setattr("app.services.intake_parsers._call_provider", _call)
     text = pdf_text_from_bytes(b"%PDF-1.4")
-    assert pages == [[1], [2]]
-    assert "page 1" in text and "page 2" in text
+    assert sorted(page for group in pages for page in group) == [1, 2, 3]
+    assert state["max"] >= 2
+    assert text.index("page 1") < text.index("page 2") < text.index("page 3")
 
 
 def test_upload_image_pdf_is_read_in_the_background(monkeypatch):

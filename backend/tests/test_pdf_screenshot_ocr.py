@@ -150,7 +150,14 @@ def _assert_page_image_was_sent(call: dict, jpeg: bytes) -> None:
     assert set(image["image_url"]) == {"url"}
     assert image["image_url"]["url"].startswith("data:image/")
     encoded = image["image_url"]["url"].split(",", 1)[1]
-    assert base64.b64decode(encoded) == jpeg
+    decoded = base64.b64decode(encoded)
+    assert decoded.startswith(b"\xff\xd8\xff")
+    assert jpeg.startswith(b"\xff\xd8\xff")
+    from PIL import Image
+
+    opened = Image.open(io.BytesIO(decoded))
+    assert max(opened.size) <= 1280
+    opened.close()
     assert isinstance(call["timeout"], httpx.Timeout)
     assert call["timeout"].read is None
     assert call["timeout"].connect == 30.0
@@ -638,7 +645,7 @@ def test_pages_past_eight_and_over_one_megabyte_are_read_through_intake(monkeypa
     assert response.status_code == 200, response.text
     body = response.json()
     sent_pages = [page for call in calls for page in _request_pages(call)]
-    assert sent_pages == list(range(1, 10))
+    assert sorted(sent_pages) == list(range(1, 10))
     late = next(call for call in calls if 9 in _request_pages(call))
     late_images = _request_images(late)
     assert len(late_images) == 1
@@ -697,7 +704,7 @@ def test_pages_past_the_cap_are_named(monkeypatch):
     finally:
         _clear_settings()
     sent = [page for call in calls for page in _request_pages(call)]
-    assert sent == [1, 2]
+    assert sorted(sent) == [1, 2]
     assert "Page 3 was not read. Only the first 2 pages are sent." in parsed.extracted.warnings
 
 
@@ -718,10 +725,12 @@ def test_a_picture_too_large_to_decode_is_named_and_not_loaded(monkeypatch):
     large_pdf, _original = _large_jpeg_page()
     raw = _stack_pdfs([large_pdf, _screenshot_pdf(_DRAWN)])
 
+    real_downscale = intake_parsers._downscale_image
+
     def refuse_oversized(blob: bytes):
         if len(blob) > 1_500_000:
             return "too-large"
-        return intake_parsers._downscale_image(blob)
+        return real_downscale(blob)
 
     monkeypatch.setattr(intake_parsers, "_downscale_image", refuse_oversized)
 
@@ -868,10 +877,44 @@ def test_standalone_png_is_read_by_the_saved_provider(monkeypatch):
     assert parsed.file_kind.value == "IMAGE"
     assert len(calls) == 1
     mime, sent = _sent_image(calls[0])
-    assert mime == "image/png"
-    assert sent == raw
+    assert mime == "image/jpeg"
+    assert sent.startswith(b"\xff\xd8\xff")
+    from PIL import Image
+
+    opened = Image.open(io.BytesIO(sent))
+    assert opened.size == (900, 400)
+    assert max(opened.size) <= 1280
+    opened.close()
     assert parsed.extracted.raw_excerpt == _READING
     assert parsed.extracted.cedent_name == "Northwind Assurance"
+
+
+def test_png_under_the_send_cap_is_still_shrunk_to_1280(monkeypatch):
+    """A wide screenshot under 1.5 MB is still a 1280px JPEG, not the original PNG."""
+    raw = _png_bytes(2000, 1400)
+    assert len(raw) < 1_500_000
+    assert max(2000, 1400) > 1280
+    calls = _mock_provider(monkeypatch, raw)
+    save_ai_settings(
+        AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
+    )
+    try:
+        parsed = parse_submission_bytes(raw, filename="wide-slide.png")
+    finally:
+        _clear_settings()
+
+    assert parsed.file_kind.value == "IMAGE"
+    assert len(calls) == 1
+    mime, sent = _sent_image(calls[0])
+    assert mime == "image/jpeg"
+    assert sent.startswith(b"\xff\xd8\xff")
+    assert len(sent) <= 1_500_000
+    from PIL import Image
+
+    opened = Image.open(io.BytesIO(sent))
+    assert opened.size == (1280, 896)
+    assert max(opened.size) <= 1280
+    opened.close()
 
 
 def test_large_standalone_png_is_downscaled_one_at_a_time(monkeypatch):
