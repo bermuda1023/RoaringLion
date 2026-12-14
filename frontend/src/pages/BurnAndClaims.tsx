@@ -250,6 +250,9 @@ function mergeExposureRows(current: YearlyExposureFactor[], incoming: YearlyExpo
       customFactor: row.customFactor ?? prev.customFactor,
       currency: row.currency || prev.currency,
       sourceFilename: row.sourceFilename || prev.sourceFilename,
+      sourceDocument: row.sourceDocument || prev.sourceDocument,
+      sourcePage: row.sourcePage || prev.sourcePage,
+      sourceSnippet: row.sourceSnippet || prev.sourceSnippet,
     });
   }
   return [...byYear.values()].sort((a, b) => a.year - b.year);
@@ -364,6 +367,9 @@ const SCAN_POLL_MS = 400;
 const SCAN_POLL_MISSES = 5;
 
 function scanFileLabel(doc: DocumentClaimExtractStatus): { text: string; className: string; title: string } {
+  const summary = (doc.readSummary || '').trim();
+  const warningText = doc.warnings.join('; ');
+  const detail = [summary, doc.error, warningText].filter(Boolean).join(' · ');
   if (doc.status === 'IGNORED') {
     return {
       text: 'Ignored (skipped)',
@@ -383,21 +389,46 @@ function scanFileLabel(doc: DocumentClaimExtractStatus): { text: string; classNa
     return {
       text: `${doc.claimsCount} claim${doc.claimsCount === 1 ? '' : 's'}${exposure}`,
       className: 'badge status-bound',
-      title: doc.warnings.join('; ') || `${doc.claimsCount} claims extracted`,
+      title: detail || `${doc.claimsCount} claims extracted`,
     };
   }
   if (doc.status === 'FAILED') {
     return {
       text: 'Failed',
       className: 'badge status-declined',
-      title: doc.error || doc.warnings.join('; ') || 'This file could not be read.',
+      title: detail || 'This file could not be read.',
     };
   }
+  const unread = /not read|failed|rejected/i.test(detail);
   return {
-    text: 'No claims found',
+    text: unread ? 'No claims found · page read failed' : 'No claims found',
     className: 'badge status-submission',
-    title: doc.error || doc.warnings.join('; ') || 'Scanned. No claims found.',
+    title: detail || 'Scanned. No claims found.',
   };
+}
+
+function SourceCite({
+  documentName,
+  page,
+  snippet,
+}: {
+  documentName?: string | null;
+  page?: string | null;
+  snippet?: string | null;
+}) {
+  const doc = (documentName || '').trim();
+  const pageText = (page || '').trim();
+  const quote = (snippet || '').trim();
+  if (!doc && !pageText && !quote) return <span>—</span>;
+  const pageLabel = /^\d+$/.test(pageText) ? `p. ${pageText}` : pageText;
+  const label = [doc, pageLabel].filter(Boolean).join(' · ');
+  if (!quote) return <span title={label}>{label}</span>;
+  return (
+    <details className="source-cite">
+      <summary title={quote}>{label || 'Source'}</summary>
+      <p className="source-snippet">{quote}</p>
+    </details>
+  );
 }
 
 function describeScan(res: IntakeClaimsPullResponse): string | null {
@@ -857,6 +888,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           status: r.status || 'ESTIMATE',
           currency: r.currency || programme.currency || 'USD',
           note: `Extracted from ${r.sourceFilename}${r.perilCause ? ` (${r.perilCause})` : ''}${pcsTag}`,
+          sourceDocument: r.sourceDocument || r.sourceFilename || '',
+          sourcePage: r.sourcePage || '',
+          sourceSnippet: r.sourceSnippet || '',
         };
       });
       return postJson<{ importedCount: number; skippedCount: number }>('/api/claims/import-batch', {
@@ -2245,7 +2279,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                                 )}
                               </div>
                             </td>
-                            <td style={{ fontSize: 11, color: 'var(--text-muted)' }}>{row.sourceFilename}</td>
+                            <td style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              <SourceCite
+                                documentName={row.sourceDocument || row.sourceFilename}
+                                page={row.sourcePage}
+                                snippet={row.sourceSnippet}
+                              />
+                            </td>
                             <td className="col-actions">
                               <div className="row-actions">
                               {draft ? (
@@ -2382,6 +2422,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                   <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">TIV ($M)</SortableTh>
                   <SortableTh column="custom" sort={exposureSort} onSort={onExposureSort} className="num">Custom Factor</SortableTh>
                   <SortableTh column="derived" sort={exposureSort} onSort={onExposureSort} className="num">Derived Factor</SortableTh>
+                  <SortableTh column="source" sort={exposureSort} onSort={onExposureSort}>Source</SortableTh>
                   <SortableTh column="remove" sort={exposureSort} onSort={onExposureSort}>{''}</SortableTh>
                 </tr>
               </thead>
@@ -2401,6 +2442,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                       return row.customFactor;
                     case 'derived':
                       return factor ?? 1;
+                    case 'source':
+                      return row.sourceDocument || row.sourceFilename || row.sourcePage || null;
                     case 'remove':
                       return null;
                     default:
@@ -2471,6 +2514,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                       </td>
                       <td className="num mono" style={{ fontWeight: 600, color: factor ? 'var(--accent)' : 'var(--text-muted)' }}>
                         {factor != null ? `${factor.toFixed(3)}×` : '1.000×'}
+                      </td>
+                      <td style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        <SourceCite
+                          documentName={row.sourceDocument || row.sourceFilename}
+                          page={row.sourcePage}
+                          snippet={row.sourceSnippet}
+                        />
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <button
@@ -3391,13 +3441,14 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 <SortableTh column="status" sort={claimSort} onSort={onClaimSort}>Status</SortableTh>
                 <SortableTh column="loss" sort={claimSort} onSort={onClaimSort} className="num">Ground-Up ($M)</SortableTh>
                 <SortableTh column="note" sort={claimSort} onSort={onClaimSort}>Note</SortableTh>
+                <SortableTh column="source" sort={claimSort} onSort={onClaimSort}>Source</SortableTh>
                 <th className="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
               {(claimsQ.data?.length ?? 0) === 0 ? (
                 <tr>
-                  <td colSpan={9} className="empty-cell">
+                  <td colSpan={10} className="empty-cell">
                     No claims logged for this programme yet.
                   </td>
                 </tr>
@@ -3420,6 +3471,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                       return c.latestGroundUpLoss;
                     case 'note':
                       return latestClaimNote(c);
+                    case 'source':
+                      return c.sourceDocument || c.sourcePage || null;
                     default:
                       return null;
                   }
@@ -3590,6 +3643,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                             onCommit={(next) => commitClaimCell(c, { note: next })}
                           />
                         )}
+                      </td>
+                      <td style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        <SourceCite
+                          documentName={c.sourceDocument}
+                          page={c.sourcePage}
+                          snippet={c.sourceSnippet}
+                        />
                       </td>
                       <td className="col-actions">
                         <div className="row-actions">

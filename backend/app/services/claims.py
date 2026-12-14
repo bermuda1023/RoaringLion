@@ -28,6 +28,9 @@ class ClaimCreate(CamelModel):
     status: Literal["ESTIMATE", "CASE_RESERVE", "PAID", "FINAL", "OPEN"] = "ESTIMATE"
     currency: str = "USD"
     note: str = ""
+    source_document: str = ""
+    source_page: str = ""
+    source_snippet: str = ""
 
 
 class ClaimRevision(CamelModel):
@@ -81,6 +84,9 @@ class ClaimOut(CamelModel):
     current_version: int
     latest_status: str
     latest_ground_up_loss: float
+    source_document: str = ""
+    source_page: str = ""
+    source_snippet: str = ""
     versions: list[ClaimVersionOut]
 
 
@@ -118,6 +124,9 @@ class ClaimsService:
             current_version=rec.current_version,
             latest_status=latest.status if latest else "ESTIMATE",
             latest_ground_up_loss=latest.ground_up_loss if latest else 0.0,
+            source_document=rec.source_document or "",
+            source_page=rec.source_page or "",
+            source_snippet=rec.source_snippet or "",
             versions=[
                 ClaimVersionOut(
                     version=v.version,
@@ -151,6 +160,9 @@ class ClaimsService:
                 region_peril_key=payload.region_peril_key,
                 currency=payload.currency,
                 current_version=1,
+                source_document=(payload.source_document or "")[:260],
+                source_page=(payload.source_page or "")[:80],
+                source_snippet=(payload.source_snippet or "")[:2000],
                 created_at=now,
             )
             ver = ClaimVersionRecord(
@@ -228,6 +240,9 @@ class ClaimsService:
                     region_peril_key=payload.region_peril_key,
                     currency=payload.currency,
                     current_version=1,
+                    source_document=(payload.source_document or "")[:260],
+                    source_page=(payload.source_page or "")[:80],
+                    source_snippet=(payload.source_snippet or "")[:2000],
                     created_at=now,
                 )
                 ver = ClaimVersionRecord(

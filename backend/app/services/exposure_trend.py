@@ -26,6 +26,9 @@ class ExposureTrendRow(CamelModel):
     custom_factor: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     currency: str = Field(default="USD", max_length=8)
     source_filename: str = Field(default="", max_length=300)
+    source_document: str = Field(default="", max_length=260)
+    source_page: str = Field(default="", max_length=80)
+    source_snippet: str = Field(default="", max_length=2000)
 
 
 class ExposureTrendDocument(CamelModel):
@@ -65,6 +68,9 @@ def _to_row(record: YearlyExposureFactorRecord) -> ExposureTrendRow:
         custom_factor=record.custom_factor,
         currency=(record.currency or "USD")[:8],
         source_filename=record.source_filename or "",
+        source_document=record.source_document or "",
+        source_page=record.source_page or "",
+        source_snippet=record.source_snippet or "",
     )
 
 
@@ -79,6 +85,9 @@ def _new_record(programme_id: str, row: ExposureTrendRow) -> YearlyExposureFacto
         custom_factor=row.custom_factor,
         currency=(row.currency or "USD")[:8] or "USD",
         source_filename=(row.source_filename or "")[:300],
+        source_document=(row.source_document or "")[:260],
+        source_page=(row.source_page or "")[:80],
+        source_snippet=(row.source_snippet or "")[:2000],
     )
 
 
@@ -96,6 +105,12 @@ def _fill_missing(current: YearlyExposureFactorRecord, incoming: ExposureTrendRo
         current.currency = incoming.currency[:8]
     if incoming.source_filename:
         current.source_filename = incoming.source_filename[:300]
+    if incoming.source_document:
+        current.source_document = incoming.source_document[:260]
+    if incoming.source_page:
+        current.source_page = incoming.source_page[:80]
+    if incoming.source_snippet:
+        current.source_snippet = incoming.source_snippet[:2000]
 
 
 def load_exposure_trend(programme_id: str) -> ExposureTrendDocument:

@@ -77,6 +77,9 @@ class YearlyExposureFactor(CamelModel):
     custom_factor: float | None = Field(default=None, gt=0, le=100, allow_inf_nan=False)
     currency: str = "USD"
     source_filename: str = ""
+    source_document: str = ""
+    source_page: str = ""
+    source_snippet: str = ""
     confidence: float = Field(default=0.80, ge=0, le=1)
 
 
@@ -239,6 +242,9 @@ class ExtractedClaimRow(CamelModel):
     status: str | None = None
     source_draft_id: str | None = None
     source_filename: str = ""
+    source_document: str = ""
+    source_page: str = ""
+    source_snippet: str = ""
     confidence: float = Field(default=0.75, ge=0, le=1)
     pcs_match: PcsEventMatch | None = None
 
@@ -252,6 +258,10 @@ class DocumentClaimExtractStatus(CamelModel):
     exposure_rows_count: int = 0
     error: str | None = None
     warnings: list[str] = []
+    pages_read: int = 0
+    vision_pages_read: int = 0
+    page_count: int = 0
+    read_summary: str = ""
 
 
 class IntakeClaimsPullRequest(CamelModel):

@@ -719,10 +719,16 @@ _THIN_TEXT_ALNUM = 20
 _IMAGE_BATCH = 1
 _VISION_WORKERS = 4
 # A longer screenshot file is reported as partial instead of being cut off quietly.
-_MAX_PICTURE_PAGES = 48
+# Picture and mixed pages past the first 10 are still read, one bitmap at a time.
+_MAX_PICTURE_PAGES = 80
 # A downscaled JPEG over this size is named unread. Smaller originals are still shrunk.
 _SEND_IMAGE_BYTES = 1_500_000
-_DOWNSCALE_MAX_SIDE = 1280
+# Dense PCS tables stay legible. One bitmap is decoded, shrunk, and released.
+_DOWNSCALE_MAX_SIDE = 1700
+_JPEG_QUALITY = 85
+# A header or footer is not a loss table. An embedded picture this large is vision-read.
+_SUBSTANTIAL_IMAGE_SIDE = 400
+_SUBSTANTIAL_IMAGE_BYTES = 20_000
 # One decoded bitmap stays under this. 16 megapixels of RGB is about 48 MB.
 _DECODE_MAX_PIXELS = 16_000_000
 _PROVIDER_TEXT_CHARS = 8_000
@@ -740,9 +746,14 @@ _STRUCTURED_SYSTEM = (
     "Use only wording that is visible in the text or the attached pictures. "
     "Return JSON with keys answer, cedentName, programmeName, broker, inceptionDate, currency, "
     "regionPerils, layers, and lossHistory. "
-    "answer is a transcription of the visible wording. "
+    "answer is a verbatim Markdown transcription of every visible line and every table. "
+    "Transcribe every row. Never summarize a table and never drop a row to shorten the answer. "
+    "Historical loss, claims, and PCS event lists must be Markdown tables with their columns, "
+    "including PCS, event history, ultimate loss, net loss, ultimate net incurred, trended loss, "
+    "as-if loss, as if loss, event name, event date, year, state, peril, paid, incurred, and reserve. "
+    "Also transcribe exposure, premium, and policy-count tables in full. "
     "layers is a list of objects with layerCode, limit, attachment, and depositPremium, in millions. "
-    "lossHistory is a list of objects with year, eventName, and groundUpLossM. "
+    "lossHistory is a list of objects with year, eventName, and groundUpLossM, one object per event row. "
     "Leave a key empty when that value is not visible. Do not invent a figure, a date, or a name."
 )
 _EDITABLE_FIELDS = (
@@ -767,6 +778,37 @@ def _text_is_thin(text: str) -> bool:
         return True
     alnum = sum(1 for ch in stripped if ch.isalnum())
     return alnum < _THIN_TEXT_ALNUM
+
+
+def _page_has_substantial_image(page: Any) -> bool:
+    """True when the page embeds a picture large enough to be a table, not a logo."""
+    try:
+        images = list(page.images)
+    except Exception:
+        return False
+    try:
+        for image_file in images:
+            width = int(getattr(image_file, "width", 0) or 0)
+            height = int(getattr(image_file, "height", 0) or 0)
+            data = getattr(image_file, "data", None)
+            size = len(data) if isinstance(data, (bytes, bytearray)) else 0
+            del data
+            if (
+                width >= _SUBSTANTIAL_IMAGE_SIDE
+                or height >= _SUBSTANTIAL_IMAGE_SIDE
+                or size >= _SUBSTANTIAL_IMAGE_BYTES
+            ):
+                return True
+    finally:
+        del images
+    return False
+
+
+def _page_needs_vision(page: Any, text: str) -> bool:
+    """Picture pages and mixed slides (a text header plus a raster table) are vision-read."""
+    if _text_is_thin(text):
+        return True
+    return _page_has_substantial_image(page)
 
 
 def _image_kind(blob: bytes) -> str | None:
@@ -920,9 +962,9 @@ def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
         image.thumbnail((_DOWNSCALE_MAX_SIDE, _DOWNSCALE_MAX_SIDE))
         converted = image if image.mode == "RGB" else image.convert("RGB")
         data = b""
-        # 82 stays readable on a loss-run page. Lower qualities are only for a JPEG
-        # that is still over the send cap after the 1280px shrink.
-        for quality in (82, 70, 50, 35, 20):
+        # 85 keeps small table digits readable. Lower qualities are only for a JPEG
+        # that is still over the send cap after the shrink.
+        for quality in (_JPEG_QUALITY, 75, 60, 45, 30):
             out = io.BytesIO()
             converted.save(out, format="JPEG", quality=quality)
             data = out.getvalue()
@@ -956,7 +998,7 @@ _PICTURE_REASON = {
 def _prepare_image(blob: bytes) -> tuple[str, bytes] | str:
     """Return a JPEG the provider can take, or a reason token when it cannot.
 
-    Every picture is downscaled to a longest side of 1280px, including one that is
+    Every picture is downscaled to a longest side of 1700px, including one that is
     already under the send cap. The decoded bitmap is released before return.
     """
     if len(blob) < 800:
@@ -1459,6 +1501,11 @@ def fill_placeholders(
             saw_failure = True
             _remember_failed_pages(failed_by_reason, pages, reason)
             continue
+        if pages and isinstance(reading, dict):
+            answer = str(reading.get("answer") or "").strip()
+            if answer and not answer.startswith("[Page "):
+                reading = dict(reading)
+                reading["answer"] = f"[Page {pages[0]}]\n{answer}"
         if _apply_provider_fields(extracted, reading, source_text, from_pictures=True):
             applied = True
     if applied:
@@ -1483,7 +1530,7 @@ def _pdf_parts(
 ) -> tuple[str, list[tuple[int, str, bytes]], list[str]]:
     """Text layer, downscaled pictures, and pages that could not be prepared.
 
-    One picture is decoded at a time and shrunk to a 1280px JPEG. The bitmap is
+    One picture is decoded at a time and shrunk to a 1700px JPEG. The bitmap is
     released before the next page is opened. Does not call the provider.
     ``only_pages`` skips every other page so a retry does not decode them.
     """
@@ -1505,21 +1552,23 @@ def _pdf_parts(
         page = reader.pages[index]
         try:
             txt = page.extract_text() or ""
-            if _text_is_thin(txt):
+            needs_vision = _page_needs_vision(page, txt)
+            # A title or footer stays with the page. The raster table is still sent.
+            if txt.strip() and not _text_is_thin(txt):
+                piece = f"[Page {page_number}]\n{txt.strip()}"
+                if total_chars < MAX_TEXT_CHARS:
+                    room = MAX_TEXT_CHARS - total_chars
+                    if len(piece) > room:
+                        truncated_text = True
+                    chunks.append(piece[:room])
+                    total_chars += min(len(piece), room)
+                else:
+                    truncated_text = True
+            if needs_vision:
                 page_pictures, reasons = _pictures_from_page(page, page_number)
                 pictures.extend(page_pictures)
                 for reason, pages in reasons.items():
                     gaps.setdefault(reason, []).extend(pages)
-                continue
-            piece = txt
-            if total_chars < MAX_TEXT_CHARS:
-                room = MAX_TEXT_CHARS - total_chars
-                if len(piece) > room:
-                    truncated_text = True
-                chunks.append(piece[:room])
-                total_chars += min(len(piece), room)
-            elif piece.strip():
-                truncated_text = True
             # Later picture pages are still collected. Text past the cap is not.
         finally:
             del page
@@ -1547,34 +1596,62 @@ def pdf_text_from_bytes(raw_bytes: bytes, *, only_pages: set[int] | None = None)
     ``only_pages`` reads just those pages, for a retry that already kept the rest.
     """
     text, pictures, notes = _pdf_parts(raw_bytes, only_pages=only_pages)
-    if not pictures:
-        parts = [part for part in (text, *notes) if part]
-        return "\n".join(parts)[:MAX_TEXT_CHARS]
     answers: list[str] = []
+    vision_pages: list[int] = []
     failed_by_reason: dict[str, list[int]] = {}
     no_key = False
     any_ok = False
-    for status, reading, reason, pages in _vision_reads(text, pictures):
-        if status == "no-key":
-            no_key = True
-            break
-        if status != "ok" or not isinstance(reading, dict):
-            _remember_failed_pages(failed_by_reason, pages, reason)
-            continue
-        any_ok = True
-        answer = str(reading.get("answer") or "").strip()
-        if answer:
+    if pictures:
+        for status, reading, reason, pages in _vision_reads(text, pictures):
+            if status == "no-key":
+                no_key = True
+                break
+            if status != "ok" or not isinstance(reading, dict):
+                _remember_failed_pages(failed_by_reason, pages, reason)
+                continue
+            any_ok = True
+            answer = str(reading.get("answer") or "").strip()
+            if not answer:
+                continue
+            if pages:
+                vision_pages.append(pages[0])
+                if not answer.startswith("[Page "):
+                    answer = f"[Page {pages[0]}]\n{answer}"
             answers.append(answer)
-    if no_key:
+    if pictures and no_key and not text.strip():
         line = PICTURES_UNREAD_NO_KEY
-    elif not any_ok:
+    elif pictures and not any_ok and not text.strip():
         line = PICTURES_UNREAD
+    elif pictures and no_key:
+        notes.append(PICTURES_UNREAD_NO_KEY)
+        line = "\n".join(answers)
+    elif pictures and not any_ok:
+        notes.append(PICTURES_UNREAD)
+        line = "\n".join(answers)
     else:
         line = "\n".join(answers)
     for because, pages in failed_by_reason.items():
         notes.append(_page_warning(pages, because))
-    parts = [part for part in (text, line, *notes) if part]
-    return "\n".join(parts)[:MAX_TEXT_CHARS]
+    vision_line = "Vision pages read: " + (
+        ", ".join(str(number) for number in vision_pages) if vision_pages else "none"
+    ) + "."
+    page_count = _pdf_page_count(raw_bytes)
+    count_line = f"Pages in file: {page_count}." if page_count else ""
+    # Keep the vision footer even when the transcription is cut, so a later pull
+    # can see which picture pages were already read.
+    footer = "\n".join(part for part in (vision_line, count_line) if part)
+    body = "\n".join(part for part in (text, line, *notes) if part)
+    room = max(0, MAX_TEXT_CHARS - len(footer) - 1)
+    return f"{body[:room]}\n{footer}".strip()
+
+
+def _pdf_page_count(raw_bytes: bytes) -> int:
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(io.BytesIO(raw_bytes)).pages)
+    except Exception:
+        return 0
 
 
 def pdf_text_layer_from_bytes(raw_bytes: bytes) -> str:
@@ -1593,8 +1670,9 @@ def pdf_text_layer_from_bytes(raw_bytes: bytes) -> str:
             piece = page.extract_text() or ""
         finally:
             del page
-        if not piece:
+        if not piece.strip():
             continue
+        piece = f"[Page {index + 1}]\n{piece.strip()}"
         if total_chars >= MAX_TEXT_CHARS:
             unread_note = (
                 f"Pages {index + 1}-{total_pages} were not read. "
@@ -1971,6 +2049,7 @@ _CLAIM_AMOUNT_HEADERS = {
     "gross_loss", "gross_incurred", "ultimate", "ultimate_loss", "claim_amount",
     "net_loss", "total_loss", "loss_m", "indemnity", "reserve", "case_reserve",
     "loss_usd", "incurred_usd", "gross_amount", "loss_value", "damage", "losses",
+    "ultimate_net_incurred", "trended_loss", "as_if_loss", "net_incurred",
 }
 _CLAIM_PERIL_HEADERS = {
     "peril", "cause", "cause_of_loss", "col", "hazard", "cat_peril", "event_type",
@@ -2180,7 +2259,11 @@ def _match_header_role(raw_header: str) -> str | None:
             "claim_amount",
             "loss_amount",
             "ultimate_loss",
+            "ultimate_net",
             "total_loss",
+            "net_loss",
+            "trended_loss",
+            "as_if_loss",
             "loss_m",
             "loss_k",
         )
@@ -2838,6 +2921,10 @@ def _merge_yearly_exposures(rows: list[YearlyExposureFactor]) -> list[YearlyExpo
                     "premium_m": existing.premium_m if existing.premium_m is not None else r.premium_m,
                     "tiv_m": existing.tiv_m if existing.tiv_m is not None else r.tiv_m,
                     "custom_factor": existing.custom_factor if existing.custom_factor is not None else r.custom_factor,
+                    "source_document": existing.source_document or r.source_document,
+                    "source_page": existing.source_page or r.source_page,
+                    "source_snippet": existing.source_snippet or r.source_snippet,
+                    "source_filename": existing.source_filename or r.source_filename,
                     "confidence": max(existing.confidence, r.confidence),
                 }
             )
@@ -3324,6 +3411,163 @@ def _claim_items_from_embedded_json(text: str, *, depth: int) -> list[Any]:
     return []
 
 
+def _source_page_value(raw: Any) -> str:
+    """A page number or a sheet label from a model field."""
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    if isinstance(raw, float) and raw == int(raw):
+        raw = int(raw)
+    if isinstance(raw, int):
+        return str(raw) if raw > 0 else ""
+    text = str(raw).strip()
+    if text.lower().startswith("page "):
+        text = text[5:].strip()
+    return text[:80]
+
+
+_PAGE_MARKER_LINE_RE = re.compile(r"^\[Page (\d+)\]\s*$")
+_SHEET_MARKER_LINE_RE = re.compile(r"^\[Sheet: (.+)\]\s*$")
+_VISION_PAGES_READ_RE = re.compile(r"Vision pages read:\s*([^\n]+)", re.I)
+_LOSS_TABLE_SIGNAL_RE = re.compile(
+    r"\b(?:pcs|event history|ultimate loss|net loss|trended loss|as-?if loss|hurricane|typhoon|"
+    r"earthquake|wildfire|tornado|hailstorm)\b",
+    re.I,
+)
+_EXPOSURE_ONLY_SIGNAL_RE = re.compile(
+    r"\b(?:premium|policy count|policies in force|dpw|written premium|direct premium)\b",
+    re.I,
+)
+
+
+def _locate_marked_line(text: str, needles: list[str]) -> tuple[str, str]:
+    """Page or sheet label and the verbatim line that contains one of the needles."""
+    wanted = [needle.strip().lower() for needle in needles if needle and len(needle.strip()) >= 4]
+    page = ""
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        page_match = _PAGE_MARKER_LINE_RE.match(stripped)
+        if page_match:
+            page = page_match.group(1)
+            continue
+        sheet_match = _SHEET_MARKER_LINE_RE.match(stripped)
+        if sheet_match:
+            page = sheet_match.group(1).strip()
+            continue
+        if not wanted:
+            continue
+        lowered = stripped.lower()
+        if any(needle in lowered for needle in wanted):
+            return page, stripped[:240]
+    return "", ""
+
+
+def stamp_source_provenance(
+    claims: list[ExtractedClaimRow],
+    exposures: list[YearlyExposureFactor],
+    text: str,
+    filename: str,
+) -> None:
+    """Fill document, page, and snippet on every claim and exposure row."""
+    for claim in claims:
+        if not claim.source_document:
+            claim.source_document = filename
+        if claim.source_filename and not claim.source_document:
+            claim.source_document = claim.source_filename
+        if claim.source_page and claim.source_snippet:
+            continue
+        page, snippet = _locate_marked_line(
+            text,
+            [claim.description or "", claim.claim_no or "", claim.peril_cause or ""],
+        )
+        if not claim.source_page:
+            claim.source_page = page
+        if not claim.source_snippet:
+            claim.source_snippet = snippet or (claim.description or "")[:240]
+    for exposure in exposures:
+        if not exposure.source_document:
+            exposure.source_document = exposure.source_filename or filename
+        if exposure.source_page and exposure.source_snippet:
+            continue
+        needles = [str(exposure.year)]
+        if exposure.premium_m:
+            needles.append(str(int(exposure.premium_m)) if exposure.premium_m >= 100 else "")
+        page, snippet = _locate_marked_line(text, needles)
+        if not page:
+            page, snippet = _locate_exposure_line(text, exposure.year)
+        if not exposure.source_page:
+            exposure.source_page = page
+        if not exposure.source_snippet:
+            exposure.source_snippet = snippet
+
+
+def _locate_exposure_line(text: str, year: int) -> tuple[str, str]:
+    page = ""
+    year_text = str(year)
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        page_match = _PAGE_MARKER_LINE_RE.match(stripped)
+        if page_match:
+            page = page_match.group(1)
+            continue
+        sheet_match = _SHEET_MARKER_LINE_RE.match(stripped)
+        if sheet_match:
+            page = sheet_match.group(1).strip()
+            continue
+        lowered = stripped.lower()
+        if year_text in stripped and (
+            "premium" in lowered or "polic" in lowered or "tiv" in lowered or "$" in stripped
+        ):
+            return page, stripped[:240]
+    return "", ""
+
+
+def stored_reading_misses_picture_losses(text: str) -> bool:
+    """A saved excerpt has premium or policy counts and was never vision-read for loss tables.
+
+    A finished loss transcription, including one that names PCS or a hurricane, is left as it is.
+    ``Vision pages read:`` means a later pull already opened the picture pages.
+    """
+    body = (text or "").strip()
+    if not body or _reading_unusable(body):
+        return False
+    if _VISION_PAGES_READ_RE.search(body):
+        return False
+    if _LOSS_TABLE_SIGNAL_RE.search(body):
+        return False
+    return _EXPOSURE_ONLY_SIGNAL_RE.search(body) is not None
+
+
+def page_read_summary(text: str) -> tuple[int, int, int, str]:
+    """Pages marked, vision pages, file page count, and a sentence for the file badge."""
+    marked = sorted({int(number) for number in re.findall(r"\[Page (\d+)\]", text or "")})
+    vision: list[int] = []
+    match = _VISION_PAGES_READ_RE.search(text or "")
+    if match and match.group(1).strip().lower() != "none":
+        vision = [int(number) for number in re.findall(r"\d+", match.group(1))]
+    file_count = 0
+    count_match = re.search(r"Pages in file:\s*(\d+)", text or "", re.I)
+    if count_match:
+        file_count = int(count_match.group(1))
+    elif marked:
+        file_count = max(marked)
+    errors = [
+        line.strip()
+        for line in (text or "").splitlines()
+        if re.search(r"\b(?:was|were) not read\b", line, re.I)
+    ]
+    bits: list[str] = []
+    if marked:
+        bits.append(f"Read {len(marked)} page{'s' if len(marked) != 1 else ''}")
+    if vision:
+        bits.append(f"{len(vision)} by vision")
+    elif "Vision pages read:" in (text or ""):
+        bits.append("0 by vision")
+    summary = ", ".join(bits)
+    if errors:
+        summary = (summary + ". " if summary else "") + " ".join(dict.fromkeys(errors))
+    return len(marked), len(vision), file_count, summary
+
+
 def _claim_from_ai_item(
     item: Any,
     *,
@@ -3381,6 +3625,9 @@ def _claim_from_ai_item(
     ).strip()
     if pcs.isdigit():
         pcs = f"PCS {pcs}"
+    source_page = _source_page_value(item.get("sourcePage") if "sourcePage" in item else item.get("source_page"))
+    source_snippet = str(item.get("sourceSnippet") or item.get("source_snippet") or "").strip()[:240]
+    source_document = str(item.get("sourceDocument") or item.get("source_document") or filename).strip()[:260]
     return ExtractedClaimRow(
         occurrence_date=occurrence[:32] or None,
         year=year,
@@ -3391,6 +3638,9 @@ def _claim_from_ai_item(
         description=description[:250],
         claim_no=pcs[:40] or None,
         source_filename=filename,
+        source_document=source_document or filename,
+        source_page=source_page,
+        source_snippet=source_snippet,
         confidence=0.84,
     )
 
@@ -3422,6 +3672,25 @@ def _merge_claim_rows(rows: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
     return kept
 
 
+def _chunks_with_page_markers(text: str) -> list[str]:
+    """Keep the [Page N] or [Sheet: Name] marker on every chunk, including a later page."""
+    chunks = _claims_text_chunks(text)
+    labelled: list[str] = []
+    for chunk in chunks:
+        if re.search(r"\[Page \d+\]|\[Sheet:", chunk):
+            labelled.append(chunk)
+            continue
+        anchor = chunk[:80]
+        index = text.find(anchor) if anchor else -1
+        head = text[:index] if index > 0 else ""
+        markers = list(re.finditer(r"\[(?:Page \d+|Sheet: [^\]]+)\]", head))
+        if markers:
+            labelled.append(f"{markers[-1].group(0)}\n{chunk}")
+        else:
+            labelled.append(chunk)
+    return labelled
+
+
 def _claims_text_chunks(text: str) -> list[str]:
     """Split a long submission so a later PCS page is not cut off at 12,000 characters."""
     body = (text or "").strip()
@@ -3451,17 +3720,21 @@ def _claims_text_chunks(text: str) -> list[str]:
 _CLAIMS_AI_SYSTEM_PROMPT = (
     "Extract historical insurance claims and yearly exposure from this reinsurance submission text. "
     "Return one JSON object with keys claims and exposureHistory. "
-    "claims is every catastrophe and PCS event row in this part of the document, including an "
-    "Enterprise Historical PCS Event List or any table with Year, PCS number, Date, State, "
-    "Description or Event, Peril, and Ultimate Net Incurred, Paid, Incurred, or Ground-Up Loss. "
+    "claims is every individual historical loss row in this part, including an Enterprise Historical PCS Event List, "
+    "PCS event lists, event history, ultimate loss, net loss, ultimate net incurred, trended loss, as-if loss, "
+    "and as if loss tables. A row may be labelled with PCS, event name, event date, year, state, "
+    "peril, paid, incurred, reserve, or ground-up loss. "
     "Each claim has year, occurrenceDate, pcsNumber, state, eventName, description, peril, "
-    "and amountM (ultimate net incurred, incurred, paid, or ground-up loss, in millions). "
+    "amountM (ultimate, net, trended, as-if, incurred, paid, or ground-up loss, in millions), "
+    "sourcePage, and sourceSnippet. "
+    "sourcePage is the integer from the nearest [Page N] marker, or the name from the nearest "
+    "[Sheet: Name] marker. sourceSnippet is the verbatim row. "
     "Include every event row. Do not stop after a sample. Do not drop rows to shorten the JSON. "
-    "Do not put premium, direct premium written, DPW, written premium, earned premium, revenue, "
+    "Do not put premium, Direct Premium Written, DPW, written premium, earned premium, revenue, "
     "policyholder surplus, policy count, or exposure totals into claims. "
-    "exposureHistory is yearly portfolio metrics only: year, policyCount, premiumM, and tivM "
-    "(premium and TIV in millions). Map Direct Premium Written, written premium, and GWP to "
-    "exposureHistory premiumM, not to claims. "
+    "exposureHistory is yearly portfolio metrics only: year, policyCount, premiumM, tivM, "
+    "sourcePage, and sourceSnippet (premium and TIV in millions). Map Direct Premium Written, "
+    "written premium, and GWP to exposureHistory premiumM, not to claims. "
     "Use only figures visible in the text. Use empty lists when that section is absent from this part."
 )
 
@@ -3492,6 +3765,11 @@ def _exposure_rows_from_ai_items(
                 tiv_m=round(tm, 4) if tm is not None else None,
                 currency=default_currency,
                 source_filename=filename,
+                source_document=str(item.get("sourceDocument") or item.get("source_document") or filename)[:260],
+                source_page=_source_page_value(
+                    item.get("sourcePage") if "sourcePage" in item else item.get("source_page")
+                ),
+                source_snippet=str(item.get("sourceSnippet") or item.get("source_snippet") or "")[:240],
                 confidence=0.86,
             )
         )
@@ -3514,7 +3792,7 @@ def _extract_claims_and_exposure_with_ai(
     provider, _model, key, _url = resolve_active_provider()
     if provider == "DATA_SYNTHESIS" or not str(key or "").strip():
         return [], [], ""
-    chunks = _claims_text_chunks(text)
+    chunks = _chunks_with_page_markers(text)
     if not chunks:
         return [], [], ""
     claims: list[ExtractedClaimRow] = []
@@ -3591,6 +3869,22 @@ def image_text_from_bytes(raw_bytes: bytes) -> str:
     return str(reading.get("answer") or "").strip()
 
 
+def _pdf_has_vision_page(raw_bytes: bytes) -> bool:
+    """True when a page is a picture or a text header sitting on a raster table."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    limit = min(len(reader.pages), _MAX_PICTURE_PAGES)
+    for index in range(limit):
+        page = reader.pages[index]
+        try:
+            if _page_needs_vision(page, page.extract_text() or ""):
+                return True
+        finally:
+            del page
+    return False
+
+
 def upload_needs_picture_read(raw_bytes: bytes, filename: str) -> bool:
     """True when an upload has no text layer and has to be read from pictures.
 
@@ -3609,9 +3903,16 @@ def upload_needs_picture_read(raw_bytes: bytes, filename: str) -> bool:
 
 
 def _reading_unusable(text: str) -> bool:
+    """True when the saved text is only an unread-picture sentence.
+
+    A real transcription that also names a failed page is still usable. The failed
+    page stays in the warnings so it can be retried.
+    """
     body = (text or "").strip()
     if not body:
         return True
+    if "[Page " in body or "[Sheet:" in body:
+        return False
     if picture_excerpt_is_unread(body):
         return True
     return body.startswith("The file is stored") or body.startswith("The picture was not read")
@@ -3705,6 +4006,7 @@ def extract_claims_and_exposure_from_text(
             warnings.append(provider_error)
     else:
         claims = _merge_claim_rows(claims)
+    stamp_source_provenance(claims, exposures, body, filename)
     if not claims and not exposures:
         warnings.append(f"No recognizable claim rows were found in '{filename}'.")
     return claims, exposures, None, warnings
@@ -3756,11 +4058,16 @@ def extract_claims_and_exposure_from_bytes(
 
         all_claims: list[ExtractedClaimRow] = []
         all_exposures: list[YearlyExposureFactor] = []
-        text_preview: list[str] = []
+        marked_lines: list[str] = []
+        marked_chars = 0
         try:
             for sheet_name in wb.sheetnames[:MAX_EXCEL_SHEETS]:
                 ws = wb[sheet_name]
                 sheet_rows: list[list[Any]] = []
+                marker = f"[Sheet: {sheet_name}]"
+                if marked_chars < MAX_TEXT_CHARS:
+                    marked_lines.append(marker)
+                    marked_chars += len(marker) + 1
                 for row in ws.iter_rows(
                     max_row=MAX_EXCEL_ROWS_PER_SHEET,
                     max_col=MAX_EXCEL_COLS,
@@ -3769,10 +4076,12 @@ def extract_claims_and_exposure_from_bytes(
                     if row is not None:
                         vals = list(row)
                         sheet_rows.append(vals)
-                        if len(text_preview) < 120:
+                        if marked_chars < MAX_TEXT_CHARS:
                             non_empty = [str(v).strip() for v in vals if v is not None and str(v).strip() != ""]
                             if non_empty:
-                                text_preview.append(" | ".join(non_empty[:10]))
+                                line = " | ".join(non_empty[:12])
+                                marked_lines.append(line)
+                                marked_chars += len(line) + 1
                 all_claims.extend(
                     _extract_claims_from_tabular_rows(
                         sheet_rows,
@@ -3793,10 +4102,11 @@ def extract_claims_and_exposure_from_bytes(
             wb.close()
 
         merged_exposures = _merge_yearly_exposures(all_exposures)
-        if use_ai and text_preview:
+        marked_text = "\n".join(marked_lines)
+        if use_ai and marked_text.strip():
             tell("Extracting claims & exposure with AI...")
             ai_claims, ai_exposures, provider_error = _extract_claims_and_exposure_with_ai(
-                "\n".join(text_preview),
+                marked_text,
                 filename=filename,
                 default_currency=default_currency,
             )
@@ -3806,21 +4116,22 @@ def extract_claims_and_exposure_from_bytes(
                 return [], [], provider_error, warnings
             if provider_error:
                 warnings.append(provider_error)
+        stamp_source_provenance(all_claims, merged_exposures, marked_text, filename)
         if not all_claims and not merged_exposures:
             warnings.append(f"No recognizable claim rows were found in Excel file '{filename}'.")
         return all_claims, merged_exposures, None, warnings
 
     if ext == ".pdf":
+        # Text pages stay local. Picture pages and mixed slides (a text header plus a
+        # raster loss table) are vision-read here, including pages after the first 10.
+        tell(f"Reading {filename}...")
         try:
-            full_text = pdf_text_layer_from_bytes(raw_bytes)
+            if _pdf_has_vision_page(raw_bytes):
+                full_text = pdf_text_from_bytes(raw_bytes)
+            else:
+                full_text = pdf_text_layer_from_bytes(raw_bytes)
         except Exception as exc:
             return [], [], f"Could not parse PDF '{filename}': {exc}", []
-        if not full_text.strip() or _text_is_thin(full_text):
-            tell(f"Reading {filename}...")
-            try:
-                full_text = pdf_text_from_bytes(raw_bytes)
-            except Exception as exc:
-                return [], [], f"Could not parse PDF '{filename}': {exc}", []
         if _reading_unusable(full_text):
             return [], [], (full_text or "").strip() or f"Could not read PDF '{filename}'.", []
         tell("Extracting claims & exposure with AI...")
@@ -3854,9 +4165,11 @@ def extract_claims_and_exposure_from_bytes(
             warnings.extend(ai_warnings)
             if err and not claims and not exposures:
                 return [], [], err, warnings
-        if not claims and not exposures:
+        merged = _merge_yearly_exposures(exposures)
+        stamp_source_provenance(claims, merged, text, filename)
+        if not claims and not merged:
             warnings.append(f"No recognizable claim rows were found in CSV '{filename}'.")
-        return claims, _merge_yearly_exposures(exposures), None, warnings
+        return claims, merged, None, warnings
 
     if ext in (".txt", ".tsv", ".log", ".md"):
         text = raw_bytes[:MAX_TEXT_CHARS].decode("utf-8-sig", errors="replace")

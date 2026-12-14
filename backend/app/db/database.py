@@ -175,12 +175,54 @@ def init_engine(db_url: str | None = None):
         with _engine.begin() as conn:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_group_id ON submission_drafts (group_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_source_hash ON submission_drafts (source_hash)"))
+    ensure_claim_source_columns(_engine)
+    ensure_exposure_source_columns(_engine)
     if "uw_memos" in insp.get_table_names():
         memo_cols = {c["name"] for c in insp.get_columns("uw_memos")}
         if "note_meta_json" not in memo_cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE uw_memos ADD COLUMN note_meta_json TEXT DEFAULT '{}'"))
     return _engine
+
+
+def ensure_claim_source_columns(engine) -> None:
+    """Add provenance columns to an existing claims table. Safe to run twice."""
+    insp = inspect(engine)
+    if "claims" not in insp.get_table_names():
+        return
+    claim_cols = {c["name"] for c in insp.get_columns("claims")}
+    claim_alters: list[str] = []
+    if "source_document" not in claim_cols:
+        claim_alters.append("ALTER TABLE claims ADD COLUMN source_document VARCHAR(260) DEFAULT ''")
+    if "source_page" not in claim_cols:
+        claim_alters.append("ALTER TABLE claims ADD COLUMN source_page VARCHAR(80) DEFAULT ''")
+    if "source_snippet" not in claim_cols:
+        claim_alters.append("ALTER TABLE claims ADD COLUMN source_snippet TEXT DEFAULT ''")
+    if not claim_alters:
+        return
+    with engine.begin() as conn:
+        for stmt in claim_alters:
+            conn.execute(text(stmt))
+
+
+def ensure_exposure_source_columns(engine) -> None:
+    """Add provenance columns to an existing yearly exposure table. Safe to run twice."""
+    insp = inspect(engine)
+    if "yearly_exposure_factors" not in insp.get_table_names():
+        return
+    columns = {c["name"] for c in insp.get_columns("yearly_exposure_factors")}
+    alters: list[str] = []
+    if "source_document" not in columns:
+        alters.append("ALTER TABLE yearly_exposure_factors ADD COLUMN source_document VARCHAR(260) DEFAULT ''")
+    if "source_page" not in columns:
+        alters.append("ALTER TABLE yearly_exposure_factors ADD COLUMN source_page VARCHAR(80) DEFAULT ''")
+    if "source_snippet" not in columns:
+        alters.append("ALTER TABLE yearly_exposure_factors ADD COLUMN source_snippet TEXT DEFAULT ''")
+    if not alters:
+        return
+    with engine.begin() as conn:
+        for stmt in alters:
+            conn.execute(text(stmt))
 
 
 def get_session() -> Session:

@@ -156,7 +156,7 @@ def _assert_page_image_was_sent(call: dict, jpeg: bytes) -> None:
     from PIL import Image
 
     opened = Image.open(io.BytesIO(decoded))
-    assert max(opened.size) <= 1280
+    assert max(opened.size) <= 1700
     opened.close()
     assert isinstance(call["timeout"], httpx.Timeout)
     assert call["timeout"].read is None
@@ -180,7 +180,7 @@ def test_screenshot_excerpt_is_the_mocked_vision_reading(monkeypatch):
 
     assert len(calls) == 1
     _assert_page_image_was_sent(calls[0], jpeg)
-    assert parsed.extracted.raw_excerpt == _READING
+    assert parsed.extracted.raw_excerpt == f"[Page 1]\n{_READING}"
     assert parsed.extracted.cedent_name == "Northwind Assurance"
     assert _DRAWN not in parsed.extracted.raw_excerpt
     assert "25" not in parsed.extracted.raw_excerpt
@@ -883,17 +883,18 @@ def test_standalone_png_is_read_by_the_saved_provider(monkeypatch):
 
     opened = Image.open(io.BytesIO(sent))
     assert opened.size == (900, 400)
-    assert max(opened.size) <= 1280
+    assert max(opened.size) <= 1700
     opened.close()
-    assert parsed.extracted.raw_excerpt == _READING
+    assert _READING in parsed.extracted.raw_excerpt
+    assert parsed.extracted.raw_excerpt.startswith("[Page 1]\n")
     assert parsed.extracted.cedent_name == "Northwind Assurance"
 
 
-def test_png_under_the_send_cap_is_still_shrunk_to_1280(monkeypatch):
-    """A wide screenshot under 1.5 MB is still a 1280px JPEG, not the original PNG."""
+def test_png_under_the_send_cap_is_still_shrunk_to_1700(monkeypatch):
+    """A wide screenshot under 1.5 MB is still a 1700px JPEG, not the original PNG."""
     raw = _png_bytes(2000, 1400)
     assert len(raw) < 1_500_000
-    assert max(2000, 1400) > 1280
+    assert max(2000, 1400) > 1700
     calls = _mock_provider(monkeypatch, raw)
     save_ai_settings(
         AiSettingsUpdateRequest(provider="GROK", model="grok-4", api_key="xai-test-key", section_instructions={})
@@ -912,8 +913,8 @@ def test_png_under_the_send_cap_is_still_shrunk_to_1280(monkeypatch):
     from PIL import Image
 
     opened = Image.open(io.BytesIO(sent))
-    assert opened.size == (1280, 896)
-    assert max(opened.size) <= 1280
+    assert opened.size == (1700, 1190)
+    assert max(opened.size) <= 1700
     opened.close()
 
 

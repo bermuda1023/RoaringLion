@@ -91,6 +91,54 @@ def test_exposure_replace_merge_and_reload():
     assert replaced.json()["rows"][0]["premiumM"] is None
 
 
+def test_exposure_year_keeps_document_page_and_snippet():
+    snippet = "Direct Premium Written 2023 $17.2B policy count 1,200"
+    saved = client.put(
+        "/api/burn-cost/exposure",
+        json={
+            "programmeId": PROGRAMME,
+            "mode": "replace",
+            "exposureTrendBasis": "PREMIUM",
+            "trendReferenceYear": 2023,
+            "rows": [
+                {
+                    "year": 2023,
+                    "premiumM": 17200,
+                    "policyCount": 1200,
+                    "currency": "USD",
+                    "sourceFilename": "Company Update.pdf",
+                    "sourceDocument": "Company Update.pdf",
+                    "sourcePage": "2",
+                    "sourceSnippet": snippet,
+                }
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    row = saved.json()["rows"][0]
+    assert row["sourceDocument"] == "Company Update.pdf"
+    assert row["sourcePage"] == "2"
+    assert row["sourceSnippet"] == snippet
+
+    merged = client.put(
+        "/api/burn-cost/exposure",
+        json={
+            "programmeId": PROGRAMME,
+            "mode": "merge",
+            "rows": [{"year": 2023, "premiumM": 18000}],
+        },
+    )
+    assert merged.status_code == 200, merged.text
+    kept = merged.json()["rows"][0]
+    assert kept["premiumM"] == 18000
+    assert kept["sourceDocument"] == "Company Update.pdf"
+    assert kept["sourcePage"] == "2"
+    assert kept["sourceSnippet"] == snippet
+
+    reloaded = client.get("/api/burn-cost/exposure", params={"programmeId": PROGRAMME})
+    assert reloaded.json()["rows"][0]["sourceSnippet"] == snippet
+
+
 def test_as_if_events_edit_and_delete_persist():
     created = client.post(
         "/api/burn-cost/evaluate",

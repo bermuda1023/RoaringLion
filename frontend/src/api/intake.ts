@@ -198,6 +198,9 @@ export interface YearlyExposureFactor {
   customFactor?: number | null;
   currency?: string;
   sourceFilename?: string;
+  sourceDocument?: string;
+  sourcePage?: string;
+  sourceSnippet?: string;
   confidence?: number;
 }
 
@@ -213,6 +216,9 @@ export interface ExtractedClaimRow {
   status?: string | null;
   sourceDraftId?: string | null;
   sourceFilename: string;
+  sourceDocument?: string;
+  sourcePage?: string;
+  sourceSnippet?: string;
   confidence: number;
   pcsMatch?: PcsEventMatch | null;
 }
@@ -226,6 +232,10 @@ export interface DocumentClaimExtractStatus {
   exposureRowsCount?: number;
   error?: string | null;
   warnings: string[];
+  pagesRead?: number;
+  visionPagesRead?: number;
+  pageCount?: number;
+  readSummary?: string;
 }
 
 export interface IntakeClaimsPullResponse {

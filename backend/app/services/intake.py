@@ -83,6 +83,8 @@ from app.services.intake_parsers import (
     _text_is_thin,
     excerpt_needs_file_reread,
     excerpt_without_page_gaps,
+    page_read_summary,
+    stored_reading_misses_picture_losses,
     extract_claims_and_exposure_from_bytes,
     extract_claims_and_exposure_from_text,
     extraction_needs_reread,
@@ -746,7 +748,13 @@ def _claims_from_history(
 
 def _stamp_claims(draft: _ScanDraft, claims: list[ExtractedClaimRow]) -> list[ExtractedClaimRow]:
     return [
-        row.model_copy(update={"source_draft_id": draft.draft_id, "source_filename": draft.filename})
+        row.model_copy(
+            update={
+                "source_draft_id": draft.draft_id,
+                "source_filename": draft.filename,
+                "source_document": row.source_document or draft.filename,
+            }
+        )
         for row in claims
     ]
 
@@ -758,6 +766,7 @@ def _scan_doc(
     exposures: list[YearlyExposureFactor],
     warnings: list[str] | None = None,
     error: str | None = None,
+    reading: str = "",
 ) -> DocumentClaimExtractStatus:
     if error:
         status = "FAILED"
@@ -765,6 +774,10 @@ def _scan_doc(
         status = "EXTRACTED"
     else:
         status = "NO_CLAIMS_FOUND"
+    pages_read, vision_pages, page_count, summary = page_read_summary(reading)
+    noted = list(warnings or [])
+    if summary and summary not in noted:
+        noted.append(summary)
     return DocumentClaimExtractStatus(
         draft_id=draft.draft_id,
         filename=draft.filename,
@@ -773,7 +786,11 @@ def _scan_doc(
         claims_count=0 if error else len(claims),
         exposure_rows_count=0 if error else len(exposures),
         error=error,
-        warnings=list(warnings or []),
+        warnings=noted,
+        pages_read=pages_read,
+        vision_pages_read=vision_pages,
+        page_count=page_count,
+        read_summary=summary,
     )
 
 
@@ -996,7 +1013,17 @@ def _extract_stored_draft(
         # 2,000 / 12,000 character cap. Empty warnings must not count as unread.
         excerpt_was_capped = len(raw_excerpt) in {2_000, 12_000}
         warnings_need_reread = bool(warning_blob.strip()) and excerpt_needs_file_reread(warning_blob)
-        if ext == ".pdf" and (
+        # Premium and policy counts in a text header are not a loss table. A picture
+        # PDF that was saved from that text is read again, including later pages.
+        # An unread-page note still uses the text-layer retry. Full vision is for a
+        # premium-only excerpt that never opened the picture pages.
+        misses_pictures = (
+            ext == ".pdf"
+            and stored_reading_misses_picture_losses(raw_excerpt)
+            and not excerpt_needs_file_reread(raw_excerpt)
+            and not warnings_need_reread
+        )
+        if ext == ".pdf" and not misses_pictures and (
             not stored_text
             or excerpt_needs_file_reread(raw_excerpt)
             or warnings_need_reread
@@ -1006,7 +1033,24 @@ def _extract_stored_draft(
             if file_text and not _text_is_thin(file_text):
                 text = prefer_full_document_text(raw_excerpt, file_text)
         failed_pages = failed_picture_pages(raw_excerpt, *extracted.warnings)
-        if failed_pages:
+        if misses_pictures:
+            tell(f"Reading pictures in {filename}...")
+            vision_text, vision_err = _read_picture_submission(draft)
+            if vision_text:
+                text = vision_text
+                error = None
+                _persist_stored_reading(
+                    draft.draft_id,
+                    text,
+                    warnings=_warnings_after_full_read(list(extracted.warnings), text),
+                )
+            elif vision_err and not text:
+                error = vision_err
+            elif vision_err:
+                warnings.append(vision_err)
+                if vision_err not in text:
+                    text = f"{text}\n{vision_err}".strip()
+        elif failed_pages:
             tell(f"Reading pages {_pages_phrase(failed_pages)} of {filename}...")
             fresh, read_error = _read_picture_submission(draft, only_pages=set(failed_pages))
             kept = excerpt_without_page_gaps(text or raw_excerpt)
@@ -1029,7 +1073,7 @@ def _extract_stored_draft(
                 text = text or kept
             if not text:
                 message = read_error or f"Could not read '{filename}'."
-                return [], [], _scan_doc(draft, claims=[], exposures=[], error=message), ""
+                return [], [], _scan_doc(draft, claims=[], exposures=[], error=message, reading=text), ""
         elif text and not _text_is_thin(text) and not _reading_unusable(text):
             if text != stored_text:
                 _persist_stored_reading(
@@ -1058,19 +1102,29 @@ def _extract_stored_draft(
         )
         warnings.extend(parsed_warnings)
         if error and not history_claims and not history_exp:
-            return [], [], _scan_doc(draft, claims=[], exposures=[], error=error, warnings=warnings), ""
+            return [], [], _scan_doc(draft, claims=[], exposures=[], error=error, warnings=warnings, reading=text), ""
         if error is None:
             _fill_gaps()
         else:
             _fill_gaps()
             if not claims and not exposures:
-                return [], [], _scan_doc(draft, claims=[], exposures=[], error=error, warnings=warnings), ""
+                return [], [], _scan_doc(draft, claims=[], exposures=[], error=error, warnings=warnings, reading=text), ""
         stamped = _stamp_claims(draft, claims)
         merged = _merge_yearly_exposures(exposures)
+        for row in merged:
+            if not row.source_document:
+                row.source_document = row.source_filename or filename
         return (
             stamped,
             merged,
-            _scan_doc(draft, claims=stamped, exposures=merged, warnings=warnings, error=None if (stamped or merged) else error),
+            _scan_doc(
+                draft,
+                claims=stamped,
+                exposures=merged,
+                warnings=warnings,
+                error=None if (stamped or merged) else error,
+                reading=text,
+            ),
             text,
         )
 

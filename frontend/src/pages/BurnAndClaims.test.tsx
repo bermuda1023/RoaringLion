@@ -1972,4 +1972,149 @@ describe('BurnAndClaims per-deal behaviour', () => {
       expect(saved.at(-1)?.body.note).toBe('Bordereau update');
     });
   });
+
+  it('shows the source page and verbatim snippet for extracted claims, exposure, and the ledger', async () => {
+    const snippet = '2017 1744 09/10/2017 FL Hurricane Irma Hurricane 62000000';
+    const calls: { url: string; method: string; body: any }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-farmers-us-27' }), { status: 200 });
+        }
+        if (url.includes('/api/intake/claims/pull') && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              state: 'DONE',
+              documentsScanned: 2,
+              claims: [
+                {
+                  occurrenceDate: '2017-09-10',
+                  year: 2017,
+                  amountM: 62,
+                  currency: 'USD',
+                  description: 'Hurricane Irma',
+                  sourceFilename: 'Company Update.pdf',
+                  sourceDocument: 'Company Update.pdf',
+                  sourcePage: '6',
+                  sourceSnippet: snippet,
+                  confidence: 0.9,
+                },
+              ],
+              exposureHistory: [
+                {
+                  year: 2023,
+                  premiumM: 17200,
+                  policyCount: 1200,
+                  currency: 'USD',
+                  sourceFilename: 'Company Update.pdf',
+                  sourceDocument: 'Company Update.pdf',
+                  sourcePage: '2',
+                  sourceSnippet: 'Direct Premium Written 2023 $17.2B policy count 1,200',
+                },
+              ],
+              documents: [
+                {
+                  filename: 'Company Update.pdf',
+                  fileType: 'PDF',
+                  status: 'EXTRACTED',
+                  claimsCount: 1,
+                  exposureRowsCount: 1,
+                  warnings: [],
+                  pagesRead: 12,
+                  visionPagesRead: 4,
+                  pageCount: 12,
+                  readSummary: 'Read 12 pages, 4 by vision',
+                },
+                {
+                  filename: 'Picture Deck.pdf',
+                  fileType: 'PDF',
+                  status: 'NO_CLAIMS_FOUND',
+                  claimsCount: 0,
+                  exposureRowsCount: 0,
+                  warnings: [],
+                  pagesRead: 11,
+                  visionPagesRead: 0,
+                  pageCount: 12,
+                  readSummary: 'Read 11 pages, 0 by vision. Page 12 was not read because the model rejected image inputs.',
+                },
+              ],
+              errors: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/claims/import-batch') && method === 'POST') {
+          return new Response(JSON.stringify({ importedCount: 1, skippedCount: 0 }), { status: 200 });
+        }
+        if (url.includes('/api/claims')) {
+          return new Response(
+            JSON.stringify([
+              {
+                claimId: 'clm-irma',
+                claimNo: 'PCS 1744',
+                programmeId: 'prog-farmers-us-27',
+                eventName: 'Hurricane Irma',
+                occurrenceDatetime: '2017-09-10T12:00:00Z',
+                regionPerilKey: 'US-FL-WS',
+                currency: 'USD',
+                currentVersion: 1,
+                latestStatus: 'ESTIMATE',
+                latestGroundUpLoss: 62,
+                sourceDocument: 'Company Update.pdf',
+                sourcePage: '6',
+                sourceSnippet: snippet,
+                versions: [{ version: 1, status: 'ESTIMATE', groundUpLoss: 62, note: '', advisedAt: '2026-01-01T00:00:00Z' }],
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-farmers-us-27',
+            cedentName: 'American Family',
+            programmeName: 'US Wind',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId('pull-claims'));
+    expect(await screen.findByText('Company Update.pdf · p. 6')).toBeTruthy();
+    expect(screen.getByText('Company Update.pdf · p. 2')).toBeTruthy();
+    expect(screen.getByText(snippet)).toBeTruthy();
+    expect(screen.getByText('Company Update.pdf: 1 claim · 1 exp yrs').getAttribute('title')).toContain(
+      'Read 12 pages, 4 by vision',
+    );
+    const failed = screen.getByText('Picture Deck.pdf: No claims found · page read failed');
+    expect(failed.getAttribute('title')).toContain('model rejected image inputs');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import to Claims Ledger' }));
+    await waitFor(() => {
+      const imported = calls.find((call) => call.url.includes('/api/claims/import-batch'));
+      expect(imported?.body?.claims?.[0]).toMatchObject({
+        sourceDocument: 'Company Update.pdf',
+        sourcePage: '6',
+        sourceSnippet: snippet,
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
+    expect(await screen.findByText('Company Update.pdf · p. 6')).toBeTruthy();
+    expect(screen.getByText(snippet)).toBeTruthy();
+  });
 });

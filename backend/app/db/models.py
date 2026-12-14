@@ -146,6 +146,9 @@ class ClaimRecord(Base):
     region_peril_key: Mapped[str] = mapped_column(String(40))
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     current_version: Mapped[int] = mapped_column(Integer, default=1)
+    source_document: Mapped[str] = mapped_column(String(260), default="")
+    source_page: Mapped[str] = mapped_column(String(80), default="")
+    source_snippet: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
@@ -352,6 +355,9 @@ class YearlyExposureFactorRecord(Base):
     custom_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     source_filename: Mapped[str] = mapped_column(String(300), default="")
+    source_document: Mapped[str] = mapped_column(String(260), default="")
+    source_page: Mapped[str] = mapped_column(String(80), default="")
+    source_snippet: Mapped[str] = mapped_column(Text, default="")
 
 
 class ExposureTrendSettingRecord(Base):
