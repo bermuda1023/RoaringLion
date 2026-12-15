@@ -52,39 +52,44 @@ function MixCells({
   };
   return (
     <>
-      {EL_SOURCES.map((source) => (
-        <td key={source.id}>
-          <div className="el-mix-source">
-            <button
-              type="button"
-              className="el-mix-el"
-              title={`Set this row to 100% ${source.label}`}
-              aria-label={`${layer.label} ${peril}: 100% ${source.label}`}
-              onClick={() => onRow(source.id, 100)}
-            >
-              {values[source.id] == null ? '—' : fmtMoneyM(values[source.id], 2)}
-            </button>
-            <label className="el-mix-weight">
-              <input
-                type="number"
-                min={0}
-                max={200}
-                step={1}
-                inputMode="numeric"
-                aria-label={`${layer.label} ${peril} ${source.label} weight`}
-                value={weights[source.id]}
-                onChange={(event) => {
-                  const raw = event.target.value;
-                  const next = raw === '' ? 0 : Math.max(0, Math.min(200, Math.round(Number(raw) || 0)));
-                  onWeight(source.id, next);
-                }}
-              />
-              <span>%</span>
-            </label>
-          </div>
-        </td>
-      ))}
-      <td>
+      {EL_SOURCES.map((source) => {
+        const active = weights[source.id] > 0;
+        return (
+          <td key={source.id} className="el-mix-source-col">
+            <div className="el-mix-source">
+              <button
+                type="button"
+                className="el-mix-el"
+                title={`Set this row to 100% ${source.label}`}
+                aria-label={`${layer.label} ${peril}: 100% ${source.label}`}
+                onClick={() => onRow(source.id, 100)}
+              >
+                {values[source.id] == null ? '—' : fmtMoneyM(values[source.id], 2)}
+              </button>
+              <label className={active ? 'el-mix-weight is-active' : 'el-mix-weight'}>
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  step={1}
+                  inputMode="numeric"
+                  aria-label={`${layer.label} ${peril} ${source.label} weight`}
+                  value={weights[source.id]}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    const next = raw === '' ? 0 : Math.max(0, Math.min(200, Math.round(Number(raw) || 0)));
+                    onWeight(source.id, next);
+                  }}
+                />
+                <span className="el-mix-pct" aria-hidden="true">
+                  %
+                </span>
+              </label>
+            </div>
+          </td>
+        );
+      })}
+      <td className="el-mix-total-col">
         <span
           className={ready ? 'el-mix-total' : 'el-mix-total is-off'}
           data-testid={`el-mix-total-${layer.layerId}-${peril}`}
@@ -218,9 +223,9 @@ export function LayerElBlendMatrix({
       {includeLayer && <th>Layer</th>}
       <th>Peril</th>
       {EL_SOURCES.map((source) => (
-        <th key={source.id}>
+        <th key={source.id} className="el-mix-source-col">
           <div className="el-mix-colhead">
-            <span>{source.label}</span>
+            <span className="el-mix-coltitle">{source.label}</span>
             <span className="el-mix-pills" role="group" aria-label={`${source.label} for every row`}>
               <button
                 type="button"
@@ -240,7 +245,7 @@ export function LayerElBlendMatrix({
           </div>
         </th>
       ))}
-      <th>Total</th>
+      <th className="el-mix-total-col">Total</th>
       <th className="num">Mix EL</th>
       <th className="num">LR</th>
     </tr>

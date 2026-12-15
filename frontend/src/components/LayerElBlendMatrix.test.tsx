@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LayerElBlendMatrix } from './LayerElBlendMatrix';
 import type { BlendLayerInput, CatElRow, SavedLayerPerilFit } from '../utils/experienceBlend';
+import type { FittedPerilModel } from '../utils/paretoMath';
 
 const layers: BlendLayerInput[] = [
   {
@@ -130,5 +131,84 @@ describe('layer EL blend matrix', () => {
     fireEvent.change(screen.getByLabelText('Layer A WS Burn weight'), { target: { value: '40' } });
     expect(screen.getByTestId('el-mix-total-L1-WS').textContent).toBe('140%');
     expect(screen.getByTestId('el-mix-total-L1-WS').className).toContain('is-off');
+  });
+
+  it('stacks each expected loss over its weight and keeps the percent inside that box', () => {
+    renderMatrix();
+    const row = screen.getByText('WS').closest('tr');
+    expect(row).toBeTruthy();
+    const cells = row!.querySelectorAll('td.el-mix-source-col');
+    expect(cells).toHaveLength(4);
+    for (const cell of cells) {
+      const stack = cell.querySelector('.el-mix-source');
+      const figure = stack?.querySelector('.el-mix-el');
+      const weight = stack?.querySelector('.el-mix-weight');
+      const input = weight?.querySelector('input');
+      const pct = weight?.querySelector('.el-mix-pct');
+      expect(stack).toBeTruthy();
+      expect(figure).toBeTruthy();
+      expect(input).toBeTruthy();
+      expect(pct?.textContent).toBe('%');
+      expect(figure!.compareDocumentPosition(weight!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(weight!.contains(pct!)).toBe(true);
+    }
+    expect(row!.querySelector('td.el-mix-total-col')).toBeTruthy();
+
+    const headers = screen.getAllByRole('columnheader').filter((header) => header.classList.contains('el-mix-source-col'));
+    expect(headers.map((header) => header.querySelector('.el-mix-coltitle')?.textContent)).toEqual([
+      'Unadjusted',
+      'Adjusted',
+      'Burn',
+      'Pareto',
+    ]);
+    for (const header of headers) {
+      expect(header.querySelector('.el-mix-colhead')).toBeTruthy();
+      expect(header.querySelectorAll('.el-mix-pills button')).toHaveLength(2);
+    }
+    expect(screen.getAllByRole('columnheader').some((header) => header.classList.contains('el-mix-total-col'))).toBe(true);
+  });
+
+  it('highlights weights above zero and leaves a zero weight quiet', () => {
+    const model: FittedPerilModel = {
+      peril: 'WS',
+      modelFamily: 'PARETO',
+      thresholdM: 1,
+      tailCapM: null,
+      annualFrequencyLambda: 0.4,
+      alpha: 1.2,
+      xi: null,
+      sigma: null,
+      mu: null,
+      numYears: 10,
+      trendedEvents: [{ year: 2020, lossM: 30 }],
+      catWeightPct: 100,
+      burnWeightPct: 0,
+      paretoWeightPct: 0,
+    };
+    render(
+      <LayerElBlendMatrix
+        layers={layers}
+        perils={['WS']}
+        models={[model]}
+        catRows={catRows}
+        savedFits={[]}
+        saving={false}
+        saveError={null}
+        onPersist={vi.fn()}
+      />,
+    );
+    const weightOf = (name: string) => screen.getByLabelText(name).closest('.el-mix-weight');
+    expect(weightOf('Layer A WS Adjusted weight')?.className).toContain('is-active');
+    expect(weightOf('Layer A WS Burn weight')?.className).not.toContain('is-active');
+    expect(weightOf('Layer A WS Unadjusted weight')?.className).not.toContain('is-active');
+
+    fireEvent.change(screen.getByLabelText('Layer A WS Adjusted weight'), { target: { value: '50' } });
+    fireEvent.change(screen.getByLabelText('Layer A WS Burn weight'), { target: { value: '50' } });
+
+    expect(weightOf('Layer A WS Adjusted weight')?.className).toContain('is-active');
+    expect(weightOf('Layer A WS Burn weight')?.className).toContain('is-active');
+    expect(weightOf('Layer A WS Pareto weight')?.className).not.toContain('is-active');
+    expect(screen.getByTestId('el-mix-total-L1-WS').textContent).toBe('100%');
+    expect(screen.getByTestId('el-mix-total-L1-WS').className).not.toContain('is-off');
   });
 });
