@@ -5,6 +5,7 @@ import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
 import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ProgrammeDeal, ViewOfRisk } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { percentsFromFractions } from '../utils/experienceBlend';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 type Params = Record<string, unknown>;
@@ -223,12 +224,13 @@ function PricingOutputLinkSelectors({
   useEffect(() => {
     const next: Record<string, { unadj: number; cat: number; burn: number; pareto: number }> = {};
     for (const f of layerPerilFits) {
-      next[f.peril] = {
-        unadj: Math.round((f.unadjustedWeight ?? 0) * 100),
-        cat: Math.round(f.catModelWeight * 100),
-        burn: Math.round(f.histBurnWeight * 100),
-        pareto: Math.round(f.paretoWeight * 100),
-      };
+      const [unadj, cat, burn, pareto] = percentsFromFractions([
+        f.unadjustedWeight ?? 0,
+        f.catModelWeight,
+        f.histBurnWeight,
+        f.paretoWeight,
+      ]);
+      next[f.peril] = { unadj, cat, burn, pareto };
     }
     setPerilWeights(next);
     setBlendMsg(null);
@@ -253,13 +255,26 @@ function PricingOutputLinkSelectors({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['layerPerilFits', contractId] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['contractDossier', contractId] });
+      qc.invalidateQueries({ queryKey: ['contractLayers', contractId] });
       setBlendMsg('Per-peril 100%-basis EL blends saved.');
     },
   });
 
+  const sourcePresent = (weight: number, value: number | null | undefined) => weight <= 0 || value != null;
   const totalBlended100 = layerPerilFits.reduce((sum, f) => {
     const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
     if (w.unadj + w.cat + w.burn + w.pareto !== 100) return sum;
+    if (
+      !sourcePresent(w.unadj, f.unadjustedEl100M) ||
+      !sourcePresent(w.cat, f.catModelEl100M) ||
+      !sourcePresent(w.burn, f.histBurnEl100M) ||
+      !sourcePresent(w.pareto, f.paretoEl100M)
+    ) {
+      return sum;
+    }
     const el100 =
       (w.unadj * (f.unadjustedEl100M ?? 0) +
         w.cat * (f.catModelEl100M ?? 0) +
@@ -270,7 +285,13 @@ function PricingOutputLinkSelectors({
   }, 0);
   const blendRowsReady = layerPerilFits.every((f) => {
     const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
-    return w.unadj + w.cat + w.burn + w.pareto === 100;
+    return (
+      w.unadj + w.cat + w.burn + w.pareto === 100 &&
+      sourcePresent(w.unadj, f.unadjustedEl100M) &&
+      sourcePresent(w.cat, f.catModelEl100M) &&
+      sourcePresent(w.burn, f.histBurnEl100M) &&
+      sourcePresent(w.pareto, f.paretoEl100M)
+    );
   });
   const blendedLr = blendRowsReady && premium100 && premium100 > 1e-6 ? totalBlended100 / premium100 : null;
 

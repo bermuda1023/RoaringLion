@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { applySourcePreset, blendReady, blendedEl100, weightTotal, weightsFromSaved } from './experienceBlend';
+import {
+  applySourcePreset,
+  blendReady,
+  blendedEl100,
+  percentsFromFractions,
+  perilElsFor,
+  weightTotal,
+  weightsFromSaved,
+} from './experienceBlend';
 import type { BlendLayerInput, SavedLayerPerilFit } from './experienceBlend';
 
 const layer: BlendLayerInput = {
@@ -38,5 +46,36 @@ describe('experience blend weights', () => {
     const els = { unadj: 4, adj: 2, burn: 1, pareto: 3 };
     const ready = { unadj: 25, adj: 25, burn: 25, pareto: 25 };
     expect(blendedEl100(ready, els)).toBe(2.5);
+  });
+
+  it('does not treat a missing source as a zero loss', () => {
+    const ready = { unadj: 0, adj: 0, burn: 100, pareto: 0 };
+    expect(blendedEl100(ready, { unadj: 4, adj: 2, burn: null, pareto: 1 })).toBeNull();
+    expect(blendedEl100(ready, { unadj: null, adj: 2, burn: 0, pareto: null })).toBe(0);
+  });
+
+  it('rounds stored fractions so a total of 1 still displays as 100', () => {
+    expect(percentsFromFractions([0.3333, 0.3333, 0.3334, 0])).toEqual([33, 33, 34, 0]);
+    const saved: SavedLayerPerilFit[] = [
+      {
+        layerId: 'L1',
+        peril: 'WS',
+        unadjustedWeight: 0.3333,
+        catModelWeight: 0.3333,
+        histBurnWeight: 0.3334,
+        paretoWeight: 0,
+      },
+    ];
+    const weights = weightsFromSaved([layer], ['WS'], saved);
+    expect(weightTotal(weights['L1::WS'])).toBe(100);
+    expect(blendReady(weights['L1::WS'])).toBe(true);
+  });
+
+  it('leaves a peril cat loss unknown when the event split is missing', () => {
+    const els = perilElsFor(layer, 'WS', [], [
+      { layerId: 'L1', totalCatEl100M: 2, byPeril: {}, unadjustedTotal100M: 3, unadjustedByPeril: {} },
+    ]);
+    expect(els.adj).toBeNull();
+    expect(els.unadj).toBeNull();
   });
 });

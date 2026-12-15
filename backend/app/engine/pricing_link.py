@@ -204,6 +204,9 @@ def compute_pricing_economics(
     ann: np.ndarray,
     rip: np.ndarray,
     tvar_250: float,
+    *,
+    view: str = "ADJUSTED",
+    modelling_programme_id: str | None = None,
 ) -> PricingEconomics:
     """Losses arriving at the node are already at the upstream layer's placed share; restate them at
     100% and re-apply the linked contract's signed line so a different contract can be priced
@@ -240,10 +243,20 @@ def compute_pricing_economics(
     our_premium = link.premium * link.signed_line
     model_loss = float(np.mean(ann)) * scale
     exp_loss = model_loss
-    if link.contract_id and link.layer_node_id and abs(link.signed_line) > 1e-12:
-        from app.engine.experience_blend import economics_expected_loss
+    if view == "ADJUSTED" and abs(link.signed_line) > 1e-12:
+        from app.engine.experience_blend import economics_from_candidates
 
-        exp_loss = economics_expected_loss(link.contract_id, link.layer_node_id, model_loss, float(link.signed_line))
+        candidates: list[tuple[str, str]] = []
+        if (
+            modelling_programme_id
+            and feeder_node_id
+            and feeder_node_id in nodes_by_id
+            and nodes_by_id[feeder_node_id].node_type in LAYER_NODE_TYPES
+        ):
+            candidates.append((modelling_programme_id, feeder_node_id))
+        if link.contract_id and link.layer_node_id:
+            candidates.append((link.contract_id, link.layer_node_id))
+        exp_loss = economics_from_candidates(candidates, model_loss, float(link.signed_line))
     exp_rip = float(np.mean(rip)) * rip_scale
     income = our_premium + exp_rip
     if link.is_hedge:

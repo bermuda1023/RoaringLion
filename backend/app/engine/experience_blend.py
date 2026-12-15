@@ -65,6 +65,61 @@ def _load_fits(programme_id: str) -> list[Any]:
     return load_layer_peril_fits(programme_id)
 
 
+def _row_delta(fit: Any, share: float) -> float | None:
+    """Change versus the stored adjusted cat EL, or None when this peril stays on the model."""
+    unadj_w = float(getattr(fit, "unadjusted_weight", 0.0) or 0.0)
+    adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
+    burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
+    pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
+    if not weights_ready(unadj_w, adj_w, burn_w, pareto_w):
+        return None
+    if not _moves_off_adjusted(unadj_w, burn_w, pareto_w):
+        return None
+    pieces = (
+        (unadj_w, getattr(fit, "unadjusted_el_100_m", None)),
+        (adj_w, getattr(fit, "cat_model_el_100_m", None)),
+        (burn_w, getattr(fit, "hist_burn_el_100_m", None)),
+        (pareto_w, getattr(fit, "pareto_el_100_m", None)),
+    )
+    # A missing source is not a zero loss. The adjusted snapshot is the baseline for the delta.
+    if any(weight > WEIGHT_EPS and value is None for weight, value in pieces):
+        return None
+    if getattr(fit, "cat_model_el_100_m", None) is None:
+        return None
+    adjusted = float(fit.cat_model_el_100_m)
+    blended = sum(weight * float(value or 0.0) for weight, value in pieces)
+    return (blended - adjusted) * share
+
+
+def _experience_delta(
+    programme_id: str | None,
+    layer_id: str | None,
+    share: float,
+    fits: Sequence[Any] | None = None,
+) -> float | None:
+    if not programme_id or not layer_id or share <= 1e-12:
+        return None
+    rows = fits
+    if rows is None:
+        try:
+            rows = _load_fits(programme_id)
+        except SQLAlchemyError:
+            return None
+    delta = 0.0
+    used = False
+    for fit in rows:
+        if getattr(fit, "layer_id", None) != layer_id:
+            continue
+        piece = _row_delta(fit, share)
+        if piece is None:
+            continue
+        delta += piece
+        used = True
+    if not used:
+        return None
+    return delta
+
+
 def economics_expected_loss(
     programme_id: str | None,
     layer_id: str | None,
@@ -77,39 +132,35 @@ def economics_expected_loss(
     `model_el` is already at `share` of the 100% layer. Stored peril ELs are at 100%.
     A 100% adjusted weight does not replace the live model number.
     """
-    if not programme_id or not layer_id or share <= 1e-12:
-        return model_el
-    rows = fits
-    if rows is None:
-        try:
-            rows = _load_fits(programme_id)
-        except SQLAlchemyError:
-            return model_el
-    delta = 0.0
-    used = False
-    for fit in rows:
-        if getattr(fit, "layer_id", None) != layer_id:
-            continue
-        unadj_w = float(getattr(fit, "unadjusted_weight", 0.0) or 0.0)
-        adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
-        burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
-        pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
-        if not weights_ready(unadj_w, adj_w, burn_w, pareto_w):
-            continue
-        if not _moves_off_adjusted(unadj_w, burn_w, pareto_w):
-            continue
-        adjusted = float(getattr(fit, "cat_model_el_100_m", 0.0) or 0.0)
-        blended = (
-            unadj_w * float(getattr(fit, "unadjusted_el_100_m", 0.0) or 0.0)
-            + adj_w * adjusted
-            + burn_w * float(getattr(fit, "hist_burn_el_100_m", 0.0) or 0.0)
-            + pareto_w * float(getattr(fit, "pareto_el_100_m", 0.0) or 0.0)
-        )
-        delta += (blended - adjusted) * share
-        used = True
-    if not used:
+    delta = _experience_delta(programme_id, layer_id, share, fits)
+    if delta is None:
         return model_el
     return max(0.0, model_el + delta)
+
+
+def economics_from_candidates(
+    candidates: Sequence[tuple[str, str]],
+    model_el: float,
+    share: float,
+    fits_by_programme: dict[str, Sequence[Any]] | None = None,
+) -> float:
+    """Use the first programme and layer whose saved mix applies.
+
+    Structuring saves the mix on the graph being edited. A pricing link can point at
+    another contract's layer id, so both keys are tried. A mix that happens to equal
+    the model still wins over a later key.
+    """
+    seen: set[tuple[str, str]] = set()
+    for programme_id, layer_id in candidates:
+        key = (programme_id, layer_id)
+        if not programme_id or not layer_id or key in seen:
+            continue
+        seen.add(key)
+        fits = None if fits_by_programme is None else fits_by_programme.get(programme_id)
+        delta = _experience_delta(programme_id, layer_id, share, fits)
+        if delta is not None:
+            return max(0.0, model_el + delta)
+    return model_el
 
 
 def view_economics_el(
@@ -136,10 +187,6 @@ def active_experience_mix(programme_id: str | None, fits: Sequence[Any] | None =
         except SQLAlchemyError:
             return False
     for fit in rows:
-        unadj_w = float(getattr(fit, "unadjusted_weight", 0.0) or 0.0)
-        adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
-        burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
-        pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
-        if weights_ready(unadj_w, adj_w, burn_w, pareto_w) and _moves_off_adjusted(unadj_w, burn_w, pareto_w):
+        if _row_delta(fit, 1.0) is not None:
             return True
     return False

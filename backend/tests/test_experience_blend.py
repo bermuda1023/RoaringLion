@@ -7,7 +7,7 @@ import pytest
 
 import app.db.database as dbmod
 from app.db.database import init_engine
-from app.engine.experience_blend import economics_expected_loss, view_economics_el, weights_ready
+from app.engine.experience_blend import economics_expected_loss, economics_from_candidates, view_economics_el, weights_ready
 from app.engine.pareto_burn import LayerPerilElFitItem, load_layer_peril_fits, save_layer_peril_fits
 from app.engine.pricing_link import PricingLink, compute_pricing_economics
 
@@ -41,6 +41,51 @@ def test_weights_must_total_one_before_the_mix_is_used():
     assert economics_expected_loss("p", "L1", 2.4, 1.0, fits=pure) == 2.4
 
 
+def test_a_missing_source_loss_stays_on_the_model():
+    missing_burn = [_fit(cat_model_weight=0.5, hist_burn_weight=0.5, hist_burn_el_100_m=None)]
+    assert economics_expected_loss("p", "L1", 2.0, 1.0, fits=missing_burn) == 2.0
+    zero_burn = [_fit(cat_model_weight=0.5, hist_burn_weight=0.5, hist_burn_el_100_m=0.0)]
+    assert economics_expected_loss("p", "L1", 2.0, 1.0, fits=zero_burn) == pytest.approx(1.0)
+
+
+def test_linked_layer_uses_the_mix_saved_on_the_modelling_graph():
+    local = [_fit(layer_id="feeder", cat_model_weight=0.0, hist_burn_weight=1.0)]
+    other = [_fit(layer_id="linked-layer", cat_model_weight=0.0, unadjusted_weight=1.0)]
+    mixed = economics_from_candidates(
+        [("model-prog", "feeder"), ("other-prog", "linked-layer")],
+        2.0,
+        1.0,
+        fits_by_programme={"model-prog": local, "other-prog": other},
+    )
+    assert mixed == pytest.approx(6.0)
+
+
+def test_unadjusted_pricing_view_keeps_the_model_mean(monkeypatch):
+    def _must_not_run(*_args, **_kwargs):
+        raise AssertionError("the unadjusted view must not read the experience mix")
+
+    monkeypatch.setattr("app.engine.experience_blend.economics_from_candidates", _must_not_run)
+    link = PricingLink(
+        source="LINKED",
+        contract_id="prog-1",
+        contract_code="P",
+        contract_name="Programme",
+        layer_node_id="L1",
+        layer_label="Layer",
+        limit=10.0,
+        attachment=10.0,
+        premium=10.0,
+        written_line=1.0,
+        signed_line=1.0,
+        brokerage_pct=0.0,
+    )
+    ann = np.array([2.0, 2.0])
+    result = compute_pricing_economics(link, [], {}, ann, np.zeros(2), 1.0, view="UNADJUSTED")
+    assert result.expected_loss == pytest.approx(2.0)
+    assert result.loss_on_line == pytest.approx(0.2)
+    assert result.expected_profit == pytest.approx(8.0)
+
+
 def test_unadjusted_view_keeps_the_model_mean():
     fits = [_fit(unadjusted_weight=1.0, cat_model_weight=0.0)]
     assert view_economics_el("UNADJUSTED", "p", "L1", 2.0, fits=fits) == 2.0
@@ -49,7 +94,7 @@ def test_unadjusted_view_keeps_the_model_mean():
 
 def test_profit_uses_the_mix_and_loss_on_line_stays_on_the_model(monkeypatch):
     monkeypatch.setattr(
-        "app.engine.experience_blend.economics_expected_loss",
+        "app.engine.experience_blend.economics_from_candidates",
         lambda *_args, **_kwargs: 8.0,
     )
     link = PricingLink(

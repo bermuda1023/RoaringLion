@@ -72,8 +72,9 @@ function MixCells({
   onRow: (source: ElSource, pct: 50 | 100) => void;
 }) {
   const els = perilElsFor(layer, peril, models, catRows);
-  const ready = blendReady(weights);
+  const weightsOk = blendReady(weights);
   const blended = blendedEl100(weights, els);
+  const ready = weightsOk && blended != null;
   const lr = ready && blended != null && layer.premium > 1e-6 ? (blended / layer.premium) * 100 : null;
   const values: Record<ElSource, number | null> = {
     unadj: els.unadj,
@@ -105,7 +106,13 @@ function MixCells({
         <span
           className={ready ? 'el-mix-total' : 'el-mix-total is-off'}
           data-testid={`el-mix-total-${layer.layerId}-${peril}`}
-          title={ready ? 'This mix is used for expected profit' : 'Weights must total 100% before this mix is used'}
+          title={
+            !weightsOk
+              ? 'Weights must total 100% before this mix is used'
+              : blended == null
+                ? 'Not used: a weighted source has no expected loss'
+                : 'This mix is used for expected profit'
+          }
         >
           {weightTotal(weights)}%
         </span>
@@ -164,14 +171,24 @@ export function LayerElBlendMatrix({
   const savedElKey = savedFits
     .map((fit) => `${fit.layerId}:${fit.peril}:${fit.unadjustedEl100M ?? ''}:${fit.catModelEl100M ?? ''}:${fit.histBurnEl100M ?? ''}:${fit.paretoEl100M ?? ''}`)
     .join('|');
-  const liveElKey = `${catRows.map((row) => `${row.layerId}:${row.totalCatEl100M}:${row.unadjustedTotal100M ?? ''}`).join('|')}|${models.map((model) => model.peril).join(',')}`;
+  const liveElKey = layers
+    .map((layer) =>
+      perils
+        .map((peril) => {
+          const els = perilElsFor(layer, peril, models, catRows);
+          return `${layer.layerId}:${peril}:${layer.attachment}:${layer.limit}:${els.unadj ?? ''}:${els.adj ?? ''}:${els.burn ?? ''}:${els.pareto ?? ''}`;
+        })
+        .join(','),
+    )
+    .join('|');
 
   useEffect(() => {
-    if (!savedElKey || !liveElKey || (catRows.length === 0 && models.length === 0)) return;
-    const drafts = buildFitPayloads(layers, perils, weights, models, catRows);
+    if (!savedElKey || (catRows.length === 0 && models.length === 0)) return;
+    const savedWeights = weightsFromSaved(layers, perils, savedFits);
+    const drafts = buildFitPayloads(layers, perils, savedWeights, models, catRows);
     const moved = (saved: number | null | undefined, live: number | null) =>
-      Math.abs((saved ?? 0) - (live ?? 0)) >= 0.05;
-    const stale = drafts.some((draft) => {
+      live != null && Math.abs((saved ?? 0) - live) >= 0.05;
+    const stale = drafts.filter((draft) => {
       const prev = savedFits.find((fit) => fit.layerId === draft.layerId && fit.peril.toUpperCase() === draft.peril);
       if (!prev) return false;
       return (
@@ -181,8 +198,8 @@ export function LayerElBlendMatrix({
         moved(prev.paretoEl100M, draft.paretoEl100M)
       );
     });
-    if (stale) persistRef.current(drafts);
-    // Refresh stored expected losses when the live cat, burn, or Pareto numbers move.
+    if (stale.length > 0) persistRef.current(stale);
+    // Stored losses follow the live curve. Weights always come from the saved mix, never the default.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedElKey, liveElKey]);
 
@@ -235,8 +252,9 @@ export function LayerElBlendMatrix({
 
   const row = (layer: BlendLayerInput, peril: string, showLayer: boolean) => {
     const w = weights[weightKey(layer.layerId, peril)] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
+    const usable = blendReady(w) && blendedEl100(w, perilElsFor(layer, peril, models, catRows)) != null;
     return (
-      <tr key={weightKey(layer.layerId, peril)} className={blendReady(w) ? undefined : 'el-mix-off'}>
+      <tr key={weightKey(layer.layerId, peril)} className={usable ? undefined : 'el-mix-off'}>
         {showLayer && (
           <td rowSpan={layout === 'matrix' ? perils.length : 1}>
             <div className="el-mix-layer-name">

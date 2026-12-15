@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import roaring_lion_engine as rle
 
-from app.engine.experience_blend import active_experience_mix, view_economics_el
+from app.engine.experience_blend import active_experience_mix, economics_from_candidates, view_economics_el
 from app.engine.pricing_link import LAYER_NODE_TYPES, extract_rollup_layers, graph_uses_explicit_pricing_links
 from app.engine.sim_generator import RP_TO_ID, YeltTable
 from app.engine.slice_runner import (
@@ -723,7 +723,20 @@ def build_deal_analytics(
             prem_1x = float(entry.prem_1x)
             rip_1x = float(entry.expected_rip_1x)
             layer_model = float(np.sum(full_ev)) / n_trials
-            layer_el = view_economics_el(key, subject.programme_id, str(entry.layer_id), layer_model, 1.0)
+            mix_keys: list[tuple[str, str]] = []
+            source_id = str(getattr(entry, "source_programme_id", "") or "")
+            feeder_id = getattr(entry, "feeder_node_id", None)
+            if source_id and feeder_id:
+                mix_keys.append((source_id, str(feeder_id)))
+            entry_layer = str(entry.layer_id)
+            if entry_layer in subject_nodes:
+                mix_keys.append((subject.programme_id, entry_layer))
+            mix_keys.append((str(getattr(entry, "programme_id", "") or subject.programme_id), entry_layer))
+            layer_el = (
+                economics_from_candidates(mix_keys, layer_model, 1.0)
+                if key == ViewOfRisk.ADJUSTED.value
+                else layer_model
+            )
             layer_el_line = layer_el * line_share
             if subject_hedge:
                 profit_full = layer_el - prem_1x - rip_1x

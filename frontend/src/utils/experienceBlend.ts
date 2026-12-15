@@ -87,13 +87,33 @@ export function applySourcePreset(source: ElSource, pct: 50 | 100): ElWeights {
 
 export function blendedEl100(weights: ElWeights, els: PerilEls): number | null {
   if (!blendReady(weights)) return null;
-  return (
-    (weights.unadj * (els.unadj ?? 0) +
-      weights.adj * (els.adj ?? 0) +
-      weights.burn * (els.burn ?? 0) +
-      weights.pareto * (els.pareto ?? 0)) /
-    100
-  );
+  const sources: [number, number | null][] = [
+    [weights.unadj, els.unadj],
+    [weights.adj, els.adj],
+    [weights.burn, els.burn],
+    [weights.pareto, els.pareto],
+  ];
+  if (sources.some(([weight, value]) => weight > 0 && value == null)) return null;
+  return sources.reduce((sum, [weight, value]) => sum + (weight * (value ?? 0)) / 100, 0);
+}
+
+/** Whole percents that add up to the rounded total, so 0.3333 three times still reads 100. */
+export function percentsFromFractions(fractions: number[]): number[] {
+  const scaled = fractions.map((value) => value * 100);
+  const target = Math.round(scaled.reduce((sum, value) => sum + value, 0));
+  const floors = scaled.map((value) => Math.floor(value + 1e-9));
+  let remain = target - floors.reduce((sum, value) => sum + value, 0);
+  const order = scaled
+    .map((value, index) => ({ index, frac: value - Math.floor(value + 1e-9) }))
+    .sort((a, b) => b.frac - a.frac || a.index - b.index);
+  const out = [...floors];
+  let cursor = 0;
+  while (remain > 0 && order.length > 0 && cursor < order.length * 4) {
+    out[order[cursor % order.length].index] += 1;
+    remain -= 1;
+    cursor += 1;
+  }
+  return out;
 }
 
 export function perilElsFor(
@@ -104,12 +124,22 @@ export function perilElsFor(
 ): PerilEls {
   const cat = catRows.find((row) => row.layerId === layer.layerId);
   const code = peril.toUpperCase();
+  const unadjSplit = cat != null && Object.keys(cat.unadjustedByPeril ?? {}).length > 0;
+  const adjSplit = cat != null && Object.keys(cat.byPeril ?? {}).length > 0;
   const unadj = !cat
     ? null
     : code === 'ALL'
       ? (cat.unadjustedTotal100M ?? null)
-      : (cat.unadjustedByPeril?.[code] ?? 0);
-  const adj = !cat ? null : code === 'ALL' ? cat.totalCatEl100M : (cat.byPeril?.[code] ?? 0);
+      : unadjSplit
+        ? (cat.unadjustedByPeril?.[code] ?? 0)
+        : (cat.unadjustedByPeril?.[code] ?? null);
+  const adj = !cat
+    ? null
+    : code === 'ALL'
+      ? cat.totalCatEl100M
+      : adjSplit
+        ? (cat.byPeril?.[code] ?? 0)
+        : (cat.byPeril?.[code] ?? null);
   const model = models.find((item) => item.peril.toUpperCase() === code) ?? null;
   if (!model) {
     return { unadj, adj, burn: null, pareto: null, paretoModel: null };
@@ -136,12 +166,15 @@ export function weightsFromSaved(
         (fit) => fit.layerId === layer.layerId && fit.peril.toUpperCase() === peril.toUpperCase(),
       );
       next[weightKey(layer.layerId, peril)] = row
-        ? {
-            unadj: Math.round((row.unadjustedWeight ?? 0) * 100),
-            adj: Math.round((row.catModelWeight ?? 1) * 100),
-            burn: Math.round((row.histBurnWeight ?? 0) * 100),
-            pareto: Math.round((row.paretoWeight ?? 0) * 100),
-          }
+        ? (() => {
+            const [unadj, adj, burn, pareto] = percentsFromFractions([
+              row.unadjustedWeight ?? 0,
+              row.catModelWeight ?? 1,
+              row.histBurnWeight ?? 0,
+              row.paretoWeight ?? 0,
+            ]);
+            return { unadj, adj, burn, pareto };
+          })()
         : { ...DEFAULT_EL_WEIGHTS };
     }
   }

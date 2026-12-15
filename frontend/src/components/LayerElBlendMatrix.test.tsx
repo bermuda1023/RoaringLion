@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LayerElBlendMatrix } from './LayerElBlendMatrix';
-import type { BlendLayerInput, CatElRow } from '../utils/experienceBlend';
+import type { BlendLayerInput, CatElRow, SavedLayerPerilFit } from '../utils/experienceBlend';
 
 const layers: BlendLayerInput[] = [
   {
@@ -77,6 +77,42 @@ describe('layer EL blend matrix', () => {
     expect(ws.catModelWeight).toBe(0);
     expect(eq.catModelWeight).toBe(1);
     expect(eq.unadjustedWeight).toBe(0);
+  });
+
+  it('refreshes stored losses from the saved mix', () => {
+    const onPersist = vi.fn();
+    const saved: SavedLayerPerilFit[] = [
+      {
+        layerId: 'L1',
+        peril: 'WS',
+        unadjustedWeight: 0,
+        catModelWeight: 0.6,
+        histBurnWeight: 0.4,
+        paretoWeight: 0,
+        catModelEl100M: 1,
+        unadjustedEl100M: 2.2,
+        histBurnEl100M: null,
+        paretoEl100M: null,
+      },
+    ];
+    render(
+      <LayerElBlendMatrix
+        layers={layers}
+        perils={['WS', 'EQ']}
+        models={[]}
+        catRows={catRows}
+        savedFits={saved}
+        saving={false}
+        saveError={null}
+        onPersist={onPersist}
+      />,
+    );
+    expect((screen.getByLabelText('Layer A WS Adjusted weight') as HTMLInputElement).value).toBe('60');
+    const payload = onPersist.mock.calls.at(-1)?.[0] as Array<{ peril: string; catModelWeight: number; histBurnWeight: number; catModelEl100M: number | null }>;
+    const ws = payload.find((row) => row.peril === 'WS');
+    expect(ws?.catModelWeight).toBeCloseTo(0.6);
+    expect(ws?.histBurnWeight).toBeCloseTo(0.4);
+    expect(ws?.catModelEl100M).toBe(1.5);
   });
 
   it('highlights a typed total above 100%', () => {
