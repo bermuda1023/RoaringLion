@@ -28,11 +28,11 @@ const catRows: CatElRow[] = [
 
 afterEach(() => cleanup());
 
-function renderMatrix(onPersist = vi.fn()) {
+function renderMatrix(onPersist = vi.fn(), perils = ['WS', 'EQ', 'ALL']) {
   render(
     <LayerElBlendMatrix
       layers={layers}
-      perils={['WS', 'EQ']}
+      perils={perils}
       models={[]}
       catRows={catRows}
       savedFits={[]}
@@ -45,6 +45,14 @@ function renderMatrix(onPersist = vi.fn()) {
 }
 
 describe('layer EL blend matrix', () => {
+  it('shows named perils and hides ALL', () => {
+    renderMatrix();
+    expect(screen.getByText('WS')).toBeTruthy();
+    expect(screen.getByText('EQ')).toBeTruthy();
+    expect(screen.queryByText('ALL')).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: /This row/ })).toBeNull();
+  });
+
   it('starts at 100% adjusted and flags a column set to 50%', () => {
     const onPersist = renderMatrix();
     expect(screen.getByTestId('el-mix-total-L1-WS').textContent).toBe('100%');

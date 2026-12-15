@@ -7,6 +7,7 @@ import {
   blendReady,
   blendedEl100,
   buildFitPayloads,
+  individualPerils,
   perilElsFor,
   weightKey,
   weightTotal,
@@ -20,39 +21,6 @@ import {
 } from '../utils/experienceBlend';
 
 type Layout = 'matrix' | 'layers';
-
-function Presets({
-  label,
-  onPick,
-}: {
-  label: string;
-  onPick: (source: ElSource, pct: 50 | 100) => void;
-}) {
-  return (
-    <div className="el-mix-presets" role="group" aria-label={label}>
-      {EL_SOURCES.map((source) => (
-        <span key={source.id} className="el-mix-preset-pair">
-          <button
-            type="button"
-            className="btn btn-ghost"
-            aria-label={`${label}: 100% ${source.label}`}
-            onClick={() => onPick(source.id, 100)}
-          >
-            {source.short}100
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            aria-label={`${label}: 50% ${source.label}`}
-            onClick={() => onPick(source.id, 50)}
-          >
-            {source.short}50
-          </button>
-        </span>
-      ))}
-    </div>
-  );
-}
 
 function MixCells({
   layer,
@@ -86,20 +54,34 @@ function MixCells({
     <>
       {EL_SOURCES.map((source) => (
         <td key={source.id}>
-          <div className="el-mix-el">{values[source.id] == null ? '—' : fmtMoneyM(values[source.id], 2)}</div>
-          <input
-            type="number"
-            min={0}
-            max={200}
-            step={1}
-            aria-label={`${layer.label} ${peril} ${source.label} weight`}
-            value={weights[source.id]}
-            onChange={(event) => {
-              const raw = event.target.value;
-              const next = raw === '' ? 0 : Math.max(0, Math.min(200, Math.round(Number(raw) || 0)));
-              onWeight(source.id, next);
-            }}
-          />
+          <div className="el-mix-source">
+            <button
+              type="button"
+              className="el-mix-el"
+              title={`Set this row to 100% ${source.label}`}
+              aria-label={`${layer.label} ${peril}: 100% ${source.label}`}
+              onClick={() => onRow(source.id, 100)}
+            >
+              {values[source.id] == null ? '—' : fmtMoneyM(values[source.id], 2)}
+            </button>
+            <label className="el-mix-weight">
+              <input
+                type="number"
+                min={0}
+                max={200}
+                step={1}
+                inputMode="numeric"
+                aria-label={`${layer.label} ${peril} ${source.label} weight`}
+                value={weights[source.id]}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  const next = raw === '' ? 0 : Math.max(0, Math.min(200, Math.round(Number(raw) || 0)));
+                  onWeight(source.id, next);
+                }}
+              />
+              <span>%</span>
+            </label>
+          </div>
         </td>
       ))}
       <td>
@@ -119,9 +101,6 @@ function MixCells({
       </td>
       <td className="num">{blended == null ? '—' : fmtMoneyM(blended, 2)}</td>
       <td className="num">{lr == null ? '—' : fmtPct(lr, 0)}</td>
-      <td>
-        <Presets label={`${layer.label} ${peril}`} onPick={onRow} />
-      </td>
     </>
   );
 }
@@ -147,6 +126,7 @@ export function LayerElBlendMatrix({
   onPersist: (fits: BlendFitPayload[]) => void;
   onRefreshLosses?: (fits: BlendFitPayload[]) => void;
 }) {
+  const shownPerils = useMemo(() => individualPerils(perils), [perils]);
   const [layout, setLayout] = useState<Layout>('matrix');
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const savedKey = savedFits
@@ -156,17 +136,20 @@ export function LayerElBlendMatrix({
     )
     .join('|');
   const [weights, setWeights] = useState<Record<string, ElWeights>>(() =>
-    weightsFromSaved(layers, perils, savedFits),
+    weightsFromSaved(layers, shownPerils, savedFits),
   );
-  const gridKey = useMemo(() => layers.map((layer) => layer.layerId).join('|') + perils.join('|'), [layers, perils]);
+  const gridKey = useMemo(
+    () => layers.map((layer) => layer.layerId).join('|') + shownPerils.join('|'),
+    [layers, shownPerils],
+  );
   const syncToken = `${gridKey}@@${savedKey}`;
   const seenToken = useRef(syncToken);
 
   useEffect(() => {
     if (seenToken.current === syncToken) return;
     seenToken.current = syncToken;
-    setWeights(weightsFromSaved(layers, perils, savedFits));
-  }, [syncToken, layers, perils, savedFits]);
+    setWeights(weightsFromSaved(layers, shownPerils, savedFits));
+  }, [syncToken, layers, shownPerils, savedFits]);
 
   const refreshRef = useRef(onRefreshLosses);
   refreshRef.current = onRefreshLosses;
@@ -175,7 +158,7 @@ export function LayerElBlendMatrix({
     .join('|');
   const liveElKey = layers
     .map((layer) =>
-      perils
+      shownPerils
         .map((peril) => {
           const els = perilElsFor(layer, peril, models, catRows);
           return `${layer.layerId}:${peril}:${layer.attachment}:${layer.limit}:${els.unadj ?? ''}:${els.adj ?? ''}:${els.burn ?? ''}:${els.pareto ?? ''}`;
@@ -186,8 +169,8 @@ export function LayerElBlendMatrix({
 
   useEffect(() => {
     if (!savedElKey || (catRows.length === 0 && models.length === 0)) return;
-    const savedWeights = weightsFromSaved(layers, perils, savedFits);
-    const drafts = buildFitPayloads(layers, perils, savedWeights, models, catRows);
+    const savedWeights = weightsFromSaved(layers, shownPerils, savedFits);
+    const drafts = buildFitPayloads(layers, shownPerils, savedWeights, models, catRows);
     const moved = (saved: number | null | undefined, live: number | null) =>
       live != null && Math.abs((saved ?? 0) - live) >= 0.05;
     const stale = drafts.filter((draft) => {
@@ -200,29 +183,21 @@ export function LayerElBlendMatrix({
         moved(prev.paretoEl100M, draft.paretoEl100M)
       );
     });
-    // Losses only. The save that writes weights is the user's own edit.
     if (stale.length > 0) refreshRef.current?.(stale);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedElKey, liveElKey]);
 
   const persist = (next: Record<string, ElWeights>) => {
     setWeights(next);
-    onPersist(buildFitPayloads(layers, perils, next, models, catRows));
+    onPersist(buildFitPayloads(layers, shownPerils, next, models, catRows));
   };
 
   const setColumn = (source: ElSource, pct: 50 | 100) => {
     const preset = applySourcePreset(source, pct);
     const next: Record<string, ElWeights> = {};
     for (const layer of layers) {
-      for (const peril of perils) next[weightKey(layer.layerId, peril)] = { ...preset };
+      for (const peril of shownPerils) next[weightKey(layer.layerId, peril)] = { ...preset };
     }
-    persist(next);
-  };
-
-  const setLayer = (layerId: string, source: ElSource, pct: 50 | 100) => {
-    const preset = applySourcePreset(source, pct);
-    const next = { ...weights };
-    for (const peril of perils) next[weightKey(layerId, peril)] = { ...preset };
     persist(next);
   };
 
@@ -236,19 +211,38 @@ export function LayerElBlendMatrix({
     persist({ ...weights, [key]: { ...current, [source]: value } });
   };
 
-  if (layers.length === 0 || perils.length === 0) return null;
+  if (layers.length === 0 || shownPerils.length === 0) return null;
 
-  const head = (
+  const head = (includeLayer: boolean) => (
     <tr>
-      <th>Layer</th>
+      {includeLayer && <th>Layer</th>}
       <th>Peril</th>
       {EL_SOURCES.map((source) => (
-        <th key={source.id}>{source.label}</th>
+        <th key={source.id}>
+          <div className="el-mix-colhead">
+            <span>{source.label}</span>
+            <span className="el-mix-pills" role="group" aria-label={`${source.label} for every row`}>
+              <button
+                type="button"
+                aria-label={`Set every layer and peril to 100% ${source.label}`}
+                onClick={() => setColumn(source.id, 100)}
+              >
+                100%
+              </button>
+              <button
+                type="button"
+                aria-label={`Set every layer and peril to 50% ${source.label}`}
+                onClick={() => setColumn(source.id, 50)}
+              >
+                50%
+              </button>
+            </span>
+          </div>
+        </th>
       ))}
       <th>Total</th>
       <th className="num">Mix EL</th>
       <th className="num">LR</th>
-      <th>This row</th>
     </tr>
   );
 
@@ -258,7 +252,7 @@ export function LayerElBlendMatrix({
     return (
       <tr key={weightKey(layer.layerId, peril)} className={usable ? undefined : 'el-mix-off'}>
         {showLayer && (
-          <td rowSpan={layout === 'matrix' ? perils.length : 1}>
+          <td rowSpan={shownPerils.length}>
             <div className="el-mix-layer-name">
               {layer.code && <span className="mono">{layer.code}</span>}
               <span>{layer.label}</span>
@@ -266,9 +260,6 @@ export function LayerElBlendMatrix({
             <div className="el-mix-structure">
               {fmtMoneyM(layer.limit, 1)} xs {fmtMoneyM(layer.attachment, 1)}
             </div>
-            {perils.length > 1 && (
-              <Presets label={`All perils on ${layer.label}`} onPick={(source, pct) => setLayer(layer.layerId, source, pct)} />
-            )}
           </td>
         )}
         <td className="el-mix-peril">{peril}</td>
@@ -290,44 +281,30 @@ export function LayerElBlendMatrix({
       <div className="el-mix-head">
         <div>
           <h3>Experience mix</h3>
-          <p>
-            Expected profit and the loss ratio use a row when its weights total 100%. Any other total stays on the
-            adjusted cat model for that peril. Rate change stays on the model. Portfolio tails stay on the adjusted curve.
-          </p>
+          <p>Expected profit uses a row at 100%. Anything else stays on the adjusted cat model.</p>
         </div>
-        <div className="el-mix-layout" role="group" aria-label="Experience mix layout">
-          <button type="button" aria-pressed={layout === 'matrix'} onClick={() => setLayout('matrix')}>
-            Matrix
+        <div className="el-mix-tools">
+          <button type="button" className="el-mix-default" onClick={() => setColumn('adj', 100)}>
+            Default 100% Adjusted
           </button>
-          <button type="button" aria-pressed={layout === 'layers'} onClick={() => setLayout('layers')}>
-            By layer
-          </button>
-        </div>
-      </div>
-
-      <div className="el-mix-columns">
-        <span>Every row</span>
-        {EL_SOURCES.map((source) => (
-          <div key={source.id}>
-            <span>{source.label}</span>
-            <button type="button" className="btn btn-ghost" aria-label={`Set every layer and peril to 100% ${source.label}`} onClick={() => setColumn(source.id, 100)}>
-              100%
+          <div className="el-mix-layout" role="group" aria-label="Experience mix layout">
+            <button type="button" aria-pressed={layout === 'matrix'} onClick={() => setLayout('matrix')}>
+              Matrix
             </button>
-            <button type="button" className="btn btn-ghost" aria-label={`Set every layer and peril to 50% ${source.label}`} onClick={() => setColumn(source.id, 50)}>
-              50%
+            <button type="button" aria-pressed={layout === 'layers'} onClick={() => setLayout('layers')}>
+              By layer
             </button>
           </div>
-        ))}
-        <span className="el-mix-status">{saving ? 'Saving…' : saveError ? saveError : 'Saved mixes stay with this programme'}</span>
+          {(saving || saveError) && <span className="el-mix-status">{saving ? 'Saving…' : saveError}</span>}
+        </div>
       </div>
-      <p className="el-mix-legend">Row buttons: U unadjusted cat, A adjusted cat, B burn, P Pareto. 50% sets that source and clears the other three.</p>
 
       {layout === 'matrix' ? (
         <div className="table-wrap">
           <table className="dense-table el-mix-table">
-            <thead>{head}</thead>
+            <thead>{head(true)}</thead>
             <tbody>
-              {layers.map((layer) => perils.map((peril, index) => row(layer, peril, index === 0)))}
+              {layers.map((layer) => shownPerils.map((peril, index) => row(layer, peril, index === 0)))}
             </tbody>
           </table>
         </div>
@@ -339,21 +316,23 @@ export function LayerElBlendMatrix({
               <section key={layer.layerId}>
                 <button
                   type="button"
-                  className="uplift-toggle"
+                  className="el-mix-layer-toggle"
                   aria-expanded={expanded}
                   onClick={() => setOpen((prev) => ({ ...prev, [layer.layerId]: !expanded }))}
                 >
-                  {layer.code ? `${layer.code} · ` : ''}
-                  {layer.label}
                   <span>
+                    {layer.code ? `${layer.code} · ` : ''}
+                    {layer.label}
+                  </span>
+                  <span className="el-mix-structure">
                     {fmtMoneyM(layer.limit, 1)} xs {fmtMoneyM(layer.attachment, 1)}
                   </span>
                 </button>
                 {expanded && (
                   <div className="table-wrap">
                     <table className="dense-table el-mix-table">
-                      <thead>{head}</thead>
-                      <tbody>{perils.map((peril) => row(layer, peril, true))}</tbody>
+                      <thead>{head(false)}</thead>
+                      <tbody>{shownPerils.map((peril) => row(layer, peril, false))}</tbody>
                     </table>
                   </div>
                 )}

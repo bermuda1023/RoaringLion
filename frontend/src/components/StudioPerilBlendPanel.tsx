@@ -9,7 +9,7 @@ import { fmtInt, fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
 import { loadProgrammePerilModels, type FittedPerilModel } from '../utils/paretoMath';
 import { LayerElBlendMatrix } from './LayerElBlendMatrix';
-import type { BlendFitPayload, SavedLayerPerilFit } from '../utils/experienceBlend';
+import { individualPerils, type BlendFitPayload, type SavedLayerPerilFit } from '../utils/experienceBlend';
 import {
   buildCalibrateUpliftBody,
   layerElCalibrationTargets,
@@ -428,13 +428,14 @@ export function StudioPerilBlendPanel({
   }, [availablePerils, selectedPeril, savedModels]);
 
   const blendPerils = useMemo(() => {
-    if (availablePerils.length > 0) return availablePerils;
+    const named = individualPerils(availablePerils);
+    if (named.length > 0) return named;
     const found = new Set<string>();
     for (const row of perilCatElQ.data ?? []) {
       Object.keys(row.byPeril ?? {}).forEach((key) => found.add(key));
       Object.keys(row.unadjustedByPeril ?? {}).forEach((key) => found.add(key));
     }
-    return found.size > 0 ? [...found] : ['ALL'];
+    return individualPerils(found);
   }, [availablePerils, perilCatElQ.data]);
 
   const activeModel = savedModels.find((m) => m.peril === selectedPeril) ?? null;

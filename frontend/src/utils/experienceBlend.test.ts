@@ -3,6 +3,7 @@ import {
   applySourcePreset,
   blendReady,
   blendedEl100,
+  individualPerils,
   percentsFromFractions,
   perilElsFor,
   weightTotal,
@@ -21,6 +22,11 @@ const layer: BlendLayerInput = {
 };
 
 describe('experience blend weights', () => {
+  it('keeps only named perils', () => {
+    expect(individualPerils(['ws', 'ALL', 'WS', 'EQ'])).toEqual(['WS', 'EQ']);
+    expect(individualPerils(['ALL'])).toEqual([]);
+  });
+
   it('defaults a layer with no saved mix to 100% adjusted cat model', () => {
     const weights = weightsFromSaved([layer], ['WS'], []);
     expect(weights['L1::WS']).toEqual({ unadj: 0, adj: 100, burn: 0, pareto: 0 });
