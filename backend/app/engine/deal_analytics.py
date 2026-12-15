@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import roaring_lion_engine as rle
 
+from app.engine.experience_blend import active_experience_mix, economics_from_candidates, rollup_mix_keys, view_economics_el
 from app.engine.pricing_link import LAYER_NODE_TYPES, extract_rollup_layers, graph_uses_explicit_pricing_links
 from app.engine.sim_generator import RP_TO_ID, YeltTable
 from app.engine.slice_runner import (
@@ -612,6 +613,11 @@ def build_deal_analytics(
         "A layer with no premium or no expected loss shows the added loss and a blank cost. "
         "No price is invented, and retro already in force is not allocated.",
     ]
+    if active_experience_mix(subject.programme_id):
+        limitations.append(
+            "Expected profit on the adjusted view uses a saved experience mix where that layer and peril's "
+            "weights total 100%. The loss curve and tails stay on the adjusted model. Rate change stays on the model."
+        )
     subject_hedge = is_hedge_direction(subject.direction)
     claims = _pricing_claims(list(all_programmes.values()) or [subject, *book])
     subject_nodes = {node.node_id: node for node in subject.graph.nodes}
@@ -653,7 +659,8 @@ def build_deal_analytics(
                     limitations.append(_zero_share_note(node.label))
                 ev_full = ev if abs(scale_full - 1.0) < 1e-12 else ev * scale_full
                 ev_line = ev_full if abs(line_share - 1.0) < 1e-12 else ev_full * line_share
-                el_1x = float(np.sum(ev_full)) / n_trials
+                el_model = float(np.sum(ev_full)) / n_trials
+                el_1x = view_economics_el(key, subject.programme_id, node.node_id, el_model, 1.0)
                 el_line = el_1x * line_share
                 note = "This layer at 100% of its limit, and at the line held on the deal."
                 node_full = _pack_from_events(
@@ -715,7 +722,12 @@ def build_deal_analytics(
             line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
             prem_1x = float(entry.prem_1x)
             rip_1x = float(entry.expected_rip_1x)
-            layer_el = float(np.sum(full_ev)) / n_trials
+            layer_model = float(np.sum(full_ev)) / n_trials
+            layer_el = (
+                economics_from_candidates(rollup_mix_keys(entry, subject.programme_id), layer_model, 1.0)
+                if key == ViewOfRisk.ADJUSTED.value
+                else layer_model
+            )
             layer_el_line = layer_el * line_share
             if subject_hedge:
                 profit_full = layer_el - prem_1x - rip_1x

@@ -866,7 +866,16 @@ def evaluate_programme_dag(
                 link = (pricing_links or {}).get(nid) if node.node_type == NodeType.PRICING_OUTPUT else None
                 if link is not None:
                     tvar_250 = next((pt["tvar"] for pt in ep["ep_points"] if abs(pt["return_period"] - 250.0) < 1e-6), 0.0)
-                    pricing = compute_pricing_economics(link, in_edges, nodes_by_id, ann, rip, tvar_250)
+                    pricing = compute_pricing_economics(
+                        link,
+                        in_edges,
+                        nodes_by_id,
+                        ann,
+                        rip,
+                        tvar_250,
+                        view=view.value,
+                        modelling_programme_id=programme.programme_id,
+                    )
                     rol = pricing.rol
                     elr = pricing.loss_ratio
 

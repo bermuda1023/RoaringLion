@@ -177,12 +177,31 @@ def init_engine(db_url: str | None = None):
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_source_hash ON submission_drafts (source_hash)"))
     ensure_claim_source_columns(_engine)
     ensure_exposure_source_columns(_engine)
+    ensure_layer_peril_fit_columns(_engine)
     if "uw_memos" in insp.get_table_names():
         memo_cols = {c["name"] for c in insp.get_columns("uw_memos")}
         if "note_meta_json" not in memo_cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE uw_memos ADD COLUMN note_meta_json TEXT DEFAULT '{}'"))
     return _engine
+
+
+def ensure_layer_peril_fit_columns(engine) -> None:
+    """Add the unadjusted cat-model columns to an existing fits table. Safe to run twice."""
+    insp = inspect(engine)
+    if "layer_peril_el_fits" not in insp.get_table_names():
+        return
+    cols = {c["name"] for c in insp.get_columns("layer_peril_el_fits")}
+    alters: list[str] = []
+    if "unadjusted_weight" not in cols:
+        alters.append("ALTER TABLE layer_peril_el_fits ADD COLUMN unadjusted_weight FLOAT DEFAULT 0")
+    if "unadjusted_el_100_m" not in cols:
+        alters.append("ALTER TABLE layer_peril_el_fits ADD COLUMN unadjusted_el_100_m FLOAT")
+    if not alters:
+        return
+    with engine.begin() as conn:
+        for stmt in alters:
+            conn.execute(text(stmt))
 
 
 def ensure_claim_source_columns(engine) -> None:

@@ -5,6 +5,7 @@ import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
 import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ProgrammeDeal, ViewOfRisk } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { percentsFromFractions } from '../utils/experienceBlend';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 type Params = Record<string, unknown>;
@@ -200,9 +201,11 @@ function PricingOutputLinkSelectors({
             histBurnEl100M: number | null;
             paretoEl100M: number | null;
             paretoModel: string | null;
+            unadjustedEl100M?: number | null;
             catModelWeight: number;
             histBurnWeight: number;
             paretoWeight: number;
+            unadjustedWeight?: number;
           }>
         >(`/api/programmes/${encodeURIComponent(contractId)}/peril-el-fits`);
         return Array.isArray(res) ? res : [];
@@ -215,28 +218,31 @@ function PricingOutputLinkSelectors({
   });
 
   const layerPerilFits = (perilFitsQ.data ?? []).filter((f) => f.layerId === layerNodeId);
-  const [perilWeights, setPerilWeights] = useState<Record<string, { cat: number; burn: number; pareto: number }>>({});
+  const [perilWeights, setPerilWeights] = useState<Record<string, { unadj: number; cat: number; burn: number; pareto: number }>>({});
   const [blendMsg, setBlendMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    const next: Record<string, { cat: number; burn: number; pareto: number }> = {};
+    const next: Record<string, { unadj: number; cat: number; burn: number; pareto: number }> = {};
     for (const f of layerPerilFits) {
-      next[f.peril] = {
-        cat: Math.round(f.catModelWeight * 100),
-        burn: Math.round(f.histBurnWeight * 100),
-        pareto: Math.round(f.paretoWeight * 100),
-      };
+      const [unadj, cat, burn, pareto] = percentsFromFractions([
+        f.unadjustedWeight ?? 0,
+        f.catModelWeight,
+        f.histBurnWeight,
+        f.paretoWeight,
+      ]);
+      next[f.peril] = { unadj, cat, burn, pareto };
     }
     setPerilWeights(next);
     setBlendMsg(null);
   }, [contractId, layerNodeId, perilFitsQ.data]);
 
   const savePerilBlendsMut = useMutation({
-    mutationFn: (weightsMap: Record<string, { cat: number; burn: number; pareto: number }>) => {
+    mutationFn: (weightsMap: Record<string, { unadj: number; cat: number; burn: number; pareto: number }>) => {
       const payload = layerPerilFits.map((f) => {
-        const w = weightsMap[f.peril] ?? { cat: 100, burn: 0, pareto: 0 };
+        const w = weightsMap[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
         return {
           ...f,
+          unadjustedWeight: w.unadj / 100,
           catModelWeight: w.cat / 100,
           histBurnWeight: w.burn / 100,
           paretoWeight: w.pareto / 100,
@@ -249,21 +255,46 @@ function PricingOutputLinkSelectors({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['layerPerilFits', contractId] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['contractDossier', contractId] });
+      qc.invalidateQueries({ queryKey: ['contractLayers', contractId] });
       setBlendMsg('Per-peril 100%-basis EL blends saved.');
     },
   });
 
-  const totalBlended100 = layerPerilFits.reduce((sum, f) => {
-    const w = perilWeights[f.peril] ?? { cat: 100, burn: 0, pareto: 0 };
-    const ws = Math.max(1, w.cat + w.burn + w.pareto);
-    const el100 =
-      (w.cat * (f.catModelEl100M ?? 0) +
+  const sourcePresent = (weight: number, value: number | null | undefined) => weight <= 0 || value != null;
+  const perilBlend = (f: (typeof layerPerilFits)[number], w: { unadj: number; cat: number; burn: number; pareto: number }) => {
+    const total = w.unadj + w.cat + w.burn + w.pareto;
+    const known =
+      sourcePresent(w.unadj, f.unadjustedEl100M) &&
+      sourcePresent(w.cat, f.catModelEl100M) &&
+      sourcePresent(w.burn, f.histBurnEl100M) &&
+      sourcePresent(w.pareto, f.paretoEl100M) &&
+      (w.unadj + w.burn + w.pareto === 0 || f.catModelEl100M != null);
+    if (total !== 100 || !known) return null;
+    return (
+      (w.unadj * (f.unadjustedEl100M ?? 0) +
+        w.cat * (f.catModelEl100M ?? 0) +
         w.burn * (f.histBurnEl100M ?? 0) +
         w.pareto * (f.paretoEl100M ?? 0)) /
-      ws;
-    return sum + el100;
+      100
+    );
+  };
+  const totalBlended100 = layerPerilFits.reduce((sum, f) => {
+    const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+    const blended = perilBlend(f, w);
+    return blended == null ? sum : sum + blended;
   }, 0);
-  const blendedLr = premium100 && premium100 > 1e-6 && layerPerilFits.length > 0 ? totalBlended100 / premium100 : null;
+  const blendRowsReady = layerPerilFits.every((f) => {
+    const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+    return perilBlend(f, w) != null;
+  });
+  const blendWeightsShort = layerPerilFits.some((f) => {
+    const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+    return w.unadj + w.cat + w.burn + w.pareto !== 100;
+  });
+  const blendedLr = blendRowsReady && premium100 && premium100 > 1e-6 ? totalBlended100 / premium100 : null;
 
   return (
     <>
@@ -349,13 +380,10 @@ function PricingOutputLinkSelectors({
           ) : (
             <>
               {layerPerilFits.map((f) => {
-                const w = perilWeights[f.peril] ?? { cat: 100, burn: 0, pareto: 0 };
-                const ws = Math.max(1, w.cat + w.burn + w.pareto);
-                const pEl =
-                  (w.cat * (f.catModelEl100M ?? 0) +
-                    w.burn * (f.histBurnEl100M ?? 0) +
-                    w.pareto * (f.paretoEl100M ?? 0)) /
-                  ws;
+                const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+                const total = w.unadj + w.cat + w.burn + w.pareto;
+                const pEl = perilBlend(f, w);
+                const ready = pEl != null;
                 return (
                   <div
                     key={f.peril}
@@ -370,23 +398,31 @@ function PricingOutputLinkSelectors({
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10 }}>
                       <strong>{f.peril} ({f.paretoModel || 'Pareto'})</strong>
-                      <span style={{ color: 'var(--accent)', fontWeight: 600 }}>{fmtMoneyM(pEl, 2)}</span>
+                      <span style={{ color: ready ? 'var(--accent)' : 'var(--warning)', fontWeight: 600 }}>
+                        {pEl != null ? fmtMoneyM(pEl, 2) : total === 100 ? '—' : `${total}%`}
+                      </span>
                     </div>
                     <div style={{ fontSize: 9.5, color: 'var(--text-muted)' }}>
-                      100%: Cat {f.catModelEl100M != null ? fmtMoneyM(f.catModelEl100M, 2) : '—'} · Burn {f.histBurnEl100M != null ? fmtMoneyM(f.histBurnEl100M, 2) : '—'} · Fit {f.paretoEl100M != null ? fmtMoneyM(f.paretoEl100M, 2) : '—'}
+                      Unadj {f.unadjustedEl100M != null ? fmtMoneyM(f.unadjustedEl100M, 2) : '—'} · Adj {f.catModelEl100M != null ? fmtMoneyM(f.catModelEl100M, 2) : '—'} · Burn {f.histBurnEl100M != null ? fmtMoneyM(f.histBurnEl100M, 2) : '—'} · Fit {f.paretoEl100M != null ? fmtMoneyM(f.paretoEl100M, 2) : '—'}
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
-                      {(['cat', 'burn', 'pareto'] as const).map((k) => (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 4 }}>
+                      {([
+                        ['unadj', 'Unadj %'],
+                        ['cat', 'Adj %'],
+                        ['burn', 'Burn %'],
+                        ['pareto', 'Pareto %'],
+                      ] as const).map(([k, label]) => (
                         <label key={k} style={{ display: 'flex', flexDirection: 'column', gap: 1, fontSize: 9.5, color: 'var(--text-muted)' }}>
-                          {k === 'cat' ? 'Cat %' : k === 'burn' ? 'Burn %' : 'Pareto %'}
+                          {label}
                           <input
                             type="number"
                             min={0}
-                            max={100}
+                            max={200}
                             step={5}
+                            aria-label={`${f.peril} ${label}`}
                             value={w[k]}
                             onChange={(e) => {
-                              const n = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                              const n = Math.max(0, Math.min(200, Number(e.target.value) || 0));
                               setPerilWeights((prev) => ({ ...prev, [f.peril]: { ...w, [k]: n } }));
                               setBlendMsg(null);
                             }}
@@ -399,8 +435,18 @@ function PricingOutputLinkSelectors({
                 );
               })}
               <div style={{ fontSize: 10.5 }}>
-                Total Blended EL (100%): <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(totalBlended100, 2)}</b>
-                {blendedLr != null && <> · LR <b>{fmtRatioPct(blendedLr, 1)}</b></>}
+                {blendRowsReady ? (
+                  <>
+                    Total blended EL (100%): <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(totalBlended100, 2)}</b>
+                    {blendedLr != null && <> · LR <b>{fmtRatioPct(blendedLr, 1)}</b></>}
+                  </>
+                ) : (
+                  <b style={{ color: 'var(--warning)' }}>
+                    {blendWeightsShort
+                      ? 'Weights must total 100% on each peril before this mix is used.'
+                      : 'A weighted source or the adjusted cat loss is missing, so this mix is not used.'}
+                  </b>
+                )}
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
                 <button
@@ -418,9 +464,9 @@ function PricingOutputLinkSelectors({
                   style={{ fontSize: 10, padding: '3px 8px' }}
                   disabled={savePerilBlendsMut.isPending}
                   onClick={() => {
-                    const reset: Record<string, { cat: number; burn: number; pareto: number }> = {};
+                    const reset: Record<string, { unadj: number; cat: number; burn: number; pareto: number }> = {};
                     layerPerilFits.forEach((f) => {
-                      reset[f.peril] = { cat: 100, burn: 0, pareto: 0 };
+                      reset[f.peril] = { unadj: 0, cat: 100, burn: 0, pareto: 0 };
                     });
                     setPerilWeights(reset);
                     savePerilBlendsMut.mutate(reset);

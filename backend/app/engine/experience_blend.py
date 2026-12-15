@@ -1,0 +1,210 @@
+"""Experience mix for expected profit.
+
+Four weights per layer and peril: unadjusted cat model, adjusted cat model,
+historical burn, and fitted Pareto. They are stored as entered. A row is used
+for premium minus expected loss only when the four weights sum to 1. Anything
+else leaves that peril on the adjusted cat model.
+
+Rate change keeps the modelled loss on line. Portfolio tails, the optimizer,
+and the loss curve stay on the adjusted year-event trials. This module only
+replaces the mean used for expected profit.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+import numpy as np
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.engine.sim_generator import REGION_PERILS
+
+WEIGHT_EPS = 0.005
+
+
+def weights_ready(unadjusted: float, adjusted: float, burn: float, pareto: float) -> bool:
+    return abs((float(unadjusted) + float(adjusted) + float(burn) + float(pareto)) - 1.0) <= WEIGHT_EPS
+
+
+def _moves_off_adjusted(unadjusted: float, burn: float, pareto: float) -> bool:
+    return float(unadjusted) > WEIGHT_EPS or float(burn) > WEIGHT_EPS or float(pareto) > WEIGHT_EPS
+
+
+def peril_el_from_events(
+    events: Any,
+    rp_ids: Any,
+    num_trials: int,
+    share: float,
+) -> tuple[float, dict[str, float]]:
+    """100% expected loss by peril code from one layer's year-event stream."""
+    by_peril: dict[str, float] = {}
+    if events is None:
+        return 0.0, by_peril
+    ev_arr = np.asarray(events, dtype=np.float64)
+    ids = np.asarray(rp_ids)
+    if ev_arr.shape[0] != ids.shape[0]:
+        return 0.0, by_peril
+    nz = np.flatnonzero(ev_arr > 1e-12)
+    if nz.size == 0:
+        return 0.0, by_peril
+    denom = float(max(1, num_trials)) * (share if share > 1e-6 else 1.0)
+    for rp_idx in np.unique(ids[nz]):
+        if 0 <= int(rp_idx) < len(REGION_PERILS):
+            peril_code = REGION_PERILS[int(rp_idx)].rsplit("-", 1)[-1].upper()
+        else:
+            peril_code = "OTHER"
+        mask = ids[nz] == rp_idx
+        el_100 = float(np.sum(ev_arr[nz[mask]])) / denom
+        by_peril[peril_code] = round(by_peril.get(peril_code, 0.0) + el_100, 4)
+    return round(sum(by_peril.values()), 4), by_peril
+
+
+def _load_fits(programme_id: str) -> list[Any]:
+    from app.engine.pareto_burn import load_layer_peril_fits
+
+    return load_layer_peril_fits(programme_id)
+
+
+def _row_delta(fit: Any, share: float) -> float | None:
+    """Change versus the stored adjusted cat EL, or None when this peril stays on the model."""
+    unadj_w = float(getattr(fit, "unadjusted_weight", 0.0) or 0.0)
+    adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
+    burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
+    pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
+    if not weights_ready(unadj_w, adj_w, burn_w, pareto_w):
+        return None
+    if not _moves_off_adjusted(unadj_w, burn_w, pareto_w):
+        return None
+    pieces = (
+        (unadj_w, getattr(fit, "unadjusted_el_100_m", None)),
+        (adj_w, getattr(fit, "cat_model_el_100_m", None)),
+        (burn_w, getattr(fit, "hist_burn_el_100_m", None)),
+        (pareto_w, getattr(fit, "pareto_el_100_m", None)),
+    )
+    # A missing source is not a zero loss. The adjusted snapshot is the baseline for the delta.
+    if any(weight > WEIGHT_EPS and value is None for weight, value in pieces):
+        return None
+    if getattr(fit, "cat_model_el_100_m", None) is None:
+        return None
+    adjusted = float(fit.cat_model_el_100_m)
+    blended = sum(weight * float(value or 0.0) for weight, value in pieces)
+    return (blended - adjusted) * share
+
+
+def _experience_delta(
+    programme_id: str | None,
+    layer_id: str | None,
+    share: float,
+    fits: Sequence[Any] | None = None,
+) -> float | None:
+    if not programme_id or not layer_id or share <= 1e-12:
+        return None
+    rows = fits
+    if rows is None:
+        try:
+            rows = _load_fits(programme_id)
+        except SQLAlchemyError:
+            return None
+    delta = 0.0
+    used = False
+    for fit in rows:
+        if getattr(fit, "layer_id", None) != layer_id:
+            continue
+        piece = _row_delta(fit, share)
+        if piece is None:
+            continue
+        delta += piece
+        used = True
+    if not used:
+        return None
+    return delta
+
+
+def economics_expected_loss(
+    programme_id: str | None,
+    layer_id: str | None,
+    model_el: float,
+    share: float,
+    fits: Sequence[Any] | None = None,
+) -> float:
+    """Model EL at `share`, plus the experience mix where a peril's weights total 100%.
+
+    `model_el` is already at `share` of the 100% layer. Stored peril ELs are at 100%.
+    A 100% adjusted weight does not replace the live model number.
+    """
+    delta = _experience_delta(programme_id, layer_id, share, fits)
+    if delta is None:
+        return model_el
+    return max(0.0, model_el + delta)
+
+
+def rollup_mix_keys(entry: Any, subject_programme_id: str) -> list[tuple[str, str]]:
+    """Where a rollup entry should look for a saved mix.
+
+    The modelling graph is first. The entry's own programme and layer are second.
+    A subject layer whose id happens to match a linked layer is not a candidate.
+    """
+    keys: list[tuple[str, str]] = []
+    source_id = str(getattr(entry, "source_programme_id", "") or "")
+    feeder_id = getattr(entry, "feeder_node_id", None)
+    if source_id and feeder_id:
+        keys.append((source_id, str(feeder_id)))
+    owner = str(getattr(entry, "programme_id", "") or subject_programme_id)
+    layer_id = str(getattr(entry, "layer_id", "") or "")
+    if owner and layer_id:
+        keys.append((owner, layer_id))
+    return keys
+
+
+def economics_from_candidates(
+    candidates: Sequence[tuple[str, str]],
+    model_el: float,
+    share: float,
+    fits_by_programme: dict[str, Sequence[Any]] | None = None,
+) -> float:
+    """Use the first programme and layer whose saved mix applies.
+
+    Structuring saves the mix on the graph being edited. A pricing link can point at
+    another contract's layer id, so both keys are tried. A mix that happens to equal
+    the model still wins over a later key.
+    """
+    seen: set[tuple[str, str]] = set()
+    for programme_id, layer_id in candidates:
+        key = (programme_id, layer_id)
+        if not programme_id or not layer_id or key in seen:
+            continue
+        seen.add(key)
+        fits = None if fits_by_programme is None else fits_by_programme.get(programme_id)
+        delta = _experience_delta(programme_id, layer_id, share, fits)
+        if delta is not None:
+            return max(0.0, model_el + delta)
+    return model_el
+
+
+def view_economics_el(
+    view: str,
+    programme_id: str,
+    layer_id: str,
+    model_el: float,
+    share: float = 1.0,
+    fits: Sequence[Any] | None = None,
+) -> float:
+    """Adjusted-view profit uses the mix. The unadjusted view stays on its own model mean."""
+    if view != "ADJUSTED":
+        return model_el
+    return economics_expected_loss(programme_id, layer_id, model_el, share, fits=fits)
+
+
+def active_experience_mix(programme_id: str | None, fits: Sequence[Any] | None = None) -> bool:
+    rows = fits
+    if rows is None:
+        if not programme_id:
+            return False
+        try:
+            rows = _load_fits(programme_id)
+        except SQLAlchemyError:
+            return False
+    for fit in rows:
+        if _row_delta(fit, 1.0) is not None:
+            return True
+    return False

@@ -94,23 +94,30 @@ class LayerElBlendSaveRequest(CamelModel):
 class LayerPerilElFitItem(CamelModel):
     layer_id: str
     peril: str
+    unadjusted_el_100_m: float | None = None
     cat_model_el_100_m: float | None = None
     hist_burn_el_100_m: float | None = None
     pareto_el_100_m: float | None = None
     pareto_model: str | None = None
-    cat_model_weight: float = Field(default=1.0, ge=0.0, le=1.0)
-    hist_burn_weight: float = Field(default=0.0, ge=0.0, le=1.0)
-    pareto_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    # Stored as entered. A total other than 1 is kept and is not used for expected profit.
+    unadjusted_weight: float = Field(default=0.0, ge=0.0, le=5.0)
+    cat_model_weight: float = Field(default=1.0, ge=0.0, le=5.0)
+    hist_burn_weight: float = Field(default=0.0, ge=0.0, le=5.0)
+    pareto_weight: float = Field(default=0.0, ge=0.0, le=5.0)
 
 
 class LayerPerilElFitSaveRequest(CamelModel):
     fits: list[LayerPerilElFitItem] = Field(default_factory=list)
+    # Updates stored losses on rows that already exist. Does not create rows or change weights.
+    losses_only: bool = False
 
 
 class LayerPerilCatElRow(CamelModel):
     layer_id: str
     total_cat_el_100_m: float
     by_peril: dict[str, float] = Field(default_factory=dict)
+    unadjusted_total_100_m: float = 0.0
+    unadjusted_by_peril: dict[str, float] = Field(default_factory=dict)
 
 
 def _norm_cdf(z: float) -> float:
@@ -385,10 +392,12 @@ def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
             LayerPerilElFitItem(
                 layer_id=r.layer_id,
                 peril=r.peril,
+                unadjusted_el_100_m=r.unadjusted_el_100_m,
                 cat_model_el_100_m=r.cat_model_el_100_m,
                 hist_burn_el_100_m=r.hist_burn_el_100_m,
                 pareto_el_100_m=r.pareto_el_100_m,
                 pareto_model=r.pareto_model,
+                unadjusted_weight=float(r.unadjusted_weight or 0.0),
                 cat_model_weight=float(r.cat_model_weight),
                 hist_burn_weight=float(r.hist_burn_weight),
                 pareto_weight=float(r.pareto_weight),
@@ -397,23 +406,25 @@ def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
         ]
 
 
-def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) -> list[LayerPerilElFitItem]:
+def save_layer_peril_fits(
+    programme_id: str,
+    fits: list[LayerPerilElFitItem],
+    *,
+    losses_only: bool = False,
+) -> list[LayerPerilElFitItem]:
     now = datetime.now(timezone.utc)
     with get_session() as session:
         for f in fits:
             peril_u = f.peril.strip().upper() or "ALL"
-            total = float(f.cat_model_weight) + float(f.hist_burn_weight) + float(f.pareto_weight)
-            if total > 1e-6:
-                w_cat = float(f.cat_model_weight) / total
-                w_hist = float(f.hist_burn_weight) / total
-                w_par = float(f.pareto_weight) / total
-            else:
-                w_cat, w_hist, w_par = 1.0, 0.0, 0.0
             pk = f"{programme_id}::{f.layer_id}::{peril_u}"
             row = session.get(LayerPerilElFitRecord, pk)
             if row is None:
+                if losses_only:
+                    continue
                 row = LayerPerilElFitRecord(id=pk, programme_id=programme_id, layer_id=f.layer_id, peril=peril_u)
                 session.add(row)
+            if f.unadjusted_el_100_m is not None:
+                row.unadjusted_el_100_m = f.unadjusted_el_100_m
             if f.cat_model_el_100_m is not None:
                 row.cat_model_el_100_m = f.cat_model_el_100_m
             if f.hist_burn_el_100_m is not None:
@@ -422,9 +433,13 @@ def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) ->
                 row.pareto_el_100_m = f.pareto_el_100_m
             if f.pareto_model is not None:
                 row.pareto_model = f.pareto_model
-            row.cat_model_weight = round(w_cat, 4)
-            row.hist_burn_weight = round(w_hist, 4)
-            row.pareto_weight = round(w_par, 4)
+            if losses_only:
+                row.updated_at = now
+                continue
+            row.unadjusted_weight = round(min(5.0, max(0.0, float(f.unadjusted_weight))), 4)
+            row.cat_model_weight = round(min(5.0, max(0.0, float(f.cat_model_weight))), 4)
+            row.hist_burn_weight = round(min(5.0, max(0.0, float(f.hist_burn_weight))), 4)
+            row.pareto_weight = round(min(5.0, max(0.0, float(f.pareto_weight))), 4)
             row.updated_at = now
         session.commit()
     return load_layer_peril_fits(programme_id)

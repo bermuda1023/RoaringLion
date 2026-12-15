@@ -204,6 +204,9 @@ def compute_pricing_economics(
     ann: np.ndarray,
     rip: np.ndarray,
     tvar_250: float,
+    *,
+    view: str = "ADJUSTED",
+    modelling_programme_id: str | None = None,
 ) -> PricingEconomics:
     """Losses arriving at the node are already at the upstream layer's placed share; restate them at
     100% and re-apply the linked contract's signed line so a different contract can be priced
@@ -238,7 +241,22 @@ def compute_pricing_economics(
         rip_scale *= link.premium / upstream_premium
 
     our_premium = link.premium * link.signed_line
-    exp_loss = float(np.mean(ann)) * scale
+    model_loss = float(np.mean(ann)) * scale
+    exp_loss = model_loss
+    if view == "ADJUSTED" and abs(link.signed_line) > 1e-12:
+        from app.engine.experience_blend import economics_from_candidates
+
+        candidates: list[tuple[str, str]] = []
+        if (
+            modelling_programme_id
+            and feeder_node_id
+            and feeder_node_id in nodes_by_id
+            and nodes_by_id[feeder_node_id].node_type in LAYER_NODE_TYPES
+        ):
+            candidates.append((modelling_programme_id, feeder_node_id))
+        if link.contract_id and link.layer_node_id:
+            candidates.append((link.contract_id, link.layer_node_id))
+        exp_loss = economics_from_candidates(candidates, model_loss, float(link.signed_line))
     exp_rip = float(np.mean(rip)) * rip_scale
     income = our_premium + exp_rip
     if link.is_hedge:
@@ -254,7 +272,8 @@ def compute_pricing_economics(
         combined_ratio = ((exp_loss + brokerage) / income) if income > 0 else None
     our_tvar = tvar_250 * scale
     rol = _ratio(link.premium, link.limit)
-    loss_on_line = _ratio(exp_loss / link.signed_line, link.limit) if link.signed_line > 0 else None
+    # Rate change reads this. It stays on the modelled mean, not the experience mix.
+    loss_on_line = _ratio(model_loss / link.signed_line, link.limit) if link.signed_line > 0 else None
     if link.premium <= 0:
         warnings.append("Linked layer has no premium, so ratios are unavailable.")
 
