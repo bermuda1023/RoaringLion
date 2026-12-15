@@ -30,6 +30,7 @@ from app.engine.burn_cost import (
     evaluate_burning_cost,
     resolve_as_if_events,
 )
+from app.engine.experience_blend import peril_el_from_events
 from app.engine.pareto_burn import (
     LayerElBlendItem,
     LayerElBlendSaveRequest,
@@ -1993,33 +1994,29 @@ def create_extended_router(
             exclude_programme_id=c.programme_id,
             return_vectors=True,
         )
-        ev_map = (vectors or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
+        events = (vectors or {}).get("events", {})
+        ev_adj = events.get(ViewOfRisk.ADJUSTED.value, {})
+        ev_unadj = events.get(ViewOfRisk.UNADJUSTED.value, {})
         num_trials = max(1, int(yelt.num_trials))
         rp_ids = yelt.rp_ids
         all_contracts = contract_store.list_contracts()
         layers = contract_layers(c, all_contracts=all_contracts)
         out: list[LayerPerilCatElRow] = []
         for lyr in layers:
-            ev = ev_map.get(lyr.node_id)
             share = float(lyr.signed_line) if (lyr.signed_line and lyr.signed_line > 1e-6) else 1.0
-            by_peril: dict[str, float] = {}
-            total_100 = 0.0
-            if ev is not None and len(ev) == len(rp_ids):
-                ev_arr = np.asarray(ev, dtype=np.float64)
-                nz = np.flatnonzero(ev_arr > 1e-12)
-                if nz.size > 0:
-                    for rp_idx in np.unique(rp_ids[nz]):
-                        if 0 <= int(rp_idx) < len(REGION_PERILS):
-                            peril_code = REGION_PERILS[int(rp_idx)].rsplit("-", 1)[-1].upper()
-                        else:
-                            peril_code = "OTHER"
-                        mask = rp_ids[nz] == rp_idx
-                        el_100 = float(np.sum(ev_arr[nz[mask]])) / float(num_trials) / share
-                        by_peril[peril_code] = round(by_peril.get(peril_code, 0.0) + el_100, 4)
-                    total_100 = round(sum(by_peril.values()), 4)
-            elif lyr.expected_loss is not None:
+            total_100, by_peril = peril_el_from_events(ev_adj.get(lyr.node_id), rp_ids, num_trials, share)
+            unadj_total, unadj_by = peril_el_from_events(ev_unadj.get(lyr.node_id), rp_ids, num_trials, share)
+            if total_100 <= 0 and lyr.expected_loss is not None and ev_adj.get(lyr.node_id) is None:
                 total_100 = round(float(lyr.expected_loss) / share, 4)
-            out.append(LayerPerilCatElRow(layer_id=lyr.node_id, total_cat_el_100_m=total_100, by_peril=by_peril))
+            out.append(
+                LayerPerilCatElRow(
+                    layer_id=lyr.node_id,
+                    total_cat_el_100_m=total_100,
+                    by_peril=by_peril,
+                    unadjusted_total_100_m=unadj_total,
+                    unadjusted_by_peril=unadj_by,
+                )
+            )
         return out
 
     # ── Two-Way Seeded YELT Curve Reshaper & Experience Uplift Calibration ──

@@ -3338,3 +3338,29 @@ a.retro-buy:focus-visible {
 @media (max-width: 800px) {
   .uw-memo-grid { grid-template-columns: 1fr; }
 }
+
+.el-mix { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.el-mix-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+.el-mix-head h3 { margin: 0 0 4px; font-size: var(--fs-heading); font-weight: 650; }
+.el-mix-head p, .el-mix-legend { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.4; max-width: 68ch; }
+.el-mix-layout { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
+.el-mix-layout button { border: 0; background: transparent; padding: 4px 10px; font-size: 12px; color: var(--text-muted); }
+.el-mix-layout button[aria-pressed="true"] { background: var(--surface-3); color: var(--text); font-weight: 650; }
+.el-mix-columns { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 12px; }
+.el-mix-columns > div { display: inline-flex; gap: 4px; align-items: center; }
+.el-mix-columns .btn { padding: 2px 7px; font-size: 11px; }
+.el-mix-status { color: var(--text-muted); font-size: 11px; margin-left: auto; }
+.el-mix-table { min-width: 980px; }
+.el-mix-table td, .el-mix-table th { vertical-align: top; }
+.el-mix-el { color: var(--text-muted); font-variant-numeric: tabular-nums; font-size: 11px; margin-bottom: 2px; }
+.el-mix-table input[type="number"] { width: 58px; text-align: right; font-variant-numeric: tabular-nums; }
+.el-mix-layer-name { display: flex; flex-direction: column; gap: 1px; font-weight: 650; }
+.el-mix-structure, .el-mix-peril { color: var(--text-muted); font-size: 11px; }
+.el-mix-total { display: inline-block; min-width: 48px; text-align: center; border-radius: 999px; padding: 1px 6px; background: var(--surface-2); font-weight: 650; font-variant-numeric: tabular-nums; }
+.el-mix-total.is-off { background: var(--warning-bg); color: var(--warning); box-shadow: inset 0 0 0 1px rgba(146, 64, 14, 0.35); }
+tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
+.el-mix-presets { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.el-mix-preset-pair { display: inline-flex; }
+.el-mix-presets .btn { padding: 1px 4px; font-size: 10px; line-height: 1.4; }
+.el-mix-layers { display: flex; flex-direction: column; gap: 8px; }
+.el-mix-layers .uplift-toggle { font-size: 13px; }

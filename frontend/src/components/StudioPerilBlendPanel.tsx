@@ -7,12 +7,9 @@ import { CurveShiftingMethodology } from './CurveShiftingMethodology';
 import type { GraphSpec, NodeViewMetrics, ProgrammeDeal } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
-import {
-  evalPerilModelOnLayer,
-  loadProgrammePerilModels,
-  saveProgrammePerilModels,
-  type FittedPerilModel,
-} from '../utils/paretoMath';
+import { loadProgrammePerilModels, type FittedPerilModel } from '../utils/paretoMath';
+import { LayerElBlendMatrix } from './LayerElBlendMatrix';
+import type { BlendFitPayload, SavedLayerPerilFit } from '../utils/experienceBlend';
 import {
   buildCalibrateUpliftBody,
   layerElCalibrationTargets,
@@ -24,6 +21,8 @@ interface LayerPerilCatElRow {
   layerId: string;
   totalCatEl100M: number;
   byPeril: Record<string, number>;
+  unadjustedTotal100M?: number;
+  unadjustedByPeril?: Record<string, number>;
 }
 
 type DealFreqMode = 'POISSON' | 'NEGATIVE_BINOMIAL' | 'YEAR_BLOCK';
@@ -379,8 +378,39 @@ export function StudioPerilBlendPanel({
   const [yeltSeed, setYeltSeed] = useState<string>('2027');
   const [yeltAepTargets, setYeltAepTargets] = useState<Array<{ rp: string; loss: string }>>([]);
   const [yeltPreview, setYeltPreview] = useState<DealYeltReshapeResponse | null>(null);
-  const [weights, setWeights] = useState<Record<string, { cat: number; burn: number; pareto: number }>>({});
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
+
+  const fitsQ = useQuery({
+    queryKey: ['layerPerilFits', programmeId],
+    queryFn: async () => {
+      try {
+        const res = await fetchJson<SavedLayerPerilFit[]>(
+          `/api/programmes/${encodeURIComponent(programmeId)}/peril-el-fits`,
+        );
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    },
+    staleTime: 30_000,
+  });
+
+  const saveFitsMut = useMutation({
+    mutationFn: (fits: BlendFitPayload[]) =>
+      fetchJson(`/api/programmes/${encodeURIComponent(programmeId)}/peril-el-fits`, {
+        method: 'PUT',
+        body: JSON.stringify({ fits }),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['layerPerilFits', programmeId] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
+      qc.invalidateQueries({ queryKey: ['contractLayers', programmeId] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
+      setSaveMsg('Experience mix saved. Expected profit uses each row that totals 100%.');
+    },
+  });
 
   // Decoupled interactive Skew Adjusted View workbench state
   const paretoStart = mimicParetoDefaults();
@@ -397,19 +427,15 @@ export function StudioPerilBlendPanel({
     }
   }, [availablePerils, selectedPeril, savedModels]);
 
-  useEffect(() => {
-    const next: Record<string, { cat: number; burn: number; pareto: number }> = {};
-    for (const p of availablePerils) {
-      const m = savedModels.find((x) => x.peril === p);
-      next[p] = {
-        cat: m?.catWeightPct ?? 100,
-        burn: m?.burnWeightPct ?? 0,
-        pareto: m?.paretoWeightPct ?? 0,
-      };
+  const blendPerils = useMemo(() => {
+    if (availablePerils.length > 0) return availablePerils;
+    const found = new Set<string>();
+    for (const row of perilCatElQ.data ?? []) {
+      Object.keys(row.byPeril ?? {}).forEach((key) => found.add(key));
+      Object.keys(row.unadjustedByPeril ?? {}).forEach((key) => found.add(key));
     }
-    setWeights(next);
-    setSaveMsg(null);
-  }, [programmeId, modelsQ.data, availablePerils.join(',')]);
+    return found.size > 0 ? [...found] : ['ALL'];
+  }, [availablePerils, perilCatElQ.data]);
 
   const activeModel = savedModels.find((m) => m.peril === selectedPeril) ?? null;
 
@@ -444,20 +470,6 @@ export function StudioPerilBlendPanel({
       })).filter((p) => Number.isFinite(p.targetLoss) && p.targetLoss > 0),
     [customTargets],
   );
-
-  const saveWeightsMut = useMutation({
-    mutationFn: (nextWeights: Record<string, { cat: number; burn: number; pareto: number }>) => {
-      const updated: FittedPerilModel[] = savedModels.map((m) => {
-        const w = nextWeights[m.peril] ?? { cat: 100, burn: 0, pareto: 0 };
-        return { ...m, catWeightPct: w.cat, burnWeightPct: w.burn, paretoWeightPct: w.pareto };
-      });
-      return saveProgrammePerilModels(programmeId, updated);
-    },
-    onSuccess: (res) => {
-      qc.setQueryData(['programmePerilModels', programmeId], res);
-      setSaveMsg('Per-peril Loss Ratio blend weights saved (Adjusted View YELT unchanged).');
-    },
-  });
 
   const runCalibrateMut = useMutation({
     mutationFn: async (opts: {
@@ -549,7 +561,7 @@ export function StudioPerilBlendPanel({
         setSaveMsg(
           opts.reset
             ? `Reset ${selectedPeril} back to Unadjusted (1.0×) — Structuring Studio, Deal Analytics, Portfolio Returns & Optimizer refreshed.`
-            : `Applied ${selectedPeril} skewed severity curve (${res.curvePoints.length} piecewise points) to Adjusted View — Structuring Studio, Deal Analytics, Portfolio Returns & Optimizer refreshed (Loss Ratio blend left untouched at 100% Cat Model so there is no double-counting).`,
+            : `Applied ${selectedPeril} skewed severity curve (${res.curvePoints.length} piecewise points) to Adjusted View. The experience mix is unchanged — save it again if these cat model numbers should feed expected profit.`,
         );
       }
     },
@@ -562,9 +574,6 @@ export function StudioPerilBlendPanel({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [skewOpen, selectedPeril]);
-
-  const activeW = weights[selectedPeril] ?? { cat: 100, burn: 0, pareto: 0 };
-  const wSum = Math.max(1, activeW.cat + activeW.burn + activeW.pareto);
 
   const invalidateProgrammeAnalytics = () => {
     qc.invalidateQueries({ queryKey: ['programmes'] });
@@ -715,6 +724,23 @@ export function StudioPerilBlendPanel({
         (n) => LAYER_NODE_TYPES.includes(n.nodeType) && n.nodeType !== 'CASCADING_TOWER',
       ),
     [draftGraph.nodes],
+  );
+
+  const blendLayers = useMemo(
+    () =>
+      graphLayers.map((node) => {
+        const p = node.params ?? {};
+        return {
+          layerId: node.nodeId,
+          code: String(p.layerCode ?? ''),
+          label: String(p.labelName || node.label).split(' — ')[0],
+          attachment: numParam(p.occAttachment ?? p.aggAttachment ?? p.trigger ?? 0),
+          limit: numParam(p.occLimit ?? p.aggLimit ?? p.limit ?? 0),
+          reinstatements: p.reinstatements != null && p.reinstatements !== '' ? Number(p.reinstatements) : null,
+          premium: numParam(p.depositPremium ?? 0),
+        };
+      }),
+    [graphLayers],
   );
 
   if (graphLayers.length === 0) return null;
@@ -1251,179 +1277,46 @@ export function StudioPerilBlendPanel({
         </div>
       )}
 
-      {/* Optional Side-by-Side Loss Ratio Blending (No YELT modification) */}
-      {activeModel ? (
-        <>
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: 12,
-              padding: '8px 10px',
-              borderRadius: 6,
-              background: 'var(--surface-2)',
-              border: '1px solid var(--surface-3)',
-              marginBottom: 10,
-              fontSize: 11,
-            }}
-          >
-            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-              <span className="badge">{activeModel.peril} · {activeModel.modelFamily}</span>
-              <span>u = <b>{fmtMoneyM(activeModel.thresholdM, 1)}</b></span>
-              <span>λ = <b>{fmtNum(activeModel.annualFrequencyLambda, 3)}/yr</b></span>
-              {activeModel.alpha != null && <span>α = <b>{fmtNum(activeModel.alpha, 3)}</b></span>}
-              {activeModel.xi != null && <span>ξ = <b>{fmtNum(activeModel.xi, 3)}</b></span>}
-              {activeModel.sigma != null && <span>σ = <b>{fmtNum(activeModel.sigma, 3)}</b></span>}
-              {activeModel.mu != null && <span>μ = <b>{fmtNum(activeModel.mu, 3)}</b></span>}
-            </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              <span style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>LR Blend (Optional):</span>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                Cat %
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={5}
-                  value={activeW.cat}
-                  onChange={(e) => {
-                    const n = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                    setWeights((prev) => ({ ...prev, [selectedPeril]: { ...activeW, cat: n } }));
-                    setSaveMsg(null);
-                  }}
-                  style={{ width: 54, textAlign: 'right', fontSize: 11 }}
-                />
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                Burn %
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={5}
-                  value={activeW.burn}
-                  onChange={(e) => {
-                    const n = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                    setWeights((prev) => ({ ...prev, [selectedPeril]: { ...activeW, burn: n } }));
-                    setSaveMsg(null);
-                  }}
-                  style={{ width: 54, textAlign: 'right', fontSize: 11 }}
-                />
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                {activeModel.modelFamily} %
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={5}
-                  value={activeW.pareto}
-                  onChange={(e) => {
-                    const n = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                    setWeights((prev) => ({ ...prev, [selectedPeril]: { ...activeW, pareto: n } }));
-                    setSaveMsg(null);
-                  }}
-                  style={{ width: 54, textAlign: 'right', fontSize: 11 }}
-                />
-              </label>
-              <button
-                type="button"
-                className="btn"
-                style={{ fontSize: 11, padding: '4px 10px' }}
-                disabled={saveWeightsMut.isPending}
-                onClick={() => saveWeightsMut.mutate(weights)}
-              >
-                {saveWeightsMut.isPending ? 'Saving…' : 'Save LR Blend'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ fontSize: 11, padding: '4px 8px' }}
-                disabled={saveWeightsMut.isPending}
-                onClick={() => {
-                  const next = { ...weights, [selectedPeril]: { cat: 100, burn: 0, pareto: 0 } };
-                  setWeights(next);
-                  saveWeightsMut.mutate(next);
-                }}
-              >
-                100% Cat
-              </button>
-            </div>
-          </div>
-
-          <div className="table-wrap">
-            <table className="dense-table">
-              <thead>
-                <tr>
-                  <th>Live Graph Layer (100% Basis)</th>
-                  <th className="num">Live Limit xs Att</th>
-                  <th className="num">Cat Model EL ({selectedPeril}, 100%)</th>
-                  <th className="num">Live Hist Burn ({selectedPeril}, 100%)</th>
-                  <th className="num">Live {activeModel.modelFamily} ({selectedPeril}, 100%)</th>
-                  <th className="num">Blended EL ({selectedPeril}, 100%)</th>
-                  <th className="num">Blended LR</th>
-                </tr>
-              </thead>
-              <tbody>
-                {graphLayers.map((node) => {
-                  const p = node.params ?? {};
-                  const att = numParam(p.occAttachment ?? p.aggAttachment ?? p.trigger ?? 0);
-                  const lim = numParam(p.occLimit ?? p.aggLimit ?? p.limit ?? 0);
-                  const reinst = p.reinstatements != null && p.reinstatements !== '' ? Number(p.reinstatements) : null;
-                  const dep = numParam(p.depositPremium ?? 0);
-
-                  const catRow = perilCatByLayer.get(node.nodeId);
-                  let catEl100: number | null = null;
-                  if (catRow) {
-                    catEl100 =
-                      selectedPeril && selectedPeril !== 'ALL'
-                        ? (catRow.byPeril[selectedPeril] ?? 0)
-                        : catRow.totalCatEl100M;
-                  } else if (adjById[node.nodeId]) {
-                    const share = numParam(p.placedShare) > 1e-6 ? numParam(p.placedShare) : 1;
-                    catEl100 = Number((adjById[node.nodeId].el / share).toFixed(4));
-                  }
-
-                  const liveEval = evalPerilModelOnLayer(activeModel, att, lim, reinst);
-                  const blendedEl =
-                    (activeW.cat * (catEl100 ?? 0) +
-                      activeW.burn * liveEval.histBurnEl100 +
-                      activeW.pareto * liveEval.paretoEl100) /
-                    wSum;
-                  const blendedLrPct = dep > 1e-6 ? (blendedEl / dep) * 100 : null;
-
-                  return (
-                    <tr key={node.nodeId}>
-                      <td>
-                        <span className="mono" style={{ marginRight: 5, color: 'var(--text-muted)' }}>
-                          {String(p.layerCode ?? '')}
-                        </span>
-                        {String(p.labelName || node.label).split(' — ')[0]}
-                      </td>
-                      <td className="num">{fmtMoneyM(lim, 1)} xs {fmtMoneyM(att, 1)}</td>
-                      <td className="num">{catEl100 != null ? fmtMoneyM(catEl100, 3) : '—'}</td>
-                      <td className="num">{fmtMoneyM(liveEval.histBurnEl100, 3)}</td>
-                      <td className="num">{fmtMoneyM(liveEval.paretoEl100, 3)}</td>
-                      <td className="num" style={{ fontWeight: 600, color: 'var(--accent)' }}>
-                        {fmtMoneyM(blendedEl, 3)}
-                      </td>
-                      <td className="num" style={{ fontWeight: 600 }}>
-                        {blendedLrPct != null ? fmtPct(blendedLrPct, 1) : '—'}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </>
-      ) : (
-        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-          No Burn/Pareto parametrization saved for <b>{selectedPeril || 'this peril'}</b> yet — defaulted to <b>100% Cat Model</b>. Click <b>Skew Adjusted View…</b> above to shape custom return-period targets directly, or fit a curve in <b>Burn &amp; Claims</b>.
+      {activeModel && (
+        <div
+          style={{
+            display: 'flex',
+            gap: 12,
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: 'var(--surface-2)',
+            border: '1px solid var(--surface-3)',
+            marginBottom: 10,
+            fontSize: 11,
+          }}
+        >
+          <span className="badge">{activeModel.peril} · {activeModel.modelFamily}</span>
+          <span>u = <b>{fmtMoneyM(activeModel.thresholdM, 1)}</b></span>
+          <span>λ = <b>{fmtNum(activeModel.annualFrequencyLambda, 3)}/yr</b></span>
+          {activeModel.alpha != null && <span>α = <b>{fmtNum(activeModel.alpha, 3)}</b></span>}
+          {activeModel.xi != null && <span>ξ = <b>{fmtNum(activeModel.xi, 3)}</b></span>}
+          {activeModel.sigma != null && <span>σ = <b>{fmtNum(activeModel.sigma, 3)}</b></span>}
+          {activeModel.mu != null && <span>μ = <b>{fmtNum(activeModel.mu, 3)}</b></span>}
         </div>
       )}
+      {!activeModel && (
+        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 10 }}>
+          No burn or Pareto curve is saved for <b>{selectedPeril || 'this peril'}</b> yet. Unadjusted and adjusted
+          cat model expected loss still show in the mix. Fit a curve in Burn &amp; Claims to add burn and Pareto.
+        </div>
+      )}
+      <LayerElBlendMatrix
+        layers={blendLayers}
+        perils={blendPerils}
+        models={savedModels}
+        catRows={perilCatElQ.data ?? []}
+        savedFits={fitsQ.data ?? []}
+        saving={saveFitsMut.isPending}
+        saveError={saveFitsMut.isError ? 'The mix could not be saved.' : null}
+        onPersist={(fits) => saveFitsMut.mutate(fits)}
+      />
     </div>
   );
 }

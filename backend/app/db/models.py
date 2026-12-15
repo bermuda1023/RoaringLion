@@ -538,9 +538,9 @@ class LayerElBlendRecord(Base):
 
 
 class LayerPerilElFitRecord(Base):
-    """Per-layer, per-peril 100%-basis Cat Model / Historical Burn / Fitted Pareto ELs and optional blend weights.
+    """Per-layer, per-peril expected losses and the four experience-mix weights.
 
-    Supports multiple perils per layer (e.g. WS + EQ + SCS), all stored on a 100% like-for-like basis.
+    Weights are stored as entered. They are not scaled to 100%.
     """
 
     __tablename__ = "layer_peril_el_fits"
@@ -549,10 +549,12 @@ class LayerPerilElFitRecord(Base):
     programme_id: Mapped[str] = mapped_column(String(80), index=True)
     layer_id: Mapped[str] = mapped_column(String(100), index=True)
     peril: Mapped[str] = mapped_column(String(24), index=True)
+    unadjusted_el_100_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     cat_model_el_100_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     hist_burn_el_100_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     pareto_el_100_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     pareto_model: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    unadjusted_weight: Mapped[float] = mapped_column(Float, default=0.0)
     cat_model_weight: Mapped[float] = mapped_column(Float, default=1.0)
     hist_burn_weight: Mapped[float] = mapped_column(Float, default=0.0)
     pareto_weight: Mapped[float] = mapped_column(Float, default=0.0)

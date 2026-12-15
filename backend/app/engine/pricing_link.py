@@ -238,7 +238,12 @@ def compute_pricing_economics(
         rip_scale *= link.premium / upstream_premium
 
     our_premium = link.premium * link.signed_line
-    exp_loss = float(np.mean(ann)) * scale
+    model_loss = float(np.mean(ann)) * scale
+    exp_loss = model_loss
+    if link.contract_id and link.layer_node_id and abs(link.signed_line) > 1e-12:
+        from app.engine.experience_blend import economics_expected_loss
+
+        exp_loss = economics_expected_loss(link.contract_id, link.layer_node_id, model_loss, float(link.signed_line))
     exp_rip = float(np.mean(rip)) * rip_scale
     income = our_premium + exp_rip
     if link.is_hedge:
@@ -254,7 +259,8 @@ def compute_pricing_economics(
         combined_ratio = ((exp_loss + brokerage) / income) if income > 0 else None
     our_tvar = tvar_250 * scale
     rol = _ratio(link.premium, link.limit)
-    loss_on_line = _ratio(exp_loss / link.signed_line, link.limit) if link.signed_line > 0 else None
+    # Rate change reads this. It stays on the modelled mean, not the experience mix.
+    loss_on_line = _ratio(model_loss / link.signed_line, link.limit) if link.signed_line > 0 else None
     if link.premium <= 0:
         warnings.append("Linked layer has no premium, so ratios are unavailable.")
 
