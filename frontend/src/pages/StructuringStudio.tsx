@@ -106,6 +106,7 @@ export function StructuringStudio({
   const [graphSavePending, setGraphSavePending] = useState(0);
   const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
   const [statSort, setStatSort] = useState<TableSort | null>(null);
+  const [statsOpen, setStatsOpen] = useState(true);
   const onStatSort = (column: string) => setStatSort((current) => toggleSort(current, column));
   const draftRef = useRef(draftGraph);
   const dirtyRef = useRef(dirty);
@@ -1313,9 +1314,17 @@ export function StructuringStudio({
         error={upliftMut.error instanceof Error ? upliftMut.error.message : null}
       />
 
-      <div className="card">
+      <div className={`card review-stats${statsOpen ? ' is-open' : ''}`} data-testid="review-statistics">
         <div className="card-title">
-          <span>Review Statistics · Unadjusted vs Adjusted ({selectedProg.currency} M)</span>
+          <button
+            type="button"
+            className="uplift-toggle"
+            aria-expanded={statsOpen}
+            onClick={() => setStatsOpen((open) => !open)}
+          >
+            Review Statistics · Unadjusted vs Adjusted ({selectedProg.currency} M)
+          </button>
+          {statsOpen ? (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <label style={{ color: 'var(--text-muted)', fontSize: 11 }}>
               Show
@@ -1336,7 +1345,9 @@ export function StructuringStudio({
               {dagEvalQ.data?.cacheMisses ?? 0} misses
             </span>
           </span>
+          ) : null}
         </div>
+        {statsOpen ? (
         <div className="table-wrap"><table className="dense-table">
           <thead>
             <tr>
@@ -1384,6 +1395,7 @@ export function StructuringStudio({
             )}
           </tbody>
         </table></div>
+        ) : null}
       </div>
       <StudioPerilBlendPanel programme={selectedProg} draftGraph={draftGraph} adjById={adjById} />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />

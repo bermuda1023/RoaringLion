@@ -477,7 +477,9 @@ a { color: var(--accent); }
   border-bottom: 4px solid transparent;
   border-left: 5px solid var(--text-muted);
 }
-.uplift-panel.is-open .uplift-toggle::before { transform: rotate(90deg); }
+.uplift-panel.is-open .uplift-toggle::before,
+.review-stats.is-open .uplift-toggle::before { transform: rotate(90deg); }
+.review-stats .uplift-toggle { font-size: var(--fs-heading); }
 .uplift-toggle:focus-visible {
   outline: 2px solid var(--accent-soft);
   outline-offset: 2px;

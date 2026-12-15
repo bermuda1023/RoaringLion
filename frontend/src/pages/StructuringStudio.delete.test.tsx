@@ -453,4 +453,26 @@ describe('StructuringStudio workbench chrome', () => {
     expect(painted).not.toContain('232, 168, 74');
     expect(painted).toContain('--wb-navy');
   });
+
+  it('minimizes review statistics and brings the table back', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <StructuringStudio selectedProg={programme} onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByRole('button', { name: /Review Statistics/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    await waitFor(() => expect(screen.getAllByTestId('node-stat-row').length).toBeGreaterThan(0));
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('node-stat-row')).toBeNull();
+    expect(screen.queryByLabelText('Node types in the review table')).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getAllByTestId('node-stat-row').length).toBeGreaterThan(0);
+  });
 });
