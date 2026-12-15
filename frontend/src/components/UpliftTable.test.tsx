@@ -130,4 +130,72 @@ describe('uplift table', () => {
     expect(wind?.itvLoad).toBeCloseTo(1.1);
     expect(wind?.leLoad).toBeCloseTo(1.05);
   });
+
+  it('highlights a Pareto-fitted row and keeps the growth factor editable', () => {
+    const rows = upliftRowsFromSource(
+      [
+        { region: 'US-TX', peril: 'WS', regionPeril: 'US-TX-WS' },
+        { region: 'US-FL', peril: 'WS', regionPeril: 'US-FL-WS' },
+      ],
+      [
+        {
+          regionPerilKey: 'US-TX-WS',
+          flatSeverityFactor: 1,
+          growthFactor: 1,
+          itvLoad: 1,
+          leLoad: 1,
+          curvePoints: [
+            { lossThreshold: 35, factor: 1.2 },
+            { lossThreshold: 90, factor: 1.8 },
+          ],
+          additiveLoad: 0,
+          calibrationSource: 'PARETO',
+          calibrationMode: 'LAYER_EL',
+          frequencyFactor: 0.42,
+          note: 'Pareto-fitted layer EL, frequency 0.42×',
+        },
+        {
+          regionPerilKey: 'US-FL-WS',
+          flatSeverityFactor: 1.1,
+          growthFactor: 1.1,
+          itvLoad: 1,
+          leLoad: 1,
+          curvePoints: [{ lossThreshold: 20, factor: 1.18 }],
+          additiveLoad: 0,
+          note: 'FL Wind house view: +10% demand surge',
+        },
+      ],
+    );
+    const onChange = vi.fn();
+    render(
+      <UpliftTable rows={rows} dirty={false} saving={false} error={null} onChange={onChange} onSave={() => undefined} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'House uplift by region and peril' }));
+
+    const texas = screen.getByTestId('uplift-row-US-TX-WS');
+    const florida = screen.getByTestId('uplift-row-US-FL-WS');
+    expect(texas.className).toContain('uplift-row-pareto');
+    expect(texas.textContent).toContain('Pareto-fitted');
+    expect(texas.textContent).toContain('1.20–1.80×');
+    expect(texas.textContent).toContain('$35m→1.20×');
+    expect(texas.textContent).toContain('$90m→1.80×');
+    expect(texas.textContent).toContain('frequency 0.42×');
+    expect(texas.textContent).not.toMatch(/demand surge/);
+    expect(florida.className).not.toContain('uplift-row-pareto');
+    expect(florida.textContent).not.toContain('Pareto-fitted');
+    expect(florida.textContent).not.toMatch(/demand surge/);
+    expect(screen.getByTestId('uplift-applied-US-TX-WS').textContent).toBe('1.0000');
+
+    fireEvent.change(screen.getByLabelText('Growth US-TX-WS'), { target: { value: '1.04' } });
+    const updater = onChange.mock.calls[0][0] as (current: UpliftDraftRow[]) => UpliftDraftRow[];
+    const next = updater(rows);
+    const wind = next.find((row) => row.regionPerilKey === 'US-TX-WS');
+    expect(wind?.growthFactor).toBeCloseTo(1.04);
+    expect(wind?.calibrationSource).toBe('PARETO');
+    expect(wind?.curvePoints).toEqual([
+      { lossThreshold: 35, factor: 1.2 },
+      { lossThreshold: 90, factor: 1.8 },
+    ]);
+    expect(wind?.frequencyFactor).toBeCloseTo(0.42);
+  });
 });

@@ -138,7 +138,10 @@ def apply_deal_view(yelt: YeltTable, uplift_set: UpliftSet, view: ViewOfRisk) ->
     if view == ViewOfRisk.UNADJUSTED or not uplift_set.rules:
         return yelt.losses
     rules_json = _serialize_uplift_rules(uplift_set)
-    return rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
+    adjusted = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
+    from app.engine.uplift_frequency import thin_losses_for_rules
+
+    return thin_losses_for_rules(adjusted, yelt.event_ids, yelt.rp_ids, uplift_set.rules)
 
 
 def _ep_stats_from_vector(vec: np.ndarray, return_periods: list[float] | None = None) -> dict[str, Any]:

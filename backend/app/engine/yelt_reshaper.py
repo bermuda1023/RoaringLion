@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Literal
 import uuid
 
@@ -18,8 +19,9 @@ import numpy as np
 from pydantic import Field
 
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable
+from app.engine.uplift_frequency import frequency_keep_mask, thin_losses_for_rules
 from app.models.common import CamelModel
-from app.models.domain import CurvePoint
+from app.models.domain import CurvePoint, GraphSpec, UpliftRule
 from app.services.lineage import canonical_hash
 
 
@@ -87,6 +89,15 @@ class YeltReshapeResponse(CamelModel):
     notes: list[str] = Field(default_factory=list)
 
 
+class LayerElTarget(CamelModel):
+    """One occurrence layer the layer-EL fit should match, in $M."""
+
+    attachment: float = Field(ge=0.0)
+    limit: float = Field(gt=0.0)
+    reinstatements: float | None = None
+    target_el: float = Field(ge=0.0)
+
+
 class CalibrateUpliftRequest(CamelModel):
     programme_id: str
     peril: str
@@ -94,6 +105,13 @@ class CalibrateUpliftRequest(CamelModel):
     blend_weight_pct: float = Field(default=50.0, ge=0.0, le=100.0)
     apply_to_uplift_set: bool = False
     reset_to_unadjusted: bool = False
+    # None: derive from the saved structure filter. A list, including empty, is explicit.
+    region_peril_keys: list[str] | None = None
+    calibration_mode: Literal["OEP", "LAYER_EL"] = "OEP"
+    calibration_source: Literal["PARETO", "MANUAL"] = "MANUAL"
+    layers: list[LayerElTarget] = Field(default_factory=list)
+    annual_frequency_lambda: float | None = Field(default=None, ge=0.0)
+    threshold_m: float | None = Field(default=None, ge=0.0)
 
 
 class CalibrateEpRow(CamelModel):
@@ -119,6 +137,8 @@ class CalibrateUpliftResponse(CamelModel):
     proposed_adjusted_aal: float = 0.0
     applied: bool = False
     note: str = ""
+    frequency_factor: float | None = None
+    calibration_mode: Literal["OEP", "LAYER_EL"] = "OEP"
 
 
 def _matching_rp_ids(region_peril_key: str) -> set[int] | None:
@@ -545,7 +565,12 @@ def _interpolate_curve_vec(losses: np.ndarray, pts: list[CurvePoint]) -> np.ndar
     return np.interp(losses, xs, ys)
 
 
-def _apply_rules_preview(losses: np.ndarray, rp_ids: np.ndarray, rules: list[Any]) -> np.ndarray:
+def _apply_rules_preview(
+    losses: np.ndarray,
+    rp_ids: np.ndarray,
+    rules: list[Any],
+    event_ids: np.ndarray | None = None,
+) -> np.ndarray:
     out = losses.astype(np.float64).copy()
     for r in rules:
         key = str(getattr(r, "region_peril_key", "ALL") or "ALL").upper()
@@ -561,7 +586,269 @@ def _apply_rules_preview(losses: np.ndarray, rp_ids: np.ndarray, rules: list[Any
         c_pts = list(getattr(r, "curve_points", None) or [])
         cf = _interpolate_curve_vec(out[mask], c_pts)
         out[mask] = np.maximum(0.0, out[mask] * flat * cf + add)
+    if event_ids is not None:
+        out = thin_losses_for_rules(out, event_ids, rp_ids, rules)
     return out
+
+
+def structure_in_scope_keys(graph: GraphSpec, source_pairs: set[str]) -> set[str] | None:
+    """Keys that reach an occurrence or aggregate layer through the structure filter.
+
+    None means no explicit filter is set, so the caller should use the peril's
+    keys on the loss source. An empty set means a filter is set and nothing passes.
+    """
+    from app.engine.slice_runner import _allowed_rp_keys_for_filter
+    from app.models.enums import NodeType
+
+    nodes = {node.node_id: node for node in graph.nodes}
+    incoming: dict[str, list[str]] = {node.node_id: [] for node in graph.nodes}
+    for edge in graph.edges:
+        if edge.target in incoming:
+            incoming[edge.target].append(edge.source)
+    layers = [node for node in graph.nodes if node.node_type in (NodeType.OCC_XL, NodeType.AGG_XL)]
+    if not layers:
+        return None
+
+    restricting = False
+    for layer in layers:
+        for src_id in incoming.get(layer.node_id, []):
+            src = nodes.get(src_id)
+            if src is None or src.node_type != NodeType.REGION_PERIL_FILTER:
+                continue
+            if _allowed_rp_keys_for_filter(src.params, source_pairs) is not None:
+                restricting = True
+                break
+        if restricting:
+            break
+    if not restricting:
+        return None
+
+    reaching: set[str] = set()
+    for key in source_pairs:
+        for layer in layers:
+            blocked = False
+            for src_id in incoming.get(layer.node_id, []):
+                src = nodes.get(src_id)
+                if src is None or src.node_type != NodeType.REGION_PERIL_FILTER:
+                    continue
+                allowed = _allowed_rp_keys_for_filter(src.params, source_pairs)
+                if allowed is not None and key not in allowed:
+                    blocked = True
+                    break
+            if not blocked:
+                reaching.add(key)
+                break
+    return reaching
+
+
+def resolve_calibration_keys(
+    graph: GraphSpec,
+    peril: str,
+    requested: list[str] | None,
+    source_pairs: set[str],
+) -> list[str]:
+    """Region-peril keys a calibration may write.
+
+    An explicit list is the active structure filter and is not widened to other
+    zones of the same peril. When the list is omitted, use the saved structure
+    filter, then the peril's keys on the loss source.
+    """
+    peril_u = (peril or "ALL").strip().upper() or "ALL"
+
+    def for_peril(keys: set[str]) -> list[str]:
+        if peril_u == "ALL":
+            chosen = set(keys)
+        elif peril_u in RP_TO_ID:
+            chosen = {peril_u} & set(keys)
+        else:
+            suffix = f"-{peril_u}"
+            chosen = {key for key in keys if key.upper().endswith(suffix) or key.upper() == peril_u}
+        return sorted(key for key in chosen if key in source_pairs)
+
+    if requested is not None:
+        cleaned = {str(key).strip().upper() for key in requested if str(key).strip()}
+        return for_peril(cleaned)
+
+    structure = structure_in_scope_keys(graph, source_pairs)
+    if structure is None:
+        return for_peril(set(source_pairs))
+    return for_peril(structure)
+
+
+def uplift_rules_for_calibration(
+    existing: list[UpliftRule],
+    target_keys: list[str],
+    curve_points: list[CurvePoint],
+    *,
+    reset: bool,
+    calibration_source: str,
+    calibration_mode: str,
+    frequency_factor: float | None,
+) -> list[UpliftRule]:
+    """Replace rules on the calibrated keys and leave every other key alone."""
+    kept = [rule for rule in existing if rule.region_peril_key not in set(target_keys)]
+    if reset or not curve_points:
+        return kept
+    stamp = calibration_source == "PARETO"
+    note = None
+    if stamp:
+        kind = "layer EL" if calibration_mode == "LAYER_EL" else "OEP"
+        note = f"Pareto-fitted {kind}"
+        if frequency_factor is not None and frequency_factor < 0.999:
+            note = f"{note}, frequency {frequency_factor:.2f}×"
+    for key in target_keys:
+        kept.append(
+            UpliftRule(
+                region_peril_key=key,
+                growth_factor=1.0,
+                itv_load=1.0,
+                le_load=1.0,
+                flat_severity_factor=1.0,
+                curve_points=list(curve_points),
+                calibration_source="PARETO" if stamp else None,
+                calibration_mode=calibration_mode if stamp else None,
+                frequency_factor=frequency_factor if stamp else None,
+                note=note,
+            )
+        )
+    return kept
+
+
+def _occurrence_layer_el(
+    losses: np.ndarray,
+    trial_ids: np.ndarray,
+    num_trials: int,
+    attachment: float,
+    limit: float,
+    reinstatements: float | None,
+) -> float:
+    if limit <= 1e-12 or num_trials <= 0 or losses.size == 0:
+        return 0.0
+    raw = np.minimum(np.maximum(losses - float(attachment), 0.0), float(limit))
+    annual = np.zeros(num_trials, dtype=np.float64)
+    idx = trial_ids.astype(np.int64) - 1
+    valid = (idx >= 0) & (idx < num_trials)
+    if np.any(valid):
+        np.add.at(annual, idx[valid], raw[valid])
+    if reinstatements is not None:
+        cap = float(limit) * (1.0 + max(0.0, float(reinstatements)))
+        np.minimum(annual, cap, out=annual)
+    return float(annual.sum()) / float(num_trials)
+
+
+def _calibration_knots(layers: list[LayerElTarget]) -> list[float]:
+    knots = sorted({round(max(0.0, float(layer.attachment)), 3) for layer in layers})
+    if not knots:
+        return [0.0]
+    if len(knots) <= 8:
+        return knots
+    keep = {0, len(knots) - 1}
+    for slot in range(1, 7):
+        keep.add(int(round(slot * (len(knots) - 1) / 7)))
+    return [knots[i] for i in sorted(keep)]
+
+
+def _knot_index(knots: list[float], attachment: float) -> int:
+    chosen = 0
+    for index, threshold in enumerate(knots):
+        if threshold <= attachment + 1e-6:
+            chosen = index
+    return chosen
+
+
+def _fit_layer_el_curve(
+    losses: np.ndarray,
+    trial_ids: np.ndarray,
+    event_ids: np.ndarray,
+    num_trials: int,
+    layers: list[LayerElTarget],
+    blend_weight: float,
+    annual_frequency_lambda: float | None,
+    threshold_m: float | None,
+) -> tuple[list[CurvePoint], float | None]:
+    """Fit a short severity curve so layer expected loss meets the blended target.
+
+    When a layer attaches below the Pareto threshold, event frequency is thinned
+    toward the fitted lambda. The factor cannot exceed 1, because an uplift
+    cannot create events.
+    """
+    usable = [layer for layer in layers if float(layer.limit) > 0 and float(layer.target_el) >= 0]
+    if not usable or losses.size == 0 or blend_weight <= 1e-6:
+        return [], None
+
+    knots = _calibration_knots(usable)
+    factors = np.ones(len(knots), dtype=np.float64)
+    w = max(0.0, min(1.0, float(blend_weight)))
+    freq = 1.0
+    below_threshold = threshold_m is not None and any(float(layer.attachment) + 1e-9 < float(threshold_m) for layer in usable)
+    if below_threshold and annual_frequency_lambda is not None and float(annual_frequency_lambda) > 0 and num_trials > 0:
+        rate = float(losses.shape[0]) / float(num_trials)
+        if rate > 1e-12:
+            raw = max(0.05, min(1.0, float(annual_frequency_lambda) / rate))
+            freq = 1.0 + w * (raw - 1.0)
+
+    keep = frequency_keep_mask(event_ids, freq) if freq < 0.999 else None
+    base = [
+        _occurrence_layer_el(losses, trial_ids, num_trials, layer.attachment, layer.limit, layer.reinstatements)
+        for layer in usable
+    ]
+    targets = [(1.0 - w) * base_el + w * float(layer.target_el) for base_el, layer in zip(base, usable)]
+    owners: list[list[int]] = [[] for _ in knots]
+    for index, layer in enumerate(usable):
+        owners[_knot_index(knots, float(layer.attachment))].append(index)
+
+    work = np.empty_like(losses)
+
+    def el_at(layer: LayerElTarget) -> float:
+        return _occurrence_layer_el(work, trial_ids, num_trials, layer.attachment, layer.limit, layer.reinstatements)
+
+    def paint(values: np.ndarray) -> None:
+        np.multiply(losses, np.interp(losses, knots, values), out=work)
+        np.maximum(work, 0.0, out=work)
+        if keep is not None:
+            work[~keep] = 0.0
+
+    for _ in range(2):
+        for knot_i in range(len(knots) - 1, -1, -1):
+            controlled = owners[knot_i]
+            if not controlled:
+                continue
+            lo, hi = 0.2, 5.0
+            for _step in range(10):
+                mid = (lo + hi) / 2.0
+                factors[knot_i] = mid
+                paint(factors)
+                error = 0.0
+                for layer_i in controlled:
+                    error += el_at(usable[layer_i]) - targets[layer_i]
+                if error > 0:
+                    hi = mid
+                else:
+                    lo = mid
+            factors[knot_i] = (lo + hi) / 2.0
+
+    points: list[CurvePoint] = []
+    seen: set[float] = set()
+    for threshold, factor in zip(knots, factors):
+        thr = round(float(threshold), 3)
+        if thr in seen:
+            continue
+        seen.add(thr)
+        points.append(CurvePoint(loss_threshold=thr, factor=round(max(0.2, min(5.0, float(factor))), 4)))
+    stored_freq = round(freq, 4) if freq < 0.999 else None
+    return points, stored_freq
+
+
+@dataclass
+class CalibrationFit:
+    matched_region_perils: list[str]
+    curve_points: list[CurvePoint]
+    ep_preview: list[CalibrateEpRow]
+    unadjusted_aal: float
+    current_adjusted_aal: float
+    proposed_adjusted_aal: float
+    frequency_factor: float | None
+    calibration_mode: Literal["OEP", "LAYER_EL"]
 
 
 def calibrate_uplift_curve(
@@ -572,33 +859,73 @@ def calibrate_uplift_curve(
     *,
     current_rules: list[Any] | None = None,
     reset_to_unadjusted: bool = False,
-) -> tuple[list[str], list[CurvePoint], list[CalibrateEpRow], float, float, float]:
-    """Compute piecewise severity CurvePoint[] + full before/current/proposed EP preview."""
-    rp_filter = _matching_rp_ids(peril)
-    if rp_filter is None:
-        matched_rps = list(REGION_PERILS)
-        mask = np.ones(yelt.losses.shape[0], dtype=bool)
+    region_peril_keys: list[str] | None = None,
+    calibration_mode: Literal["OEP", "LAYER_EL"] = "OEP",
+    layers: list[LayerElTarget] | None = None,
+    annual_frequency_lambda: float | None = None,
+    threshold_m: float | None = None,
+) -> CalibrationFit:
+    """Piecewise severity curve and an EP preview, scoped to the given region-perils.
+
+    ``region_peril_keys`` limits the events that are fitted. None keeps the
+    peril-wide match used before structure filters were applied.
+    """
+    if region_peril_keys is not None:
+        matched_rps = [key for key in region_peril_keys if key in RP_TO_ID]
+        ids = [int(RP_TO_ID[key]) for key in matched_rps]
+        mask = np.isin(yelt.rp_ids, ids) if ids else np.zeros(yelt.losses.shape[0], dtype=bool)
     else:
-        matched_rps = [REGION_PERILS[i] for i in sorted(rp_filter) if 0 <= i < len(REGION_PERILS)]
-        mask = np.isin(yelt.rp_ids, list(rp_filter))
+        rp_filter = _matching_rp_ids(peril)
+        if rp_filter is None:
+            matched_rps = list(REGION_PERILS)
+            mask = np.ones(yelt.losses.shape[0], dtype=bool)
+        else:
+            matched_rps = [REGION_PERILS[i] for i in sorted(rp_filter) if 0 <= i < len(REGION_PERILS)]
+            mask = np.isin(yelt.rp_ids, list(rp_filter))
 
     n_trials = max(1, int(yelt.num_trials))
     t_sub = yelt.trial_ids[mask]
     rp_sub = yelt.rp_ids[mask]
+    e_sub = yelt.event_ids[mask]
     l_unadj = np.asarray(yelt.losses[mask], dtype=np.float64)
 
     unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials)
     unadj_aal = float(np.sum(l_unadj)) / float(n_trials)
 
-    l_cur = _apply_rules_preview(l_unadj, rp_sub, list(current_rules or []))
+    l_cur = _apply_rules_preview(l_unadj, rp_sub, list(current_rules or []), e_sub)
     cur_oep_vec, cur_aep_vec = _oep_aep_by_trial(t_sub, l_cur, n_trials)
     cur_aal = float(np.sum(l_cur)) / float(n_trials)
 
     w = max(0.0, min(1.0, float(blend_weight_pct) / 100.0))
     target_by_rp = {int(round(p.return_period)): float(p.target_loss) for p in target_rp_curve}
-
+    layer_targets = list(layers or [])
+    mode_used: Literal["OEP", "LAYER_EL"] = "OEP"
+    freq_factor: float | None = None
     dedup: list[CurvePoint] = []
-    if not reset_to_unadjusted:
+
+    if reset_to_unadjusted:
+        l_prop = l_unadj.copy()
+    elif calibration_mode == "LAYER_EL" and layer_targets:
+        mode_used = "LAYER_EL"
+        dedup, freq_factor = _fit_layer_el_curve(
+            l_unadj,
+            t_sub,
+            e_sub,
+            n_trials,
+            layer_targets,
+            w,
+            annual_frequency_lambda,
+            threshold_m,
+        )
+        if dedup:
+            l_prop = np.maximum(0.0, l_unadj * _interpolate_curve_vec(l_unadj, dedup))
+            if freq_factor is not None and freq_factor < 0.999:
+                keep = frequency_keep_mask(e_sub, freq_factor)
+                l_prop = l_prop.copy()
+                l_prop[~keep] = 0.0
+        else:
+            l_prop = l_unadj.copy()
+    else:
         raw_pts: list[tuple[float, float]] = []
         for pt in sorted(target_rp_curve, key=lambda p: p.return_period):
             model_val = _rp_value(unadj_oep_vec, pt.return_period)
@@ -613,12 +940,11 @@ def calibrate_uplift_curve(
             if thr not in seen_thr:
                 seen_thr.add(thr)
                 dedup.append(CurvePoint(loss_threshold=thr, factor=fac))
+        if dedup:
+            l_prop = np.maximum(0.0, l_unadj * _interpolate_curve_vec(l_unadj, dedup))
+        else:
+            l_prop = l_unadj.copy()
 
-    if reset_to_unadjusted or not dedup:
-        l_prop = l_unadj.copy()
-    else:
-        cf = _interpolate_curve_vec(l_unadj, dedup)
-        l_prop = np.maximum(0.0, l_unadj * cf)
     prop_oep_vec, prop_aep_vec = _oep_aep_by_trial(t_sub, l_prop, n_trials)
     prop_aal = float(np.sum(l_prop)) / float(n_trials)
 
@@ -635,4 +961,13 @@ def calibrate_uplift_curve(
         )
         for rp in RESHA_RPS
     ]
-    return matched_rps, dedup, ep_rows, round(unadj_aal, 4), round(cur_aal, 4), round(prop_aal, 4)
+    return CalibrationFit(
+        matched_region_perils=matched_rps,
+        curve_points=dedup,
+        ep_preview=ep_rows,
+        unadjusted_aal=round(unadj_aal, 4),
+        current_adjusted_aal=round(cur_aal, 4),
+        proposed_adjusted_aal=round(prop_aal, 4),
+        frequency_factor=freq_factor,
+        calibration_mode=mode_used,
+    )

@@ -52,6 +52,8 @@ from app.engine.yelt_reshaper import (
     YeltReshapeResponse,
     calibrate_uplift_curve,
     reshape_yelt_curve,
+    resolve_calibration_keys,
+    uplift_rules_for_calibration,
 )
 from app.services.uw_memo import (
     UwMemoResponse,
@@ -2055,42 +2057,51 @@ def create_extended_router(
         prog = contract_to_programme_deal(c)
         if not (prog.sim_set_id or "").strip():
             raise HTTPException(status_code=422, detail="No YELT is stored for this programme.")
+        source_pairs = contract_store.uplift_source_pairs(programme_id)
+        scope = resolve_calibration_keys(prog.graph, req.peril, req.region_peril_keys, source_pairs)
+        if not scope:
+            available = ", ".join(sorted(source_pairs)) or "none"
+            if req.apply_to_uplift_set:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"No in-scope {req.peril.upper()} region-perils on this structure. "
+                        f"Available on the loss source: {available}."
+                    ),
+                )
+            return CalibrateUpliftResponse(
+                programme_id=programme_id,
+                peril=req.peril.upper(),
+                matched_region_perils=[],
+                blend_weight_pct=req.blend_weight_pct,
+                calibration_mode=req.calibration_mode,
+                note="No in-scope region-perils for this peril on the structure.",
+            )
         yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
-        matched_rps, curve_pts, ep_rows, u_aal, c_aal, p_aal = calibrate_uplift_curve(
+        fit = calibrate_uplift_curve(
             yelt,
             req.peril,
             req.target_rp_curve,
             req.blend_weight_pct,
             current_rules=list(c.uplift_set.rules),
             reset_to_unadjusted=req.reset_to_unadjusted,
+            region_peril_keys=scope,
+            calibration_mode=req.calibration_mode,
+            layers=req.layers,
+            annual_frequency_lambda=req.annual_frequency_lambda,
+            threshold_m=req.threshold_m,
         )
         applied = False
         if req.apply_to_uplift_set:
-            from app.models.domain import UpliftRule
-
-            # Only region-perils that actually exist on the programme's loss source may carry uplift rows.
-            source_pairs = contract_store.uplift_source_pairs(programme_id)
-            target_rps = [rp for rp in matched_rps if rp in source_pairs]
-            if not target_rps:
-                available = ", ".join(sorted(source_pairs)) or "none"
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"No {req.peril.upper()} region-perils on this programme's loss source to skew. "
-                        f"Available: {available}."
-                    ),
-                )
-            existing_rules = [r for r in c.uplift_set.rules if r.region_peril_key not in target_rps]
-            new_rules = list(existing_rules)
-            if not req.reset_to_unadjusted and curve_pts:
-                for rp_key in target_rps:
-                    new_rules.append(
-                        UpliftRule(
-                            region_peril_key=rp_key,
-                            flat_severity_factor=1.0,
-                            curve_points=curve_pts,
-                        )
-                    )
+            new_rules = uplift_rules_for_calibration(
+                list(c.uplift_set.rules),
+                scope,
+                fit.curve_points,
+                reset=req.reset_to_unadjusted,
+                calibration_source=req.calibration_source,
+                calibration_mode=fit.calibration_mode,
+                frequency_factor=fit.frequency_factor,
+            )
             try:
                 updated = contract_store.update_uplifts(programme_id, new_rules)
             except ValueError as exc:
@@ -2100,18 +2111,32 @@ def create_extended_router(
             if on_contracts_changed is not None:
                 on_contracts_changed()
             applied = True
+        if req.reset_to_unadjusted:
+            note = "Reset the in-scope uplift to unadjusted (1.0×)."
+        elif fit.calibration_mode == "LAYER_EL" and fit.frequency_factor is not None:
+            note = (
+                "Layer expected loss matched on the platform for "
+                + ", ".join(scope)
+                + f". Frequency scaled to {fit.frequency_factor:.2f}× because a layer attaches below the fit threshold."
+            )
+        elif fit.calibration_mode == "LAYER_EL":
+            note = "Layer expected loss matched on the platform for " + ", ".join(scope) + "."
+        else:
+            note = "OEP severity curve scoped to " + ", ".join(scope) + "."
         return CalibrateUpliftResponse(
             programme_id=programme_id,
             peril=req.peril.upper(),
-            matched_region_perils=matched_rps,
+            matched_region_perils=scope,
             blend_weight_pct=req.blend_weight_pct,
-            curve_points=curve_pts,
-            ep_preview=ep_rows,
-            unadjusted_aal=u_aal,
-            current_adjusted_aal=c_aal,
-            proposed_adjusted_aal=p_aal,
+            curve_points=fit.curve_points,
+            ep_preview=fit.ep_preview,
+            unadjusted_aal=fit.unadjusted_aal,
+            current_adjusted_aal=fit.current_adjusted_aal,
+            proposed_adjusted_aal=fit.proposed_adjusted_aal,
             applied=applied,
-            note="Reset peril uplift to Unadjusted (1.0×)." if req.reset_to_unadjusted else "Piecewise severity curve previewed/applied to programme Adjusted View (UpliftSet) — flows into Structuring Studio, Deal Analytics, Portfolio Returns, Euler Co-TVaR, and Optimizer.",
+            note=note,
+            frequency_factor=fit.frequency_factor,
+            calibration_mode=fit.calibration_mode,
         )
 
     @router.post("/api/programmes/{programme_id}/reshape-yelt", response_model=YeltReshapeResponse)

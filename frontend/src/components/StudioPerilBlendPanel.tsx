@@ -13,6 +13,12 @@ import {
   saveProgrammePerilModels,
   type FittedPerilModel,
 } from '../utils/paretoMath';
+import {
+  buildCalibrateUpliftBody,
+  layerElCalibrationTargets,
+  mimicParetoDefaults,
+  type CalibrationMode,
+} from '../utils/paretoCalibration';
 
 interface LayerPerilCatElRow {
   layerId: string;
@@ -71,6 +77,8 @@ interface CalibrateUpliftResponse {
   proposedAdjustedAal: number;
   applied: boolean;
   note: string;
+  frequencyFactor?: number | null;
+  calibrationMode?: CalibrationMode;
 }
 
 type SkewMimicMode = 'PARETO' | 'BURN' | 'CUSTOM';
@@ -375,9 +383,11 @@ export function StudioPerilBlendPanel({
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
   // Decoupled interactive Skew Adjusted View workbench state
+  const paretoStart = mimicParetoDefaults();
   const [skewOpen, setSkewOpen] = useState(false);
-  const [mimicMode, setMimicMode] = useState<SkewMimicMode>('PARETO');
-  const [skewStrengthPct, setSkewStrengthPct] = useState<number>(50);
+  const [mimicMode, setMimicMode] = useState<SkewMimicMode>(paretoStart.mimicMode);
+  const [skewStrengthPct, setSkewStrengthPct] = useState<number>(paretoStart.blendWeightPct);
+  const [calibrationMode, setCalibrationMode] = useState<CalibrationMode>(paretoStart.calibrationMode);
   const [customTargets, setCustomTargets] = useState<Record<number, string>>({});
   const [previewData, setPreviewData] = useState<CalibrateUpliftResponse | null>(null);
 
@@ -450,32 +460,47 @@ export function StudioPerilBlendPanel({
   });
 
   const runCalibrateMut = useMutation({
-    mutationFn: async (opts: { apply: boolean; reset?: boolean }) => {
-      const targetRpCurve = opts.reset ? [] : parsedTargetCurve;
+    mutationFn: async (opts: {
+      apply: boolean;
+      reset?: boolean;
+      blendWeightPct?: number;
+      calibrationMode?: CalibrationMode;
+      mimicMode?: SkewMimicMode;
+    }) => {
+      const body = buildCalibrateUpliftBody({
+        programmeId,
+        peril: selectedPeril || 'ALL',
+        graph: draftGraph,
+        mimicMode: opts.mimicMode ?? mimicMode,
+        blendWeightPct: opts.blendWeightPct ?? skewStrengthPct,
+        calibrationMode: opts.calibrationMode ?? calibrationMode,
+        model: activeModel,
+        targetRpCurve: parsedTargetCurve,
+        apply: opts.apply,
+        reset: Boolean(opts.reset),
+      });
       try {
         return await postJson<CalibrateUpliftResponse>(
           `/api/programmes/${encodeURIComponent(programmeId)}/calibrate-uplift`,
-          {
-            programmeId,
-            peril: selectedPeril || 'ALL',
-            targetRpCurve,
-            blendWeightPct: mimicMode === 'CUSTOM' ? 100 : skewStrengthPct,
-            applyToUpliftSet: opts.apply,
-            resetToUnadjusted: Boolean(opts.reset),
-          },
+          body,
         );
       } catch (err) {
         const msg = String((err as Error)?.message ?? '');
         if (!/not found|404/i.test(msg)) throw err;
-        // Fallback when backend hasn't finished deploying /calibrate-uplift: apply curvePoints directly via live PUT /uplifts
+        // Fallback when the calibrate route is not on this build yet: write the preview curve through the uplift save.
         if (opts.apply) {
-          const matchedRps = (programme.regionPerils ?? []).filter(
+          const explicit = Object.prototype.hasOwnProperty.call(body, 'regionPerilKeys');
+          const perilKeys = (programme.regionPerils ?? []).filter(
             (rp) => !selectedPeril || selectedPeril === 'ALL' || rp.toUpperCase().endsWith(`-${selectedPeril}`),
           );
-          const targetRps = matchedRps.length > 0 ? matchedRps : ['ALL'];
+          const targetRps = explicit ? (body.regionPerilKeys as string[]) : perilKeys;
+          if (targetRps.length === 0) {
+            throw new Error('No in-scope region-perils for this peril on the structure.');
+          }
           const existingRules = (programme.upliftSet?.rules ?? []).filter(
             (r) => !targetRps.includes(r.regionPerilKey),
           );
+          const source = body.calibrationSource === 'PARETO' ? 'PARETO' : null;
           const nextRules = opts.reset
             ? existingRules
             : [
@@ -488,6 +513,13 @@ export function StudioPerilBlendPanel({
                   flatSeverityFactor: 1.0,
                   curvePoints: previewData?.curvePoints ?? [],
                   additiveLoad: 0.0,
+                  ...(source
+                    ? {
+                        calibrationSource: 'PARETO' as const,
+                        calibrationMode: (body.calibrationMode as CalibrationMode) ?? null,
+                        frequencyFactor: previewData?.frequencyFactor ?? null,
+                      }
+                    : {}),
                 })),
               ];
           await api.updateUplifts(programmeId, nextRules);
@@ -495,14 +527,16 @@ export function StudioPerilBlendPanel({
             programmeId,
             peril: selectedPeril || 'ALL',
             matchedRegionPerils: targetRps,
-            blendWeightPct: skewStrengthPct,
+            blendWeightPct: Number(body.blendWeightPct),
             curvePoints: opts.reset ? [] : (previewData?.curvePoints ?? []),
             epPreview: previewData?.epPreview ?? [],
             unadjustedAal: previewData?.unadjustedAal ?? 0,
             currentAdjustedAal: previewData?.currentAdjustedAal ?? 0,
             proposedAdjustedAal: previewData?.proposedAdjustedAal ?? 0,
             applied: true,
-            note: opts.reset ? 'Reset peril to Unadjusted (1.0×).' : 'Applied curve to Adjusted View.',
+            frequencyFactor: source ? previewData?.frequencyFactor ?? null : null,
+            calibrationMode: (body.calibrationMode as CalibrationMode) ?? 'OEP',
+            note: opts.reset ? 'Reset the in-scope uplift to unadjusted (1.0×).' : 'Applied curve to the adjusted view.',
           };
         }
         throw new Error('Preview endpoint is still deploying on the backend — try again in a moment.');
@@ -641,6 +675,10 @@ export function StudioPerilBlendPanel({
   }, [yeltPreview, previewData, parsedTargetCurve, parsedAepTargets]);
 
   const isPreviewPending = runCalibrateMut.isPending || dealReshapeMut.isPending;
+  const layerTargetsReady =
+    calibrationMode === 'LAYER_EL' &&
+    mimicMode === 'PARETO' &&
+    layerElCalibrationTargets(draftGraph, activeModel).length > 0;
 
   const handleUnifiedPreview = () => {
     if (usesDealYeltMode) {
@@ -805,8 +843,19 @@ export function StudioPerilBlendPanel({
                 type="button"
                 className={`tab ${mimicMode === 'PARETO' ? 'active' : ''}`}
                 disabled={!activeModel}
-                title={activeModel ? `Populate OEP targets from saved ${activeModel.modelFamily} curve` : 'Save a Pareto/GPD fit in Burn & Claims first'}
-                onClick={() => setMimicMode('PARETO')}
+                title={activeModel ? `Match the structure's layer expected loss to the saved ${activeModel.modelFamily} curve` : 'Save a Pareto/GPD fit in Burn & Claims first'}
+                onClick={() => {
+                  const next = mimicParetoDefaults();
+                  setMimicMode(next.mimicMode);
+                  setSkewStrengthPct(next.blendWeightPct);
+                  setCalibrationMode(next.calibrationMode);
+                  runCalibrateMut.mutate({
+                    apply: false,
+                    blendWeightPct: next.blendWeightPct,
+                    calibrationMode: next.calibrationMode,
+                    mimicMode: next.mimicMode,
+                  });
+                }}
               >
                 Mimic {activeModel ? activeModel.modelFamily : 'Pareto'}
               </button>
@@ -814,19 +863,51 @@ export function StudioPerilBlendPanel({
                 type="button"
                 className={`tab ${mimicMode === 'BURN' ? 'active' : ''}`}
                 disabled={!activeModel || !(activeModel.trendedEvents?.length)}
-                onClick={() => setMimicMode('BURN')}
+                onClick={() => {
+                  setMimicMode('BURN');
+                  setCalibrationMode('OEP');
+                  runCalibrateMut.mutate({ apply: false, calibrationMode: 'OEP', mimicMode: 'BURN' });
+                }}
               >
                 Mimic Historical Burn
               </button>
               <button
                 type="button"
                 className={`tab ${mimicMode === 'CUSTOM' ? 'active' : ''}`}
-                onClick={() => setMimicMode('CUSTOM')}
+                onClick={() => {
+                  setMimicMode('CUSTOM');
+                  setCalibrationMode('OEP');
+                }}
               >
                 Custom Targets
               </button>
             </div>
           </div>
+
+          {mimicMode === 'PARETO' && !usesDealYeltMode && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Calibration</span>
+              <button
+                type="button"
+                className={`tab ${calibrationMode === 'LAYER_EL' ? 'active' : ''}`}
+                data-testid="calibration-mode-layer-el"
+                onClick={() => setCalibrationMode('LAYER_EL')}
+              >
+                Layer EL (recommended)
+              </button>
+              <button
+                type="button"
+                className={`tab ${calibrationMode === 'OEP' ? 'active' : ''}`}
+                data-testid="calibration-mode-oep"
+                onClick={() => setCalibrationMode('OEP')}
+              >
+                OEP curve
+              </button>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 520 }}>
+                Layer EL fits the structure's layers so cat model expected loss lines up with the fitted Pareto. The platform writes that curve only on in-scope region-perils.
+              </span>
+            </div>
+          )}
 
           {/* Row 1: Severity, Frequency, Clustering & Scope controls all in one place */}
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 10 }}>
@@ -923,18 +1004,27 @@ export function StudioPerilBlendPanel({
             )}
 
             {mimicMode !== 'CUSTOM' && !usesDealYeltMode && (
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-                Pull Toward Target ({skewStrengthPct}%)
-                <input
-                  type="range"
-                  min={10}
-                  max={100}
-                  step={5}
-                  value={skewStrengthPct}
-                  onChange={(e) => setSkewStrengthPct(Number(e.target.value))}
-                  style={{ width: 120 }}
-                />
-              </label>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+                <span>Pull Toward Target ({skewStrengthPct}%)</span>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={skewStrengthPct}
+                    onChange={(e) => setSkewStrengthPct(Number(e.target.value))}
+                    style={{ width: 120 }}
+                    aria-label="Pull toward target"
+                  />
+                  <button type="button" className="btn btn-ghost" style={{ fontSize: 10.5, padding: '2px 6px' }} onClick={() => setSkewStrengthPct(100)}>
+                    100% match
+                  </button>
+                  <button type="button" className="btn btn-ghost" style={{ fontSize: 10.5, padding: '2px 6px' }} onClick={() => setSkewStrengthPct(50)}>
+                    50% credibility
+                  </button>
+                </div>
+              </div>
             )}
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
@@ -966,6 +1056,7 @@ export function StudioPerilBlendPanel({
                     const v = e.target.value;
                     setCustomTargets((prev) => ({ ...prev, [rp]: v }));
                     setMimicMode('CUSTOM');
+                    setCalibrationMode('OEP');
                   }}
                   style={{ width: 70, textAlign: 'right', fontSize: 11 }}
                 />
@@ -1051,7 +1142,7 @@ export function StudioPerilBlendPanel({
             <button
               type="button"
               className="btn"
-              disabled={isPreviewPending || (!usesDealYeltMode && parsedTargetCurve.length === 0)}
+              disabled={isPreviewPending || (!usesDealYeltMode && parsedTargetCurve.length === 0 && !layerTargetsReady)}
               onClick={handleUnifiedApply}
             >
               {isPreviewPending
@@ -1071,7 +1162,9 @@ export function StudioPerilBlendPanel({
             <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
               {usesDealYeltMode
                 ? 'Saves a deal-specific YELT (frequency/clustering/AEP) for this programme only — rolls up cleanly with unmodified deals.'
-                : 'Updates UpliftSet severity curve — set Frequency × or add an AEP Target above to reshape this deal’s YELT.'}
+                : layerTargetsReady
+                  ? 'Matches layer expected loss on the structure’s in-scope region-perils and writes a Pareto-fitted severity curve.'
+                  : 'Updates the uplift severity curve on the structure’s in-scope region-perils.'}
             </span>
           </div>
 

@@ -46,6 +46,11 @@ export interface UpliftRule {
   minLoss?: number | null;
   maxLoss?: number | null;
   note?: string | null;
+  /** PARETO when the curve was written by Pareto calibration. Absent on a hand-entered uplift. */
+  calibrationSource?: 'PARETO' | null;
+  calibrationMode?: 'OEP' | 'LAYER_EL' | null;
+  /** Event-frequency scale applied with the curve. 1 means severity only. */
+  frequencyFactor?: number | null;
 }
 
 export interface UpliftSet {

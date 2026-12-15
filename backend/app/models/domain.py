@@ -95,6 +95,11 @@ class UpliftRule(CamelModel):
     min_loss: float | None = None
     max_loss: float | None = None
     note: str | None = None
+    # Set only when the curve was written by Pareto calibration, so the house
+    # table can tell it apart from a hand-entered uplift.
+    calibration_source: str | None = None
+    calibration_mode: str | None = None
+    frequency_factor: float | None = Field(default=None, ge=0.05, le=1.0)
 
     @model_validator(mode="before")
     @classmethod
@@ -112,11 +117,37 @@ class UpliftRule(CamelModel):
             ("additiveLoad", "additive_load"),
             ("minLoss", "min_loss"),
             ("maxLoss", "max_loss"),
+            ("calibrationSource", "calibration_source"),
+            ("calibrationMode", "calibration_mode"),
+            ("frequencyFactor", "frequency_factor"),
         ):
             if camel in raw and snake not in raw:
                 raw[snake] = raw.pop(camel)
             else:
                 raw.pop(camel, None)
+
+        source = raw.get("calibration_source")
+        if isinstance(source, str):
+            source = source.strip().upper() or None
+        raw["calibration_source"] = "PARETO" if source == "PARETO" else None
+
+        mode = raw.get("calibration_mode")
+        if isinstance(mode, str):
+            mode = mode.strip().upper() or None
+        raw["calibration_mode"] = mode if raw["calibration_source"] == "PARETO" and mode in ("OEP", "LAYER_EL") else None
+
+        freq = raw.get("frequency_factor")
+        if raw["calibration_source"] != "PARETO" or freq is None or freq == "":
+            raw["frequency_factor"] = None
+        else:
+            try:
+                number = float(freq)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("frequency factor must be a number") from exc
+            if not math.isfinite(number) or number >= 0.999:
+                raw["frequency_factor"] = None
+            else:
+                raw["frequency_factor"] = max(0.05, min(1.0, number))
 
         def present(*names: str) -> bool:
             return any(name in raw and raw[name] is not None for name in names)

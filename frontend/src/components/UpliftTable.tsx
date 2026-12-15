@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   appliedUpliftFactor,
+  paretoCurveSummary,
   perilLabel,
   regionLabel,
   type UpliftDraftRow,
@@ -116,8 +117,14 @@ export function UpliftTable({
             <tbody>
               {rows.map((row) => {
                 const applied = appliedUpliftFactor(row.growthFactor, row.itvLoad, row.leLoad);
+                const pareto = row.calibrationSource === 'PARETO';
+                const curveNote = paretoCurveSummary(row);
                 return (
-                  <tr key={row.regionPerilKey} data-testid={`uplift-row-${row.regionPerilKey}`}>
+                  <tr
+                    key={row.regionPerilKey}
+                    className={pareto ? 'uplift-row-pareto' : undefined}
+                    data-testid={`uplift-row-${row.regionPerilKey}`}
+                  >
                     <td>
                       <div className="uplift-pair">
                         <span>{regionLabel(row.region)}</span>
@@ -126,8 +133,12 @@ export function UpliftTable({
                     </td>
                     <td>
                       <div className="uplift-pair">
-                        <span>{perilLabel(row.peril)}</span>
+                        <span>
+                          {perilLabel(row.peril)}
+                          {pareto ? <span className="uplift-pareto-badge">Pareto-fitted</span> : null}
+                        </span>
                         <span className="mono uplift-code">{row.peril}</span>
+                        {curveNote ? <span className="uplift-curve-note">{curveNote}</span> : null}
                       </div>
                     </td>
                     <td className="num">

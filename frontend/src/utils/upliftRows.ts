@@ -16,6 +16,9 @@ export interface UpliftDraftRow {
   minLoss?: number | null;
   maxLoss?: number | null;
   note?: string | null;
+  calibrationSource?: 'PARETO' | null;
+  calibrationMode?: 'OEP' | 'LAYER_EL' | null;
+  frequencyFactor?: number | null;
 }
 
 /** Names for region codes the loss files and filters already use. Unknown codes stay as the code. */
@@ -61,6 +64,43 @@ export function appliedUpliftFactor(growthFactor: number, itvLoad: number, leLoa
   return growthFactor * itvLoad * leLoad;
 }
 
+function formatMillions(value: number): string {
+  const abs = Math.abs(value);
+  const digits = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
+  const text = value.toFixed(digits).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return `$${text}m`;
+}
+
+/** Knot range and frequency for a Pareto-fitted row. Null for a hand-entered uplift. */
+export function paretoCurveSummary(row: Pick<UpliftDraftRow, 'calibrationSource' | 'curvePoints' | 'frequencyFactor'>): string | null {
+  if (row.calibrationSource !== 'PARETO') return null;
+  const points = [...(row.curvePoints ?? [])]
+    .filter((point) => Number.isFinite(point.lossThreshold) && Number.isFinite(point.factor))
+    .sort((a, b) => a.lossThreshold - b.lossThreshold);
+  const bits: string[] = [];
+  if (points.length) {
+    const factors = points.map((point) => point.factor);
+    const lo = Math.min(...factors);
+    const hi = Math.max(...factors);
+    const range = Math.abs(lo - hi) < 0.005 ? `${lo.toFixed(2)}×` : `${lo.toFixed(2)}–${hi.toFixed(2)}×`;
+    const knots = points.map((point) => `${formatMillions(point.lossThreshold)}→${point.factor.toFixed(2)}×`).join(', ');
+    bits.push(`${range} at ${knots}`);
+  }
+  if (row.frequencyFactor != null && Math.abs(row.frequencyFactor - 1) > 0.01) {
+    bits.push(`frequency ${row.frequencyFactor.toFixed(2)}×`);
+  }
+  return bits.length ? bits.join(' · ') : null;
+}
+
+function paretoFields(rule: UpliftRule | undefined): Pick<UpliftDraftRow, 'calibrationSource' | 'calibrationMode' | 'frequencyFactor'> {
+  if (rule?.calibrationSource !== 'PARETO') {
+    return { calibrationSource: null, calibrationMode: null, frequencyFactor: null };
+  }
+  const mode = rule.calibrationMode === 'LAYER_EL' || rule.calibrationMode === 'OEP' ? rule.calibrationMode : null;
+  const frequency = rule.frequencyFactor != null && Math.abs(rule.frequencyFactor - 1) > 0.01 ? rule.frequencyFactor : null;
+  return { calibrationSource: 'PARETO', calibrationMode: mode, frequencyFactor: frequency };
+}
+
 export function factorsFromRule(rule: UpliftRule | undefined): {
   growthFactor: number;
   itvLoad: number;
@@ -103,6 +143,7 @@ export function upliftRowsFromSource(files: LossFileRef[], rules: UpliftRule[]):
       minLoss: rule?.minLoss,
       maxLoss: rule?.maxLoss,
       note: rule?.note,
+      ...paretoFields(rule),
     });
   }
   rows.sort((a, b) => a.region.localeCompare(b.region) || a.peril.localeCompare(b.peril));
@@ -118,6 +159,7 @@ export function upliftRowsFromSource(files: LossFileRef[], rules: UpliftRule[]):
       minLoss: allRule.minLoss,
       maxLoss: allRule.maxLoss,
       note: allRule.note,
+      ...paretoFields(allRule),
     });
   }
   return rows;
@@ -138,6 +180,13 @@ export function upliftRulesFromRows(rows: UpliftDraftRow[]): UpliftRule[] {
       minLoss: row.minLoss,
       maxLoss: row.maxLoss,
       note: row.note,
+      ...(row.calibrationSource === 'PARETO'
+        ? {
+            calibrationSource: 'PARETO' as const,
+            calibrationMode: row.calibrationMode ?? null,
+            frequencyFactor: row.frequencyFactor ?? null,
+          }
+        : {}),
     };
   });
 }
