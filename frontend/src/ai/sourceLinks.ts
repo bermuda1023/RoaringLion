@@ -28,6 +28,10 @@ export function destinationForSource(sourceId: string): SourceDestination | null
     const noteId = sourceId.slice('note:'.length).trim();
     return { tab: 'cms', subView: 'notes', noteId: noteId || undefined };
   }
+  if (sourceId.startsWith('uw-memo:')) return { tab: 'cms', subView: 'notes' };
+  if (sourceId.startsWith('file:')) return { tab: 'cms', subView: 'intake' };
+  if (sourceId.startsWith('burn.')) return { tab: 'cms', subView: 'burnclaims' };
+  if (sourceId.startsWith('cat.')) return { tab: 'modelsops', subView: null };
   if (PROFILE_SOURCES.has(sourceId)) return { tab: 'cms', subView: 'profile' };
   if (LAYER_SOURCES.has(sourceId) || sourceId.startsWith('layer.')) return { tab: 'cms', subView: 'layers' };
   if (sourceId === 'claims.count' || sourceId.startsWith('claims.')) return { tab: 'cms', subView: 'burnclaims' };

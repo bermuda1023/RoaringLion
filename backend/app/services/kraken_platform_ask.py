@@ -23,6 +23,11 @@ from app.models.enums import ContractDirection, NodeType, ProgrammeStatus
 from app.models.phase1 import ContractFull
 from app.services import llm_router
 from app.services.contracts import ContractStore
+from app.services.kraken_ask_context import (
+    build_platform_records,
+    named_programme_ids,
+    render_platform_answer,
+)
 from app.services.kraken_calcs import calculation_request, run_platform_calculation
 from app.services.kraken_ask import (
     AiSourceRef,
@@ -192,23 +197,28 @@ def _resolve(
     context = store.get_contract(context_id.strip()) if context_id and context_id.strip() else None
 
     named = _match_names(programmes, tokens)
+    if not named:
+        # A topic word must not hide the programme name. "deductible" is longer
+        # than "family", so the longest-token match misses American Family.
+        named_ids = named_programme_ids(programmes, question)
+        named = [item for item in programmes if item.programme_id in named_ids]
     used_open = False
     unresolved: str | None = None
     if named:
         chosen = named
-    elif wants_this or not tokens:
-        if context is not None:
-            chosen = [context]
-            used_open = True
-        elif wants_this and context_id:
-            chosen = []
-            unresolved = "The open programme was not found on the platform. No line size or portfolio contribution was calculated."
-        else:
-            chosen = []
-            unresolved = (
-                "Name a programme, or open one on the platform and ask about this deal. "
-                "No line size or portfolio contribution was calculated."
-            )
+    elif context is not None:
+        # The programme on screen is the subject when the question does not name another one.
+        chosen = [context]
+        used_open = True
+    elif context_id and context_id.strip():
+        chosen = []
+        unresolved = "The open programme was not found on the platform. No line size or portfolio contribution was calculated."
+    elif not tokens or wants_this:
+        chosen = []
+        unresolved = (
+            "Name a programme, or open one on the platform and ask about this deal. "
+            "No line size or portfolio contribution was calculated."
+        )
     else:
         chosen = []
         unresolved = (
@@ -386,10 +396,15 @@ def _data_only_body(
     used_open: bool,
     unresolved: str | None,
     question: str,
+    record_lines: list[str] | None = None,
 ) -> str:
     lines = [opening, "Location rows were not read."]
+    extra = [line for line in (record_lines or []) if line.strip()]
     if unresolved:
         lines.append(unresolved)
+        if extra:
+            lines.append("Saved platform records that match the question:")
+            lines.extend(extra)
         return "\n".join(lines)
     if year_note:
         lines.append(year_note)
@@ -403,8 +418,10 @@ def _data_only_body(
         lines.append(f"{omitted} further matching programmes are stored and are not listed here.")
     if "tiv" in question.lower() or "exposure" in question.lower():
         lines.append(
-            "Total insured value is not in this answer. This lookup uses the programme, bound terms, line, and portfolio contribution."
+            "Total insured value is not in this answer unless an exposure aggregate is quoted below. "
+            "Location rows were not read."
         )
+    lines.extend(extra)
     return "\n".join(lines)
 
 
@@ -432,7 +449,20 @@ _STRUCTURE_NODES = {
     NodeType.CASCADING_TOWER,
 }
 _CALC_NODES = {NodeType.PRICING_OUTPUT, NodeType.EP_OUTPUT}
-_LAYER_TERM_KEYS = ("limit", "attachment", "signedLine", "writtenLine", "rol", "depositPremium", "rarcPct")
+_LAYER_TERM_KEYS = (
+    "limit",
+    "attachment",
+    "occLimit",
+    "occAttachment",
+    "aggLimit",
+    "aggAttachment",
+    "signedLine",
+    "writtenLine",
+    "placedShare",
+    "rol",
+    "depositPremium",
+    "rarcPct",
+)
 _STORED_CALC_KEYS = (
     "expectedLoss",
     "el",
@@ -465,7 +495,16 @@ _GROK_SYSTEM = (
     "deal_analytics is the programme exceedance curve and marginal impact. "
     "When a calculationResult is present, explain that result in your own words. "
     "Use only figures in the result. If it lists missing inputs, say what is missing. "
-    "Do not discuss location-level exposure. Do not call tools. Do not describe a tool trace."
+    "Do not discuss location-level exposure. Do not call tools. Do not describe a tool trace. "
+    "underwritingNotes, attachedFiles, claims, asIfEvents, yearlyExposure, exposureAggregates, "
+    "catSummaries, and programmeDetails are stored platform records. "
+    "When those records already contain the answer, answer in your own words and cite the source. "
+    "Do not request a calculation for a figure those records already contain. "
+    "Citations look like Underwriting Notes — Executive Summary, Company Update.pdf · p. 6, "
+    "Claims Ledger, Historical Burn / As-If, Yearly Exposure & Trending Factors, or Cat Modeling. "
+    "An empty section or a missing file means it is not stored. Do not invent a figure, a name, or an event. "
+    "This application is the platform. "
+    "Ignored files are names only; do not invent their contents."
 )
 _PROVIDER_SILENT = (
     "The provider did not respond, so there is no answer. No figure was invented."
@@ -542,41 +581,6 @@ def _book_row(programme: ContractFull) -> dict[str, Any]:
     return row
 
 
-def _stored_portfolio_calcs() -> list[dict[str, Any]]:
-    """Scalar results already saved by the optimizer. The payload blob stays out of the prompt."""
-    try:
-        from app.db.database import get_session
-        from app.db.models import OptimizerPortfolioResultRecord
-
-        with get_session() as db:
-            rows = (
-                db.query(
-                    OptimizerPortfolioResultRecord.label,
-                    OptimizerPortfolioResultRecord.objective,
-                    OptimizerPortfolioResultRecord.status,
-                    OptimizerPortfolioResultRecord.expected_profit_m,
-                    OptimizerPortfolioResultRecord.tvar_250_m,
-                    OptimizerPortfolioResultRecord.mean_roc_pct,
-                )
-                .order_by(OptimizerPortfolioResultRecord.saved_at.desc())
-                .limit(5)
-                .all()
-            )
-    except Exception:
-        return []
-    return [
-        {
-            "label": row.label,
-            "objective": row.objective,
-            "status": row.status,
-            "expectedProfitM": row.expected_profit_m,
-            "tvar250M": row.tvar_250_m,
-            "meanRocPct": row.mean_roc_pct,
-        }
-        for row in rows
-    ]
-
-
 def _record_ask(lineage: Any, programme_id: str, section: str, provider: str, sourced_fallback: bool) -> str | None:
     try:
         manifest = lineage.record_manifest(
@@ -618,20 +622,39 @@ def _unexplained(result: dict[str, Any]) -> str:
     )
 
 
+def _record_sources(records: dict[str, Any]) -> list[AiSourceRef]:
+    sources: list[AiSourceRef] = []
+    for item in records.get("sources") or []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        sources.append(
+            AiSourceRef(
+                id=str(item.get("id") or ""),
+                label=str(item.get("label") or ""),
+                detail=str(item.get("detail") or ""),
+            )
+        )
+    return sources
+
+
 def _ask_grok(
     store: ContractStore,
     req: AskKrakenRequest,
     lineage: Any,
     question: str,
     model: str,
+    *,
+    book: list[dict[str, Any]],
+    records: dict[str, Any],
 ) -> AskKrakenResponse:
-    """Send the stored book. Run one real calculation when the model asks for it."""
-    book = [_book_row(programme) for programme in _sort_programmes(store.list_contracts())]
+    """Send the stored book and platform records. Run one calculation when the model asks."""
     payload: dict[str, Any] = {
         "question": question,
+        "screen": req.screen or "",
         "openProgrammeId": req.context_programme_id,
         "book": book,
-        "storedCalcResults": _stored_portfolio_calcs(),
+        "storedCalcResults": records.get("optimizerResults") or [],
+        "platformRecords": records,
     }
     parsed, provider, used_model = _call_grok(payload)
     request = calculation_request(parsed)
@@ -673,7 +696,7 @@ def _ask_grok(
         instruction=None,
         provider_used=provider,
         model_used=used_model,
-        sources=[],
+        sources=_record_sources(records),
         comparison=PriorBoundComparison(
             current_programme_id=programme_id,
             comparable=False,
@@ -685,6 +708,29 @@ def _ask_grok(
     )
 
 
+def _prepare_question(
+    store: ContractStore,
+    req: AskKrakenRequest,
+    question: str,
+) -> tuple[list[ContractFull], list[dict[str, Any]], dict[str, Any], list[ContractFull], str | None, bool, str | None]:
+    """Load programmes and records. Sessions opened here are closed before return."""
+    programmes = _sort_programmes(store.list_contracts())
+    chosen, year_note, used_open, unresolved = _resolve(store, question, req.context_programme_id)
+    focus = {programme.programme_id for programme in chosen}
+    open_id = (req.context_programme_id or "").strip()
+    if open_id:
+        focus.add(open_id)
+    book = [_book_row(programme) for programme in programmes]
+    records = build_platform_records(
+        programmes,
+        book_rows=book,
+        question=question,
+        focus_ids=focus,
+        screen=(req.screen or "").strip(),
+    )
+    return programmes, book, records, chosen, year_note, used_open, unresolved
+
+
 def ask_platform_question(
     store: ContractStore,
     req: AskKrakenRequest,
@@ -692,20 +738,23 @@ def ask_platform_question(
     question: str,
 ) -> AskKrakenResponse:
     active, resolved_model, _key, _url = llm_router.resolve_active_provider()
+    _programmes, book, records, chosen, year_note, used_open, unresolved = _prepare_question(store, req, question)
     if active == "GROK":
-        return _ask_grok(store, req, lineage, question, resolved_model)
-    chosen, year_note, used_open, unresolved = _resolve(store, question, req.context_programme_id)
-    contracts = store.list_contracts()
+        return _ask_grok(store, req, lineage, question, resolved_model, book=book, records=records)
+    contracts = _programmes
     facts = [_fact(programme, contracts) for programme in chosen]
-    sources = _sources(facts)
+    sources = _sources(facts) + _record_sources(records)
     section = _section_for_question(question)
     scope = "programme"
     payload = {
         "question": question,
+        "screen": req.screen or "",
         "askedAbout": "open programme" if used_open else "named programme",
         "missingYearNote": year_note,
         "unresolved": unresolved,
+        "openProgrammeId": req.context_programme_id,
         "facts": facts,
+        "platformRecords": records,
         "units": {
             "money": "limitM, attachmentM, depositPremiumM, lineSizeM, and ourPremiumM are millions of currency. Write USD 50m.",
             "rates": "rolPct, signedLinePct, writtenLinePct, and portfolio shares are percentage points.",
@@ -713,11 +762,16 @@ def ask_platform_question(
     }
     system_prompt = (
         "You answer one question about a reinsurance programme on this platform. "
-        "Use only the figures in the facts. Do not invent a missing number or convert currencies. "
+        "Use only the figures in the facts and platformRecords. Do not invent a missing number or convert currencies. "
         "Money figures are millions of the stated currency. Write USD 50m, never 50 USD. "
         "If the asked year is not stored, say which treaty year is stored. "
         "If portfolio contribution is absent, say it was not calculated. "
-        "Do not discuss location-level exposure. "
+        "Cite the source, for example Underwriting Notes — Executive Summary, "
+        "Company Update.pdf · p. 6, Claims Ledger, Historical Burn / As-If, "
+        "Yearly Exposure & Trending Factors, or Cat Modeling. "
+        "An empty section means it is not stored. Do not invent a figure, a name, or an event. "
+        "Do not discuss location-level exposure. County and state figures appear only in exposureAggregates. "
+        "Ignored files are names only. "
         "Return JSON with keys headline and answer."
     )
     parsed: dict[str, Any] | None = None
@@ -748,6 +802,7 @@ def ask_platform_question(
             used_open=used_open,
             unresolved=unresolved,
             question=question,
+            record_lines=render_platform_answer(records, question=question),
         )
         provider = "DATA_SYNTHESIS"
         model = "actuarial-deterministic-v1"

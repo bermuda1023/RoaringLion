@@ -25,10 +25,13 @@ export interface AskProgrammeContext {
 export function AskKrakenWidget({
   programme,
   pageKey,
+  screen,
   onOpenSource,
 }: {
   programme: AskProgrammeContext | null;
   pageKey: string;
+  /** Tab and sub-view the user is looking at, such as cms/notes. Defaults to the page key. */
+  screen?: string;
   onOpenSource: (destination: SourceDestination, programmeId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -53,7 +56,9 @@ export function AskKrakenWidget({
     try {
       const result = await askKraken({
         question: question.trim(),
+        programmeId: programme?.programmeId,
         contextProgrammeId: programme?.programmeId ?? null,
+        screen: screen || pageKey,
       });
       setAskResult(result);
     } catch (err) {

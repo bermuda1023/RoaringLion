@@ -89,6 +89,10 @@ describe('settings and sources', () => {
     expect(destinationForSource('exposure.anchor_state_aggregate')?.tab).toBe('exposure');
     expect(destinationForSource('programme_model_recipes.peril_exposure_tiv')?.tab).toBe('modelsops');
     expect(destinationForSource('note:note-9')?.noteId).toBe('note-9');
+    expect(destinationForSource('uw-memo:prog:executive_summary')?.subView).toBe('notes');
+    expect(destinationForSource('file:sub-1')?.subView).toBe('intake');
+    expect(destinationForSource('burn.as-if')?.subView).toBe('burnclaims');
+    expect(destinationForSource('cat.summary:prog')?.tab).toBe('modelsops');
     expect(formatServerDeltaPct(9.1364)).toBe('+9.1364%');
     expect(formatServerDeltaPct(null)).toBe('not available');
     expect(formatMillion(50, 'USD')).toBe('USD 50m');

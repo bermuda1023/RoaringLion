@@ -419,20 +419,25 @@ export function App() {
     });
   };
 
-  const askProgramme = titleProg
+  const askProgrammeId = tab === 'submissions' ? sessionProgrammeId || pendingUrlProgId || '' : titleProgId;
+  const askProgrammeRecord = askProgrammeId
+    ? programmesQ.data?.find((programme) => programme.programmeId === askProgrammeId)
+    : undefined;
+  const askProgramme = askProgrammeRecord
     ? {
-        programmeId: titleProg.programmeId,
-        cedentName: titleProg.cedentName,
-        programmeName: titleProg.programmeName,
-        renewalPeriod: titleProg.renewalPeriod,
+        programmeId: askProgrammeRecord.programmeId,
+        cedentName: askProgrammeRecord.cedentName,
+        programmeName: askProgrammeRecord.programmeName,
+        renewalPeriod: askProgrammeRecord.renewalPeriod,
       }
-    : titleProgId
-      ? { programmeId: titleProgId, cedentName: '', programmeName: '', renewalPeriod: '' }
+    : askProgrammeId
+      ? { programmeId: askProgrammeId, cedentName: '', programmeName: '', renewalPeriod: '' }
       : null;
   const askWidget = (
     <AskKrakenWidget
       programme={askProgramme}
       pageKey={tab}
+      screen={subView ? `${tab}/${subView}` : tab}
       onOpenSource={(destination, programmeId) => openAskSource(destination, programmeId)}
     />
   );

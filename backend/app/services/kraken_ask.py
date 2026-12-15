@@ -192,6 +192,8 @@ class AskKrakenRequest(CamelModel):
     question: str
     # Open programme when the question says "this deal" and does not name another one.
     context_programme_id: str | None = None
+    # Tab the user is on, such as cms/notes or exposure/deal.
+    screen: str = ""
 
 
 class NoteRefreshRequest(CamelModel):
@@ -959,9 +961,14 @@ def ask_kraken(store: ContractStore, req: AskKrakenRequest, lineage: Any) -> Ask
         raise KrakenAskError(422, "Question is required.")
     if len(question) > 2000:
         raise KrakenAskError(422, "Question is too long.")
-    if not (req.programme_id or "").strip():
+    # A free question has no section. programme_id is the programme on screen.
+    # A section is the older comparison draft, which still requires a programme.
+    if not (req.section or "").strip():
         from app.services.kraken_platform_ask import ask_platform_question
 
+        open_id = (req.context_programme_id or "").strip() or (req.programme_id or "").strip()
+        if open_id and (req.context_programme_id or "").strip() != open_id:
+            req = req.model_copy(update={"context_programme_id": open_id})
         return ask_platform_question(store, req, lineage, question)
     section = _check_section(req.section)
     scope = _check_scope(req.scope)

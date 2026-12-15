@@ -88,6 +88,40 @@ describe('Ask Kraken widget', () => {
     const body = JSON.parse(String((post?.[1] as RequestInit).body));
     expect(body.question).toBe('what is our line size for Farmers');
     expect(body.contextProgrammeId).toBe('prog-farmers-us-27');
+    expect(body.programmeId).toBe('prog-farmers-us-27');
+    expect(body.screen).toBe('cms');
+    expect(body.section).toBeUndefined();
+  });
+
+  it('sends the screen and leaves the programme empty when none is open', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      json({
+        programmeId: 'unresolved',
+        section: 'EXECUTIVE_SUMMARY',
+        scope: 'book',
+        question: 'what is on the book',
+        headline: 'Ask Kraken',
+        answer: 'No programme is open.',
+        sourcedFallback: true,
+        providerUsed: 'DATA_SYNTHESIS',
+        modelUsed: 'actuarial-deterministic-v1',
+        sources: [],
+        comparison: { currentProgrammeId: 'unresolved', comparable: false },
+        generatedAt: '2026-12-12T13:00:00+00:00',
+        wroteNote: false,
+      }),
+    );
+    render(
+      <AskKrakenWidget programme={null} pageKey="optimizer" screen="optimizer/portfolio" onOpenSource={() => undefined} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Ask Kraken' }));
+    fireEvent.change(screen.getByLabelText('Question'), { target: { value: 'what is on the book' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask' }));
+    await screen.findByTestId('ask-answer');
+    const post = fetchSpy.mock.calls.find((call) => String(call[0]).includes('/api/ai/ask'));
+    const body = JSON.parse(String((post?.[1] as RequestInit).body));
+    expect(body.screen).toBe('optimizer/portfolio');
     expect(body.programmeId).toBeUndefined();
+    expect(body.contextProgrammeId).toBeUndefined();
   });
 });
