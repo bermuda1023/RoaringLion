@@ -1970,7 +1970,7 @@ def create_extended_router(
 
     @router.put("/api/programmes/{programme_id}/peril-el-fits", response_model=list[LayerPerilElFitItem])
     def put_layer_peril_fits(programme_id: str, payload: LayerPerilElFitSaveRequest) -> list[LayerPerilElFitItem]:
-        return save_layer_peril_fits(programme_id, payload.fits)
+        return save_layer_peril_fits(programme_id, payload.fits, losses_only=payload.losses_only)
 
     @router.get("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
     def get_layer_peril_cat_el(programme_id: str) -> list[LayerPerilCatElRow]:

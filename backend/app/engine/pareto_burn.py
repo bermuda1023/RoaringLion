@@ -108,6 +108,8 @@ class LayerPerilElFitItem(CamelModel):
 
 class LayerPerilElFitSaveRequest(CamelModel):
     fits: list[LayerPerilElFitItem] = Field(default_factory=list)
+    # Updates stored losses on rows that already exist. Does not create rows or change weights.
+    losses_only: bool = False
 
 
 class LayerPerilCatElRow(CamelModel):
@@ -404,7 +406,12 @@ def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
         ]
 
 
-def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) -> list[LayerPerilElFitItem]:
+def save_layer_peril_fits(
+    programme_id: str,
+    fits: list[LayerPerilElFitItem],
+    *,
+    losses_only: bool = False,
+) -> list[LayerPerilElFitItem]:
     now = datetime.now(timezone.utc)
     with get_session() as session:
         for f in fits:
@@ -412,6 +419,8 @@ def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) ->
             pk = f"{programme_id}::{f.layer_id}::{peril_u}"
             row = session.get(LayerPerilElFitRecord, pk)
             if row is None:
+                if losses_only:
+                    continue
                 row = LayerPerilElFitRecord(id=pk, programme_id=programme_id, layer_id=f.layer_id, peril=peril_u)
                 session.add(row)
             if f.unadjusted_el_100_m is not None:
@@ -424,6 +433,9 @@ def save_layer_peril_fits(programme_id: str, fits: list[LayerPerilElFitItem]) ->
                 row.pareto_el_100_m = f.pareto_el_100_m
             if f.pareto_model is not None:
                 row.pareto_model = f.pareto_model
+            if losses_only:
+                row.updated_at = now
+                continue
             row.unadjusted_weight = round(min(5.0, max(0.0, float(f.unadjusted_weight))), 4)
             row.cat_model_weight = round(min(5.0, max(0.0, float(f.cat_model_weight))), 4)
             row.hist_burn_weight = round(min(5.0, max(0.0, float(f.hist_burn_weight))), 4)

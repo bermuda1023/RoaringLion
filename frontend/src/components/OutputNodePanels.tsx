@@ -264,34 +264,35 @@ function PricingOutputLinkSelectors({
   });
 
   const sourcePresent = (weight: number, value: number | null | undefined) => weight <= 0 || value != null;
-  const totalBlended100 = layerPerilFits.reduce((sum, f) => {
-    const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
-    if (w.unadj + w.cat + w.burn + w.pareto !== 100) return sum;
-    if (
-      !sourcePresent(w.unadj, f.unadjustedEl100M) ||
-      !sourcePresent(w.cat, f.catModelEl100M) ||
-      !sourcePresent(w.burn, f.histBurnEl100M) ||
-      !sourcePresent(w.pareto, f.paretoEl100M)
-    ) {
-      return sum;
-    }
-    const el100 =
+  const perilBlend = (f: (typeof layerPerilFits)[number], w: { unadj: number; cat: number; burn: number; pareto: number }) => {
+    const total = w.unadj + w.cat + w.burn + w.pareto;
+    const known =
+      sourcePresent(w.unadj, f.unadjustedEl100M) &&
+      sourcePresent(w.cat, f.catModelEl100M) &&
+      sourcePresent(w.burn, f.histBurnEl100M) &&
+      sourcePresent(w.pareto, f.paretoEl100M) &&
+      (w.unadj + w.burn + w.pareto === 0 || f.catModelEl100M != null);
+    if (total !== 100 || !known) return null;
+    return (
       (w.unadj * (f.unadjustedEl100M ?? 0) +
         w.cat * (f.catModelEl100M ?? 0) +
         w.burn * (f.histBurnEl100M ?? 0) +
         w.pareto * (f.paretoEl100M ?? 0)) /
-      100;
-    return sum + el100;
+      100
+    );
+  };
+  const totalBlended100 = layerPerilFits.reduce((sum, f) => {
+    const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+    const blended = perilBlend(f, w);
+    return blended == null ? sum : sum + blended;
   }, 0);
   const blendRowsReady = layerPerilFits.every((f) => {
     const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
-    return (
-      w.unadj + w.cat + w.burn + w.pareto === 100 &&
-      sourcePresent(w.unadj, f.unadjustedEl100M) &&
-      sourcePresent(w.cat, f.catModelEl100M) &&
-      sourcePresent(w.burn, f.histBurnEl100M) &&
-      sourcePresent(w.pareto, f.paretoEl100M)
-    );
+    return perilBlend(f, w) != null;
+  });
+  const blendWeightsShort = layerPerilFits.some((f) => {
+    const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+    return w.unadj + w.cat + w.burn + w.pareto !== 100;
   });
   const blendedLr = blendRowsReady && premium100 && premium100 > 1e-6 ? totalBlended100 / premium100 : null;
 
@@ -381,14 +382,8 @@ function PricingOutputLinkSelectors({
               {layerPerilFits.map((f) => {
                 const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
                 const total = w.unadj + w.cat + w.burn + w.pareto;
-                const ready = total === 100;
-                const pEl = ready
-                  ? (w.unadj * (f.unadjustedEl100M ?? 0) +
-                      w.cat * (f.catModelEl100M ?? 0) +
-                      w.burn * (f.histBurnEl100M ?? 0) +
-                      w.pareto * (f.paretoEl100M ?? 0)) /
-                    100
-                  : null;
+                const pEl = perilBlend(f, w);
+                const ready = pEl != null;
                 return (
                   <div
                     key={f.peril}
@@ -404,7 +399,7 @@ function PricingOutputLinkSelectors({
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10 }}>
                       <strong>{f.peril} ({f.paretoModel || 'Pareto'})</strong>
                       <span style={{ color: ready ? 'var(--accent)' : 'var(--warning)', fontWeight: 600 }}>
-                        {ready ? fmtMoneyM(pEl, 2) : `${total}%`}
+                        {pEl != null ? fmtMoneyM(pEl, 2) : total === 100 ? '—' : `${total}%`}
                       </span>
                     </div>
                     <div style={{ fontSize: 9.5, color: 'var(--text-muted)' }}>
@@ -446,7 +441,11 @@ function PricingOutputLinkSelectors({
                     {blendedLr != null && <> · LR <b>{fmtRatioPct(blendedLr, 1)}</b></>}
                   </>
                 ) : (
-                  <b style={{ color: 'var(--warning)' }}>Weights must total 100% on each peril before this mix is used.</b>
+                  <b style={{ color: 'var(--warning)' }}>
+                    {blendWeightsShort
+                      ? 'Weights must total 100% on each peril before this mix is used.'
+                      : 'A weighted source or the adjusted cat loss is missing, so this mix is not used.'}
+                  </b>
                 )}
               </div>
               <div style={{ display: 'flex', gap: 6 }}>

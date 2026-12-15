@@ -52,6 +52,7 @@ describe('experience blend weights', () => {
     const ready = { unadj: 0, adj: 0, burn: 100, pareto: 0 };
     expect(blendedEl100(ready, { unadj: 4, adj: 2, burn: null, pareto: 1 })).toBeNull();
     expect(blendedEl100(ready, { unadj: null, adj: 2, burn: 0, pareto: null })).toBe(0);
+    expect(blendedEl100(ready, { unadj: null, adj: null, burn: 6, pareto: null })).toBeNull();
   });
 
   it('rounds stored fractions so a total of 1 still displays as 100', () => {

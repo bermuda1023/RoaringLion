@@ -138,6 +138,24 @@ def economics_expected_loss(
     return max(0.0, model_el + delta)
 
 
+def rollup_mix_keys(entry: Any, subject_programme_id: str) -> list[tuple[str, str]]:
+    """Where a rollup entry should look for a saved mix.
+
+    The modelling graph is first. The entry's own programme and layer are second.
+    A subject layer whose id happens to match a linked layer is not a candidate.
+    """
+    keys: list[tuple[str, str]] = []
+    source_id = str(getattr(entry, "source_programme_id", "") or "")
+    feeder_id = getattr(entry, "feeder_node_id", None)
+    if source_id and feeder_id:
+        keys.append((source_id, str(feeder_id)))
+    owner = str(getattr(entry, "programme_id", "") or subject_programme_id)
+    layer_id = str(getattr(entry, "layer_id", "") or "")
+    if owner and layer_id:
+        keys.append((owner, layer_id))
+    return keys
+
+
 def economics_from_candidates(
     candidates: Sequence[tuple[str, str]],
     model_el: float,

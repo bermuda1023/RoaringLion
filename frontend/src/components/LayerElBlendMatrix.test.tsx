@@ -105,9 +105,11 @@ describe('layer EL blend matrix', () => {
         saving={false}
         saveError={null}
         onPersist={onPersist}
+        onRefreshLosses={onPersist}
       />,
     );
     expect((screen.getByLabelText('Layer A WS Adjusted weight') as HTMLInputElement).value).toBe('60');
+    expect(onPersist).toHaveBeenCalledTimes(1);
     const payload = onPersist.mock.calls.at(-1)?.[0] as Array<{ peril: string; catModelWeight: number; histBurnWeight: number; catModelEl100M: number | null }>;
     const ws = payload.find((row) => row.peril === 'WS');
     expect(ws?.catModelWeight).toBeCloseTo(0.6);

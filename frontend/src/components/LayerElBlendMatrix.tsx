@@ -110,7 +110,7 @@ function MixCells({
             !weightsOk
               ? 'Weights must total 100% before this mix is used'
               : blended == null
-                ? 'Not used: a weighted source has no expected loss'
+                ? 'Not used until the adjusted cat loss and every weighted source are known'
                 : 'This mix is used for expected profit'
           }
         >
@@ -135,6 +135,7 @@ export function LayerElBlendMatrix({
   saving,
   saveError,
   onPersist,
+  onRefreshLosses,
 }: {
   layers: BlendLayerInput[];
   perils: string[];
@@ -144,6 +145,7 @@ export function LayerElBlendMatrix({
   saving: boolean;
   saveError: string | null;
   onPersist: (fits: BlendFitPayload[]) => void;
+  onRefreshLosses?: (fits: BlendFitPayload[]) => void;
 }) {
   const [layout, setLayout] = useState<Layout>('matrix');
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -166,8 +168,8 @@ export function LayerElBlendMatrix({
     setWeights(weightsFromSaved(layers, perils, savedFits));
   }, [syncToken, layers, perils, savedFits]);
 
-  const persistRef = useRef(onPersist);
-  persistRef.current = onPersist;
+  const refreshRef = useRef(onRefreshLosses);
+  refreshRef.current = onRefreshLosses;
   const savedElKey = savedFits
     .map((fit) => `${fit.layerId}:${fit.peril}:${fit.unadjustedEl100M ?? ''}:${fit.catModelEl100M ?? ''}:${fit.histBurnEl100M ?? ''}:${fit.paretoEl100M ?? ''}`)
     .join('|');
@@ -198,8 +200,8 @@ export function LayerElBlendMatrix({
         moved(prev.paretoEl100M, draft.paretoEl100M)
       );
     });
-    if (stale.length > 0) persistRef.current(stale);
-    // Stored losses follow the live curve. Weights always come from the saved mix, never the default.
+    // Losses only. The save that writes weights is the user's own edit.
+    if (stale.length > 0) refreshRef.current?.(stale);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedElKey, liveElKey]);
 

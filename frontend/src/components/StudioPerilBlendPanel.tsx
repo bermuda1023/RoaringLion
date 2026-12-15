@@ -396,10 +396,10 @@ export function StudioPerilBlendPanel({
   });
 
   const saveFitsMut = useMutation({
-    mutationFn: (fits: BlendFitPayload[]) =>
+    mutationFn: (input: { fits: BlendFitPayload[]; lossesOnly?: boolean }) =>
       fetchJson(`/api/programmes/${encodeURIComponent(programmeId)}/peril-el-fits`, {
         method: 'PUT',
-        body: JSON.stringify({ fits }),
+        body: JSON.stringify({ fits: input.fits, lossesOnly: Boolean(input.lossesOnly) }),
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['layerPerilFits', programmeId] });
@@ -1315,7 +1315,8 @@ export function StudioPerilBlendPanel({
         savedFits={fitsQ.data ?? []}
         saving={saveFitsMut.isPending}
         saveError={saveFitsMut.isError ? 'The mix could not be saved.' : null}
-        onPersist={(fits) => saveFitsMut.mutate(fits)}
+        onPersist={(fits) => saveFitsMut.mutate({ fits })}
+        onRefreshLosses={(fits) => saveFitsMut.mutate({ fits, lossesOnly: true })}
       />
     </div>
   );

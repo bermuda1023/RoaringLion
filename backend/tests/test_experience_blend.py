@@ -7,7 +7,15 @@ import pytest
 
 import app.db.database as dbmod
 from app.db.database import init_engine
-from app.engine.experience_blend import economics_expected_loss, economics_from_candidates, view_economics_el, weights_ready
+from types import SimpleNamespace
+
+from app.engine.experience_blend import (
+    economics_expected_loss,
+    economics_from_candidates,
+    rollup_mix_keys,
+    view_economics_el,
+    weights_ready,
+)
 from app.engine.pareto_burn import LayerPerilElFitItem, load_layer_peril_fits, save_layer_peril_fits
 from app.engine.pricing_link import PricingLink, compute_pricing_economics
 
@@ -137,6 +145,27 @@ def isolated_db(tmp_path):
         dbmod._SessionLocal = original_session
 
 
+def test_linked_rollup_does_not_borrow_a_subject_layer_with_the_same_id():
+    entry = SimpleNamespace(
+        source_programme_id="model",
+        feeder_node_id="feeder",
+        programme_id="linked",
+        layer_id="L1",
+    )
+    assert rollup_mix_keys(entry, "subject") == [("model", "feeder"), ("linked", "L1")]
+    mixed = economics_from_candidates(
+        rollup_mix_keys(entry, "subject"),
+        2.0,
+        1.0,
+        fits_by_programme={
+            "model": [_fit(layer_id="feeder")],
+            "subject": [_fit(layer_id="L1", cat_model_weight=0.0, hist_burn_weight=1.0)],
+            "linked": [_fit(layer_id="L1", cat_model_weight=0.0, unadjusted_weight=1.0)],
+        },
+    )
+    assert mixed == pytest.approx(4.0)
+
+
 def test_saved_weights_are_not_rescaled(isolated_db):
     save_layer_peril_fits(
         "prog-1",
@@ -160,3 +189,14 @@ def test_saved_weights_are_not_rescaled(isolated_db):
     assert row.unadjusted_el_100_m == pytest.approx(3.5)
     again = load_layer_peril_fits("prog-1")
     assert again[0].cat_model_weight == pytest.approx(0.6)
+    save_layer_peril_fits(
+        "prog-1",
+        [_fit(cat_model_weight=0.0, hist_burn_weight=1.0, cat_model_el_100_m=9.0)],
+        losses_only=True,
+    )
+    refreshed = load_layer_peril_fits("prog-1")
+    assert refreshed[0].cat_model_weight == pytest.approx(0.6)
+    assert refreshed[0].hist_burn_weight == pytest.approx(0.6)
+    assert refreshed[0].cat_model_el_100_m == pytest.approx(9.0)
+    save_layer_peril_fits("prog-1", [_fit(layer_id="missing", peril="EQ")], losses_only=True)
+    assert [row.layer_id for row in load_layer_peril_fits("prog-1")] == ["L1"]
