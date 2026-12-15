@@ -313,7 +313,7 @@ class ContractCreate(CamelModel):
     fronting_fee_pct: float = 0.02
     collateral_required: float = 25.0
     currency: str = "USD"
-    sim_set_id: str = "sim-synth-cat-v1-100k"
+    sim_set_id: str = ""
     exposure_eclipse_programme_id: str | None = None
     watched_folder: str | None = None
     region_perils: list[str] = ["US-FL-WS"]

@@ -997,14 +997,27 @@ def _resolve_prog_yelt(
     prog: ProgrammeDeal,
     default_yelt: YeltTable,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    industry_yelt: YeltTable | None = None,
 ) -> YeltTable:
-    """Return the programme's own Simulation Set when it differs from default_yelt and shares num_trials."""
-    if not yelt_by_sim_id:
+    """Use this programme's own loss file. A blank id does not inherit the house catalogue.
+
+    An industry-index id uses the industry catalogue, which is a reference file.
+    Any other id that was not loaded stays empty.
+    """
+    from app.engine.sim_generator import blank_yelt
+
+    sid = (prog.sim_set_id or "").strip()
+    if not sid:
+        return blank_yelt(num_trials=default_yelt.num_trials)
+    if yelt_by_sim_id:
+        custom = yelt_by_sim_id.get(sid)
+        if custom is not None and custom.num_trials == default_yelt.num_trials:
+            return custom
+    if industry_yelt is not None and sid == industry_yelt.sim_set_id:
+        return industry_yelt
+    if sid == default_yelt.sim_set_id:
         return default_yelt
-    custom = yelt_by_sim_id.get(prog.sim_set_id)
-    if custom is not None and custom.num_trials == default_yelt.num_trials:
-        return custom
-    return default_yelt
+    return blank_yelt(num_trials=default_yelt.num_trials, sim_set_id=sid)
 
 
 def _compute_portfolio_ep_splits(
@@ -1221,7 +1234,7 @@ def evaluate_portfolio_rollup(
 
     # Evaluate long programmes first so any UNL retro hedge can snapshot our own UNL book
     for prog in long_progs:
-        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
         _, vecs = evaluate_programme_dag(
             prog,
             prog_yelt,
@@ -1263,7 +1276,7 @@ def evaluate_portfolio_rollup(
         return fallback_unl_cache[key]
 
     for prog in hedge_progs:
-        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
         dag_resp, vecs = evaluate_programme_dag(
             prog,
             prog_yelt,

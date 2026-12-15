@@ -161,7 +161,8 @@ export function CatModelRecipeWorkbench({
 
   const edms = edmsQ.data ?? [];
   const selectedProg = programmes.find((p) => p.programmeId === selectedProgId) ?? null;
-  const activeEdmName = draftRuns[0]?.edmDatabaseName ?? edms.find((e) => e.programmeId === selectedProgId)?.dbName ?? edms[0]?.dbName ?? '';
+  const activeEdmName =
+    draftRuns[0]?.edmDatabaseName ?? edms.find((e) => e.programmeId === selectedProgId)?.dbName ?? '';
   const activeEdm = edms.find((e) => e.dbName === activeEdmName) ?? null;
 
   const saveRecipeMut = useMutation({
@@ -239,7 +240,7 @@ export function CatModelRecipeWorkbench({
   };
 
   const addPerilRun = () => {
-    const fallbackDb = activeEdmName || `EDM_${selectedProgId.toUpperCase()}`;
+    const fallbackDb = activeEdmName;
     setDraftRuns((prev) => [
       ...prev,
       {
@@ -339,6 +340,10 @@ export function CatModelRecipeWorkbench({
         {!selectedProgId ? (
           <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '8px 0' }}>
             Select a programme above to inspect its EDM / CEDE internal portfolios and configure its peril modeling recipe.
+          </div>
+        ) : !activeEdm && draftRuns.length === 0 ? (
+          <div data-testid="no-cat-exposure" style={{ fontSize: 12, color: 'var(--text-muted)', padding: '8px 0' }}>
+            No exposure uploaded for this programme
           </div>
         ) : (
           <>

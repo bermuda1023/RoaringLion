@@ -42,6 +42,7 @@ def _create(name: str, layers: list[dict] | None = None) -> dict:
         "brokeragePct": 0.1,
         "regionPerils": ["US-FL-WS", "US-TX-WS"],
         "perils": ["WS"],
+        "simSetId": "sim-synth-cat-v1-100k",
     }
     if layers is not None:
         body["layers"] = layers

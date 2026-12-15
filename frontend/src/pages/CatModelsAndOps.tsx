@@ -23,7 +23,7 @@ export function resolveEdmDatabaseName(
   const fromJobs = existingJobs?.find((j) => j.programmeId === programmeId && j.edmDatabaseName)?.edmDatabaseName;
   if (fromJobs) return fromJobs;
   if (CANONICAL_EDM_BY_PROGRAMME[programmeId]) return CANONICAL_EDM_BY_PROGRAMME[programmeId];
-  return `EDM_${programmeId.toUpperCase()}`;
+  return '';
 }
 
 export function CatModelsAndOps({
@@ -173,7 +173,7 @@ export function CatModelsAndOps({
                 <option value="KCC">KCC RiskInsight</option>
                 <option value="OASIS">Oasis LMF</option>
               </select>
-              <button className="btn" onClick={() => runModelMut.mutate()} disabled={!selectedProgId}>
+              <button className="btn" onClick={() => runModelMut.mutate()} disabled={!selectedProgId || !resolvedEdmName}>
                 Trigger API Run
               </button>
               <select

@@ -529,6 +529,11 @@ export function StructuringStudio({
   return (
     <div className="wb-scope studio-work" data-testid="structuring-studio">
       <div className="card">
+        {!selectedProg.simSetId && !isIlwProg && !isUnlRetroProg && (
+          <div data-testid="no-yelt-uploaded" style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>
+            No YELT uploaded for this programme. Cat curves stay at zero until a loss file is attached.
+          </div>
+        )}
         <div className="card-title">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             Calculation Graph <span className="badge">v{selectedProg.graph.version}</span>

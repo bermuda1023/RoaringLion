@@ -36,6 +36,7 @@ def _create(name: str, limit: float, attachment: float, premium: float, signed: 
             "collateralRequired": limit,
             "regionPerils": ["US-FL-WS", "US-TX-WS"],
             "perils": ["WS"],
+            "simSetId": "sim-synth-cat-v1-100k",
         },
     )
     assert res.status_code == 200, res.text
@@ -149,6 +150,7 @@ def test_many_priced_layers_only_linked_pricing_outputs_roll_up():
             "depositPremium": 16.0,
             "regionPerils": ["US-FL-WS", "US-TX-WS"],
             "perils": ["WS"],
+            "simSetId": "sim-synth-cat-v1-100k",
             "layers": [
                 {"layerCode": "L1", "name": "Booked Layer 1", "limit": 50.0, "attachment": 50.0, "depositPremium": 10.0, "signedLine": 1.0},
                 {"layerCode": "L2", "name": "Unlinked Layer 2", "limit": 30.0, "attachment": 100.0, "depositPremium": 6.0, "signedLine": 1.0},
@@ -255,6 +257,7 @@ def test_remapped_feeder_drives_rollup_losses_with_cms_layer_terms():
             "signedLine": 0.5,
             "regionPerils": ["US-FL-WS", "US-TX-WS"],
             "perils": ["WS"],
+            "simSetId": "sim-synth-cat-v1-100k",
         },
     )
     assert res.status_code == 200, res.text

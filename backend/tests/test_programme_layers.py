@@ -20,6 +20,7 @@ def _create(name: str, layers: list[dict] | None = None) -> dict:
         "depositPremium": 8.0,
         "regionPerils": ["US-FL-WS", "US-TX-WS"],
         "perils": ["WS"],
+        "simSetId": "sim-synth-cat-v1-100k",
     }
     if layers is not None:
         payload["layers"] = layers

@@ -206,6 +206,15 @@ class SimSetStore:
             self._cache[sim_set_id] = table
             return table
 
+    def programme_yelt(self, sim_set_id: str, *, num_trials: int) -> YeltTable:
+        """The programme's own YELT, or an empty table when none was uploaded."""
+        from app.engine.sim_generator import blank_yelt
+
+        sid = (sim_set_id or "").strip()
+        if not sid:
+            return blank_yelt(num_trials=num_trials)
+        return self.get_yelt(sid)
+
     def list_sim_sets(self, *, industry_only: bool | None = None) -> list[SimSetDetail]:
         with get_session() as db:
             q = db.query(SimSetRecord)

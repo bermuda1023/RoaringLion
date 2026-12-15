@@ -36,6 +36,7 @@ def _create(name: str) -> dict:
             "brokeragePct": 0.1,
             "regionPerils": ["US-FL-WS"],
             "perils": ["WS"],
+            "simSetId": "sim-synth-cat-v1-100k",
         },
     )
     assert res.status_code == 200, res.text

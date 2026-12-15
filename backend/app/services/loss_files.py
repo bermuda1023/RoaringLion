@@ -175,6 +175,10 @@ def validate_filters_match_loss_files(
         files: list[dict[str, Any]] = []
         for source in sources:
             files.extend(files_for_loss_source(source.params, sim_files, programme_sim_set_id))
+        # No loss file has been uploaded. The filter cannot invent one, and it
+        # is not contradicting a file that does not exist.
+        if not files:
+            continue
         regions, perils, pairs = choices_from_files(files)
         zones = [str(z) for z in (node.params.get("zones") or []) if z and z != "ALL"]
         peril_sel = [str(p) for p in (node.params.get("perils") or []) if p and p != "ALL"]

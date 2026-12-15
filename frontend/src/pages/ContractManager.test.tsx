@@ -945,4 +945,77 @@ describe('ContractManager Files tab', () => {
     expect(await screen.findByTestId('programme-summary-metrics')).toBeTruthy();
     expect(screen.getByText('Exposure / Limit')).toBeTruthy();
   });
+
+  it('shows empty exposure, notes, and pricing for a programme with no uploads', async () => {
+    const emptyContract = {
+      ...contractFixture,
+      programmeId: 'prog-amfam',
+      cedentName: 'American Family',
+      programmeName: 'XOL SUBMISSION',
+      status: 'QUOTED',
+      simSetId: '',
+      graph: { ...contractFixture.graph, graphId: 'g-amfam', nodes: [], edges: [] },
+    };
+    const emptyDossier = {
+      ...dossierFixture,
+      contract: emptyContract,
+      notes: [],
+      claimsCount: 0,
+      pricingLink: {
+        graphId: 'g-amfam',
+        graphVersion: 1,
+        computeMs: 0,
+        programmeLossRatio: 0,
+        unadjustedNodes: [],
+        adjustedNodes: [],
+      },
+      exposureLink: {
+        edmDatabaseName: '',
+        serverName: '',
+        totalTivM: 0,
+        locationCount: 0,
+        geographies: [],
+        granularTivM: {},
+        currency: 'USD',
+      },
+      modelingLink: { simSet: null, upliftSet: emptyContract.upliftSet, modelRuns: [] },
+      recentManifests: [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/api/contracts')) return { ok: true, json: async () => [emptyContract] };
+        if (url.includes('/dossier')) return { ok: true, json: async () => emptyDossier };
+        if (url.includes('/notes')) return { ok: true, json: async () => [] };
+        if (url.includes('/claims')) return { ok: true, json: async () => [] };
+        if (url.includes('/burn-cost')) {
+          return {
+            ok: true,
+            json: async () => ({ programmeId: 'prog-amfam', averageAnnualBurnM: 0, eventRows: [], yearlyRows: [], events: [] }),
+          };
+        }
+        return { ok: true, json: async () => [] };
+      }),
+    );
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click((await screen.findByText('American Family')).closest('tr')!);
+    expect(await screen.findByTestId('dossier-row-prog-amfam')).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole('button', { name: /Underwriting Notes/ }));
+    expect(await screen.findByText('No notes recorded yet.')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Exposure & Audit' }));
+    expect((await screen.findByTestId('dossier-no-exposure')).textContent).toContain(
+      'No exposure uploaded for this programme',
+    );
+    expect(screen.queryByText(/Miami-Dade/)).toBeNull();
+    expect(screen.queryByText(/PORT_1_RES_COAST/)).toBeNull();
+  });
 });

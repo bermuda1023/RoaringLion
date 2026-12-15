@@ -601,7 +601,7 @@ def build_deal_analytics(
     """Programme EP, with/without portfolio impact, and the upcoming retro purchase."""
     n_events = len(yelt.losses)
     n_trials = yelt.num_trials
-    subject_yelt = _resolve_prog_yelt(subject, yelt, yelt_by_sim_id)
+    subject_yelt = _resolve_prog_yelt(subject, yelt, yelt_by_sim_id, industry_yelt)
     n_subject_events = len(subject_yelt.losses)
     basis, basis_label = participation_basis(_status(subject), subject.estimated_signed_line)
     limitations = [
@@ -818,7 +818,7 @@ def build_deal_analytics(
         bound = status in _BOUND
         if not bound:
             prog = _retarget(prog, lambda node, p=prog: _layer_line_share(node, p))
-        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
         _, vecs = _eval_both(prog, prog_yelt, industry_yelt, portfolio_unl_resolver, need_events=False)
         open_retro = (
             hedge
@@ -1004,7 +1004,7 @@ def tail_basis_view(
     bucket = _empty_bucket(len(yelt.losses))
     for pid in touched:
         prog = clones[pid]
-        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id)
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
         _, vecs = evaluate_programme_dag(
             prog,
             prog_yelt,

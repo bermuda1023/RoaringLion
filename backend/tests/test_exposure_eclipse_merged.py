@@ -31,15 +31,18 @@ def test_all_48_seeded_programmes_have_exposures_and_dossier_link():
     ee_clients = r_clients.json()
     assert len(ee_clients) == len(contracts)
 
+    from app.exposure.stored_exposure import is_seeded_demo_programme
+
     by_prog = {c["programmeId"]: c for c in ee_clients}
     for c in contracts:
         pid = c["programmeId"]
         assert pid in by_prog, f"Missing Exposure Eclipse record for {pid}"
         rec = by_prog[pid]
-        assert rec["totalTivM"] > 0
-        assert rec["locationCount"] > 0
         assert rec["cedentName"] == c["cedentName"]
-        assert rec["exposureEclipseProgrammeId"]
+        if is_seeded_demo_programme(pid):
+            assert rec["totalTivM"] > 0
+            assert rec["locationCount"] > 0
+            assert rec["exposureEclipseProgrammeId"]
 
     # Legacy bridge endpoint also exposes all programmes
     r_legacy = client.get("/api/integrations/exposure-eclipse/programmes")
@@ -109,13 +112,15 @@ def test_cat_model_run_links_exposures_without_binding_deal():
     job = r_run.json()
     assert job["status"] == "completed"
     assert job["exposureEclipseProgrammeId"] == f"ee-{pid}"
-    assert job["linkedTotalTivM"] > 0
+    # Naming an EDM does not invent TIV. Locations stay empty until a database is stored.
+    assert job["linkedTotalTivM"] == 0
 
-    # Verify exposure detail now shows the linked EDM and cat model job, and contract stays QUOTED (not bound)
     r_exp = client.get(f"/api/exposure/programmes/{pid}")
     assert r_exp.status_code == 200
     exp = r_exp.json()
-    assert exp["edmDatabaseName"] == "Re_BDA_27_HARBORVIEW_RMS_EDM_01"
+    assert exp["totalTivM"] == 0
+    assert exp["locationCount"] == 0
+    assert exp["geographies"] == []
     assert exp["linkedViaCatModelJob"] == job["jobId"]
 
     r_after = client.get(f"/api/contracts/{pid}/dossier")

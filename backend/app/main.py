@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.db.database import init_engine
+from app.exposure.stored_exposure import purge_synthetic_exposure_databases
 from app.engine.ilw import evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
 from app.engine.slice_runner import (
     evaluate_deterministic_run,
@@ -131,6 +132,7 @@ LINEAGE = LineageRegistry(persist=True)
 
 _base_yelt, _ind_yelt = SIM_STORE.ensure_seeded(num_trials=100_000)
 CONTRACT_STORE.ensure_seeded(default_sim_set_id=_base_yelt.sim_set_id)
+purge_synthetic_exposure_databases()
 
 # Convenience aliases kept for Phase 0 tests compatibility
 SIM_SETS = {_base_yelt.sim_set_id: _base_yelt, _ind_yelt.sim_set_id: _ind_yelt}
@@ -269,10 +271,11 @@ def list_contracts(
 
 @app.post("/api/contracts", response_model=ContractFull)
 def create_contract(payload: ContractCreate) -> ContractFull:
-    try:
-        SIM_STORE.get_yelt(payload.sim_set_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=422, detail=f"Unknown simSetId: {payload.sim_set_id}") from exc
+    if (payload.sim_set_id or "").strip():
+        try:
+            SIM_STORE.get_yelt(payload.sim_set_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=422, detail=f"Unknown simSetId: {payload.sim_set_id}") from exc
     try:
         full = CONTRACT_STORE.create_contract(payload, LINEAGE)
     except ValueError as exc:
@@ -532,7 +535,15 @@ def _evaluate_contract(
     event_node_ids: list[str] | None = None,
 ):
     prog = contract_to_programme_deal(c)
-    yelt = SIM_STORE.get_yelt(prog.sim_set_id)
+    from app.engine.sim_generator import blank_yelt
+
+    if (prog.sim_set_id or "").strip():
+        try:
+            yelt = SIM_STORE.get_yelt(prog.sim_set_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=422, detail=f"Unknown simSetId: {prog.sim_set_id}") from exc
+    else:
+        yelt = blank_yelt(num_trials=_base_yelt.num_trials)
     ind_sim_id = _ind_yelt.sim_set_id
     for node in prog.graph.nodes:
         if node.node_type.value == "INDUSTRY_INDEX_SOURCE":

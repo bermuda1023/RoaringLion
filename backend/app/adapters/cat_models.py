@@ -21,7 +21,7 @@ from app.services.sim_sets import SimSetStore
 class ModelRunRequest(CamelModel):
     vendor: str  # RMS | AIR | KCC | OASIS
     programme_id: str
-    edm_database_name: str = "EDM_FARMERS_2027_Q1"
+    edm_database_name: str = ""
     model_version: str = "v23"
     num_trials: int = Field(default=50_000, ge=100, le=200_000)
     currency: str = "USD"

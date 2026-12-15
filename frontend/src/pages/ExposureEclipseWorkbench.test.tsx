@@ -832,7 +832,7 @@ describe('Bugbot #2 & #3 helpers', () => {
       ),
     ).toBe('EDM_PRIOR_RUN_01');
     expect(resolveEdmDatabaseName('prog-farmers-us-27', [], [])).toBe('EDM_FARMERS_2027_Q1');
-    expect(resolveEdmDatabaseName('prog-unknown-99', [], [])).toBe('EDM_PROG-UNKNOWN-99');
+    expect(resolveEdmDatabaseName('prog-unknown-99', [], [])).toBe('');
   });
 
   it('Bugbot #3: pinned map grain spans full zoom range and matches active hover/click layer', () => {

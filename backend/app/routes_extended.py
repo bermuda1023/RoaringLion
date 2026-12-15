@@ -752,7 +752,7 @@ def create_extended_router(
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
         prog = contract_to_programme_deal(c)
-        yelt = sim_store.get_yelt(prog.sim_set_id)
+        yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
         dag_res, _ = dispatch_programme_dag(
             prog,
             yelt,
@@ -1401,6 +1401,11 @@ def create_extended_router(
     def trigger_model_run(req: ModelRunRequest) -> ModelRunJob:
         if not contract_store.get_contract(req.programme_id):
             raise HTTPException(status_code=404, detail="Programme not found")
+        if not (req.edm_database_name or "").strip():
+            raise HTTPException(
+                status_code=422,
+                detail="No exposure database is stored for this programme. Name the uploaded database before running a model.",
+            )
         try:
             return cat_orch.submit_run(req, sim_store, lineage, contract_store=contract_store)
         except ValueError as exc:
@@ -1605,7 +1610,7 @@ def create_extended_router(
         links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
         dag_eval, _ = dispatch_programme_dag(
             prog,
-            sim_store.get_yelt(prog.sim_set_id),
+            sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials),
             lineage,
             industry_yelt=sim_store.get_yelt(ind_sim_id),
             pricing_links=links,
@@ -1644,7 +1649,7 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Contract not found")
 
         prog = contract_to_programme_deal(c)
-        yelt = sim_store.get_yelt(prog.sim_set_id)
+        yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
         pricing_links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
         dag_eval, current_vectors = dispatch_programme_dag(
             prog,
@@ -1713,7 +1718,7 @@ def create_extended_router(
         prior_layers: list = []
         if prior_c is not None:
             prior_prog = contract_to_programme_deal(prior_c)
-            prior_yelt = sim_store.get_yelt(prior_prog.sim_set_id)
+            prior_yelt = sim_store.programme_yelt(prior_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
             prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
             prior_eval, prior_vectors = dispatch_programme_dag(
                 prior_prog,
@@ -1866,7 +1871,7 @@ def create_extended_router(
             from app.services.contracts import enrich_layers_with_loss_ratio
 
             prog = contract_to_programme_deal(c)
-            yelt = sim_store.get_yelt(prog.sim_set_id)
+            yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
             links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
             dag_eval, _ = dispatch_programme_dag(
                 prog,
@@ -1953,7 +1958,7 @@ def create_extended_router(
         if not c:
             raise HTTPException(status_code=404, detail="Contract not found")
         prog = contract_to_programme_deal(c)
-        yelt = sim_store.get_yelt(prog.sim_set_id)
+        yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
         links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
         dag_eval, vectors = dispatch_programme_dag(
             prog,
@@ -2030,7 +2035,9 @@ def create_extended_router(
         if not c:
             raise HTTPException(status_code=404, detail="Contract not found")
         prog = contract_to_programme_deal(c)
-        yelt = sim_store.get_yelt(prog.sim_set_id)
+        if not (prog.sim_set_id or "").strip():
+            raise HTTPException(status_code=422, detail="No YELT is stored for this programme.")
+        yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
         matched_rps, curve_pts, ep_rows, u_aal, c_aal, p_aal = calibrate_uplift_curve(
             yelt,
             req.peril,
@@ -2100,7 +2107,9 @@ def create_extended_router(
         if not c:
             raise HTTPException(status_code=404, detail="Contract not found")
         prog = contract_to_programme_deal(c)
-        src_sim_id = prog.sim_set_id or base_sim_id
+        src_sim_id = (prog.sim_set_id or "").strip()
+        if not src_sim_id:
+            raise HTTPException(status_code=422, detail="No YELT is stored for this programme.")
         sim_detail = next((s for s in sim_store.list_sim_sets() if s.sim_set_id == src_sim_id), None)
         yelt = sim_store.get_yelt(src_sim_id)
         rp_key = (req.region_peril_key or "ALL").strip() or "ALL"
@@ -2196,15 +2205,18 @@ def create_extended_router(
         c = contract_store.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Contract not found")
-        out_recipe = execute_programme_recipe(
-            c,
-            req or ExecuteRecipeRequest(),
-            contract_store=contract_store,
-            sim_store=sim_store,
-            lineage=lineage,
-            base_sim_id=base_sim_id,
-            on_contracts_changed=on_contracts_changed,
-        )
+        try:
+            out_recipe = execute_programme_recipe(
+                c,
+                req or ExecuteRecipeRequest(),
+                contract_store=contract_store,
+                sim_store=sim_store,
+                lineage=lineage,
+                base_sim_id=base_sim_id,
+                on_contracts_changed=on_contracts_changed,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         contract_store.advance_workflow_stage(programme_id, "MODELING_BACK")
         return out_recipe
 

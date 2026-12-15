@@ -96,6 +96,7 @@ def _create(name: str, **overrides) -> dict:
         "currency": "USD",
         "regionPerils": ["US-FL-WS"],
         "perils": ["WS"],
+        "simSetId": "sim-synth-cat-v1-100k",
     }
     payload.update(overrides)
     res = client.post("/api/contracts", json=payload)

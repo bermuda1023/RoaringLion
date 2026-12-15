@@ -22,7 +22,6 @@ from app.db.database import get_session
 from app.db.models import ExposureDatabaseRecord, ProgrammeModelRecipeRecord
 from app.engine.sim_generator import REGION_PERILS, YeltTable
 from app.engine.slice_runner import evaluate_portfolio_rollup, evaluate_programme_dag
-from app.exposure.catalog import build_client_exposure_detail
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, ProgrammeDeal
 from app.models.enums import ProgrammeStatus, ViewOfRisk, is_hedge_direction
@@ -237,105 +236,18 @@ def _hazard_multiplier(
     return float(v_mult * r_mult * ds_mult * ss_mult * su_mult * max(0.5, float(pla_factor or 1.0)))
 
 
-def _synthesize_edm_for_contract(c: ContractFull) -> ExposureDatabaseOut:
-    """Synthesize a realistic multi-portfolio EDM or CEDE catalog entry from the client's Exposure Eclipse profile."""
-    detail = build_client_exposure_detail(c)
-    is_air = "EQ" in [p.value for p in c.perils] and "WS" not in [p.value for p in c.perils]
-    vendor_fmt: VendorFormat = "AIR_CEDE" if is_air else "RMS_EDM"
-    prefix = "CEDE" if vendor_fmt == "AIR_CEDE" else "EDM"
-    db_name = detail.edm_database_name or f"{prefix}_{c.programme_id.upper().replace('-', '_')}"
-    total_tiv = max(100.0, float(detail.total_tiv_m or 2500.0))
-    total_locs = max(500, int(detail.location_count or 25_000))
-    perils = [p.value for p in c.perils] or ["WS", "CS", "EQ"]
-
-    # Realistic 4-portfolio internal structure inside the EDM / CEDE seed file
-    portfolios = [
-        EdmPortfolioItem(
-            portfolio_num=1,
-            portfolio_code="PORT_1_RES_COAST",
-            name="Portfolio 1 — Personal Lines Coastal & Tier-1",
-            lob="Personal Property",
-            region="US Coastal",
-            tiv_m=round(total_tiv * 0.38, 2),
-            location_count=int(total_locs * 0.44),
-            geocoding_pct=98.6,
-            supported_perils=list(dict.fromkeys([*perils, "WS"])),
-        ),
-        EdmPortfolioItem(
-            portfolio_num=2,
-            portfolio_code="PORT_2_COMM",
-            name="Portfolio 2 — Commercial & Middle-Market Property",
-            lob="Commercial Property",
-            region="Multi-Region",
-            tiv_m=round(total_tiv * 0.27, 2),
-            location_count=int(total_locs * 0.19),
-            geocoding_pct=97.2,
-            supported_perils=list(dict.fromkeys([*perils, "WS", "EQ"])),
-        ),
-        EdmPortfolioItem(
-            portfolio_num=3,
-            portfolio_code="PORT_3_HAB_CONDO",
-            name="Portfolio 3 — Habitational / High-Value Frame",
-            lob="Habitational",
-            region="Sunbelt & West",
-            tiv_m=round(total_tiv * 0.15, 2),
-            location_count=int(total_locs * 0.12),
-            geocoding_pct=96.4,
-            supported_perils=list(dict.fromkeys([*perils, "WS", "WF"])),
-        ),
-        EdmPortfolioItem(
-            portfolio_num=4,
-            portfolio_code="PORT_4_INLAND_SCS",
-            name="Portfolio 4 — Inland / Roof-Age & Hail-Deductible Schedule",
-            lob="Inland Property (SCS/Hail)",
-            region="Midwest & Plains",
-            tiv_m=round(total_tiv * 0.20, 2),
-            location_count=int(total_locs * 0.25),
-            geocoding_pct=95.8,
-            supported_perils=["CS", "WS", "WF", "FL"],
-        ),
-    ]
-    c_hash = canonical_hash({"db_name": db_name, "vendor_format": vendor_fmt, "portfolios": [p.model_dump() for p in portfolios]})
-    return ExposureDatabaseOut(
-        db_name=db_name,
-        vendor_format=vendor_fmt,
-        cedent_name=c.cedent_name,
-        programme_id=c.programme_id,
-        valuation_date=c.inception_date or f"{c.treaty_year}-01-01",
-        currency=c.currency,
-        total_tiv_m=round(sum(p.tiv_m for p in portfolios), 2),
-        total_locations=sum(p.location_count for p in portfolios),
-        portfolios=portfolios,
-        content_hash=c_hash,
-        updated_at=datetime.now(timezone.utc).isoformat(),
-    )
-
-
 def ensure_exposure_databases_seeded(contracts: list[ContractFull]) -> list[ExposureDatabaseOut]:
-    """Ensure every active non-hedge contract has an inspectable multi-portfolio EDM/CEDE record in SQLite/Postgres."""
+    """Return exposure databases that were actually stored.
+
+    The name is kept for existing callers. Nothing is synthesized for contracts
+    that have no upload, including the startup demo book. Previously invented
+    four-portfolio rows are deleted here so they cannot reappear on the next read.
+    """
+    del contracts  # listing is by stored rows, not by inventing one per contract
+    from app.exposure.stored_exposure import purge_synthetic_exposure_databases
+
+    purge_synthetic_exposure_databases()
     with get_session() as db:
-        existing = {r.db_name: r for r in db.query(ExposureDatabaseRecord).all()}
-        added = False
-        for c in contracts:
-            if is_hedge_direction(c.direction):
-                continue
-            synth = _synthesize_edm_for_contract(c)
-            if synth.db_name not in existing:
-                rec = ExposureDatabaseRecord(
-                    db_name=synth.db_name,
-                    vendor_format=synth.vendor_format,
-                    cedent_name=synth.cedent_name,
-                    programme_id=c.programme_id,
-                    valuation_date=synth.valuation_date,
-                    currency=synth.currency,
-                    portfolios_json=json.dumps([p.model_dump() for p in synth.portfolios]),
-                    content_hash=synth.content_hash,
-                )
-                db.add(rec)
-                existing[synth.db_name] = rec
-                added = True
-        if added:
-            db.commit()
         rows = db.query(ExposureDatabaseRecord).order_by(ExposureDatabaseRecord.db_name.asc()).all()
         return [_record_to_edm_out(r) for r in rows]
 
@@ -400,60 +312,6 @@ def _compute_peril_tiv_map(
     return enriched, peril_tiv
 
 
-def _default_runs_for_contract(c: ContractFull, edm: ExposureDatabaseOut) -> list[PerilPortfolioRunSpec]:
-    perils = [p.value.upper() for p in c.perils] or ["WS"]
-    vendor = "AIR" if edm.vendor_format == "AIR_CEDE" else "RMS"
-    ver = "v11.0" if vendor == "AIR" else "v23.0"
-    runs: list[PerilPortfolioRunSpec] = []
-    if "WS" in perils and ("CS" in perils or len(perils) >= 2):
-        # Classic split-portfolio setup: Portfolios [1, 2, 3] for Hurricane (WS), Portfolio [4] for SCS (CS) / secondary
-        runs.append(
-            PerilPortfolioRunSpec(
-                run_id=f"prun-{c.programme_id[:8]}-ws",
-                perils=["WS"],
-                vendor=vendor,
-                edm_database_name=edm.db_name,
-                portfolio_nums=[1, 2, 3],
-                model_version=ver,
-                event_rate_set="LONG_TERM",
-                demand_surge=True,
-                storm_surge=True,
-                secondary_uncertainty=True,
-            )
-        )
-        other_perils = [p for p in perils if p != "WS"] or ["CS"]
-        runs.append(
-            PerilPortfolioRunSpec(
-                run_id=f"prun-{c.programme_id[:8]}-sec",
-                perils=other_perils,
-                vendor=vendor,
-                edm_database_name=edm.db_name,
-                portfolio_nums=[4] if len(edm.portfolios) >= 4 else [1],
-                model_version=ver,
-                event_rate_set="LONG_TERM",
-                demand_surge=True,
-                storm_surge=False,
-                secondary_uncertainty=True,
-            )
-        )
-    else:
-        runs.append(
-            PerilPortfolioRunSpec(
-                run_id=f"prun-{c.programme_id[:8]}-all",
-                perils=perils,
-                vendor=vendor,
-                edm_database_name=edm.db_name,
-                portfolio_nums=[1, 2, 3],
-                model_version=ver,
-                event_rate_set="LONG_TERM",
-                demand_surge=True,
-                storm_surge=("WS" in perils),
-                secondary_uncertainty=True,
-            )
-        )
-    return runs
-
-
 def _record_to_recipe_out(rec: ProgrammeModelRecipeRecord) -> ProgrammeModelRecipeOut:
     runs = [PerilPortfolioRunSpec.model_validate(x) for x in json.loads(rec.peril_runs_json or "[]")]
     tiv_map = {str(k): float(v) for k, v in json.loads(rec.peril_exposure_tiv_json or "{}").items()}
@@ -477,55 +335,30 @@ def _record_to_recipe_out(rec: ProgrammeModelRecipeRecord) -> ProgrammeModelReci
     )
 
 
+def _empty_recipe(programme_id: str) -> ProgrammeModelRecipeOut:
+    return ProgrammeModelRecipeOut(programme_id=programme_id, peril_runs=[], peril_exposure_tiv_m={})
+
+
 def get_or_init_programme_recipe(
     c: ContractFull,
     all_contracts: list[ContractFull],
     lineage: LineageRegistry | None = None,
 ) -> ProgrammeModelRecipeOut:
+    """Return the stored modeling recipe. Do not invent portfolios or a YELT on read."""
+    del lineage
     edms = {e.db_name: e for e in ensure_exposure_databases_seeded(all_contracts)}
     with get_session() as db:
         rec = db.get(ProgrammeModelRecipeRecord, c.programme_id)
-        if rec is not None:
-            return _record_to_recipe_out(rec)
-
-        synth_edm = _synthesize_edm_for_contract(c)
-        edm = edms.get(synth_edm.db_name, synth_edm)
-        runs = _default_runs_for_contract(c, edm)
-        runs, tiv_map = _compute_peril_tiv_map(runs, {**edms, edm.db_name: edm})
-        r_hash = canonical_hash({"programme_id": c.programme_id, "runs": [r.model_dump() for r in runs]})
-        is_bound = c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)
-        now = datetime.now(timezone.utc)
-
-        snap_json: str | None = None
-        if is_bound:
-            snap = BoundModelSnapshot(
-                locked_at=now.isoformat(),
-                programme_id=c.programme_id,
-                treaty_year=c.treaty_year,
-                status_at_lock=c.status.value,
-                recipe_version=1,
-                recipe_hash=r_hash,
-                sim_set_id=c.sim_set_id,
-                graph_hash=c.graph.content_hash,
-                uplift_hash=c.uplift_set.content_hash,
-                peril_runs=runs,
-                peril_exposure_tiv_m=tiv_map,
-            )
-            snap_json = snap.model_dump_json()
-
-        rec = ProgrammeModelRecipeRecord(
-            programme_id=c.programme_id,
-            recipe_version=1,
-            status="LOCKED_AT_BIND" if is_bound else "DRAFT",
-            peril_runs_json=json.dumps([r.model_dump() for r in runs]),
-            peril_exposure_tiv_json=json.dumps(tiv_map),
-            composite_sim_set_id=c.sim_set_id,
-            content_hash=r_hash,
-            bound_snapshot_json=snap_json,
-            locked_at=now if is_bound else None,
-            updated_at=now,
-        )
-        db.add(rec)
+        if rec is None:
+            return _empty_recipe(c.programme_id)
+        out = _record_to_recipe_out(rec)
+        kept = [run for run in out.peril_runs if run.edm_database_name in edms]
+        if len(kept) == len(out.peril_runs):
+            return out
+        kept, tiv_map = _compute_peril_tiv_map(kept, edms)
+        rec.peril_runs_json = json.dumps([run.model_dump() for run in kept])
+        rec.peril_exposure_tiv_json = json.dumps(tiv_map)
+        rec.composite_sim_set_id = None
         db.commit()
         db.refresh(rec)
         return _record_to_recipe_out(rec)
@@ -698,6 +531,10 @@ def execute_programme_recipe(
     all_contracts = contract_store.list_contracts()
     edms = {e.db_name: e for e in ensure_exposure_databases_seeded(all_contracts)}
     recipe = get_or_init_programme_recipe(c, all_contracts, lineage=lineage)
+    if not recipe.peril_runs:
+        raise ValueError(
+            "No exposure database is stored for this programme. Upload one before running a model recipe."
+        )
     base_yelt = sim_store.get_yelt(base_sim_id)
 
     sim_id = f"sim-recipe-{c.programme_id[:16]}-v{recipe.recipe_version}-{uuid.uuid4().hex[:6]}"
@@ -796,10 +633,16 @@ def run_book_model_revaluation(
 
     for c in scope_contracts:
         deal = all_deals_map[c.programme_id]
-        try:
-            cur_deal_yelt = sim_store.get_yelt(deal.sim_set_id)
-        except KeyError:
-            cur_deal_yelt = base_yelt
+        from app.engine.sim_generator import blank_yelt
+
+        sid = (deal.sim_set_id or "").strip()
+        if not sid:
+            cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials)
+        else:
+            try:
+                cur_deal_yelt = sim_store.get_yelt(sid)
+            except KeyError:
+                cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials, sim_set_id=sid)
         if deal.sim_set_id != base_sim_id:
             before_yelts[deal.sim_set_id] = cur_deal_yelt
 

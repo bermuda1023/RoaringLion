@@ -46,6 +46,7 @@ def _create_full(name: str, status: str, tag: str = EXTRA_TAG, **extra) -> dict:
             "signedLine": 0.5,
             "regionPerils": ["US-FL-WS"],
             "perils": ["WS"],
+            "simSetId": "sim-synth-cat-v1-100k",
             **extra,
         },
     )

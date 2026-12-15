@@ -48,6 +48,28 @@ class YeltTable:
     content_hash: str
 
 
+def blank_yelt(*, num_trials: int, sim_set_id: str = "", currency: str = "USD") -> YeltTable:
+    """A loss table with no events. Used when a programme has no uploaded YELT.
+
+    Trial count matches the book so portfolio vectors stay aligned. Nothing is copied
+    from the house catalogue, so an empty programme does not inherit its losses.
+    """
+    trials = max(1, int(num_trials))
+    return YeltTable(
+        sim_set_id=sim_set_id,
+        name="No loss file",
+        event_catalog_id="",
+        num_trials=trials,
+        currency=currency or "USD",
+        trial_ids=np.zeros(0, dtype=np.uint32),
+        event_ids=np.zeros(0, dtype=np.uint64),
+        day_of_year=np.zeros(0, dtype=np.uint16),
+        rp_ids=np.zeros(0, dtype=np.int32),
+        losses=np.zeros(0, dtype=np.float64),
+        content_hash="blank-yelt",
+    )
+
+
 def generate_synthetic_sim_set(
     *,
     sim_set_id: str = "sim-synth-cat-v1-100k",

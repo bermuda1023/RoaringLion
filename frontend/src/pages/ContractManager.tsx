@@ -709,7 +709,7 @@ export function ContractManager({
       return postJson('/api/model-runs', {
         vendor: modelVendor,
         programmeId: activeId,
-        edmDatabaseName: dossierQ.data?.exposureLink?.edmDatabaseName ?? `EDM_${activeId.toUpperCase()}`,
+        edmDatabaseName: dossierQ.data?.exposureLink?.edmDatabaseName || '',
         numTrials: 20000,
       });
     },
@@ -2319,7 +2319,10 @@ export function ContractManager({
                     )}
                   </div>
                 </div>
-                {d.exposureLink ? (
+                {d.exposureLink &&
+                (d.exposureLink.totalTivM > 0 ||
+                  (d.exposureLink.locationCount ?? 0) > 0 ||
+                  (d.exposureLink.geographies?.length ?? 0) > 0) ? (
                   <>
                     <div style={{ fontSize: 12, marginBottom: 8 }}>
                       <strong>EDM:</strong> <code>{d.exposureLink.edmDatabaseName}</code> ·{' '}
@@ -2374,8 +2377,8 @@ export function ContractManager({
                     </table></div>
                   </>
                 ) : (
-                  <div style={{ color: 'var(--text-faint)', fontSize: 12 }}>
-                    No ExposureEclipse programme linked yet. Link an EDM via <code>exposureEclipseProgrammeId</code>.
+                  <div data-testid="dossier-no-exposure" style={{ color: 'var(--text-faint)', fontSize: 12 }}>
+                    No exposure uploaded for this programme
                   </div>
                 )}
               </div>

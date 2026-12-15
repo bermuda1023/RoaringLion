@@ -104,22 +104,7 @@ class ExposureEclipseClient:
                 )
             return out
 
-        return [
-            ExposureProgrammeRef(
-                cedent_id="ced-farmers-group",
-                cedent_name="Farmers Group",
-                chain_id="chain-prog-farmers-us",
-                programme_id="ee-prog-farmers-us-27",
-                programme_name="US Wind Occ + Agg Tower",
-                treaty_year=2027,
-                office="BDA",
-                server_name="BERMUDA-SQL01",
-                edm_database_name="Re_BDA_27_FARMERS_GROUP_WS_EDM_01",
-                currency="USD",
-                total_tiv_m=48_500.0,
-                granular_tiv_m={"US-FL-WS": 14_200.0, "US-TX-WS": 11_800.0, "US-SE-WS": 9_400.0, "US-CA-EQ": 13_100.0},
-            ),
-        ]
+        return []
 
     def record_bound_sync(
         self,

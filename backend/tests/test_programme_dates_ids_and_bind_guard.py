@@ -50,6 +50,7 @@ def _create_deal(
         "brokeragePct": 0.1,
         "regionPerils": ["US-FL-WS"],
         "perils": ["WS"],
+        "simSetId": "sim-synth-cat-v1-100k",
     }
     if layers is not None:
         payload["layers"] = layers

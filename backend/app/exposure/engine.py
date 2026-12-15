@@ -185,7 +185,7 @@ def push_exposure_through_layers(
     # Filter region-perils if requested; otherwise evaluate the client's full region-peril footprint
     active_rps = [rp for rp in (req.region_perils or []) if rp in detail.granular_tiv_m] or list(detail.region_perils)
     if not active_rps:
-        active_rps = list(detail.granular_tiv_m.keys()) or ["US-FL-WS"]
+        active_rps = list(detail.granular_tiv_m.keys())
 
     # Compute max-across-perils TIV for the evaluated region-perils.
     # For pure ILW contracts, evaluate against regional industry insured TIV so damage

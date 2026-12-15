@@ -1624,7 +1624,7 @@ class SubmissionIntakeService:
             merged = preserve_edited_fields(current_saved, parsed.extracted)
             rec.extracted_json = merged.model_dump_json()
             rec.overall_confidence = parsed.overall_confidence
-            sim_id = rec.sim_set_id or self.base_sim_id
+            sim_id = rec.sim_set_id or ""
             _, loss_files = self._sim_set_metadata(sim_id)
             graph = self.sketch_draft_graph(
                 draft_id=rec.draft_id,
@@ -1920,9 +1920,10 @@ class SubmissionIntakeService:
         elif not extracted.cedent_name:
             extracted.cedent_name = f"{Path(filename).stem.replace('_', ' ').title()} Cedent (Draft)"
 
-        # Attach loss source sim_set_id if not already set from a YELT/ELT upload
+        # A slip with no loss file does not inherit the house catalogue.
+        # A matched programme keeps the loss file already stored on it.
         if not sim_set_id:
-            sim_set_id = matched_contract.sim_set_id if matched_contract else self.base_sim_id
+            sim_set_id = (matched_contract.sim_set_id if matched_contract else "") or ""
         if not loss_files:
             _, loss_files = self._sim_set_metadata(sim_set_id)
 
@@ -2056,7 +2057,7 @@ class SubmissionIntakeService:
                 merged.warnings.append("Re-read the stored file into this draft.")
             rec.extracted_json = merged.model_dump_json()
             rec.overall_confidence = parsed.overall_confidence
-            sim_id = rec.sim_set_id or self.base_sim_id
+            sim_id = rec.sim_set_id or ""
             _, loss_files = self._sim_set_metadata(sim_id)
             graph = self.sketch_draft_graph(
                 draft_id=rec.draft_id,
@@ -2852,7 +2853,7 @@ class SubmissionIntakeService:
             if patch.graph is not None:
                 rec.graph_json = patch.graph.model_dump_json()
             elif re_sketch:
-                sim_id = rec.sim_set_id or self.base_sim_id
+                sim_id = rec.sim_set_id or ""
                 _, loss_files = self._sim_set_metadata(sim_id)
                 graph = self.sketch_draft_graph(
                     draft_id=rec.draft_id,
@@ -2914,7 +2915,7 @@ class SubmissionIntakeService:
 
             extracted = req.extracted or IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
             target_id = req.target_programme_id if "target_programme_id" in req.model_fields_set else rec.target_programme_id
-            sim_id = rec.sim_set_id or self.base_sim_id
+            sim_id = rec.sim_set_id or ""
 
             existing_prog = self.contract_store.get_contract(target_id) if target_id else None
             attach_existing = (req.mode == "ATTACH_EXISTING" and existing_prog is not None) or (
@@ -2957,7 +2958,7 @@ class SubmissionIntakeService:
                         f"attached loss source '{sim_id}'. Available: {avail_str}. "
                         f"Update the reviewed region/perils or attach a matching loss file."
                     )
-                final_rps = reviewed_rps or (["US-FL-WS"] if (not available_rps or "US-FL-WS" in available_rps) else [sorted(available_rps)[0]])
+                final_rps = reviewed_rps
 
                 layer_specs = [
                     _layer_spec_from_draft(

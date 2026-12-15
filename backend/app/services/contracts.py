@@ -496,13 +496,14 @@ def _build_source_node(
             position=pos,
         )
     source_params: dict = {"simSetId": sim_set_id}
-    loss_files = _loss_files_for_sim(sim_set_id)
+    loss_files = _loss_files_for_sim(sim_set_id) if sim_set_id else []
     if loss_files:
         source_params["lossFiles"] = loss_files
+    source_label = f"Loss Source ({sim_set_id})" if sim_set_id else "Loss Source (none uploaded)"
     return GraphNodeSpec(
         node_id=src_id,
         node_type=NodeType.LOSS_SOURCE,
-        label=f"Loss Source ({sim_set_id})",
+        label=source_label,
         params=source_params,
         position=pos,
     )
@@ -2154,12 +2155,18 @@ class ContractStore:
 
         structure = payload.structure
         instrument = payload.instrument
-        sim_set_id = payload.sim_set_id
+        sim_set_id = (payload.sim_set_id or "").strip()
         if is_ilw_programme(structure, instrument):
             structure = StructureType.ILW
             instrument = InstrumentType.INDUSTRY_INDEX
-            if sim_set_id == "sim-synth-cat-v1-100k":
+            # An ILW prices the industry loss catalogue, which is a reference file,
+            # not the cedent's own YELT. A blank id selects that catalogue.
+            if not sim_set_id or sim_set_id == "sim-synth-cat-v1-100k":
                 sim_set_id = DEFAULT_INDUSTRY_SIM_SET_ID
+        elif is_unl_retro_hedge(direction, structure, instrument) and not sim_set_id:
+            # The UNL snapshot is indexed on the house catalogue. The hedge does not
+            # invent a cedent loss file; it reads the in-force book.
+            sim_set_id = "sim-synth-cat-v1-100k"
 
         snapshot_date = payload.portfolio_snapshot_date
         if is_unl_retro_hedge(direction, structure, instrument) and not snapshot_date:
@@ -2348,7 +2355,8 @@ class ContractStore:
                 db.close()
 
         if record_lineage:
-            lineage.add_link(prog_id, sim_set_id, LinkType.USES_LOSSES)
+            if sim_set_id:
+                lineage.add_link(prog_id, sim_set_id, LinkType.USES_LOSSES)
             lineage.add_link(prog_id, graph.graph_id, LinkType.USES_STRUCTURE)
         return full
 

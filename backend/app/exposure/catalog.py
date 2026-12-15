@@ -1,9 +1,9 @@
-"""Unified Exposure Eclipse client & geography catalog for all RoaringLion programmes.
+"""Unified Exposure Eclipse client & geography catalog.
 
-Deterministically synthesizes realistic, lightweight Exposure Eclipse (Peril Vista)
-exposure profiles for every RoaringLion programme (all 48 seeded programmes plus any
-user-created programme in CMS), keeping peak RSS well within Render's memory budget
-(< 2 MB in-memory footprint).
+The startup demo book keeps deterministic geography profiles for its own programme
+ids. Any other programme returns an empty profile unless an exposure database was
+actually stored for it. County rows are never invented for that programme, and the
+full location table is never loaded.
 
 Honors Exposure Eclipse's core rules:
 - ``MAX_ACROSS_PERILS_AT_VIEW_GRAIN``: when a client carries multiple perils in the
@@ -605,6 +605,90 @@ def _coastal_band_for_county(geoid: str, anchor_bands: dict[str, str]) -> str:
     return _FALLBACK_COASTAL_BANDS[idx]
 
 
+def _empty_or_uploaded_exposure_detail(
+    contract: ContractFull,
+    *,
+    prior_contract: ContractFull | None = None,
+    linked_job_id: str | None = None,
+) -> ExposureClientDetail:
+    """Honest exposure profile: uploaded database totals, or nothing.
+
+    Geographies stay empty. County and location rows are not synthesized from
+    region-peril anchors or from another programme's book.
+    """
+    from app.exposure.layer_calc import layers_from_contract
+    from app.exposure.stored_exposure import real_exposure_for_programme
+
+    uploaded = real_exposure_for_programme(contract.programme_id)
+    if uploaded is None:
+        db_name, total_tiv_m, location_count, currency, ert = "", 0.0, 0, contract.currency or "USD", "NO_EXPOSURE"
+    else:
+        db_name, total_tiv_m, location_count, currency = uploaded
+        ert = "UPLOADED"
+    prior_tiv_m: float | None = None
+    yoy_pct: float | None = None
+    if prior_contract is not None:
+        prior_detail = build_client_exposure_detail(prior_contract)
+        prior_tiv_m = prior_detail.total_tiv_m
+        if prior_tiv_m > 0 and total_tiv_m > 0:
+            yoy_pct = round(((total_tiv_m - prior_tiv_m) / prior_tiv_m) * 100.0, 2)
+        elif prior_tiv_m <= 0:
+            prior_tiv_m = None
+    layer_terms = layers_from_contract(contract)
+    layers_wire = [
+        {
+            "layerId": layer.layer_id,
+            "layerCode": layer.layer_code,
+            "layerType": layer.layer_type,
+            "name": layer.name,
+            "attachmentM": layer.deductible,
+            "limitM": layer.limit,
+            "signedLine": layer.share,
+            "cessionShare": layer.cession_share,
+            "isIlw": layer.is_ilw,
+        }
+        for layer in layer_terms
+    ]
+    stated_regions = [rp for rp in (contract.region_perils or []) if rp and rp != "ALL"]
+    return ExposureClientDetail(
+        programme_id=contract.programme_id,
+        exposure_eclipse_programme_id=contract.exposure_eclipse_programme_id or "",
+        cedent_id="",
+        cedent_name=contract.cedent_name,
+        chain_id=contract.chain_id or "",
+        programme_name=contract.programme_name,
+        treaty_year=contract.treaty_year,
+        office=contract.office,
+        status=contract.status.value,
+        direction=contract.direction.value,
+        structure=contract.structure.value,
+        currency=currency or contract.currency or "USD",
+        server_name="",
+        edm_database_name=db_name,
+        ert_status=ert,
+        exposure_data_cutoff_date="",
+        total_tiv_m=total_tiv_m,
+        prior_tiv_m=prior_tiv_m,
+        yoy_tiv_change_pct=yoy_pct,
+        location_count=location_count,
+        limit_m=round(float(contract.limit or 0.0), 4),
+        attachment_m=round(float(contract.attachment or 0.0), 4),
+        signed_line=round(float(contract.signed_line or 0.0), 6),
+        region_perils=stated_regions,
+        perils=[p.value for p in contract.perils],
+        granular_tiv_m={},
+        segment_tiv_m={},
+        linked_edm_database_name=db_name or None,
+        linked_via_cat_model_job=linked_job_id,
+        geographies=[],
+        construction_mix={},
+        year_built_mix={},
+        stories_mix={},
+        distance_to_coast_mix={},
+        layers=layers_wire,
+    )
+
+
 def build_client_exposure_detail(
     contract: ContractFull,
     *,
@@ -612,7 +696,20 @@ def build_client_exposure_detail(
     linked_edm_override: str | None = None,
     linked_job_id: str | None = None,
 ) -> ExposureClientDetail:
-    """Build a complete Exposure Eclipse exposure profile for any RoaringLion contract."""
+    """Exposure profile for one programme.
+
+    Startup demo programmes keep their catalog profiles. Every other programme is
+    empty unless an exposure database was stored for that programme id.
+    """
+    from app.exposure.stored_exposure import is_seeded_demo_programme
+
+    if not is_seeded_demo_programme(contract.programme_id):
+        return _empty_or_uploaded_exposure_detail(
+            contract,
+            prior_contract=prior_contract,
+            linked_job_id=linked_job_id,
+        )
+
     from app.exposure.hurricane_impact import county_geo
     from app.exposure.layer_calc import layers_from_contract
     from app.exposure.overlays import STATE_CENTROIDS, county_industry_tiv_m, industry_rows_by_state

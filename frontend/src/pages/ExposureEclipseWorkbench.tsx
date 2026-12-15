@@ -1334,7 +1334,7 @@ export function ExposureEclipseWorkbench({
       postJson<{ jobId: string; simSetId: string; linkedTotalTivM: number }>('/api/model-runs', {
         vendor,
         programmeId: selectedProgId,
-        edmDatabaseName: detailQ.data?.edmDatabaseName ?? `EDM_${selectedProgId.toUpperCase()}`,
+        edmDatabaseName: detailQ.data?.edmDatabaseName || '',
         numTrials: 25000,
       }),
     onSuccess: () => {
@@ -1346,6 +1346,9 @@ export function ExposureEclipseWorkbench({
   });
 
   const detail = detailQ.data?.programmeId === selectedProgId ? detailQ.data : undefined;
+  const noUploadedExposure = Boolean(
+    detail && detail.totalTivM === 0 && detail.locationCount === 0 && detail.geographies.length === 0,
+  );
 
   const matchedDealGeo = useMemo(() => {
     if (subView !== 'deal' || industryActive || !selectedGeo || !dealGeoQ.data) return null;
@@ -2017,11 +2020,20 @@ export function ExposureEclipseWorkbench({
                         <strong>
                           {detail.layers.length} · {fmtRatioPct(detail.signedLine, 1)}
                         </strong>
-                        <span style={{ color: 'var(--ee-ink-500)' }}>EDM</span>
-                        <code style={{ fontSize: 10.5, color: 'var(--ee-brand-700)', wordBreak: 'break-all' }}>
-                          {detail.edmDatabaseName}
-                        </code>
+                        {detail.edmDatabaseName ? (
+                          <>
+                            <span style={{ color: 'var(--ee-ink-500)' }}>EDM</span>
+                            <code style={{ fontSize: 10.5, color: 'var(--ee-brand-700)', wordBreak: 'break-all' }}>
+                              {detail.edmDatabaseName}
+                            </code>
+                          </>
+                        ) : null}
                       </div>
+                      {noUploadedExposure && (
+                        <p data-testid="no-exposure-uploaded" style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--ee-ink-700)' }}>
+                          No exposure uploaded for this programme
+                        </p>
+                      )}
 
                       {onOpenStructure && (
                         <button
@@ -2084,8 +2096,10 @@ export function ExposureEclipseWorkbench({
                         <button
                           type="button"
                           className="ee-btn ee-btn-primary"
-                          onClick={() => runCatModelMut.mutate()}
-                          disabled={runCatModelMut.isPending}
+                          onClick={() => {
+                            if (detail.edmDatabaseName) runCatModelMut.mutate();
+                          }}
+                          disabled={runCatModelMut.isPending || !detail.edmDatabaseName}
                         >
                           {runCatModelMut.isPending ? 'Running…' : 'Run & Link'}
                         </button>
@@ -2929,6 +2943,12 @@ export function ExposureEclipseWorkbench({
                 isLoading={hurricaneImpactQ.isFetching}
                 error={hurricaneImpactQ.isError ? String((hurricaneImpactQ.error as Error)?.message ?? 'error') : null}
               />
+            )}
+
+            {subView === 'deal' && noUploadedExposure && !industryActive && (
+              <div className="ee-card" data-testid="exposure-empty-state" style={{ margin: '8px 12px 0' }}>
+                No exposure uploaded for this programme
+              </div>
             )}
 
             <ExposureMap
