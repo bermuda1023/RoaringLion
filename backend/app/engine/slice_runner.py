@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 import roaring_lion_engine as rle
 
+from app.engine.experience_blend import region_peril_contributions
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
     PricingLink,
@@ -51,6 +52,7 @@ from app.models.domain import (
     LayerAllocationRow,
     LayerStateSnapshot,
     NodeViewMetrics,
+    RegionPerilContribution,
     PortfolioCompareResponse,
     PortfolioDeltaSummary,
     PortfolioEpPoint,
@@ -879,6 +881,13 @@ def evaluate_programme_dag(
                     rol = pricing.rol
                     elr = pricing.loss_ratio
 
+                contributions: list[RegionPerilContribution] = []
+                if node.node_type in LAYER_NODE_TYPES and ev_out is not None:
+                    contributions = [
+                        RegionPerilContribution(region_peril=key, el=el, share=share)
+                        for key, el, share in region_peril_contributions(ev_out, yelt.rp_ids, yelt.num_trials)
+                    ]
+
                 node_metrics.append(
                     NodeViewMetrics(
                         node_id=nid,
@@ -895,6 +904,7 @@ def evaluate_programme_dag(
                         elr=round(elr, 4) if elr is not None else None,
                         ep_points=[EpPoint(**pt) for pt in ep["ep_points"]],
                         pricing=pricing,
+                        contributions=contributions,
                     )
                 )
 

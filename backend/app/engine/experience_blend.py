@@ -59,6 +59,45 @@ def peril_el_from_events(
     return round(sum(by_peril.values()), 4), by_peril
 
 
+def region_peril_contributions(
+    events: Any,
+    rp_ids: Any,
+    num_trials: int,
+) -> list[tuple[str, float, float]]:
+    """Expected loss and share of that loss by region-peril key.
+
+    EL is the mean of the node's own year-event stream (sum of events / trial
+    count), the same scale as the layer EL. Unknown region-peril ids are left
+    out. A single contributor is still returned; the UI hides the expander.
+    """
+    if events is None or rp_ids is None:
+        return []
+    ev_arr = np.asarray(events, dtype=np.float64)
+    ids = np.asarray(rp_ids)
+    if ev_arr.ndim != 1 or ids.ndim != 1 or ev_arr.shape[0] != ids.shape[0] or ev_arr.shape[0] == 0:
+        return []
+    nz = np.flatnonzero(ev_arr > 1e-12)
+    if nz.size == 0:
+        return []
+    used = np.asarray(ids[nz], dtype=np.int32)
+    weights = ev_arr[nz]
+    valid = (used >= 0) & (used < len(REGION_PERILS))
+    if not bool(np.any(valid)):
+        return []
+    totals = np.bincount(used[valid], weights=weights[valid], minlength=len(REGION_PERILS))
+    denom = float(max(1, num_trials))
+    parts: list[tuple[str, float]] = []
+    for idx, total in enumerate(totals):
+        el = round(float(total) / denom, 4)
+        if el > 0:
+            parts.append((REGION_PERILS[idx], el))
+    parts.sort(key=lambda item: (-item[1], item[0]))
+    total_el = sum(el for _, el in parts)
+    if total_el <= 1e-12:
+        return []
+    return [(key, el, round(el / total_el, 4)) for key, el in parts]
+
+
 def _load_fits(programme_id: str) -> list[Any]:
     from app.engine.pareto_burn import load_layer_peril_fits
 

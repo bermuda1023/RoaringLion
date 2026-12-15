@@ -349,6 +349,12 @@ class PricingEconomics(CamelModel):
     warnings: list[str] = []
 
 
+class RegionPerilContribution(CamelModel):
+    region_peril: str
+    el: float
+    share: float
+
+
 class NodeViewMetrics(CamelModel):
     node_id: str
     node_label: str
@@ -364,6 +370,7 @@ class NodeViewMetrics(CamelModel):
     elr: float | None = None
     ep_points: list[EpPoint] = []
     pricing: PricingEconomics | None = None
+    contributions: list[RegionPerilContribution] = Field(default_factory=list)
 
 
 class DagEvalResponse(CamelModel):

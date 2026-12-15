@@ -126,6 +126,12 @@ export interface EpPoint {
   tvar: number;
 }
 
+export interface RegionPerilContribution {
+  regionPeril: string;
+  el: number;
+  share: number;
+}
+
 export interface NodeViewMetrics {
   nodeId: string;
   nodeLabel: string;
@@ -141,6 +147,7 @@ export interface NodeViewMetrics {
   elr?: number | null;
   epPoints: EpPoint[];
   pricing?: PricingEconomics | null;
+  contributions?: RegionPerilContribution[];
 }
 
 export interface PricingEconomics {

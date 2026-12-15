@@ -184,6 +184,8 @@ describe('StructuringStudio node delete', () => {
     await waitFor(() => expect(screen.getAllByText('YELT Output (Agg XL)').length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByText('YELT Output (Agg XL)')[0]);
     fireEvent.click(screen.getByRole('button', { name: 'Delete Node' }));
+    fireEvent.click(screen.getByRole('button', { name: /Review Statistics/ }));
+    await waitFor(() => expect(screen.getAllByTestId('node-stat-row').length).toBeGreaterThan(0));
     const layerCell = screen.getAllByText('Annual Agg XL').find((el) => el.closest('tr'));
     fireEvent.click(layerCell ?? screen.getAllByText('Annual Agg XL')[0]);
     fireEvent.change(screen.getByPlaceholderText('e.g. L1'), { target: { value: 'L9' } });
@@ -454,7 +456,7 @@ describe('StructuringStudio workbench chrome', () => {
     expect(painted).toContain('--wb-navy');
   });
 
-  it('minimizes review statistics and brings the table back', async () => {
+  it('starts review statistics collapsed and brings the table back', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -463,16 +465,17 @@ describe('StructuringStudio workbench chrome', () => {
     );
 
     const toggle = await screen.findByRole('button', { name: /Review Statistics/ });
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    await waitFor(() => expect(screen.getAllByTestId('node-stat-row').length).toBeGreaterThan(0));
-
-    fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByTestId('node-stat-row')).toBeNull();
     expect(screen.queryByLabelText('Node types in the review table')).toBeNull();
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(screen.getAllByTestId('node-stat-row').length).toBeGreaterThan(0);
+    await waitFor(() => expect(screen.getAllByTestId('node-stat-row').length).toBeGreaterThan(0));
+    expect(screen.getByLabelText('Node types in the review table')).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('node-stat-row')).toBeNull();
   });
 });

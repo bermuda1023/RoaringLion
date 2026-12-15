@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
 import { DealAnalytics } from '../components/DealAnalytics';
+import { ReviewStatRows } from '../components/ReviewStatRows';
 import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
@@ -25,7 +26,7 @@ import { nodeAccent } from '../utils/nodeAccent';
 import { bindBlockMessage, connectNodes, removeEdge } from '../utils/pricingBind';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
-import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
+import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
@@ -106,7 +107,7 @@ export function StructuringStudio({
   const [graphSavePending, setGraphSavePending] = useState(0);
   const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
   const [statSort, setStatSort] = useState<TableSort | null>(null);
-  const [statsOpen, setStatsOpen] = useState(true);
+  const [statsOpen, setStatsOpen] = useState(false);
   const onStatSort = (column: string) => setStatSort((current) => toggleSort(current, column));
   const draftRef = useRef(draftGraph);
   const dirtyRef = useRef(dirty);
@@ -1363,36 +1364,16 @@ export function StructuringStudio({
             </tr>
           </thead>
           <tbody>
-            {sortedStatRows.map(({ u, a, deltaPct, tvar250, layerCode }) => {
-              const fmtLoss = u.nodeType === 'INDUSTRY_INDEX_SOURCE' ? fmtMoneyB : fmtMoneyM;
-              return (
-                <tr key={u.nodeId} data-testid="node-stat-row" data-node-type={u.nodeType} onClick={() => setSelectedNodeId(u.nodeId)} style={{ cursor: 'pointer' }}>
-                  <td style={{ fontWeight: u.nodeId === selectedNodeId ? 700 : 400 }}>
-                    {layerCode && <span className="layer-code-pill" style={{ marginRight: 6 }}>{layerCode}</span>}
-                    {u.nodeLabel}
-                  </td>
-                  <td style={{ color: 'var(--text-muted)' }}>{u.nodeType}</td>
-                  <td className="num">{fmtLoss(u.el, 3)}</td>
-                  <td className="num" style={{ fontWeight: 600 }}>{fmtLoss(a.el, 3)}</td>
-                  <td className="num" style={{ color: deltaPct > 0 ? 'var(--warning)' : 'var(--text-muted)' }}>
-                    {fmtPct(deltaPct, 1, { signed: true })}
-                  </td>
-                  <td className="num">{fmtLoss(a.sd, 3)}</td>
-                  <td className="num">{fmtMoneyM(a.expectedRip, 3)}</td>
-                  <td className="num">{fmtLoss(tvar250, 2)}</td>
-                  <td className="num">{fmtRatioPct(a.elr, 1)}</td>
-                </tr>
-              );
-            })}
-            {sortedStatRows.length === 0 && (
-              <tr>
-                <td colSpan={9} style={{ color: 'var(--text-muted)' }}>
-                  {nodeScope === 'layers'
-                    ? 'No layers on this graph. Sources, filters, and outputs are in the list above.'
-                    : 'Nothing in this list.'}
-                </td>
-              </tr>
-            )}
+            <ReviewStatRows
+              rows={sortedStatRows}
+              selectedNodeId={selectedNodeId}
+              onSelect={setSelectedNodeId}
+              emptyMessage={
+                nodeScope === 'layers'
+                  ? 'No layers on this graph. Sources, filters, and outputs are in the list above.'
+                  : 'Nothing in this list.'
+              }
+            />
           </tbody>
         </table></div>
         ) : null}
