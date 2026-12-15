@@ -2409,6 +2409,45 @@ tr.total-row td { font-weight: 600; border-top: 1px solid var(--border-strong); 
 }
 .table-wrap > table.claim-actions-table > tbody > tr > td.col-actions { z-index: 2; }
 .table-wrap > table.claim-actions-table > tbody > tr:hover > td.col-actions { background: var(--surface-2); }
+.burn-inclusion-legend {
+  margin: 8px 0 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+.burn-exclusion-badge {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border: 1px solid rgba(146, 64, 14, 0.28);
+  white-space: nowrap;
+  font-weight: 600;
+}
+tbody tr.burn-row-excluded > td {
+  background: var(--warning-bg);
+  color: var(--text-muted);
+}
+tbody tr.burn-row-excluded:hover > td {
+  background: #fde8a0;
+}
+.table-wrap > table.claim-actions-table > tbody > tr.burn-row-excluded > td.col-actions,
+.table-wrap > table.claim-actions-table > tbody > tr.burn-row-excluded:hover > td.col-actions {
+  background: var(--warning-bg);
+}
+.table-wrap > table.claim-actions-table > tbody > tr.burn-row-excluded:hover > td.col-actions {
+  background: #fde8a0;
+}
+.burn-event-source {
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.pareto-scope-hint {
+  display: block;
+  max-width: 280px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
 .row-actions { display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
 .row-actions .btn { padding: 2px 8px; font-size: 11px; }
 button.editable-cell {

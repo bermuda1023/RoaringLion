@@ -121,14 +121,19 @@ describe('BurnAndClaims per-deal behaviour', () => {
     const pullCall = calls.find((c) => c.url.includes('/api/intake/claims/pull'))!;
     expect(pullCall.body).toEqual({ programmeId: 'prog-farmers-us-27' });
 
-    // 2. Trend & Push Through Deal Layers uses exact client claim span (2017–2022, NOT padded 1990–2025)
+    // 2. Trend & Push uses the earliest extracted year through the current calendar year.
+    await waitFor(() => {
+      expect(
+        (screen.getByRole('button', { name: /Trend & Push Through Deal Layers/ }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
     fireEvent.click(screen.getByRole('button', { name: /Trend & Push Through Deal Layers/ }));
     await waitFor(() => {
       const burnCalls = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate'));
       expect(burnCalls.length).toBeGreaterThanOrEqual(2);
       const latest = burnCalls[burnCalls.length - 1];
       expect(latest.body.startYear).toBe(2017);
-      expect(latest.body.endYear).toBe(2022);
+      expect(latest.body.endYear).toBe(new Date().getFullYear());
       expect(latest.body.customOwnHistory).toHaveLength(2);
     });
 
@@ -301,13 +306,13 @@ describe('BurnAndClaims per-deal behaviour', () => {
     fireEvent.change(pcsSelect, { target: { value: 'PCS 2451' } });
     expect(await screen.findByText('PCS 2451')).toBeTruthy();
 
-    // 3. Push extracted history -> sets start/end year to 2022..2022 and passes TIV exposure factors
+    // 3. Push extracted history -> start year is the event year, end year is the current year, and TIV factors are sent
     fireEvent.click(screen.getByRole('button', { name: /Trend & Push Through Deal Layers/ }));
     await waitFor(() => {
       const burnCalls = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate'));
       const latest = burnCalls[burnCalls.length - 1];
       expect(latest.body.startYear).toBe(2022);
-      expect(latest.body.endYear).toBe(2022);
+      expect(latest.body.endYear).toBe(new Date().getFullYear());
       expect(latest.body.exposureTrendBasis).toBe('TIV');
       expect(latest.body.yearlyExposureFactors).toHaveLength(3);
     });
@@ -328,7 +333,7 @@ describe('BurnAndClaims per-deal behaviour', () => {
       const burnCalls = calls.filter((c) => c.url.includes('/api/burn-cost/evaluate'));
       const latest = burnCalls[burnCalls.length - 1];
       expect(latest.body.startYear).toBe(2018);
-      expect(latest.body.endYear).toBe(2022);
+      expect(latest.body.endYear).toBe(new Date().getFullYear());
     });
 
     fireEvent.change(screen.getByLabelText('End Year'), { target: { value: '2024' } });
@@ -1528,6 +1533,9 @@ describe('BurnAndClaims per-deal behaviour', () => {
 
     expect(await screen.findByTestId('burn-events-empty')).toBeTruthy();
     expect(screen.getByText('No loss history')).toBeTruthy();
+    const thisYear = String(new Date().getFullYear());
+    expect((screen.getByLabelText('Start Year') as HTMLInputElement).value).toBe(thisYear);
+    expect((screen.getByLabelText('End Year') as HTMLInputElement).value).toBe(thisYear);
     expect(screen.queryByText(/Hurricane Andrew/)).toBeNull();
     expect(screen.queryByText(/Northridge/)).toBeNull();
     expect(screen.queryByText(/Katrina/)).toBeNull();
@@ -1624,7 +1632,9 @@ describe('BurnAndClaims per-deal behaviour', () => {
     fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: '12' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));
     expect(await screen.findByRole('button', { name: 'As-if event name Bob' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Remove as-if event Bob' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete burn event 2018 Bob' })).toBeTruthy();
+    expect(screen.getAllByTestId('burn-event-table')).toHaveLength(1);
+    expect(screen.queryByTestId('as-if-events-table')).toBeNull();
     await screen.findByText('Saved');
 
     fireEvent.doubleClick(screen.getByRole('button', { name: 'As-if event name Bob' }));
@@ -1654,8 +1664,8 @@ describe('BurnAndClaims per-deal behaviour', () => {
     first.unmount();
     const second = mount();
     expect(await screen.findByRole('button', { name: 'As-if event name Charles' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Remove as-if event Charles' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Remove as-if event Charles' }));
+    expect(screen.getByRole('button', { name: 'Delete burn event 2018 Charles' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete burn event 2018 Charles' }));
     await waitFor(() => {
       expect(storedEvents).toEqual([]);
     });
@@ -2094,9 +2104,9 @@ describe('BurnAndClaims per-deal behaviour', () => {
     );
 
     fireEvent.click(screen.getByTestId('pull-claims'));
-    expect(await screen.findByText('Company Update.pdf · p. 6')).toBeTruthy();
+    expect((await screen.findAllByText('Company Update.pdf · p. 6')).length).toBeGreaterThan(0);
     expect(screen.getByText('Company Update.pdf · p. 2')).toBeTruthy();
-    expect(screen.getByText(snippet)).toBeTruthy();
+    expect(screen.getAllByText(snippet).length).toBeGreaterThan(0);
     expect(screen.getByText('Company Update.pdf: 1 claim · 1 exp yrs').getAttribute('title')).toContain(
       'Read 12 pages, 4 by vision',
     );
@@ -2116,5 +2126,224 @@ describe('BurnAndClaims per-deal behaviour', () => {
     fireEvent.click(screen.getByRole('button', { name: /Live Claims Ledger/ }));
     expect(await screen.findByText('Company Update.pdf · p. 6')).toBeTruthy();
     expect(screen.getByText(snippet)).toBeTruthy();
+  });
+
+  it('lists each historical burn event once and marks outside, zero, and out-of-scope rows', async () => {
+    const year = new Date().getFullYear();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        if (url.includes('/api/burn-cost/evaluate')) {
+          const events = Array.isArray(body?.events) ? body.events : [];
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-syn-002',
+              startYear: body?.startYear,
+              endYear: body?.endYear,
+              eventRows: events.map((event: any) => ({
+                year: event.year,
+                eventName: event.eventName,
+                region: event.region,
+                peril: event.peril,
+                pcsStatus: 'UNMAPPED',
+                rawGroundUp: event.eventName === 'Zero storm' ? 0 : event.groundUpLoss,
+                trendedGroundUp: event.eventName === 'Zero storm' ? 0 : event.groundUpLoss,
+                structureIncluded: !(event.region === 'US-FL' && event.peril === 'WS'),
+                cededLoss: 0,
+              })),
+              yearlyRows: [],
+              hasPriorYearBurn: false,
+              averageAnnualBurnM: 1,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/year-window')) {
+          return new Response(
+            JSON.stringify({ programmeId: 'prog-syn-002', saved: false, startYear: null, endYear: null }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/events')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-syn-002', events: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-syn-002',
+            cedentName: 'Synthetic',
+            programmeName: 'Tower',
+            regionPerils: ['US-TX-WS', 'US-SE-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    const add = async (eventYear: string, name: string, region: string, peril: string, loss: string) => {
+      fireEvent.change(screen.getByLabelText('As-if event year'), { target: { value: eventYear } });
+      fireEvent.change(screen.getByLabelText('As-if event name'), { target: { value: name } });
+      fireEvent.change(screen.getByLabelText('As-if region'), { target: { value: region } });
+      fireEvent.change(screen.getByLabelText('As-if peril'), { target: { value: peril } });
+      fireEvent.change(screen.getByLabelText('As-if raw ground-up'), { target: { value: loss } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add as-if event' }));
+      expect(await screen.findByRole('button', { name: `As-if event name ${name}` })).toBeTruthy();
+    };
+
+    await add('2016', 'In window', 'US-TX', 'WS', '25');
+    await add('2018', 'Florida wind', 'US-FL', 'WS', '40');
+    await add('2015', 'Zero storm', 'US-TX', 'WS', '0');
+    await add('2010', 'Early storm', 'US-TX', 'WS', '10');
+
+    fireEvent.change(screen.getByLabelText('Start Year'), { target: { value: '2012' } });
+
+    expect(screen.getAllByTestId('burn-event-table')).toHaveLength(1);
+    expect(screen.queryByTestId('as-if-events-table')).toBeNull();
+
+    const outOfScope = (await screen.findByText('Excluded · Out of scope (US-FL-WS)')).closest('tr');
+    const zero = screen.getByText('Excluded · $0 loss').closest('tr');
+    const outside = await screen.findByText(`Excluded · Outside 2012–${year}`);
+    expect(outOfScope?.classList.contains('burn-row-excluded')).toBe(true);
+    expect(outOfScope?.getAttribute('data-inclusion')).toBe('excluded');
+    expect(outOfScope?.querySelector('.burn-exclusion-badge')?.getAttribute('title')).toMatch(/Region\/Peril/);
+    expect(zero?.classList.contains('burn-row-excluded')).toBe(true);
+    expect(outside.closest('tr')?.getAttribute('data-inclusion')).toBe('excluded');
+    const included = screen.getByRole('button', { name: 'As-if event name In window' }).closest('tr');
+    expect(included?.getAttribute('data-inclusion')).toBe('included');
+    expect(included?.classList.contains('burn-row-excluded')).toBe(false);
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'As-if event name In window' }));
+    const nameInput = screen.getByLabelText('As-if event name In window');
+    fireEvent.change(nameInput, { target: { value: 'Renamed' } });
+    fireEvent.keyDown(nameInput, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'As-if event name In window' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete burn event 2016 In window' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'As-if event name In window' })).toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Pareto \/ GPD Curve Fitting/ }));
+    expect(
+      await screen.findByText(
+        "In scope means the event's Region-Peril passes this programme structure's filter (US-TX-WS, US-SE-WS).",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole('checkbox', { name: /In-scope events only/ })).toBeTruthy();
+  });
+
+  it('defaults an unsaved burn window to the earliest event and current year, then reloads saved years', async () => {
+    const year = new Date().getFullYear();
+    let savedWindow: { startYear: number; endYear: number } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        if (url.includes('/api/burn-cost/year-window') && method === 'PUT') {
+          savedWindow = { startYear: body.startYear, endYear: body.endYear };
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-syn-002',
+              saved: true,
+              startYear: body.startYear,
+              endYear: body.endYear,
+              annualSeverityTrend: body.annualSeverityTrend ?? null,
+              credibilityWeightBurn: body.credibilityWeightBurn ?? null,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/year-window')) {
+          return new Response(
+            JSON.stringify(
+              savedWindow
+                ? { programmeId: 'prog-syn-002', saved: true, startYear: savedWindow.startYear, endYear: savedWindow.endYear }
+                : { programmeId: 'prog-syn-002', saved: false, startYear: null, endYear: null },
+            ),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-syn-002',
+              eventRows: [],
+              yearlyRows: [],
+              hasPriorYearBurn: false,
+              averageAnnualBurnM: 0,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/claims')) {
+          return new Response(
+            JSON.stringify([
+              {
+                claimId: 'clm-old',
+                claimNo: 'CLM-1',
+                programmeId: 'prog-syn-002',
+                eventName: 'Early hail',
+                occurrenceDatetime: '2014-06-01T12:00:00Z',
+                regionPerilKey: 'US-TX-WS',
+                currency: 'USD',
+                latestGroundUpLoss: 15,
+                latestStatus: 'ESTIMATE',
+                versions: [],
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/burn-cost/events')) {
+          return new Response(JSON.stringify({ programmeId: 'prog-syn-002', events: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const programme = {
+      programmeId: 'prog-syn-002',
+      cedentName: 'Synthetic',
+      programmeName: 'Tower',
+      regionPerils: ['US-TX-WS'],
+      currency: 'USD',
+    };
+    const mount = () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <BurnAndClaims programme={programme} />
+        </QueryClientProvider>,
+      );
+    };
+
+    const first = mount();
+    await waitFor(() => {
+      expect((screen.getByLabelText('Start Year') as HTMLInputElement).value).toBe('2014');
+      expect((screen.getByLabelText('End Year') as HTMLInputElement).value).toBe(String(year));
+    });
+
+    fireEvent.change(screen.getByLabelText('Start Year'), { target: { value: '2001' } });
+    fireEvent.change(screen.getByLabelText('End Year'), { target: { value: '2019' } });
+    await waitFor(() => {
+      expect(savedWindow).toEqual({ startYear: 2001, endYear: 2019 });
+    });
+
+    first.unmount();
+    mount();
+    await waitFor(() => {
+      expect((screen.getByLabelText('Start Year') as HTMLInputElement).value).toBe('2001');
+      expect((screen.getByLabelText('End Year') as HTMLInputElement).value).toBe('2019');
+    });
   });
 });

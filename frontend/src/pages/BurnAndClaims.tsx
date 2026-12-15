@@ -146,6 +146,81 @@ interface BurnEventResult {
   sourceRef?: string | null;
 }
 
+/** Why a historical-burn row is left out of the calculation, if it is. */
+function burnRowExclusion(
+  row: Pick<BurnEventResult, 'year' | 'region' | 'peril' | 'rawGroundUp' | 'trendedGroundUp' | 'structureIncluded'>,
+  windowStart: number,
+  windowEnd: number,
+): { reason: string; title: string } | null {
+  if (!Number.isFinite(row.year) || row.year < windowStart || row.year > windowEnd) {
+    return {
+      reason: `Excluded · Outside ${windowStart}–${windowEnd}`,
+      title: `Year ${row.year} is outside the burn window ${windowStart}–${windowEnd}, so this event is left out of the burn.`,
+    };
+  }
+  if (row.structureIncluded === false) {
+    const key = [row.region, row.peril].filter(Boolean).join('-') || 'Region-Peril';
+    return {
+      reason: `Excluded · Out of scope (${key})`,
+      title: `${key} does not pass the programme structure's Region/Peril filter, so this event is left out of the burn.`,
+    };
+  }
+  const raw = Number(row.rawGroundUp ?? 0);
+  const trended = Number(row.trendedGroundUp ?? 0);
+  if ((!Number.isFinite(raw) || raw === 0) && (!Number.isFinite(trended) || trended === 0)) {
+    return {
+      reason: 'Excluded · $0 loss',
+      title: 'Raw and trended ground-up are both $0, so this event does not contribute to the burn.',
+    };
+  }
+  return null;
+}
+
+function calendarYear(): number {
+  return new Date().getFullYear();
+}
+
+/** End year is this calendar year. Start year is the earliest real event, or the same year when there are none. */
+function defaultBurnWindow(eventYears: number[]): { startYear: number; endYear: number } {
+  const endYear = calendarYear();
+  const years = eventYears.filter((year) => Number.isInteger(year) && year >= 1900 && year <= 2100);
+  if (!years.length) return { startYear: endYear, endYear };
+  const startYear = Math.min(...years);
+  if (startYear > endYear) return { startYear, endYear: startYear };
+  return { startYear, endYear };
+}
+
+interface SavedBurnYearWindow {
+  startYear: number;
+  endYear: number;
+  annualSeverityTrend: number | null;
+  credibilityWeightBurn: number | null;
+}
+
+function parseBurnYearWindow(data: unknown): SavedBurnYearWindow | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const row = data as {
+    saved?: unknown;
+    startYear?: unknown;
+    endYear?: unknown;
+    annualSeverityTrend?: unknown;
+    credibilityWeightBurn?: unknown;
+  };
+  if (row.saved !== true) return null;
+  const startYear = Number(row.startYear);
+  const endYear = Number(row.endYear);
+  if (!Number.isInteger(startYear) || !Number.isInteger(endYear)) return null;
+  if (startYear < 1900 || endYear > 2100 || startYear > endYear) return null;
+  const trend = Number(row.annualSeverityTrend);
+  const credibility = Number(row.credibilityWeightBurn);
+  return {
+    startYear,
+    endYear,
+    annualSeverityTrend: Number.isFinite(trend) ? trend : null,
+    credibilityWeightBurn: Number.isFinite(credibility) ? credibility : null,
+  };
+}
+
 /** Same codes as the structuring region/peril filter. The API list replaces this when it loads. */
 const STRUCTURING_REGION_PERILS = [
   'US-FL-WS',
@@ -461,9 +536,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [credWeight, setCredWeight] = useState(0.3);
   const [useExtractedHistory, setUseExtractedHistory] = useState(false);
 
-  // Adjustable burn-cost year range. Empty programmes stay empty; claim years narrow the window.
-  const [startYear, setStartYear] = useState(1990);
-  const [endYear, setEndYear] = useState(2025);
+  // Unsaved programmes use the earliest event year through the current calendar year.
+  const [startYear, setStartYear] = useState(calendarYear);
+  const [endYear, setEndYear] = useState(calendarYear);
 
   // Per-row alternative override loss ($M) keyed by claim row index
   const [overrideLosses, setOverrideLosses] = useState<Record<number, string>>({});
@@ -939,6 +1014,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const editorActiveRef = useRef(false);
   const manualEventsRef = useRef<ManualBurnEvent[]>([]);
   const bootedProgramme = useRef<string | null>(null);
+  const yearsCustomisedRef = useRef(false);
+  const windowReadyRef = useRef(false);
+  const appliedWindowRef = useRef<{ startYear: number; endYear: number } | null>(null);
   editorActiveRef.current = editorActive;
   manualEventsRef.current = manualEvents;
 
@@ -961,8 +1039,10 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setExposureRows([]);
     setExposureBasis('NONE');
     setTrendRefYear(null);
-    setStartYear(1990);
-    setEndYear(2025);
+    yearsCustomisedRef.current = false;
+    windowReadyRef.current = false;
+    setStartYear(calendarYear());
+    setEndYear(calendarYear());
     setManualEvents([]);
     setEditorActive(false);
     setEditingClaimId(null);
@@ -991,10 +1071,31 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     if (editorActiveRef.current || manualEventsRef.current.length > 0) return;
     let cancelled = false;
     const claims = claimsQ.data ?? [];
-    fetchJson<unknown>(`/api/burn-cost/events?programmeId=${encodeURIComponent(programme.programmeId)}`)
-      .then((data) => {
+    const programmeId = programme.programmeId;
+    Promise.all([
+      fetchJson<unknown>(`/api/burn-cost/events?programmeId=${encodeURIComponent(programmeId)}`).catch(() => null),
+      fetchJson<unknown>(`/api/burn-cost/year-window?programmeId=${encodeURIComponent(programmeId)}`).catch(() => null),
+    ])
+      .then(([eventsData, windowData]) => {
         if (cancelled || editorActiveRef.current || manualEventsRef.current.length > 0) return;
-        const stored = parseStoredEvents(data);
+        if (programmeIdRef.current !== programmeId) return;
+        const saved = parseBurnYearWindow(windowData);
+        const stored = parseStoredEvents(eventsData);
+        if (saved) {
+          yearsCustomisedRef.current = true;
+          setStartYear(saved.startYear);
+          setEndYear(saved.endYear);
+          if (saved.annualSeverityTrend != null) setTrend(saved.annualSeverityTrend);
+          if (saved.credibilityWeightBurn != null) setCredWeight(saved.credibilityWeightBurn);
+        }
+        const claimYears = claims.map((claim) => claimYear(claim.occurrenceDatetime));
+        const window = saved ?? defaultBurnWindow([...stored.map((event) => event.year), ...claimYears]);
+        if (!saved) {
+          setStartYear(window.startYear);
+          setEndYear(window.endYear);
+        }
+        appliedWindowRef.current = { startYear: window.startYear, endYear: window.endYear };
+        windowReadyRef.current = true;
         if (stored.length > 0) {
           setManualEvents(stored);
           setEditorActive(true);
@@ -1002,20 +1103,15 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             events: eventPayload(stored),
             customRows: [],
             useExtracted: false,
-            startYear: 1990,
-            endYear: 2025,
+            startYear: window.startYear,
+            endYear: window.endYear,
           });
           return;
         }
         if (claims.length > 0) {
           const rows = ledgerToHistory(claims);
-          const years = rows.map((row) => row.year);
-          const minYr = Math.min(...years);
-          const maxYr = Math.max(...years);
-          setStartYear(minYr);
-          setEndYear(maxYr);
           setEditorActive(false);
-          burnMut.mutate({ claimHistory: rows, events: null, startYear: minYr, endYear: maxYr });
+          burnMut.mutate({ claimHistory: rows, events: null, startYear: window.startYear, endYear: window.endYear });
           return;
         }
         burnMut.mutate({
@@ -1023,8 +1119,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           events: null,
           customRows: [],
           useExtracted: false,
-          startYear: 1990,
-          endYear: 2025,
+          startYear: window.startYear,
+          endYear: window.endYear,
           exposureRows: [],
           exposureBasis: 'NONE',
           trendRefYear: null,
@@ -1032,7 +1128,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       })
       .catch(() => {
         if (cancelled) return;
-        burnMut.mutate({ claimHistory: [], events: null, startYear: 1990, endYear: 2025 });
+        const window = defaultBurnWindow([]);
+        windowReadyRef.current = true;
+        setStartYear(window.startYear);
+        setEndYear(window.endYear);
+        burnMut.mutate({ claimHistory: [], events: null, startYear: window.startYear, endYear: window.endYear });
       });
     return () => {
       cancelled = true;
@@ -1059,6 +1159,15 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       cancelled = true;
     };
   }, [programme.programmeId]);
+
+  const windowForYears = (eventYears: number[]) => {
+    if (yearsCustomisedRef.current) return { startYear, endYear };
+    const next = defaultBurnWindow(eventYears);
+    appliedWindowRef.current = next;
+    setStartYear(next.startYear);
+    setEndYear(next.endYear);
+    return next;
+  };
 
   const addManualEvent = () => {
     const name = draftName.trim();
@@ -1102,7 +1211,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setEditorActive(true);
     setManualEvents(next);
     noteSave();
-    burnMut.mutate({ events: eventPayload(next) });
+    const window = windowForYears(next.map((event) => event.year));
+    burnMut.mutate({ events: eventPayload(next), startYear: window.startYear, endYear: window.endYear });
     setDraftName('');
     setDraftPcs('');
     setDraftIndustry('');
@@ -1120,7 +1230,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       setAsIfDraft(null);
     }
     noteSave();
-    burnMut.mutate({ events: eventPayload(next) });
+    const window = windowForYears(next.map((event) => event.year));
+    burnMut.mutate({ events: eventPayload(next), startYear: window.startYear, endYear: window.endYear });
     setClaimNotice(`Deleted as-if event ${name}.`);
   };
 
@@ -1173,7 +1284,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setManualEvents(next);
     setEditorActive(true);
     noteSave();
-    burnMut.mutate({ events: eventPayload(next) });
+    const window = windowForYears(next.map((event) => event.year));
+    burnMut.mutate({ events: eventPayload(next), startYear: window.startYear, endYear: window.endYear });
   };
 
   const saveAsIfEdit = () => {
@@ -1188,7 +1300,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     setAsIfEditId(null);
     setAsIfDraft(null);
     noteSave();
-    burnMut.mutate({ events: eventPayload(next) });
+    const window = windowForYears(next.map((event) => event.year));
+    burnMut.mutate({ events: eventPayload(next), startYear: window.startYear, endYear: window.endYear });
     setClaimNotice(`Saved as-if event ${name}.`);
   };
 
@@ -1199,6 +1312,45 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   const bc = burnMut.data;
   const extractedClaims = pullResult?.claims ?? [];
+
+  useEffect(() => {
+    if (!windowReadyRef.current || yearsCustomisedRef.current) return;
+    const years = [
+      ...manualEvents.map((event) => event.year),
+      ...(claimsQ.data ?? []).map((claim) => claimYear(claim.occurrenceDatetime)),
+      ...extractedClaims.map((row) => row.year ?? claimYear(row.occurrenceDate)),
+    ];
+    const next = defaultBurnWindow(years);
+    const applied = appliedWindowRef.current;
+    if (applied && applied.startYear === next.startYear && applied.endYear === next.endYear) return;
+    appliedWindowRef.current = next;
+    setStartYear(next.startYear);
+    setEndYear(next.endYear);
+    if (manualEvents.length > 0) {
+      burnMut.mutate({ events: eventPayload(manualEvents), startYear: next.startYear, endYear: next.endYear });
+      return;
+    }
+    if (useExtractedHistory && extractedClaims.length > 0) {
+      burnMut.mutate({
+        customRows: extractedClaims,
+        useExtracted: true,
+        overrideLosses,
+        events: null,
+        startYear: next.startYear,
+        endYear: next.endYear,
+      });
+      return;
+    }
+    const claims = claimsQ.data ?? [];
+    if (claims.length > 0) {
+      burnMut.mutate({
+        claimHistory: ledgerToHistory(claims),
+        events: null,
+        startYear: next.startYear,
+        endYear: next.endYear,
+      });
+    }
+  }, [manualEvents, claimsQ.data, extractedClaims, programme.programmeId, useExtractedHistory, overrideLosses]);
 
   const backingForEvent = (row: BurnEventResult) => {
     const ref = row.sourceRef || '';
@@ -1224,20 +1376,89 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     return null;
   };
 
-  const publishClaimHistory = (rows: ClaimHistoryRow[], extra?: Partial<BurnRunOverrides>) => {
-    const years = rows.map((row) => row.year);
-    const minYr = years.length ? Math.min(...years) : startYear;
-    const maxYr = years.length ? Math.max(...years) : endYear;
-    if (years.length) {
-      setStartYear(minYr);
-      setEndYear(maxYr);
+  const unifiedBurnEvents = useMemo(() => {
+    const burnRows = Array.isArray(bc?.eventRows) ? (bc.eventRows as BurnEventResult[]) : [];
+    const covered = (year: number, name: string, sourceRef?: string | null) =>
+      burnRows.some(
+        (row) =>
+          (sourceRef != null && sourceRef !== '' && row.sourceRef === sourceRef) ||
+          (row.year === year && row.eventName === name),
+      );
+    const extras: BurnEventResult[] = [];
+    if (manualEvents.length > 0) {
+      for (const ev of manualEvents) {
+        if (covered(ev.year, ev.eventName)) continue;
+        const raw = Number(ev.groundUp);
+        const industry = ev.industryLoss.trim() === '' ? null : Number(ev.industryLoss);
+        extras.push({
+          year: ev.year,
+          eventName: ev.eventName,
+          pcsId: ev.pcsId.trim() || null,
+          pcsStatus: ev.pcsId.trim() ? 'KNOWN' : 'UNMAPPED',
+          region: ev.region,
+          peril: ev.peril,
+          industryLossM: industry != null && Number.isFinite(industry) ? industry : null,
+          exposureFactor: 1,
+          rawGroundUp: Number.isFinite(raw) ? raw : 0,
+          trendedGroundUp: 0,
+          sourceRef: null,
+        });
+      }
+    } else if (useExtractedHistory && extractedClaims.length > 0) {
+      extractedClaims.forEach((row, idx) => {
+        const year = row.year ?? claimYear(row.occurrenceDate);
+        const name = row.description || 'Claim';
+        const sourceRef = `history:${idx}`;
+        if (covered(year, name, sourceRef)) return;
+        const parts = splitRegionPeril(String(row.regionPerilKey || defaultRp));
+        extras.push({
+          year,
+          eventName: name,
+          pcsId: null,
+          pcsStatus: 'UNMAPPED',
+          region: parts.region,
+          peril: row.perilCause || parts.peril,
+          industryLossM: null,
+          exposureFactor: 1,
+          rawGroundUp: Number(row.amountM) || 0,
+          trendedGroundUp: 0,
+          sourceRef,
+        });
+      });
+    } else {
+      for (const claim of claimsQ.data ?? []) {
+        const year = claimYear(claim.occurrenceDatetime);
+        const name = String(claim.eventName || 'Claim');
+        const sourceRef = `claim:${claim.claimId}`;
+        if (covered(year, name, sourceRef)) continue;
+        const parts = splitRegionPeril(String(claim.regionPerilKey || defaultRp));
+        const raw = Number(claim.latestGroundUpLoss);
+        extras.push({
+          year,
+          eventName: name,
+          pcsId: null,
+          pcsStatus: 'UNMAPPED',
+          region: parts.region,
+          peril: parts.peril,
+          industryLossM: null,
+          exposureFactor: 1,
+          rawGroundUp: Number.isFinite(raw) ? raw : 0,
+          trendedGroundUp: 0,
+          sourceRef,
+        });
+      }
     }
+    return [...burnRows, ...extras];
+  }, [bc, manualEvents, useExtractedHistory, extractedClaims, claimsQ.data, defaultRp]);
+
+  const publishClaimHistory = (rows: ClaimHistoryRow[], extra?: Partial<BurnRunOverrides>) => {
+    const window = windowForYears(rows.map((row) => row.year));
     setEditorActive(false);
     burnMut.mutate({
       claimHistory: rows,
       events: null,
-      startYear: minYr,
-      endYear: maxYr,
+      startYear: window.startYear,
+      endYear: window.endYear,
       ...extra,
     });
   };
@@ -1536,35 +1757,54 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     }
   };
 
+  const persistYearWindow = (start: number, end: number) => {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1900 || end > 2100 || start > end) return;
+    yearsCustomisedRef.current = true;
+    windowReadyRef.current = true;
+    appliedWindowRef.current = { startYear: start, endYear: end };
+    const savedFor = programme.programmeId;
+    void putJson('/api/burn-cost/year-window', {
+      programmeId: savedFor,
+      startYear: start,
+      endYear: end,
+      annualSeverityTrend: trend,
+      credibilityWeightBurn: credWeight,
+    })
+      .then(() => {
+        if (programmeIdRef.current === savedFor) setSaveStatus('Saved');
+      })
+      .catch(() => {
+        if (programmeIdRef.current === savedFor) setSaveStatus('Could not save');
+      });
+  };
+
+  const commitYearWindow = (start: number, end: number) => {
+    setStartYear(start);
+    setEndYear(end);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1900 || end > 2100 || start > end) return;
+    persistYearWindow(start, end);
+    burnMut.mutate({ startYear: start, endYear: end });
+  };
+
   const handleStartYearChange = (val: number) => {
-    setStartYear(val);
-    if (Number.isInteger(val) && val >= 1900 && val <= 2100 && val <= endYear) {
-      burnMut.mutate({ startYear: val, endYear });
-    }
+    commitYearWindow(val, endYear);
   };
 
   const handleEndYearChange = (val: number) => {
-    setEndYear(val);
-    if (Number.isInteger(val) && val >= 1900 && val <= 2100 && startYear <= val) {
-      burnMut.mutate({ startYear, endYear: val });
-    }
+    commitYearWindow(startYear, val);
   };
 
   const handlePushExtracted = () => {
     const customHistory = toCustomHistory(extractedClaims, overrideLosses);
     const years = customHistory.map((r) => r.year);
-    // Scope client loss runs strictly to the years they actually cover (never pad with zero years).
-    const minYr = years.length > 0 ? Math.min(...years) : 1990;
-    const maxYr = years.length > 0 ? Math.max(...years) : 2025;
+    const window = windowForYears(years);
     setUseExtractedHistory(true);
     setEditorActive(false);
-    setStartYear(minYr);
-    setEndYear(maxYr);
     burnMut.mutate({
       customRows: extractedClaims,
       useExtracted: true,
-      startYear: minYr,
-      endYear: maxYr,
+      startYear: window.startYear,
+      endYear: window.endYear,
       overrideLosses,
       events: null,
     });
@@ -1770,7 +2010,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   const commitBurnField = (
     row: BurnEventResult,
-    field: 'year' | 'event' | 'pcs' | 'region' | 'peril' | 'raw',
+    field: 'year' | 'event' | 'pcs' | 'region' | 'peril' | 'raw' | 'industry',
     raw: string,
   ) => {
     const backing = backingForEvent(row);
@@ -1783,6 +2023,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         region: 'region',
         peril: 'peril',
         raw: 'groundUp',
+        industry: 'industryLoss',
       } as const;
       commitManualField(backing.event.localId, key[field], raw);
       return;
@@ -2578,6 +2819,10 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 max={2100}
                 value={startYear}
                 onChange={(e) => handleStartYearChange(Number(e.target.value))}
+                onBlur={() => persistYearWindow(startYear, endYear)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') persistYearWindow(startYear, endYear);
+                }}
                 style={{ width: 68, marginLeft: 4 }}
               />
             </label>
@@ -2590,6 +2835,10 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 max={2100}
                 value={endYear}
                 onChange={(e) => handleEndYearChange(Number(e.target.value))}
+                onBlur={() => persistYearWindow(startYear, endYear)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') persistYearWindow(startYear, endYear);
+                }}
                 style={{ width: 68, marginLeft: 4 }}
               />
             </label>
@@ -2617,6 +2866,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               type="button"
               className="btn"
               onClick={() => {
+                persistYearWindow(startYear, endYear);
                 if (editorActive || manualEvents.length > 0) {
                   burnMut.mutate({ events: eventPayload(manualEvents) });
                   return;
@@ -2737,111 +2987,511 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               {formError}
             </div>
           )}
-          {manualEvents.length > 0 && (
-            <div className="table-wrap" style={{ marginTop: 8 }}>
-              <table className="compact-table" data-testid="as-if-events-table">
-                <thead>
-                  <tr>
-                    <th>Year</th>
-                    <th>Event</th>
-                    <th>PCS</th>
-                    <th>Region</th>
-                    <th>Peril</th>
-                    <th className="num">Industry ($M)</th>
-                    <th className="num">Raw GU ($M)</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {manualEvents.map((ev) => (
-                    <tr key={ev.localId}>
-                      <td className="mono">
+        </div>
+        {unifiedBurnEvents.length > 0 ? (
+          <>
+          <p className="burn-inclusion-legend" data-testid="burn-inclusion-legend">
+            Muted rows are left out of the burn. The badge says why: outside {startYear}–{endYear}, a $0 loss, or a Region-Peril the structure does not cover.
+          </p>
+          <div className="table-wrap table-scroll" style={{ marginTop: 4 }}>
+            <table className="compact-table claim-actions-table" data-testid="burn-event-table">
+              <thead>
+                <tr>
+                  <SortableTh column="year" sort={eventSort} onSort={onEventSort}>Year</SortableTh>
+                  <SortableTh column="event" sort={eventSort} onSort={onEventSort}>Event</SortableTh>
+                  <SortableTh column="pcs" sort={eventSort} onSort={onEventSort}>PCS</SortableTh>
+                  <SortableTh column="region" sort={eventSort} onSort={onEventSort}>Region</SortableTh>
+                  <SortableTh column="peril" sort={eventSort} onSort={onEventSort}>Peril</SortableTh>
+                  <SortableTh column="industry" sort={eventSort} onSort={onEventSort} className="num">Industry ($M)</SortableTh>
+                  <SortableTh column="factor" sort={eventSort} onSort={onEventSort} className="num">Exp Factor</SortableTh>
+                  <SortableTh column="raw" sort={eventSort} onSort={onEventSort} className="num">Raw GU ($M)</SortableTh>
+                  {bc?.hasPriorYearBurn === true && (
+                    <SortableTh column="prior" sort={eventSort} onSort={onEventSort} className="num">
+                      Last year raw GU ($M)
+                    </SortableTh>
+                  )}
+                  <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ($M)</SortableTh>
+                  <th>Status</th>
+                  <th className="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortBy(unifiedBurnEvents, eventSort, (row, column) => {
+                  switch (column) {
+                    case 'year':
+                      return row.year;
+                    case 'event':
+                      return row.eventName;
+                    case 'pcs':
+                      return row.pcsId || 'Unmapped';
+                    case 'region':
+                      return row.region;
+                    case 'peril':
+                      return row.peril;
+                    case 'industry':
+                      return row.industryLossM;
+                    case 'factor':
+                      return Number(row.exposureFactor ?? 1);
+                    case 'raw':
+                      return row.rawGroundUp;
+                    case 'prior':
+                      return row.priorYearRawGroundUp;
+                    case 'trended':
+                      return row.trendedGroundUp;
+                    case 'status':
+                      return burnRowExclusion(row, startYear, endYear)?.reason ?? '';
+                    default:
+                      return null;
+                  }
+                }).map((row, index) => {
+                  const backing = backingForEvent(row);
+                  const claim = backing?.kind === 'claim' ? backing.claim : null;
+                  const history = backing?.kind === 'history' ? backing : null;
+                  const asif = backing?.kind === 'asif' ? backing.event : null;
+                  const claimDraftHere =
+                    claim && editingClaimId === claim.claimId && editSurface === 'claim-burn' ? claimDraft : null;
+                  const historyDraftHere =
+                    history && historyEditIdx === history.idx && editSurface === 'history-burn' ? historyDraft : null;
+                  const asIfHere = asif && asIfEditId === asif.localId ? asIfDraft : null;
+                  const regionChoices = [
+                    claimDraftHere?.regionPerilKey,
+                    historyDraftHere?.regionPerilKey,
+                    claim?.regionPerilKey,
+                    history?.row.regionPerilKey,
+                    defaultRp,
+                    ...(programme.regionPerils ?? []),
+                  ].filter((value, choiceIndex, all): value is string => Boolean(value) && all.indexOf(value) === choiceIndex);
+                  const actionName = `${row.year} ${row.eventName}`;
+                  const exclusion = burnRowExclusion(row, startYear, endYear);
+                  const sourceCite = claim
+                    ? {
+                        documentName: claim.sourceDocument as string | undefined,
+                        page: claim.sourcePage as string | undefined,
+                        snippet: claim.sourceSnippet as string | undefined,
+                      }
+                    : history
+                      ? {
+                          documentName: (history.row.sourceDocument || history.row.sourceFilename) as string | undefined,
+                          page: history.row.sourcePage as string | undefined,
+                          snippet: history.row.sourceSnippet as string | undefined,
+                        }
+                      : null;
+                  const showCite = Boolean(
+                    sourceCite &&
+                      [sourceCite.documentName, sourceCite.page, sourceCite.snippet].some((part) => String(part || '').trim()),
+                  );
+                  return (
+                  <tr
+                    key={`${row.year}-${row.eventName}-${index}`}
+                    className={exclusion ? 'burn-row-excluded' : undefined}
+                    data-inclusion={exclusion ? 'excluded' : 'included'}
+                  >
+                    <td className="mono">
+                      {claimDraftHere ? (
+                        <input
+                          type="date"
+                          aria-label={`Occurrence date for ${claim.claimNo}`}
+                          value={claimDraftHere.occurrenceDate}
+                          onChange={(e) => setClaimDraft({ ...claimDraftHere, occurrenceDate: e.target.value })}
+                        />
+                      ) : history && historyDraftHere ? (
+                        <input
+                          type="date"
+                          aria-label={`Loss history date for ${history.row.description}`}
+                          value={historyDraftHere.occurrenceDate}
+                          onChange={(e) => setHistoryDraft({ ...historyDraftHere, occurrenceDate: e.target.value })}
+                        />
+                      ) : asIfHere ? (
+                        <input
+                          type="number"
+                          aria-label={`Burn event year for ${actionName}`}
+                          value={asIfHere.year}
+                          onChange={(e) => setAsIfDraft({ ...asIfHere, year: Number(e.target.value) })}
+                          style={{ width: 72 }}
+                        />
+                      ) : backing ? (
                         <EditableCell
-                          value={String(ev.year)}
-                          display={ev.year}
-                          ariaLabel={`As-if year for ${ev.eventName}`}
+                          value={String(row.year)}
+                          display={row.year}
+                          ariaLabel={`Burn year ${actionName}`}
                           kind="number"
                           min="1900"
                           inputStyle={{ width: 72 }}
-                          onCommit={(next) => commitManualField(ev.localId, 'year', next)}
+                          onCommit={(next) => commitBurnField(row, 'year', next)}
                         />
-                      </td>
-                      <td>
-                        <EditableCell
-                          value={ev.eventName}
-                          display={ev.eventName}
-                          ariaLabel={`As-if event name ${ev.eventName}`}
-                          onCommit={(next) => commitManualField(ev.localId, 'eventName', next)}
+                      ) : (
+                        row.year
+                      )}
+                    </td>
+                    <td>
+                      {claimDraftHere ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <input
+                            aria-label={`Event for ${claim.claimNo}`}
+                            value={claimDraftHere.eventName}
+                            onChange={(e) => setClaimDraft({ ...claimDraftHere, eventName: e.target.value })}
+                          />
+                          <input
+                            aria-label={`Claim number for ${claim.claimNo}`}
+                            value={claimDraftHere.claimNo}
+                            onChange={(e) => setClaimDraft({ ...claimDraftHere, claimNo: e.target.value })}
+                          />
+                          <select
+                            aria-label={`Status for ${claim.claimNo}`}
+                            value={claimDraftHere.status}
+                            onChange={(e) => setClaimDraft({ ...claimDraftHere, status: e.target.value })}
+                          >
+                            {CLAIM_STATUSES.map((status) => (
+                              <option key={status} value={status}>{status}</option>
+                            ))}
+                          </select>
+                          <input
+                            aria-label={`Note for ${claim.claimNo}`}
+                            value={claimDraftHere.note}
+                            onChange={(e) => setClaimDraft({ ...claimDraftHere, note: e.target.value })}
+                          />
+                        </div>
+                      ) : history && historyDraftHere ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <input
+                            aria-label={`Loss history description for ${history.row.description}`}
+                            value={historyDraftHere.description}
+                            onChange={(e) => setHistoryDraft({ ...historyDraftHere, description: e.target.value })}
+                          />
+                          <input
+                            aria-label={`Loss history claim number for ${history.row.description}`}
+                            value={historyDraftHere.claimNo}
+                            onChange={(e) => setHistoryDraft({ ...historyDraftHere, claimNo: e.target.value })}
+                          />
+                          <select
+                            aria-label={`Loss history status for ${history.row.description}`}
+                            value={historyDraftHere.status}
+                            onChange={(e) => setHistoryDraft({ ...historyDraftHere, status: e.target.value })}
+                          >
+                            {CLAIM_STATUSES.map((status) => (
+                              <option key={status} value={status}>{status}</option>
+                            ))}
+                          </select>
+                          <input
+                            aria-label={`Loss history note for ${history.row.description}`}
+                            value={historyDraftHere.note}
+                            onChange={(e) => setHistoryDraft({ ...historyDraftHere, note: e.target.value })}
+                          />
+                        </div>
+                      ) : asIfHere ? (
+                        <input
+                          aria-label={`Burn event name for ${actionName}`}
+                          value={asIfHere.eventName}
+                          onChange={(e) => setAsIfDraft({ ...asIfHere, eventName: e.target.value })}
                         />
-                      </td>
-                      <td className="mono">
+                      ) : backing ? (
                         <EditableCell
-                          value={ev.pcsId}
-                          display={ev.pcsId || '—'}
-                          ariaLabel={`As-if PCS for ${ev.eventName}`}
-                          onCommit={(next) => commitManualField(ev.localId, 'pcsId', next)}
+                          value={row.eventName}
+                          display={row.eventName}
+                          ariaLabel={
+                            backing.kind === 'asif'
+                              ? `As-if event name ${row.eventName}`
+                              : `Burn event name ${actionName}`
+                          }
+                          onCommit={(next) => commitBurnField(row, 'event', next)}
                         />
-                      </td>
-                      <td className="mono">
+                      ) : (
+                        row.eventName
+                      )}
+                      {showCite && !claimDraftHere && !(history && historyDraftHere) && !asIfHere && sourceCite ? (
+                        <div className="burn-event-source">
+                          <SourceCite
+                            documentName={sourceCite.documentName}
+                            page={sourceCite.page}
+                            snippet={sourceCite.snippet}
+                          />
+                        </div>
+                      ) : null}
+                    </td>
+                    <td>
+                      {asIfHere ? (
+                        <input
+                          aria-label={`Burn event PCS for ${actionName}`}
+                          value={asIfHere.pcsId}
+                          onChange={(e) => setAsIfDraft({ ...asIfHere, pcsId: e.target.value })}
+                          style={{ width: 88 }}
+                        />
+                      ) : backing?.kind === 'asif' ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <EditableCell
+                            value={backing.event.pcsId}
+                            display={row.pcsId || '—'}
+                            ariaLabel={`Burn event PCS ${actionName}`}
+                            onCommit={(next) => commitBurnField(row, 'pcs', next)}
+                          />
+                          <span className="badge">
+                            {row.pcsId && row.pcsStatus === 'ESTIMATED'
+                              ? 'Estimated'
+                              : row.pcsId && row.pcsStatus !== 'UNMAPPED'
+                                ? 'Known'
+                                : 'Unmapped'}
+                          </span>
+                        </span>
+                      ) : row.pcsStatus === 'UNMAPPED' || !row.pcsId ? (
+                        <span className="badge">Unmapped</span>
+                      ) : (
+                        <span>
+                          <span className="mono" style={{ whiteSpace: 'pre' }}>{row.pcsId}</span>{' '}
+                          <span className="badge">{row.pcsStatus === 'ESTIMATED' ? 'Estimated' : 'Known'}</span>
+                        </span>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {claimDraftHere ? (
+                        <select
+                          aria-label={`Region peril for ${claim.claimNo}`}
+                          value={claimDraftHere.regionPerilKey}
+                          onChange={(e) => setClaimDraft({ ...claimDraftHere, regionPerilKey: e.target.value })}
+                        >
+                          {regionChoices.map((rp) => (
+                            <option key={rp} value={rp}>{rp}</option>
+                          ))}
+                        </select>
+                      ) : history && historyDraftHere ? (
+                        <select
+                          aria-label={`Loss history region for ${history.row.description}`}
+                          value={historyDraftHere.regionPerilKey}
+                          onChange={(e) => setHistoryDraft({ ...historyDraftHere, regionPerilKey: e.target.value })}
+                        >
+                          {regionChoices.map((rp) => (
+                            <option key={rp} value={rp}>{rp}</option>
+                          ))}
+                        </select>
+                      ) : asIfHere ? (
+                        <select
+                          aria-label={`Burn event region for ${actionName}`}
+                          value={asIfHere.region}
+                          onChange={(e) => setAsIfDraft({ ...asIfHere, region: e.target.value })}
+                        >
+                          {regionsOf(regionPairs).map((region) => (
+                            <option key={region} value={region}>{region}</option>
+                          ))}
+                        </select>
+                      ) : backing ? (
                         <EditableCell
-                          value={ev.region}
-                          display={ev.region}
-                          ariaLabel={`As-if region for ${ev.eventName}`}
+                          value={backing.kind === 'asif' ? backing.event.region : row.region}
+                          display={row.region}
+                          ariaLabel={`Burn region ${actionName}`}
                           kind="select"
                           options={regionOptions.map((region) => ({ value: region, label: region }))}
-                          onCommit={(next) => commitManualField(ev.localId, 'region', next)}
+                          onCommit={(next) => commitBurnField(row, 'region', next)}
                         />
-                      </td>
-                      <td className="mono">
-                        <EditableCell
-                          value={ev.peril}
-                          display={ev.peril}
-                          ariaLabel={`As-if peril for ${ev.eventName}`}
-                          kind="select"
-                          options={perilsFor(regionPairs, ev.region).map((peril) => ({ value: peril, label: peril }))}
-                          onCommit={(next) => commitManualField(ev.localId, 'peril', next)}
+                      ) : (
+                        row.region
+                      )}
+                    </td>
+                    <td className="mono">
+                      {history && historyDraftHere ? (
+                        <input
+                          aria-label={`Loss history peril for ${history.row.description}`}
+                          value={historyDraftHere.perilCause}
+                          onChange={(e) => setHistoryDraft({ ...historyDraftHere, perilCause: e.target.value })}
                         />
-                      </td>
-                      <td className="num">
-                        <EditableCell
-                          value={ev.industryLoss}
-                          display={ev.industryLoss === '' ? '—' : ev.industryLoss}
-                          ariaLabel={`As-if industry loss for ${ev.eventName}`}
-                          kind="number"
-                          min="0"
-                          inputStyle={{ width: 90, textAlign: 'right' }}
-                          onCommit={(next) => commitManualField(ev.localId, 'industryLoss', next)}
-                        />
-                      </td>
-                      <td className="num">
-                        <EditableCell
-                          value={ev.groundUp}
-                          display={ev.groundUp}
-                          ariaLabel={`As-if raw ground-up for ${ev.eventName}`}
-                          kind="number"
-                          min="0"
-                          inputStyle={{ width: 90, textAlign: 'right' }}
-                          onCommit={(next) => commitManualField(ev.localId, 'groundUp', next)}
-                        />
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          aria-label={`Remove as-if event ${ev.eventName}`}
-                          style={{ padding: '1px 6px', fontSize: 11 }}
-                          onClick={() => removeManualEvent(ev.localId)}
+                      ) : asIfHere ? (
+                        <select
+                          aria-label={`Burn event peril for ${actionName}`}
+                          value={asIfHere.peril}
+                          onChange={(e) => setAsIfDraft({ ...asIfHere, peril: e.target.value })}
                         >
-                          ×
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
+                          {perilsFor(regionPairs, asIfHere.region).map((peril) => (
+                            <option key={peril} value={peril}>{peril}</option>
+                          ))}
+                        </select>
+                      ) : backing ? (
+                        <EditableCell
+                          value={backing.kind === 'asif' ? backing.event.peril : row.peril}
+                          display={row.peril}
+                          ariaLabel={`Burn peril ${actionName}`}
+                          kind="select"
+                          options={(backing.kind === 'asif'
+                            ? perilsFor(regionPairs, backing.event.region)
+                            : [...new Set([row.peril, ...regionChoices.map((key) => splitRegionPeril(key).peril)])]
+                          ).map((peril) => ({ value: peril, label: peril }))}
+                          onCommit={(next) => commitBurnField(row, 'peril', next)}
+                        />
+                      ) : (
+                        row.peril
+                      )}
+                    </td>
+                    <td className="num">
+                      {asIfHere ? (
+                        <input
+                          type="number"
+                          min={0}
+                          aria-label={`As-if industry loss for ${asIfHere.eventName}`}
+                          value={asIfHere.industryLoss}
+                          onChange={(e) => setAsIfDraft({ ...asIfHere, industryLoss: e.target.value })}
+                          style={{ width: 90, textAlign: 'right' }}
+                        />
+                      ) : backing?.kind === 'asif' ? (
+                        <EditableCell
+                          value={backing.event.industryLoss}
+                          display={backing.event.industryLoss === '' ? '—' : backing.event.industryLoss}
+                          ariaLabel={`As-if industry loss for ${backing.event.eventName}`}
+                          kind="number"
+                          min="0"
+                          inputStyle={{ width: 90, textAlign: 'right' }}
+                          onCommit={(next) => commitBurnField(row, 'industry', next)}
+                        />
+                      ) : row.industryLossM == null ? (
+                        '—'
+                      ) : (
+                        fmtMoneyM(Number(row.industryLossM), 2)
+                      )}
+                    </td>
+                    <td className="num mono">{Number(row.exposureFactor ?? 1).toFixed(3)}×</td>
+                    <td className="num">
+                      {claimDraftHere ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            aria-label={`Ground-up loss for ${claim.claimNo}`}
+                            value={claimDraftHere.groundUpLoss}
+                            onChange={(e) => setClaimDraft({ ...claimDraftHere, groundUpLoss: e.target.value })}
+                            style={{ width: 90, textAlign: 'right' }}
+                          />
+                          <input
+                            aria-label={`Currency for ${claim.claimNo}`}
+                            value={claimDraftHere.currency}
+                            onChange={(e) => setClaimDraft({ ...claimDraftHere, currency: e.target.value })}
+                            style={{ width: 72 }}
+                          />
+                        </div>
+                      ) : history && historyDraftHere ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            aria-label={`Loss history reported loss for ${history.row.description}`}
+                            value={historyDraftHere.amountM}
+                            onChange={(e) => setHistoryDraft({ ...historyDraftHere, amountM: e.target.value })}
+                            style={{ width: 88, textAlign: 'right' }}
+                          />
+                          <input
+                            aria-label={`Loss history currency for ${history.row.description}`}
+                            value={historyDraftHere.currency}
+                            onChange={(e) => setHistoryDraft({ ...historyDraftHere, currency: e.target.value })}
+                            style={{ width: 72 }}
+                          />
+                        </div>
+                      ) : asIfHere ? (
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          aria-label={`Burn event ground-up for ${actionName}`}
+                          value={asIfHere.groundUp}
+                          onChange={(e) => setAsIfDraft({ ...asIfHere, groundUp: e.target.value })}
+                          style={{ width: 88, textAlign: 'right' }}
+                        />
+                      ) : backing ? (
+                        <EditableCell
+                          value={String(row.rawGroundUp)}
+                          display={fmtMoneyM(row.rawGroundUp, 2)}
+                          ariaLabel={
+                            backing.kind === 'asif'
+                              ? `As-if raw ground-up for ${row.eventName}`
+                              : `Burn raw ground-up ${actionName}`
+                          }
+                          kind="number"
+                          step="0.01"
+                          min="0"
+                          inputStyle={{ width: 88, textAlign: 'right' }}
+                          onCommit={(next) => commitBurnField(row, 'raw', next)}
+                        />
+                      ) : (
+                        fmtMoneyM(row.rawGroundUp, 2)
+                      )}
+                    </td>
+                    {bc?.hasPriorYearBurn === true && (
+                      <td className="num">{fmtMoneyM(row.priorYearRawGroundUp, 2)}</td>
+                    )}
+                    <td className="num">{fmtMoneyM(row.trendedGroundUp, 2)}</td>
+                    <td>
+                      {exclusion ? (
+                        <span
+                          className="badge burn-exclusion-badge"
+                          title={exclusion.title}
+                          data-testid="burn-exclusion-badge"
+                        >
+                          {exclusion.reason}
+                        </span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="col-actions">
+                      {backing ? (
+                        <div className="row-actions">
+                          {claimDraftHere ? (
+                            <>
+                              <button type="button" className="btn" aria-label={`Save claim ${claim.claimNo}`} onClick={() => saveClaimEdit(claim.claimId)}>Save</button>
+                              <button type="button" className="btn btn-ghost" aria-label={`Cancel claim ${claim.claimNo}`} onClick={() => { setEditingClaimId(null); setClaimDraft(null); setEditSurface(null); }}>Cancel</button>
+                            </>
+                          ) : history && historyDraftHere ? (
+                            <>
+                              <button type="button" className="btn" aria-label={`Save loss history ${history.row.description}`} onClick={() => saveHistoryEdit(history.idx, history.row)}>Save</button>
+                              <button type="button" className="btn btn-ghost" aria-label={`Cancel loss history ${history.row.description}`} onClick={() => { setHistoryEditIdx(null); setHistoryDraft(null); setEditSurface(null); }}>Cancel</button>
+                            </>
+                          ) : asIfHere ? (
+                            <>
+                              <button type="button" className="btn" aria-label={`Save burn event ${actionName}`} onClick={saveAsIfEdit}>Save</button>
+                              <button type="button" className="btn btn-ghost" aria-label={`Cancel burn event ${actionName}`} onClick={() => { setAsIfEditId(null); setAsIfDraft(null); }}>Cancel</button>
+                            </>
+                          ) : claim ? (
+                            <button type="button" className="btn btn-ghost" aria-label={`Edit burn event ${actionName}`} onClick={() => beginClaimEdit(claim, 'claim-burn')}>Edit</button>
+                          ) : history ? (
+                            <button type="button" className="btn btn-ghost" aria-label={`Edit burn event ${actionName}`} onClick={() => beginHistoryEdit(history.idx, history.row, 'history-burn')}>Edit</button>
+                          ) : asif ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              aria-label={`Edit burn event ${actionName}`}
+                              onClick={() => {
+                                setEditSurface(null);
+                                setEditingClaimId(null);
+                                setClaimDraft(null);
+                                setHistoryEditIdx(null);
+                                setHistoryDraft(null);
+                                setAsIfEditId(asif.localId);
+                                setAsIfDraft(asif);
+                              }}
+                            >
+                              Edit
+                            </button>
+                          ) : null}
+                          {claim ? (
+                            <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} title="Remove this event" disabled={deleteClaimMut.isPending} onClick={() => deleteClaimMut.mutate({ claimId: claim.claimId, claimNo: claim.claimNo })}>×</button>
+                          ) : history ? (
+                            <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} title="Remove this event" disabled={deleteHistoryMut.isPending} onClick={() => deleteHistoryRow(history.idx, history.row)}>×</button>
+                          ) : asif ? (
+                            <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} title="Remove this event" onClick={() => deleteAsIfEvent(asif.localId, asif.eventName)}>×</button>
+                          ) : null}
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          </>
+        ) : bc ? (
+          <p className="deal-sub" data-testid="burn-events-empty">
+            No loss history on this programme. Historical burn and as-if results stay empty until a claim or event is entered.
+          </p>
+        ) : null}
         {bc && (
           <>
             <div className="grid-kpi" style={{ marginBottom: bc.yearlyRows?.length ? 12 : 0 }}>
@@ -2925,421 +3575,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 </table>
               </div>
             )}
-            {Array.isArray(bc.eventRows) && bc.eventRows.length > 0 ? (
-              <div className="table-wrap table-scroll" style={{ marginTop: 10 }}>
-                <table className="compact-table claim-actions-table" data-testid="burn-event-table">
-                  <thead>
-                    <tr>
-                      <SortableTh column="year" sort={eventSort} onSort={onEventSort}>Year</SortableTh>
-                      <SortableTh column="event" sort={eventSort} onSort={onEventSort}>Event</SortableTh>
-                      <SortableTh column="pcs" sort={eventSort} onSort={onEventSort}>PCS</SortableTh>
-                      <SortableTh column="region" sort={eventSort} onSort={onEventSort}>Region</SortableTh>
-                      <SortableTh column="peril" sort={eventSort} onSort={onEventSort}>Peril</SortableTh>
-                      <SortableTh column="factor" sort={eventSort} onSort={onEventSort} className="num">Exp Factor</SortableTh>
-                      <SortableTh column="raw" sort={eventSort} onSort={onEventSort} className="num">Raw GU ($M)</SortableTh>
-                      {bc.hasPriorYearBurn === true && (
-                        <SortableTh column="prior" sort={eventSort} onSort={onEventSort} className="num">
-                          Last year raw GU ($M)
-                        </SortableTh>
-                      )}
-                      <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ($M)</SortableTh>
-                      <th className="col-actions">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sortBy(bc.eventRows as BurnEventResult[], eventSort, (row, column) => {
-                      switch (column) {
-                        case 'year':
-                          return row.year;
-                        case 'event':
-                          return row.eventName;
-                        case 'pcs':
-                          return row.pcsId || 'Unmapped';
-                        case 'region':
-                          return row.region;
-                        case 'peril':
-                          return row.peril;
-                        case 'factor':
-                          return Number(row.exposureFactor ?? 1);
-                        case 'raw':
-                          return row.rawGroundUp;
-                        case 'prior':
-                          return row.priorYearRawGroundUp;
-                        case 'trended':
-                          return row.trendedGroundUp;
-                        default:
-                          return null;
-                      }
-                    }).map((row, index) => {
-                      const backing = backingForEvent(row);
-                      const claim = backing?.kind === 'claim' ? backing.claim : null;
-                      const history = backing?.kind === 'history' ? backing : null;
-                      const asif = backing?.kind === 'asif' ? backing.event : null;
-                      const claimDraftHere =
-                        claim && editingClaimId === claim.claimId && editSurface === 'claim-burn' ? claimDraft : null;
-                      const historyDraftHere =
-                        history && historyEditIdx === history.idx && editSurface === 'history-burn' ? historyDraft : null;
-                      const asIfHere = asif && asIfEditId === asif.localId ? asIfDraft : null;
-                      const regionChoices = [
-                        claimDraftHere?.regionPerilKey,
-                        historyDraftHere?.regionPerilKey,
-                        claim?.regionPerilKey,
-                        history?.row.regionPerilKey,
-                        defaultRp,
-                        ...(programme.regionPerils ?? []),
-                      ].filter((value, choiceIndex, all): value is string => Boolean(value) && all.indexOf(value) === choiceIndex);
-                      const actionName = `${row.year} ${row.eventName}`;
-                      return (
-                      <tr key={`${row.year}-${row.eventName}-${index}`}>
-                        <td className="mono">
-                          {claimDraftHere ? (
-                            <input
-                              type="date"
-                              aria-label={`Occurrence date for ${claim.claimNo}`}
-                              value={claimDraftHere.occurrenceDate}
-                              onChange={(e) => setClaimDraft({ ...claimDraftHere, occurrenceDate: e.target.value })}
-                            />
-                          ) : history && historyDraftHere ? (
-                            <input
-                              type="date"
-                              aria-label={`Loss history date for ${history.row.description}`}
-                              value={historyDraftHere.occurrenceDate}
-                              onChange={(e) => setHistoryDraft({ ...historyDraftHere, occurrenceDate: e.target.value })}
-                            />
-                          ) : asIfHere ? (
-                            <input
-                              type="number"
-                              aria-label={`Burn event year for ${actionName}`}
-                              value={asIfHere.year}
-                              onChange={(e) => setAsIfDraft({ ...asIfHere, year: Number(e.target.value) })}
-                              style={{ width: 72 }}
-                            />
-                          ) : backing ? (
-                            <EditableCell
-                              value={String(row.year)}
-                              display={row.year}
-                              ariaLabel={`Burn year ${actionName}`}
-                              kind="number"
-                              min="1900"
-                              inputStyle={{ width: 72 }}
-                              onCommit={(next) => commitBurnField(row, 'year', next)}
-                            />
-                          ) : (
-                            row.year
-                          )}
-                        </td>
-                        <td>
-                          {claimDraftHere ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                              <input
-                                aria-label={`Event for ${claim.claimNo}`}
-                                value={claimDraftHere.eventName}
-                                onChange={(e) => setClaimDraft({ ...claimDraftHere, eventName: e.target.value })}
-                              />
-                              <input
-                                aria-label={`Claim number for ${claim.claimNo}`}
-                                value={claimDraftHere.claimNo}
-                                onChange={(e) => setClaimDraft({ ...claimDraftHere, claimNo: e.target.value })}
-                              />
-                              <select
-                                aria-label={`Status for ${claim.claimNo}`}
-                                value={claimDraftHere.status}
-                                onChange={(e) => setClaimDraft({ ...claimDraftHere, status: e.target.value })}
-                              >
-                                {CLAIM_STATUSES.map((status) => (
-                                  <option key={status} value={status}>{status}</option>
-                                ))}
-                              </select>
-                              <input
-                                aria-label={`Note for ${claim.claimNo}`}
-                                value={claimDraftHere.note}
-                                onChange={(e) => setClaimDraft({ ...claimDraftHere, note: e.target.value })}
-                              />
-                            </div>
-                          ) : history && historyDraftHere ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                              <input
-                                aria-label={`Loss history description for ${history.row.description}`}
-                                value={historyDraftHere.description}
-                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, description: e.target.value })}
-                              />
-                              <input
-                                aria-label={`Loss history claim number for ${history.row.description}`}
-                                value={historyDraftHere.claimNo}
-                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, claimNo: e.target.value })}
-                              />
-                              <select
-                                aria-label={`Loss history status for ${history.row.description}`}
-                                value={historyDraftHere.status}
-                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, status: e.target.value })}
-                              >
-                                {CLAIM_STATUSES.map((status) => (
-                                  <option key={status} value={status}>{status}</option>
-                                ))}
-                              </select>
-                              <input
-                                aria-label={`Loss history note for ${history.row.description}`}
-                                value={historyDraftHere.note}
-                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, note: e.target.value })}
-                              />
-                            </div>
-                          ) : asIfHere ? (
-                            <input
-                              aria-label={`Burn event name for ${actionName}`}
-                              value={asIfHere.eventName}
-                              onChange={(e) => setAsIfDraft({ ...asIfHere, eventName: e.target.value })}
-                            />
-                          ) : backing ? (
-                            <EditableCell
-                              value={row.eventName}
-                              display={row.eventName}
-                              ariaLabel={`Burn event name ${actionName}`}
-                              onCommit={(next) => commitBurnField(row, 'event', next)}
-                            />
-                          ) : (
-                            row.eventName
-                          )}
-                        </td>
-                        <td>
-                          {asIfHere ? (
-                            <input
-                              aria-label={`Burn event PCS for ${actionName}`}
-                              value={asIfHere.pcsId}
-                              onChange={(e) => setAsIfDraft({ ...asIfHere, pcsId: e.target.value })}
-                              style={{ width: 88 }}
-                            />
-                          ) : backing?.kind === 'asif' ? (
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                              <EditableCell
-                                value={backing.event.pcsId}
-                                display={row.pcsId || '—'}
-                                ariaLabel={`Burn event PCS ${actionName}`}
-                                onCommit={(next) => commitBurnField(row, 'pcs', next)}
-                              />
-                              <span className="badge">
-                                {row.pcsId && row.pcsStatus === 'ESTIMATED'
-                                  ? 'Estimated'
-                                  : row.pcsId && row.pcsStatus !== 'UNMAPPED'
-                                    ? 'Known'
-                                    : 'Unmapped'}
-                              </span>
-                            </span>
-                          ) : row.pcsStatus === 'UNMAPPED' || !row.pcsId ? (
-                            <span className="badge">Unmapped</span>
-                          ) : (
-                            <span>
-                              <span className="mono" style={{ whiteSpace: 'pre' }}>{row.pcsId}</span>{' '}
-                              <span className="badge">{row.pcsStatus === 'ESTIMATED' ? 'Estimated' : 'Known'}</span>
-                            </span>
-                          )}
-                        </td>
-                        <td className="mono">
-                          {claimDraftHere ? (
-                            <select
-                              aria-label={`Region peril for ${claim.claimNo}`}
-                              value={claimDraftHere.regionPerilKey}
-                              onChange={(e) => setClaimDraft({ ...claimDraftHere, regionPerilKey: e.target.value })}
-                            >
-                              {regionChoices.map((rp) => (
-                                <option key={rp} value={rp}>{rp}</option>
-                              ))}
-                            </select>
-                          ) : history && historyDraftHere ? (
-                            <select
-                              aria-label={`Loss history region for ${history.row.description}`}
-                              value={historyDraftHere.regionPerilKey}
-                              onChange={(e) => setHistoryDraft({ ...historyDraftHere, regionPerilKey: e.target.value })}
-                            >
-                              {regionChoices.map((rp) => (
-                                <option key={rp} value={rp}>{rp}</option>
-                              ))}
-                            </select>
-                          ) : asIfHere ? (
-                            <select
-                              aria-label={`Burn event region for ${actionName}`}
-                              value={asIfHere.region}
-                              onChange={(e) => setAsIfDraft({ ...asIfHere, region: e.target.value })}
-                            >
-                              {regionsOf(regionPairs).map((region) => (
-                                <option key={region} value={region}>{region}</option>
-                              ))}
-                            </select>
-                          ) : backing ? (
-                            <EditableCell
-                              value={backing.kind === 'asif' ? backing.event.region : row.region}
-                              display={row.region}
-                              ariaLabel={`Burn region ${actionName}`}
-                              kind="select"
-                              options={regionOptions.map((region) => ({ value: region, label: region }))}
-                              onCommit={(next) => commitBurnField(row, 'region', next)}
-                            />
-                          ) : (
-                            row.region
-                          )}
-                        </td>
-                        <td className="mono">
-                          {history && historyDraftHere ? (
-                            <input
-                              aria-label={`Loss history peril for ${history.row.description}`}
-                              value={historyDraftHere.perilCause}
-                              onChange={(e) => setHistoryDraft({ ...historyDraftHere, perilCause: e.target.value })}
-                            />
-                          ) : asIfHere ? (
-                            <select
-                              aria-label={`Burn event peril for ${actionName}`}
-                              value={asIfHere.peril}
-                              onChange={(e) => setAsIfDraft({ ...asIfHere, peril: e.target.value })}
-                            >
-                              {perilsFor(regionPairs, asIfHere.region).map((peril) => (
-                                <option key={peril} value={peril}>{peril}</option>
-                              ))}
-                            </select>
-                          ) : backing ? (
-                            <EditableCell
-                              value={backing.kind === 'asif' ? backing.event.peril : row.peril}
-                              display={row.peril}
-                              ariaLabel={`Burn peril ${actionName}`}
-                              kind="select"
-                              options={(backing.kind === 'asif'
-                                ? perilsFor(regionPairs, backing.event.region)
-                                : [...new Set([row.peril, ...regionChoices.map((key) => splitRegionPeril(key).peril)])]
-                              ).map((peril) => ({ value: peril, label: peril }))}
-                              onCommit={(next) => commitBurnField(row, 'peril', next)}
-                            />
-                          ) : (
-                            row.peril
-                          )}
-                        </td>
-                        <td className="num mono">{Number(row.exposureFactor ?? 1).toFixed(3)}×</td>
-                        <td className="num">
-                          {claimDraftHere ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                aria-label={`Ground-up loss for ${claim.claimNo}`}
-                                value={claimDraftHere.groundUpLoss}
-                                onChange={(e) => setClaimDraft({ ...claimDraftHere, groundUpLoss: e.target.value })}
-                                style={{ width: 90, textAlign: 'right' }}
-                              />
-                              <input
-                                aria-label={`Currency for ${claim.claimNo}`}
-                                value={claimDraftHere.currency}
-                                onChange={(e) => setClaimDraft({ ...claimDraftHere, currency: e.target.value })}
-                                style={{ width: 72 }}
-                              />
-                            </div>
-                          ) : history && historyDraftHere ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                aria-label={`Loss history reported loss for ${history.row.description}`}
-                                value={historyDraftHere.amountM}
-                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, amountM: e.target.value })}
-                                style={{ width: 88, textAlign: 'right' }}
-                              />
-                              <input
-                                aria-label={`Loss history currency for ${history.row.description}`}
-                                value={historyDraftHere.currency}
-                                onChange={(e) => setHistoryDraft({ ...historyDraftHere, currency: e.target.value })}
-                                style={{ width: 72 }}
-                              />
-                            </div>
-                          ) : asIfHere ? (
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              aria-label={`Burn event ground-up for ${actionName}`}
-                              value={asIfHere.groundUp}
-                              onChange={(e) => setAsIfDraft({ ...asIfHere, groundUp: e.target.value })}
-                              style={{ width: 88, textAlign: 'right' }}
-                            />
-                          ) : backing ? (
-                            <EditableCell
-                              value={String(row.rawGroundUp)}
-                              display={fmtMoneyM(row.rawGroundUp, 2)}
-                              ariaLabel={`Burn raw ground-up ${actionName}`}
-                              kind="number"
-                              step="0.01"
-                              min="0"
-                              inputStyle={{ width: 88, textAlign: 'right' }}
-                              onCommit={(next) => commitBurnField(row, 'raw', next)}
-                            />
-                          ) : (
-                            fmtMoneyM(row.rawGroundUp, 2)
-                          )}
-                        </td>
-                        {bc.hasPriorYearBurn === true && (
-                          <td className="num">{fmtMoneyM(row.priorYearRawGroundUp, 2)}</td>
-                        )}
-                        <td className="num">{fmtMoneyM(row.trendedGroundUp, 2)}</td>
-                        <td className="col-actions">
-                          {backing ? (
-                            <div className="row-actions">
-                              {claimDraftHere ? (
-                                <>
-                                  <button type="button" className="btn" aria-label={`Save claim ${claim.claimNo}`} onClick={() => saveClaimEdit(claim.claimId)}>Save</button>
-                                  <button type="button" className="btn btn-ghost" aria-label={`Cancel claim ${claim.claimNo}`} onClick={() => { setEditingClaimId(null); setClaimDraft(null); setEditSurface(null); }}>Cancel</button>
-                                </>
-                              ) : history && historyDraftHere ? (
-                                <>
-                                  <button type="button" className="btn" aria-label={`Save loss history ${history.row.description}`} onClick={() => saveHistoryEdit(history.idx, history.row)}>Save</button>
-                                  <button type="button" className="btn btn-ghost" aria-label={`Cancel loss history ${history.row.description}`} onClick={() => { setHistoryEditIdx(null); setHistoryDraft(null); setEditSurface(null); }}>Cancel</button>
-                                </>
-                              ) : asIfHere ? (
-                                <>
-                                  <button type="button" className="btn" aria-label={`Save burn event ${actionName}`} onClick={saveAsIfEdit}>Save</button>
-                                  <button type="button" className="btn btn-ghost" aria-label={`Cancel burn event ${actionName}`} onClick={() => { setAsIfEditId(null); setAsIfDraft(null); }}>Cancel</button>
-                                </>
-                              ) : claim ? (
-                                <button type="button" className="btn btn-ghost" aria-label={`Edit burn event ${actionName}`} onClick={() => beginClaimEdit(claim, 'claim-burn')}>Edit</button>
-                              ) : history ? (
-                                <button type="button" className="btn btn-ghost" aria-label={`Edit burn event ${actionName}`} onClick={() => beginHistoryEdit(history.idx, history.row, 'history-burn')}>Edit</button>
-                              ) : asif ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  aria-label={`Edit burn event ${actionName}`}
-                                  onClick={() => {
-                                    setEditSurface(null);
-                                    setEditingClaimId(null);
-                                    setClaimDraft(null);
-                                    setHistoryEditIdx(null);
-                                    setHistoryDraft(null);
-                                    setAsIfEditId(asif.localId);
-                                    setAsIfDraft(asif);
-                                  }}
-                                >
-                                  Edit
-                                </button>
-                              ) : null}
-                              {claim ? (
-                                <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} disabled={deleteClaimMut.isPending} onClick={() => deleteClaimMut.mutate({ claimId: claim.claimId, claimNo: claim.claimNo })}>Delete</button>
-                              ) : history ? (
-                                <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} disabled={deleteHistoryMut.isPending} onClick={() => deleteHistoryRow(history.idx, history.row)}>Delete</button>
-                              ) : asif ? (
-                                <button type="button" className="btn btn-danger" aria-label={`Delete burn event ${actionName}`} onClick={() => deleteAsIfEvent(asif.localId, asif.eventName)}>Delete</button>
-                              ) : null}
-                            </div>
-                          ) : (
-                            '—'
-                          )}
-                        </td>
-                      </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <p className="deal-sub" data-testid="burn-events-empty">
-                No loss history on this programme. Historical burn and as-if results stay empty until a claim or event is entered.
-              </p>
-            )}
           </>
         )}
       </div>
@@ -3353,6 +3588,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           numYears={Math.max(1, endYear - startYear + 1)}
           onRunBurn={() => burnMut.mutate({})}
           burnPending={burnMut.isPending}
+          scopeFilterKeys={programme.regionPerils}
         />
       )}
 

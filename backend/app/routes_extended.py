@@ -112,6 +112,12 @@ from app.services.cat_model_recipes import (
 )
 from app.engine.sim_generator import REGION_PERILS
 from app.services.as_if_burn import load_as_if_burn_events, save_as_if_burn_events
+from app.services.burn_year_window import (
+    BurnYearWindowDocument,
+    BurnYearWindowSaveRequest,
+    load_burn_year_window,
+    save_burn_year_window,
+)
 from app.services.exposure_trend import (
     ExposureTrendDocument,
     ExposureTrendSaveRequest,
@@ -745,6 +751,18 @@ def create_extended_router(
         if not contract_store.get_contract(req.programme_id):
             raise HTTPException(status_code=404, detail="Programme not found")
         return save_exposure_trend(req)
+
+    @router.get("/api/burn-cost/year-window", response_model=BurnYearWindowDocument)
+    def get_burn_year_window(programme_id: str = Query(alias="programmeId")) -> BurnYearWindowDocument:
+        if not contract_store.get_contract(programme_id):
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return load_burn_year_window(programme_id)
+
+    @router.put("/api/burn-cost/year-window", response_model=BurnYearWindowDocument)
+    def put_burn_year_window(req: BurnYearWindowSaveRequest) -> BurnYearWindowDocument:
+        if not contract_store.get_contract(req.programme_id):
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return save_burn_year_window(req)
 
     @router.post("/api/burn-cost/evaluate", response_model=BurnCostResponse)
     def run_burn_cost(req: BurnCostRequest) -> BurnCostResponse:

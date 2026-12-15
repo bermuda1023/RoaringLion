@@ -245,6 +245,7 @@ export function ParetoBlendPanel({
   histBurnElByLayer,
   onRunBurn,
   burnPending = false,
+  scopeFilterKeys = [],
 }: {
   programmeId: string;
   events: ParetoEventInput[];
@@ -252,6 +253,8 @@ export function ParetoBlendPanel({
   histBurnElByLayer?: Record<string, number>;
   onRunBurn?: () => void;
   burnPending?: boolean;
+  /** Programme structure Region/Peril keys, e.g. US-TX-WS. Shown on the in-scope hint. */
+  scopeFilterKeys?: string[];
 }) {
   const qc = useQueryClient();
   const [family, setFamily] = useState<CurveFamily>('PARETO');
@@ -263,6 +266,13 @@ export function ParetoBlendPanel({
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
   const hasScopeFlags = useMemo(() => events.some((e) => e.included === true), [events]);
+  const scopeKeys = useMemo(
+    () => scopeFilterKeys.map((key) => key.trim()).filter(Boolean),
+    [scopeFilterKeys],
+  );
+  const scopeHint = scopeKeys.length
+    ? `In scope means the event's Region-Peril passes this programme structure's filter (${scopeKeys.join(', ')}).`
+    : "In scope means the event's Region-Peril passes this programme structure's filter.";
   const scopedEvents = useMemo(
     () => (inScopeOnly && hasScopeFlags ? events.filter((e) => e.included !== false) : events),
     [events, inScopeOnly, hasScopeFlags],
@@ -686,24 +696,33 @@ function fitParetoLocal(
           </label>
           {hasScopeFlags && (
             <label
+              title={scopeHint}
               style={{
                 display: 'flex',
-                alignItems: 'center',
-                gap: 5,
+                flexDirection: 'column',
+                alignItems: 'flex-start',
+                gap: 2,
                 fontSize: 11,
                 color: 'var(--text-muted)',
                 paddingBottom: 6,
               }}
             >
-              <input
-                type="checkbox"
-                checked={inScopeOnly}
-                onChange={(e) => {
-                  setInScopeOnly(e.target.checked);
-                  setFitResult(null);
-                }}
-              />
-              In-scope events only
+              <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <input
+                  type="checkbox"
+                  checked={inScopeOnly}
+                  aria-describedby="pareto-in-scope-hint"
+                  title={scopeHint}
+                  onChange={(e) => {
+                    setInScopeOnly(e.target.checked);
+                    setFitResult(null);
+                  }}
+                />
+                In-scope events only
+              </span>
+              <span id="pareto-in-scope-hint" className="pareto-scope-hint">
+                {scopeHint}
+              </span>
             </label>
           )}
           {filteredEvents.length === 0 && onRunBurn ? (

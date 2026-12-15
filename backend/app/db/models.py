@@ -370,6 +370,23 @@ class ExposureTrendSettingRecord(Base):
     reference_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+class BurnYearWindowRecord(Base):
+    """The burn Start Year and End Year a user saved for one programme.
+
+    Created by ``Base.metadata.create_all`` on startup. A missing row means the
+    programme has not saved a window yet, so the client keeps the default
+    (earliest event year through the current calendar year).
+    """
+
+    __tablename__ = "burn_year_windows"
+
+    programme_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    start_year: Mapped[int] = mapped_column(Integer)
+    end_year: Mapped[int] = mapped_column(Integer)
+    annual_severity_trend: Mapped[float | None] = mapped_column(Float, nullable=True)
+    credibility_weight_burn: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
 class WatchedIngestionRecord(Base):
     __tablename__ = "watched_ingestions"
 

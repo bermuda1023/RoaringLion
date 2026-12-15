@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Literal, Sequence
 
 from pydantic import Field, model_validator
@@ -110,7 +110,7 @@ ExposureTrendBasis = Literal["NONE", "TIV", "PREMIUM", "POLICY_COUNT", "COMBINED
 class BurnCostRequest(CamelModel):
     programme_id: str
     start_year: int = Field(default=1990, ge=1900, le=2100)
-    end_year: int = Field(default=2025, ge=1900, le=2100)
+    end_year: int = Field(default_factory=lambda: date.today().year, ge=1900, le=2100)
     annual_severity_trend: float = Field(default=0.035, ge=-0.5, le=1, allow_inf_nan=False)
     exposure_growth_factor: float = Field(default=1.0, gt=0, le=100, allow_inf_nan=False)
     on_level_factor: float = Field(default=1.0, gt=0, le=100, allow_inf_nan=False)
