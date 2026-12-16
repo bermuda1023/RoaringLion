@@ -15,6 +15,7 @@ import {
   formatAxisValue,
   formatRatioDual,
   formatRatioHeadline,
+  frontierAxisCaption,
   frontierPointLabel,
   frontierShortfallNote,
   getAxisPlotValue,
@@ -193,5 +194,19 @@ describe('frontierMetrics helpers', () => {
     expect(navigableFrontier(frontier)).toHaveLength(2);
     expect(frontierPointLabel(4, 2)).toBe('Point 2 of 2');
     expect(stepFrontierIndex(1, 1, 2)).toBe(1);
+  });
+
+  it('names the swept frontier axis and keeps the old 1-in-250 caption when the response has none', () => {
+    expect(frontierAxisCaption('1-in-100 AEP TVaR', false)).toBe('Frontier axis is 1-in-100 AEP TVaR.');
+    expect(frontierAxisCaption('deployed trust collateral', false)).toBe(
+      'Frontier axis is deployed trust collateral.',
+    );
+    expect(frontierAxisCaption('the standard deviation of annual profit', true)).toBe(
+      "Frontier axis is the standard deviation of annual profit. Occurrence is the readout above, on these shares.",
+    );
+    expect(frontierAxisCaption(null, false)).toBe("Frontier axis is the solver's aggregate 1-in-250 tail.");
+    expect(frontierAxisCaption('  ', true)).toBe(
+      "Frontier axis is the solver's aggregate 1-in-250 tail. Occurrence is the readout above, on these shares.",
+    );
   });
 });

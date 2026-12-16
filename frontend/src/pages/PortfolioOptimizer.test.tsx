@@ -2047,6 +2047,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
       },
       initialLayers: layers,
       recommendedIndex: 2,
+      sweepAxis: { key: 'tvar_250', label: '1-in-250 AEP TVaR', anchorMin: 35, anchorMax: 90 },
       peakReturnToTvar100Index: 1,
       peakReturnToTvar250Index: 1,
       peakReturnToTvar1000Index: 2,
@@ -2159,6 +2160,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(screen.getByText('Active objective')).toBeTruthy();
     expect(screen.getByText('Constraint Diagnostics & Shadow Prices (Duals)')).toBeTruthy();
     expect(screen.getByLabelText('Y-axis metric')).toBeTruthy();
+    expect(screen.getByTestId('frontier-axis-note').textContent).toBe('Frontier axis is 1-in-250 AEP TVaR.');
 
     // Max expected return wins at point #3 ($28.50m), not the Ret/TVaR 250 peak.
     expect(screen.getByRole('button', { name: /At Peak Expected return \(#3 · \$28\.50m\)/ })).toBeTruthy();

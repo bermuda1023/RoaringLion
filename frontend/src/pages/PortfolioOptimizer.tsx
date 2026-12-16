@@ -84,6 +84,7 @@ import {
   findObjectivePeak,
   formatRatioDual,
   formatRatioHeadline,
+  frontierAxisCaption,
   frontierPointLabel,
   frontierShortfallNote,
   getRatioValue,
@@ -130,6 +131,14 @@ interface FrontierExplorerResponse {
   inForceHedges?: RetroInForceHedge[];
   dealStability?: DealStabilitySummary | null;
   conflicts?: ConstraintConflict[];
+  /** Axis the solver actually stepped. Older responses omit it and the chart keeps the 1-in-250 caption. */
+  sweepAxis?: {
+    key: 'tvar_100' | 'tvar_250' | 'tvar_1000' | 'collateral' | 'std_dev';
+    label: string;
+    anchorMin?: number | null;
+    anchorMax?: number | null;
+    sharpeSolver?: string | null;
+  } | null;
 }
 
 type DynamicConstraint =
@@ -2865,7 +2874,7 @@ export function PortfolioOptimizer({
                       {tailBasis === 'OEP' && tailViewQ.isPending
                         ? 'Reading the occurrence tail of these shares…'
                         : oepReadout
-                          ? `Occurrence view · 100yr ${fmtMoneyM(oepReadout.t100, 1)} · 1000yr ${fmtMoneyM(oepReadout.t1000, 1)}. Frontier axis stays AEP.`
+                          ? `Occurrence view · 100yr ${fmtMoneyM(oepReadout.t100, 1)} · 1000yr ${fmtMoneyM(oepReadout.t1000, 1)}. Stepped on ${data.sweepAxis?.label ?? '1-in-250 AEP TVaR'}.`
                           : `Aggregate, the solver's tail · 100yr ${fmtMoneyM(activePoint.metrics.tvar100M, 1)} · 1000yr ${fmtMoneyM(activePoint.metrics.tvar1000M, 1)}`}
                     </div>
                   </div>
@@ -3054,10 +3063,10 @@ export function PortfolioOptimizer({
                       }
                       markedPeak={peakPoint}
                       markedPeakLabel={objectivePeakLabel(objective)}
+                      sweepLabel={data.sweepAxis?.label}
                     />
                     <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '6px 0 0' }} data-testid="frontier-axis-note">
-                      Frontier axis is the solver&apos;s aggregate 1-in-250 tail.
-                      {tailBasis === 'OEP' ? ' Occurrence is the readout above, on these shares.' : ''}
+                      {frontierAxisCaption(data.sweepAxis?.label, tailBasis === 'OEP')}
                     </p>
                   </div>
 

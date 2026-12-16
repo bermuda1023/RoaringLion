@@ -200,10 +200,21 @@ export function OptimizerMethodology() {
           layer losses across all 100,000 trials, from the kernel <code>loss_covariance_f32</code>.
         </p>
         <p>
-          On a continuous book, the Charnes-Cooper change of variables turns the ratio into a convex
-          quadratic programme. HiGHS solves that programme directly and places the true maximum-Sharpe
-          portfolio on the frontier. On a mixed-integer book, Sharpe picks the highest legal Ret/Std Dev
-          point already on the curve. It adds no fractional solve, no risk-free rate, and no new loss model.
+          On a continuous book, the Charnes–Cooper change of variables turns the ratio into a convex
+          quadratic programme. HiGHS solves that programme directly. The frontier itself is the
+          Markowitz mean-variance curve: minimise the variance of annual profit subject to expected
+          profit at least μ, at N profits spaced evenly from the global minimum-variance portfolio to
+          the maximum-profit portfolio. The Charnes–Cooper portfolio is placed on that curve, replacing
+          the nearest interior profit target, and the points stay sorted by the standard deviation of
+          annual profit. There is no risk-free rate and no new loss model.
+        </p>
+        <p>
+          On a book with an on/off decision, Charnes–Cooper is not used, because those binaries are not
+          a cone. Each slice is a mixed-integer quadratic programme with the same on/off rules as the
+          linear programme. If this HiGHS build does not solve that programme, every point is marked
+          infeasible and the solver name is HiGHS MIQP unavailable. The continuous relaxation is not
+          returned in its place. The recommended point is the legal point with the highest profit per
+          unit of standard deviation.
         </p>
         <h3>Return on trust collateral</h3>
         <p>
@@ -265,10 +276,12 @@ export function OptimizerMethodology() {
         <p className="method-formula">α + (1 / (p × N)) × Σ zₛ ≤ budget, with zₛ ≥ Lₛ(w) − α and zₛ ≥ 0.</p>
         <p>
           N is 100,000. p is 0.01 for 1-in-100, 0.004 for 1-in-250, and 0.001 for 1-in-1000, so the
-          weights are 1/1,000, 1/400, and 1/100. The 1-in-1000 variables are built when the dropdown
-          is best return per unit of the 1-in-1000 tail. A year left out of the reduced set adds
-          nothing to the sum. When no 1-in-100 cap is set, those variables are omitted, and the
-          programme is nearly half the size.
+          weights are 1/1,000, 1/400, and 1/100. The 1-in-100 variables are built when that row is set
+          or the frontier is stepped on 1-in-100 TVaR. The 1-in-1000 variables are built when the
+          dropdown is best return per unit of the 1-in-1000 tail, or the frontier is stepped on that
+          tail. A year left out of the reduced set adds nothing to the sum. When neither a 1-in-100
+          cap nor a 1-in-100 sweep is active, those variables are omitted, and the programme is nearly
+          half the size.
         </p>
         <p>
           The reduced set is an active set of years. It scales to 12,000 years on an 8-CPU Modal
@@ -311,17 +324,17 @@ export function OptimizerMethodology() {
           of risk, adjusted or unadjusted, is the loss view the pricing rollup already used.
         </p>
         <p>
-          The point maximizes expected underwriting profit at one tail budget. The budget caps
-          1-in-250 TVaR. A set 1-in-100 row stays at that row’s own max. Every other set row stays as
-          written. The point keeps the budget, the HiGHS status, the solver name, the portfolio
+          The swept axis follows the objective. Best return per unit of the 1-in-100 tail steps
+          1-in-100 AEP TVaR. The 1-in-250 and 1-in-1000 menus step those tails. Return on trust
+          collateral steps deployed trust collateral. Max expected return, and the two objectives the
+          menu does not show, step 1-in-250 AEP TVaR. Sharpe steps the standard deviation of annual
+          profit, by the mean-variance programme above. Every other set row stays a hard ceiling on
+          every slice. The point keeps the budget, the HiGHS status, the solver name, the portfolio
           metrics, the layer lines, the constraint diagnostics, and, when joint retro is on, the retro stack.
         </p>
         <p>
-          Every budget on the curve is solved by maximizing expected underwriting profit. The dropdown
-          chooses which point is recommended. For the two ratio objectives it also replaces one budget
-          with the exact ratio portfolio. For max expected return it can move one other budget onto the
-          tail of a 1-in-250 ratio solve, and that budget is then solved for profit again. The lines
-          from that ratio solve are not copied onto the curve.
+          There is no floor at a fraction of the top. The two ends are solved, and the slider’s N
+          budgets, from 6 to 18 and opening at 12, are spaced evenly between them, including both ends.
         </p>
         <ol>
           <li>
@@ -329,35 +342,33 @@ export function OptimizerMethodology() {
             Market retro covers, if requested, are added to that same matrix.
           </li>
           <li>
-            A probe maximizes profit under the rows that are set. It does not raise a cap. When a
-            1-in-250 row is set and that portfolio’s 1-in-250 TVaR is above $5m, the top of the curve
-            is the lower of that TVaR and the row. Otherwise the row itself is the top. When the
-            1-in-250 row is empty, the top is the probed TVaR when that TVaR is above $5m, or 1.45
-            times the current book’s 1-in-250 TVaR otherwise.
+            The low end minimises the swept risk under every set row. For a tail that is the
+            Rockafellar–Uryasev linear programme. For collateral it is the linear collateral objective.
+            For Sharpe it is the global minimum-variance portfolio. If that solve is infeasible, the
+            constraint set is infeasible. Every point is marked infeasible and the diagnostic says so.
+            No frontier is invented in its place.
           </li>
           <li>
-            The slider places from 6 to 18 budgets. The screen opens at 12. They are spaced evenly
-            from a low budget up to that top. The low budget is 35% of the smaller of the anchor, the
-            current book’s 1-in-250 TVaR, and the probed top, and it is not set below $15m. The anchor
-            is the 1-in-250 row when that row is set, and the probed top when it is not. If the low
-            budget is within $1m of the top, it is reset to 35% of the top and not below $5m, and the
-            top stays at least $5m above it. A set 1-in-250 row is pinned onto the nearest budget, and
-            no budget is placed above it.
+            The high end maximises expected underwriting profit under the same rows, and the curve
+            reads that portfolio’s realised value of the swept risk. A set ceiling on that risk is
+            already a constraint, so the high end is never above it. For Sharpe the high end is the
+            minimum-variance portfolio that still earns that maximum profit.
           </li>
           <li>
-            One further solve follows the dropdown. For max expected return, the engine also solves
-            profit divided by 1-in-250 TVaR. If that portfolio’s TVaR is at or below the top, and at
-            or below a set 1-in-250 row, the nearest budget other than the pinned cap moves onto that
-            TVaR and is solved again for profit. For best return per unit of tail, and for return on
-            trust collateral, the fractional programme is solved under the same rows, including a
-            layer-count cap if one is set. That exact portfolio replaces the nearest budget other than
-            the pinned cap only when the book meets every set row.
+            When the two ends differ by more than the solver’s tolerance, N budgets are spaced evenly
+            from the low end to the high end. A tail or collateral slice maximises expected profit
+            subject to the swept risk at most that budget, plus every other set row. A Sharpe slice
+            minimises variance subject to expected profit at least μ. The two ends are the anchor
+            solutions themselves, so a rounding tolerance cannot mark an end infeasible after it has
+            already passed. A span inside that tolerance is one portfolio, repeated, and every slot
+            stays feasible.
           </li>
           <li>
-            Every other budget is a fresh maximization of expected underwriting profit. The 1-in-250
-            cap for that solve is the budget, and it is never looser than a set 1-in-250 row. A set
-            1-in-100 row stays. So do fund capital, EL/capital, return on capital, region-peril,
-            single cedent, single deal, mix, and the other rows. A removed or empty row adds nothing.
+            For a tail ratio or for return on trust collateral, Dinkelbach’s method solves the exact
+            tangency under the same rows. When that book is legal it replaces the nearest interior
+            budget. The ends stay the anchors when there are at least three points. For Sharpe on a
+            continuous book, the Charnes–Cooper portfolio is inserted the same way. The curve is then
+            sorted by the realised swept risk, so the segments stay in order.
           </li>
         </ol>
         <p>
@@ -365,21 +376,23 @@ export function OptimizerMethodology() {
           the run is infeasible and the index is 0.
         </p>
         <p>
-          Max expected return uses the point on the pinned 1-in-250 budget when that solve is legal.
-          Otherwise it uses the legal point with the highest expected profit.
+          Max expected return uses the high-end portfolio when that solve is legal. Otherwise it uses
+          the legal point with the highest expected profit.
         </p>
         <p>
           Best return per unit of tail uses the legal point with the highest profit per unit of the
-          tail the menu has selected. A tie within 0.001 keeps the larger profit.
+          tail the menu has selected. The exact Dinkelbach portfolio is on the curve, and a tie within
+          0.001 keeps the larger profit.
         </p>
         <p>
-          Return on trust collateral uses the exact slot from step 4 when that slot is legal. Joint
-          retro can reprice that slot and solve it again as a profit maximization at the same budget,
-          still under the set rows. The recommendation stays on that slot when the re-solved book is
-          legal. Otherwise it is the highest legal collateral return, with the same tie rule.
+          Return on trust collateral uses the exact Dinkelbach slot when that slot is legal. Joint
+          retro can reprice that slot and solve it again at the same collateral budget, still under
+          the set rows. The recommendation stays on that slot when the re-solved book is legal.
+          Otherwise it is the highest legal collateral return, with the same tie rule.
         </p>
         <p>
-          Sharpe uses the legal point with the highest Ret/Std Dev already computed on that curve.
+          Sharpe uses the legal point with the highest profit per unit of standard deviation. On a
+          continuous book that point is the Charnes–Cooper portfolio when its catalogue ratio wins.
         </p>
         <p>
           If a hard conflict makes the model infeasible before any solve, every point is marked
@@ -432,11 +445,12 @@ export function OptimizerMethodology() {
         <p>
           If joint retro is on and a minimum or a maximum number of retro layers is filled in, each
           market cover gets a 0/1 variable. The sum of those variables has to lie between the minimum
-          and the maximum. The profit sweep leaves these layer-count integers off. The bought-cover
-          minimum stays on, so the sweep is still an integer programme while that minimum is above zero.
-          The exact ratio or collateral portfolio is solved with the integers on. After a point is
-          repriced, the caps are put back and the point is solved again, still maximizing expected
-          underwriting profit at that point’s budget.
+          and the maximum. The frontier leaves these layer-count integers off while it steps the curve.
+          The bought-cover minimum stays on, so the sweep is still an integer programme while that
+          minimum is above zero. The exact ratio or collateral portfolio is solved with the integers on.
+          After a point is repriced, the caps are put back and the point is solved again at that
+          point’s budget. A profit sweep maximises expected underwriting profit. A Sharpe sweep
+          minimises variance at the same profit floor.
         </p>
         <p>
           Stack retro in a non-overlapping tower is off until it is ticked. When it is on, each market
@@ -452,7 +466,8 @@ export function OptimizerMethodology() {
         </p>
         <p>
           A linear solve reports a shadow price on each linear row. A return-period minimum-return row
-          has no shadow price. A mixed-integer solve reports none. A linear solve stops at 15 seconds.
+          has no shadow price. A mixed-integer solve reports none. A linear or convex quadratic solve
+          stops at 60 seconds.
           An integer solve stops once the profit still available is within 0.5% of the best portfolio
           found, or at 120 seconds. A solve that stops feasible, short of proven optimal, is still kept,
           and the point says Feasible.
@@ -465,8 +480,11 @@ export function OptimizerMethodology() {
         </p>
         <p>
           A ratio solve is named HiGHS LP (Fractional) or HiGHS MILP (Fractional). A collateral solve
-          is named HiGHS LP (Collateral) or HiGHS MILP (Collateral). A sweep point, and a point
-          re-solved after repricing, is named HiGHS LP or HiGHS MILP, because that solve maximizes profit.
+          is named HiGHS LP (Collateral) or HiGHS MILP (Collateral). A sweep point that maximises
+          profit, and a profit point re-solved after repricing, is named HiGHS LP or HiGHS MILP. A
+          Sharpe slice that minimises variance is named HiGHS QP, or HiGHS MIQP when the book has an
+          on/off decision. If that mixed-integer quadratic programme is not available, the name is
+          HiGHS MIQP unavailable and the point is infeasible.
         </p>
         <p>
           For every LP frontier point, the duals on the 1-in-250 TVaR row, the 1-in-100 TVaR row, and

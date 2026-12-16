@@ -266,6 +266,13 @@ export function findObjectivePeak(
 }
 
 /** Chart axes that match the selected objective. The user can still switch them afterwards. */
+/** Caption under the frontier chart. The label is the axis the solver actually stepped. */
+export function frontierAxisCaption(label: string | null | undefined, occurrence: boolean): string {
+  const axis = label && label.trim() ? label.trim() : "the solver's aggregate 1-in-250 tail";
+  const tail = occurrence ? ' Occurrence is the readout above, on these shares.' : '';
+  return `Frontier axis is ${axis}.${tail}`;
+}
+
 export function axesForObjective(objective: OptimizerObjective): { xKey: XAxisKey; yKey: YAxisKey } {
   switch (objective) {
     case 'MAX_EXPECTED_PROFIT':

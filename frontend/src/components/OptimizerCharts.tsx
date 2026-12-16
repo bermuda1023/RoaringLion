@@ -159,6 +159,7 @@ export function ParetoFrontierChart({
   onSelectPoint,
   markedPeak,
   markedPeakLabel,
+  sweepLabel,
 }: {
   initial: PortfolioMetricsSnapshot;
   frontier: FrontierExplorerPoint[];
@@ -170,6 +171,8 @@ export function ParetoFrontierChart({
   /** When set, the star marks this point instead of the chart axis's Return/Risk peak. */
   markedPeak?: FrontierExplorerPoint | null;
   markedPeakLabel?: string;
+  /** Risk metric the solver stepped. Drawn above the plot. */
+  sweepLabel?: string | null;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
@@ -237,7 +240,10 @@ export function ParetoFrontierChart({
         pageTextStyle: { color: chartTheme.text, fontSize: 12 },
         textStyle: { color: chartTheme.text, fontSize: 12 },
       },
-      grid: { left: isNarrow ? 54 : 68, right: 24, top: 24, bottom: 70 },
+      title: sweepLabel
+        ? { text: sweepLabel, left: 8, top: 2, textStyle: { fontSize: 11, fontWeight: 500, color: chartTheme.text } }
+        : undefined,
+      grid: { left: isNarrow ? 54 : 68, right: 24, top: sweepLabel ? 36 : 24, bottom: 70 },
       xAxis: {
         type: 'value',
         name: AXIS_LABELS[xKey],
@@ -385,7 +391,7 @@ export function ParetoFrontierChart({
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [initial, frontier, selectedIndex, xKey, yKey, showTangent, onSelectPoint, markedPeak, markedPeakLabel]);
+  }, [initial, frontier, selectedIndex, xKey, yKey, showTangent, onSelectPoint, markedPeak, markedPeakLabel, sweepLabel]);
 
   return (
     <div

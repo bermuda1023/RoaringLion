@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import logging
 import math
 import os
+import threading
 import time
 from typing import Annotated, Any, Literal
 
@@ -751,9 +752,26 @@ class ReturnPeriodStackRow(CamelModel):
     by_layer: dict[str, float]
 
 
+class FrontierSweepAxis(CamelModel):
+    """Which risk the frontier was stepped along. Other limits stay hard ceilings."""
+
+    key: Literal["tvar_100", "tvar_250", "tvar_1000", "collateral", "std_dev"]
+    label: str
+    anchor_min: float = 0.0
+    anchor_max: float = 0.0
+    # Continuous Sharpe is "qp". A book with on/off decisions is "miqp" when HiGHS accepts
+    # the convex mixed-integer quadratic programme, or "miqp_unavailable" when it does not.
+    # Empty for every objective that is not Sharpe.
+    sharpe_solver: str = ""
+
+
 class FrontierExplorerPoint(CamelModel):
     point_index: int
     target_tvar_250_m: float
+    # The coordinate this slice was solved at: a TVaR budget, a collateral budget, or a profit floor.
+    target_budget: float = 0.0
+    # anchor_min, anchor_max, or tangency. Empty on an ordinary slice.
+    point_role: str = ""
     status: str
     solver: str
     metrics: PortfolioMetricsSnapshot
@@ -898,6 +916,7 @@ class FrontierExplorerResponse(CamelModel):
     peak_return_to_tvar_250_index: int = 0
     peak_return_to_tvar_1000_index: int = 0
     peak_return_to_std_dev_index: int = 0
+    sweep_axis: FrontierSweepAxis | None = None
     frontier: list[FrontierExplorerPoint]
     in_force_hedges: list[RetroInForceHedge] = []
     deal_stability: DealStabilitySummary | None = None
@@ -2364,6 +2383,28 @@ def optimizer_thread_count(env: Mapping[str, str] | None = None) -> int:
     return max(1, min(cores, _available_cpus()))
 
 
+_HIGHS_SCHEDULER_LOCK = threading.Lock()
+_HIGHS_SCHEDULER_THREADS: int | None = None
+_HIGHS_PARALLEL_WORKER = threading.local()
+
+
+def _ensure_highs_scheduler_threads(h: highspy.Highs, target_threads: int) -> None:
+    """Reset HiGHS's process-global scheduler when the requested thread count changes.
+
+    HiGHS 1.16+ pins its global thread pool to the first thread count it runs with and
+    returns HighsStatus.kError (Not Set) if a later model asks for a different count.
+    Concurrent frontier workers skip the global reset and inherit the scheduler state
+    prepared on the calling thread before launching the pool.
+    """
+    global _HIGHS_SCHEDULER_THREADS
+    if getattr(_HIGHS_PARALLEL_WORKER, "active", False):
+        return
+    with _HIGHS_SCHEDULER_LOCK:
+        if _HIGHS_SCHEDULER_THREADS is not None and _HIGHS_SCHEDULER_THREADS != target_threads:
+            h.resetGlobalScheduler(True)
+        _HIGHS_SCHEDULER_THREADS = target_threads
+
+
 def _configure_highs_for_reserved_cores(h: highspy.Highs, *, use_milp: bool) -> None:
     """Use reserved cores without changing the simplex pivot rule.
 
@@ -2375,7 +2416,9 @@ def _configure_highs_for_reserved_cores(h: highspy.Highs, *, use_milp: bool) -> 
     workers = optimizer_thread_count()
     if use_milp:
         if workers <= 1:
+            _ensure_highs_scheduler_threads(h, 0)
             return
+        _ensure_highs_scheduler_threads(h, workers)
         options = (
             ("parallel", "off"),
             ("threads", workers),
@@ -2387,7 +2430,9 @@ def _configure_highs_for_reserved_cores(h: highspy.Highs, *, use_milp: bool) -> 
                 raise RuntimeError(f"HiGHS option {name}={value} was rejected: {status}")
         return
     if workers <= 1:
+        _ensure_highs_scheduler_threads(h, 0)
         return
+    _ensure_highs_scheduler_threads(h, workers)
     # `parallel` defaults to "choose", and HiGHS then keeps one-thread dual simplex.
     # Concurrent SIP runs only when parallel is on and the strategy is SIP.
     options = (
@@ -2456,6 +2501,14 @@ class _HighsModelHandle:
     alpha1000_idx: int | None = None
     z1000_start: int | None = None
     inv_1000: float | None = None
+    tvar_1000_row: int | None = None
+    user_tvar_1000_m: float | None = None
+    deployed_row: int | None = None
+    deployed_lb: float = 0.0
+    deployed_ub: float = 0.0
+    capital_coeff: np.ndarray | None = None
+    profit_floor_row: int | None = None
+    variance_ready: bool = False
     roc_constraints: list[RocConstraint] | None = None
     user_tvar_100_m: float | None = None
     user_tvar_250_m: float | None = None
@@ -2594,6 +2647,41 @@ def _request_uses_integers(req: OptimizerRequest) -> bool:
     )
 
 
+def _portfolio_has_integer_decisions(req: OptimizerRequest, items: list[dict[str, Any]]) -> bool:
+    """True only when this book actually has an on/off column.
+
+    A retro line floor does not make the programme mixed-integer until the retro menu is in the model.
+    A minimum inwards line does.
+    """
+    if req.min_line_size_share > 1e-6:
+        return True
+    has_retro = any(it.get("retro_market") and not it.get("retro_blocked") for it in items)
+    if not has_retro:
+        return False
+    return bool(
+        req.min_retro_line_share > 1e-6
+        or req.retro_stack_layers
+        or req.min_retro_layers is not None
+        or req.max_retro_layers is not None
+    )
+
+
+def _whole_book_aep_tvar_cap(req: OptimizerRequest, return_period: float) -> float | None:
+    """Tightest portfolio-wide AEP TVaR cap at one return period, if a row sets one."""
+    caps: list[float] = []
+    for tc in req.tvar_caps:
+        if tc.measure != "TVAR" or tc.basis != "AEP":
+            continue
+        if abs(float(tc.return_period) - float(return_period)) > 1e-6:
+            continue
+        if not scope_is_whole_book(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key):
+            continue
+        cap = _active_tvar_cap(tc.max_tvar_m)
+        if cap is not None:
+            caps.append(cap)
+    return min(caps) if caps else None
+
+
 def _build_highs_model(
     *,
     req: OptimizerRequest,
@@ -2614,7 +2702,7 @@ def _build_highs_model(
 
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
-    h.setOptionValue("time_limit", 15.0)
+    h.setOptionValue("time_limit", 60.0)
 
     retro_idxs = [i for i, it in enumerate(items) if it.get("retro_market") and not it.get("retro_blocked")]
     line_milp = req.min_line_size_share > 1e-6
@@ -2764,11 +2852,17 @@ def _build_highs_model(
             cap_idxs.append(i)
             cap_coeffs.append(c1x)
     eff_max_cap = req.effective_max_deployed_capital()
+    deployed_row: int | None = None
+    deployed_lb = float(req.min_deployed_collateral)
+    deployed_ub = float(eff_max_cap)
+    capital_coeff = np.zeros(m, dtype=np.float64)
     if cap_idxs:
-        add_named_row(
+        for col, coeff in zip(cap_idxs, cap_coeffs):
+            capital_coeff[col] = float(coeff)
+        deployed_row = add_named_row(
             "Deployed Capital <= Fund Capital ($M)",
-            float(req.min_deployed_collateral),
-            eff_max_cap,
+            deployed_lb,
+            deployed_ub,
             cap_idxs,
             cap_coeffs,
             tag="deployed_capital",
@@ -2838,6 +2932,19 @@ def _build_highs_model(
         [1.0] + [inv_250] * s_count,
         tag="tvar_250",
     )
+
+    tvar_1000_row: int | None = None
+    user_tvar_1000: float | None = None
+    if alpha1000_idx is not None and z1000_start is not None and inv_1000 is not None:
+        user_tvar_1000 = _whole_book_aep_tvar_cap(req, 1000.0)
+        tvar_1000_row = add_named_row(
+            "Max 1-in-1000 AEP TVaR ($M)",
+            -highspy.kHighsInf,
+            user_tvar_1000 if user_tvar_1000 is not None else _unbounded_tvar_bound(),
+            [alpha1000_idx] + list(range(z1000_start, z1000_start + s_count)),
+            [1.0] + [float(inv_1000)] * s_count,
+            tag="tvar_1000",
+        )
 
     # 4. EL / Capital Ratio Cap
     if req.max_el_capital_ratio is not None:
@@ -3053,6 +3160,12 @@ def _build_highs_model(
         alpha1000_idx=alpha1000_idx,
         z1000_start=z1000_start,
         inv_1000=inv_1000,
+        tvar_1000_row=tvar_1000_row,
+        user_tvar_1000_m=user_tvar_1000,
+        deployed_row=deployed_row,
+        deployed_lb=deployed_lb,
+        deployed_ub=deployed_ub,
+        capital_coeff=capital_coeff,
         roc_constraints=list(req.roc_constraints),
         user_tvar_100_m=user_tvar_100,
         user_tvar_250_m=user_tvar_250,
@@ -3094,6 +3207,8 @@ def _extract_diagnostics(
             act = opt_tvar_100
         elif tag == "tvar_250":
             act = opt_tvar_250
+        elif tag == "tvar_1000":
+            act = float(_fast_var_tvar_multi(mat, opt_w, [1000.0])[0][1])
         elif tag == "el_cap":
             act = act / handle.total_capital
             limit_disp = ub / handle.total_capital
@@ -3118,7 +3233,7 @@ def _extract_diagnostics(
                 )
             )
             continue
-        if tag in ("tvar_100", "tvar_250") and _active_tvar_cap(limit_disp) is None:
+        if tag in ("tvar_100", "tvar_250", "tvar_1000") and _active_tvar_cap(limit_disp) is None:
             continue
         slack = limit_disp - act
         shadow: float | None = None
@@ -3315,16 +3430,59 @@ def _enforce_var_cap_cuts(
     return status_str, sol, opt_w, cut_start
 
 
+def _set_linear_costs(handle: _HighsModelHandle, weight_costs: np.ndarray) -> None:
+    """Replace the linear objective. Columns after the line shares are zeroed."""
+    h = handle.highs
+    m = handle.m
+    costs = np.asarray(weight_costs, dtype=np.float64)
+    h.changeColsCost(m, np.arange(m, dtype=np.int32), costs)
+    n_cols = int(h.getNumCol())
+    if n_cols > m:
+        h.changeColsCost(n_cols - m, np.arange(m, n_cols, dtype=np.int32), np.zeros(n_cols - m, dtype=np.float64))
+
+
+def _set_max_profit_objective(handle: _HighsModelHandle) -> None:
+    _set_linear_costs(handle, -np.asarray(handle.profit_1x, dtype=np.float64))
+
+
+def _set_min_collateral_objective(handle: _HighsModelHandle) -> None:
+    coeff = handle.capital_coeff if handle.capital_coeff is not None else np.zeros(handle.m, dtype=np.float64)
+    _set_linear_costs(handle, np.asarray(coeff, dtype=np.float64))
+
+
+def _set_min_tvar_objective(handle: _HighsModelHandle, axis: str) -> bool:
+    """Rockafellar–Uryasev: minimize α + (1 / (p N)) Σ z. Returns False when that tail is not in the model."""
+    if axis == "tvar_100":
+        alpha, z_start, inv = handle.alpha100_idx, handle.z100_start, handle.inv_100
+    elif axis == "tvar_1000":
+        alpha, z_start, inv = handle.alpha1000_idx, handle.z1000_start, handle.inv_1000
+    else:
+        alpha, z_start, inv = handle.alpha250_idx, handle.z250_start, handle.inv_250
+    if alpha is None or z_start is None or inv is None:
+        return False
+    _set_linear_costs(handle, np.zeros(handle.m, dtype=np.float64))
+    h = handle.highs
+    h.changeColCost(int(alpha), 1.0)
+    h.changeColsCost(
+        handle.s_count,
+        np.arange(int(z_start), int(z_start) + handle.s_count, dtype=np.int32),
+        np.full(handle.s_count, float(inv), dtype=np.float64),
+    )
+    return True
+
+
 def _solve_handle(
     handle: _HighsModelHandle,
     *,
     mat: np.ndarray,
     max_tvar_100_m: float | None = None,
     max_tvar_250_m: float | None = None,
+    max_tvar_1000_m: float | None = None,
+    max_deployed_m: float | None = None,
     w_mat_buf: np.ndarray | None = None,
     restore_var_cuts: bool = False,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
-    """Run HiGHS on an existing model handle (optionally updating TVaR upper bounds)."""
+    """Run HiGHS on an existing model handle (optionally updating TVaR or collateral upper bounds)."""
     h = handle.highs
     m = handle.m
     ub_overrides: dict[int, float] = {}
@@ -3342,8 +3500,18 @@ def _solve_handle(
         h.changeRowBounds(row, -highspy.kHighsInf, bound)
         ub_overrides[row] = bound
 
+    def _apply_deployed_bound(requested: float | None) -> None:
+        if handle.deployed_row is None or requested is None:
+            return
+        ub = min(float(requested), float(handle.deployed_ub))
+        lb = float(handle.deployed_lb)
+        h.changeRowBounds(handle.deployed_row, lb, ub)
+        ub_overrides[handle.deployed_row] = ub
+
     _apply_tail_bound(handle.tvar_100_row, max_tvar_100_m, handle.user_tvar_100_m)
     _apply_tail_bound(handle.tvar_250_row, max_tvar_250_m, handle.user_tvar_250_m)
+    _apply_tail_bound(handle.tvar_1000_row, max_tvar_1000_m, handle.user_tvar_1000_m)
+    _apply_deployed_bound(max_deployed_m)
 
     h.run()
     status_str = h.modelStatusToString(h.getModelStatus())
@@ -4288,7 +4456,15 @@ def _solve_max_sharpe_qp(
     cov[np.diag_indices(m)] += 1e-9 * diag_scale
 
     n_trials = int(mat.shape[1])
-    s_count = int(tail_mat.shape[1])
+    tail_f64_full = np.asarray(tail_mat, dtype=np.float64)
+    # Years with no loss on any line do not enter the tail sum. Dropping them keeps the
+    # Rockafellar–Uryasev weight 1/(p N) on the full catalogue and leaves the quadratic programme small enough to solve.
+    if tail_f64_full.size:
+        active_years = np.flatnonzero(np.max(np.abs(tail_f64_full), axis=0) > 1e-8)
+        if active_years.size and active_years.size < tail_f64_full.shape[1]:
+            tail_f64_full = tail_f64_full[:, active_years]
+    tail_mat = tail_f64_full
+    s_count = int(tail_mat.shape[1]) if tail_mat.ndim == 2 else 0
     use_t250 = req.max_tvar_250_m is not None and s_count > 0
     use_t100 = req.max_tvar_100_m is not None and s_count > 0
 
@@ -4310,8 +4486,13 @@ def _solve_max_sharpe_qp(
     total_cols = next_col
 
     h = highspy.Highs()
+    qp_threads = optimizer_thread_count()
+    # A previous solve at a different thread count or quadratic mode can leave HiGHS's global
+    # scheduler unable to start the next QP; reset cleanly on the main thread before setting options.
+    _ensure_highs_scheduler_threads(h, -1)
+    _ensure_highs_scheduler_threads(h, qp_threads)
     h.setOptionValue("output_flag", False)
-    h.setOptionValue("threads", optimizer_thread_count())
+    h.setOptionValue("threads", qp_threads)
     h.changeObjectiveSense(highspy.ObjSense.kMinimize)
 
     col_lb = np.zeros(total_cols, dtype=np.float64)
@@ -4476,9 +4657,45 @@ def _solve_max_sharpe_qp(
         np.asarray(row_idxs, dtype=np.int32),
         np.asarray(row_vals, dtype=np.float64),
     )
+    # A free tail level makes the interior-point QP fail. The level sits near the losses.
+    loss_scale = float(np.max(np.abs(tail_f64))) if tail_f64.size else 1.0
+    alpha_box = max(1.0e6, loss_scale * max(m, 1) * 10.0)
+    if a250_col >= 0:
+        h.changeColBounds(a250_col, -alpha_box, alpha_box)
+    if a100_col >= 0:
+        h.changeColBounds(a100_col, -alpha_box, alpha_box)
+    h.setOptionValue("presolve", "on")
+    h.setOptionValue("parallel", "off")
+    h.setOptionValue("time_limit", 60.0)
     h.run()
     status_str = h.modelStatusToString(h.getModelStatus())
     if status_str not in ("Optimal", "Feasible"):
+        # Two tail epigraphs in one quadratic programme can make this HiGHS build return a solve
+        # error. The same programme without those epigraphs is the unconstrained tangency. It is
+        # kept only when the full catalogue still meets every cap, including the tails that were lifted.
+        if req.max_tvar_100_m is not None or req.max_tvar_250_m is not None:
+            relaxed = req.model_copy(update={"max_tvar_100_m": None, "max_tvar_250_m": None})
+            _solver, relaxed_status, relaxed_w, relaxed_diags = _solve_max_sharpe_qp(
+                req=relaxed,
+                items=items,
+                mat=mat,
+                tail_mat=tail_mat,
+                tail_idx=tail_idx,
+                w_mat_buf=w_mat_buf,
+                occ_mat=occ_mat,
+            )
+            if relaxed_status in ("Optimal", "Feasible"):
+                relaxed_breaches = _portfolio_constraint_breaches(
+                    req,
+                    items,
+                    mat,
+                    relaxed_w,
+                    tvar_100_limit=req.max_tvar_100_m,
+                    tvar_250_limit=req.max_tvar_250_m,
+                    occ_mat=occ_mat,
+                )
+                if not relaxed_breaches:
+                    return "HiGHS QP", relaxed_status, relaxed_w, relaxed_diags
         return "HiGHS QP", status_str, cur_w, []
 
     sol = h.getSolution()
@@ -4517,7 +4734,7 @@ def _solve_core(
     occ_mat: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
     """Run one HiGHS LP/MILP/QP solve over pre-built vectors and return (solver, status, opt_w, diagnostics)."""
-    if req.objective == "MAX_RETURN_ON_STD_DEV" and not _request_uses_integers(req):
+    if req.objective == "MAX_RETURN_ON_STD_DEV" and not _portfolio_has_integer_decisions(req, items):
         qp_solver, qp_status, qp_w, qp_diags = _solve_max_sharpe_qp(
             req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
@@ -5405,6 +5622,8 @@ def explore_efficient_frontier(
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> FrontierExplorerResponse:
     """Build full interactive Pareto Frontier Explorer with per-point layer shares, Euler Co-TVaR, Co-VaR, and RP stacks."""
+    from app.engine.frontier_sweep import make_sweep_axis, realized_metric, resolve_slice, trace_matched_frontier
+
     t0 = time.perf_counter()
     layer_req = req.model_copy(update={"granularity": req.granularity})
     snapshot_hashes: dict[str, str] = {}
@@ -5505,6 +5724,7 @@ def explore_efficient_frontier(
             frontier=infeasible_pts,
             deal_stability=infeasible_stability,
             conflicts=conflicts,
+            sweep_axis=make_sweep_axis(req.objective),
             manifest=manifest,
         )
 
@@ -5531,321 +5751,26 @@ def explore_efficient_frontier(
             "scenarios_evaluated": int(len(tail_idx)),
         }
 
-    # Always trace the Pareto frontier with MAX_EXPECTED_PROFIT at each TVaR budget so every point
-    # is genuinely Pareto-efficient, regardless of which primary objective selects the recommended point.
-    # Layer-count caps are on/off integers. Keep them off the frontier sweep so those solves stay linear.
-    # A later re-solve puts the caps back, and still maximises expected profit at that point's cap.
-    # retro_stack_layers and min_retro_line_share are not cleared: every point keeps the same bought-cover rule.
-    sweep_req = layer_req.model_copy(
-        update={"objective": "MAX_EXPECTED_PROFIT", "min_retro_layers": None, "max_retro_layers": None}
-    )
-    handle = _build_highs_model(
-        req=sweep_req,
+    traced = trace_matched_frontier(
+        req=req,
+        layer_req=layer_req,
         items=items,
         mat=mat,
-        tail_mat=tail_mat,
         occ_mat=occ_mat,
-        occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
-    )
-
-    # Probe the highest 1-in-250 TVaR still inside every set constraint, so the grid does not
-    # climb past a cap or stack duplicate points on a flat plateau. An empty 1-in-250 row is unbounded.
-    user_250 = _active_tvar_cap(req.max_tvar_250_m)
-    probe_100, probe_250 = _tail_row_bounds(layer_req)
-    _, probe_status, probe_w, _ = _solve_handle(
-        handle,
-        mat=mat,
-        max_tvar_100_m=probe_100,
-        max_tvar_250_m=probe_250,
+        tail_idx=tail_idx,
         w_mat_buf=w_mat_buf,
-        restore_var_cuts=True,
+        num_points=num_points,
+        init_snap=init_snap,
+        init_layers=init_layers,
+        init_stack=init_rp_stack,
     )
-    probe_tvar_250 = 0.0
-    if probe_status in ("Optimal", "Feasible"):
-        probe_tvar_250 = float(_fast_var_tvar_multi(mat, probe_w, [250.0])[0][1])
-
-    if user_250 is not None:
-        eff_hi = min(user_250, probe_tvar_250) if probe_tvar_250 > 5.0 else user_250
-    else:
-        eff_hi = probe_tvar_250 if probe_tvar_250 > 5.0 else max(float(init_snap.tvar_250_m) * 1.45, 40.0)
-    anchor_250 = user_250 if user_250 is not None else eff_hi
-    lo_cap = max(15.0, min(anchor_250, init_snap.tvar_250_m, eff_hi) * 0.35)
-    if eff_hi <= lo_cap + 1.0:
-        lo_cap = max(5.0, eff_hi * 0.35)
-        eff_hi = max(lo_cap + 5.0, eff_hi)
-
-    tvar_grid = np.linspace(lo_cap, eff_hi, num_points)
-    # Anchor a set 1-in-250 cap on the frontier. Never place a budget above it.
-    if user_250 is not None:
-        if user_250 <= eff_hi + 1e-9:
-            budget_idx = int(np.argmin(np.abs(tvar_grid - user_250)))
-            tvar_grid[budget_idx] = user_250
-        else:
-            budget_idx = num_points - 1
-            tvar_grid[budget_idx] = user_250
-        tvar_grid = np.minimum(tvar_grid, user_250)
-    else:
-        budget_idx = num_points - 1
-
-    # The exact ratio, collateral, or Sharpe QP portfolio is solved under the same caps as the sweep.
-    # It is not placed on the curve when that solve breaks a set constraint.
-    is_collateral_obj = req.objective == "MAX_RETURN_ON_COLLATERAL"
-    is_sharpe_obj = req.objective == "MAX_RETURN_ON_STD_DEV" and not _request_uses_integers(layer_req)
-    is_ratio_obj = req.objective in RATIO_OBJECTIVE_RP
-    preserve_exact = is_ratio_obj or is_collateral_obj or is_sharpe_obj
-    peak_rp = RATIO_OBJECTIVE_RP.get(req.objective, 250.0)
-    if is_ratio_obj or is_collateral_obj or is_sharpe_obj:
-        peak_req = layer_req
-    else:
-        peak_req = layer_req.model_copy(update={"objective": "MAX_RETURN_ON_TVAR_250"})
-    # Release the sweep handle before building the next HiGHS model so only one model sits in RAM at once
-    del handle
-    if is_sharpe_obj:
-        pk_solver, pk_status, pk_w, pk_diags = _solve_max_sharpe_qp(
-            req=peak_req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
-        )
-    elif is_collateral_obj:
-        pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_collateral_enriched(
-            req=peak_req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
-        )
-    else:
-        pk_solver, pk_status, pk_w, pk_diags, tail_idx = _solve_max_return_on_tvar_enriched(
-            req=peak_req,
-            items=items,
-            mat=mat,
-            tail_idx=tail_idx,
-            horizon_rp=peak_rp,
-            w_mat_buf=w_mat_buf,
-            occ_mat=occ_mat,
-        )
-    if len(tail_idx) != tail_mat.shape[1]:
-        tail_mat = mat[:, tail_idx]
-    handle = _build_highs_model(
-        req=sweep_req,
-        items=items,
-        mat=mat,
-        tail_mat=tail_mat,
-        occ_mat=occ_mat,
-        occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
-    )
-    exact_ratio_point: FrontierExplorerPoint | None = None
-    exact_ratio_slot: int | None = None
-    if pk_status in ("Optimal", "Feasible") and num_points >= 4:
-        pk_snap, pk_layers, pk_rp_stack = _compute_portfolio_snapshot(
-            items, mat, pk_w, req.total_capital, w_mat_buf=w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct)
-        )
-        pk_tvar_250 = float(pk_snap.tvar_250_m)
-        if pk_tvar_250 > 1e-3:
-            dists = np.abs(tvar_grid - pk_tvar_250)
-            dists[budget_idx] = float("inf")
-            pk_slot = int(np.argmin(dists))
-            if preserve_exact:
-                # Preserve the exact fractional LP/MILP portfolio (critical for TVaR-100 / TVaR-1000
-                # and tight TVaR caps where the optimal portfolio may differ from a TVaR-250-only sweep).
-                exact_ratio_slot = pk_slot
-                exact_target = pk_tvar_250 if user_250 is None else min(user_250, pk_tvar_250)
-                exact_ratio_point = FrontierExplorerPoint(
-                    point_index=pk_slot,
-                    target_tvar_250_m=round(exact_target, 2),
-                    status=pk_status,
-                    solver=pk_solver,
-                    metrics=pk_snap,
-                    layers=pk_layers,
-                    constraints=pk_diags,
-                    return_period_contributions=pk_rp_stack,
-                    **_shadow_hurdles(pk_diags),
-                )
-            elif pk_tvar_250 <= eff_hi and (user_250 is None or pk_tvar_250 <= user_250 + 1e-9):
-                tvar_grid[pk_slot] = pk_tvar_250
-                order = np.argsort(tvar_grid)
-                budget_idx = int(np.where(order == budget_idx)[0][0])
-                tvar_grid = tvar_grid[order]
-
-    frontier_pts: list[FrontierExplorerPoint] = [None] * len(tvar_grid)  # type: ignore[list-item]
-    point_weights: list[np.ndarray] = [None] * len(tvar_grid)  # type: ignore[list-item]
-    violated_slots: list[tuple[int, float, np.ndarray]] = []
-
-    work_slots: list[tuple[int, float]] = []
-    for idx, cap in enumerate(tvar_grid):
-        if exact_ratio_point is not None and idx == exact_ratio_slot:
-            frontier_pts[idx] = exact_ratio_point
-            point_weights[idx] = pk_w.copy()
-        else:
-            work_slots.append((idx, float(cap)))
-
-    def _solve_frontier_slot(
-        slot_handle: _HighsModelHandle,
-        idx: int,
-        cap: float,
-        buf: np.ndarray | None,
-    ) -> tuple[int, FrontierExplorerPoint, np.ndarray, tuple[int, float, np.ndarray] | None]:
-        b100, b250 = _tail_row_bounds(layer_req, budget_250=cap)
-        solver_name, status_str, opt_w, diags = _solve_handle(
-            slot_handle,
-            mat=mat,
-            max_tvar_100_m=b100,
-            max_tvar_250_m=b250,
-            w_mat_buf=buf,
-            restore_var_cuts=True,
-        )
-        snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-            items, mat, opt_w, req.total_capital, w_mat_buf=buf, collateral_yield_pct=float(req.collateral_yield_pct)
-        )
-        violated: tuple[int, float, np.ndarray] | None = None
-        if status_str in ("Optimal", "Feasible"):
-            breaches = _portfolio_constraint_breaches(
-                layer_req,
-                items,
-                mat,
-                opt_w,
-                tvar_100_limit=layer_req.max_tvar_100_m,
-                tvar_250_limit=layer_req.max_tvar_250_m,
-                occ_mat=occ_mat,
-            )
-            over_budget = float(snap.tvar_250_m) > cap + _TVAR_ABS_EPS
-            tail_miss = over_budget or any(
-                name == "max_tvar_100" or name == "max_tvar_250" or name.startswith("tvar:") for name in breaches
-            )
-            if tail_miss:
-                violated = (idx, cap, opt_w)
-            elif breaches:
-                status_str = "Infeasible"
-        pt = FrontierExplorerPoint(
-            point_index=idx,
-            target_tvar_250_m=round(cap, 2),
-            status=status_str,
-            solver=solver_name,
-            metrics=snap,
-            layers=layer_rows,
-            constraints=diags,
-            return_period_contributions=rp_stack,
-            **_shadow_hurdles(diags),
-        )
-        return idx, pt, opt_w.copy(), violated
-
-    n_threads = optimizer_thread_count()
-    n_workers = min(4, n_threads // 2, len(work_slots)) if n_threads >= 4 and len(work_slots) >= 4 else 1
-    if n_workers > 1:
-        # Parallel warm-started segments across CPU cores (HiGHS C++ releases the GIL).
-        occ_tail_shared = None if occ_mat is None else occ_mat[:, tail_idx]
-        chunks: list[list[tuple[int, float]]] = [[] for _ in range(n_workers)]
-        chunk_size = (len(work_slots) + n_workers - 1) // n_workers
-        for ci in range(n_workers):
-            chunks[ci] = work_slots[ci * chunk_size : (ci + 1) * chunk_size]
-        per_worker_threads = 1 if not _request_uses_integers(sweep_req) else max(1, n_threads // n_workers)
-
-        def _run_chunk(chunk_slots: list[tuple[int, float]]) -> list[tuple[int, FrontierExplorerPoint, np.ndarray, tuple[int, float, np.ndarray] | None]]:
-            if not chunk_slots:
-                return []
-            local_handle = _build_highs_model(
-                req=sweep_req,
-                items=items,
-                mat=mat,
-                tail_mat=tail_mat,
-                occ_mat=occ_mat,
-                occ_tail=occ_tail_shared,
-            )
-            local_handle.highs.setOptionValue("threads", per_worker_threads)
-            out_rows = []
-            try:
-                for s_idx, s_cap in chunk_slots:
-                    out_rows.append(_solve_frontier_slot(local_handle, s_idx, s_cap, None))
-            finally:
-                del local_handle
-            return out_rows
-
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            for chunk_res in pool.map(_run_chunk, chunks):
-                for s_idx, pt, pw, viol in chunk_res:
-                    frontier_pts[s_idx] = pt
-                    point_weights[s_idx] = pw
-                    if viol is not None:
-                        violated_slots.append(viol)
-        violated_slots.sort(key=lambda t: t[0])
-    else:
-        for s_idx, s_cap in work_slots:
-            _, pt, pw, viol = _solve_frontier_slot(handle, s_idx, s_cap, w_mat_buf)
-            frontier_pts[s_idx] = pt
-            point_weights[s_idx] = pw
-            if viol is not None:
-                violated_slots.append(viol)
-
-    # Exact active-set enrichment: add any heavy trials missed by the reduced tail until zero
-    # tail violations remain (up to 4 passes -> mathematically identical to full 100k CVaR).
-    for _ in range(4):
-        if not violated_slots:
-            break
-        missing_batches = [_missing_for_basis(mat, occ_mat, tail_idx, w, top_k=600) for _, _, w in violated_slots]
-        extra = np.unique(np.concatenate(missing_batches)) if missing_batches else np.arange(0, dtype=np.int64)
-        if len(extra) == 0:
-            break
-        tail_idx = np.unique(np.concatenate([tail_idx, extra]))
-        tail_mat = mat[:, tail_idx]
-        del handle
-        handle = _build_highs_model(
-        req=sweep_req,
-        items=items,
-        mat=mat,
-        tail_mat=tail_mat,
-        occ_mat=occ_mat,
-        occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
-    )
-        still_open: list[tuple[int, float, np.ndarray]] = []
-        for idx, cap, _ in violated_slots:
-            b100, b250 = _tail_row_bounds(layer_req, budget_250=float(cap))
-            solver_name, status_str, opt_w, diags = _solve_handle(
-                handle,
-                mat=mat,
-                max_tvar_100_m=b100,
-                max_tvar_250_m=b250,
-                w_mat_buf=w_mat_buf,
-                restore_var_cuts=True,
-            )
-            snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                items, mat, opt_w, req.total_capital, w_mat_buf=w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct)
-            )
-            breaches: list[str] = []
-            if status_str in ("Optimal", "Feasible"):
-                breaches = _portfolio_constraint_breaches(
-                    layer_req,
-                    items,
-                    mat,
-                    opt_w,
-                    tvar_100_limit=layer_req.max_tvar_100_m,
-                    tvar_250_limit=layer_req.max_tvar_250_m,
-                    occ_mat=occ_mat,
-                )
-                over_budget = float(snap.tvar_250_m) > float(cap) + _TVAR_ABS_EPS
-                if breaches or over_budget:
-                    still_open.append((idx, float(cap), opt_w))
-            frontier_pts[idx] = FrontierExplorerPoint(
-                point_index=idx,
-                target_tvar_250_m=round(cap, 2),
-                status=status_str,
-                solver=solver_name,
-                metrics=snap,
-                layers=layer_rows,
-                constraints=diags,
-                return_period_contributions=rp_stack,
-                **_shadow_hurdles(diags),
-            )
-            point_weights[idx] = opt_w.copy()
-        violated_slots = still_open
-    for idx, _, _ in violated_slots:
-        pt = frontier_pts[idx]
-        if pt.status not in ("Optimal", "Feasible"):
-            continue
-        breaches = _portfolio_constraint_breaches(
-            layer_req,
-            items,
-            mat,
-            point_weights[idx],
-            tvar_100_limit=layer_req.max_tvar_100_m,
-            tvar_250_limit=layer_req.max_tvar_250_m,
-            occ_mat=occ_mat,
-        )
-        if breaches:
-            frontier_pts[idx] = pt.model_copy(update={"status": "Infeasible"})
+    frontier_pts = traced.points
+    point_weights = traced.weights
+    tail_idx = traced.tail_idx
+    tail_mat = traced.tail_mat
+    sweep_axis = traced.sweep_axis
+    budget_idx = traced.budget_idx
+    handle = None
 
     if req.suggest_retro_from_market and frontier_pts:
         retro_market_idxs = [i for i, it in enumerate(items) if it.get("retro_market")]
@@ -5856,8 +5781,9 @@ def explore_efficient_frontier(
         max_rl = layer_req.max_retro_layers
         # The sweep priced the menu once. Reprice each point from that book, not from the previous point.
         sweep_retro = _retro_market_snapshot(items, mat, occ_mat)
-        resolve_req = sweep_req.model_copy(
+        resolve_req = layer_req.model_copy(
             update={
+                "objective": "MAX_EXPECTED_PROFIT",
                 "min_retro_layers": layer_req.min_retro_layers,
                 "max_retro_layers": layer_req.max_retro_layers,
             }
@@ -5905,19 +5831,23 @@ def explore_efficient_frontier(
                         items=loc_items,
                         mat=loc_mat,
                         tail_mat=loc_tail_mat,
+                        include_tvar_100=sweep_axis.key == "tvar_100" or _active_tvar_cap(layer_req.max_tvar_100_m) is not None,
+                        include_tvar_1000=sweep_axis.key == "tvar_1000",
                         occ_mat=loc_occ,
                         occ_tail=None if loc_occ is None else loc_occ[:, loc_tail_idx],
                     )
                     if per_worker_threads is not None:
+                        if per_worker_threads <= 1:
+                            loc_handle.highs.setOptionValue("parallel", "off")
+                            loc_handle.highs.setOptionValue("simplex_strategy", 1)
                         loc_handle.highs.setOptionValue("threads", per_worker_threads)
-                    cap = float(pt.target_tvar_250_m)
-                    b100, b250 = _tail_row_bounds(layer_req, budget_250=cap)
                     try:
-                        solver_name, status_str, opt_w, diags = _solve_handle(
+                        solver_name, status_str, opt_w, diags = resolve_slice(
                             loc_handle,
+                            axis=sweep_axis.key,
+                            budget=float(pt.target_budget),
+                            layer_req=layer_req,
                             mat=loc_mat,
-                            max_tvar_100_m=b100,
-                            max_tvar_250_m=b250,
                             w_mat_buf=None if use_local_copy else w_mat_buf,
                         )
                     finally:
@@ -5953,7 +5883,9 @@ def explore_efficient_frontier(
                     )
                     last_good_pt = FrontierExplorerPoint(
                         point_index=idx,
-                        target_tvar_250_m=round(cap, 2),
+                        target_tvar_250_m=pt.target_tvar_250_m,
+                        target_budget=pt.target_budget,
+                        point_role=pt.point_role,
                         status=status_str,
                         solver=solver_name,
                         metrics=snap,
@@ -5975,12 +5907,26 @@ def explore_efficient_frontier(
             stack = RetroHedgePackage(**summarize_point_retro_stack(loc_items, loc_mat, pt_w, yelt, req))
             return idx, pt.model_copy(update={"retro_stack": stack}), pt_w
 
-        retro_workers = min(4, n_threads // 2, len(frontier_pts)) if n_threads >= 4 and len(frontier_pts) >= 4 else 1
+        n_threads = optimizer_thread_count()
+        retro_workers = 1 if sweep_axis.key in ("std_dev", "tvar_100", "tvar_1000") else (
+            min(4, n_threads // 2, len(frontier_pts)) if n_threads >= 4 and len(frontier_pts) >= 4 else 1
+        )
         if retro_workers > 1:
             per_retro_threads = 1 if not _request_uses_integers(resolve_req) else max(1, n_threads // retro_workers)
+            _tmp_h = highspy.Highs()
+            _ensure_highs_scheduler_threads(_tmp_h, per_retro_threads)
+            del _tmp_h
+
+            def _converge_in_worker(idx: int, pt: FrontierExplorerPoint, init_w: np.ndarray):
+                _HIGHS_PARALLEL_WORKER.active = True
+                try:
+                    return _converge_point_retro(idx, pt, init_w, True, per_retro_threads)
+                finally:
+                    _HIGHS_PARALLEL_WORKER.active = False
+
             with ThreadPoolExecutor(max_workers=retro_workers) as pool:
                 futs = [
-                    pool.submit(_converge_point_retro, idx, pt, point_weights[idx], True, per_retro_threads)
+                    pool.submit(_converge_in_worker, idx, pt, point_weights[idx])
                     for idx, pt in enumerate(frontier_pts)
                 ]
                 for fut in futs:
@@ -6022,20 +5968,25 @@ def explore_efficient_frontier(
     del w_mat_buf, mat, tail_mat, handle
     _trim_memory()
 
-    # Keep frontier points ordered by actual TVaR-250 ascending when an exact ratio point was inserted
-    if exact_ratio_point is not None:
-        tagged = [(p, idx == exact_ratio_slot, idx == budget_idx) for idx, p in enumerate(frontier_pts)]
-        tagged.sort(key=lambda t: (t[0].metrics.tvar_250_m, t[0].metrics.expected_profit_m))
-        frontier_pts = []
-        exact_ratio_final_idx: int | None = None
-        for new_idx, (pt, is_exact, is_budget) in enumerate(tagged):
-            frontier_pts.append(pt.model_copy(update={"point_index": new_idx}))
-            if is_exact:
-                exact_ratio_final_idx = new_idx
-            if is_budget:
-                budget_idx = new_idx
-    else:
-        exact_ratio_final_idx = None
+    # Feasible slices run from low swept risk to high, so the stepper walks the curve in order.
+    axis_key = sweep_axis.key
+
+    def _frontier_order(point: FrontierExplorerPoint) -> tuple:
+        legal_point = point.status in ("Optimal", "Feasible")
+        metric = realized_metric(axis_key, point.metrics) if legal_point else float(point.target_budget)
+        return (0 if legal_point else 1, metric, float(point.target_budget), float(point.metrics.expected_profit_m))
+
+    order = sorted(range(len(frontier_pts)), key=lambda i: _frontier_order(frontier_pts[i]))
+    frontier_pts = [frontier_pts[i].model_copy(update={"point_index": new_i}) for new_i, i in enumerate(order)]
+    point_weights = [point_weights[i] for i in order]
+    exact_ratio_final_idx = next(
+        (p.point_index for p in frontier_pts if p.point_role == "tangency" and p.status in ("Optimal", "Feasible")),
+        None,
+    )
+    anchor_max_idx = next(
+        (p.point_index for p in frontier_pts if p.point_role == "anchor_max" and p.status in ("Optimal", "Feasible")),
+        None,
+    )
 
     peak_100_idx = _pick_peak_index(frontier_pts, "return_to_tvar_100")
     peak_250_idx = _pick_peak_index(frontier_pts, "return_to_tvar_250")
@@ -6070,8 +6021,8 @@ def explore_efficient_frontier(
         ).point_index
     elif req.objective == "MAX_RETURN_ON_STD_DEV":
         rec_idx = _pick_peak_index(legal, "return_to_std_dev") if legal else 0
-    elif frontier_pts[budget_idx].status in ("Optimal", "Feasible"):
-        rec_idx = budget_idx
+    elif anchor_max_idx is not None:
+        rec_idx = anchor_max_idx
     elif legal:
         rec_idx = max(legal, key=lambda p: p.metrics.expected_profit_m).point_index
     else:
@@ -6143,6 +6094,7 @@ def explore_efficient_frontier(
         peak_return_to_tvar_250_index=peak_250_idx,
         peak_return_to_tvar_1000_index=peak_1000_idx,
         peak_return_to_std_dev_index=peak_sd_idx,
+        sweep_axis=sweep_axis,
         frontier=frontier_pts,
         in_force_hedges=in_force_hedges_out,
         deal_stability=deal_stability,
