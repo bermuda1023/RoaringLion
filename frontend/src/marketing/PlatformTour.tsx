@@ -135,13 +135,11 @@ export function PlatformTour({ reduced }: { reduced: boolean }) {
 
 function Bench({
   section,
-  crumb,
   title,
   decision,
   children,
 }: {
   section: string;
-  crumb: string;
   title: string;
   decision: string;
   children: ReactNode;
@@ -156,7 +154,6 @@ function Bench({
         <p className={section === 'Optimizer' ? 'is-here' : undefined}>Optimizer</p>
       </aside>
       <div className="bench-main">
-        <p className="bench-crumb">{crumb}</p>
         <h2>{title}</h2>
         <p className="decision" role="status">{decision}</p>
         {children}
@@ -213,7 +210,6 @@ function StructuringStage({
   return (
     <Bench
       section="Structuring"
-      crumb="Underwriting / Structuring Studio"
       title="Structuring Studio"
       decision={`Quote Northwater Wind occurrence XL on the ${named} catalogue. Expected loss ${money(quote.expectedLoss)}, rate on line ${formatPercent(quote.rateOnLine)}.`}
     >
@@ -374,7 +370,6 @@ function PortfolioStage({
   return (
     <Bench
       section="Portfolio"
-      crumb="Portfolio / Portfolio Returns"
       title="Portfolio Returns"
       decision={portfolioDecision()}
     >
@@ -429,7 +424,6 @@ function OptimizerStage({
   return (
     <Bench
       section="Optimizer"
-      crumb="Optimizer / Frontier"
       title="Optimizer"
       decision={decision}
     >
