@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EpDeltaPoint, PortfolioEpPoint } from '../types/contracts';
 import type { DealAnalyticsResponse, EpPack, HorizonMarginal, MarginalCase, RetroCoverRow, ViewAnalytics } from '../types/dealAnalytics';
+import { api } from '../api/client';
 import { DealAnalytics } from './DealAnalytics';
 
 vi.mock('echarts', () => ({
@@ -276,5 +277,47 @@ describe('Upcoming retro purchase', () => {
 
     expect((await screen.findByTestId('deal-retro-covers')).textContent).toContain('No open retro layer on this book.');
     expect(screen.queryByRole('link', { name: /new window/ })).toBeNull();
+  });
+
+  it('shows in-place retro eligibility and saves a toggle', async () => {
+    const updateContract = vi.mocked(api.updateContract);
+    updateContract.mockResolvedValue({} as never);
+    getDealAnalytics.mockResolvedValue({
+      ...analytics(),
+      retroEligible: true,
+      retroEligibilityApplies: true,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <DealAnalytics programmeId="prog-1" selectedNodeId={null} />
+      </QueryClientProvider>,
+    );
+
+    const box = (await screen.findByTestId('retro-eligible-toggle')) as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    expect(screen.getByTestId('retro-eligible-note').textContent).toContain(
+      'With Deal net re-prices in-place UNL retro that includes this programme.',
+    );
+
+    fireEvent.click(box);
+    await waitFor(() => expect(updateContract).toHaveBeenCalledWith('prog-1', { retroEligible: false }));
+  });
+
+  it('hides in-place retro eligibility for an outwards hedge', async () => {
+    getDealAnalytics.mockResolvedValue({
+      ...analytics(),
+      retroEligible: false,
+      retroEligibilityApplies: false,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <DealAnalytics programmeId="prog-1" selectedNodeId={null} />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId('deal-analytics');
+    expect(screen.queryByTestId('retro-eligible-toggle')).toBeNull();
   });
 });

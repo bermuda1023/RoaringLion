@@ -278,6 +278,8 @@ class ProgrammeDeal(CamelModel):
     direction: ContractDirection = ContractDirection.ASSUMED
     is_hedge: bool = False
     is_inwards_retro: bool = False
+    # Effective in-place UNL retro flag. Null uses the standard UNL / inwards retro / ILW rule.
+    retro_eligible: bool | None = None
     structure: StructureType = StructureType.OCC_XL
     instrument: InstrumentType = InstrumentType.UNL
     inception_date: str | None = None

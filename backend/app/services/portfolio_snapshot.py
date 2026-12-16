@@ -98,8 +98,8 @@ def deal_kind(structure: Any, instrument: Any, is_inwards_retro: bool) -> str:
     return "UNL"
 
 
-def default_included(deal: Any) -> bool:
-    """Standard assumed UNL is on. Inwards retro and inwards ILW are off until opted in."""
+def default_retro_eligible(deal: Any) -> bool:
+    """Standard inwards UNL is eligible. Inwards retro, ILW, and outwards hedges are not."""
     if is_hedge_direction(getattr(deal, "direction", None)):
         return False
     kind = deal_kind(
@@ -108,6 +108,24 @@ def default_included(deal: Any) -> bool:
         bool(getattr(deal, "is_inwards_retro", False)),
     )
     return kind == "UNL"
+
+
+def resolved_retro_eligible(deal: Any) -> bool:
+    """Stored override when one is set, otherwise the classification default.
+
+    Outwards hedges never enter an inwards rollup, whatever is stored on the row.
+    """
+    if is_hedge_direction(getattr(deal, "direction", None)):
+        return False
+    raw = getattr(deal, "retro_eligible", None)
+    if raw is None:
+        return default_retro_eligible(deal)
+    return bool(raw)
+
+
+def default_included(deal: Any) -> bool:
+    """Whether a programme is in UNL retro scope before a hedge's own include or exclude lists."""
+    return resolved_retro_eligible(deal)
 
 
 @dataclass(frozen=True)
@@ -229,8 +247,8 @@ def select_unl_snapshot_contracts(
     """Default-on assumed UNL programmes in force as of `as_of_date`.
 
     - Excludes hedges (no circular self-hedging).
-    - Excludes ILW/index deals and inwards retro (`is_inwards_retro`). Those stay off unless a
-      PORTFOLIO_ROLLUP node opts them in.
+    - Excludes programmes that are not retro-eligible (inwards retro, ILW, or an explicit
+      `retro_eligible` false). Those stay off unless a PORTFOLIO_ROLLUP node opts them in.
     - When `as_of_date` is provided (ISO YYYY-MM-DD), selects programmes whose inception/expiry
       window covers that date (BOUND, BOUND_FOR_OPS, and historical EXPIRED deals in force then).
     - If `as_of_date` is omitted/empty, returns currently BOUND assumed UNL programmes.
@@ -248,6 +266,92 @@ def select_unl_snapshot_contracts(
 
 def _layer_nodes(deal: Any) -> list[Any]:
     return [n for n in deal.graph.nodes if n.node_type in LAYER_NODE_TYPES]
+
+
+def programme_in_rollup_scope(deal: Any, scope: PortfolioScope) -> bool:
+    """True when at least one of this programme's layers would enter the hedge snapshot.
+
+    Programme and layer include lists win over `retro_eligible`. Exclude lists win over the default.
+    """
+    if is_hedge_direction(getattr(deal, "direction", None)):
+        return False
+    if getattr(deal, "programme_id", None) == scope.exclude_programme_id:
+        return False
+    default_on = default_included(deal)
+    nodes = _layer_nodes(deal)
+    programme_id = deal.programme_id
+    if not nodes:
+        if programme_id in scope.include_programme_ids:
+            return True
+        if programme_id in scope.exclude_programme_ids:
+            return False
+        return default_on
+    return any(
+        layer_is_included(programme_id, node.node_id, scope, default_on=default_on)
+        for node in nodes
+    )
+
+
+def scope_excluding_programme(scope: PortfolioScope, programme_id: str) -> PortfolioScope:
+    """Copy of `scope` that drops one programme, including any layer-level opt-in for it."""
+    prefix = f"{programme_id}|"
+    excluded = tuple(sorted(set(scope.exclude_programme_ids) | {programme_id}))
+    return PortfolioScope(
+        as_of_date=scope.as_of_date,
+        book_source=scope.book_source,
+        planned_portfolio_id=scope.planned_portfolio_id,
+        include_programme_ids=tuple(pid for pid in scope.include_programme_ids if pid != programme_id),
+        exclude_programme_ids=excluded,
+        include_layer_ids=tuple(key for key in scope.include_layer_ids if not str(key).startswith(prefix)),
+        exclude_layer_ids=scope.exclude_layer_ids,
+        exclude_programme_id=scope.exclude_programme_id,
+    )
+
+
+def programme_scope_contributions(
+    deal: Any,
+    scope: PortfolioScope,
+    yelt: YeltTable,
+    views: list[ViewOfRisk],
+    industry_yelt: YeltTable | None = None,
+) -> dict[str, np.ndarray]:
+    """Event losses this programme would add to one hedge snapshot, for each requested view.
+
+    One DAG pass covers every view. The caller adds the vector to a snapshot that has this
+    programme removed, so a bound deal is not counted twice.
+    """
+    zeros = {view.value: np.zeros_like(yelt.losses, dtype=np.float64) for view in views}
+    if not programme_in_rollup_scope(deal, scope):
+        return zeros
+    if (getattr(deal, "currency", None) or yelt.currency) != yelt.currency:
+        return zeros
+    included = apply_scope([deal], scope)
+    if not included:
+        return zeros
+    prog = included[0]
+    from app.engine.slice_runner import evaluate_programme_dag
+
+    use_industry = industry_yelt if is_ilw_programme(prog.structure, prog.instrument) else None
+    _, vecs = evaluate_programme_dag(
+        prog,
+        yelt,
+        LineageRegistry(persist=False),
+        views=list(views),
+        industry_yelt=use_industry,
+        compute_metrics=False,
+        need_events=True,
+    )
+    catalog = {prog.programme_id: prog}
+    out: dict[str, np.ndarray] = {}
+    try:
+        for view in views:
+            ev_map = vecs["events"][view.value]
+            contrib = _rolled_up_programme_events(prog, ev_map, catalog)
+            out[view.value] = contrib if contrib is not None else zeros[view.value]
+            ev_map.clear()
+    finally:
+        del vecs
+    return out
 
 
 def layer_is_included(programme_id: str, node_id: str, scope: PortfolioScope, *, default_on: bool) -> bool:

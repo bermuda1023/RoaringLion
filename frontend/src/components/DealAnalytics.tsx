@@ -292,6 +292,17 @@ export function DealAnalytics({
     setLineDraft(data.estimatedSignedLine == null ? '' : String(Math.round(data.estimatedSignedLine * 1000) / 10));
   }, [data?.programmeId, data?.estimatedSignedLine]);
 
+  const saveRetro = useMutation({
+    mutationFn: (eligible: boolean) => api.updateContract(programmeId, { retroEligible: eligible }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
+      await qc.invalidateQueries({ queryKey: ['contracts'] });
+      await qc.invalidateQueries({ queryKey: ['programmes'] });
+      await qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
+      await qc.invalidateQueries({ queryKey: ['portfolio'] });
+    },
+  });
+
   const saveLine = useMutation({
     mutationFn: async () => {
       const trimmed = lineDraft.trim();
@@ -363,11 +374,40 @@ export function DealAnalytics({
         >
           {saveLine.isPending ? 'Saving…' : 'Save line'}
         </button>
+        {data?.retroEligibilityApplies && (
+          <label
+            className="deal-line-field"
+            title="Turn this on to re-price in-place UNL retro with this deal on the With Deal net view. Turn it off to leave those recoveries unchanged."
+          >
+            <input
+              type="checkbox"
+              aria-label="Eligible for in-place retro"
+              data-testid="retro-eligible-toggle"
+              checked={Boolean(data.retroEligible)}
+              disabled={saveRetro.isPending}
+              onChange={(e) => saveRetro.mutate(e.target.checked)}
+            />
+            Eligible for in-place retro
+          </label>
+        )}
         <span className="deal-hint" title={lineHint}>{lineHint}</span>
       </div>
+      {data?.retroEligibilityApplies && (
+        <p className="deal-note" data-testid="retro-eligible-note">
+          {data.retroEligible
+            ? 'With Deal net re-prices in-place UNL retro that includes this programme.'
+            : 'With Deal net leaves in-place UNL retro unchanged. Inwards retro and ILWs start out.'}
+          {saveRetro.isPending ? ' Saving…' : ''}
+        </p>
+      )}
       {saveLine.isError && (
         <div className="error-banner" style={{ marginBottom: 10 }}>
           {saveLine.error instanceof Error ? saveLine.error.message : 'Could not save the estimated signed line.'}
+        </div>
+      )}
+      {saveRetro.isError && (
+        <div className="error-banner" style={{ marginBottom: 10 }}>
+          {saveRetro.error instanceof Error ? saveRetro.error.message : 'Could not save in-place retro eligibility.'}
         </div>
       )}
 

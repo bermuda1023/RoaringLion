@@ -788,6 +788,12 @@ def _graph_from_stored_json(raw: str | None, programme_id: str, programme_name: 
     raise ValueError(f"Programme {programme_id} has a graph that cannot be read.")
 
 
+def _resolved_retro_eligible(deal: Any) -> bool:
+    from app.services.portfolio_snapshot import resolved_retro_eligible
+
+    return resolved_retro_eligible(deal)
+
+
 def _record_to_full(r: ContractRecord) -> ContractFull:
     direction = ContractDirection(r.direction)
     return ContractFull(
@@ -808,6 +814,7 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         direction=direction,
         is_hedge=is_hedge_direction(direction),
         is_inwards_retro=bool(getattr(r, "is_inwards_retro", False)) and not is_hedge_direction(direction),
+        retro_eligible=_resolved_retro_eligible(r),
         structure=StructureType(r.structure),
         instrument=InstrumentType(r.instrument),
         placement=PlacementType(r.placement),
@@ -856,6 +863,7 @@ def contract_to_programme_deal(c: ContractFull) -> ProgrammeDeal:
         direction=c.direction,
         is_hedge=is_hedge_direction(c.direction),
         is_inwards_retro=bool(c.is_inwards_retro) and not is_hedge_direction(c.direction),
+        retro_eligible=c.retro_eligible,
         structure=c.structure,
         instrument=c.instrument,
         inception_date=c.inception_date,
@@ -2335,6 +2343,7 @@ class ContractStore:
                 status=normalized_payload.status.value,
                 direction=direction.value,
                 is_inwards_retro=bool(normalized_payload.is_inwards_retro) and not is_hedge_direction(direction),
+                retro_eligible=normalized_payload.retro_eligible,
                 structure=structure.value,
                 instrument=instrument.value,
                 placement=normalized_payload.placement.value,
@@ -3241,6 +3250,7 @@ class ContractStore:
                 status=ProgrammeStatus.QUOTED.value,
                 direction=src.direction,
                 is_inwards_retro=bool(getattr(src, "is_inwards_retro", False)) and not is_hedge_direction(src.direction),
+                retro_eligible=getattr(src, "retro_eligible", None),
                 structure=src.structure,
                 instrument=src.instrument,
                 placement=src.placement,

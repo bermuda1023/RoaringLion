@@ -147,6 +147,9 @@ class DealAnalyticsResponse(CamelModel):
     estimated_signed_line: float | None = None
     line_basis: str
     line_basis_label: str
+    retro_eligible: bool = True
+    # Outwards hedges are not covered by in-place UNL retro, so the toggle does not apply.
+    retro_eligibility_applies: bool = True
     solver_basis: str = "AEP"
     solver_note: str
     limitations: list[str]

@@ -301,6 +301,8 @@ class ContractCreate(CamelModel):
     direction: ContractDirection = ContractDirection.ASSUMED
     is_hedge: bool | None = None
     is_inwards_retro: bool = False
+    # Null stores no override: standard inwards UNL is eligible, inwards retro and ILWs are not.
+    retro_eligible: bool | None = None
     structure: StructureType = StructureType.OCC_XL
     instrument: InstrumentType = InstrumentType.UNL
     placement: PlacementType = PlacementType.OPEN_MARKET
@@ -354,6 +356,7 @@ class ContractUpdate(CamelModel):
     direction: ContractDirection | None = None
     is_hedge: bool | None = None
     is_inwards_retro: bool | None = None
+    retro_eligible: bool | None = None
     structure: StructureType | None = None
     instrument: InstrumentType | None = None
     inception_date: str | None = None
@@ -416,6 +419,8 @@ class ContractFull(CamelModel):
     direction: ContractDirection = ContractDirection.ASSUMED
     is_hedge: bool = False
     is_inwards_retro: bool = False
+    # Resolved eligibility. Null only on objects that have not been read from a stored programme.
+    retro_eligible: bool | None = None
     structure: StructureType = StructureType.OCC_XL
     instrument: InstrumentType = InstrumentType.UNL
     placement: PlacementType = PlacementType.OPEN_MARKET

@@ -101,6 +101,8 @@ export interface ProgrammeDeal {
   isHedge?: boolean;
   /** Long assumed retro. Standard reinsurance leaves this unset or false. */
   isInwardsRetro?: boolean;
+  /** In-place UNL retro. Unset on a draft means the standard UNL / inwards retro / ILW rule. */
+  retroEligible?: boolean | null;
   structure?: string;
   instrument?: string;
   inceptionDate?: string | null;

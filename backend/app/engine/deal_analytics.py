@@ -48,8 +48,16 @@ from app.models.deal_analytics import (
 )
 from app.models.domain import EpDeltaPoint, PortfolioEpPoint, ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk, is_hedge_direction
-from app.services.lineage import LineageRegistry
-from app.services.portfolio_snapshot import is_ilw_programme
+from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.portfolio_snapshot import (
+    is_ilw_programme,
+    is_unl_retro_hedge,
+    programme_in_rollup_scope,
+    programme_scope_contributions,
+    resolved_retro_eligible,
+    scope_excluding_programme,
+    scope_from_params,
+)
 
 SOLVER_BASIS = "AEP"
 SOLVER_BASIS_NOTE = (
@@ -491,8 +499,46 @@ def build_portfolio_roc(
     )
 
 
-def _marginal(book: _Bucket, deal: _Bucket, yelt: YeltTable) -> MarginalCase:
+def _negate_bucket(bucket: _Bucket) -> _Bucket:
+    return _Bucket(
+        events=np.negative(bucket.events),
+        assumed_premium=-bucket.assumed_premium,
+        assumed_el=-bucket.assumed_el,
+        assumed_rip=-bucket.assumed_rip,
+        hedge_premium=-bucket.hedge_premium,
+        hedge_recovery=-bucket.hedge_recovery,
+        hedge_rip=-bucket.hedge_rip,
+        extra_chunks=[(np.negative(values), trials, rps) for values, trials, rps in bucket.extra_chunks],
+        deployed_collateral=0.0,
+        collateral_tracked=False,
+    )
+
+
+def _recovery_delta(new: _Bucket, old: _Bucket) -> _Bucket:
+    """Extra in-place retro recovery and reinstatement premium. Deposit premium does not change."""
+    delta = _combine(new, _negate_bucket(old))
+    delta.assumed_premium = 0.0
+    delta.assumed_el = 0.0
+    delta.assumed_rip = 0.0
+    delta.hedge_premium = 0.0
+    delta.deployed_collateral = 0.0
+    delta.collateral_tracked = False
+    return delta
+
+
+def _merge_buckets(parts: list[_Bucket]) -> _Bucket | None:
+    if not parts:
+        return None
+    acc = parts[0]
+    for extra in parts[1:]:
+        acc = _combine(acc, extra)
+    return acc
+
+
+def _marginal(book: _Bucket, deal: _Bucket, yelt: YeltTable, uplift: _Bucket | None = None) -> MarginalCase:
     combined = _combine(book, deal)
+    if uplift is not None:
+        combined = _combine(combined, uplift)
     with_pack = _pack_from_bucket(combined, yelt)
     without_pack = _pack_from_bucket(book, yelt)
     delta = with_pack.expected_profit - without_pack.expected_profit
@@ -787,6 +833,50 @@ def _zero_share_note(name: str) -> str:
     )
 
 
+def _snapshot_subject(subject: ProgrammeDeal) -> ProgrammeDeal:
+    """The share in-place retro would cover. Bound layers already carry the signed line."""
+    basis, _ = participation_basis(_status(subject), subject.estimated_signed_line)
+    if basis == "SIGNED":
+        return subject
+    return _retarget(subject, lambda node, p=subject: _layer_line_share(node, p))
+
+
+def _rollup_scopes(prog: ProgrammeDeal):
+    scopes = []
+    for node in prog.graph.nodes:
+        if node.node_type != NodeType.PORTFOLIO_ROLLUP:
+            continue
+        scopes.append(
+            scope_from_params(
+                node.params,
+                as_of_fallback=prog.portfolio_snapshot_date,
+                exclude_programme_id=prog.programme_id,
+            )
+        )
+    return scopes
+
+
+def _hedge_covers_subject(prog: ProgrammeDeal, subject: ProgrammeDeal) -> bool:
+    if prog.programme_id == subject.programme_id:
+        return False
+    if not is_unl_retro_hedge(prog.direction, prog.structure, prog.instrument):
+        return False
+    return any(programme_in_rollup_scope(subject, scope) for scope in _rollup_scopes(prog))
+
+
+def _vectors_move(parts: dict[str, np.ndarray]) -> bool:
+    return any(bool(np.any(np.abs(values) > 1e-8)) for values in parts.values())
+
+
+def _hedge_loss_moves(prog: ProgrammeDeal, subject: ProgrammeDeal, contributions) -> bool:
+    for scope in _rollup_scopes(prog):
+        if not programme_in_rollup_scope(subject, scope):
+            continue
+        if _vectors_move(contributions(scope)):
+            return True
+    return False
+
+
 def build_deal_analytics(
     *,
     subject: ProgrammeDeal,
@@ -797,7 +887,12 @@ def build_deal_analytics(
     portfolio_unl_resolver: Callable | None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> DealAnalyticsResponse:
-    """Programme EP, with/without portfolio impact, and the upcoming retro purchase."""
+    """Programme EP, with/without portfolio impact, and the upcoming retro purchase.
+
+    In-place UNL retro is priced on the book without this deal. When the deal is eligible for a
+    hedge, With Deal net re-prices that hedge on the book plus the deal. An ineligible deal keeps
+    the in-place recoveries and only adds its own loss.
+    """
     n_events = len(yelt.losses)
     n_trials = yelt.num_trials
     subject_yelt = _resolve_prog_yelt(subject, yelt, yelt_by_sim_id, industry_yelt)
@@ -1018,6 +1113,72 @@ def build_deal_analytics(
 
     del subject_vecs
 
+    prepared_subject = _snapshot_subject(subject)
+    eligible_ids: set[str] = set()
+    if portfolio_unl_resolver is not None and not is_hedge_direction(subject.direction):
+        for prog in book:
+            if prog.programme_id == subject.programme_id:
+                continue
+            if (prog.currency or "USD") != (subject.currency or "USD"):
+                continue
+            if _status(prog) in _DEAD:
+                continue
+            if _hedge_covers_subject(prog, prepared_subject):
+                eligible_ids.add(prog.programme_id)
+    book_resolver = portfolio_unl_resolver
+    with_resolver = None
+    _contributions = None
+    contrib_cache: dict[str, dict[str, np.ndarray]] = {}
+    repriced_any = False
+    if eligible_ids and portfolio_unl_resolver is not None:
+        base_resolver = portfolio_unl_resolver
+        mismatch_noted = False
+
+        def _contributions(scope):
+            token = scope.cache_token()
+            cached = contrib_cache.get(token)
+            if cached is None:
+                cached = programme_scope_contributions(
+                    prepared_subject,
+                    scope,
+                    yelt,
+                    list(_VIEWS),
+                    industry_yelt,
+                )
+                contrib_cache[token] = cached
+            return cached
+
+        def _without_subject(scope, view):
+            if programme_in_rollup_scope(prepared_subject, scope):
+                scope = scope_excluding_programme(scope, prepared_subject.programme_id)
+            return base_resolver(scope, view)
+
+        def _with_subject(scope, view):
+            nonlocal mismatch_noted
+            if not programme_in_rollup_scope(prepared_subject, scope):
+                return base_resolver(scope, view)
+            stripped = scope_excluding_programme(scope, prepared_subject.programme_id)
+            base_vec, base_hash = base_resolver(stripped, view)
+            contrib = _contributions(scope).get(view.value)
+            if contrib is None or contrib.shape != base_vec.shape:
+                if not mismatch_noted:
+                    limitations.append(
+                        "In-place UNL retro was left unchanged because this deal's loss stream does not line up with the portfolio snapshot."
+                    )
+                    mismatch_noted = True
+                return base_vec, base_hash
+            if not _vectors_move({view.value: contrib}):
+                return base_vec, base_hash
+            combined = np.add(base_vec, contrib)
+            return combined, canonical_hash({
+                "base": base_hash,
+                "plus": prepared_subject.programme_id,
+                "view": view.value,
+            })
+
+        book_resolver = _without_subject
+        with_resolver = _with_subject
+
     books: dict[str, dict[str, _Bucket]] = {
         key: {
             "current_gross": _empty_bucket(n_events),
@@ -1028,6 +1189,10 @@ def build_deal_analytics(
         for key in (view.value for view in _VIEWS)
     }
     retro: dict[str, list[_RetroCover]] = {view.value: [] for view in _VIEWS}
+    uplifts: dict[str, dict[str, list[_Bucket]]] = {
+        "current": {view.value: [] for view in _VIEWS},
+        "planned": {view.value: [] for view in _VIEWS},
+    }
 
     for prog in book:
         if prog.programme_id == subject.programme_id:
@@ -1045,12 +1210,16 @@ def build_deal_analytics(
         if not bound:
             prog = _retarget(prog, lambda node, p=prog: _layer_line_share(node, p))
         prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
-        _, vecs = _eval_both(prog, prog_yelt, industry_yelt, portfolio_unl_resolver, need_events=False)
+        _, vecs = _eval_both(prog, prog_yelt, industry_yelt, book_resolver, need_events=False)
         open_retro = (
             hedge
             and not bound
             and prog.programme_id != subject.programme_id
             and not is_ilw_programme(prog.structure, prog.instrument)
+        )
+        reprice = with_resolver is not None and prog.programme_id in eligible_ids
+        sides: dict[str, _Bucket] | None = (
+            {view.value: _empty_bucket(n_events) for view in _VIEWS} if reprice else None
         )
         for view in _VIEWS:
             key = view.value
@@ -1070,13 +1239,47 @@ def build_deal_analytics(
             ]
             for entry in entries:
                 _accumulate_entry(bucket, entry, ev_map, prog_yelt, yelt)
+                if sides is not None:
+                    _accumulate_entry(sides[key], entry, ev_map, prog_yelt, yelt)
                 if open_retro:
                     cover = _retro_cover(entry, prog, all_programmes)
                     if cover is not None:
                         retro[key].append(cover)
             ev_map.clear()
             del entries
-        del vecs
+        if sides is not None and _contributions is not None and _hedge_loss_moves(prog, prepared_subject, _contributions):
+            del vecs
+            _, vecs_with = _eval_both(prog, prog_yelt, industry_yelt, with_resolver, need_events=False)
+            slot = "current" if bound else "planned"
+            for view in _VIEWS:
+                key = view.value
+                fresh = _empty_bucket(n_events)
+                entries_with = _rollup_for(
+                    prog,
+                    vecs_with["annual"][key],
+                    vecs_with["rip"][key],
+                    all_programmes,
+                    claims,
+                    exclude_source=subject.programme_id,
+                )
+                ev_with = vecs_with["events"][key]
+                for entry in entries_with:
+                    _accumulate_entry(fresh, entry, ev_with, prog_yelt, yelt)
+                ev_with.clear()
+                del entries_with
+                uplifts[slot][key].append(_recovery_delta(fresh, sides[key]))
+                del fresh.events
+                fresh.extra_chunks.clear()
+                del sides[key].events
+                sides[key].extra_chunks.clear()
+            del vecs_with
+            repriced_any = True
+        else:
+            del vecs
+            if sides is not None:
+                for side in sides.values():
+                    del side.events
+                    side.extra_chunks.clear()
 
     views_out: dict[str, ViewAnalytics] = {}
     for view in _VIEWS:
@@ -1087,8 +1290,10 @@ def build_deal_analytics(
         planned_gross = _combine(current_gross, slots["planned_gross"])
         planned_net = _combine(planned_gross, _combine(slots["current_hedge"], slots["planned_hedge"]))
         covers = retro[key]
+        current_uplift = _merge_buckets(uplifts["current"][key])
+        planned_uplift = _merge_buckets([*uplifts["current"][key], *uplifts["planned"][key]])
 
-        def _against(gross_book: _Bucket, net_book: _Bucket) -> HorizonMarginal:
+        def _against(gross_book: _Bucket, net_book: _Bucket, net_uplift: _Bucket | None) -> HorizonMarginal:
             base_events = gross_book.events
             means = [_recovery_mean(base_events, cover, yelt) for cover in covers]
             prog_full_added = [_added_el(base_events, deal_full[key].events, cover, yelt, mean) for cover, mean in zip(covers, means)]
@@ -1154,19 +1359,29 @@ def build_deal_analytics(
                 layers=layer_rows,
                 gross_full=_marginal(gross_book, deal_full[key], yelt),
                 gross_line=_marginal(gross_book, deal_line[key], yelt),
-                net_full=_marginal(net_book, deal_full[key], yelt),
-                net_line=_marginal(net_book, deal_line[key], yelt),
+                net_full=_marginal(net_book, deal_full[key], yelt, net_uplift),
+                net_line=_marginal(net_book, deal_line[key], yelt, net_uplift),
             )
 
         views_out[key] = ViewAnalytics(
             programme_full=programme_full[key],
             programme_line=programme_line[key],
             nodes=nodes_by_view[key],
-            current=_against(current_gross, current_net),
-            planned=_against(planned_gross, planned_net),
+            current=_against(current_gross, current_net, current_uplift),
+            planned=_against(planned_gross, planned_net, planned_uplift),
         )
-        del current_net, planned_gross, planned_net
+        del current_net, planned_gross, planned_net, current_uplift, planned_uplift
 
+    if repriced_any:
+        limitations.append(
+            "With Deal net re-prices in-place UNL retro for hedges that include this programme, so the extra recovery is in the net return and tails."
+        )
+    for group in uplifts.values():
+        for buckets in group.values():
+            for uplift_bucket in buckets:
+                del uplift_bucket.events
+                uplift_bucket.extra_chunks.clear()
+    contrib_cache.clear()
     for slots in books.values():
         for bucket in slots.values():
             del bucket.events
@@ -1185,6 +1400,8 @@ def build_deal_analytics(
         estimated_signed_line=subject.estimated_signed_line,
         line_basis=basis,
         line_basis_label=basis_label,
+        retro_eligible=resolved_retro_eligible(subject),
+        retro_eligibility_applies=not is_hedge_direction(subject.direction),
         solver_basis=SOLVER_BASIS,
         solver_note=SOLVER_BASIS_NOTE,
         limitations=list(dict.fromkeys(limitations)),

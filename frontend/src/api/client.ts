@@ -63,6 +63,7 @@ export interface ContractFull extends ProgrammeDeal {
   direction: string;
   isHedge: boolean;
   isInwardsRetro?: boolean;
+  retroEligible?: boolean | null;
   structure: string;
   instrument: string;
   placement: string;

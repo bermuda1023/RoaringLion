@@ -120,6 +120,9 @@ export interface DealAnalyticsResponse {
   estimatedSignedLine: number | null;
   lineBasis: 'SIGNED' | 'ESTIMATED_SIGNED' | 'WRITTEN' | string;
   lineBasisLabel: string;
+  retroEligible?: boolean;
+  /** False for an outwards hedge, which is not covered by in-place UNL retro. */
+  retroEligibilityApplies?: boolean;
   solverBasis: string;
   solverNote: string;
   limitations: string[];

@@ -59,6 +59,22 @@ function parseEstimatedSignedPercent(raw: string): { ok: true; value: number | n
 }
 const isHedgeContract = (c: { isHedge?: boolean; direction?: string }) =>
   Boolean(c.isHedge) || c.direction === 'EXTERNAL_RETRO' || c.direction === 'INTERNAL_CEDED';
+
+/** Standard inwards UNL is in in-place retro. Inwards retro, ILWs, and outwards hedges are not. */
+function retroEligibleDefault(direction: string, inwardsRetro: boolean, structure: string): boolean {
+  if (direction === 'EXTERNAL_RETRO' || direction === 'INTERNAL_CEDED') return false;
+  if (inwardsRetro || structure === 'ILW') return false;
+  return true;
+}
+
+function followRetroDefault(
+  current: boolean,
+  prev: { direction: string; inwards: boolean; structure: string },
+  next: { direction: string; inwards: boolean; structure: string },
+): boolean {
+  const wasDefault = current === retroEligibleDefault(prev.direction, prev.inwards, prev.structure);
+  return wasDefault ? retroEligibleDefault(next.direction, next.inwards, next.structure) : current;
+}
 const contractTypeLabel = (c: {
   structure?: string;
   instrument?: string;
@@ -317,6 +333,7 @@ export function ContractManager({
   const [programmeName, setProgrammeName] = useState('');
   const [newDirection, setNewDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO'>('ASSUMED');
   const [newInwardsRetro, setNewInwardsRetro] = useState(false);
+  const [newRetroEligible, setNewRetroEligible] = useState(true);
   const [newDealBasis, setNewDealBasis] = useState<'UNL' | 'ILW'>('UNL');
   const [newIlwTriggerType, setNewIlwTriggerType] = useState<'BINARY' | 'PRO_RATA' | 'AGGREGATE' | 'SECOND_EVENT'>('BINARY');
   const [newInceptionDate, setNewInceptionDate] = useState('');
@@ -364,6 +381,7 @@ export function ContractManager({
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
   const [draftInwardsRetro, setDraftInwardsRetro] = useState(false);
+  const [draftRetroEligible, setDraftRetroEligible] = useState(true);
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');
   const [draftStatus, setDraftStatus] = useState<string>('QUOTED');
   const [draftSimSetId, setDraftSimSetId] = useState<string>('');
@@ -392,6 +410,7 @@ export function ContractManager({
     setProgrammeName('');
     setNewDirection('ASSUMED');
     setNewInwardsRetro(false);
+    setNewRetroEligible(true);
     setNewDealBasis('UNL');
     setNewIlwTriggerType('BINARY');
     setNewInceptionDate('');
@@ -506,8 +525,15 @@ export function ContractManager({
       setDraftDirection(
         rawDir === 'INTERNAL_CEDED' || rawDir === 'EXTERNAL_RETRO' ? rawDir : 'ASSUMED',
       );
-      setDraftInwardsRetro(Boolean(dossierQ.data.contract.isInwardsRetro) && rawDir === 'ASSUMED');
-      setDraftStructure(String(dossierQ.data.contract.structure || 'OCC_XL'));
+      const inwards = Boolean(dossierQ.data.contract.isInwardsRetro) && rawDir === 'ASSUMED';
+      const structure = String(dossierQ.data.contract.structure || 'OCC_XL');
+      setDraftInwardsRetro(inwards);
+      setDraftRetroEligible(
+        typeof dossierQ.data.contract.retroEligible === 'boolean'
+          ? dossierQ.data.contract.retroEligible
+          : retroEligibleDefault(rawDir, inwards, structure),
+      );
+      setDraftStructure(structure);
       setDraftStatus(String(dossierQ.data.contract.status || 'QUOTED'));
       setDraftSimSetId(String(dossierQ.data.contract.simSetId || ''));
       setDraftBroker(String(dossierQ.data.contract.broker || ''));
@@ -601,6 +627,7 @@ export function ContractManager({
         direction: newDirection,
         isHedge,
         isInwardsRetro: !isHedge && newInwardsRetro,
+        retroEligible: newRetroEligible,
         structure: isIlw ? 'ILW' : newLayers[0].layerType,
         instrument: isIlw ? 'INDUSTRY_INDEX' : 'UNL',
         inceptionDate: newInceptionDate,
@@ -714,6 +741,7 @@ export function ContractManager({
         direction: draftDirection,
         isHedge,
         isInwardsRetro: !isHedge && draftInwardsRetro,
+        ...(isHedge ? {} : { retroEligible: draftRetroEligible }),
         structure: draftStructure,
         status: draftStatus,
         simSetId: draftSimSetId || undefined,
@@ -739,6 +767,7 @@ export function ContractManager({
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics', activeId] });
       qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
     },
   });
@@ -925,6 +954,14 @@ export function ContractManager({
               value={newDirection}
               onChange={(e) => {
                 const nextDir = e.target.value as 'ASSUMED' | 'EXTERNAL_RETRO';
+                const structure = newDealBasis === 'ILW' ? 'ILW' : 'OCC_XL';
+                setNewRetroEligible((current) =>
+                  followRetroDefault(
+                    current,
+                    { direction: newDirection, inwards: newInwardsRetro, structure },
+                    { direction: nextDir, inwards: nextDir === 'ASSUMED' && newInwardsRetro, structure },
+                  ),
+                );
                 setNewDirection(nextDir);
                 if (nextDir === 'EXTERNAL_RETRO' && newDealBasis === 'UNL') {
                   setRegionPeril('ALL');
@@ -938,16 +975,51 @@ export function ContractManager({
               <select
                 aria-label="New programme business type"
                 value={newInwardsRetro ? 'INWARDS_RETRO' : 'REINSURANCE'}
-                onChange={(e) => setNewInwardsRetro(e.target.value === 'INWARDS_RETRO')}
+                onChange={(e) => {
+                  const inwards = e.target.value === 'INWARDS_RETRO';
+                  const structure = newDealBasis === 'ILW' ? 'ILW' : 'OCC_XL';
+                  setNewRetroEligible((current) =>
+                    followRetroDefault(
+                      current,
+                      { direction: newDirection, inwards: newInwardsRetro, structure },
+                      { direction: newDirection, inwards, structure },
+                    ),
+                  );
+                  setNewInwardsRetro(inwards);
+                }}
               >
-                <option value="REINSURANCE">Reinsurance</option>
-                <option value="INWARDS_RETRO">Inwards retro</option>
-              </select>
+              <option value="REINSURANCE">Reinsurance</option>
+              <option value="INWARDS_RETRO">Inwards retro</option>
+            </select>
+            )}
+            {newDirection === 'ASSUMED' && (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--text-muted)' }}>
+                <input
+                  type="checkbox"
+                  aria-label="New deal eligible for in-place retro"
+                  data-testid="new-retro-eligible"
+                  checked={newRetroEligible}
+                  onChange={(e) => setNewRetroEligible(e.target.checked)}
+                />
+                Eligible for in-place retro
+              </label>
             )}
             <select
               aria-label="Programme basis"
               value={newDealBasis}
-              onChange={(e) => setNewDealBasis(e.target.value as 'UNL' | 'ILW')}
+              onChange={(e) => {
+                const next = e.target.value as 'UNL' | 'ILW';
+                const prevStructure = newDealBasis === 'ILW' ? 'ILW' : 'OCC_XL';
+                const nextStructure = next === 'ILW' ? 'ILW' : 'OCC_XL';
+                setNewRetroEligible((current) =>
+                  followRetroDefault(
+                    current,
+                    { direction: newDirection, inwards: newInwardsRetro, structure: prevStructure },
+                    { direction: newDirection, inwards: newInwardsRetro, structure: nextStructure },
+                  ),
+                );
+                setNewDealBasis(next);
+              }}
             >
               <option value="UNL">Treaty (UNL)</option>
               <option value="ILW">ILW (Industry Index)</option>
@@ -1757,9 +1829,17 @@ export function ContractManager({
                       Direction
                       <select
                         value={draftDirection}
-                        onChange={(e) =>
-                          setDraftDirection(e.target.value as 'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED')
-                        }
+                        onChange={(e) => {
+                          const next = e.target.value as 'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED';
+                          setDraftRetroEligible((current) =>
+                            followRetroDefault(
+                              current,
+                              { direction: draftDirection, inwards: draftInwardsRetro, structure: draftStructure },
+                              { direction: next, inwards: next === 'ASSUMED' && draftInwardsRetro, structure: draftStructure },
+                            ),
+                          );
+                          setDraftDirection(next);
+                        }}
                         style={{ width: '100%', marginTop: 3 }}
                       >
                         <option value="ASSUMED">Long (Sell / Assumed)</option>
@@ -1773,7 +1853,17 @@ export function ContractManager({
                         <select
                           aria-label="Programme business type"
                           value={draftInwardsRetro ? 'INWARDS_RETRO' : 'REINSURANCE'}
-                          onChange={(e) => setDraftInwardsRetro(e.target.value === 'INWARDS_RETRO')}
+                          onChange={(e) => {
+                            const inwards = e.target.value === 'INWARDS_RETRO';
+                            setDraftRetroEligible((current) =>
+                              followRetroDefault(
+                                current,
+                                { direction: draftDirection, inwards: draftInwardsRetro, structure: draftStructure },
+                                { direction: draftDirection, inwards, structure: draftStructure },
+                              ),
+                            );
+                            setDraftInwardsRetro(inwards);
+                          }}
                           style={{ width: '100%', marginTop: 3 }}
                         >
                           <option value="REINSURANCE">Reinsurance</option>
@@ -1785,7 +1875,17 @@ export function ContractManager({
                       Structure / Basis
                       <select
                         value={draftStructure}
-                        onChange={(e) => setDraftStructure(e.target.value)}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setDraftRetroEligible((current) =>
+                            followRetroDefault(
+                              current,
+                              { direction: draftDirection, inwards: draftInwardsRetro, structure: draftStructure },
+                              { direction: draftDirection, inwards: draftInwardsRetro, structure: next },
+                            ),
+                          );
+                          setDraftStructure(next);
+                        }}
                         style={{ width: '100%', marginTop: 3 }}
                       >
                         <option value="OCC_XL">Occurrence XL (UNL)</option>
@@ -1794,6 +1894,24 @@ export function ContractManager({
                         <option value="QUOTA_SHARE">Quota Share (UNL)</option>
                       </select>
                     </label>
+                    {draftDirection === 'ASSUMED' && (
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Eligible for in-place retro
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                          <input
+                            type="checkbox"
+                            aria-label="Eligible for in-place retro"
+                            data-testid="retro-eligible"
+                            checked={draftRetroEligible}
+                            onChange={(e) => setDraftRetroEligible(e.target.checked)}
+                          />
+                          <span>{draftRetroEligible ? 'Included in in-place UNL retro' : 'Not included in in-place UNL retro'}</span>
+                        </span>
+                        <span style={{ display: 'block', marginTop: 4, fontSize: 10.5 }}>
+                          Standard inwards UNL starts included. Inwards retro and ILWs start excluded. A specific hedge can still include or exclude this programme.
+                        </span>
+                      </label>
+                    )}
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       Inception Date
                       <input
