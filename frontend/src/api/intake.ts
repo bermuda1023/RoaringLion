@@ -256,7 +256,7 @@ export interface IntakeClaimsPullResponse {
 
 export interface PcsMatchResponse {
   matches: (PcsEventMatch | null)[];
-  provider: 'OPENAI' | 'ANTHROPIC' | 'DETERMINISTIC';
+  provider: 'OPENAI' | 'ANTHROPIC' | 'GEMINI' | 'GROK' | 'MODAL' | 'OPENAI_COMPATIBLE' | 'DETERMINISTIC';
   catalogSize: number;
 }
 

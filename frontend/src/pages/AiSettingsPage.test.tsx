@@ -154,6 +154,82 @@ describe('AI settings page', () => {
     expect(screen.queryByRole('radiogroup', { name: 'Automation' })).toBeNull();
   });
 
+  it('selects Modal without replacing a custom model, then saves the Model API URL', async () => {
+    let current = {
+      ...SETTINGS,
+      model: 'my-finetune',
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        current = {
+          ...current,
+          provider: String(body.provider),
+          model: String(body.model),
+          baseUrl: String(body.baseUrl ?? ''),
+          hasApiKey: body.apiKey ? true : current.hasApiKey,
+          activeResolvedProvider: String(body.provider),
+        };
+        return json(current);
+      }
+      if (url.includes('/api/ai/settings')) return json(current);
+      return json({});
+    });
+
+    renderPage();
+    const provider = await screen.findByRole('combobox', { name: 'Provider' });
+    expect(within(provider as HTMLElement).getByRole('option', { name: 'Modal' })).toBeTruthy();
+    fireEvent.change(provider, { target: { value: 'MODAL' } });
+    expect(screen.getByText(/your-name\.us-west\.modal\.direct\/v1/)).toBeTruthy();
+    expect(screen.getByText(/does not accept a raw PDF/)).toBeTruthy();
+    const model = screen.getByLabelText('Model') as HTMLInputElement;
+    expect(model.value).toBe('my-finetune');
+    const suggested = screen.getByLabelText('Suggested model') as HTMLSelectElement;
+    expect(within(suggested).getByRole('option', { name: 'DeepSeek V4.1 Flash 1017 (recommended)' })).toBeTruthy();
+    expect(within(suggested).getByRole('option', { name: 'Qwen3.8-Max VL' })).toBeTruthy();
+    fireEvent.change(suggested, { target: { value: 'deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast' } });
+    expect((screen.getByLabelText('Model') as HTMLInputElement).value).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast');
+    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'custom/served-on-modal' } });
+    fireEvent.change(screen.getByLabelText('Model API URL'), {
+      target: { value: 'https://example.us-west.modal.direct' },
+    });
+    fireEvent.change(screen.getByLabelText(/API key/), { target: { value: 'wk-id.ws-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    await waitFor(() => expect(puts(fetchSpy).length).toBe(1));
+    const saved = puts(fetchSpy)[0] as Record<string, unknown>;
+    expect(saved.provider).toBe('MODAL');
+    expect(saved.model).toBe('custom/served-on-modal');
+    expect(saved.baseUrl).toBe('https://example.us-west.modal.direct');
+    expect(saved.apiKey).toBe('wk-id.ws-secret');
+    expect(saved).not.toHaveProperty('sectionModes');
+    expect(await screen.findByRole('combobox', { name: 'Provider' })).toHaveProperty('value', 'MODAL');
+
+    fireEvent.change(screen.getByLabelText(/API key/), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    await waitFor(() => expect(puts(fetchSpy).length).toBe(2));
+    const kept = puts(fetchSpy)[1] as Record<string, unknown>;
+    expect(kept.provider).toBe('MODAL');
+    expect(kept.model).toBe('custom/served-on-modal');
+    expect(kept.apiKey).toBeNull();
+  });
+
+  it('fills the recommended Modal model when the current model is another provider default', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings')) return json(SETTINGS);
+      return json({});
+    });
+
+    renderPage();
+    const provider = await screen.findByRole('combobox', { name: 'Provider' });
+    fireEvent.change(provider, { target: { value: 'MODAL' } });
+    expect((screen.getByLabelText('Model') as HTMLInputElement).value).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
+    expect((screen.getByLabelText('Suggested model') as HTMLSelectElement).value).toBe(
+      'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+    );
+  });
+
   it('clears a saved key and leaves a blank save as keep', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);

@@ -113,7 +113,7 @@ class PcsMatchRequest(CamelModel):
     use_ai: bool = True
 
 
-_MatchProvider = Literal["OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE", "DETERMINISTIC"]
+_MatchProvider = Literal["OPENAI", "ANTHROPIC", "GEMINI", "GROK", "MODAL", "OPENAI_COMPATIBLE", "DETERMINISTIC"]
 
 
 class PcsMatchResponse(CamelModel):
@@ -699,7 +699,7 @@ def _configured_match_provider() -> _MatchProvider:
     provider, _model, key, _url = resolve_active_provider()
     if provider == "DATA_SYNTHESIS" or not str(key or "").strip():
         return "DETERMINISTIC"
-    if provider in ("OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE"):
+    if provider in ("OPENAI", "ANTHROPIC", "GEMINI", "GROK", "MODAL", "OPENAI_COMPATIBLE"):
         return provider
     return "DETERMINISTIC"
 

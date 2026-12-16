@@ -1,9 +1,10 @@
-"""LLM-Agnostic Provider Router & Embedded Domain AI Agents.
+"""LLM-agnostic provider router and embedded domain AI agents.
 
-Supports OpenAI, Anthropic Claude, Google Gemini, and any OpenAI-compatible endpoint
-(Local Ollama, vLLM, LiteLLM, Azure OpenAI, enterprise gateways) via httpx, with runtime
-Desk AI Settings stored in SQLite/Postgres and a deterministic actuarial synthesis fallback
-when no external API key is configured.
+Supports OpenAI, Anthropic Claude, Google Gemini, xAI Grok, Modal Model APIs,
+and any OpenAI-compatible endpoint (local Ollama, vLLM, LiteLLM, Azure OpenAI,
+enterprise gateways) via httpx. Provider settings are stored in SQLite/Postgres.
+A deterministic actuarial synthesis fallback is used when no external API key
+is configured.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from app.services.cat_model_recipes import get_or_init_programme_recipe
 from app.services.contracts import ContractStore, contract_layers
 from app.services.lineage import LineageRegistry
 
-AiProviderType = Literal["AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE"]
+AiProviderType = Literal["AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "MODAL", "OPENAI_COMPATIBLE"]
 AutomationMode = Literal["COPILOT", "AUTO_PIPELINE"]
 AgentRole = Literal[
     "SUBMISSIONS_INTAKE",
@@ -51,12 +52,73 @@ DEFAULT_MODELS: dict[str, str] = {
     "ANTHROPIC": "claude-sonnet-4-20250514",
     "GEMINI": "gemini-2.5-flash",
     "GROK": "grok-4",
+    "MODAL": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "OPENAI_COMPATIBLE": "llama3.1:70b",
 }
 GROK_BASE_URL = "https://api.x.ai/v1"
-_KNOWN_PROVIDERS = ("AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "OPENAI_COMPATIBLE")
+# Modal publishes no single shared LLM host. Each Model API or Endpoint has its
+# own URL (dashboard or `modal endpoint info`), and chat completions live at
+# `{that URL}/v1`. A self-hosted vLLM or SGLang app on Modal uses the same shape.
+# Model IDs below are the ones Modal's own docs tell you to pass to
+# `modal endpoint create --model`. vision=False models accept text only.
+MODAL_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "label": "DeepSeek V4.1 Flash 1017",
+        "vision": True,
+    },
+    {
+        "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast",
+        "label": "DeepSeek V4.1 Flash 1017 Fast",
+        "vision": True,
+    },
+    {
+        "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "label": "DeepSeek V4.1 Flash",
+        "vision": True,
+    },
+    {
+        "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017-EU",
+        "label": "DeepSeek V4.1 Flash 1017 EU",
+        "vision": True,
+    },
+    {
+        "id": "zai-org/GLM-5.3-Flash",
+        "label": "GLM 5.3 Flash",
+        "vision": True,
+    },
+    {
+        "id": "zai-org/GLM-5.4",
+        "label": "GLM 5.4",
+        "vision": True,
+    },
+    {
+        "id": "moonshotai/Kimi-K3",
+        "label": "Kimi K3",
+        "vision": True,
+    },
+    {
+        "id": "Qwen/Qwen3.8-Max-VL-Thinking",
+        "label": "Qwen3.8-Max VL",
+        "vision": True,
+    },
+    {
+        "id": "Qwen/Qwen3.8-Flash-Next",
+        "label": "Qwen3.8 Flash Next",
+        "vision": True,
+    },
+    {
+        "id": "Qwen/Qwen3.8-2.4T-A95B",
+        "label": "Qwen3.8-Max",
+        "vision": False,
+    },
+)
+_MODAL_TEXT_ONLY_MODELS = frozenset(
+    str(row["id"]).lower() for row in MODAL_MODEL_CATALOG if not row.get("vision")
+)
+_KNOWN_PROVIDERS = ("AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "MODAL", "OPENAI_COMPATIBLE")
 _provider_error: contextvars.ContextVar[str] = contextvars.ContextVar("llm_provider_error", default="")
-_SECRET_RE = re.compile(r"(?i)bearer\s+\S+|\b(?:sk-|xai-|AIza)[A-Za-z0-9_\-]{6,}")
+_SECRET_RE = re.compile(r"(?i)bearer\s+\S+|\b(?:sk-|xai-|AIza|wk-|ws-)[A-Za-z0-9_\-]{6,}")
 # A slow reasoning model is not cut off mid-answer. Connect still fails fast.
 AI_HTTP_TIMEOUT = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
 
@@ -187,6 +249,96 @@ def _route_saved_key(model: str, stored_key: str, base_url: str) -> tuple[str, s
     return None
 
 
+def normalize_modal_base_url(url: str) -> str:
+    """Turn a Modal hostname or OpenAI base URL into the `/v1` root we post under.
+
+    Dashboard URLs look like ``https://<name>.<region>.modal.direct``. Chat
+    completions are at ``{url}/v1/chat/completions``. A value that already ends
+    in ``/v1`` is left alone so a self-hosted vLLM or SGLang URL is not doubled.
+    """
+    cleaned = (url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered.endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")].rstrip("/")
+        lowered = cleaned.lower()
+    if lowered.endswith("/v1"):
+        return cleaned
+    return f"{cleaned}/v1"
+
+
+def modal_env_api_key() -> str:
+    """Proxy token from the environment. A saved settings key wins over this.
+
+    Modal's documented credential is ``MODAL_PROXY_TOKEN_ID`` and
+    ``MODAL_PROXY_TOKEN_SECRET``, sent as ``Bearer {id}.{secret}``.
+    ``MODAL_API_KEY`` (and the ``ROARING_LION_`` prefix) accepts that joined
+    value when it is already stored as one secret.
+    """
+    direct = (
+        os.environ.get("ROARING_LION_MODAL_API_KEY") or os.environ.get("MODAL_API_KEY") or ""
+    ).strip()
+    if direct:
+        return direct
+    token_id = (os.environ.get("MODAL_PROXY_TOKEN_ID") or "").strip()
+    token_secret = (os.environ.get("MODAL_PROXY_TOKEN_SECRET") or "").strip()
+    if token_id and token_secret:
+        return f"{token_id}.{token_secret}"
+    return ""
+
+
+def modal_env_base_url() -> str:
+    return (os.environ.get("ROARING_LION_MODAL_BASE_URL") or os.environ.get("MODAL_BASE_URL") or "").strip()
+
+
+def modal_chat_target(base_url: str, api_key: str) -> tuple[str, dict[str, str]]:
+    """OpenAI-compatible chat URL and headers for a Modal Model API or endpoint."""
+    root = normalize_modal_base_url(base_url)
+    url = f"{root}/chat/completions" if root else ""
+    headers = {"Content-Type": "application/json"}
+    secret = (api_key or "").strip()
+    if secret and secret != "local":
+        headers["Authorization"] = f"Bearer {secret}"
+    return url, headers
+
+
+def modal_model_accepts_images(model: str) -> bool:
+    """Whether to attach page images. Unknown model IDs try images once.
+
+    Modal's API accepts images as ``image_url`` parts on vision models. It does
+    not accept PDF bytes. Text-only IDs in the catalog skip the image parts;
+    the extracted document text is still in the user payload. Any other ID,
+    including a self-hosted model, tries images and drops them if the API
+    refuses that content.
+    """
+    name = (model or "").strip().lower()
+    if not name:
+        return False
+    return name not in _MODAL_TEXT_ONLY_MODELS
+
+
+def modal_rejects_images(reason: str) -> bool:
+    """True when a 400 says this model will not take image parts."""
+    text = (reason or "").lower()
+    if not any(token in text for token in ("image", "image_url", "vision", "multimodal")):
+        return False
+    return any(
+        token in text
+        for token in (
+            "not support",
+            "unsupported",
+            "invalid",
+            "unrecognized",
+            "unknown",
+            "only accept",
+            "text only",
+            "must be a string",
+            "expected text",
+        )
+    )
+
+
 def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str, str, str]:
     """Return (provider, model, api_key, base_url). Falls back to DATA_SYNTHESIS if unconfigured."""
     cfg = raw if raw is not None else _load_raw_ai_settings()
@@ -201,6 +353,22 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
 
     if pref_prov == "OPENAI_COMPATIBLE" and pref_url:
         return "OPENAI_COMPATIBLE", (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]), (stored_key or "local"), pref_url
+    # Modal is used only when it is the selected provider. An environment key
+    # must not take over Auto-detect or another provider's saved settings.
+    # No key or no Model API URL means the provider is not configured.
+    if pref_prov == "MODAL":
+        modal_key = stored_key or modal_env_api_key()
+        saved_url = str(cfg.get("base_url") or "").strip()
+        modal_url = normalize_modal_base_url(saved_url or modal_env_base_url() or pref_url)
+        # A generic ROARING_LION_AI_MODEL must not replace a blank Modal model.
+        # The documented default is used unless this provider was chosen in the
+        # environment and that variable names a model.
+        modal_model = str(cfg.get("model") or "").strip()
+        if not modal_model and str(os.environ.get("ROARING_LION_AI_PROVIDER") or "").upper() == "MODAL":
+            modal_model = str(os.environ.get("ROARING_LION_AI_MODEL") or "").strip()
+        if modal_key and modal_url:
+            return "MODAL", (modal_model or DEFAULT_MODELS["MODAL"]), modal_key, modal_url
+        return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
     # Grok uses only the key saved in AI settings. No saved key means the provider
     # is not configured, even when another provider's environment key is present.
     if pref_prov == "GROK":
@@ -299,12 +467,20 @@ def get_ai_settings() -> AiSettingsOut:
     prov_val = str(raw.get("provider") or "AUTO").upper()
     if prov_val not in _KNOWN_PROVIDERS:
         prov_val = "AUTO"
+    stored_key = str(raw.get("api_key") or "").strip()
+    # A Modal key saved before the Model API URL is filled in still has to show
+    # as saved. Calls stay on the deterministic path until both exist.
+    if prov_val == "MODAL" and stored_key:
+        report_key = stored_key
     mode_val = str(raw.get("automation_mode") or "COPILOT").upper()
+    has_key = resolved_prov != "DATA_SYNTHESIS" and bool(resolved_key)
+    if prov_val == "MODAL" and stored_key:
+        has_key = True
     return AiSettingsOut(
         provider=prov_val,  # type: ignore[arg-type]
         model=str(raw.get("model") or ""),
         base_url=str(raw.get("base_url") or ""),
-        has_api_key=resolved_prov != "DATA_SYNTHESIS" and bool(resolved_key),
+        has_api_key=has_key,
         masked_api_key=_mask_key(report_key),
         automation_mode="AUTO_PIPELINE" if mode_val == "AUTO_PIPELINE" else "COPILOT",
         active_resolved_provider=resolved_prov,
@@ -414,10 +590,14 @@ def complete_json_agnostic(
 ) -> tuple[dict[str, Any] | None, str, str]:
     """Call whichever LLM provider is configured and parse structured JSON output.
 
-    ``images`` are page pictures ``(mime, bytes)``. Grok and the other chat
-    providers receive them on the same call. No image means the user message
-    stays text, as before. A failed call leaves a sanitized reason for
-    ``consume_provider_error``. The reason never includes an API key.
+    ``images`` are page pictures ``(mime, bytes)`` already extracted by the
+    platform. Grok, Modal vision models, and the other chat providers receive
+    them as image parts. Modal does not accept PDF bytes; spreadsheets, Word
+    files, and email stay in the extracted text. A Modal text-only model, or a
+    model that refuses images, is called again with that text only. No image
+    means the user message stays text, as before. A failed call leaves a
+    sanitized reason for ``consume_provider_error``. The reason never includes
+    an API key.
     """
     prov, model, api_key, base_url = resolve_active_provider()
     _provider_error.set("")
@@ -438,15 +618,22 @@ def complete_json_agnostic(
         logger.warning("AI provider %s returned %s", prov, reason)
 
     try:
-        if prov in ("OPENAI", "OPENAI_COMPATIBLE", "GROK"):
-            url = f"{base_url.rstrip('/')}/chat/completions"
-            headers = {"Content-Type": "application/json"}
-            if secret:
-                headers["Authorization"] = f"Bearer {secret}"
+        if prov in ("OPENAI", "OPENAI_COMPATIBLE", "GROK", "MODAL"):
+            if prov == "MODAL":
+                url, headers = modal_chat_target(base_url, secret)
+            else:
+                url = f"{base_url.rstrip('/')}/chat/completions"
+                headers = {"Content-Type": "application/json"}
+                if secret:
+                    headers["Authorization"] = f"Bearer {secret}"
             # Grok answers in its own words. Do not demand JSON and do not attach tools.
+            # Modal follows the same JSON instruction as the other chat providers.
+            # response_format is left off: some open models reject it and that used
+            # to discard the whole call. The reply is parsed as JSON afterwards.
             instruction = system_prompt if prov == "GROK" else system_prompt + " Respond strictly with valid JSON."
+            attach_images = bool(page_images) and (prov != "MODAL" or modal_model_accepts_images(model))
             user_content: str | list[dict[str, Any]] = user_str
-            if page_images:
+            if attach_images:
                 user_content = [{"type": "text", "text": user_str}, *_image_parts_openai(page_images)]
             body: dict[str, Any] = {
                 "model": model,
@@ -465,13 +652,31 @@ def complete_json_agnostic(
                 body["response_format"] = {"type": "json_object"}
             if max_output_tokens and max_output_tokens > 0:
                 body["max_tokens"] = int(max_output_tokens)
-            resp = httpx.post(url, headers=headers, json=body, timeout=request_timeout)
+
+            def _post(payload: dict[str, Any]) -> Any:
+                return httpx.post(url, headers=headers, json=payload, timeout=request_timeout)
+
+            resp = _post(body)
             if resp.status_code == 400 and prov == "GROK" and body.get("max_tokens"):
                 reason = _http_failure_reason(resp, secret=secret)
                 if _grok_rejects_max_tokens(reason):
                     body.pop("max_tokens", None)
                     body["max_completion_tokens"] = int(max_output_tokens or 0)
-                    resp = httpx.post(url, headers=headers, json=body, timeout=request_timeout)
+                    resp = _post(body)
+            if (
+                prov == "MODAL"
+                and attach_images
+                and resp.status_code == 400
+                and modal_rejects_images(_http_failure_reason(resp, secret=secret))
+            ):
+                text_only = {
+                    **body,
+                    "messages": [
+                        body["messages"][0],
+                        {**body["messages"][1], "content": user_str},
+                    ],
+                }
+                resp = _post(text_only)
             if resp.status_code == 200:
                 message = (resp.json().get("choices") or [{}])[0].get("message") or {}
                 return _provider_reply(message, keep_prose=prov == "GROK"), prov, model

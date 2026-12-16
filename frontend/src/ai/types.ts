@@ -1,6 +1,6 @@
 import type { SectionKey, SectionMode } from './sections';
 
-export type AiProviderType = 'AUTO' | 'OPENAI' | 'ANTHROPIC' | 'GEMINI' | 'GROK' | 'OPENAI_COMPATIBLE';
+export type AiProviderType = 'AUTO' | 'OPENAI' | 'ANTHROPIC' | 'GEMINI' | 'GROK' | 'MODAL' | 'OPENAI_COMPATIBLE';
 export type AutomationMode = 'COPILOT' | 'AUTO_PIPELINE';
 export type NoteScope = 'programme' | 'cedent';
 export type DraftStatus = 'PENDING_REVIEW' | 'DISMISSED' | 'ACCEPTED' | 'SUPERSEDED';

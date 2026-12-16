@@ -6,6 +6,23 @@ import type { AiSettings } from '../ai/types';
 import '../styles/ask-kraken.css';
 
 const OTHER_DEFAULT_MODELS = new Set(['gpt-4o', 'claude-sonnet-4-20250514', 'gemini-2.5-flash', 'llama3.1:70b']);
+const MODAL_DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1017';
+
+// Model IDs from Modal's Model Library and supported-models docs.
+// The platform extracts PDF, Excel, Word, email, and image text before the call.
+// Vision models also receive page images. Modal does not accept raw PDF bytes.
+const MODAL_MODELS: { id: string; label: string }[] = [
+  { id: MODAL_DEFAULT_MODEL, label: 'DeepSeek V4.1 Flash 1017 (recommended)' },
+  { id: 'deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast', label: 'DeepSeek V4.1 Flash 1017 Fast' },
+  { id: 'deepseek-ai/DeepSeek-V4.1-Flash', label: 'DeepSeek V4.1 Flash' },
+  { id: 'deepseek-ai/DeepSeek-V4.1-Flash-1017-EU', label: 'DeepSeek V4.1 Flash 1017 EU' },
+  { id: 'zai-org/GLM-5.3-Flash', label: 'GLM 5.3 Flash' },
+  { id: 'zai-org/GLM-5.4', label: 'GLM 5.4' },
+  { id: 'moonshotai/Kimi-K3', label: 'Kimi K3' },
+  { id: 'Qwen/Qwen3.8-Max-VL-Thinking', label: 'Qwen3.8-Max VL' },
+  { id: 'Qwen/Qwen3.8-Flash-Next', label: 'Qwen3.8 Flash Next' },
+  { id: 'Qwen/Qwen3.8-2.4T-A95B', label: 'Qwen3.8-Max (text only)' },
+];
 
 const MODE_OPTIONS: { value: SectionMode; label: string }[] = [
   { value: 'OFF', label: 'Off' },
@@ -152,7 +169,14 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
                 onChange={(event) => {
                   const next = event.target.value as AiSettings['provider'];
                   setProvider(next);
-                  if (next === 'GROK' && (model.trim() === '' || OTHER_DEFAULT_MODELS.has(model.trim()))) setModel('grok-4');
+                  const current = model.trim();
+                  const foreign =
+                    current === '' ||
+                    OTHER_DEFAULT_MODELS.has(current) ||
+                    (next === 'GROK' && current === MODAL_DEFAULT_MODEL) ||
+                    (next === 'MODAL' && current === 'grok-4');
+                  if (next === 'GROK' && foreign) setModel('grok-4');
+                  if (next === 'MODAL' && foreign) setModel(MODAL_DEFAULT_MODEL);
                 }}
               >
                 <option value="AUTO">Auto-detect</option>
@@ -160,21 +184,57 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
                 <option value="ANTHROPIC">Anthropic Claude</option>
                 <option value="OPENAI">OpenAI</option>
                 <option value="GROK">xAI Grok</option>
+                <option value="MODAL">Modal</option>
                 <option value="OPENAI_COMPATIBLE">OpenAI-compatible (Ollama or vLLM)</option>
               </select>
             </label>
             {provider === 'GROK' ? (
               <p className="ask-muted">xAI Grok uses chat completions at https://api.x.ai/v1. The default model is grok-4. Paste your own API key.</p>
             ) : null}
+            {provider === 'MODAL' ? (
+              <p className="ask-muted">
+                Modal Model APIs use OpenAI-compatible chat completions. Paste the Model API URL from the Modal dashboard. It looks like https://your-name.us-west.modal.direct/v1. A self-hosted vLLM or SGLang URL on Modal goes in the same field. The API key is the proxy token id and secret joined with a period. The platform still reads PDFs, spreadsheets, Word files, images, and email, then sends the extracted text. Vision models also receive page images. Modal does not accept a raw PDF.
+              </p>
+            ) : null}
+            {provider === 'MODAL' ? (
+              <label className="ask-field">
+                Suggested model
+                <select
+                  aria-label="Suggested model"
+                  value={MODAL_MODELS.some((item) => item.id === model) ? model : ''}
+                  onChange={(event) => {
+                    if (event.target.value) setModel(event.target.value);
+                  }}
+                >
+                  <option value="">Custom model ID</option>
+                  {MODAL_MODELS.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             <label className="ask-field">
               Model
               <input
                 aria-label="Model"
                 value={model}
-                placeholder={provider === 'GROK' ? 'grok-4' : ''}
+                placeholder={provider === 'GROK' ? 'grok-4' : provider === 'MODAL' ? MODAL_DEFAULT_MODEL : ''}
                 onChange={(event) => setModel(event.target.value)}
               />
             </label>
+            {provider === 'MODAL' ? (
+              <label className="ask-field">
+                Model API URL
+                <input
+                  aria-label="Model API URL"
+                  value={baseUrl}
+                  placeholder="https://<name>.<region>.modal.direct/v1"
+                  onChange={(event) => setBaseUrl(event.target.value)}
+                />
+              </label>
+            ) : null}
             {provider === 'OPENAI_COMPATIBLE' ? (
               <label className="ask-field">
                 Endpoint base URL
@@ -187,7 +247,13 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
                 aria-label="API key"
                 type="password"
                 value={apiKey}
-                placeholder={settings.hasApiKey ? 'Leave blank to keep the saved key' : 'Paste provider API key'}
+                placeholder={
+                  settings.hasApiKey
+                    ? 'Leave blank to keep the saved key'
+                    : provider === 'MODAL'
+                      ? 'wk-id.ws-secret'
+                      : 'Paste provider API key'
+                }
                 onChange={(event) => setApiKey(event.target.value)}
               />
             </label>

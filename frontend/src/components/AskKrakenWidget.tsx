@@ -10,6 +10,7 @@ const PROVIDER_LABEL: Record<string, string> = {
   ANTHROPIC: 'Anthropic Claude',
   OPENAI: 'OpenAI',
   GROK: 'xAI Grok',
+  MODAL: 'Modal',
   OPENAI_COMPATIBLE: 'Custom or local model',
   DATA_SYNTHESIS: 'Data-only fallback',
   AUTO: 'Auto-detect',
