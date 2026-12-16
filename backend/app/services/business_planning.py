@@ -18,6 +18,7 @@ from pydantic import Field
 from app.db.database import get_session
 from app.db.models import BusinessPlanRecord
 from app.engine.sim_generator import YeltTable
+from app.engine.slice_runner import evaluate_portfolio_rollup
 from app.services.calc_dispatch import dispatch_portfolio_comparison
 from app.models.common import CamelModel
 from app.models.domain import PortfolioCompareResponse, ProgrammeDeal
@@ -32,6 +33,7 @@ from app.models.enums import (
 )
 from app.models.phase1 import ContractCreate, ContractFull, ContractLayerSpec
 from app.services.contracts import (
+    ContractStore,
     _LAYER_TYPES,
     _default_graph_for_contract,
     contract_to_programme_deal,
@@ -1072,6 +1074,10 @@ def evaluate_current_vs_planned_variance(
     total_capital_m: float = 450.0,
     view: ViewOfRisk = ViewOfRisk.ADJUSTED,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    base_sim_id: str | None = None,
+    ind_sim_id: str | None = None,
+    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
 ) -> BusinessPlanVarianceResponse:
     """Compare Current Live Bound Book and Bound+Pipeline against a Target Business Plan."""
     plan_out: BusinessPlanOut | None = None
@@ -1106,15 +1112,20 @@ def evaluate_current_vs_planned_variance(
         eff_plan_name = "Indicative +5% Renewal Target Plan (Unsaved Default)"
 
     cap = float(eff_spec.target_capital_m or total_capital_m or 450.0)
+    all_contracts = contract_store.list_contracts()
+    ind_table = industry_yelt if industry_yelt is not None else yelt
     plan_eval = evaluate_business_plan(
-        spec=eff_spec,
-        contract_store=contract_store,
+        eff_spec,
+        all_contracts=all_contracts,
         yelt=yelt,
-        industry_yelt=industry_yelt,
+        ind_yelt=ind_table,
         lineage=LineageRegistry(persist=False),
+        base_sim_id=base_sim_id or yelt.sim_set_id,
+        ind_sim_id=ind_sim_id or ind_table.sim_set_id,
+        portfolio_unl_resolver=portfolio_unl_resolver,
+        unl_snapshot_loader=unl_snapshot_loader,
     )
 
-    all_contracts = contract_store.list_contracts()
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
     bound_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS}
     pipe_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.FIRM_ORDER, ProgrammeStatus.QUOTED}
@@ -1133,6 +1144,7 @@ def evaluate_current_vs_planned_variance(
         lineage=temp_lin,
         all_programmes=all_deals,
         industry_yelt=industry_yelt,
+        portfolio_unl_resolver=portfolio_unl_resolver,
         yelt_by_sim_id=yelt_by_sim_id,
     )
     roll_pipe = evaluate_portfolio_rollup(
@@ -1145,9 +1157,11 @@ def evaluate_current_vs_planned_variance(
         lineage=temp_lin,
         all_programmes=all_deals,
         industry_yelt=industry_yelt,
+        portfolio_unl_resolver=portfolio_unl_resolver,
         yelt_by_sim_id=yelt_by_sim_id,
     )
-    roll_plan = plan_eval.projected_rollup
+    # Pro-forma is portfolio A of the plan comparison (snapshot is portfolio B).
+    roll_plan = plan_eval.comparison.portfolio_a
 
     def _ep_val(pts: list[Any], rp: float, attr: str) -> float:
         pt = next((p for p in pts if abs(float(p.return_period) - rp) < 0.1), None)
@@ -1173,7 +1187,7 @@ def evaluate_current_vs_planned_variance(
 
     pack_bound = _pack("Current Bound", len(bound_deals), roll_bound)
     pack_pipe = _pack("Bound + Pipeline", len(pipe_deals), roll_pipe)
-    planned_active_deals = [d for d in plan_eval.deals if d.disposition != "NON_RENEW"]
+    planned_active_deals = [d for d in plan_eval.deals if d.disposition != "NON_RENEWED"]
     pack_plan = _pack(eff_plan_name, len(planned_active_deals), roll_plan)
 
     ep_pts: list[PlanEpDriftPoint] = []
@@ -1197,7 +1211,7 @@ def evaluate_current_vs_planned_variance(
     for pid in all_pids:
         pd = plan_by_id.get(pid)
         lc = live_by_id.get(pid)
-        if pd is not None and pd.is_hypothetical:
+        if pd is not None and pd.disposition == "NEW_DEAL":
             drift_rows.append(
                 PlanDealDriftRow(
                     programme_id=pid,
@@ -1208,8 +1222,8 @@ def evaluate_current_vs_planned_variance(
                     current_signed_pct=0.0,
                     planned_signed_pct=round(pd.projected_signed_line * 100.0, 2),
                     current_our_gwp_m=0.0,
-                    planned_our_gwp_m=round(pd.projected_our_gwp_m, 3),
-                    delta_gwp_m=round(-pd.projected_our_gwp_m, 3),
+                    planned_our_gwp_m=round(pd.projected_our_premium_m, 3),
+                    delta_gwp_m=round(-pd.projected_our_premium_m, 3),
                     current_rol_pct=0.0,
                     planned_rol_pct=round(pd.projected_rol_pct, 2),
                     drift_tag="HYPOTHETICAL_TARGET",
@@ -1228,8 +1242,8 @@ def evaluate_current_vs_planned_variance(
         cur_rol = float(lc.rol or 0.0) * 100.0
 
         p_disp = pd.disposition if pd else "UNPLANNED"
-        p_share = float(pd.projected_signed_line) if (pd and pd.disposition != "NON_RENEW") else 0.0
-        p_gwp = float(pd.projected_our_gwp_m) if (pd and pd.disposition != "NON_RENEW") else 0.0
+        p_share = float(pd.projected_signed_line) if (pd and pd.disposition != "NON_RENEWED") else 0.0
+        p_gwp = float(pd.projected_our_premium_m) if (pd and pd.disposition != "NON_RENEWED") else 0.0
         p_rol = float(pd.projected_rol_pct) if pd else cur_rol
 
         if not is_bound and p_gwp > 1e-6:

@@ -2313,6 +2313,10 @@ def create_extended_router(
             total_capital_m=total_capital_m,
             view=view,
             yelt_by_sim_id=custom_yelts or None,
+            base_sim_id=base_sim_id,
+            ind_sim_id=ind_sim_id,
+            portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+            unl_snapshot_loader=_load_optimizer_unl_deals,
         )
 
     # ── LLM-Agnostic Provider Settings & Embedded Workflow AI Agents ──
