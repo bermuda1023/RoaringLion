@@ -56,8 +56,11 @@ from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.node_labels import label_name, node_terms, relabel_graph, smart_label
 from app.services.loss_files import files_from_stored, programme_source_pairs, validate_filters_match_loss_files
 from app.services.portfolio_snapshot import (
+    included_deals_for_scope,
     is_ilw_programme,
     is_unl_retro_hedge,
+    preserve_scope_params,
+    scope_from_params,
     select_unl_snapshot_contracts,
     snapshot_loss_files,
 )
@@ -538,11 +541,46 @@ def _auto_wire_graph_source(
             programme_id=programme_id,
             position=node.position,
         )
+        if (
+            node.node_type == NodeType.PORTFOLIO_ROLLUP
+            and replacement.node_type == NodeType.PORTFOLIO_ROLLUP
+        ):
+            merged = preserve_scope_params(node.params, replacement.params)
+            merged["lossFiles"] = _scoped_rollup_loss_files(
+                merged,
+                as_of=str(merged.get("asOfDate") or ""),
+                all_contracts=all_contracts,
+                programme_id=programme_id,
+                sim_set_id=sim_set_id,
+            )
+            replacement = replacement.model_copy(update={"params": merged})
         if node.node_type != replacement.node_type or node.params != replacement.params:
             graph.nodes[idx] = replacement
             changed = True
         break
     return changed
+
+
+def _scoped_rollup_loss_files(
+    params: dict,
+    *,
+    as_of: str,
+    all_contracts: list[ContractFull] | None,
+    programme_id: str,
+    sim_set_id: str,
+) -> list[dict]:
+    scope = scope_from_params(params, as_of_fallback=as_of, exclude_programme_id=programme_id)
+    included, _status, _name = included_deals_for_scope(
+        all_contracts or [],
+        scope,
+        base_sim_id=sim_set_id,
+        ind_sim_id=DEFAULT_INDUSTRY_SIM_SET_ID,
+    )
+    return snapshot_loss_files(
+        included,
+        as_of_date=scope.as_of_date or as_of,
+        fallback_sim_set_id=sim_set_id,
+    )
 
 
 def _default_graph_for_contract(
@@ -1517,10 +1555,15 @@ class ContractStore:
                                     changed = True
                             elif node.node_type == NodeType.PORTFOLIO_ROLLUP:
                                 as_of = str(node.params.get("asOfDate") or rec.portfolio_snapshot_date or "2027-01-01").strip()
-                                snap = select_unl_snapshot_contracts(all_full, as_of_date=as_of, exclude_programme_id=rec.programme_id)
                                 node.params = {
                                     **node.params,
-                                    "lossFiles": snapshot_loss_files(snap, as_of_date=as_of, fallback_sim_set_id=default_sim_set_id),
+                                    "lossFiles": _scoped_rollup_loss_files(
+                                        node.params,
+                                        as_of=as_of,
+                                        all_contracts=all_full,
+                                        programme_id=rec.programme_id,
+                                        sim_set_id=default_sim_set_id,
+                                    ),
                                 }
                                 changed = True
                         if changed:
@@ -2830,16 +2873,15 @@ class ContractStore:
                 if node.node_type == NodeType.PORTFOLIO_ROLLUP:
                     as_of = str(node.params.get("asOfDate") or rec.portfolio_snapshot_date or rec.inception_date or "2027-01-01").strip()
                     rec.portfolio_snapshot_date = as_of
-                    snap_contracts = select_unl_snapshot_contracts(
-                        all_contracts,
-                        as_of_date=as_of,
-                        exclude_programme_id=programme_id,
-                    )
                     p = dict(node.params)
                     p["asOfDate"] = as_of
                     p["sourceKind"] = "UNL_PORTFOLIO_SNAPSHOT"
-                    p["lossFiles"] = snapshot_loss_files(
-                        snap_contracts, as_of_date=as_of, fallback_sim_set_id=rec.sim_set_id
+                    p["lossFiles"] = _scoped_rollup_loss_files(
+                        p,
+                        as_of=as_of,
+                        all_contracts=all_contracts,
+                        programme_id=programme_id,
+                        sim_set_id=rec.sim_set_id,
                     )
                     node.params = p
                 elif node.node_type == NodeType.INDUSTRY_INDEX_SOURCE:

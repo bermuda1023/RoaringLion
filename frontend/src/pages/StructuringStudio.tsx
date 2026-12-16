@@ -18,6 +18,7 @@ import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
+import { PortfolioScopeModal } from '../components/PortfolioScopeModal';
 import { StudioPerilBlendPanel } from '../components/StudioPerilBlendPanel';
 import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
@@ -30,6 +31,13 @@ import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../u
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
+import {
+  hiddenScopeParam,
+  readScope,
+  scopeParams,
+  summarizeScope,
+  type PortfolioScopeState,
+} from '../utils/portfolioScope';
 import '../styles/workbench-scope.css';
 import { attachedPricingOutputs, CMS_LAYER_PRICE_KEYS, layerPremiumViaPricing } from '../utils/pricingFacts';
 import {
@@ -124,6 +132,8 @@ export function StructuringStudio({
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
     setConnectNotice(null);
+    setScopeOpen(false);
+    setScopeLookup(null);
   }, [selectedProg.programmeId]);
 
   useEffect(() => {
@@ -142,19 +152,38 @@ export function StructuringStudio({
 
   const simSetsQ = useQuery({ queryKey: ['simSets'], queryFn: () => api.listSimSets() });
   const bindingsQ = useQuery({ queryKey: ['pricingBindings'], queryFn: () => api.listPricingBindings() });
-  const selectedSnapshotDate = (() => {
-    const node = draftGraph.nodes.find((n) => n.nodeId === selectedNodeId);
-    if (node?.nodeType === 'PORTFOLIO_ROLLUP') {
-      return typeof node.params.asOfDate === 'string' && node.params.asOfDate.trim()
-        ? node.params.asOfDate.trim()
-        : (selectedProg.portfolioSnapshotDate ?? '2027-01-01');
-    }
-    return null;
-  })();
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [scopeLookup, setScopeLookup] = useState<Pick<
+    PortfolioScopeState,
+    'bookSource' | 'plannedPortfolioId' | 'asOfDate'
+  > | null>(null);
+  const rollupNode = draftGraph.nodes.find(
+    (node) => node.nodeId === selectedNodeId && node.nodeType === 'PORTFOLIO_ROLLUP',
+  );
+  const rollupScope = rollupNode
+    ? readScope(rollupNode.params, selectedProg.portfolioSnapshotDate ?? '2027-01-01')
+    : null;
+  const activeLookup = scopeLookup ?? rollupScope;
   const snapshotInfoQ = useQuery({
-    queryKey: ['portfolioSnapshotInfo', selectedSnapshotDate],
-    queryFn: () => api.getPortfolioSnapshotInfo(selectedSnapshotDate),
-    enabled: selectedSnapshotDate !== null,
+    queryKey: [
+      'portfolioSnapshotInfo',
+      activeLookup?.asOfDate ?? null,
+      activeLookup?.bookSource ?? null,
+      activeLookup?.plannedPortfolioId ?? null,
+      selectedProg.programmeId,
+    ],
+    queryFn: () =>
+      api.getPortfolioSnapshotInfo({
+        asOfDate: activeLookup?.bookSource === 'PLANNED' ? null : activeLookup?.asOfDate,
+        plannedPortfolioId: activeLookup?.bookSource === 'PLANNED' ? activeLookup.plannedPortfolioId : null,
+        excludeContractId: selectedProg.programmeId,
+      }),
+    enabled: activeLookup !== null,
+  });
+  const plansQ = useQuery({
+    queryKey: ['businessPlans'],
+    queryFn: () => api.listBusinessPlans(),
+    enabled: rollupNode != null,
   });
 
   const isHedgeProg =
@@ -795,11 +824,11 @@ export function StructuringStudio({
                     </div>
                   );
                 })()}
-                {selectedNode.nodeType === 'PORTFOLIO_ROLLUP' && (() => {
-                  const curDate = String(
-                    selectedNode.params.asOfDate ?? selectedProg.portfolioSnapshotDate ?? '2027-01-01',
-                  );
+                {selectedNode.nodeType === 'PORTFOLIO_ROLLUP' && rollupScope && (() => {
                   const snap = snapshotInfoQ.data;
+                  const plans = plansQ.data ?? [];
+                  const summary = snap ? summarizeScope(snap.programmes, rollupScope) : null;
+                  const knownPlan = plans.some((plan) => plan.planId === rollupScope.plannedPortfolioId);
                   return (
                     <div
                       data-testid="portfolio-snapshot-panel"
@@ -814,50 +843,111 @@ export function StructuringStudio({
                       }}
                     >
                       <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--info-soft)' }}>
-                        Our UNL Portfolio Snapshot (Auto-Wired)
+                        Portfolio snapshot
                       </div>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Snapshot As-Of Date
-                        <input
-                          type="date"
-                          value={curDate}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => {
-                              const nextParams: Record<string, unknown> = {
-                                ...n.params,
-                                asOfDate: e.target.value,
-                                sourceKind: 'UNL_PORTFOLIO_SNAPSHOT',
-                              };
-                              delete nextParams.lossFiles;
-                              return withParams(n, nextParams);
-                            })
-                          }
+                        Target book
+                        <select
+                          data-testid="portfolio-target-book"
+                          value={rollupScope.bookSource === 'PLANNED' ? rollupScope.plannedPortfolioId ?? '' : ''}
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            updateSelectedNode((node) => {
+                              const current = readScope(node.params, selectedProg.portfolioSnapshotDate ?? '2027-01-01');
+                              const params = scopeParams(node.params, {
+                                ...current,
+                                bookSource: value ? 'PLANNED' : 'CURRENT',
+                                plannedPortfolioId: value || null,
+                              });
+                              delete params.lossFiles;
+                              return withParams(node, params);
+                            });
+                          }}
                           style={{ width: '100%', marginTop: 3 }}
-                        />
-                      </label>
-                      {snap && (
-                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
-                          <div>
-                            <strong style={{ color: 'var(--text)' }}>{snap.programmeCount}</strong> assumed UNL
-                            programme{snap.programmeCount === 1 ? '' : 's'} in force
-                          </div>
-                          <div>
-                            Perils:{' '}
-                            <strong style={{ color: 'var(--text)' }}>
-                              {snap.regionPerils.join(', ') || 'None'}
-                            </strong>
-                          </div>
-                          {snap.programmes.length > 0 && (
-                            <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                              {snap.programmes.map((p) => (
-                                <div key={p.programmeId} style={{ fontSize: 10 }}>
-                                  <span className="mono">{p.uniqueCode}</span> · {p.cedentName} ({fmtMoneyM(p.limit, 0)})
-                                </div>
-                              ))}
-                            </div>
+                        >
+                          <option value="">Current book</option>
+                          {rollupScope.plannedPortfolioId && !knownPlan && (
+                            <option value={rollupScope.plannedPortfolioId}>{snap?.planName || rollupScope.plannedPortfolioId}</option>
                           )}
-                        </div>
+                          {plans.map((plan) => (
+                            <option key={plan.planId} value={plan.planId}>
+                              {plan.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {rollupScope.bookSource === 'CURRENT' && (
+                        <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          Snapshot as-of date
+                          <input
+                            type="date"
+                            value={rollupScope.asOfDate}
+                            onChange={(event) =>
+                              updateSelectedNode((node) => {
+                                const params = scopeParams(node.params, { ...rollupScope, asOfDate: event.target.value });
+                                delete params.lossFiles;
+                                return withParams(node, params);
+                              })
+                            }
+                            style={{ width: '100%', marginTop: 3 }}
+                          />
+                        </label>
                       )}
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                        {snap?.planStatus === 'missing' && (
+                          <div>Saved plan is no longer available.</div>
+                        )}
+                        {summary ? (
+                          <>
+                            <div>
+                              <strong style={{ color: 'var(--text)' }}>{summary.includedProgrammes}</strong> programmes
+                              {' · '}
+                              <strong style={{ color: 'var(--text)' }}>{summary.includedLayers}</strong>
+                              {summary.layerTotal > 0 ? `/${summary.layerTotal}` : ''} layers
+                            </div>
+                            <div>
+                              {summary.overrides} override{summary.overrides === 1 ? '' : 's'}
+                            </div>
+                            <div>
+                              Perils:{' '}
+                              <strong style={{ color: 'var(--text)' }}>{summary.perils.join(', ') || 'None'}</strong>
+                            </div>
+                          </>
+                        ) : (
+                          <div>{snapshotInfoQ.isError ? 'Scope could not be loaded.' : 'Loading scope…'}</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        data-testid="portfolio-scope-configure"
+                        onClick={() => setScopeOpen(true)}
+                      >
+                        Configure Scope…
+                      </button>
+                      <PortfolioScopeModal
+                        open={scopeOpen}
+                        programmes={snap?.programmes ?? []}
+                        plans={plans}
+                        initial={rollupScope}
+                        planStatus={snap?.planStatus}
+                        planName={snap?.planName}
+                        loading={snapshotInfoQ.isFetching}
+                        onLookup={setScopeLookup}
+                        onClose={() => {
+                          setScopeOpen(false);
+                          setScopeLookup(null);
+                        }}
+                        onApply={(next) => {
+                          updateSelectedNode((node) => {
+                            const params = scopeParams(node.params, next);
+                            delete params.lossFiles;
+                            return withParams(node, params);
+                          });
+                          setScopeOpen(false);
+                          setScopeLookup(null);
+                        }}
+                      />
                     </div>
                   );
                 })()}
@@ -1068,6 +1158,7 @@ export function StructuringStudio({
                       !LAYER_META_KEYS.includes(k) &&
                       !OUTPUT_LINK_KEYS.includes(k) &&
                       !['sourceKind', 'asOfDate', 'triggerType'].includes(k) &&
+                      !hiddenScopeParam(k) &&
                       !(selectedNode.nodeType === 'INDUSTRY_INDEX_SOURCE' && k === 'simSetId') &&
                       !(selectedNode.nodeType === 'PORTFOLIO_ROLLUP' && k === 'simSetId') &&
                       !(LAYER_NODE_TYPES.includes(selectedNode.nodeType) && CMS_LAYER_PRICE_KEYS.has(k)) &&

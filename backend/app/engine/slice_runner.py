@@ -64,7 +64,15 @@ from app.models.domain import (
 )
 from app.models.enums import NodeType, ViewOfRisk, is_hedge_direction
 from app.services.lineage import LineageRegistry, canonical_hash
-from app.services.portfolio_snapshot import compute_unl_portfolio_events, is_ilw_programme
+from app.services.portfolio_snapshot import (
+    PortfolioScope,
+    PortfolioUnlResolver,
+    apply_scope,
+    compute_unl_portfolio_events,
+    is_ilw_programme,
+    scope_from_params,
+    select_snapshot_candidates,
+)
 from app.services.sim_sets import _trim_memory
 
 DEFAULT_RETURN_PERIODS = [10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
@@ -447,7 +455,7 @@ def evaluate_programme_dag(
     views: list[ViewOfRisk] | None = None,
     industry_yelt: YeltTable | None = None,
     pricing_links: dict[str, PricingLink] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     *,
     compute_metrics: bool = True,
     need_events: bool = True,
@@ -534,12 +542,16 @@ def evaluate_programme_dag(
             if node.node_type == NodeType.INDUSTRY_INDEX_SOURCE and industry_yelt is not None:
                 used_industry_yelt = True
             if node.node_type == NodeType.PORTFOLIO_ROLLUP and portfolio_unl_resolver is not None:
-                as_of = str(node.params.get("asOfDate") or programme.portfolio_snapshot_date or "").strip() or None
-                snap_cache_key = as_of or ""
+                scope = scope_from_params(
+                    node.params,
+                    as_of_fallback=programme.portfolio_snapshot_date,
+                    exclude_programme_id=programme.programme_id,
+                )
+                snap_cache_key = scope.cache_token()
                 if snap_cache_key not in resolved_snapshots:
-                    resolved_snapshots[snap_cache_key] = portfolio_unl_resolver(as_of, view)
+                    resolved_snapshots[snap_cache_key] = portfolio_unl_resolver(scope, view)
                 snap_hash = resolved_snapshots[snap_cache_key][1]
-                used_snapshots[as_of or "current"] = snap_hash
+                used_snapshots[scope.manifest_key()] = snap_hash
             node_key = canonical_hash({
                 "src": view_source_hash if not in_edges else "",
                 "ind": industry_yelt.content_hash if (industry_yelt and node.node_type == NodeType.INDUSTRY_INDEX_SOURCE) else "",
@@ -614,8 +626,12 @@ def evaluate_programme_dag(
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.PORTFOLIO_ROLLUP:
                     if portfolio_unl_resolver is not None:
-                        as_of = str(node.params.get("asOfDate") or programme.portfolio_snapshot_date or "").strip() or None
-                        ev_out = resolved_snapshots[as_of or ""][0]
+                        scope = scope_from_params(
+                            node.params,
+                            as_of_fallback=programme.portfolio_snapshot_date,
+                            exclude_programme_id=programme.programme_id,
+                        )
+                        ev_out = resolved_snapshots[scope.cache_token()][0]
                     else:
                         ev_out = combined
                     ann, mx = _ann_and_mx(ev_out)
@@ -1130,7 +1146,7 @@ def evaluate_portfolio_rollup(
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     include_hedges: bool = True,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> PortfolioRollupResponse:
@@ -1282,18 +1298,30 @@ def evaluate_portfolio_rollup(
 
     fallback_unl_cache: dict[str, tuple[np.ndarray, str]] = {}
 
-    def _effective_unl_resolver(as_of: str | None, v: ViewOfRisk) -> tuple[np.ndarray, str]:
+    def _effective_unl_resolver(scope: PortfolioScope, v: ViewOfRisk) -> tuple[np.ndarray, str]:
         if portfolio_unl_resolver is not None:
-            return portfolio_unl_resolver(as_of, v)
-        key = f"{as_of or ''}:{v.value}"
+            return portfolio_unl_resolver(scope, v)
+        key = f"{scope.cache_token()}:{v.value}"
         if key not in fallback_unl_cache:
-            unl_deals = [p for p in long_progs if not is_ilw_programme(p.structure, p.instrument)]
+            pool = list((all_programmes or {}).values()) or list(long_progs)
+            if scope.book_source != "PLANNED":
+                pool = select_snapshot_candidates(
+                    pool,
+                    as_of_date=scope.as_of_date,
+                    exclude_programme_id=scope.exclude_programme_id,
+                )
+            included = apply_scope(pool, scope)
+            industry = industry_yelt if any(is_ilw_programme(d.structure, d.instrument) for d in included) else None
+            if len(fallback_unl_cache) >= 4:
+                fallback_unl_cache.pop(next(iter(fallback_unl_cache)))
             fallback_unl_cache[key] = compute_unl_portfolio_events(
-                unl_deals,
+                included,
                 yelt,
                 v,
                 all_deals=all_programmes,
-                as_of_date=as_of,
+                as_of_date=scope.as_of_date,
+                industry_yelt=industry,
+                scope_token=scope.cache_token(),
             )
         return fallback_unl_cache[key]
 
@@ -1559,7 +1587,7 @@ def evaluate_portfolio_hedge_comparison(
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> PortfolioHedgeComparisonResponse:
     """Compare portfolio metrics with hedges (net) vs without hedges (long-only) and evaluate accretion."""
     without_hedges = evaluate_portfolio_rollup(
@@ -1775,7 +1803,7 @@ def evaluate_portfolio_comparison(
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> PortfolioCompareResponse:
     """Compare any two portfolio slices (e.g., YoY 2027 vs 2026, Plan vs Current, Net vs Gross) sequentially."""
     rollup_a = evaluate_portfolio_rollup(

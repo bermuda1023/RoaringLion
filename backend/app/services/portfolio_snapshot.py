@@ -7,6 +7,9 @@ point-in-time date (`asOfDate`), on the shared event catalogue so all downstream
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -53,43 +56,582 @@ def _in_force_on(inception: str | None, expiry: str | None, as_of_date: str) -> 
     return True
 
 
+# A full event vector is large. A request that prices several hedges keeps only a few
+# distinct scopes; older vectors are dropped so the API stays inside its memory cap.
+SNAPSHOT_CACHE_LIMIT = 4
+
+SCOPE_PARAM_KEYS = (
+    "bookSource",
+    "plannedPortfolioId",
+    "includeProgrammeIds",
+    "excludeProgrammeIds",
+    "includeLayerIds",
+    "excludeLayerIds",
+)
+
+_IN_FORCE_DATED = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED}
+_IN_FORCE_OPEN = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS}
+
+
+def _id_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    seen: list[str] = []
+    for item in raw:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.append(text)
+    return tuple(sorted(seen))
+
+
+def layer_scope_key(programme_id: str, node_id: str) -> str:
+    return f"{programme_id}|{node_id}"
+
+
+def deal_kind(structure: Any, instrument: Any, is_inwards_retro: bool) -> str:
+    """UNL, INWARDS_RETRO, or ILW. Hedges are not a kind here; they are left out of the candidate set."""
+    if is_ilw_programme(structure, instrument):
+        return "ILW"
+    if is_inwards_retro:
+        return "INWARDS_RETRO"
+    return "UNL"
+
+
+def default_included(deal: Any) -> bool:
+    """Standard assumed UNL is on. Inwards retro and inwards ILW are off until opted in."""
+    if is_hedge_direction(getattr(deal, "direction", None)):
+        return False
+    kind = deal_kind(
+        getattr(deal, "structure", ""),
+        getattr(deal, "instrument", ""),
+        bool(getattr(deal, "is_inwards_retro", False)),
+    )
+    return kind == "UNL"
+
+
+@dataclass(frozen=True)
+class PortfolioScope:
+    """Saved exceptions to the live default, plus which book the hedge covers.
+
+    Programme and layer ids are explicit opt-ins and opt-outs. Deals bound later follow the
+    default rule unless their id is already in one of these lists.
+    """
+
+    as_of_date: str | None = None
+    book_source: str = "CURRENT"
+    planned_portfolio_id: str | None = None
+    include_programme_ids: tuple[str, ...] = ()
+    exclude_programme_ids: tuple[str, ...] = ()
+    include_layer_ids: tuple[str, ...] = ()
+    exclude_layer_ids: tuple[str, ...] = ()
+    exclude_programme_id: str | None = None
+
+    def cache_token(self) -> str:
+        return canonical_hash({
+            "as_of_date": self.as_of_date or "",
+            "book_source": self.book_source,
+            "planned_portfolio_id": self.planned_portfolio_id or "",
+            "include_programme_ids": list(self.include_programme_ids),
+            "exclude_programme_ids": list(self.exclude_programme_ids),
+            "include_layer_ids": list(self.include_layer_ids),
+            "exclude_layer_ids": list(self.exclude_layer_ids),
+            "exclude_programme_id": self.exclude_programme_id or "",
+        })
+
+    def manifest_key(self) -> str:
+        if self.book_source == "PLANNED":
+            base = f"plan:{self.planned_portfolio_id or 'missing'}"
+        else:
+            base = self.as_of_date or "current"
+        return f"{base}:{self.cache_token()[:12]}"
+
+
+PortfolioUnlResolver = Callable[[PortfolioScope, ViewOfRisk], tuple[np.ndarray, str]]
+
+
+def scope_from_params(
+    params: dict[str, Any] | None,
+    *,
+    as_of_fallback: str | None = None,
+    exclude_programme_id: str | None = None,
+) -> PortfolioScope:
+    """Read a PORTFOLIO_ROLLUP node. Missing override fields mean the live defaults."""
+    raw = params or {}
+    book = str(raw.get("bookSource") or "CURRENT").strip().upper()
+    if book not in ("CURRENT", "PLANNED"):
+        book = "CURRENT"
+    plan_id = str(raw.get("plannedPortfolioId") or "").strip() or None
+    if book != "PLANNED":
+        plan_id = None
+    as_of = str(raw.get("asOfDate") or as_of_fallback or "").strip() or None
+    excluded = str(exclude_programme_id or "").strip() or None
+    return PortfolioScope(
+        as_of_date=as_of,
+        book_source=book,
+        planned_portfolio_id=plan_id,
+        include_programme_ids=_id_tuple(raw.get("includeProgrammeIds")),
+        exclude_programme_ids=_id_tuple(raw.get("excludeProgrammeIds")),
+        include_layer_ids=_id_tuple(raw.get("includeLayerIds")),
+        exclude_layer_ids=_id_tuple(raw.get("excludeLayerIds")),
+        exclude_programme_id=excluded,
+    )
+
+
+def preserve_scope_params(old: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
+    """Keep target-book and override fields when a source node is rebuilt."""
+    merged = dict(new)
+    previous = old or {}
+    for key in SCOPE_PARAM_KEYS:
+        if key in previous:
+            merged[key] = previous[key]
+    return merged
+
+
+def _covers_as_of(deal: Any, clean_date: str) -> bool:
+    if clean_date:
+        if deal.status not in _IN_FORCE_DATED:
+            return False
+        if deal.status == ProgrammeStatus.EXPIRED and not (
+            getattr(deal, "inception_date", None) or getattr(deal, "expiry_date", None)
+        ):
+            return False
+        return _in_force_on(getattr(deal, "inception_date", None), getattr(deal, "expiry_date", None), clean_date)
+    return deal.status in _IN_FORCE_OPEN
+
+
+def select_snapshot_candidates(
+    all_contracts: list[Any],
+    *,
+    as_of_date: str | None = None,
+    exclude_programme_id: str | None = None,
+) -> list[Any]:
+    """Assumed programmes in force, including inwards retro and inwards ILW.
+
+    Outwards hedges (`EXTERNAL_RETRO`, `INTERNAL_CEDED`) and `exclude_programme_id` stay out.
+    """
+    clean_date = (as_of_date or "").strip()
+    return [
+        c
+        for c in all_contracts
+        if c.programme_id != exclude_programme_id
+        and not is_hedge_direction(c.direction)
+        and _covers_as_of(c, clean_date)
+    ]
+
+
 def select_unl_snapshot_contracts(
     all_contracts: list[Any],
     *,
     as_of_date: str | None = None,
     exclude_programme_id: str | None = None,
 ) -> list[Any]:
-    """Select our own assumed UNL programmes in force as of `as_of_date`.
+    """Default-on assumed UNL programmes in force as of `as_of_date`.
 
-    - Excludes hedges (no circular self-hedging) and ILW/index deals (UNL book only).
+    - Excludes hedges (no circular self-hedging).
+    - Excludes ILW/index deals and inwards retro (`is_inwards_retro`). Those stay off unless a
+      PORTFOLIO_ROLLUP node opts them in.
     - When `as_of_date` is provided (ISO YYYY-MM-DD), selects programmes whose inception/expiry
-      window covers that date (allowing BOUND, BOUND_FOR_OPS, and historical EXPIRED deals
-      that were in force at that past date).
-    - If `as_of_date` is omitted/empty, returns all currently BOUND assumed UNL programmes.
+      window covers that date (BOUND, BOUND_FOR_OPS, and historical EXPIRED deals in force then).
+    - If `as_of_date` is omitted/empty, returns currently BOUND assumed UNL programmes.
     """
-    candidates = [
+    return [
         c
-        for c in all_contracts
-        if c.programme_id != exclude_programme_id
-        and not is_hedge_direction(c.direction)
-        and not is_ilw_programme(c.structure, c.instrument)
+        for c in select_snapshot_candidates(
+            all_contracts,
+            as_of_date=as_of_date,
+            exclude_programme_id=exclude_programme_id,
+        )
+        if default_included(c)
     ]
 
-    clean_date = (as_of_date or "").strip()
-    if clean_date:
-        active_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED}
-        return [
-            c
-            for c in candidates
-            if c.status in active_statuses
-            and (
-                c.status != ProgrammeStatus.EXPIRED
-                or bool(getattr(c, "inception_date", None) or getattr(c, "expiry_date", None))
-            )
-            and _in_force_on(getattr(c, "inception_date", None), getattr(c, "expiry_date", None), clean_date)
-        ]
 
-    return [c for c in candidates if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)]
+def _layer_nodes(deal: Any) -> list[Any]:
+    return [n for n in deal.graph.nodes if n.node_type in LAYER_NODE_TYPES]
+
+
+def layer_is_included(programme_id: str, node_id: str, scope: PortfolioScope, *, default_on: bool) -> bool:
+    key = layer_scope_key(programme_id, node_id)
+    if key in scope.include_layer_ids:
+        return True
+    if key in scope.exclude_layer_ids:
+        return False
+    if programme_id in scope.include_programme_ids:
+        return True
+    if programme_id in scope.exclude_programme_ids:
+        return False
+    return default_on
+
+
+def _restrict_layers(deal: Any, included_ids: set[str]) -> Any | None:
+    nodes = _layer_nodes(deal)
+    if not nodes:
+        return deal
+    present = {n.node_id for n in nodes}
+    if not included_ids.intersection(present):
+        return None
+    if present <= included_ids:
+        return deal
+    projected = deal.model_copy(deep=True)
+    drop = {n.node_id for n in _layer_nodes(projected) if n.node_id not in included_ids}
+    drop_px = {
+        n.node_id
+        for n in projected.graph.nodes
+        if n.node_type == NodeType.PRICING_OUTPUT
+        and str(n.params.get("layerNodeId") or n.params.get("layerId") or "") in drop
+    }
+    remove_ids = drop | drop_px
+    projected.graph.nodes = [n for n in projected.graph.nodes if n.node_id not in remove_ids]
+    projected.graph.edges = [
+        e for e in projected.graph.edges if e.source not in remove_ids and e.target not in remove_ids
+    ]
+    return projected
+
+
+def apply_scope(deals: list[Any], scope: PortfolioScope) -> list[Any]:
+    """Copy of each included programme with excluded layers removed. Order is programme id."""
+    included_programmes: list[Any] = []
+    for deal in deals:
+        if is_hedge_direction(getattr(deal, "direction", None)):
+            continue
+        if deal.programme_id == scope.exclude_programme_id:
+            continue
+        default_on = default_included(deal)
+        nodes = _layer_nodes(deal)
+        if not nodes:
+            if deal.programme_id in scope.include_programme_ids:
+                programme_on = True
+            elif deal.programme_id in scope.exclude_programme_ids:
+                programme_on = False
+            else:
+                programme_on = default_on
+            if programme_on:
+                included_programmes.append(deal)
+            continue
+        included_ids = {
+            n.node_id
+            for n in nodes
+            if layer_is_included(deal.programme_id, n.node_id, scope, default_on=default_on)
+        }
+        restricted = _restrict_layers(deal, included_ids)
+        if restricted is not None:
+            included_programmes.append(restricted)
+    included_programmes.sort(key=lambda d: d.programme_id)
+    return included_programmes
+
+
+def _opt_num(value: Any) -> float | None:
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _layer_terms(node: Any) -> tuple[float | None, float | None, float | None]:
+    """Return limit, attachment-or-trigger, and 100% deposit premium from a layer node."""
+    params = node.params or {}
+    if node.node_type == NodeType.OCC_XL:
+        return _opt_num(params.get("occLimit")), _opt_num(params.get("occAttachment")), _opt_num(params.get("depositPremium"))
+    if node.node_type == NodeType.AGG_XL:
+        return _opt_num(params.get("aggLimit")), _opt_num(params.get("aggAttachment")), _opt_num(params.get("depositPremium"))
+    if node.node_type == NodeType.ILW_OPTION:
+        return _opt_num(params.get("limit")), _opt_num(params.get("trigger")), _opt_num(params.get("depositPremium"))
+    if node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
+        return _opt_num(params.get("aggCap")), None, _opt_num(params.get("depositPremium"))
+    return _opt_num(params.get("occLimit") or params.get("limit")), _opt_num(params.get("occAttachment")), _opt_num(params.get("depositPremium"))
+
+
+def layer_snapshot_row(deal: Any, node: Any) -> dict[str, Any]:
+    limit, attachment, premium = _layer_terms(node)
+    params = node.params or {}
+    share = _opt_num(params.get("placedShare"))
+    if share is None:
+        share = _opt_num(getattr(deal, "signed_line", None))
+    node_type = node.node_type.value if isinstance(node.node_type, NodeType) else str(node.node_type)
+    trigger = _opt_num(params.get("trigger")) if node_type == NodeType.ILW_OPTION.value else None
+    return {
+        "nodeId": node.node_id,
+        "layerCode": str(params.get("layerCode") or ""),
+        "label": str(params.get("labelName") or node.label or ""),
+        "nodeType": node_type,
+        "limit": limit,
+        "attachment": attachment,
+        "trigger": trigger,
+        "signedLine": share,
+        "premium": premium,
+        "regionPerils": list(getattr(deal, "region_perils", []) or []),
+    }
+
+
+def programme_snapshot_row(deal: Any, *, contract: Any | None = None) -> dict[str, Any]:
+    kind = deal_kind(
+        getattr(deal, "structure", ""),
+        getattr(deal, "instrument", ""),
+        bool(getattr(deal, "is_inwards_retro", False)),
+    )
+    structure = getattr(deal, "structure", "")
+    instrument = getattr(deal, "instrument", "")
+    status = getattr(deal, "status", "")
+    unique = ""
+    secondary = None
+    if contract is not None:
+        profile = getattr(contract, "profile", None)
+        unique = str(getattr(profile, "unique_code", "") or "")
+        secondary = getattr(contract, "secondary_underwriter", None)
+    if not unique:
+        unique = str(getattr(deal, "programme_id", "") or "")
+    layers = [layer_snapshot_row(deal, node) for node in _layer_nodes(deal)]
+    return {
+        "programmeId": deal.programme_id,
+        "uniqueCode": unique,
+        "cedentName": getattr(deal, "cedent_name", "") or "",
+        "programmeName": getattr(deal, "programme_name", "") or "",
+        "treatyYear": getattr(deal, "treaty_year", None),
+        "office": getattr(deal, "office", "") or "",
+        "underwriter": getattr(deal, "underwriter", "") or "",
+        "secondaryUnderwriter": secondary,
+        "regionPerils": list(getattr(deal, "region_perils", []) or []),
+        "instrument": instrument.value if isinstance(instrument, InstrumentType) else str(instrument),
+        "structure": structure.value if isinstance(structure, StructureType) else str(structure),
+        "isInwardsRetro": bool(getattr(deal, "is_inwards_retro", False)) and not is_hedge_direction(getattr(deal, "direction", None)),
+        "dealKind": kind,
+        "status": status.value if isinstance(status, ProgrammeStatus) else str(status),
+        "inceptionDate": getattr(deal, "inception_date", None),
+        "expiryDate": getattr(deal, "expiry_date", None),
+        "limit": float(getattr(deal, "limit", 0.0) or 0.0),
+        "signedLine": float(getattr(deal, "signed_line", 0.0) or 0.0),
+        "defaultIncluded": default_included(deal),
+        "layers": layers,
+    }
+
+
+def load_planned_candidates(
+    plan_id: str,
+    all_contracts: list[Any],
+    base_sim_id: str,
+    ind_sim_id: str,
+) -> tuple[list[Any], str, str | None]:
+    """Projected book for a saved plan, without NON_RENEWED deals or outwards hedges.
+
+    Returns (deals, status, plan_name). status is `ok` or `missing`. A missing plan yields no rows.
+    """
+    from app.services.business_planning import BusinessPlanStore, build_business_plan_portfolios
+
+    plan = BusinessPlanStore().get_plan(plan_id)
+    if plan is None:
+        return [], "missing", None
+    _snapshot, proforma, _rows, _counts, _lookup = build_business_plan_portfolios(
+        plan.spec,
+        all_contracts,
+        base_sim_id=base_sim_id,
+        ind_sim_id=ind_sim_id,
+    )
+    visible = [d for d in proforma if not is_hedge_direction(d.direction)]
+    return visible, "ok", plan.name
+
+
+def candidates_for_scope(
+    all_contracts: list[Any],
+    scope: PortfolioScope,
+    *,
+    base_sim_id: str,
+    ind_sim_id: str,
+) -> tuple[list[Any], str, str | None]:
+    """Candidate programmes before override filters. Second value is plan status."""
+    if scope.book_source == "PLANNED":
+        if not scope.planned_portfolio_id:
+            return [], "missing", None
+        planned, status, name = load_planned_candidates(
+            scope.planned_portfolio_id,
+            all_contracts,
+            base_sim_id,
+            ind_sim_id,
+        )
+        if status != "ok":
+            return [], "missing", None
+        planned = [d for d in planned if d.programme_id != scope.exclude_programme_id]
+        return planned, "ok", name
+    from app.services.contracts import contract_to_programme_deal
+
+    raw = select_snapshot_candidates(
+        all_contracts,
+        as_of_date=scope.as_of_date,
+        exclude_programme_id=scope.exclude_programme_id,
+    )
+    deals = []
+    for item in raw:
+        if item.__class__.__name__ == "ProgrammeDeal":
+            deals.append(item)
+        else:
+            deals.append(contract_to_programme_deal(item))
+    return deals, "current", None
+
+
+def included_deals_for_scope(
+    all_contracts: list[Any],
+    scope: PortfolioScope,
+    *,
+    base_sim_id: str,
+    ind_sim_id: str,
+) -> tuple[list[Any], str, str | None]:
+    candidates, status, name = candidates_for_scope(
+        all_contracts,
+        scope,
+        base_sim_id=base_sim_id,
+        ind_sim_id=ind_sim_id,
+    )
+    if status == "missing":
+        return [], status, name
+    return apply_scope(candidates, scope), status, name
+
+
+class SnapshotCache:
+    """Small LRU of snapshot vectors. Each entry is one event-length array."""
+
+    def __init__(self, max_entries: int = SNAPSHOT_CACHE_LIMIT) -> None:
+        self.max_entries = max(1, max_entries)
+        self._data: OrderedDict[str, tuple[np.ndarray, str]] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def get(self, key: str) -> tuple[np.ndarray, str] | None:
+        if key not in self._data:
+            return None
+        self._data.move_to_end(key)
+        return self._data[key]
+
+    def put(self, key: str, value: tuple[np.ndarray, str]) -> None:
+        self._data[key] = value
+        self._data.move_to_end(key)
+        while len(self._data) > self.max_entries:
+            self._data.popitem(last=False)
+
+
+def serialize_planned_books(plan_ids: set[str], *, base_sim_id: str) -> dict[str, list[dict[str, Any]]]:
+    """JSON programmes for each saved plan a remote worker must be able to price. Missing plans are omitted."""
+    from app.services.contracts import DEFAULT_INDUSTRY_SIM_SET_ID, ContractStore
+
+    if not plan_ids:
+        return {}
+    contracts = ContractStore().list_contracts()
+    books: dict[str, list[dict[str, Any]]] = {}
+    for plan_id in sorted(plan_ids):
+        deals, status, _name = load_planned_candidates(plan_id, contracts, base_sim_id, DEFAULT_INDUSTRY_SIM_SET_ID)
+        if status != "ok":
+            continue
+        books[plan_id] = [deal.model_dump(mode="json") for deal in deals]
+    return books
+
+
+def referenced_plan_ids(deals: list[Any] | None) -> set[str]:
+    found: set[str] = set()
+    for deal in deals or []:
+        graph = getattr(deal, "graph", None)
+        nodes = getattr(graph, "nodes", None) or []
+        for node in nodes:
+            node_type = getattr(node, "node_type", None)
+            type_value = node_type.value if isinstance(node_type, NodeType) else str(node_type or "")
+            if type_value != NodeType.PORTFOLIO_ROLLUP.value:
+                continue
+            params = getattr(node, "params", None) or {}
+            if str(params.get("bookSource") or "").strip().upper() != "PLANNED":
+                continue
+            plan_id = str(params.get("plannedPortfolioId") or "").strip()
+            if plan_id:
+                found.add(plan_id)
+    return found
+
+
+def _as_deals(items: list[Any]) -> list[Any]:
+    from app.services.contracts import contract_to_programme_deal
+
+    out = []
+    for item in items:
+        if item.__class__.__name__ == "ProgrammeDeal":
+            out.append(item)
+        else:
+            out.append(contract_to_programme_deal(item))
+    return out
+
+
+def make_snapshot_resolver(
+    *,
+    load_current: Callable[[], list[Any]],
+    load_yelt: Callable[[], YeltTable],
+    load_industry_yelt: Callable[[], YeltTable | None] | None = None,
+    plan_loader: Callable[[str], tuple[list[Any], str]] | None = None,
+    extra_deals: Callable[[], list[Any]] | None = None,
+    max_entries: int = SNAPSHOT_CACHE_LIMIT,
+) -> PortfolioUnlResolver:
+    """Resolve a scope to an event vector. The cache key is the whole scope, not the date alone."""
+    cache = SnapshotCache(max_entries)
+    plan_cache: dict[str, tuple[list[Any], str]] = {}
+
+    def _plans(plan_id: str) -> tuple[list[Any], str]:
+        if plan_id not in plan_cache:
+            if plan_loader is None:
+                plan_cache[plan_id] = ([], "missing")
+            else:
+                plan_cache[plan_id] = plan_loader(plan_id)
+        return plan_cache[plan_id]
+
+    def _resolve(scope: PortfolioScope, view: ViewOfRisk) -> tuple[np.ndarray, str]:
+        key = f"{scope.cache_token()}:{view.value}"
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        yelt = load_yelt()
+        if scope.book_source == "PLANNED":
+            plan_id = scope.planned_portfolio_id or ""
+            planned, status = _plans(plan_id) if plan_id else ([], "missing")
+            if status != "ok":
+                result = (
+                    np.zeros_like(yelt.losses, dtype=np.float64),
+                    canonical_hash({"missingPlan": plan_id, "view": view.value, "scope": scope.cache_token()}),
+                )
+                cache.put(key, result)
+                return result
+            candidates = [d for d in planned if d.programme_id != scope.exclude_programme_id]
+        else:
+            candidates = _as_deals(
+                select_snapshot_candidates(
+                    load_current(),
+                    as_of_date=scope.as_of_date,
+                    exclude_programme_id=scope.exclude_programme_id,
+                )
+            )
+        included = apply_scope(candidates, scope)
+        if not included:
+            result = (
+                np.zeros_like(yelt.losses, dtype=np.float64),
+                canonical_hash({"empty": True, "view": view.value, "scope": scope.cache_token()}),
+            )
+            cache.put(key, result)
+            return result
+        industry = None
+        if load_industry_yelt is not None and any(is_ilw_programme(d.structure, d.instrument) for d in included):
+            industry = load_industry_yelt()
+        catalog = {d.programme_id: d for d in candidates}
+        catalog.update({d.programme_id: d for d in included})
+        if extra_deals is not None:
+            for extra in extra_deals():
+                catalog.setdefault(extra.programme_id, extra)
+        result = compute_unl_portfolio_events(
+            included,
+            yelt,
+            view,
+            all_deals=catalog,
+            as_of_date=scope.as_of_date,
+            industry_yelt=industry,
+            scope_token=scope.cache_token(),
+        )
+        cache.put(key, result)
+        return result
+
+    _resolve.cache = cache  # type: ignore[attr-defined]
+    return _resolve
 
 
 def select_in_force_hedges(all_contracts: list[Any], *, as_of_date: str | None = None) -> list[Any]:
@@ -195,8 +737,10 @@ def compute_unl_portfolio_events(
     *,
     all_deals: dict[str, Any] | None = None,
     as_of_date: str | None = None,
+    industry_yelt: YeltTable | None = None,
+    scope_token: str = "",
 ) -> tuple[np.ndarray, str]:
-    """Compute event-level UNL portfolio loss vector across the given assumed UNL deals."""
+    """Sum event-level losses of the given programmes. Pass only the layers that stay in scope."""
     from app.engine.slice_runner import evaluate_programme_dag
 
     catalog = dict(all_deals or {})
@@ -212,11 +756,13 @@ def compute_unl_portfolio_events(
     total = np.zeros_like(yelt.losses, dtype=np.float64)
     sig_parts: list[dict[str, Any]] = []
     for prog in sorted(deals, key=lambda p: p.programme_id):
+        use_industry = industry_yelt if is_ilw_programme(prog.structure, prog.instrument) else None
         _, vecs = evaluate_programme_dag(
             prog,
             yelt,
             LineageRegistry(persist=False),
             views=[view],
+            industry_yelt=use_industry,
             compute_metrics=False,
             need_events=True,
         )
@@ -224,9 +770,11 @@ def compute_unl_portfolio_events(
         contrib = _rolled_up_programme_events(prog, ev_map, catalog)
         if contrib is not None:
             total += contrib
+        layer_ids = [n.node_id for n in _layer_nodes(prog)]
         sig_parts.append({
             "id": prog.programme_id,
             "graph": prog.graph.content_hash,
+            "layers": layer_ids,
             "uplift": prog.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
             "signed": prog.signed_line,
         })
@@ -235,6 +783,7 @@ def compute_unl_portfolio_events(
         "as_of_date": as_of_date or "",
         "view": view.value,
         "sim_set": yelt.content_hash,
+        "scope": scope_token,
         "deals": sig_parts,
     })
     return total, snap_hash

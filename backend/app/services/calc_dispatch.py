@@ -64,7 +64,11 @@ from app.services.optimizer_dispatch import (
     is_modal_configured,
     modal_target_config,
 )
-from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
+from app.services.portfolio_snapshot import (
+    PortfolioUnlResolver,
+    make_snapshot_resolver,
+    referenced_plan_ids,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -268,6 +272,7 @@ def _unl_fields(
     yelt: YeltTable,
     unl_yelt: YeltTable | None,
     exclude_programme_id: str | None,
+    scope_deals: list[Any] | None = None,
 ) -> dict[str, Any]:
     if loader is None:
         return {}
@@ -275,47 +280,45 @@ def _unl_fields(
     known = {deal.programme_id for deal in deals}
     extra = {key: deal for key, deal in catalog.items() if key not in known}
     snapshot = unl_yelt if unl_yelt is not None else yelt
-    return {
+    fields: dict[str, Any] = {
         "unl_deals": _dump_deals(deals),
         "unl_extra": _dump_deal_map(extra) or {},
         "unl_yelt": encode_yelt(snapshot, is_industry=False),
         "exclude_programme_id": exclude_programme_id,
     }
+    plan_ids = referenced_plan_ids(scope_deals)
+    if plan_ids:
+        from app.services.portfolio_snapshot import serialize_planned_books
+
+        fields["planned_books"] = serialize_planned_books(plan_ids, base_sim_id=snapshot.sim_set_id)
+    return fields
 
 
 def _resolver_from_payload(
     payload: dict[str, Any],
     fallback_yelt: YeltTable,
-) -> Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None:
+) -> PortfolioUnlResolver | None:
     if "unl_deals" not in payload:
         return None
     deals = _load_deals(payload["unl_deals"])
-    catalog = {deal.programme_id: deal for deal in deals}
-    for key, raw in (payload.get("unl_extra") or {}).items():
-        catalog[key] = ProgrammeDeal.model_validate(raw)
+    extras = [ProgrammeDeal.model_validate(raw) for raw in (payload.get("unl_extra") or {}).values()]
     yelt = decode_yelt(payload["unl_yelt"]) if payload.get("unl_yelt") is not None else fallback_yelt
-    exclude = payload.get("exclude_programme_id")
-    cache: dict[tuple[str, str], tuple[np.ndarray, str]] = {}
+    industry = _load_yelt(payload.get("industry_yelt"))
+    planned_raw = payload.get("planned_books") or {}
 
-    def _resolve(as_of_date: str | None, view: ViewOfRisk) -> tuple[np.ndarray, str]:
-        clean = (as_of_date or "").strip()
-        key = (clean, view.value)
-        if key not in cache:
-            snap = select_unl_snapshot_contracts(
-                deals,
-                as_of_date=clean or None,
-                exclude_programme_id=exclude,
-            )
-            cache[key] = compute_unl_portfolio_events(
-                snap,
-                yelt,
-                view,
-                all_deals=catalog,
-                as_of_date=clean or None,
-            )
-        return cache[key]
+    def _plan_loader(plan_id: str):
+        blob = planned_raw.get(plan_id)
+        if not blob:
+            return [], "missing"
+        return [ProgrammeDeal.model_validate(item) for item in blob], "ok"
 
-    return _resolve
+    return make_snapshot_resolver(
+        load_current=lambda: deals,
+        load_yelt=lambda: yelt,
+        load_industry_yelt=lambda: industry,
+        plan_loader=_plan_loader,
+        extra_deals=lambda: extras,
+    )
 
 
 def _capture(run: Callable[[LineageRegistry], Any]) -> tuple[Any, list[dict[str, Any]]]:
@@ -577,7 +580,7 @@ def dispatch_programme_dag(
     views: list[ViewOfRisk] | None = None,
     industry_yelt: YeltTable | None = None,
     pricing_links: dict[str, PricingLink] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     *,
     compute_metrics: bool = True,
     need_events: bool = True,
@@ -622,7 +625,7 @@ def dispatch_programme_dag(
             "need_occurrence": need_occurrence,
             "return_vectors": return_vectors,
             "event_node_ids": event_node_ids,
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [programme]),
         }
 
     def hydrate(envelope: dict[str, Any]) -> tuple[DagEvalResponse, dict[str, Any]]:
@@ -651,7 +654,7 @@ def dispatch_portfolio_rollup(
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     include_hedges: bool = True,
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
@@ -688,7 +691,7 @@ def dispatch_portfolio_rollup(
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "include_hedges": include_hedges,
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes),
         }
 
     def hydrate(envelope: dict[str, Any]) -> PortfolioRollupResponse:
@@ -709,7 +712,7 @@ def dispatch_portfolio_hedge_comparison(
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
@@ -740,7 +743,7 @@ def dispatch_portfolio_hedge_comparison(
             "total_capital": total_capital,
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes),
         }
 
     def hydrate(envelope: dict[str, Any]) -> PortfolioHedgeComparisonResponse:
@@ -772,7 +775,7 @@ def dispatch_portfolio_comparison(
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
@@ -813,7 +816,13 @@ def dispatch_portfolio_comparison(
             "yelt": encode_yelt(yelt, is_industry=False),
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id),
+            **_unl_fields(
+                unl_snapshot_loader,
+                yelt,
+                unl_yelt,
+                exclude_programme_id,
+                list(programmes_a) + list(programmes_b),
+            ),
         }
 
     def hydrate(envelope: dict[str, Any]) -> PortfolioCompareResponse:
@@ -926,7 +935,7 @@ def dispatch_deal_analytics(
             "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "all_programmes": _dump_deal_map(all_programmes),
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [subject, *book]),
         }
 
     def hydrate(envelope: dict[str, Any]) -> DealAnalyticsResponse:
@@ -975,7 +984,7 @@ def dispatch_tail_basis(
             ],
             "include_in_force_hedges": include_in_force_hedges,
             "view": view.value,
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, list(programmes.values())),
         }
 
     def hydrate(envelope: dict[str, Any]) -> TailBasisView:

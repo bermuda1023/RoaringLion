@@ -40,6 +40,7 @@ from app.services.contracts import (
     smart_label,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.portfolio_snapshot import PortfolioUnlResolver
 
 PlanDisposition = Literal["CARRYOVER", "RENEWED", "NON_RENEWED", "PIPELINE", "NEW_DEAL"]
 
@@ -877,7 +878,7 @@ def evaluate_business_plan(
     lineage: LineageRegistry,
     base_sim_id: str,
     ind_sim_id: str,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
 ) -> BusinessPlanEvaluateResponse:
     snapshot_deals, proforma_deals, rows, counts, proforma_lookup = build_business_plan_portfolios(
@@ -1076,7 +1077,7 @@ def evaluate_current_vs_planned_variance(
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
     base_sim_id: str | None = None,
     ind_sim_id: str | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
 ) -> BusinessPlanVarianceResponse:
     """Compare Current Live Bound Book and Bound+Pipeline against a Target Business Plan."""

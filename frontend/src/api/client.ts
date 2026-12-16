@@ -15,6 +15,7 @@ import type {
   ViewOfRisk,
 } from '../types/contracts';
 import type { DealAnalyticsResponse } from '../types/dealAnalytics';
+import type { BusinessPlanSummary } from '../types/businessPlanning';
 
 export interface ProgrammeProfile {
   uniqueCode: string;
@@ -343,10 +344,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getPortfolioSnapshotInfo: (asOfDate?: string | null) =>
-    fetchJson<PortfolioSnapshotInfo>(
-      `/api/portfolio/snapshot-info${asOfDate ? `?asOfDate=${encodeURIComponent(asOfDate)}` : ''}`,
-    ),
+  getPortfolioSnapshotInfo: (
+    asOfOrOpts?:
+      | string
+      | null
+      | {
+          asOfDate?: string | null;
+          plannedPortfolioId?: string | null;
+          excludeContractId?: string | null;
+        },
+  ) => {
+    const opts =
+      typeof asOfOrOpts === 'string' || asOfOrOpts == null ? { asOfDate: asOfOrOpts ?? null } : asOfOrOpts;
+    const query = new URLSearchParams();
+    if (opts.asOfDate) query.set('asOfDate', opts.asOfDate);
+    if (opts.plannedPortfolioId) query.set('plannedPortfolioId', opts.plannedPortfolioId);
+    if (opts.excludeContractId) query.set('excludeContractId', opts.excludeContractId);
+    const qs = query.toString();
+    return fetchJson<PortfolioSnapshotInfo>(`/api/portfolio/snapshot-info${qs ? `?${qs}` : ''}`);
+  },
+  listBusinessPlans: () => fetchJson<BusinessPlanSummary[]>('/api/business-plans'),
   runDeterministic: (payload: {
     programmeId: string;
     view: ViewOfRisk;

@@ -1,6 +1,15 @@
 import type { GraphSpec } from '../types/contracts';
 import { LABEL_META_KEYS, LAYER_META_KEYS, OUTPUT_LINK_KEYS } from './nodeLabels';
 
+const SCOPE_PARAM_KEYS = new Set([
+  'bookSource',
+  'plannedPortfolioId',
+  'includeProgrammeIds',
+  'excludeProgrammeIds',
+  'includeLayerIds',
+  'excludeLayerIds',
+]);
+
 const NULLABLE_OPTIONAL_KEYS = new Set([
   'perEventCap',
   'eventCap',
@@ -14,7 +23,12 @@ const NULLABLE_OPTIONAL_KEYS = new Set([
 function cleanParamDict(params: Record<string, unknown>): Record<string, unknown> {
   const cleaned: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(params)) {
-    if (LABEL_META_KEYS.includes(k) || LAYER_META_KEYS.includes(k) || OUTPUT_LINK_KEYS.includes(k)) {
+    if (
+      LABEL_META_KEYS.includes(k) ||
+      LAYER_META_KEYS.includes(k) ||
+      OUTPUT_LINK_KEYS.includes(k) ||
+      SCOPE_PARAM_KEYS.has(k)
+    ) {
       cleaned[k] = v;
       continue;
     }

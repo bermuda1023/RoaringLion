@@ -468,19 +468,51 @@ export interface PortfolioHedgeComparisonResponse {
   manifest: RunManifest;
 }
 
+export interface PortfolioSnapshotLayer {
+  nodeId: string;
+  layerCode: string;
+  label: string;
+  nodeType: string;
+  limit: number | null;
+  attachment: number | null;
+  trigger: number | null;
+  signedLine: number | null;
+  premium: number | null;
+  regionPerils: string[];
+}
+
+export interface PortfolioSnapshotProgramme {
+  programmeId: string;
+  uniqueCode: string;
+  cedentName: string;
+  programmeName: string;
+  treatyYear: number | null;
+  office: string;
+  underwriter: string;
+  secondaryUnderwriter: string | null;
+  regionPerils: string[];
+  instrument: string;
+  structure: string;
+  isInwardsRetro: boolean;
+  dealKind: string;
+  status: string;
+  inceptionDate: string | null;
+  expiryDate: string | null;
+  limit: number;
+  signedLine: number;
+  defaultIncluded: boolean;
+  layers: PortfolioSnapshotLayer[];
+}
+
 export interface PortfolioSnapshotInfo {
   asOfDate: string | null;
+  bookSource?: string;
+  plannedPortfolioId?: string | null;
+  planStatus?: string;
+  planName?: string | null;
   programmeCount: number;
-  programmes: {
-    programmeId: string;
-    uniqueCode: string;
-    cedentName: string;
-    programmeName: string;
-    treatyYear: number;
-    status: string;
-    limit: number;
-    regionPerils: string[];
-  }[];
+  includedByDefaultCount?: number;
+  programmes: PortfolioSnapshotProgramme[];
   regionPerils: string[];
   lossFiles?: {
     fileId: string;

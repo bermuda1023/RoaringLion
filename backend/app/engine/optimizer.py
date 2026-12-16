@@ -40,7 +40,14 @@ from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.engine.constraint_scope import layer_in_scope, scope_is_whole_book, scope_phrase, tail_statistic
 from app.services.loss_files import split_region_peril
-from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
+from app.services.portfolio_snapshot import (
+    PortfolioScope,
+    PortfolioUnlResolver,
+    apply_scope,
+    compute_unl_portfolio_events,
+    is_ilw_programme,
+    select_snapshot_candidates,
+)
 from app.services.sim_sets import _trim_memory
 
 TERM_NODE_TYPES = (
@@ -963,7 +970,7 @@ def _evaluate_for_rollup(
     view: ViewOfRisk,
     *,
     industry_yelt: YeltTable | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     snapshot_hashes_out: dict[str, str] | None = None,
     occurrence_out: dict[str, np.ndarray] | None = None,
 ) -> tuple[ProgrammeDeal, dict[str, np.ndarray], dict[str, np.ndarray], set[str]]:
@@ -1100,7 +1107,7 @@ def _build_vectors(
     ind_yelt: YeltTable,
     req: OptimizerRequest,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     snapshot_hashes_out: dict[str, str] | None = None,
     *,
     build_matrix: bool = True,
@@ -1120,20 +1127,30 @@ def _build_vectors(
     link_source = all_programmes if all_programmes is not None else {p.programme_id: p for p in programmes}
     link_targets = {pid: p for pid, p in link_source.items() if p.status in link_allowed}
 
-    fallback_unl_cache: dict[tuple[str, str], tuple[np.ndarray, str]] = {}
+    fallback_unl_cache: dict[str, tuple[np.ndarray, str]] = {}
 
-    def _effective_unl_resolver(as_of: str | None, v: ViewOfRisk) -> tuple[np.ndarray, str]:
+    def _effective_unl_resolver(scope: PortfolioScope, v: ViewOfRisk) -> tuple[np.ndarray, str]:
         if portfolio_unl_resolver is not None:
-            return portfolio_unl_resolver(as_of, v)
-        key = ((as_of or "").strip(), v.value)
+            return portfolio_unl_resolver(scope, v)
+        key = f"{scope.cache_token()}:{v.value}"
         if key not in fallback_unl_cache:
-            unl_deals = select_unl_snapshot_contracts(list(link_source.values()), as_of_date=as_of)
+            pool = select_snapshot_candidates(
+                list(link_source.values()),
+                as_of_date=scope.as_of_date,
+                exclude_programme_id=scope.exclude_programme_id,
+            )
+            included = apply_scope(pool, scope)
+            industry = ind_yelt if any(is_ilw_programme(d.structure, d.instrument) for d in included) else None
+            if len(fallback_unl_cache) >= 4:
+                fallback_unl_cache.pop(next(iter(fallback_unl_cache)))
             fallback_unl_cache[key] = compute_unl_portfolio_events(
-                unl_deals,
+                included,
                 yelt,
                 v,
                 all_deals=link_source,
-                as_of_date=as_of,
+                as_of_date=scope.as_of_date,
+                industry_yelt=industry,
+                scope_token=scope.cache_token(),
             )
         return fallback_unl_cache[key]
 
@@ -1450,7 +1467,7 @@ def list_optimizable_layers(
     mode: OptimizerMode = "FORWARD_PLANNING",
     included_statuses: list[ProgrammeStatus] | None = None,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> list[OptimizerLayerCatalogItem]:
     """Return every layer-level decision variable with 1x economics and default participation bounds."""
     req = OptimizerRequest(
@@ -2549,7 +2566,7 @@ def _build_vectors_with_occurrence(
     ind_yelt: YeltTable,
     req: OptimizerRequest,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     snapshot_hashes_out: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray | None]:
     holder: list[np.ndarray] | None = [] if _request_needs_occurrence(req) else None
@@ -3798,7 +3815,7 @@ def guard_returned_optimizer_result(
     yelt: YeltTable | None = None,
     ind_yelt: YeltTable | None = None,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> Any:
     """A point over a set row is not Optimal, including a book a stale worker returned.
 
@@ -4598,7 +4615,7 @@ def solve_portfolio_optimization(
     ind_yelt: YeltTable,
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> OptimizerResponse:
     """Solve constrained portfolio optimization via HiGHS LP/MILP with tail-scenario reduction & shadow prices."""
     t0 = time.perf_counter()
@@ -4804,7 +4821,7 @@ def compute_efficient_frontier(
     lineage: LineageRegistry,
     num_points: int = 6,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> list[FrontierPoint]:
     """Sweep 1-in-250 TVaR budgets to generate the Pareto Efficient Frontier."""
     items, mat, occ_mat = _build_vectors_with_occurrence(
@@ -5385,7 +5402,7 @@ def explore_efficient_frontier(
     lineage: LineageRegistry,
     num_points: int = 12,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> FrontierExplorerResponse:
     """Build full interactive Pareto Frontier Explorer with per-point layer shares, Euler Co-TVaR, Co-VaR, and RP stacks."""
     t0 = time.perf_counter()
@@ -6141,7 +6158,7 @@ def compute_optimizer_baseline(
     yelt: YeltTable,
     ind_yelt: YeltTable,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
 ) -> OptimizerBaselineResponse:
     """Compute exact current-portfolio baseline metrics & pass/breach readouts for every configured constraint."""
     t0 = time.perf_counter()

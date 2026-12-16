@@ -76,9 +76,12 @@ from app.services.intake_gate import run_exclusive
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
 from app.services.portfolio_snapshot import (
-    compute_unl_portfolio_events,
-    is_ilw_programme,
-    select_unl_snapshot_contracts,
+    candidates_for_scope,
+    default_included,
+    load_planned_candidates,
+    make_snapshot_resolver,
+    programme_snapshot_row,
+    scope_from_params,
     snapshot_loss_files,
 )
 from app.services.sim_sets import SimSetStore
@@ -504,30 +507,23 @@ def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
 
 
 def _make_portfolio_unl_resolver(*, exclude_programme_id: str | None = None):
-    cache: dict[tuple[str, str], tuple[np.ndarray, str]] = {}
+    def _plan_loader(plan_id: str):
+        deals, status, _name = load_planned_candidates(
+            plan_id,
+            CONTRACT_STORE.list_contracts(),
+            _base_yelt.sim_set_id,
+            _ind_yelt.sim_set_id,
+        )
+        if exclude_programme_id:
+            deals = [d for d in deals if d.programme_id != exclude_programme_id]
+        return deals, status
 
-    def _resolve(as_of_date: str | None, view: ViewOfRisk) -> tuple[np.ndarray, str]:
-        key = ((as_of_date or "").strip(), view.value)
-        if key not in cache:
-            all_contracts = CONTRACT_STORE.list_contracts()
-            all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
-            snap_contracts = select_unl_snapshot_contracts(
-                all_contracts,
-                as_of_date=as_of_date,
-                exclude_programme_id=exclude_programme_id,
-            )
-            snap_deals = [all_deals[c.programme_id] for c in snap_contracts]
-            base_yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
-            cache[key] = compute_unl_portfolio_events(
-                snap_deals,
-                base_yelt,
-                view,
-                all_deals=all_deals,
-                as_of_date=as_of_date,
-            )
-        return cache[key]
-
-    return _resolve
+    return make_snapshot_resolver(
+        load_current=CONTRACT_STORE.list_contracts,
+        load_yelt=lambda: SIM_STORE.get_yelt(_base_yelt.sim_set_id),
+        load_industry_yelt=lambda: SIM_STORE.get_yelt(_ind_yelt.sim_set_id),
+        plan_loader=_plan_loader,
+    )
 
 
 def _evaluate_contract(
@@ -825,26 +821,43 @@ def get_portfolio_comparison(
 @app.get("/api/portfolio/snapshot-info")
 def get_portfolio_snapshot_info(
     as_of_date: str | None = Query(default=None, alias="asOfDate"),
+    planned_portfolio_id: str | None = Query(default=None, alias="plannedPortfolioId"),
+    exclude_contract_id: str | None = Query(default=None, alias="excludeContractId"),
 ) -> dict:
     all_contracts = CONTRACT_STORE.list_contracts()
-    selected = select_unl_snapshot_contracts(all_contracts, as_of_date=as_of_date)
-    loss_files = snapshot_loss_files(selected, as_of_date=as_of_date, fallback_sim_set_id=_base_yelt.sim_set_id)
+    by_id = {c.programme_id: c for c in all_contracts}
+    book = "PLANNED" if (planned_portfolio_id or "").strip() else "CURRENT"
+    scope = scope_from_params(
+        {
+            "asOfDate": as_of_date,
+            "bookSource": book,
+            "plannedPortfolioId": planned_portfolio_id,
+        },
+        exclude_programme_id=exclude_contract_id,
+    )
+    candidates, status, plan_name = candidates_for_scope(
+        all_contracts,
+        scope,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+    )
+    rows = [programme_snapshot_row(deal, contract=by_id.get(deal.programme_id)) for deal in candidates]
+    rows.sort(key=lambda row: (row["cedentName"], row["programmeId"]))
+    visible_for_files = [deal for deal in candidates if default_included(deal)]
+    loss_files = snapshot_loss_files(
+        visible_for_files,
+        as_of_date=scope.as_of_date or (scope.planned_portfolio_id or "planned"),
+        fallback_sim_set_id=_base_yelt.sim_set_id,
+    )
     return {
-        "asOfDate": (as_of_date or "").strip() or None,
-        "programmeCount": len(selected),
-        "programmes": [
-            {
-                "programmeId": c.programme_id,
-                "uniqueCode": c.profile.unique_code or c.programme_id,
-                "cedentName": c.cedent_name,
-                "programmeName": c.programme_name,
-                "treatyYear": c.treaty_year,
-                "status": c.status.value,
-                "limit": c.limit,
-                "regionPerils": c.region_perils,
-            }
-            for c in selected
-        ],
+        "asOfDate": scope.as_of_date,
+        "bookSource": "PLANNED" if book == "PLANNED" else "CURRENT",
+        "plannedPortfolioId": scope.planned_portfolio_id,
+        "planStatus": status,
+        "planName": plan_name,
+        "programmeCount": len(rows),
+        "includedByDefaultCount": sum(1 for row in rows if row["defaultIncluded"]),
+        "programmes": rows,
         "regionPerils": sorted({item["regionPeril"] for item in loss_files}),
         "lossFiles": loss_files,
     }

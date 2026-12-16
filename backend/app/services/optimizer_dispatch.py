@@ -39,7 +39,12 @@ from app.models.domain import ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk
 from app.services.lineage import LineageRegistry
 from app.services.loss_files import bind_sim_loss_files, load_sim_loss_files, reset_sim_loss_files
-from app.services.portfolio_snapshot import compute_unl_portfolio_events, select_unl_snapshot_contracts
+from app.services.portfolio_snapshot import (
+    PortfolioUnlResolver,
+    make_snapshot_resolver,
+    referenced_plan_ids,
+    serialize_planned_books,
+)
 from app.services.sim_sets import build_aligned_industry_catalog
 
 MODAL_TOKEN_ID_ENV = "MODAL_TOKEN_ID"
@@ -250,6 +255,11 @@ def build_optimizer_payload(
         payload["unl_linked_deals"] = {
             k: v.model_dump(mode="json") for k, v in (unl_linked_deals or {}).items()
         }
+    plan_ids = referenced_plan_ids(programmes)
+    if all_programmes:
+        plan_ids |= referenced_plan_ids(list(all_programmes.values()))
+    if plan_ids:
+        payload["planned_books"] = serialize_planned_books(plan_ids, base_sim_id=yelt.sim_set_id)
     return payload
 
 
@@ -257,26 +267,24 @@ def _make_remote_unl_resolver(
     unl_snapshot_deals: list[ProgrammeDeal],
     unl_linked_deals: dict[str, ProgrammeDeal],
     yelt: YeltTable,
-) -> Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]]:
-    cache: dict[tuple[str, str], tuple[np.ndarray, str]] = {}
-    all_d: dict[str, ProgrammeDeal] = {d.programme_id: d for d in unl_snapshot_deals}
-    all_d.update(unl_linked_deals)
+    ind_yelt: YeltTable | None,
+    planned_books: dict[str, list[dict[str, Any]]] | None,
+) -> PortfolioUnlResolver:
+    books = planned_books or {}
 
-    def _resolve(as_of_date: str | None, view: ViewOfRisk) -> tuple[np.ndarray, str]:
-        clean_date = (as_of_date or "").strip()
-        key = (clean_date, view.value)
-        if key not in cache:
-            snap_deals = select_unl_snapshot_contracts(unl_snapshot_deals, as_of_date=clean_date or None)
-            cache[key] = compute_unl_portfolio_events(
-                snap_deals,
-                yelt,
-                view,
-                all_deals=all_d,
-                as_of_date=clean_date or None,
-            )
-        return cache[key]
+    def _plan_loader(plan_id: str):
+        blob = books.get(plan_id)
+        if not blob:
+            return [], "missing"
+        return [ProgrammeDeal.model_validate(item) for item in blob], "ok"
 
-    return _resolve
+    return make_snapshot_resolver(
+        load_current=lambda: unl_snapshot_deals,
+        load_yelt=lambda: yelt,
+        load_industry_yelt=lambda: ind_yelt,
+        plan_loader=_plan_loader,
+        extra_deals=lambda: list(unl_linked_deals.values()),
+    )
 
 
 def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -313,7 +321,13 @@ def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
             k: ProgrammeDeal.model_validate(v)
             for k, v in (payload.get("unl_linked_deals") or {}).items()
         }
-        resolver = _make_remote_unl_resolver(unl_deals, unl_linked, yelt)
+        resolver = _make_remote_unl_resolver(
+            unl_deals,
+            unl_linked,
+            yelt,
+            ind_yelt,
+            payload.get("planned_books"),
+        )
 
     lineage = LineageRegistry(persist=False)
     num_points = payload.get("num_points")
@@ -450,7 +464,7 @@ def _run_optimizer_locally(
     ind_yelt: YeltTable,
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None,
     num_points: int | None,
 ) -> Any:
     kwargs: dict[str, Any] = {}
@@ -500,7 +514,7 @@ def dispatch_optimizer_run(
     ind_yelt: YeltTable,
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
-    portfolio_unl_resolver: Callable[[str | None, ViewOfRisk], tuple[np.ndarray, str]] | None = None,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
     num_points: int | None = None,
     env: Mapping[str, str] | None = None,

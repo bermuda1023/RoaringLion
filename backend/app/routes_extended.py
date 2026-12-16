@@ -252,8 +252,10 @@ from app.services.preferences import (
     save_preference,
 )
 from app.services.portfolio_snapshot import (
-    compute_unl_portfolio_events,
     is_ilw_programme,
+    load_planned_candidates,
+    make_snapshot_resolver,
+    scope_from_params,
     select_in_force_hedges,
     select_unl_snapshot_contracts,
 )
@@ -355,25 +357,23 @@ def create_extended_router(
         deals = [contract_to_programme_deal(c) for c in contract_store.list_contracts()]
         return deals, {deal.programme_id: deal for deal in deals}
 
+    def _plan_loader(plan_id: str):
+        deals, status, _name = load_planned_candidates(
+            plan_id,
+            contract_store.list_contracts(),
+            base_sim_id,
+            ind_sim_id,
+        )
+        return deals, status
+
     def _make_unl_resolver(*, exclude_programme_id: str | None = None):
-        cache: dict[tuple[str, str], tuple] = {}
-
-        def _resolve(as_of_date: str | None, view: ViewOfRisk):
-            key = ((as_of_date or "").strip(), view.value)
-            if key not in cache:
-                all_c = contract_store.list_contracts()
-                all_d = {c.programme_id: contract_to_programme_deal(c) for c in all_c}
-                snap_c = select_unl_snapshot_contracts(all_c, as_of_date=as_of_date, exclude_programme_id=exclude_programme_id)
-                cache[key] = compute_unl_portfolio_events(
-                    [all_d[c.programme_id] for c in snap_c],
-                    sim_store.get_yelt(base_sim_id),
-                    view,
-                    all_deals=all_d,
-                    as_of_date=as_of_date,
-                )
-            return cache[key]
-
-        return _resolve
+        del exclude_programme_id
+        return make_snapshot_resolver(
+            load_current=contract_store.list_contracts,
+            load_yelt=lambda: sim_store.get_yelt(base_sim_id),
+            load_industry_yelt=lambda: sim_store.get_yelt(ind_sim_id),
+            plan_loader=_plan_loader,
+        )
 
     def _optimizer_universe(
         mode: OptimizerMode,
@@ -603,49 +603,25 @@ def create_extended_router(
         return recovery, list(by_programme.values())
 
     def _make_optimizer_unl_resolver():
-        """SQL-scoped UNL snapshot resolver for optimizer routes (never calls `list_contracts()`)."""
-        cache: dict[tuple[str, str], tuple] = {}
+        """SQL-scoped snapshot resolver for optimizer routes (never calls `list_contracts()`)."""
 
-        def _resolve(as_of_date: str | None, view: ViewOfRisk):
-            clean_date = (as_of_date or "").strip()
-            key = (clean_date, view.value)
-            if key not in cache:
-                statuses = (
-                    [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED]
-                    if clean_date
-                    else [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS]
-                )
-                candidates, _ = contract_store.query_contracts(
-                    statuses=statuses,
-                    exclude_structures=[StructureType.ILW],
-                )
-                snap_contracts = select_unl_snapshot_contracts(candidates, as_of_date=clean_date or None)
-                all_d = {c.programme_id: contract_to_programme_deal(c) for c in candidates}
-                linked_ids = {
-                    str(n.params.get("contractId") or "").strip()
-                    for c in snap_contracts
-                    for n in c.graph.nodes
-                    if n.node_type == NodeType.PRICING_OUTPUT
-                } - set(all_d) - {""}
-                if linked_ids:
-                    targets, _ = contract_store.query_contracts(programme_ids=linked_ids)
-                    all_d.update({c.programme_id: contract_to_programme_deal(c) for c in targets})
-                cache[key] = compute_unl_portfolio_events(
-                    [all_d[c.programme_id] for c in snap_contracts],
-                    sim_store.get_yelt(base_sim_id),
-                    view,
-                    all_deals=all_d,
-                    as_of_date=clean_date or None,
-                )
-            return cache[key]
+        def _load_current():
+            candidates, _ = contract_store.query_contracts(
+                statuses=[ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED],
+            )
+            return candidates
 
-        return _resolve
+        return make_snapshot_resolver(
+            load_current=_load_current,
+            load_yelt=lambda: sim_store.get_yelt(base_sim_id),
+            load_industry_yelt=lambda: sim_store.get_yelt(ind_sim_id),
+            plan_loader=_plan_loader,
+        )
 
     def _load_optimizer_unl_deals() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
         """Load UNL snapshot candidate deals from SQLite without running local simulation."""
         candidates, _ = contract_store.query_contracts(
             statuses=[ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED],
-            exclude_structures=[StructureType.ILW],
         )
         unl_deals = [contract_to_programme_deal(c) for c in candidates]
         by_id = {d.programme_id: d for d in unl_deals}
@@ -1266,7 +1242,7 @@ def create_extended_router(
         snap = select_unl_snapshot_contracts(candidates, as_of_date=clean or None)
         resolver = _make_optimizer_unl_resolver()
         try:
-            events, _snap_hash = resolver(clean or None, req.view)
+            events, _snap_hash = resolver(scope_from_params({"asOfDate": clean or None}), req.view)
             in_force_rec, in_force = (
                 _in_force_hedge_recovery(clean or None, req.view, resolver)
                 if req.include_in_force_hedges
