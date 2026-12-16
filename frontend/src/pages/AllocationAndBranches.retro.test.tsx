@@ -55,7 +55,7 @@ describe('Retro market curves', () => {
     cleanup();
   });
 
-  it('shows a separate curve for aggregate XL and catastrophe XL', async () => {
+  it('hides Aggregate XL and shows the Catastrophe XL chart', async () => {
     fetchJson.mockImplementation(async (url: string) => (String(url).includes('retro-market-curves') ? serverCurves : []));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -63,9 +63,67 @@ describe('Retro market curves', () => {
         <AllocationAndBranches />
       </QueryClientProvider>,
     );
-    expect(await screen.findByText('Aggregate XL')).toBeTruthy();
-    expect(screen.getByText('Catastrophe XL')).toBeTruthy();
-    expect(screen.getByText(/rate on line vs loss on line/i)).toBeTruthy();
+    expect(await screen.findByText('Catastrophe XL')).toBeTruthy();
+    expect(screen.queryByText('Aggregate XL')).toBeNull();
+    expect(screen.getByText(/No inwards retro layers priced yet/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Fit curve to points' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('fits the Catastrophe XL curve to inwards retro points and saves it', async () => {
+    const deals = {
+      bookId: 'fund-main-j27',
+      points: [
+        {
+          programmeId: 'prog-a',
+          programmeName: 'Alpha Retro',
+          layerId: 'lyr-a',
+          layerName: 'Low',
+          status: 'QUOTED',
+          unadjustedLolPct: 4,
+          quotedRolPct: 12,
+        },
+        {
+          programmeId: 'prog-b',
+          programmeName: 'Beta Retro',
+          layerId: 'lyr-b',
+          layerName: 'High',
+          status: 'BOUND',
+          unadjustedLolPct: 14,
+          quotedRolPct: 28,
+        },
+      ],
+    };
+    fetchJson.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('inwards-retro-points')) return deals;
+      if (String(url).includes('/api/books/fund-main-j27/retro-market-curves')) {
+        if (init?.method === 'PUT') return { bookId: 'fund-main-j27', ...JSON.parse(String(init.body)) };
+        return serverCurves;
+      }
+      return [];
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AllocationAndBranches />
+      </QueryClientProvider>,
+    );
+    const fit = await screen.findByRole('button', { name: 'Fit curve to points' });
+    expect((fit as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText(/No inwards retro layers priced yet/)).toBeNull();
+    fireEvent.click(fit);
+    await waitFor(() => {
+      const puts = fetchJson.mock.calls.filter((call) => call[1]?.method === 'PUT');
+      expect(puts).toHaveLength(1);
+      const body = JSON.parse(String(puts[0][1].body));
+      expect(body.aggregate[0].rolPct).toBe(6);
+      expect(body.occurrence.length).toBeGreaterThanOrEqual(2);
+      for (const point of body.occurrence) {
+        expect(point.lolPct).toBeGreaterThanOrEqual(2);
+        expect(point.lolPct).toBeLessThanOrEqual(20);
+        expect(point.rolPct).toBeGreaterThanOrEqual(5);
+        expect(point.rolPct).toBeLessThanOrEqual(40);
+      }
+    });
   });
 
   it('loads the Cat XL chart from the book on the server instead of localStorage', async () => {

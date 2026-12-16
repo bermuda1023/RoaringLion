@@ -1019,3 +1019,95 @@ describe('ContractManager Files tab', () => {
     expect(screen.queryByText(/PORT_1_RES_COAST/)).toBeNull();
   });
 });
+
+describe('Programme business type', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  function cell(programme: string, col: string): string {
+    const row = screen.getByText(programme).closest('tr');
+    if (!row) throw new Error(`missing row ${programme}`);
+    return row.querySelector(`td[data-col="${col}"]`)?.textContent ?? '';
+  }
+
+  it('shows Long + Retro UNL for inwards retro and plain UNL for reinsurance', async () => {
+    const rows = [
+      contractFixture,
+      {
+        ...contractFixture,
+        programmeId: 'prog-inwards-retro',
+        cedentName: 'Harbour Retro',
+        programmeName: 'Assumed Retro XL',
+        direction: 'ASSUMED',
+        isHedge: false,
+        isInwardsRetro: true,
+        structure: 'OCC_XL',
+        instrument: 'UNL',
+      },
+      {
+        ...HEDGE_MOCK_CONTRACTS[2],
+      },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, json: async () => rows })),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} />
+      </QueryClientProvider>,
+    );
+    await screen.findByText('US Wind Occ + Agg Tower');
+    expect(cell('US Wind Occ + Agg Tower', 'dir')).toBe('Long');
+    expect(cell('US Wind Occ + Agg Tower', 'type')).toBe('UNL');
+    expect(cell('US Wind Occ + Agg Tower', 'type')).not.toContain('Reinsurance');
+    expect(cell('Assumed Retro XL', 'dir')).toBe('Long');
+    expect(cell('Assumed Retro XL', 'type')).toBe('Retro UNL');
+    expect(cell('Whole-Account UNL Retro XL', 'dir')).toBe('Hedge');
+    expect(cell('Whole-Account UNL Retro XL', 'type')).toBe('Retro UNL');
+  });
+
+  it('sends the inwards retro flag when a programme is created and when its metadata is saved', async () => {
+    const writes: { method: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' || method === 'PUT') {
+          writes.push({ method, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+          return { ok: true, json: async () => ({ ...contractFixture, programmeId: 'prog-new', isInwardsRetro: true }) };
+        }
+        if (url.endsWith('/api/contracts')) return { ok: true, json: async () => [contractFixture] };
+        if (url.includes('/dossier')) return { ok: true, json: async () => dossierFixture };
+        return { ok: true, json: async () => [] };
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} />
+      </QueryClientProvider>,
+    );
+    await screen.findByText('US Wind Occ + Agg Tower');
+    fireEvent.click(screen.getByRole('button', { name: '+ New Deal' }));
+    expect(screen.getByLabelText('New programme business type')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('New programme business type'), { target: { value: 'INWARDS_RETRO' } });
+    fillBlankNewDeal();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Contract' }));
+    await waitFor(() => expect(writes.some((row) => row.method === 'POST')).toBe(true));
+    const created = writes.find((row) => row.method === 'POST');
+    expect(created?.body).toMatchObject({ direction: 'ASSUMED', isHedge: false, isInwardsRetro: true });
+
+    fireEvent.click(screen.getByText('US Wind Occ + Agg Tower').closest('tr')!);
+    const business = await screen.findByLabelText('Programme business type');
+    fireEvent.change(business, { target: { value: 'INWARDS_RETRO' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Programme Profile' }));
+    await waitFor(() => expect(writes.some((row) => row.method === 'PUT')).toBe(true));
+    const saved = writes.find((row) => row.method === 'PUT');
+    expect(saved?.body).toMatchObject({ direction: 'ASSUMED', isHedge: false, isInwardsRetro: true });
+  });
+});

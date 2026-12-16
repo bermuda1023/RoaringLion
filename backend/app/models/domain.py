@@ -277,6 +277,7 @@ class ProgrammeDeal(CamelModel):
     status: ProgrammeStatus
     direction: ContractDirection = ContractDirection.ASSUMED
     is_hedge: bool = False
+    is_inwards_retro: bool = False
     structure: StructureType = StructureType.OCC_XL
     instrument: InstrumentType = InstrumentType.UNL
     inception_date: str | None = None

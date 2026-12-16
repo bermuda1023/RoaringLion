@@ -99,6 +99,8 @@ export interface ProgrammeDeal {
   status: string;
   direction?: string;
   isHedge?: boolean;
+  /** Long assumed retro. Standard reinsurance leaves this unset or false. */
+  isInwardsRetro?: boolean;
   structure?: string;
   instrument?: string;
   inceptionDate?: string | null;

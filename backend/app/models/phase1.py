@@ -295,6 +295,7 @@ class ContractCreate(CamelModel):
     status: ProgrammeStatus = ProgrammeStatus.QUOTED
     direction: ContractDirection = ContractDirection.ASSUMED
     is_hedge: bool | None = None
+    is_inwards_retro: bool = False
     structure: StructureType = StructureType.OCC_XL
     instrument: InstrumentType = InstrumentType.UNL
     placement: PlacementType = PlacementType.OPEN_MARKET
@@ -347,6 +348,7 @@ class ContractUpdate(CamelModel):
     status: ProgrammeStatus | None = None
     direction: ContractDirection | None = None
     is_hedge: bool | None = None
+    is_inwards_retro: bool | None = None
     structure: StructureType | None = None
     instrument: InstrumentType | None = None
     inception_date: str | None = None
@@ -408,6 +410,7 @@ class ContractFull(CamelModel):
     status: ProgrammeStatus
     direction: ContractDirection = ContractDirection.ASSUMED
     is_hedge: bool = False
+    is_inwards_retro: bool = False
     structure: StructureType = StructureType.OCC_XL
     instrument: InstrumentType = InstrumentType.UNL
     placement: PlacementType = PlacementType.OPEN_MARKET

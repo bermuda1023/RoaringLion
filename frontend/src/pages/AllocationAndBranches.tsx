@@ -7,10 +7,15 @@ import { fmtMoneyM, fmtPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   RETRO_BOOK_ID,
+  fetchInwardsRetroPoints,
   fetchRetroCurves,
+  fitCatastropheCurve,
   saveRetroCurves,
+  type InwardsRetroPoint,
   type RetroMarketCurves,
 } from '../utils/retroMarketCurve';
+
+const NO_INWARDS_POINTS: InwardsRetroPoint[] = [];
 
 export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: number }) {
   const qc = useQueryClient();
@@ -35,6 +40,12 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
     queryFn: () => fetchRetroCurves(RETRO_BOOK_ID),
   });
   const curves = curvesQ.data;
+  const pointsKey = ['inwards-retro-points', RETRO_BOOK_ID] as const;
+  const pointsQ = useQuery({
+    queryKey: pointsKey,
+    queryFn: () => fetchInwardsRetroPoints(RETRO_BOOK_ID),
+  });
+  const retroPoints = pointsQ.data ?? NO_INWARDS_POINTS
   const saveSeq = useRef(0);
 
   const updateCurves = (next: RetroMarketCurves) => {
@@ -124,25 +135,41 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
           <span>Retro market: rate on line vs loss on line</span>
         </div>
         <p className="deal-sub" style={{ marginTop: 0 }}>
-          Two curves, because an aggregate XL and a catastrophe XL are not the same market. Loss on line is expected
-          recovery divided by limit. The optimizer can price a suggested buy off these curves. The chart is saved on
-          this book, so another computer shows the same line.
+          Catastrophe XL. Loss on line is expected loss divided by limit. Inwards retro layers that already have an
+          unadjusted model loss on line and a quoted rate are plotted on the same axes. The optimizer can price a
+          suggested buy off this curve. The chart is saved on this book, so another computer shows the same line.
         </p>
-        {(curvesQ.error || saveError) && (
-          <div className="error-banner">{String((curvesQ.error as Error | null)?.message ?? saveError)}</div>
+        {(curvesQ.error || pointsQ.error || saveError) && (
+          <div className="error-banner">
+            {String((curvesQ.error as Error | null)?.message ?? (pointsQ.error as Error | null)?.message ?? saveError)}
+          </div>
         )}
         {curves ? (
-          <div className="grid-2">
-            <RetroMarketCurveChart
-              title="Aggregate XL"
-              points={curves.aggregate}
-              onChange={(aggregate) => updateCurves({ ...curves, aggregate })}
-            />
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={retroPoints.length < 2}
+                onClick={() => {
+                  const fitted = fitCatastropheCurve(
+                    retroPoints.map((point) => ({ lolPct: point.unadjustedLolPct, rolPct: point.quotedRolPct })),
+                  );
+                  if (fitted.length >= 2) updateCurves({ ...curves, occurrence: fitted });
+                }}
+              >
+                Fit curve to points
+              </button>
+            </div>
             <RetroMarketCurveChart
               title="Catastrophe XL"
               points={curves.occurrence}
+              scatter={retroPoints}
               onChange={(occurrence) => updateCurves({ ...curves, occurrence })}
             />
+            {pointsQ.isSuccess && retroPoints.length === 0 && (
+              <p className="deal-sub">No inwards retro layers priced yet.</p>
+            )}
           </div>
         ) : (
           curvesQ.isPending && <p className="deal-sub">Loading the chart saved on this book.</p>

@@ -227,6 +227,183 @@ export function pointLiesOnRelationship(line: RetroCurvePoint[], point: RetroCur
   return Math.abs(relationshipRol(pts, point.lolPct) - point.rolPct) <= eps && point.lolPct >= pts[0].lolPct - eps && point.lolPct <= pts[pts.length - 1].lolPct + eps;
 }
 
+/** Catastrophe XL axes stay put. They do not follow the knots. */
+export const CATASTROPHE_XL_AXIS: CurveLineDomain = {
+  lolMin: 2,
+  lolMax: 20,
+  rolMin: 5,
+  rolMax: 40,
+};
+
+/** 2, 5, 8, 11, 14, 17, 20 */
+export const CATASTROPHE_XL_X_INTERVAL = 3;
+/** 5, 10, 15, 20, 25, 30, 35, 40 */
+export const CATASTROPHE_XL_Y_INTERVAL = 5;
+export const CATASTROPHE_XL_STEP = 0.1;
+
+export interface InwardsRetroPoint {
+  programmeId: string;
+  programmeName: string;
+  layerId: string;
+  layerName: string;
+  status: string;
+  unadjustedLolPct: number;
+  quotedRolPct: number;
+}
+
+/** One decimal, so a drag never stores a raw binary fraction. */
+export function roundMarketPct(value: number, step = CATASTROPHE_XL_STEP): number {
+  if (!Number.isFinite(value)) return value;
+  const rounded = Math.round(value / step) * step;
+  const places = step >= 1 ? 0 : Math.max(0, Math.round(-Math.log10(step)));
+  return Number(rounded.toFixed(places));
+}
+
+export function formatMarketPct(value: number): string {
+  if (!Number.isFinite(value)) return '';
+  return `${roundMarketPct(value).toFixed(1)}%`;
+}
+
+function clampCatastrophePair(lolPct: number, rolPct: number): RetroCurvePoint {
+  return {
+    lolPct: roundMarketPct(Math.min(CATASTROPHE_XL_AXIS.lolMax, Math.max(CATASTROPHE_XL_AXIS.lolMin, lolPct))),
+    rolPct: roundMarketPct(Math.min(CATASTROPHE_XL_AXIS.rolMax, Math.max(CATASTROPHE_XL_AXIS.rolMin, rolPct))),
+  };
+}
+
+/** Keep a dragged Catastrophe XL knot inside the locked axes and on a 0.1% step. */
+export function clampCatastropheKnot(
+  points: RetroCurvePoint[],
+  index: number,
+  lolPct: number,
+  rolPct: number,
+): RetroCurvePoint[] {
+  const next = points.map((point) => ({ ...point }));
+  const gap = CATASTROPHE_XL_STEP;
+  const left = index === 0 ? CATASTROPHE_XL_AXIS.lolMin : roundMarketPct(next[index - 1].lolPct + gap);
+  const right = index === next.length - 1 ? CATASTROPHE_XL_AXIS.lolMax : roundMarketPct(next[index + 1].lolPct - gap);
+  const lo = Math.min(left, right);
+  const hi = Math.max(left, right);
+  const boxed = clampCatastrophePair(Math.min(hi, Math.max(lo, lolPct)), rolPct);
+  const lol = Math.min(hi, Math.max(lo, boxed.lolPct));
+  next[index] = {
+    lolPct: roundMarketPct(Math.min(CATASTROPHE_XL_AXIS.lolMax, Math.max(CATASTROPHE_XL_AXIS.lolMin, lol))),
+    rolPct: boxed.rolPct,
+  };
+  return next;
+}
+
+function isotonicRol(points: RetroCurvePoint[]): RetroCurvePoint[] {
+  const blocks: { lol: number[]; rol: number; weight: number }[] = points.map((point) => ({
+    lol: [point.lolPct],
+    rol: point.rolPct,
+    weight: 1,
+  }));
+  let index = 0;
+  while (index < blocks.length - 1) {
+    if (blocks[index].rol <= blocks[index + 1].rol + 1e-9) {
+      index += 1;
+      continue;
+    }
+    const weight = blocks[index].weight + blocks[index + 1].weight;
+    const rol = (blocks[index].rol * blocks[index].weight + blocks[index + 1].rol * blocks[index + 1].weight) / weight;
+    blocks.splice(index, 2, {
+      lol: [...blocks[index].lol, ...blocks[index + 1].lol],
+      rol,
+      weight,
+    });
+    if (index > 0) index -= 1;
+  }
+  const out: RetroCurvePoint[] = [];
+  for (const block of blocks) {
+    for (const lolPct of block.lol) out.push({ lolPct, rolPct: block.rol });
+  }
+  return out;
+}
+
+function separateKnots(knots: RetroCurvePoint[]): RetroCurvePoint[] {
+  const next = knots.map((point) => clampCatastrophePair(point.lolPct, point.rolPct));
+  if (next.length === 0) return next;
+  if (next.length === 1) {
+    const only = next[0];
+    const shifted = only.lolPct <= CATASTROPHE_XL_AXIS.lolMax - CATASTROPHE_XL_STEP
+      ? roundMarketPct(only.lolPct + CATASTROPHE_XL_STEP)
+      : roundMarketPct(only.lolPct - CATASTROPHE_XL_STEP);
+    const second = clampCatastrophePair(shifted, only.rolPct);
+    return only.lolPct <= second.lolPct ? [only, second] : [second, only];
+  }
+  for (let i = 1; i < next.length; i += 1) {
+    if (next[i].lolPct <= next[i - 1].lolPct) {
+      next[i].lolPct = roundMarketPct(Math.min(CATASTROPHE_XL_AXIS.lolMax, next[i - 1].lolPct + CATASTROPHE_XL_STEP));
+    }
+    if (next[i].rolPct + 1e-9 < next[i - 1].rolPct) next[i].rolPct = next[i - 1].rolPct;
+  }
+  for (let i = next.length - 2; i >= 0; i -= 1) {
+    if (next[i].lolPct >= next[i + 1].lolPct) {
+      next[i].lolPct = roundMarketPct(Math.max(CATASTROPHE_XL_AXIS.lolMin, next[i + 1].lolPct - CATASTROPHE_XL_STEP));
+    }
+  }
+  return next.filter((point, index, rows) => index === 0 || point.lolPct > rows[index - 1].lolPct + 1e-9);
+}
+
+/**
+ * Monotonic piecewise fit of inwards retro points, clamped to the Catastrophe XL axes.
+ * Fewer than two finite points returns an empty list. No sample points are added.
+ */
+export function fitCatastropheCurve(points: { lolPct: number; rolPct: number }[]): RetroCurvePoint[] {
+  const raw = points
+    .filter((point) => Number.isFinite(point.lolPct) && Number.isFinite(point.rolPct))
+    .map((point) => ({ lolPct: point.lolPct, rolPct: point.rolPct }))
+    .sort((a, b) => a.lolPct - b.lolPct || a.rolPct - b.rolPct);
+  if (raw.length < 2) return [];
+  const fitted = isotonicRol(raw);
+  const knots: RetroCurvePoint[] = [];
+  fitted.forEach((point, index) => {
+    const previous = knots[knots.length - 1];
+    const atEnd = index === 0 || index === fitted.length - 1;
+    const rolChanged = !previous || Math.abs(previous.rolPct - point.rolPct) > 1e-6;
+    if (atEnd || rolChanged) knots.push({ lolPct: point.lolPct, rolPct: point.rolPct });
+  });
+  let reduced = knots;
+  if (reduced.length > 6) {
+    const picked: RetroCurvePoint[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const at = Math.round((i * (reduced.length - 1)) / 5);
+      picked.push(reduced[at]);
+    }
+    reduced = picked;
+  }
+  const separated = separateKnots(reduced);
+  return separated.length >= 2 ? separated : separateKnots(reduced.slice(0, 1));
+}
+
+export function inwardsRetroPointsUrl(bookId = RETRO_BOOK_ID): string {
+  return `/api/books/${encodeURIComponent(bookId)}/inwards-retro-points`;
+}
+
+function isInwardsRetroPoint(value: unknown): value is InwardsRetroPoint {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as InwardsRetroPoint;
+  return (
+    typeof row.programmeId === 'string' &&
+    typeof row.programmeName === 'string' &&
+    typeof row.layerId === 'string' &&
+    typeof row.layerName === 'string' &&
+    typeof row.status === 'string' &&
+    Number.isFinite(row.unadjustedLolPct) &&
+    Number.isFinite(row.quotedRolPct)
+  );
+}
+
+/** Stored inwards retro layers. An empty list is empty — nothing is invented. */
+export async function fetchInwardsRetroPoints(bookId = RETRO_BOOK_ID): Promise<InwardsRetroPoint[]> {
+  const doc = await fetchJson<unknown>(inwardsRetroPointsUrl(bookId));
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return [];
+  const points = (doc as { points?: unknown }).points;
+  if (!Array.isArray(points)) return [];
+  return points.filter(isInwardsRetroPoint);
+}
+
 /** Keep a dragged point between its neighbours so the curve stays ordered. */
 export function clampDraggedPoint(
   points: RetroCurvePoint[],

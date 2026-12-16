@@ -137,6 +137,7 @@ from app.services.pcs_catalog import (
     search_pcs_catalog,
 )
 from app.engine.retro_market import build_hedge_package, rank_unl_hedge_ideas
+from app.services.inwards_retro_points import InwardsRetroPoints, list_inwards_retro_points
 from app.services.retro_curves import BookRetroCurves, BookRetroCurvesWrite, load_book_retro_curves, save_book_retro_curves
 from app.engine.optimizer import (
     FrontierExplorerResponse,
@@ -965,6 +966,13 @@ def create_extended_router(
         if not book_id.strip():
             raise HTTPException(status_code=404, detail="Book not found")
         return save_book_retro_curves(book_id.strip(), body)
+
+    @router.get("/api/books/{book_id}/inwards-retro-points", response_model=InwardsRetroPoints)
+    def get_inwards_retro_points(book_id: str) -> InwardsRetroPoints:
+        """Stored inwards retro layers for the Catastrophe XL chart. Does not run a loss model."""
+        if not book_id.strip():
+            raise HTTPException(status_code=404, detail="Book not found")
+        return list_inwards_retro_points(book_id.strip())
 
     @router.get("/api/scenarios", response_model=list[ScenarioOut])
     def list_scenarios() -> list[ScenarioOut]:

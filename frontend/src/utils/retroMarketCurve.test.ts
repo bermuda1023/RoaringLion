@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   AXIS_CAP_PCT,
+  CATASTROPHE_XL_AXIS,
   DEFAULT_RETRO_CURVES,
   chartRelationship,
+  clampCatastropheKnot,
   clampPixelToPlot,
+  fitCatastropheCurve,
   handleAnchor,
   pointLiesOnRelationship,
   relationshipRol,
+  roundMarketPct,
 } from './retroMarketCurve';
 
 function expectLineEndsAndPoints(points: { lolPct: number; rolPct: number }[]) {
@@ -103,5 +107,48 @@ describe('drag handles past the axis cap', () => {
     expect(aggExit.lolPct).toBeCloseTo(40);
     expect(aggExit.rolPct).toBeCloseTo(6 + ((40 - 5) / (50 - 5)) * (45 - 6));
     expect(pointLiesOnRelationship(agg, aggExit)).toBe(true);
+  });
+});
+
+describe('Catastrophe XL locked knots', () => {
+  it('rounds a dragged knot onto a tenth and keeps it inside the locked axes', () => {
+    const points = [
+      { lolPct: 4, rolPct: 10 },
+      { lolPct: 12, rolPct: 18 },
+      { lolPct: 18, rolPct: 30 },
+    ];
+    const next = clampCatastropheKnot(points, 1, 12.879065, 18.333);
+    expect(next[1]).toEqual({ lolPct: 12.9, rolPct: 18.3 });
+    expect(roundMarketPct(12.879065)).toBe(12.9);
+    const low = clampCatastropheKnot(points, 0, 0.04, 1.2);
+    expect(low[0].lolPct).toBe(CATASTROPHE_XL_AXIS.lolMin);
+    expect(low[0].rolPct).toBe(CATASTROPHE_XL_AXIS.rolMin);
+    const high = clampCatastropheKnot(points, 2, 80, 90);
+    expect(high[2].lolPct).toBe(CATASTROPHE_XL_AXIS.lolMax);
+    expect(high[2].rolPct).toBe(CATASTROPHE_XL_AXIS.rolMax);
+  });
+
+  it('fits a monotonic curve inside the locked axes and does not invent a one-point line', () => {
+    expect(fitCatastropheCurve([{ lolPct: 8, rolPct: 12 }])).toEqual([]);
+    const fitted = fitCatastropheCurve([
+      { lolPct: 4, rolPct: 22 },
+      { lolPct: 16, rolPct: 10 },
+      { lolPct: 10, rolPct: 18 },
+      { lolPct: 30, rolPct: 70 },
+    ]);
+    expect(fitted.length).toBeGreaterThanOrEqual(2);
+    expect(fitted.length).toBeLessThanOrEqual(6);
+    for (let i = 0; i < fitted.length; i += 1) {
+      expect(fitted[i].lolPct).toBeGreaterThanOrEqual(2);
+      expect(fitted[i].lolPct).toBeLessThanOrEqual(20);
+      expect(fitted[i].rolPct).toBeGreaterThanOrEqual(5);
+      expect(fitted[i].rolPct).toBeLessThanOrEqual(40);
+      expect(fitted[i].lolPct).toBe(roundMarketPct(fitted[i].lolPct));
+      expect(fitted[i].rolPct).toBe(roundMarketPct(fitted[i].rolPct));
+      if (i > 0) {
+        expect(fitted[i].lolPct).toBeGreaterThan(fitted[i - 1].lolPct);
+        expect(fitted[i].rolPct).toBeGreaterThanOrEqual(fitted[i - 1].rolPct);
+      }
+    }
   });
 });

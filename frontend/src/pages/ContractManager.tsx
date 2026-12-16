@@ -49,9 +49,15 @@ function parseEstimatedSignedPercent(raw: string): { ok: true; value: number | n
 }
 const isHedgeContract = (c: { isHedge?: boolean; direction?: string }) =>
   Boolean(c.isHedge) || c.direction === 'EXTERNAL_RETRO' || c.direction === 'INTERNAL_CEDED';
-const contractTypeLabel = (c: { structure?: string; instrument?: string; isHedge?: boolean; direction?: string }) => {
+const contractTypeLabel = (c: {
+  structure?: string;
+  instrument?: string;
+  isHedge?: boolean;
+  direction?: string;
+  isInwardsRetro?: boolean;
+}) => {
   if (c.structure === 'ILW' || c.instrument === 'INDUSTRY_INDEX') return 'ILW';
-  if (isHedgeContract(c)) return 'Retro UNL';
+  if (isHedgeContract(c) || c.isInwardsRetro) return 'Retro UNL';
   return 'UNL';
 };
 
@@ -284,6 +290,7 @@ export function ContractManager({
   const [cedentName, setCedentName] = useState('');
   const [programmeName, setProgrammeName] = useState('');
   const [newDirection, setNewDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO'>('ASSUMED');
+  const [newInwardsRetro, setNewInwardsRetro] = useState(false);
   const [newDealBasis, setNewDealBasis] = useState<'UNL' | 'ILW'>('UNL');
   const [newIlwTriggerType, setNewIlwTriggerType] = useState<'BINARY' | 'PRO_RATA' | 'AGGREGATE' | 'SECOND_EVENT'>('BINARY');
   const [newInceptionDate, setNewInceptionDate] = useState('');
@@ -330,6 +337,7 @@ export function ContractManager({
   };
   const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
+  const [draftInwardsRetro, setDraftInwardsRetro] = useState(false);
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');
   const [draftStatus, setDraftStatus] = useState<string>('QUOTED');
   const [draftSimSetId, setDraftSimSetId] = useState<string>('');
@@ -355,6 +363,7 @@ export function ContractManager({
     setCedentName('');
     setProgrammeName('');
     setNewDirection('ASSUMED');
+    setNewInwardsRetro(false);
     setNewDealBasis('UNL');
     setNewIlwTriggerType('BINARY');
     setNewInceptionDate('');
@@ -463,6 +472,7 @@ export function ContractManager({
       setDraftDirection(
         rawDir === 'INTERNAL_CEDED' || rawDir === 'EXTERNAL_RETRO' ? rawDir : 'ASSUMED',
       );
+      setDraftInwardsRetro(Boolean(dossierQ.data.contract.isInwardsRetro) && rawDir === 'ASSUMED');
       setDraftStructure(String(dossierQ.data.contract.structure || 'OCC_XL'));
       setDraftStatus(String(dossierQ.data.contract.status || 'QUOTED'));
       setDraftSimSetId(String(dossierQ.data.contract.simSetId || ''));
@@ -554,6 +564,7 @@ export function ContractManager({
         status: 'QUOTED',
         direction: newDirection,
         isHedge,
+        isInwardsRetro: !isHedge && newInwardsRetro,
         structure: isIlw ? 'ILW' : newLayers[0].layerType,
         instrument: isIlw ? 'INDUSTRY_INDEX' : 'UNL',
         inceptionDate: newInceptionDate,
@@ -666,6 +677,7 @@ export function ContractManager({
       return api.updateContract(activeId, {
         direction: draftDirection,
         isHedge,
+        isInwardsRetro: !isHedge && draftInwardsRetro,
         structure: draftStructure,
         status: draftStatus,
         simSetId: draftSimSetId || undefined,
@@ -880,6 +892,16 @@ export function ContractManager({
               <option value="ASSUMED">Long (Sell / Assumed)</option>
               <option value="EXTERNAL_RETRO">Hedge (Buy / Ceded)</option>
             </select>
+            {newDirection === 'ASSUMED' && (
+              <select
+                aria-label="New programme business type"
+                value={newInwardsRetro ? 'INWARDS_RETRO' : 'REINSURANCE'}
+                onChange={(e) => setNewInwardsRetro(e.target.value === 'INWARDS_RETRO')}
+              >
+                <option value="REINSURANCE">Reinsurance</option>
+                <option value="INWARDS_RETRO">Inwards retro</option>
+              </select>
+            )}
             <select
               aria-label="Programme basis"
               value={newDealBasis}
@@ -1694,6 +1716,20 @@ export function ContractManager({
                         <option value="INTERNAL_CEDED">Hedge — Internal Ceded</option>
                       </select>
                     </label>
+                    {draftDirection === 'ASSUMED' && (
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Business
+                        <select
+                          aria-label="Programme business type"
+                          value={draftInwardsRetro ? 'INWARDS_RETRO' : 'REINSURANCE'}
+                          onChange={(e) => setDraftInwardsRetro(e.target.value === 'INWARDS_RETRO')}
+                          style={{ width: '100%', marginTop: 3 }}
+                        >
+                          <option value="REINSURANCE">Reinsurance</option>
+                          <option value="INWARDS_RETRO">Inwards retro</option>
+                        </select>
+                      </label>
+                    )}
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       Structure / Basis
                       <select

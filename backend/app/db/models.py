@@ -37,6 +37,8 @@ class ContractRecord(Base):
 
     status: Mapped[str] = mapped_column(String(30), index=True)
     direction: Mapped[str] = mapped_column(String(30), index=True, default="ASSUMED")
+    # Long assumed retro. Outwards hedges stay on direction and are not this flag.
+    is_inwards_retro: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     structure: Mapped[str] = mapped_column(String(30), default="OCC_XL")
     instrument: Mapped[str] = mapped_column(String(30), default="UNL")
     placement: Mapped[str] = mapped_column(String(30), default="OPEN_MARKET")

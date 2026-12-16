@@ -100,6 +100,14 @@ def init_engine(db_url: str | None = None):
         if "estimated_signed_line" not in cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE contracts ADD COLUMN estimated_signed_line FLOAT"))
+        if "is_inwards_retro" not in cols:
+            with _engine.begin() as conn:
+                default_sql = "false" if _engine.dialect.name == "postgresql" else "0"
+                conn.execute(
+                    text(
+                        f"ALTER TABLE contracts ADD COLUMN is_inwards_retro BOOLEAN NOT NULL DEFAULT {default_sql}"
+                    )
+                )
         if "unique_code_key" not in cols:
             import json as _json
 

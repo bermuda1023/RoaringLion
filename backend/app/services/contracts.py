@@ -765,6 +765,7 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         status=ProgrammeStatus(r.status),
         direction=direction,
         is_hedge=is_hedge_direction(direction),
+        is_inwards_retro=bool(getattr(r, "is_inwards_retro", False)) and not is_hedge_direction(direction),
         structure=StructureType(r.structure),
         instrument=InstrumentType(r.instrument),
         placement=PlacementType(r.placement),
@@ -812,6 +813,7 @@ def contract_to_programme_deal(c: ContractFull) -> ProgrammeDeal:
         status=c.status,
         direction=c.direction,
         is_hedge=is_hedge_direction(c.direction),
+        is_inwards_retro=bool(c.is_inwards_retro) and not is_hedge_direction(c.direction),
         structure=c.structure,
         instrument=c.instrument,
         inception_date=c.inception_date,
@@ -2285,6 +2287,7 @@ class ContractStore:
                 collateral_cell=normalized_payload.collateral_cell,
                 status=normalized_payload.status.value,
                 direction=direction.value,
+                is_inwards_retro=bool(normalized_payload.is_inwards_retro) and not is_hedge_direction(direction),
                 structure=structure.value,
                 instrument=instrument.value,
                 placement=normalized_payload.placement.value,
@@ -2490,6 +2493,8 @@ class ContractStore:
                     )
             else:
                 data.pop("is_hedge", None)
+            if data.get("is_inwards_retro") is None:
+                data.pop("is_inwards_retro", None)
 
             explicit_stage = data.pop("workflow_stage", None)
             for k, v in data.items():
@@ -2565,6 +2570,10 @@ class ContractStore:
                 rec.profile_json = prof_obj.model_dump_json()
 
             cur_dir = ContractDirection(rec.direction)
+            if is_hedge_direction(cur_dir):
+                rec.is_inwards_retro = False
+            elif getattr(rec, "is_inwards_retro", None) is None:
+                rec.is_inwards_retro = False
             cur_struct = StructureType(rec.structure)
             cur_inst = InstrumentType(rec.instrument)
             if is_ilw_programme(cur_struct, cur_inst):
@@ -3174,6 +3183,7 @@ class ContractStore:
                 collateral_cell=f"Cell-{next_period}",
                 status=ProgrammeStatus.QUOTED.value,
                 direction=src.direction,
+                is_inwards_retro=bool(getattr(src, "is_inwards_retro", False)) and not is_hedge_direction(src.direction),
                 structure=src.structure,
                 instrument=src.instrument,
                 placement=src.placement,
