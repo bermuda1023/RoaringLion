@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ExposureMap,
@@ -1624,5 +1624,94 @@ describe('Exposure workbench rollout', () => {
 
     await waitFor(() => expect(urls.some((url) => url.includes('/api/exposure/programmes/prog-fl'))).toBe(true));
     expect(urls.some((url) => /\/locations\b|location-table|location_rows/i.test(url))).toBe(false);
+  });
+});
+
+describe('Exposure bottom panel resize', () => {
+  const previousInnerHeight = window.innerHeight;
+  afterEach(() => {
+    window.innerHeight = previousInnerHeight;
+  });
+
+  it('drags the open panel, keeps that height across Hide, and scrolls both tabs inside it', async () => {
+    window.innerHeight = 900;
+    const saved: { key: string; value: unknown }[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/preferences/') && method === 'PUT') {
+        const key = decodeURIComponent(url.split('/api/preferences/')[1] ?? '');
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { value: unknown };
+        saved.push({ key, value: parsed.value });
+        return new Response(JSON.stringify({ prefKey: key, value: parsed.value }), { status: 200 });
+      }
+      if (url.includes('/api/preferences/')) {
+        return new Response(JSON.stringify({ prefKey: 'exposure-drawer-height', value: null }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench
+          programmes={[{ programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' }] as unknown as ProgrammeDeal[]}
+          selectedProgId="prog-fl"
+          onSelectProgramme={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const drawer = screen.getByTestId('ee-bottom-drawer');
+    expect(drawer.className).toContain('collapsed');
+    expect(screen.queryByTestId('ee-drawer-divider')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show ▴' }));
+    expect(drawer.style.height).toBe('320px');
+    const handle = screen.getByTestId('ee-drawer-divider');
+    expect(handle.getAttribute('aria-orientation')).toBe('horizontal');
+
+    fireEvent.keyDown(handle, { key: 'ArrowUp' });
+    expect(drawer.style.height).toBe('336px');
+
+    const pointer = (type: string, clientY: number) => {
+      const event = new MouseEvent(type, { button: 0, buttons: 1, clientY, bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clientY', { value: clientY });
+      return event;
+    };
+    handle.dispatchEvent(pointer('pointerdown', 400));
+    expect(handle.classList.contains('is-dragging')).toBe(true);
+    await act(async () => {
+      handle.dispatchEvent(pointer('pointermove', 360));
+    });
+    handle.dispatchEvent(pointer('pointerup', 360));
+    expect(handle.classList.contains('is-dragging')).toBe(false);
+    expect(document.body.style.cursor).toBe('');
+    expect(drawer.style.height).toBe('376px');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deterministic Layer Calc' }));
+    const body = screen.getByTestId('ee-drawer-body');
+    expect(body.className).toContain('ee-drawer-body');
+    expect(body.textContent).not.toContain('Group by:');
+    fireEvent.click(screen.getByRole('button', { name: /Pivot & Exposure Table/ }));
+    expect(body.contains(screen.getByText('Group by:'))).toBe(true);
+    expect(body.textContent).toContain('Geography');
+    expect(body.textContent).toContain('TIV ($M)');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hide ▾' }));
+    expect(drawer.className).toContain('collapsed');
+    expect(drawer.style.height).toBe('');
+    expect(screen.queryByTestId('ee-drawer-divider')).toBeNull();
+    expect(screen.queryByTestId('ee-drawer-body')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show ▴' }));
+    expect(drawer.style.height).toBe('376px');
+    expect(screen.getByTestId('ee-drawer-body').contains(screen.getByText('Group by:'))).toBe(true);
+
+    await waitFor(() => {
+      expect(saved.some((row) => row.key === 'exposure-drawer-height' && row.value === 376)).toBe(true);
+    });
+    expect(localStorage.getItem('exposure-drawer-height')).toBeNull();
+    expect(sessionStorage.getItem('exposure-drawer-height')).toBeNull();
   });
 });

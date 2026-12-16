@@ -12,11 +12,18 @@ import {
 } from '../components/ExposureMap';
 import {
   CENTER_MIN,
+  DRAWER_HEIGHT,
   LEFT_PANE,
   RIGHT_PANE,
+  clampPane,
+  drawerHeightLimit,
+  fetchDrawerHeight,
   fetchPaneWidths,
+  nextDrawerHeight,
   nextPaneWidth,
+  readDrawerHeight,
   readPaneWidths,
+  writeDrawerHeight,
   writePaneWidths,
   type PaneWidths,
 } from '../components/exposureMap/paneLayout';
@@ -716,6 +723,79 @@ function PaneDivider({
   );
 }
 
+function DrawerDivider({
+  testId,
+  label,
+  value,
+  min,
+  max,
+  onDelta,
+}: {
+  testId: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  onDelta: (dy: number) => void;
+}) {
+  return (
+    <div
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      tabIndex={0}
+      data-testid={testId}
+      className="ee-drawer-divider"
+      onKeyDown={(event) => {
+        const step = event.shiftKey ? 48 : 16;
+        if (event.key === 'ArrowUp') onDelta(step);
+        else if (event.key === 'ArrowDown') onDelta(-step);
+        else return;
+        event.preventDefault();
+      }}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        const target = event.currentTarget;
+        target.classList.add('is-dragging');
+        const previousCursor = document.body.style.cursor;
+        const previousUserSelect = document.body.style.userSelect;
+        document.body.style.cursor = 'row-resize';
+        document.body.style.userSelect = 'none';
+        let last = event.clientY;
+        const move = (ev: PointerEvent) => {
+          const dy = ev.clientY - last;
+          last = ev.clientY;
+          // Dragging up grows the drawer.
+          if (dy !== 0) onDelta(-dy);
+        };
+        const up = (ev: PointerEvent) => {
+          target.classList.remove('is-dragging');
+          document.body.style.cursor = previousCursor;
+          document.body.style.userSelect = previousUserSelect;
+          if (typeof target.hasPointerCapture === 'function' && target.hasPointerCapture(ev.pointerId)) {
+            target.releasePointerCapture(ev.pointerId);
+          }
+          target.removeEventListener('pointermove', move);
+          target.removeEventListener('pointerup', up);
+          target.removeEventListener('pointercancel', up);
+        };
+        target.addEventListener('pointermove', move);
+        target.addEventListener('pointerup', up);
+        target.addEventListener('pointercancel', up);
+        try {
+          target.setPointerCapture(event.pointerId);
+        } catch {
+          /* Pointer capture needs an active pointer; listeners still track the drag. */
+        }
+      }}
+    />
+  );
+}
+
 export function ExposureEclipseWorkbench({
   programmes,
   selectedProgId,
@@ -761,6 +841,7 @@ export function ExposureEclipseWorkbench({
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const centerRef = useRef<HTMLDivElement>(null);
   const [paneWidths, setPaneWidths] = useState<PaneWidths>(readPaneWidths);
   useEffect(() => {
     let active = true;
@@ -785,9 +866,53 @@ export function ExposureEclipseWorkbench({
       return next;
     });
   };
-  // Map-dominant layout matching PerilVista: bottom drawer starts collapsed and opens when pushing or inspecting
+  // Map-dominant layout matching PerilVista: bottom drawer starts collapsed and opens when pushing or inspecting.
+  // Height is remembered across Hide/Show and stored with the other pane sizes.
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerHeight, setDrawerHeight] = useState(readDrawerHeight);
+  const [drawerLimit, setDrawerLimit] = useState(() => drawerHeightLimit(window.innerHeight, 0));
   const [drawerTab, setDrawerTab] = useState<'layers' | 'stress' | 'pivot' | 'ledger'>('layers');
+  useEffect(() => {
+    let active = true;
+    void fetchDrawerHeight().then((saved) => {
+      if (!active) return;
+      setDrawerHeight((current) => (current === DRAWER_HEIGHT.fallback ? saved : current));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  useEffect(() => {
+    const el = centerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const container = el.clientHeight;
+      let chrome = 0;
+      if (container > 0) {
+        for (const child of Array.from(el.children)) {
+          const node = child as HTMLElement;
+          if (node.classList.contains('ee-bottom-drawer') || node.classList.contains('ee-map-stage')) continue;
+          chrome += node.offsetHeight;
+        }
+      }
+      const next = container > 0 ? drawerHeightLimit(container, chrome) : drawerHeightLimit(window.innerHeight, 0);
+      setDrawerLimit((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const shownDrawerHeight = clampPane(drawerHeight, DRAWER_HEIGHT.min, Math.max(DRAWER_HEIGHT.min, drawerLimit));
+  const resizeDrawer = (delta: number) => {
+    setDrawerHeight((prev) => {
+      const base = clampPane(prev, DRAWER_HEIGHT.min, Math.max(DRAWER_HEIGHT.min, drawerLimit));
+      const nextHeight = nextDrawerHeight(base, delta, drawerLimit);
+      if (nextHeight === prev) return prev;
+      writeDrawerHeight(nextHeight);
+      return nextHeight;
+    });
+  };
   const [pivotGroupBy, setPivotGroupBy] = useState<'geo' | 'regionPeril' | 'coastal' | 'construction' | 'segment' | 'yearBuilt' | 'stories'>('geo');
   const [focusedCounty, setFocusedCounty] = useState<{ geoid: string; name: string; state: string; lat: number; lon: number } | null>(null);
   const [stressSlice, setStressSlice] = useState<'programmes' | 'counties' | 'states' | 'cedents' | 'offices' | 'statuses' | 'structures'>('programmes');
@@ -2417,7 +2542,7 @@ export function ExposureEclipseWorkbench({
         )}
 
         {/* ────────────────── CENTER MAP + BOTTOM WORKBENCH ────────────────── */}
-        <section className="ee-center">
+        <section className="ee-center" ref={centerRef}>
           {(onNavigateTab || onOpenStructure) && (
             <div className="ee-topstrip" data-testid="ee-topstrip">
               {onNavigateTab ? (
@@ -3032,7 +3157,21 @@ export function ExposureEclipseWorkbench({
           </div>
 
           {/* COLLAPSIBLE BOTTOM WORKBENCH (Layer Calc, Pivot, Client Ledger) */}
-          <div className={`ee-bottom-drawer ${drawerOpen ? '' : 'collapsed'}`}>
+          <div
+            className={`ee-bottom-drawer ${drawerOpen ? 'open' : 'collapsed'}`}
+            style={drawerOpen ? { height: shownDrawerHeight } : undefined}
+            data-testid="ee-bottom-drawer"
+          >
+            {drawerOpen && (
+              <DrawerDivider
+                testId="ee-drawer-divider"
+                label="Resize bottom panel"
+                value={shownDrawerHeight}
+                min={DRAWER_HEIGHT.min}
+                max={Math.max(DRAWER_HEIGHT.min, drawerLimit)}
+                onDelta={resizeDrawer}
+              />
+            )}
             <div className="ee-drawer-header">
               <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                 {subView === 'deal' && (
@@ -3098,7 +3237,7 @@ export function ExposureEclipseWorkbench({
             </div>
 
             {drawerOpen && (
-              <div className="ee-drawer-body">
+              <div className="ee-drawer-body" data-testid="ee-drawer-body">
                 {/* ── TAB 1: SIMPLIFIED DETERMINISTIC EVENT PUSH (FILTER-NODE AWARE) ── */}
                 {drawerTab === 'layers' && subView === 'deal' && detail && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} data-testid="ee-deterministic-panel">

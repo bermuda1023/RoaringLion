@@ -2,7 +2,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dropRaster, rasterKey, syncRaster } from './imageryRaster';
 import { buoyHoverHtml, obsIdwAt, renderWindPopupHtml, type InspectCell } from './eclipseWindInspect';
-import { PANE_WIDTH_KEY, clampPane, fetchPaneWidths, readPaneWidths, writePaneWidths } from './paneLayout';
+import {
+  DRAWER_HEIGHT,
+  DRAWER_HEIGHT_KEY,
+  PANE_WIDTH_KEY,
+  clampPane,
+  drawerHeightLimit,
+  fetchDrawerHeight,
+  fetchPaneWidths,
+  nextDrawerHeight,
+  readDrawerHeight,
+  readPaneWidths,
+  writeDrawerHeight,
+  writePaneWidths,
+} from './paneLayout';
 
 function fakeMap() {
   const sources = new Map<string, { type: 'raster'; tiles: string[]; setTiles: (tiles: string[]) => void }>();
@@ -148,6 +161,51 @@ describe('exposure pane sizes', () => {
     writePaneWidths({ left: clampPane(480, 220, 560), right: clampPane(900, 260, 640) });
     await Promise.resolve();
     expect(sessionStorage.getItem(PANE_WIDTH_KEY)).toBeNull();
+    expect(localStorage.getItem(PANE_WIDTH_KEY)).toBeNull();
     expect(await fetchPaneWidths()).toEqual({ left: 480, right: 640 });
+  });
+});
+
+describe('exposure drawer height', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it('clamps the open panel between 150px and the map-safe share of the column', () => {
+    expect(drawerHeightLimit(1000, 80)).toBe(680);
+    expect(drawerHeightLimit(1000, 0)).toBe(760);
+    expect(drawerHeightLimit(800, 40)).toBe(520);
+    expect(drawerHeightLimit(360, 0)).toBe(DRAWER_HEIGHT.min);
+    expect(nextDrawerHeight(DRAWER_HEIGHT.fallback, 16, 660)).toBe(336);
+    expect(nextDrawerHeight(200, -80, 660)).toBe(DRAWER_HEIGHT.min);
+    expect(nextDrawerHeight(640, 40, 660)).toBe(660);
+    expect(readDrawerHeight()).toBe(DRAWER_HEIGHT.fallback);
+  });
+
+  it('persists the dragged height in the database without using browser storage', async () => {
+    const db = new Map<string, unknown>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const key = decodeURIComponent(url.split('/api/preferences/')[1] ?? '');
+        if (method === 'PUT') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { value: unknown };
+          db.set(key, parsed.value);
+          return new Response(JSON.stringify({ prefKey: key, value: parsed.value }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ prefKey: key, value: db.get(key) ?? null }), { status: 200 });
+      }),
+    );
+
+    writeDrawerHeight(nextDrawerHeight(9000, 0, drawerHeightLimit(1200, 60)));
+    await Promise.resolve();
+    expect(localStorage.getItem(DRAWER_HEIGHT_KEY)).toBeNull();
+    expect(sessionStorage.getItem(DRAWER_HEIGHT_KEY)).toBeNull();
+    expect(await fetchDrawerHeight()).toBe(900);
+    expect(await fetchDrawerHeight()).not.toBe(9000);
   });
 });

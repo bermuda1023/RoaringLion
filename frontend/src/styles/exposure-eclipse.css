@@ -238,6 +238,34 @@
   outline: none;
 }
 
+.ee-drawer-divider {
+  height: 6px;
+  flex: 0 0 6px;
+  cursor: row-resize;
+  touch-action: none;
+  background: transparent;
+  position: relative;
+  z-index: 4;
+  user-select: none;
+}
+.ee-drawer-divider::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 2px;
+  background: var(--ee-ink-300);
+}
+.ee-drawer-divider:hover::before,
+.ee-drawer-divider:focus-visible::before,
+.ee-drawer-divider.is-dragging::before {
+  background: var(--ee-brand-500);
+}
+.ee-drawer-divider:focus-visible {
+  outline: none;
+}
+
 .ee-collapsed-rail {
   width: 28px;
   background: var(--ee-ink-100);
@@ -289,11 +317,17 @@
   background: var(--ee-ink-0);
   display: flex;
   flex-direction: column;
-  max-height: 32vh;
   flex-shrink: 0;
+  min-height: 0;
+}
+
+.ee-bottom-drawer.open {
+  border-top: none;
+  overflow: hidden;
 }
 
 .ee-bottom-drawer.collapsed {
+  height: auto;
   max-height: none;
 }
 
@@ -306,10 +340,13 @@
   border-bottom: 1px solid var(--ee-ink-200);
   gap: 10px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .ee-drawer-body {
-  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
   padding: 10px 14px 14px;
 }
 
