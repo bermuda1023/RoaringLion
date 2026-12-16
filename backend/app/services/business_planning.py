@@ -39,6 +39,8 @@ from app.services.contracts import (
     contract_to_programme_deal,
     smart_label,
 )
+from app.services.node_labels import node_terms
+from app.services.our_share import layer_our_amount, programme_our_amount
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.portfolio_snapshot import PortfolioUnlResolver
 
@@ -1015,6 +1017,8 @@ class BusinessPlanStore:
 class PlanPortfolioKpiPack(CamelModel):
     label: str
     deal_count: int
+    assumed_count: int = 0
+    hedge_count: int = 0
     gross_premium_m: float
     net_premium_m: float
     expected_loss_m: float
@@ -1035,20 +1039,56 @@ class PlanEpDriftPoint(CamelModel):
     planned_oep: float
 
 
+class PlanDealLayerRow(CamelModel):
+    layer_id: str
+    layer_name: str
+    structure: str
+    current_share_pct: float
+    planned_share_pct: float
+    our_limit_m: float
+    planned_our_limit_m: float
+    our_premium_m: float
+    planned_our_premium_m: float
+    drift_tag: str
+
+
 class PlanDealDriftRow(CamelModel):
     programme_id: str
     cedent_name: str
     programme_name: str
     current_status: str
     planned_disposition: str
+    direction: str = "ASSUMED"
+    is_hedge: bool = False
     current_signed_pct: float
     planned_signed_pct: float
     current_our_gwp_m: float
     planned_our_gwp_m: float
     delta_gwp_m: float
+    current_our_limit_m: float = 0.0
+    planned_our_limit_m: float = 0.0
     current_rol_pct: float
     planned_rol_pct: float
     drift_tag: str  # ON_TRACK | UNDER_LINE | OVER_LINE | PIPELINE_PENDING | HYPOTHETICAL_TARGET | UNPLANNED_BOUND
+    layers: list[PlanDealLayerRow] = Field(default_factory=list)
+
+
+class VarianceBridgeStep(CamelModel):
+    step_id: str
+    label: str
+    detail: str
+    assumed_count: int = 0
+    hedge_count: int = 0
+    gross_premium_m: float
+    expected_loss_m: float
+    expected_profit_m: float
+    aep_100_m: float
+    tvar_250_m: float
+
+
+class VarianceBridge(CamelModel):
+    explanation: str
+    steps: list[VarianceBridgeStep] = Field(default_factory=list)
 
 
 class BusinessPlanVarianceResponse(CamelModel):
@@ -1061,8 +1101,238 @@ class BusinessPlanVarianceResponse(CamelModel):
     current_bound: PlanPortfolioKpiPack
     bound_plus_pipeline: PlanPortfolioKpiPack
     planned_target: PlanPortfolioKpiPack
+    bridge: VarianceBridge
     ep_curve: list[PlanEpDriftPoint] = Field(default_factory=list)
     deal_rows: list[PlanDealDriftRow] = Field(default_factory=list)
+
+
+_BRIDGE_FIELDS = ("gross_premium_m", "expected_loss_m", "expected_profit_m", "aep_100_m", "tvar_250_m")
+_BOUND_STATUSES = frozenset({ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS})
+
+
+def _direction_counts(deals: list[ProgrammeDeal]) -> tuple[int, int]:
+    hedges = sum(1 for deal in deals if is_hedge_direction(deal.direction))
+    return len(deals) - hedges, hedges
+
+
+def _plan_direction_counts(rows: list[ProjectedDealRow]) -> tuple[int, int, int]:
+    active = [row for row in rows if row.disposition != "NON_RENEWED"]
+    hedges = sum(1 for row in active if row.is_hedge)
+    return len(active), len(active) - hedges, hedges
+
+
+def _signed_premium(value: float | None, hedge: bool) -> float:
+    amount = float(value or 0.0)
+    if hedge:
+        amount = -abs(amount)
+    return round(amount, 3)
+
+
+def _programme_our_position(deal: ProgrammeDeal) -> tuple[float, float, float]:
+    """Share (0–1), our limit, and signed our premium. Limit and premium use one share."""
+    ours = programme_our_amount(deal)
+    hedge = is_hedge_direction(deal.direction)
+    if ours.share is not None:
+        share = float(ours.share)
+    else:
+        shares = [
+            float(layer_our_amount(deal, node).share)
+            for node in deal.graph.nodes
+            if node.node_type in _LAYER_TYPES and layer_our_amount(deal, node).share is not None
+        ]
+        share = (sum(shares) / len(shares)) if shares else float(deal.signed_line or 0.0)
+    return share, round(float(ours.our_limit or 0.0), 3), _signed_premium(ours.our_premium, hedge)
+
+
+def _drift_tag(
+    *,
+    is_bound: bool,
+    has_plan: bool,
+    current_share: float,
+    planned_share: float,
+) -> str:
+    # A live programme that is not bound is still pipeline, even when the plan
+    # leaves it out. Comparing its line with a zero plan share is not an over-line.
+    if not is_bound:
+        return "PIPELINE_PENDING"
+    if is_bound and not has_plan:
+        return "UNPLANNED_BOUND"
+    if abs(current_share - planned_share) <= 0.005:
+        return "ON_TRACK"
+    if current_share < planned_share:
+        return "UNDER_LINE"
+    return "OVER_LINE"
+
+
+def _layer_structure(node_type: Any, params: dict[str, Any] | None, fallback: str) -> str:
+    terms = node_terms(node_type, params or {})
+    kind = node_type.value if hasattr(node_type, "value") else str(node_type or fallback)
+    if terms:
+        return f"{kind} · {terms}"
+    return kind or fallback
+
+
+def build_variance_layers(deal: ProgrammeDeal | None, planned: ProjectedDealRow | None) -> list[PlanDealLayerRow]:
+    """Layer rows on one our-share basis: signed line when bound, otherwise estimated signed line."""
+    hedge = is_hedge_direction(deal.direction) if deal is not None else bool(planned and planned.is_hedge)
+    is_bound = deal is not None and deal.status in _BOUND_STATUSES
+    plan_layers = list(planned.layers) if planned is not None else []
+    plan_by_id = {layer.node_id: layer for layer in plan_layers}
+    seen: set[str] = set()
+    rows: list[PlanDealLayerRow] = []
+
+    def _append(
+        layer_id: str,
+        name: str,
+        structure: str,
+        current_share: float,
+        current_limit: float,
+        current_premium: float,
+        plan_layer: ProjectedLayerRow | None,
+    ) -> None:
+        if plan_layer is None:
+            planned_share = 0.0
+            planned_limit = 0.0
+            planned_premium = 0.0
+        else:
+            planned_share = 0.0 if plan_layer.excluded else float(plan_layer.projected_share)
+            planned_limit = 0.0 if plan_layer.excluded else round(plan_layer.projected_limit_1x_m * planned_share, 3)
+            planned_premium = _signed_premium(0.0 if plan_layer.excluded else plan_layer.projected_our_premium_m, hedge)
+        rows.append(
+            PlanDealLayerRow(
+                layer_id=layer_id,
+                layer_name=name,
+                structure=structure,
+                current_share_pct=round(current_share * 100.0, 2),
+                planned_share_pct=round(planned_share * 100.0, 2),
+                our_limit_m=round(current_limit, 3),
+                planned_our_limit_m=planned_limit,
+                our_premium_m=_signed_premium(current_premium, hedge),
+                planned_our_premium_m=planned_premium,
+                drift_tag=(
+                    "HYPOTHETICAL_TARGET"
+                    if deal is None
+                    else _drift_tag(
+                        is_bound=is_bound,
+                        has_plan=planned is not None and plan_layer is not None and not plan_layer.excluded,
+                        current_share=current_share,
+                        planned_share=planned_share,
+                    )
+                ),
+            )
+        )
+
+    if deal is not None:
+        for node in deal.graph.nodes:
+            if node.node_type not in _LAYER_TYPES:
+                continue
+            seen.add(node.node_id)
+            ours = layer_our_amount(deal, node)
+            _append(
+                node.node_id,
+                str(node.params.get("labelName") or node.label or node.node_id),
+                _layer_structure(node.node_type, node.params, node.node_type.value),
+                float(ours.share or 0.0),
+                float(ours.our_limit or 0.0),
+                float(ours.our_premium or 0.0),
+                plan_by_id.get(node.node_id),
+            )
+    for plan_layer in plan_layers:
+        if plan_layer.node_id in seen:
+            continue
+        attachment = plan_layer.projected_attachment_m
+        structure = plan_layer.layer_type
+        if attachment is not None:
+            structure = f"{plan_layer.layer_type} · {plan_layer.projected_limit_1x_m:g}m xs {attachment:g}m"
+        _append(
+            plan_layer.node_id,
+            plan_layer.layer_name or plan_layer.layer_code or plan_layer.node_id,
+            structure,
+            0.0,
+            0.0,
+            0.0,
+            plan_layer,
+        )
+    return rows
+
+
+def _pack_delta(after: PlanPortfolioKpiPack, before: PlanPortfolioKpiPack) -> dict[str, float]:
+    return {field: round(float(getattr(after, field) - getattr(before, field)), 3) for field in _BRIDGE_FIELDS}
+
+
+def _absorb(total: dict[str, float], *parts: dict[str, float]) -> dict[str, float]:
+    """Make the last step close the rounded gap so the displayed bridge adds up."""
+    if not parts:
+        return dict(total)
+    head = parts[:-1]
+    tail = dict(parts[-1])
+    for field in _BRIDGE_FIELDS:
+        used = sum(part[field] for part in head)
+        tail[field] = round(total[field] - used, 3)
+    return tail
+
+
+def _bridge_step(
+    step_id: str,
+    label: str,
+    detail: str,
+    delta: dict[str, float],
+    *,
+    assumed_count: int,
+    hedge_count: int,
+) -> VarianceBridgeStep:
+    return VarianceBridgeStep(
+        step_id=step_id,
+        label=label,
+        detail=detail,
+        assumed_count=assumed_count,
+        hedge_count=hedge_count,
+        gross_premium_m=delta["gross_premium_m"],
+        expected_loss_m=delta["expected_loss_m"],
+        expected_profit_m=delta["expected_profit_m"],
+        aep_100_m=delta["aep_100_m"],
+        tvar_250_m=delta["tvar_250_m"],
+    )
+
+
+def explain_bound_to_pipeline(assumed: VarianceBridgeStep, hedges: VarianceBridgeStep) -> str:
+    """Say why Bound + Pipeline can show a lighter tail than the bound book."""
+    sentences: list[str] = []
+    hedge_cuts_tail = hedges.hedge_count > 0 and (
+        hedges.expected_loss_m < -0.005 or hedges.aep_100_m < -0.005 or hedges.tvar_250_m < -0.005
+    )
+    if hedge_cuts_tail:
+        noun = "hedge recovers" if hedges.hedge_count == 1 else "hedges recover"
+        sentences.append(
+            f"Bound + Pipeline is lighter in the tail because {hedges.hedge_count} pipeline outwards {noun} "
+            f"loss against the book. Expected annual loss moves {hedges.expected_loss_m:+.2f}m, "
+            f"1-in-100 AEP {hedges.aep_100_m:+.2f}m, and 1-in-250 TVaR {hedges.tvar_250_m:+.2f}m. "
+            "The portfolio rollup subtracts outwards recoveries from net loss. "
+            "Hedge premium is a cost and stays out of GWP, so premium can rise while tail loss falls."
+        )
+    elif hedges.hedge_count:
+        noun = "hedge is" if hedges.hedge_count == 1 else "hedges are"
+        sentences.append(
+            f"{hedges.hedge_count} pipeline outwards {noun} included. "
+            f"On this view their expected-loss move is {hedges.expected_loss_m:+.2f}m and "
+            f"1-in-100 AEP is {hedges.aep_100_m:+.2f}m."
+        )
+    if assumed.assumed_count:
+        noun = "deal" if assumed.assumed_count == 1 else "deals"
+        sentences.append(
+            f"{assumed.assumed_count} assumed pipeline {noun} change GWP by {assumed.gross_premium_m:+.2f}m, "
+            f"expected annual loss by {assumed.expected_loss_m:+.2f}m, and 1-in-100 AEP by {assumed.aep_100_m:+.2f}m."
+        )
+    if not sentences:
+        return "Current Bound and Bound + Pipeline match on GWP, expected loss, and the tail."
+    return " ".join(sentences)
+
+
+def _release_rollup(rollup: Any) -> None:
+    for attr in ("layer_allocations", "ep_by_region", "ep_by_peril", "ep_by_region_peril", "cdf_curve", "guidelines"):
+        seq = getattr(rollup, attr, None)
+        if isinstance(seq, list):
+            seq.clear()
 
 
 def evaluate_current_vs_planned_variance(
@@ -1128,84 +1398,226 @@ def evaluate_current_vs_planned_variance(
     )
 
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
-    bound_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS}
     pipe_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.FIRM_ORDER, ProgrammeStatus.QUOTED}
 
-    bound_deals = [all_deals[c.programme_id] for c in all_contracts if c.status in bound_statuses]
+    bound_deals = [all_deals[c.programme_id] for c in all_contracts if c.status in _BOUND_STATUSES]
     pipe_deals = [all_deals[c.programme_id] for c in all_contracts if c.status in pipe_statuses]
+    bound_ids = {deal.programme_id for deal in bound_deals}
+    pipe_only = [deal for deal in pipe_deals if deal.programme_id not in bound_ids]
+    pipe_assumed = [deal for deal in pipe_only if not is_hedge_direction(deal.direction)]
+    pipe_hedges = [deal for deal in pipe_only if is_hedge_direction(deal.direction)]
 
-    temp_lin = LineageRegistry(persist=False)
-    roll_bound = evaluate_portfolio_rollup(
-        portfolio_id="var-bound",
-        portfolio_name="Current Bound Book",
-        programmes=bound_deals,
-        yelt=yelt,
-        view=view,
-        total_capital=cap,
-        lineage=temp_lin,
-        all_programmes=all_deals,
-        industry_yelt=industry_yelt,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        yelt_by_sim_id=yelt_by_sim_id,
+    sim_base = base_sim_id or yelt.sim_set_id
+    sim_ind = ind_sim_id or ind_table.sim_set_id
+    _, proforma_deals, _, _, _ = build_business_plan_portfolios(
+        eff_spec,
+        all_contracts,
+        base_sim_id=sim_base,
+        ind_sim_id=sim_ind,
     )
-    roll_pipe = evaluate_portfolio_rollup(
-        portfolio_id="var-pipe",
-        portfolio_name="Bound + Pipeline",
-        programmes=pipe_deals,
-        yelt=yelt,
-        view=view,
-        total_capital=cap,
-        lineage=temp_lin,
-        all_programmes=all_deals,
-        industry_yelt=industry_yelt,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        yelt_by_sim_id=yelt_by_sim_id,
-    )
-    # Pro-forma is portfolio A of the plan comparison (snapshot is portfolio B).
-    roll_plan = plan_eval.comparison.portfolio_a
+    proforma_by_id = {deal.programme_id: deal for deal in proforma_deals}
 
     def _ep_val(pts: list[Any], rp: float, attr: str) -> float:
         pt = next((p for p in pts if abs(float(p.return_period) - rp) < 0.1), None)
         return round(float(getattr(pt, attr, 0.0)), 3) if pt is not None else 0.0
 
-    def _pack(lbl: str, count: int, r: Any) -> PlanPortfolioKpiPack:
-        net_p = float(r.net_premium if getattr(r, "net_premium", None) is not None else r.gross_premium)
-        prof = float(getattr(r, "expected_net_profit", getattr(r, "expected_profit", 0.0)))
-        el = float(getattr(r, "expected_net_loss", getattr(r, "expected_loss", 0.0)))
+    def _pack(lbl: str, programmes: list[ProgrammeDeal], rollup: Any) -> PlanPortfolioKpiPack:
+        assumed, hedges = _direction_counts(programmes)
+        # Rollup expected_loss is already net of outwards recoveries (hedge loss is subtracted).
+        net_p = float(rollup.net_premium if getattr(rollup, "net_premium", None) is not None else rollup.gross_premium)
+        prof = float(getattr(rollup, "expected_net_profit", getattr(rollup, "expected_profit", 0.0)))
+        el = float(getattr(rollup, "expected_net_loss", getattr(rollup, "expected_loss", 0.0)))
         return PlanPortfolioKpiPack(
             label=lbl,
-            deal_count=count,
-            gross_premium_m=round(float(r.gross_premium), 3),
+            deal_count=len(programmes),
+            assumed_count=assumed,
+            hedge_count=hedges,
+            gross_premium_m=round(float(rollup.gross_premium), 3),
             net_premium_m=round(net_p, 3),
             expected_loss_m=round(el, 3),
             expected_profit_m=round(prof, 3),
-            mean_roc_pct=round(float(r.mean_roc_pct), 2),
-            deployed_capital_m=round(float(r.deployed_collateral), 3),
-            oep_100_m=_ep_val(r.ep_curve, 100.0, "oep"),
-            aep_100_m=_ep_val(r.ep_curve, 100.0, "aep"),
-            tvar_250_m=round(float(r.portfolio_tvar_250), 3),
+            mean_roc_pct=round(float(rollup.mean_roc_pct), 2),
+            deployed_capital_m=round(float(rollup.deployed_collateral), 3),
+            oep_100_m=_ep_val(rollup.ep_curve, 100.0, "oep"),
+            aep_100_m=_ep_val(rollup.ep_curve, 100.0, "aep"),
+            tvar_250_m=round(float(rollup.portfolio_tvar_250), 3),
         )
 
-    pack_bound = _pack("Current Bound", len(bound_deals), roll_bound)
-    pack_pipe = _pack("Bound + Pipeline", len(pipe_deals), roll_pipe)
-    planned_active_deals = [d for d in plan_eval.deals if d.disposition != "NON_RENEWED"]
-    pack_plan = _pack(eff_plan_name, len(planned_active_deals), roll_plan)
+    return_periods = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0)
 
-    ep_pts: list[PlanEpDriftPoint] = []
-    for rp in (10.0, 25.0, 50.0, 100.0, 250.0, 500.0):
-        ep_pts.append(
-            PlanEpDriftPoint(
-                return_period=rp,
-                bound_aep=_ep_val(roll_bound.ep_curve, rp, "aep"),
-                pipeline_aep=_ep_val(roll_pipe.ep_curve, rp, "aep"),
-                planned_aep=_ep_val(roll_plan.ep_curve, rp, "aep"),
-                bound_oep=_ep_val(roll_bound.ep_curve, rp, "oep"),
-                planned_oep=_ep_val(roll_plan.ep_curve, rp, "oep"),
-            )
+    def _ep_map(rollup: Any) -> dict[float, tuple[float, float]]:
+        return {rp: (_ep_val(rollup.ep_curve, rp, "aep"), _ep_val(rollup.ep_curve, rp, "oep")) for rp in return_periods}
+
+    def _roll(portfolio_id: str, name: str, programmes: list[ProgrammeDeal], catalog: dict[str, ProgrammeDeal]) -> Any:
+        return evaluate_portfolio_rollup(
+            portfolio_id=portfolio_id,
+            portfolio_name=name,
+            programmes=programmes,
+            yelt=yelt,
+            view=view,
+            total_capital=cap,
+            lineage=LineageRegistry(persist=False),
+            all_programmes=catalog,
+            industry_yelt=industry_yelt,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
+
+    def _finish(name: str, programmes: list[ProgrammeDeal], rollup: Any) -> tuple[PlanPortfolioKpiPack, dict[float, tuple[float, float]], float]:
+        pack = _pack(name, programmes, rollup)
+        curve = _ep_map(rollup)
+        hedge_premium = round(float(getattr(rollup, "hedge_premium", 0.0) or 0.0), 3)
+        _release_rollup(rollup)
+        curve_pts = getattr(rollup, "ep_curve", None)
+        if isinstance(curve_pts, list):
+            curve_pts.clear()
+        return pack, curve, hedge_premium
+
+    roll_bound = _roll("var-bound", "Current Bound Book", bound_deals, all_deals)
+    pack_bound, bound_ep, bound_hedge_prem = _finish("Current Bound", bound_deals, roll_bound)
+    if pipe_only:
+        roll_pipe = _roll("var-pipe", "Bound + Pipeline", pipe_deals, all_deals)
+        pack_pipe, pipe_ep, pipe_hedge_prem = _finish("Bound + Pipeline", pipe_deals, roll_pipe)
+    else:
+        pack_pipe = pack_bound.model_copy(update={"label": "Bound + Pipeline"})
+        pipe_ep, pipe_hedge_prem = bound_ep, bound_hedge_prem
+
+    # Pro-forma is portfolio A of the plan comparison (snapshot is portfolio B).
+    roll_plan = plan_eval.comparison.portfolio_a
+    plan_count, plan_assumed, plan_hedges = _plan_direction_counts(list(plan_eval.deals))
+    pack_plan = _pack(eff_plan_name, [], roll_plan).model_copy(
+        update={
+            "deal_count": plan_count,
+            "assumed_count": plan_assumed,
+            "hedge_count": plan_hedges,
+        }
+    )
+    plan_ep = _ep_map(roll_plan)
+    _release_rollup(roll_plan)
+    _release_rollup(plan_eval.comparison.portfolio_b)
+
+    if pipe_assumed and pipe_hedges:
+        roll_mid = _roll("var-pipe-assumed", "Bound + Assumed Pipeline", [*bound_deals, *pipe_assumed], all_deals)
+        pack_mid, _, mid_hedge_prem = _finish("Bound + Assumed Pipeline", [*bound_deals, *pipe_assumed], roll_mid)
+    elif pipe_hedges:
+        pack_mid, mid_hedge_prem = pack_bound, bound_hedge_prem
+    else:
+        pack_mid, mid_hedge_prem = pack_pipe, pipe_hedge_prem
+
+    zeros = {field: 0.0 for field in _BRIDGE_FIELDS}
+    move_to_pipe = _pack_delta(pack_pipe, pack_bound)
+    if pipe_assumed and pipe_hedges:
+        assumed_delta = _pack_delta(pack_mid, pack_bound)
+        hedge_delta = _absorb(move_to_pipe, assumed_delta, _pack_delta(pack_pipe, pack_mid))
+    elif pipe_hedges:
+        assumed_delta = dict(zeros)
+        hedge_delta = dict(move_to_pipe)
+    elif pipe_assumed:
+        assumed_delta = dict(move_to_pipe)
+        hedge_delta = dict(zeros)
+    else:
+        assumed_delta = dict(zeros)
+        hedge_delta = dict(zeros)
+
+    hedge_cost = round(pipe_hedge_prem - mid_hedge_prem, 3)
+    assumed_step = _bridge_step(
+        "PIPELINE_ASSUMED",
+        "Assumed pipeline",
+        "Firm order and quoted assumed programmes added to the bound book, at the live placed line.",
+        assumed_delta,
+        assumed_count=len(pipe_assumed),
+        hedge_count=0,
+    )
+    hedge_step = _bridge_step(
+        "PIPELINE_HEDGES",
+        "Pipeline outwards hedges",
+        (
+            f"Firm order and quoted outwards hedges. Premium cost {hedge_cost:+.2f}m is excluded from GWP. "
+            "Recoveries are subtracted from portfolio loss and from the tail."
+        ),
+        hedge_delta,
+        assumed_count=0,
+        hedge_count=len(pipe_hedges),
+    )
+
+    planned_bound = [proforma_by_id[deal.programme_id] for deal in bound_deals if deal.programme_id in proforma_by_id]
+    planned_pipeline = [proforma_by_id[deal.programme_id] for deal in pipe_only if deal.programme_id in proforma_by_id]
+    book_drift = [*planned_bound, *pipe_only]
+    book_at_plan = [*planned_bound, *planned_pipeline]
+
+    def _plan_catalog(book: list[ProgrammeDeal]) -> dict[str, ProgrammeDeal]:
+        catalog = dict(all_deals)
+        catalog.update(proforma_by_id)
+        for deal in book:
+            catalog[deal.programme_id] = deal
+        return catalog
+
+    pack_drift, _, _ = _finish(
+        "Bound at plan terms",
+        book_drift,
+        _roll("var-drift", "Bound restated to plan", book_drift, _plan_catalog(book_drift)),
+    )
+    pack_at_plan, _, _ = _finish(
+        "Pipeline at plan terms",
+        book_at_plan,
+        _roll("var-pipe-plan", "Pipeline restated to plan", book_at_plan, _plan_catalog(book_at_plan)),
+    )
+    drift_delta = _pack_delta(pack_drift, pack_pipe)
+    pipeline_delta = _pack_delta(pack_at_plan, pack_drift)
+    gap_total = _pack_delta(pack_plan, pack_pipe)
+    unwritten_delta = _absorb(gap_total, drift_delta, pipeline_delta, _pack_delta(pack_plan, pack_at_plan))
+    live_forward_ids = bound_ids | {deal.programme_id for deal in pipe_only}
+    unwritten = [deal for deal in proforma_deals if deal.programme_id not in live_forward_ids]
+    unwritten_assumed, unwritten_hedges = _direction_counts(unwritten)
+    drift_assumed, drift_hedges = _direction_counts(bound_deals)
+    gap_assumed, gap_hedges = _direction_counts(pipe_only)
+
+    bridge = VarianceBridge(
+        explanation=explain_bound_to_pipeline(assumed_step, hedge_step),
+        steps=[
+            assumed_step,
+            hedge_step,
+            _bridge_step(
+                "BOUND_DRIFT",
+                "Underwriting drift on bound deals",
+                "Bound programmes restated to the target plan's line, rate, and non-renewals. Pipeline programmes stay at live terms.",
+                drift_delta,
+                assumed_count=drift_assumed,
+                hedge_count=drift_hedges,
+            ),
+            _bridge_step(
+                "PIPELINE_GAP",
+                "Pipeline not yet at plan",
+                "Live pipeline programmes moved from today's terms onto the plan. A programme the plan leaves out drops out in this step.",
+                pipeline_delta,
+                assumed_count=gap_assumed,
+                hedge_count=gap_hedges,
+            ),
+            _bridge_step(
+                "UNWRITTEN_PLAN",
+                "Missing or unwritten plan deals",
+                "Hypothetical programmes and other plan deals that are not in the current bound or pipeline book, including planned hedges.",
+                unwritten_delta,
+                assumed_count=unwritten_assumed,
+                hedge_count=unwritten_hedges,
+            ),
+        ],
+    )
+
+    ep_pts = [
+        PlanEpDriftPoint(
+            return_period=rp,
+            bound_aep=bound_ep[rp][0],
+            pipeline_aep=pipe_ep[rp][0],
+            planned_aep=plan_ep[rp][0],
+            bound_oep=bound_ep[rp][1],
+            planned_oep=plan_ep[rp][1],
+        )
+        for rp in return_periods
+    ]
 
     plan_by_id = {d.programme_id: d for d in plan_eval.deals}
-    live_by_id = {c.programme_id: c for c in all_contracts if not is_hedge_direction(c.direction)}
+    live_by_id = {c.programme_id: c for c in all_contracts}
     all_pids = list(dict.fromkeys([*plan_by_id.keys(), *live_by_id.keys()]))
 
     drift_rows: list[PlanDealDriftRow] = []
@@ -1213,6 +1625,8 @@ def evaluate_current_vs_planned_variance(
         pd = plan_by_id.get(pid)
         lc = live_by_id.get(pid)
         if pd is not None and pd.disposition == "NEW_DEAL":
+            hedge = bool(pd.is_hedge)
+            planned_gwp = _signed_premium(pd.projected_our_premium_m, hedge)
             drift_rows.append(
                 PlanDealDriftRow(
                     programme_id=pid,
@@ -1220,14 +1634,19 @@ def evaluate_current_vs_planned_variance(
                     programme_name=pd.programme_name,
                     current_status="NOT_IN_CMS",
                     planned_disposition=pd.disposition,
+                    direction=pd.direction,
+                    is_hedge=hedge,
                     current_signed_pct=0.0,
                     planned_signed_pct=round(pd.projected_signed_line * 100.0, 2),
                     current_our_gwp_m=0.0,
-                    planned_our_gwp_m=round(pd.projected_our_premium_m, 3),
-                    delta_gwp_m=round(-pd.projected_our_premium_m, 3),
+                    planned_our_gwp_m=planned_gwp,
+                    delta_gwp_m=round(-planned_gwp, 3),
+                    current_our_limit_m=0.0,
+                    planned_our_limit_m=round(pd.projected_our_limit_m, 3),
                     current_rol_pct=0.0,
                     planned_rol_pct=round(pd.projected_rol_pct, 2),
                     drift_tag="HYPOTHETICAL_TARGET",
+                    layers=build_variance_layers(None, pd),
                 )
             )
             continue
@@ -1237,26 +1656,24 @@ def evaluate_current_vs_planned_variance(
         if lc.status in (ProgrammeStatus.DECLINED, ProgrammeStatus.NTU, ProgrammeStatus.EXPIRED) and pd is None:
             continue
 
-        is_bound = lc.status in bound_statuses
-        cur_share = float(lc.signed_line or 0.0) if is_bound else 0.0
-        cur_gwp = float(lc.deposit_premium) * cur_share
+        deal = all_deals[pid]
+        hedge = is_hedge_direction(deal.direction)
+        is_bound = lc.status in _BOUND_STATUSES
+        cur_share, cur_limit, cur_gwp = _programme_our_position(deal)
         cur_rol = float(lc.rol or 0.0) * 100.0
 
         p_disp = pd.disposition if pd else "UNPLANNED"
-        p_share = float(pd.projected_signed_line) if (pd and pd.disposition != "NON_RENEWED") else 0.0
-        p_gwp = float(pd.projected_our_premium_m) if (pd and pd.disposition != "NON_RENEWED") else 0.0
+        kept = pd is not None and pd.disposition != "NON_RENEWED"
+        p_share = float(pd.projected_signed_line) if kept else 0.0
+        p_gwp = _signed_premium(pd.projected_our_premium_m, hedge) if kept else 0.0
+        p_limit = round(float(pd.projected_our_limit_m), 3) if kept else 0.0
         p_rol = float(pd.projected_rol_pct) if pd else cur_rol
-
-        if not is_bound and p_gwp > 1e-6:
-            tag = "PIPELINE_PENDING"
-        elif is_bound and pd is None:
-            tag = "UNPLANNED_BOUND"
-        elif abs(cur_share - p_share) <= 0.005:
-            tag = "ON_TRACK"
-        elif cur_share < p_share:
-            tag = "UNDER_LINE"
-        else:
-            tag = "OVER_LINE"
+        tag = _drift_tag(
+            is_bound=is_bound,
+            has_plan=pd is not None,
+            current_share=cur_share,
+            planned_share=p_share,
+        )
 
         drift_rows.append(
             PlanDealDriftRow(
@@ -1265,14 +1682,19 @@ def evaluate_current_vs_planned_variance(
                 programme_name=lc.programme_name,
                 current_status=lc.status.value,
                 planned_disposition=p_disp,
+                direction=deal.direction.value if hasattr(deal.direction, "value") else str(deal.direction),
+                is_hedge=hedge,
                 current_signed_pct=round(cur_share * 100.0, 2),
                 planned_signed_pct=round(p_share * 100.0, 2),
-                current_our_gwp_m=round(cur_gwp, 3),
-                planned_our_gwp_m=round(p_gwp, 3),
+                current_our_gwp_m=cur_gwp,
+                planned_our_gwp_m=p_gwp,
                 delta_gwp_m=round(cur_gwp - p_gwp, 3),
+                current_our_limit_m=cur_limit,
+                planned_our_limit_m=p_limit,
                 current_rol_pct=round(cur_rol, 2),
                 planned_rol_pct=round(p_rol, 2),
                 drift_tag=tag,
+                layers=build_variance_layers(deal, pd),
             )
         )
 
@@ -1291,6 +1713,7 @@ def evaluate_current_vs_planned_variance(
         current_bound=pack_bound,
         bound_plus_pipeline=pack_pipe,
         planned_target=pack_plan,
+        bridge=bridge,
         ep_curve=ep_pts,
         deal_rows=drift_rows,
     )

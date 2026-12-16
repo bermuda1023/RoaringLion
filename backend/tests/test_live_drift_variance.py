@@ -123,6 +123,40 @@ def test_live_drift_variance_invokes_evaluate_business_plan_with_current_signatu
         dropped = next(row for row in body["dealRows"] if row["programmeId"] == target_pid)
         assert dropped["plannedDisposition"] == "NON_RENEWED"
         assert dropped["plannedOurGwpM"] == 0.0
+        assert isinstance(dropped["layers"], list)
+        assert dropped["isHedge"] is False
+
+        steps = {step["stepId"]: step for step in body["bridge"]["steps"]}
+        assert list(steps) == [
+            "PIPELINE_ASSUMED",
+            "PIPELINE_HEDGES",
+            "BOUND_DRIFT",
+            "PIPELINE_GAP",
+            "UNWRITTEN_PLAN",
+        ]
+        for metric in ("grossPremiumM", "expectedLossM", "expectedProfitM", "aep100M", "tvar250M"):
+            to_pipe = body["boundPlusPipeline"][metric] - body["currentBound"][metric]
+            got_pipe = steps["PIPELINE_ASSUMED"][metric] + steps["PIPELINE_HEDGES"][metric]
+            assert abs(got_pipe - to_pipe) < 0.02, metric
+            to_plan = body["plannedTarget"][metric] - body["boundPlusPipeline"][metric]
+            got_plan = (
+                steps["BOUND_DRIFT"][metric]
+                + steps["PIPELINE_GAP"][metric]
+                + steps["UNWRITTEN_PLAN"][metric]
+            )
+            assert abs(got_plan - to_plan) < 0.02, metric
+        assert "outwards" in body["bridge"]["explanation"].lower()
+        hedge = next(row for row in body["dealRows"] if row["programmeId"] == "prog-syn-038")
+        assert hedge["isHedge"] is True
+        assert hedge["driftTag"] == "PIPELINE_PENDING"
+        assert hedge["layers"]
+        layer = hedge["layers"][0]
+        assert layer["ourLimitM"] >= 0
+        assert layer["ourPremiumM"] <= 0
+        assert body["boundPlusPipeline"]["hedgeCount"] > body["currentBound"]["hedgeCount"]
+        # Pipeline outwards hedges are what pull expected loss and the tail down versus bound.
+        assert steps["PIPELINE_HEDGES"]["expectedLossM"] < 0
+        assert steps["PIPELINE_HEDGES"]["aep100M"] < 0 or steps["PIPELINE_HEDGES"]["tvar250M"] < 0
 
         assert len(seen) == 1
         kwargs = seen[0]
