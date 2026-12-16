@@ -21,15 +21,19 @@ from app.engine.optimizer import (
     _active_tvar_cap,
     _build_highs_model,
     _compute_portfolio_snapshot,
+    _fast_var_tvar_multi,
+    _item_capital_1x,
     _loss_covariance,
     _missing_for_basis,
     _portfolio_has_integer_decisions,
+    _portfolio_loss_vec,
     _set_max_profit_objective,
     _set_min_collateral_objective,
     _set_min_tvar_objective,
     _solve_handle,
-    _solve_max_sharpe_qp,
+    _solve_max_sharpe_qp_enriched,
     _tail_row_bounds,
+    _unbounded_tvar_bound,
 )
 from app.engine.optimizer import RATIO_OBJECTIVE_RP
 from app.services.sim_sets import _trim_memory
@@ -141,7 +145,13 @@ def _note(text: str) -> ConstraintDiagnostic:
 
 def _user_bounds(layer_req: OptimizerRequest) -> dict[str, float | None]:
     b100, b250 = _tail_row_bounds(layer_req)
-    return {"max_tvar_100_m": b100, "max_tvar_250_m": b250}
+    user_1000 = _whole_book_cap(layer_req)
+    return {
+        "max_tvar_100_m": b100,
+        "max_tvar_250_m": b250,
+        "max_tvar_1000_m": user_1000 if user_1000 is not None else _unbounded_tvar_bound(),
+        "max_deployed_m": float(layer_req.effective_max_deployed_capital()),
+    }
 
 
 def _slice_bounds(axis: str, budget: float, layer_req: OptimizerRequest) -> dict[str, float | None]:
@@ -210,7 +220,7 @@ def _pass_hessian(h, m: int, n_cols: int, cov: np.ndarray) -> None:
                 nnz += 1
     for col in range(m, n_cols + 1):
         q_start[col] = nnz
-    h.passHessian(
+    status = h.passHessian(
         n_cols,
         nnz,
         highspy.HessianFormat.kTriangular,
@@ -218,6 +228,8 @@ def _pass_hessian(h, m: int, n_cols: int, cov: np.ndarray) -> None:
         np.asarray(q_index, dtype=np.int32),
         np.asarray(q_value, dtype=np.float64),
     )
+    if int(status) != int(highspy.HighsStatus.kOk):
+        raise RuntimeError(f"HiGHS passHessian failed with status {status}")
 
 
 def _prepare_covariance(mat: np.ndarray) -> np.ndarray:
@@ -231,66 +243,314 @@ def _prepare_covariance(mat: np.ndarray) -> np.ndarray:
     return cov
 
 
+def _build_variance_qp(handle, layer_req: OptimizerRequest, mat: np.ndarray, cov: np.ndarray):
+    """Pure m-variable SPD QP (no singular epigraph columns) with all linear constraints."""
+    from app.engine import optimizer as opt
+
+    items = handle.scope_items or []
+    m = handle.m
+    var_bounds = opt._resolve_item_bounds(layer_req, items)
+
+    h = highspy.Highs()
+    qp_threads = opt.optimizer_thread_count()
+    opt._ensure_highs_scheduler_threads(h, -1)
+    opt._ensure_highs_scheduler_threads(h, qp_threads)
+    h.setOptionValue("output_flag", False)
+    h.setOptionValue("threads", qp_threads)
+    h.changeObjectiveSense(highspy.ObjSense.kMinimize)
+
+    col_lb = np.array([float(lb) for lb, _ub, _lk in var_bounds], dtype=np.float64)
+    col_ub = np.array([float(ub) for _lb, ub, _lk in var_bounds], dtype=np.float64)
+    h.addVars(m, col_lb, col_ub)
+    _pass_hessian(h, m, m, cov)
+
+    assumed_idxs = [i for i, it in enumerate(items) if not opt.is_hedge_direction(it["direction"])]
+    retro_credit = max(0.0, min(1.0, float(layer_req.retro_collateral_credit_pct or 0.0) / 100.0))
+    cap_idxs: list[int] = []
+    cap_coeffs: list[float] = []
+    for i in range(m):
+        c1x = _item_capital_1x(items[i])
+        if retro_credit > 0.0 and items[i].get("retro_market") and not items[i].get("retro_ilw"):
+            cover_lim = float(items[i].get("cover_limit_m") or items[i].get("contract_limit_1x") or 0.0)
+            c1x -= retro_credit * cover_lim
+        if abs(c1x) > 1e-12:
+            cap_idxs.append(i)
+            cap_coeffs.append(c1x)
+
+    if cap_idxs:
+        h.addRow(
+            float(layer_req.min_deployed_collateral),
+            float(layer_req.effective_max_deployed_capital()),
+            len(cap_idxs),
+            cap_idxs,
+            cap_coeffs,
+        )
+
+    retro_market_idxs = [
+        i for i, it in enumerate(items)
+        if it.get("retro_market") and not it.get("retro_ilw") and not it.get("retro_quota_share")
+    ]
+    if retro_market_idxs:
+        for clique in opt.non_overlapping_cliques(items, retro_market_idxs):
+            h.addRow(-highspy.kHighsInf, 1.0, len(clique), clique, [1.0] * len(clique))
+    all_retro_idxs = [i for i, it in enumerate(items) if it.get("retro_market")]
+    if all_retro_idxs and (layer_req.min_retro_premium_m is not None or layer_req.max_retro_premium_m is not None):
+        h.addRow(
+            float(layer_req.min_retro_premium_m or 0.0),
+            float(layer_req.max_retro_premium_m if layer_req.max_retro_premium_m is not None else 1_000_000.0),
+            len(all_retro_idxs),
+            all_retro_idxs,
+            [float(items[i].get("prem_1x") or 0.0) for i in all_retro_idxs],
+        )
+
+    if layer_req.max_el_capital_ratio is not None:
+        el_coeffs = [
+            -float(items[i]["el_1x"]) if opt.is_hedge_direction(items[i]["direction"]) else float(items[i]["el_1x"])
+            for i in range(m)
+        ]
+        h.addRow(
+            -highspy.kHighsInf,
+            float(layer_req.max_el_capital_ratio * layer_req.total_capital),
+            m,
+            list(range(m)),
+            el_coeffs,
+        )
+
+    for cap in layer_req.region_peril_caps:
+        rp_idxs = [
+            i
+            for i in assumed_idxs
+            if opt.layer_in_scope(
+                list(items[i]["region_perils"]),
+                peril=cap.peril,
+                region=cap.region,
+                region_peril_key=cap.region_peril_key,
+            )
+        ]
+        if rp_idxs:
+            h.addRow(-highspy.kHighsInf, float(cap.max_limit_m), len(rp_idxs), rp_idxs, [float(items[i]["limit_1x"]) for i in rp_idxs])
+
+    if layer_req.max_single_cedent_limit_m is not None:
+        by_ced: dict[str, list[int]] = {}
+        for i in assumed_idxs:
+            by_ced.setdefault(items[i]["cedent_name"], []).append(i)
+        for idxs_c in by_ced.values():
+            h.addRow(
+                -highspy.kHighsInf,
+                float(layer_req.max_single_cedent_limit_m),
+                len(idxs_c),
+                idxs_c,
+                [float(items[i]["limit_1x"]) for i in idxs_c],
+            )
+
+    spend_idxs = [
+        i for i, it in enumerate(items) if opt.is_hedge_direction(it["direction"]) and not var_bounds[i][2]
+    ]
+    if spend_idxs and assumed_idxs:
+        r_idx = spend_idxs + assumed_idxs
+        r_val = [float(items[i]["prem_1x"]) for i in spend_idxs] + [
+            -float(layer_req.max_retro_spend_pct_gross_prem * items[i]["prem_1x"]) for i in assumed_idxs
+        ]
+        h.addRow(-highspy.kHighsInf, 0.0, len(r_idx), r_idx, r_val)
+
+    if layer_req.max_aggregate_share_pct is not None and assumed_idxs:
+        p_agg = float(layer_req.max_aggregate_share_pct) / 100.0
+        agg_coeffs = [
+            float(items[i]["limit_1x"]) * ((1.0 - p_agg) if items[i].get("layer_structure") == "AGGREGATE" else -p_agg)
+            for i in assumed_idxs
+        ]
+        h.addRow(-highspy.kHighsInf, 0.0, len(assumed_idxs), assumed_idxs, agg_coeffs)
+    if layer_req.max_occurrence_share_pct is not None and assumed_idxs:
+        p_occ = float(layer_req.max_occurrence_share_pct) / 100.0
+        occ_coeffs = [
+            float(items[i]["limit_1x"]) * ((1.0 - p_occ) if items[i].get("layer_structure") == "OCCURRENCE" else -p_occ)
+            for i in assumed_idxs
+        ]
+        h.addRow(-highspy.kHighsInf, 0.0, len(assumed_idxs), assumed_idxs, occ_coeffs)
+
+    yield_rate = float(getattr(layer_req, "collateral_yield_pct", 3.0) or 0.0) / 100.0
+    yield_m = float(layer_req.total_capital) * yield_rate
+    for rc in layer_req.roc_constraints:
+        if rc.metric == "EXPECTED":
+            min_profit_m = (float(rc.min_roc_pct) / 100.0) * float(layer_req.total_capital) - yield_m
+            h.addRow(min_profit_m, highspy.kHighsInf, m, list(range(m)), np.asarray(handle.profit_1x, dtype=np.float64).tolist())
+
+    profit_floor_row = int(h.getNumRow())
+    h.addRow(
+        -1.0e12,
+        highspy.kHighsInf,
+        m,
+        list(range(m)),
+        np.asarray(handle.profit_1x, dtype=np.float64).tolist(),
+    )
+    h.setOptionValue("presolve", "on")
+    h.setOptionValue("parallel", "off")
+    h.setOptionValue("time_limit", 60.0)
+    return h, profit_floor_row, var_bounds
+
+
 def _solve_min_variance(handle, *, mu: float, layer_req: OptimizerRequest, mat: np.ndarray, w_mat_buf, cov):
-    h = handle.highs
-    if not handle.variance_ready:
+    from app.engine import optimizer as opt
+
+    del w_mat_buf
+    if handle.use_milp:
+        return (
+            "HiGHS MIQP unavailable",
+            "Infeasible",
+            handle.cur_w,
+            [_note("HiGHS could not attach a convex Hessian to this integer model. A continuous relaxation was not substituted.")],
+        )
+
+    if handle.variance_qp is None:
         if cov is None:
             cov = _prepare_covariance(mat)
-        n_cols = int(h.getNumCol())
-        h.changeColsCost(n_cols, np.arange(n_cols, dtype=np.int32), np.zeros(n_cols, dtype=np.float64))
-        # A free tail-level variable makes the interior-point QP stall. The level sits near the
-        # losses, so a wide finite box does not change the minimum.
-        loss_scale = float(np.max(np.abs(mat))) if mat.size else 1.0
-        alpha_box = max(1.0e6, loss_scale * max(handle.m, 1) * 10.0)
-        for alpha_idx in (handle.alpha100_idx, handle.alpha250_idx, handle.alpha1000_idx):
-            if alpha_idx is not None:
-                h.changeColBounds(int(alpha_idx), -alpha_box, alpha_box)
-        # The linear programme may be set to parallel simplex. A convex QP uses the interior-point
-        # solver. A mixed-integer QP keeps the MIP solver; forcing the interior point would drop the binaries.
-        h.setOptionValue("presolve", "on")
-        h.setOptionValue("parallel", "off")
-        h.setOptionValue("time_limit", 120.0 if handle.use_milp else 60.0)
-        if not handle.use_milp:
-            h.setOptionValue("solver", "ipm")
-        try:
-            _pass_hessian(h, handle.m, n_cols, cov)
-        except Exception:
-            return (
-                "HiGHS MIQP unavailable",
-                "Infeasible",
-                handle.cur_w,
-                [_note("HiGHS could not attach a convex Hessian to this integer model. A continuous relaxation was not substituted.")],
-            )
+        handle.variance_qp = _build_variance_qp(handle, layer_req, mat, cov)
         handle.variance_ready = True
-    if handle.profit_floor_row is None:
-        handle.profit_floor_row = int(h.getNumRow())
-        h.addRow(
-            float(mu),
-            highspy.kHighsInf,
-            handle.m,
-            list(range(handle.m)),
-            np.asarray(handle.profit_1x, dtype=np.float64).tolist(),
-        )
-    else:
-        h.changeRowBounds(int(handle.profit_floor_row), float(mu), highspy.kHighsInf)
-    bounds = _user_bounds(layer_req)
-    user_1000 = _whole_book_cap(layer_req)
-    if user_1000 is not None:
-        bounds["max_tvar_1000_m"] = user_1000
-    solver, status, weights, diags = _solve_handle(
-        handle,
-        mat=mat,
-        w_mat_buf=w_mat_buf,
-        restore_var_cuts=True,
-        **bounds,
-    )
-    # A clock stop that already has a finite portfolio is the same Feasible result a linear solve keeps.
-    # Catalogue checks still reject it when a set row is broken.
-    if status not in _LEGAL and "time limit" in status.lower() and np.all(np.isfinite(weights)):
-        status = "Feasible"
-    if status in _LEGAL and handle.variance_ready:
-        solver = "HiGHS MIQP" if handle.use_milp else "HiGHS QP"
-    return solver, status, weights, diags
+
+    h, profit_floor_row, var_bounds = handle.variance_qp
+    m = handle.m
+    items = handle.scope_items or []
+    occ_mat = handle.occ_mat
+    h.changeRowBounds(int(profit_floor_row), float(mu), highspy.kHighsInf)
+
+    cap_100 = _active_tvar_cap(layer_req.max_tvar_100_m)
+    cap_250 = _active_tvar_cap(layer_req.max_tvar_250_m)
+    rp_rocs = [rc for rc in layer_req.roc_constraints if rc.metric in ("TVAR", "VAR")]
+    extra_caps = [
+        (tc, opt._scope_idxs(items, peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key))
+        for tc in layer_req.tvar_caps
+    ]
+    extra_caps = [(tc, sub) for tc, sub in extra_caps if sub]
+    yield_m = float(layer_req.total_capital) * (float(getattr(layer_req, "collateral_yield_pct", 3.0) or 0.0) / 100.0)
+    net_income_1x = np.asarray(handle.net_income_1x, dtype=np.float64)
+
+    status = "Infeasible"
+    opt_w = handle.cur_w.copy()
+    best_legal_w: np.ndarray | None = None
+    best_legal_var = float("inf")
+    best_legal_status = "Infeasible"
+    temp_var_rows: list[int] = []
+
+    for it_num in range(28):
+        h.run()
+        status = h.modelStatusToString(h.getModelStatus())
+        info = h.getInfo()
+        if status not in _LEGAL:
+            # Accept a clock-stopped iterate ONLY when HiGHS certifies primal feasibility and bounds hold.
+            if "time limit" in status.lower() and int(info.primal_solution_status) == int(highspy.SolutionStatus.kSolutionStatusFeasible):
+                status = "Feasible"
+            else:
+                break
+        sol = h.getSolution()
+        if len(sol.col_value) < m:
+            status = "Infeasible"
+            break
+        cand_w = np.array(sol.col_value[:m], dtype=np.float64)
+        if not np.all(np.isfinite(cand_w)):
+            status = "Infeasible"
+            break
+        # Verify variable bounds and profit floor explicitly
+        bounds_ok = all(lb - 1e-4 <= cand_w[i] <= ub + 1e-4 for i, (lb, ub, _) in enumerate(var_bounds))
+        if not bounds_ok or _profit(handle, cand_w) + 1e-3 < float(mu):
+            status = "Infeasible"
+            break
+        for i, (lb, ub, _) in enumerate(var_bounds):
+            cand_w[i] = float(min(ub, max(lb, cand_w[i])))
+        opt_w = cand_w
+
+        aep_loss = _portfolio_loss_vec(mat, opt_w)
+        needed_aep_rps: set[float] = set()
+        if cap_100 is not None:
+            needed_aep_rps.add(100.0)
+        if cap_250 is not None:
+            needed_aep_rps.add(250.0)
+        for tc, sub in extra_caps:
+            if tc.basis != "OEP" and len(sub) == m:
+                needed_aep_rps.add(float(tc.return_period))
+        for rc in rp_rocs:
+            if rc.basis != "OEP":
+                needed_aep_rps.add(float(rc.return_period or 10.0))
+        aep_vt = opt._eval_var_tvar_at_rps(aep_loss, sorted(needed_aep_rps)) if needed_aep_rps else {}
+
+        cuts_added = 0
+        if cap_100 is not None and float(aep_vt[100.0][1]) > cap_100 + 1e-3:
+            g = opt._tvar_subgradient(mat, aep_loss, 100.0)
+            h.addRow(-highspy.kHighsInf, float(cap_100), m, list(range(m)), [float(v) for v in g])
+            cuts_added += 1
+        if cap_250 is not None and float(aep_vt[250.0][1]) > cap_250 + 1e-3:
+            g = opt._tvar_subgradient(mat, aep_loss, 250.0)
+            h.addRow(-highspy.kHighsInf, float(cap_250), m, list(range(m)), [float(v) for v in g])
+            cuts_added += 1
+        for tc, sub in extra_caps:
+            rp = float(tc.return_period)
+            loss_mat = opt._loss_matrix_for(tc.basis, mat, occ_mat)
+            if tc.basis != "OEP" and len(sub) == m:
+                scoped_loss = aep_loss
+                pair = aep_vt[rp]
+            else:
+                scoped_loss = opt._scoped_port_loss(loss_mat, opt_w, sub)
+                pair = opt._eval_var_tvar_at_rps(scoped_loss, [rp])[rp]
+            val = opt.tail_statistic(pair[0], pair[1], tc.measure)
+            if float(val) > float(tc.max_tvar_m) + 1e-3:
+                sub_mat = loss_mat[sub, :]
+                is_local_var = tc.measure == "VAR" and it_num < 10
+                g_sub = (
+                    opt._var_local_gradient(sub_mat, scoped_loss, opt_w[sub], rp, float(pair[0]))
+                    if is_local_var
+                    else opt._tvar_subgradient(sub_mat, scoped_loss, rp)
+                )
+                row_idx = int(h.getNumRow())
+                h.addRow(-highspy.kHighsInf, float(tc.max_tvar_m), len(sub), sub, [float(v) for v in g_sub])
+                if is_local_var:
+                    temp_var_rows.append(row_idx)
+                cuts_added += 1
+        if rp_rocs:
+            net_inc = float(np.dot(opt_w, net_income_1x))
+            for rc in rp_rocs:
+                rp = float(rc.return_period or 10.0)
+                loss_mat = opt._loss_matrix_for(rc.basis, mat, occ_mat)
+                if rc.basis == "OEP":
+                    port_loss_rc = _portfolio_loss_vec(loss_mat, opt_w)
+                    pair = opt._eval_var_tvar_at_rps(port_loss_rc, [rp])[rp]
+                else:
+                    port_loss_rc = aep_loss
+                    pair = aep_vt[rp]
+                loss_rp = opt.tail_statistic(pair[0], pair[1], rc.metric)
+                act_roc = ((net_inc + yield_m - loss_rp) / float(layer_req.total_capital)) * 100.0
+                if act_roc < float(rc.min_roc_pct) - 0.01:
+                    is_local_var = rc.metric == "VAR" and it_num < 10
+                    g = (
+                        opt._var_local_gradient(loss_mat, port_loss_rc, opt_w, rp, float(pair[0]))
+                        if is_local_var
+                        else opt._tvar_subgradient(loss_mat, port_loss_rc, rp)
+                    )
+                    rhs = yield_m - (float(rc.min_roc_pct) / 100.0) * float(layer_req.total_capital)
+                    row_idx = int(h.getNumRow())
+                    h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), [float(g[i] - net_income_1x[i]) for i in range(m)])
+                    if is_local_var:
+                        temp_var_rows.append(row_idx)
+                    cuts_added += 1
+
+        breaches = _breaches(layer_req, items, mat, occ_mat, opt_w)
+        if not breaches:
+            v = float(np.var(aep_loss))
+            if v < best_legal_var:
+                best_legal_var = v
+                best_legal_w = opt_w.copy()
+                best_legal_status = status
+            if cuts_added == 0:
+                break
+        elif cuts_added == 0:
+            break
+
+    # Remove non-convex local VaR cuts (keep globally valid convex TVaR cuts across slices).
+    for row_idx in reversed(temp_var_rows):
+        if row_idx < int(h.getNumRow()):
+            h.deleteRows(row_idx, row_idx)
+
+    if best_legal_w is not None:
+        return "HiGHS QP", best_legal_status, best_legal_w, []
+    return "HiGHS QP", "Infeasible", opt_w, []
 
 
 def _build(layer_req, sweep_req, items, mat, occ_mat, tail_idx, axis: str):
@@ -436,15 +696,18 @@ class _Anchors:
 
 
 def _catalogue_metric(axis: str, items, mat, weights, layer_req, buf) -> float:
-    snap, _, _ = _compute_portfolio_snapshot(
-        items,
-        mat,
-        weights,
-        layer_req.total_capital,
-        w_mat_buf=buf,
-        collateral_yield_pct=float(layer_req.collateral_yield_pct),
-    )
-    return realized_metric(axis, snap)
+    """Unrounded full-catalogue risk metric so LP bounds and anchor intervals never suffer display rounding."""
+    del layer_req, buf
+    w = np.asarray(weights, dtype=np.float64)
+    if axis == "collateral":
+        return float(sum(float(w[i]) * _item_capital_1x(items[i]) for i in range(len(items))))
+    if axis == "std_dev":
+        if mat.shape[1] == 0:
+            return 0.0
+        port_loss = _portfolio_loss_vec(mat, w)
+        return float(np.std(port_loss))
+    rp = 100.0 if axis == "tvar_100" else (1000.0 if axis == "tvar_1000" else 250.0)
+    return float(_fast_var_tvar_multi(mat, w, [rp])[0][1])
 
 
 def _profit(handle, weights: np.ndarray) -> float:
@@ -639,8 +902,9 @@ def _trace_epsilon(
     b_min = _catalogue_metric(axis, items, mat, w_min, layer_req, w_mat_buf)
     # Lexicographic Anchor 1: among portfolios achieving the minimum swept risk b_min,
     # pick the one with highest expected profit so the left endpoint is Pareto-efficient.
+    lex_eps = max(1e-7, abs(b_min) * 1e-7)
     solver_lex, status_lex, w_lex, diags_lex = resolve_slice(
-        handle, axis=axis, budget=b_min, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf
+        handle, axis=axis, budget=b_min + lex_eps, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf
     )
     if status_lex in _LEGAL and not _breaches(layer_req, items, mat, occ_mat, w_lex):
         lex_metric = _catalogue_metric(axis, items, mat, w_lex, layer_req, w_mat_buf)
@@ -855,7 +1119,6 @@ def _insert_tangency(points, weights, tangency, axis, items, mat, layer_req, buf
     if n == 0:
         return
     metric = _catalogue_metric(axis, items, mat, opt_w, layer_req, buf)
-    candidates = range(1, n - 1) if n >= 3 else range(n)
 
     def _slot_coord(i: int) -> float:
         pt = points[i]
@@ -863,7 +1126,16 @@ def _insert_tangency(points, weights, tangency, axis, items, mat, layer_req, buf
             return realized_metric(axis, pt.metrics)
         return float(pt.target_budget) if pt is not None else 0.0
 
-    slot = min(candidates, key=lambda i: abs(_slot_coord(i) - metric))
+    # If tangency coincides with an endpoint, update that endpoint directly instead of
+    # overwriting an interior slice and duplicating the endpoint on the curve.
+    if n >= 2 and abs(_slot_coord(n - 1) - metric) <= budget_slack(metric):
+        slot = n - 1
+    elif n >= 2 and abs(_slot_coord(0) - metric) <= budget_slack(metric):
+        slot = 0
+    else:
+        candidates = range(1, n - 1) if n >= 3 else range(n)
+        slot = min(candidates, key=lambda i: abs(_slot_coord(i) - metric))
+
     points[slot] = _point_from(
         idx=slot,
         axis=axis,
@@ -961,6 +1233,17 @@ def _trace_sharpe(
     solver_min, status_min, w_min, diags_min = _solve_min_variance(
         handle, mu=-1.0e12, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf, cov=cov
     )
+    for _ in range(3):
+        if status_min not in _LEGAL or not _breaches(layer_req, items, mat, occ_mat, w_min):
+            break
+        grown = _expand_tail(mat, occ_mat, tail_idx, w_min, top_k=top_k)
+        if grown is None:
+            break
+        tail_idx = grown
+        handle, tail_mat = _rebuild(layer_req, sweep_req, items, mat, occ_mat, tail_idx, axis, handle)
+        solver_min, status_min, w_min, diags_min = _solve_min_variance(
+            handle, mu=-1.0e12, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf, cov=cov
+        )
     if status_min not in _LEGAL or (status_min in _LEGAL and _breaches(layer_req, items, mat, occ_mat, w_min)):
         if status_min in _LEGAL:
             status_min = "Infeasible"
@@ -1002,18 +1285,28 @@ def _trace_sharpe(
         mu_grid = np.linspace(mu_min, mu_max, num_points)
 
     # Right endpoint: minimum variance among portfolios that still earn the maximum profit.
+    mu_right_floor = float(mu_max) - max(1e-7, abs(float(mu_max)) * 1e-7)
     solver_right, status_right, w_right, diags_right = _solve_min_variance(
-        handle, mu=float(mu_max), layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf, cov=cov
+        handle, mu=mu_right_floor, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf, cov=cov
     )
     if status_right not in _LEGAL or _breaches(layer_req, items, mat, occ_mat, w_right):
         solver_right, status_right, w_right, diags_right = solver_max, status_max, w_max, diags_max
 
     points: list[FrontierExplorerPoint | None] = [None] * len(mu_grid)
     weights: list[np.ndarray | None] = [None] * len(mu_grid)
+    violated: list[tuple[int, float, str, np.ndarray]] = []
 
-    def _put(idx: int, mu: float, role: str, solver: str, status: str, opt_w, diags) -> None:
-        if status in _LEGAL and _breaches(layer_req, items, mat, occ_mat, opt_w):
-            status = "Infeasible"
+    def _put(idx: int, mu: float, role: str, solver: str, status: str, opt_w, diags, *, allow_enrich: bool = False) -> None:
+        if status in _LEGAL:
+            breaches = _breaches(layer_req, items, mat, occ_mat, opt_w)
+            tail_miss = any(
+                name in ("max_tvar_100", "max_tvar_250") or name.startswith("tvar:") or name.startswith("roc:TVAR")
+                for name in breaches
+            )
+            if allow_enrich and tail_miss:
+                violated.append((idx, float(mu), role, np.asarray(opt_w, dtype=np.float64).copy()))
+            elif breaches:
+                status = "Infeasible"
         points[idx] = _point_from(
             idx=idx,
             axis=axis,
@@ -1041,15 +1334,57 @@ def _trace_sharpe(
         solver, status, opt_w, diags = _solve_min_variance(
             handle, mu=float(mu), layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf, cov=cov
         )
-        _put(idx, float(mu), "", solver, status, opt_w, diags)
+        _put(idx, float(mu), "", solver, status, opt_w, diags, allow_enrich=True)
+
+    for _ in range(4):
+        if not violated:
+            break
+        missing_batches = [_missing_for_basis(mat, occ_mat, tail_idx, w, top_k=top_k) for _, _, _, w in violated]
+        extra = np.unique(np.concatenate(missing_batches)) if missing_batches else np.arange(0, dtype=np.int64)
+        if len(extra) == 0:
+            break
+        tail_idx = np.unique(np.concatenate([tail_idx, extra]))
+        handle, tail_mat = _rebuild(layer_req, sweep_req, items, mat, occ_mat, tail_idx, axis, handle)
+        still: list[tuple[int, float, str, np.ndarray]] = []
+        for idx, mu, role, _old in violated:
+            solver, status, opt_w, diags = _solve_min_variance(
+                handle, mu=float(mu), layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf, cov=cov
+            )
+            breaches = _breaches(layer_req, items, mat, occ_mat, opt_w) if status in _LEGAL else []
+            if status in _LEGAL and breaches:
+                still.append((idx, float(mu), role, np.asarray(opt_w, dtype=np.float64).copy()))
+            points[idx] = _point_from(
+                idx=idx,
+                axis=axis,
+                budget=float(mu),
+                role=role,
+                status=status,
+                solver=solver,
+                weights=opt_w,
+                diags=diags,
+                items=items,
+                mat=mat,
+                layer_req=layer_req,
+                w_mat_buf=w_mat_buf,
+                n_scenarios=len(tail_idx),
+            )
+            weights[idx] = np.asarray(opt_w, dtype=np.float64).copy()
+        violated = still
+    for idx, _mu, _role, _old in violated:
+        pt = points[idx]
+        if pt is None or pt.status not in _LEGAL:
+            continue
+        if _breaches(layer_req, items, mat, occ_mat, weights[idx]):
+            points[idx] = pt.model_copy(update={"status": "Infeasible"})
 
     del handle
     _trim_memory()
     tangency = None
     if not integers:
-        solver, status, opt_w, diags = _solve_max_sharpe_qp(
-            req=layer_req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
+        solver, status, opt_w, diags, tail_idx = _solve_max_sharpe_qp_enriched(
+            req=layer_req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
         )
+        tail_mat = mat[:, tail_idx]
         if status in _LEGAL and not _breaches(layer_req, items, mat, occ_mat, opt_w):
             tangency = (solver, status, opt_w, diags, tail_idx)
             _insert_tangency(points, weights, tangency, axis, items, mat, layer_req, w_mat_buf, len(tail_idx))

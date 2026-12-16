@@ -201,12 +201,14 @@ export function OptimizerMethodology() {
         </p>
         <p>
           On a continuous book, the Charnes–Cooper change of variables turns the ratio into a convex
-          quadratic programme. HiGHS solves that programme directly. The frontier itself is the
+          quadratic programme. HiGHS solves that programme directly in the layer weights with full-catalogue
+          Euler Co-TVaR cutting planes enforcing every tail and return-period cap. The frontier itself is the
           Markowitz mean-variance curve: minimise the variance of annual profit subject to expected
           profit at least μ, at N profits spaced evenly from the global minimum-variance portfolio to
           the maximum-profit portfolio. The Charnes–Cooper portfolio is placed on that curve, replacing
-          the nearest interior profit target, and the points stay sorted by the standard deviation of
-          annual profit. There is no risk-free rate and no new loss model.
+          the nearest interior profit target (or an endpoint when tangency lies at an anchor), and the
+          points stay sorted by the standard deviation of annual profit. There is no risk-free rate and
+          no new loss model.
         </p>
         <p>
           On a book with an on/off decision, Charnes–Cooper is not used, because those binaries are not
@@ -271,12 +273,14 @@ export function OptimizerMethodology() {
           again. Deployed trust collateral has to stay within fund capital. That is a constraint.
         </p>
         <p>
-          For a tail probability p the cap HiGHS enforces on the reduced year set is
+          For a tail probability p and tail count k = max(1, min(N, round(p × N))), the cap HiGHS
+          enforces on the reduced year set is
         </p>
-        <p className="method-formula">α + (1 / (p × N)) × Σ zₛ ≤ budget, with zₛ ≥ Lₛ(w) − α and zₛ ≥ 0.</p>
+        <p className="method-formula">α + (1 / k) × Σ zₛ ≤ budget, with zₛ ≥ Lₛ(w) − α and zₛ ≥ 0.</p>
         <p>
           N is 100,000. p is 0.01 for 1-in-100, 0.004 for 1-in-250, and 0.001 for 1-in-1000, so the
-          weights are 1/1,000, 1/400, and 1/100. The 1-in-100 variables are built when that row is set
+          weights 1/k are 1/1,000, 1/400, and 1/100 (and still match the order-statistic count k
+          exactly when p × N is not an integer). The 1-in-100 variables are built when that row is set
           or the frontier is stepped on 1-in-100 TVaR. The 1-in-1000 variables are built when the
           dropdown is best return per unit of the 1-in-1000 tail, or the frontier is stepped on that
           tail. A year left out of the reduced set adds nothing to the sum. When neither a 1-in-100

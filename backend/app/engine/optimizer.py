@@ -2509,10 +2509,12 @@ class _HighsModelHandle:
     capital_coeff: np.ndarray | None = None
     profit_floor_row: int | None = None
     variance_ready: bool = False
+    variance_qp: Any = None
     roc_constraints: list[RocConstraint] | None = None
     user_tvar_100_m: float | None = None
     user_tvar_250_m: float | None = None
     var_caps: list[TvarCapConstraint] | None = None
+    extra_alpha_idxs: list[int] | None = None
     scope_items: list[dict[str, Any]] | None = None
     occ_mat: np.ndarray | None = None
     collateral_yield_pct: float = 3.0
@@ -2682,6 +2684,12 @@ def _whole_book_aep_tvar_cap(req: OptimizerRequest, return_period: float) -> flo
     return min(caps) if caps else None
 
 
+def _tvar_tail_weight(n_trials: int, rp: float) -> float:
+    """Exact Rockafellar–Uryasev 1/k weight matching Rust compute_euler_cotvar."""
+    k = max(1, min(int(n_trials), int(round((1.0 / float(rp)) * int(n_trials)))))
+    return 1.0 / float(k)
+
+
 def _build_highs_model(
     *,
     req: OptimizerRequest,
@@ -2754,8 +2762,8 @@ def _build_highs_model(
     user_tvar_100 = _active_tvar_cap(req.max_tvar_100_m)
     need_tvar_100 = include_tvar_100 or (user_tvar_100 is not None) or (req.objective == "MAX_RETURN_ON_TVAR_100")
 
-    inv_100 = 1.0 / (0.01 * n_trials)
-    inv_250 = 1.0 / (0.004 * n_trials)
+    inv_100 = _tvar_tail_weight(n_trials, 100.0)
+    inv_250 = _tvar_tail_weight(n_trials, 250.0)
     next_var = retro_y_start + n_retro_bin
 
     alpha100_idx: int | None = None
@@ -2778,7 +2786,7 @@ def _build_highs_model(
         alpha1000_idx = next_var
         z1000_start = alpha1000_idx + 1
         h.addVars(s_count + 1, np.zeros(s_count + 1, dtype=np.float64), np.full(s_count + 1, highspy.kHighsInf, dtype=np.float64))
-        inv_1000 = 1.0 / (0.001 * n_trials)
+        inv_1000 = _tvar_tail_weight(n_trials, 1000.0)
         next_var = z1000_start + s_count
 
     if req.objective == "MIN_TVAR_250":
@@ -2813,7 +2821,7 @@ def _build_highs_model(
         z_start = a_idx + 1
         h.addVars(s_count + 1, np.zeros(s_count + 1, dtype=np.float64), np.full(s_count + 1, highspy.kHighsInf, dtype=np.float64))
         next_var = z_start + s_count
-        inv_rp = 1.0 / ((1.0 / tc.return_period) * n_trials)
+        inv_rp = _tvar_tail_weight(n_trials, float(tc.return_period))
         extra_tvar_specs.append((tc, a_idx, z_start, sub_idxs, inv_rp, tc.basis == "OEP"))
 
     named_rows: list[tuple[str, int, float, str | None]] = []
@@ -3170,6 +3178,7 @@ def _build_highs_model(
         user_tvar_100_m=user_tvar_100,
         user_tvar_250_m=user_tvar_250,
         var_caps=var_caps,
+        extra_alpha_idxs=[a_idx for _tc, a_idx, _z, _sub, _inv, _occ in extra_tvar_specs],
         scope_items=items,
         occ_mat=occ_mat,
         collateral_yield_pct=float(getattr(req, "collateral_yield_pct", 3.0) or 0.0),
@@ -3646,7 +3655,7 @@ def _solve_max_return_on_collateral(
 
     for i in range(m):
         h.changeColCost(i, -float(profit[i]))
-    ratio_lb = max(0.0, best_ratio - 1e-4)
+    ratio_lb = max(0.0, best_ratio - 1e-5)
     polish_vals = [float(profit[i]) - ratio_lb * float(capital[i]) for i in range(m)]
     h.addRow(0.0, highspy.kHighsInf, m, list(range(m)), polish_vals)
     h.run()
@@ -3659,7 +3668,7 @@ def _solve_max_return_on_collateral(
                 pol_prof = float(np.dot(w_pol, profit))
                 pol_col = float(np.dot(w_pol, capital))
                 pol_ratio = (pol_prof / pol_col) if pol_col > 1e-6 else 0.0
-                if pol_prof > 1e-6 and pol_ratio >= best_ratio - 5e-4 and pol_prof >= best_profit - 1e-4:
+                if pol_prof > 1e-6 and pol_ratio >= best_ratio - 2e-5 and pol_prof >= best_profit - 1e-4:
                     best_w = w_pol
                     best_sol = pol_sol
                     best_status = pol_status
@@ -4282,7 +4291,7 @@ def _solve_max_return_on_tvar(
     h.changeColCost(a_idx, 0.0)
     for s in range(s_count):
         h.changeColCost(z_start + s, 0.0)
-    ratio_lb = max(0.0, min(lam, best_true_ratio) - 1e-4)
+    ratio_lb = max(0.0, min(lam, best_true_ratio) - 1e-5)
     idxs = list(range(m)) + [a_idx] + list(range(z_start, z_start + s_count))
     vals = [float(handle.profit_1x[i]) for i in range(m)] + [-ratio_lb] + [-ratio_lb * inv_rp] * s_count
     h.addRow(0.0, highspy.kHighsInf, len(idxs), idxs, vals)
@@ -4296,7 +4305,7 @@ def _solve_max_return_on_tvar(
                 pol_prof = float(np.dot(w_pol, handle.profit_1x))
                 pol_tv = _eval_true_tvar(w_pol)
                 pol_ratio = (pol_prof / pol_tv) if pol_tv > 1e-6 else 0.0
-                if pol_prof > 1e-6 and pol_ratio >= best_true_ratio - 5e-4 and pol_prof >= best_profit - 1e-4:
+                if pol_prof > 1e-6 and pol_ratio >= best_true_ratio - 2e-5 and pol_prof >= best_profit - 1e-4:
                     best_w = w_pol
                     best_sol = pol_sol
                     best_status = pol_status
@@ -4436,9 +4445,12 @@ def _solve_max_sharpe_qp(
     """Exact Charnes-Cooper convex QP solver for Maximum Sharpe Ratio (Expected Profit / Std Dev).
 
     Transforms max (mu^T w) / sqrt(w^T Sigma w) via y = kappa * w, kappa > 0, mu^T y = 1
-    into minimizing 0.5 * y^T Sigma y over the homogenized linear feasible polytope, solved
-    directly by HiGHS's native convex QP engine.
+    into minimizing 0.5 * y^T Sigma y over the homogenized linear feasible polytope.
+    Convex TVaR and RoC constraints are enforced directly on the full trial catalogue via
+    exact Euler Co-TVaR Kelley cutting planes g^T y - C * kappa <= 0, keeping the QP
+    strictly positive definite in m + 1 variables with zero degenerate epigraph columns.
     """
+    del tail_mat, tail_idx, w_mat_buf
     m = len(items)
     cur_w = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
     if m == 0:
@@ -4450,45 +4462,16 @@ def _solve_max_sharpe_qp(
 
     var_bounds = _resolve_item_bounds(req, items)
     cov = _loss_covariance(mat)
-    # Symmetrize & add tiny ridge so HiGHS QP Hessian is strictly PSD
+    # Symmetrize & add tiny ridge so HiGHS QP Hessian is strictly PD on y_0..y_{m-1}
     cov = 0.5 * (cov + cov.T)
     diag_scale = max(1.0, float(np.max(np.diag(cov))) if m > 0 else 1.0)
     cov[np.diag_indices(m)] += 1e-9 * diag_scale
 
-    n_trials = int(mat.shape[1])
-    tail_f64_full = np.asarray(tail_mat, dtype=np.float64)
-    # Years with no loss on any line do not enter the tail sum. Dropping them keeps the
-    # Rockafellar–Uryasev weight 1/(p N) on the full catalogue and leaves the quadratic programme small enough to solve.
-    if tail_f64_full.size:
-        active_years = np.flatnonzero(np.max(np.abs(tail_f64_full), axis=0) > 1e-8)
-        if active_years.size and active_years.size < tail_f64_full.shape[1]:
-            tail_f64_full = tail_f64_full[:, active_years]
-    tail_mat = tail_f64_full
-    s_count = int(tail_mat.shape[1]) if tail_mat.ndim == 2 else 0
-    use_t250 = req.max_tvar_250_m is not None and s_count > 0
-    use_t100 = req.max_tvar_100_m is not None and s_count > 0
-
-    # Columns: y_0..y_{m-1}, kappa (idx m), [a250, z250_0..z250_{S-1}], [a100, z100_0..z100_{S-1}]
     kappa_col = m
-    next_col = m + 1
-    a250_col = -1
-    z250_start = -1
-    if use_t250:
-        a250_col = next_col
-        z250_start = next_col + 1
-        next_col += 1 + s_count
-    a100_col = -1
-    z100_start = -1
-    if use_t100:
-        a100_col = next_col
-        z100_start = next_col + 1
-        next_col += 1 + s_count
-    total_cols = next_col
+    total_cols = m + 1
 
     h = highspy.Highs()
     qp_threads = optimizer_thread_count()
-    # A previous solve at a different thread count or quadratic mode can leave HiGHS's global
-    # scheduler unable to start the next QP; reset cleanly on the main thread before setting options.
     _ensure_highs_scheduler_threads(h, -1)
     _ensure_highs_scheduler_threads(h, qp_threads)
     h.setOptionValue("output_flag", False)
@@ -4497,14 +4480,10 @@ def _solve_max_sharpe_qp(
 
     col_lb = np.zeros(total_cols, dtype=np.float64)
     col_ub = np.full(total_cols, highspy.kHighsInf, dtype=np.float64)
-    col_lb[kappa_col] = 1e-7
-    if use_t250:
-        col_lb[a250_col] = -highspy.kHighsInf
-    if use_t100:
-        col_lb[a100_col] = -highspy.kHighsInf
+    col_lb[kappa_col] = 1e-9
     h.addVars(total_cols, col_lb, col_ub)
 
-    # Pass lower-triangular CSC Hessian for y_0..y_{m-1} (zeros for kappa and CVaR cols)
+    # Pass lower-triangular CSC Hessian for y_0..y_{m-1} (zero on kappa)
     q_start = np.zeros(total_cols + 1, dtype=np.int32)
     q_index_list: list[int] = []
     q_value_list: list[float] = []
@@ -4519,7 +4498,7 @@ def _solve_max_sharpe_qp(
                 nnz += 1
     for j in range(m, total_cols + 1):
         q_start[j] = nnz
-    h.passHessian(
+    hess_status = h.passHessian(
         total_cols,
         nnz,
         highspy.HessianFormat.kTriangular,
@@ -4527,6 +4506,8 @@ def _solve_max_sharpe_qp(
         np.asarray(q_index_list, dtype=np.int32),
         np.asarray(q_value_list, dtype=np.float64),
     )
+    if int(hess_status) != int(highspy.HighsStatus.kOk):
+        return "HiGHS QP", "Infeasible", cur_w, []
 
     row_lbs: list[float] = []
     row_ubs: list[float] = []
@@ -4541,6 +4522,9 @@ def _solve_max_sharpe_qp(
         row_vals.extend(vals)
         row_starts.append(len(row_idxs))
 
+    assumed_idxs = [i for i, it in enumerate(items) if not is_hedge_direction(it["direction"])]
+    net_income_1x = np.array([_item_net_income_1x(it) for it in items], dtype=np.float64)
+
     # 1. Normalization: profit_1x^T y = 1.0
     _add_row(1.0, 1.0, list(range(m)), [float(p) for p in profit_1x])
 
@@ -4550,24 +4534,39 @@ def _solve_max_sharpe_qp(
         if lb_i > 1e-12:
             _add_row(0.0, highspy.kHighsInf, [i, kappa_col], [1.0, -float(lb_i)])
 
-    # 3. Fund Capital constraint: sum(cap_eff_i * y_i) - eff_cap * kappa <= 0
+    # 3. Fund Capital constraint: min_deployed * kappa <= sum(cap_eff_i * y_i) <= eff_cap * kappa
     retro_credit = max(0.0, min(1.0, float(req.retro_collateral_credit_pct or 0.0) / 100.0))
     cap_eff = []
     for it in items:
         c1x = _item_capital_1x(it)
-        if retro_credit > 0.0 and is_hedge_direction(it.get("direction")) and not it.get("retro_ilw"):
+        if retro_credit > 0.0 and it.get("retro_market") and not it.get("retro_ilw"):
             cover_lim = float(it.get("cover_limit_m") or it.get("contract_limit_1x") or 0.0)
             c1x -= retro_credit * cover_lim
         cap_eff.append(c1x)
     eff_cap = req.effective_max_deployed_capital()
     _add_row(-highspy.kHighsInf, 0.0, list(range(m)) + [kappa_col], cap_eff + [-float(eff_cap)])
+    min_dep = float(req.min_deployed_collateral)
+    if min_dep > 1e-9:
+        _add_row(0.0, highspy.kHighsInf, list(range(m)) + [kappa_col], cap_eff + [-min_dep])
 
-    # 4. Single Cedent Max
+    # 4. EL / Capital Ratio Cap
+    if req.max_el_capital_ratio is not None:
+        el_coeffs = [
+            -float(items[i]["el_1x"]) if is_hedge_direction(items[i]["direction"]) else float(items[i]["el_1x"])
+            for i in range(m)
+        ]
+        _add_row(
+            -highspy.kHighsInf,
+            0.0,
+            list(range(m)) + [kappa_col],
+            el_coeffs + [-float(req.max_el_capital_ratio * req.total_capital)],
+        )
+
+    # 5. Single Cedent Max
     if req.max_single_cedent_limit_m is not None:
         by_ced: dict[str, list[int]] = {}
-        for i, it in enumerate(items):
-            if not is_hedge_direction(it["direction"]):
-                by_ced.setdefault(it["cedent_name"], []).append(i)
+        for i in assumed_idxs:
+            by_ced.setdefault(items[i]["cedent_name"], []).append(i)
         ced_cap = float(req.max_single_cedent_limit_m)
         for idxs_c in by_ced.values():
             _add_row(
@@ -4577,14 +4576,13 @@ def _solve_max_sharpe_qp(
                 [float(items[i]["limit_1x"]) for i in idxs_c] + [-ced_cap],
             )
 
-    # 5. Region-Peril Caps
+    # 6. Region-Peril Caps
     for cap in req.region_peril_caps:
         matching = [
             i
-            for i, it in enumerate(items)
-            if not is_hedge_direction(it["direction"])
-            and layer_in_scope(
-                list(it["region_perils"]),
+            for i in assumed_idxs
+            if layer_in_scope(
+                list(items[i]["region_perils"]),
                 peril=cap.peril,
                 region=cap.region,
                 region_peril_key=cap.region_peril_key,
@@ -4598,8 +4596,40 @@ def _solve_max_sharpe_qp(
                 [float(items[i]["limit_1x"]) for i in matching] + [-float(cap.max_limit_m)],
             )
 
-    # 6. Retro non-overlapping cliques & premium bounds
-    retro_market_idxs = [i for i, it in enumerate(items) if it.get("retro_market") and not it.get("retro_ilw") and not it.get("retro_quota_share")]
+    # 7. Max Retro Spend (% Gross Premium)
+    spend_idxs = [
+        i for i, it in enumerate(items) if is_hedge_direction(it["direction"]) and not var_bounds[i][2]
+    ]
+    if spend_idxs and assumed_idxs:
+        _add_row(
+            -highspy.kHighsInf,
+            0.0,
+            spend_idxs + assumed_idxs,
+            [float(items[i]["prem_1x"]) for i in spend_idxs]
+            + [-float(req.max_retro_spend_pct_gross_prem * items[i]["prem_1x"]) for i in assumed_idxs],
+        )
+
+    # 8. Aggregate / Occurrence mix caps (homogeneous in y)
+    if req.max_aggregate_share_pct is not None and assumed_idxs:
+        p_agg = float(req.max_aggregate_share_pct) / 100.0
+        agg_coeffs = [
+            float(items[i]["limit_1x"]) * ((1.0 - p_agg) if items[i].get("layer_structure") == "AGGREGATE" else -p_agg)
+            for i in assumed_idxs
+        ]
+        _add_row(-highspy.kHighsInf, 0.0, assumed_idxs, agg_coeffs)
+    if req.max_occurrence_share_pct is not None and assumed_idxs:
+        p_occ = float(req.max_occurrence_share_pct) / 100.0
+        occ_coeffs = [
+            float(items[i]["limit_1x"]) * ((1.0 - p_occ) if items[i].get("layer_structure") == "OCCURRENCE" else -p_occ)
+            for i in assumed_idxs
+        ]
+        _add_row(-highspy.kHighsInf, 0.0, assumed_idxs, occ_coeffs)
+
+    # 9. Retro non-overlapping cliques & premium bounds
+    retro_market_idxs = [
+        i for i, it in enumerate(items)
+        if it.get("retro_market") and not it.get("retro_ilw") and not it.get("retro_quota_share")
+    ]
     if retro_market_idxs:
         for clique in non_overlapping_cliques(items, retro_market_idxs):
             _add_row(-highspy.kHighsInf, 0.0, clique + [kappa_col], [1.0] * len(clique) + [-1.0])
@@ -4611,42 +4641,18 @@ def _solve_max_sharpe_qp(
         if req.min_retro_premium_m is not None:
             _add_row(0.0, highspy.kHighsInf, all_retro_idxs + [kappa_col], prems_r + [-float(req.min_retro_premium_m)])
 
-    # 7. Homogenized TVaR-250 / TVaR-100 CVaR constraints
-    tail_f64 = np.asarray(tail_mat, dtype=np.float64)
-    if use_t250:
-        inv_250 = 250.0 / float(n_trials)
-        for s in range(s_count):
-            col_s = tail_f64[:, s]
-            nz = np.flatnonzero(np.abs(col_s) > 1e-12)
+    # 10. Homogenized Expected RoC constraints: profit^T y - min_profit_m * kappa >= 0
+    yield_rate = float(getattr(req, "collateral_yield_pct", 3.0) or 0.0) / 100.0
+    yield_m = float(req.total_capital) * yield_rate
+    for rc in req.roc_constraints:
+        if rc.metric == "EXPECTED":
+            min_profit_m = (float(rc.min_roc_pct) / 100.0) * float(req.total_capital) - yield_m
             _add_row(
-                -highspy.kHighsInf,
                 0.0,
-                nz.tolist() + [a250_col, z250_start + s],
-                col_s[nz].tolist() + [-1.0, -1.0],
+                highspy.kHighsInf,
+                list(range(m)) + [kappa_col],
+                [float(p) for p in profit_1x] + [-min_profit_m],
             )
-        _add_row(
-            -highspy.kHighsInf,
-            0.0,
-            [a250_col] + list(range(z250_start, z250_start + s_count)) + [kappa_col],
-            [1.0] + [inv_250] * s_count + [-float(req.max_tvar_250_m)],
-        )
-    if use_t100:
-        inv_100 = 100.0 / float(n_trials)
-        for s in range(s_count):
-            col_s = tail_f64[:, s]
-            nz = np.flatnonzero(np.abs(col_s) > 1e-12)
-            _add_row(
-                -highspy.kHighsInf,
-                0.0,
-                nz.tolist() + [a100_col, z100_start + s],
-                col_s[nz].tolist() + [-1.0, -1.0],
-            )
-        _add_row(
-            -highspy.kHighsInf,
-            0.0,
-            [a100_col] + list(range(z100_start, z100_start + s_count)) + [kappa_col],
-            [1.0] + [inv_100] * s_count + [-float(req.max_tvar_100_m)],
-        )
 
     h.addRows(
         len(row_lbs),
@@ -4657,58 +4663,143 @@ def _solve_max_sharpe_qp(
         np.asarray(row_idxs, dtype=np.int32),
         np.asarray(row_vals, dtype=np.float64),
     )
-    # A free tail level makes the interior-point QP fail. The level sits near the losses.
-    loss_scale = float(np.max(np.abs(tail_f64))) if tail_f64.size else 1.0
-    alpha_box = max(1.0e6, loss_scale * max(m, 1) * 10.0)
-    if a250_col >= 0:
-        h.changeColBounds(a250_col, -alpha_box, alpha_box)
-    if a100_col >= 0:
-        h.changeColBounds(a100_col, -alpha_box, alpha_box)
     h.setOptionValue("presolve", "on")
     h.setOptionValue("parallel", "off")
     h.setOptionValue("time_limit", 60.0)
-    h.run()
-    status_str = h.modelStatusToString(h.getModelStatus())
-    if status_str not in ("Optimal", "Feasible"):
-        # Two tail epigraphs in one quadratic programme can make this HiGHS build return a solve
-        # error. The same programme without those epigraphs is the unconstrained tangency. It is
-        # kept only when the full catalogue still meets every cap, including the tails that were lifted.
-        if req.max_tvar_100_m is not None or req.max_tvar_250_m is not None:
-            relaxed = req.model_copy(update={"max_tvar_100_m": None, "max_tvar_250_m": None})
-            _solver, relaxed_status, relaxed_w, relaxed_diags = _solve_max_sharpe_qp(
-                req=relaxed,
-                items=items,
-                mat=mat,
-                tail_mat=tail_mat,
-                tail_idx=tail_idx,
-                w_mat_buf=w_mat_buf,
-                occ_mat=occ_mat,
-            )
-            if relaxed_status in ("Optimal", "Feasible"):
-                relaxed_breaches = _portfolio_constraint_breaches(
-                    req,
-                    items,
-                    mat,
-                    relaxed_w,
-                    tvar_100_limit=req.max_tvar_100_m,
-                    tvar_250_limit=req.max_tvar_250_m,
-                    occ_mat=occ_mat,
-                )
-                if not relaxed_breaches:
-                    return "HiGHS QP", relaxed_status, relaxed_w, relaxed_diags
-        return "HiGHS QP", status_str, cur_w, []
 
-    sol = h.getSolution()
-    if len(sol.col_value) <= kappa_col:
-        return "HiGHS QP", "Infeasible", cur_w, []
-    kappa = float(sol.col_value[kappa_col])
-    if not np.isfinite(kappa) or kappa <= 1e-9:
-        return "HiGHS QP", "Infeasible", cur_w, []
-    opt_w = np.array(sol.col_value[:m], dtype=np.float64) / kappa
-    if not np.all(np.isfinite(opt_w)):
-        return "HiGHS QP", "Infeasible", cur_w, []
-    for i, (lb_i, ub_i, _) in enumerate(var_bounds):
-        opt_w[i] = float(min(ub_i, max(lb_i, opt_w[i])))
+    cap_100 = _active_tvar_cap(req.max_tvar_100_m)
+    cap_250 = _active_tvar_cap(req.max_tvar_250_m)
+    rp_rocs = [rc for rc in req.roc_constraints if rc.metric in ("TVAR", "VAR")]
+    extra_caps = [
+        (tc, _scope_idxs(items, peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key))
+        for tc in req.tvar_caps
+    ]
+    extra_caps = [(tc, sub) for tc, sub in extra_caps if sub]
+
+    # Exact Kelley cutting-plane loop on the full trial catalogue.
+    # Every TVaR cut g^T y - cap * kappa <= 0 is globally valid by convexity & positive homogeneity.
+    all_cols = list(range(m)) + [kappa_col]
+    status_str = "Infeasible"
+    opt_w = cur_w.copy()
+    best_legal_w: np.ndarray | None = None
+    best_legal_sr = -1.0
+    best_legal_status = "Infeasible"
+    max_cuts = 28
+
+    for it_num in range(max_cuts):
+        h.run()
+        status_str = h.modelStatusToString(h.getModelStatus())
+        if status_str not in ("Optimal", "Feasible"):
+            break
+        sol = h.getSolution()
+        if len(sol.col_value) <= kappa_col:
+            status_str = "Infeasible"
+            break
+        kappa = float(sol.col_value[kappa_col])
+        if not np.isfinite(kappa) or kappa <= 1e-12:
+            status_str = "Infeasible"
+            break
+        cand_w = np.array(sol.col_value[:m], dtype=np.float64) / kappa
+        if not np.all(np.isfinite(cand_w)):
+            status_str = "Infeasible"
+            break
+        for i, (lb_i, ub_i, _) in enumerate(var_bounds):
+            cand_w[i] = float(min(ub_i, max(lb_i, cand_w[i])))
+        opt_w = cand_w
+
+        aep_loss = _portfolio_loss_vec(mat, opt_w)
+        needed_aep_rps: set[float] = set()
+        if cap_100 is not None:
+            needed_aep_rps.add(100.0)
+        if cap_250 is not None:
+            needed_aep_rps.add(250.0)
+        for tc, sub in extra_caps:
+            if tc.basis != "OEP" and len(sub) == m:
+                needed_aep_rps.add(float(tc.return_period))
+        for rc in rp_rocs:
+            if rc.basis != "OEP":
+                needed_aep_rps.add(float(rc.return_period or 10.0))
+        aep_vt = _eval_var_tvar_at_rps(aep_loss, sorted(needed_aep_rps)) if needed_aep_rps else {}
+
+        cuts_added = 0
+        if cap_100 is not None and float(aep_vt[100.0][1]) > cap_100 + 1e-3:
+            g = _tvar_subgradient(mat, aep_loss, 100.0)
+            h.addRow(-highspy.kHighsInf, 0.0, total_cols, all_cols, [float(v) for v in g] + [-float(cap_100)])
+            cuts_added += 1
+        if cap_250 is not None and float(aep_vt[250.0][1]) > cap_250 + 1e-3:
+            g = _tvar_subgradient(mat, aep_loss, 250.0)
+            h.addRow(-highspy.kHighsInf, 0.0, total_cols, all_cols, [float(v) for v in g] + [-float(cap_250)])
+            cuts_added += 1
+        for tc, sub in extra_caps:
+            rp = float(tc.return_period)
+            loss_mat = _loss_matrix_for(tc.basis, mat, occ_mat)
+            if tc.basis != "OEP" and len(sub) == m:
+                scoped_loss = aep_loss
+                pair = aep_vt[rp]
+            else:
+                scoped_loss = _scoped_port_loss(loss_mat, opt_w, sub)
+                pair = _eval_var_tvar_at_rps(scoped_loss, [rp])[rp]
+            val = tail_statistic(pair[0], pair[1], tc.measure)
+            if float(val) > float(tc.max_tvar_m) + 1e-3:
+                sub_mat = loss_mat[sub, :]
+                if tc.measure == "VAR" and it_num < 10:
+                    g_sub = _var_local_gradient(sub_mat, scoped_loss, opt_w[sub], rp, float(pair[0]))
+                else:
+                    g_sub = _tvar_subgradient(sub_mat, scoped_loss, rp)
+                h.addRow(
+                    -highspy.kHighsInf,
+                    0.0,
+                    len(sub) + 1,
+                    sub + [kappa_col],
+                    [float(v) for v in g_sub] + [-float(tc.max_tvar_m)],
+                )
+                cuts_added += 1
+        if rp_rocs:
+            net_inc = float(np.dot(opt_w, net_income_1x))
+            for rc in rp_rocs:
+                rp = float(rc.return_period or 10.0)
+                loss_mat = _loss_matrix_for(rc.basis, mat, occ_mat)
+                if rc.basis == "OEP":
+                    port_loss_rc = _portfolio_loss_vec(loss_mat, opt_w)
+                    pair = _eval_var_tvar_at_rps(port_loss_rc, [rp])[rp]
+                else:
+                    port_loss_rc = aep_loss
+                    pair = aep_vt[rp]
+                loss_rp = tail_statistic(pair[0], pair[1], rc.metric)
+                act_roc = ((net_inc + yield_m - loss_rp) / float(req.total_capital)) * 100.0
+                if act_roc < float(rc.min_roc_pct) - 0.01:
+                    if rc.metric == "VAR" and it_num < 10:
+                        g = _var_local_gradient(loss_mat, port_loss_rc, opt_w, rp, float(pair[0]))
+                    else:
+                        g = _tvar_subgradient(loss_mat, port_loss_rc, rp)
+                    rhs_coeff = yield_m - (float(rc.min_roc_pct) / 100.0) * float(req.total_capital)
+                    coeffs = [float(g[i] - net_income_1x[i]) for i in range(m)] + [-rhs_coeff]
+                    h.addRow(-highspy.kHighsInf, 0.0, total_cols, all_cols, coeffs)
+                    cuts_added += 1
+
+        breaches = _portfolio_constraint_breaches(
+            req,
+            items,
+            mat,
+            opt_w,
+            tvar_100_limit=req.max_tvar_100_m,
+            tvar_250_limit=req.max_tvar_250_m,
+            occ_mat=occ_mat,
+        )
+        if not breaches:
+            sd = float(np.std(aep_loss))
+            sr = float(np.dot(profit_1x, opt_w)) / sd if sd > 1e-9 else 0.0
+            if sr > best_legal_sr:
+                best_legal_sr = sr
+                best_legal_w = opt_w.copy()
+                best_legal_status = status_str
+            if cuts_added == 0:
+                break
+        elif cuts_added == 0:
+            break
+
+    if best_legal_w is not None:
+        return "HiGHS QP", best_legal_status, best_legal_w, []
 
     breaches = _portfolio_constraint_breaches(
         req,
@@ -4723,6 +4814,24 @@ def _solve_max_sharpe_qp(
     return "HiGHS QP", status_str, opt_w, []
 
 
+def _solve_max_sharpe_qp_enriched(
+    *,
+    req: OptimizerRequest,
+    items: list[dict[str, Any]],
+    mat: np.ndarray,
+    tail_idx: np.ndarray,
+    max_rounds: int = 4,
+    w_mat_buf: np.ndarray | None = None,
+    occ_mat: np.ndarray | None = None,
+) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic], np.ndarray]:
+    """Run exact full-catalogue Kelley cutting-plane Charnes-Cooper QP."""
+    del max_rounds
+    solver_name, status_str, opt_w, diags = _solve_max_sharpe_qp(
+        req=req, items=items, mat=mat, tail_mat=mat[:, tail_idx], tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
+    )
+    return solver_name, status_str, opt_w, diags, tail_idx
+
+
 def _solve_core(
     *,
     req: OptimizerRequest,
@@ -4734,12 +4843,39 @@ def _solve_core(
     occ_mat: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic]]:
     """Run one HiGHS LP/MILP/QP solve over pre-built vectors and return (solver, status, opt_w, diagnostics)."""
-    if req.objective == "MAX_RETURN_ON_STD_DEV" and not _portfolio_has_integer_decisions(req, items):
-        qp_solver, qp_status, qp_w, qp_diags = _solve_max_sharpe_qp(
-            req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
-        )
-        if qp_status in ("Optimal", "Feasible"):
-            return qp_solver, qp_status, qp_w, qp_diags
+    if req.objective == "MAX_RETURN_ON_STD_DEV":
+        if _portfolio_has_integer_decisions(req, items):
+            from app.engine.frontier_sweep import highs_miqp_supported
+
+            if not highs_miqp_supported():
+                cur_w = np.array([float(it["current_share"]) for it in items], dtype=np.float64)
+                return (
+                    "HiGHS MIQP unavailable",
+                    "Infeasible",
+                    cur_w,
+                    [
+                        ConstraintDiagnostic(
+                            name=(
+                                "This book has an on/off decision, and this HiGHS build did not solve a "
+                                "convex mixed-integer quadratic programme. The continuous relaxation was not substituted."
+                            ),
+                            limit_value=0.0,
+                            actual_value=0.0,
+                            slack=0.0,
+                            binding=True,
+                            shadow_price=None,
+                        )
+                    ],
+                )
+        if tail_idx is not None:
+            qp_solver, qp_status, qp_w, qp_diags, _ = _solve_max_sharpe_qp_enriched(
+                req=req, items=items, mat=mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
+            )
+        else:
+            qp_solver, qp_status, qp_w, qp_diags = _solve_max_sharpe_qp(
+                req=req, items=items, mat=mat, tail_mat=tail_mat, tail_idx=tail_idx, w_mat_buf=w_mat_buf, occ_mat=occ_mat
+            )
+        return qp_solver, qp_status, qp_w, qp_diags
     if req.objective == "MAX_RETURN_ON_COLLATERAL":
         if tail_idx is None:
             solver_name, status_str, opt_w, diags = _solve_max_return_on_collateral(
