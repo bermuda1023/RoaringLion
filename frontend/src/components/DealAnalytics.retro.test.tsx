@@ -78,6 +78,15 @@ function marginal(): MarginalCase {
     epDeltas: [delta(10)],
     withBook: pack(),
     withoutBook: pack(),
+    portfolioRoc: {
+      withoutExpectedProfit: 1,
+      withExpectedProfit: 2,
+      deltaExpectedProfit: 1,
+      withoutCollateral: null,
+      withCollateral: null,
+      collateralAvailable: false,
+      series: [],
+    },
   };
 }
 

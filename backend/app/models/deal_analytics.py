@@ -60,6 +60,45 @@ class LayerDragRow(CamelModel):
     accretive_line: bool | None = None
 
 
+class RocReading(CamelModel):
+    """One return period of portfolio return on one capital basis."""
+
+    return_period: float
+    without_capital: float | None = None
+    with_capital: float | None = None
+    delta_capital: float | None = None
+    without_roc_pct: float | None = None
+    with_roc_pct: float | None = None
+    delta_bps: float | None = None
+    marginal_roc_pct: float | None = None
+    capital_reducing: bool = False
+
+
+class RocSeries(CamelModel):
+    """RoC across return periods. `tail` is AEP, OEP, or BOOK for collateral."""
+
+    basis: str
+    tail: str
+    points: list[RocReading]
+
+
+class PortfolioRoc(CamelModel):
+    """Expected profit and the capital that turns it into a return.
+
+    Profit is the portfolio's expected profit, including a saved experience mix
+    on the adjusted view. Capital is the tail already on the year-event curve,
+    or deployed collateral when a layer limit (or a hedge premium) is stored.
+    """
+
+    without_expected_profit: float
+    with_expected_profit: float
+    delta_expected_profit: float
+    without_collateral: float | None = None
+    with_collateral: float | None = None
+    collateral_available: bool = False
+    series: list[RocSeries] = []
+
+
 class MarginalCase(CamelModel):
     """Portfolio with this deal and the same portfolio without it."""
 
@@ -73,6 +112,7 @@ class MarginalCase(CamelModel):
     ep_deltas: list[EpDeltaPoint]
     with_book: EpPack
     without_book: EpPack
+    portfolio_roc: PortfolioRoc
 
 
 class HorizonMarginal(CamelModel):

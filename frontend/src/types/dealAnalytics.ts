@@ -46,6 +46,34 @@ export interface LayerDragRow {
   accretiveLine: boolean | null;
 }
 
+export interface RocReading {
+  returnPeriod: number;
+  withoutCapital: number | null;
+  withCapital: number | null;
+  deltaCapital: number | null;
+  withoutRocPct: number | null;
+  withRocPct: number | null;
+  deltaBps: number | null;
+  marginalRocPct: number | null;
+  capitalReducing: boolean;
+}
+
+export interface RocSeries {
+  basis: 'TVAR' | 'VAR' | 'ECONOMIC' | 'COLLATERAL' | string;
+  tail: 'AEP' | 'OEP' | 'BOOK' | string;
+  points: RocReading[];
+}
+
+export interface PortfolioRoc {
+  withoutExpectedProfit: number;
+  withExpectedProfit: number;
+  deltaExpectedProfit: number;
+  withoutCollateral: number | null;
+  withCollateral: number | null;
+  collateralAvailable: boolean;
+  series: RocSeries[];
+}
+
 export interface MarginalCase {
   withoutProfit: number;
   withProfit: number;
@@ -57,6 +85,7 @@ export interface MarginalCase {
   epDeltas: EpDeltaPoint[];
   withBook: EpPack;
   withoutBook: EpPack;
+  portfolioRoc: PortfolioRoc;
 }
 
 export interface HorizonMarginal {

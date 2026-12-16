@@ -10,7 +10,7 @@ from app.main import app
 
 client = TestClient(app)
 
-EXPECTED_RPS = [10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0]
+EXPECTED_RPS = [10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
 
 
 def test_portfolio_rollup_includes_live_ep_curve_and_region_peril_splits():

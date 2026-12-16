@@ -62,7 +62,7 @@ def test_tail_view_is_labeled_aggregate_and_does_not_resolve():
     body = resp.json()
     assert body["solverBasis"] == SOLVER_BASIS == "AEP"
     assert "does not" in body["note"]
-    assert len(body["epCurve"]) == 7
+    assert [point["returnPeriod"] for point in body["epCurve"]] == [10, 25, 50, 100, 200, 250, 500, 1000]
     assert {"oep", "aep", "oepTvar", "aepTvar"} <= set(body["epCurve"][0])
 
 
@@ -75,7 +75,9 @@ def test_japan_typhoon_deal_analytics_has_both_tails_and_the_line():
     assert body["lineBasis"] == "SIGNED"
     assert set(body["views"]) == {"UNADJUSTED", "ADJUSTED"}
     adjusted = body["views"]["ADJUSTED"]
-    assert len(adjusted["programmeFull"]["epCurve"]) == 7
+    assert [point["returnPeriod"] for point in adjusted["programmeFull"]["epCurve"]] == [
+        10, 25, 50, 100, 200, 250, 500, 1000,
+    ]
     assert adjusted["programmeFull"]["epCurve"][0]["oep"] >= 0
     assert adjusted["programmeLine"]["epCurve"]
     layers = [node for node in adjusted["nodes"] if node["kind"] == "LAYER"]

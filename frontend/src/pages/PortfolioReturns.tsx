@@ -19,7 +19,7 @@ import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 export type HedgeDisplayMode = 'with' | 'without' | 'compare';
 export type PortfolioSubTab = 'live' | 'compare' | 'variance';
 
-const RETURN_PERIOD_ORDER = [10, 25, 50, 100, 250, 500, 1000];
+const RETURN_PERIOD_ORDER = [10, 25, 50, 100, 200, 250, 500, 1000];
 
 function epPointAt(points: PortfolioEpPoint[], rp: number): PortfolioEpPoint | undefined {
   return points.find((p) => Math.abs(p.returnPeriod - rp) < 1e-6);

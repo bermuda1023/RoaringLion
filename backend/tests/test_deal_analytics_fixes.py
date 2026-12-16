@@ -382,3 +382,182 @@ def test_open_retro_without_a_premium_leaves_the_cost_blank():
     assert view.current.accretive_full is None
     assert view.current.layers[0].added_el_line == 10.0
     assert view.current.layers[0].retro_cost_line is None
+
+
+def _roc_series(roc, basis: str, tail: str = "AEP"):
+    return next(row for row in roc.series if row.basis == basis and row.tail == tail)
+
+
+def _roc_at(roc, basis: str, return_period: float, tail: str = "AEP"):
+    return next(point for point in _roc_series(roc, basis, tail).points if point.return_period == return_period)
+
+
+def test_roc_reading_bps_marginal_and_capital_reducing():
+    from app.engine.deal_analytics import roc_reading
+
+    wider = roc_reading(250, 100.0, 150.0, 10.0, 16.0)
+    assert wider.without_roc_pct == 10.0
+    assert wider.with_roc_pct == round(16.0 / 150.0 * 100.0, 4)
+    assert wider.delta_bps == round((wider.with_roc_pct - wider.without_roc_pct) * 100.0, 2)
+    assert wider.delta_capital == 50.0
+    assert wider.marginal_roc_pct == round(6.0 / 50.0 * 100.0, 4)
+    assert wider.capital_reducing is False
+
+    reducing = roc_reading(200, 100.0, 80.0, 10.0, 12.0)
+    assert reducing.delta_capital == -20.0
+    assert reducing.capital_reducing is True
+    assert reducing.marginal_roc_pct is None
+    assert reducing.without_roc_pct == 10.0
+    assert reducing.with_roc_pct == 15.0
+    assert reducing.delta_bps == 500.0
+
+    unchanged = roc_reading(100, 40.0, 40.0, 4.0, 5.0)
+    assert unchanged.delta_capital == 0.0
+    assert unchanged.capital_reducing is False
+    assert unchanged.marginal_roc_pct is None
+
+    # A tail below expected profit is a real negative capital, not a stand-in.
+    short = roc_reading(250, -2.0, 5.0, 4.0, 6.0)
+    assert short.without_capital == -2.0
+    assert short.without_roc_pct is None
+    assert short.with_roc_pct == 120.0
+
+
+def test_portfolio_roc_uses_blended_profit_every_basis_and_one_in_200(monkeypatch):
+    class _Fit:
+        layer_id = "lyr"
+        unadjusted_weight = 0.0
+        cat_model_weight = 0.5
+        hist_burn_weight = 0.5
+        pareto_weight = 0.0
+        unadjusted_el_100_m = 10.0
+        cat_model_el_100_m = 10.0
+        hist_burn_el_100_m = 30.0
+        pareto_el_100_m = 0.0
+
+    monkeypatch.setattr("app.engine.experience_blend._load_fits", lambda _programme_id: [_Fit()])
+    yelt = _yelt([10.0, 10.0, 10.0, 10.0])
+    layer = _occ("lyr", premium=25.0, placed=1.0)
+    layer.params["occLimit"] = 100.0
+    subject = _deal(
+        "subject",
+        status=ProgrammeStatus.BOUND,
+        direction=ContractDirection.ASSUMED,
+        graph=_graph([_source(), layer], [_edge("src", "lyr")]),
+    )
+    view = _adjusted(_analytics(subject, [subject], yelt))
+    case = view.current.gross_full
+    roc = case.portfolio_roc
+    # Mix: 0.5 * 10 + 0.5 * 30 = 20. Profit = 25 - 20. The unadjusted view stays on the model mean.
+    assert roc.with_expected_profit == case.with_profit == 5.0
+    assert roc.without_expected_profit == case.without_profit == 0.0
+    assert roc.delta_expected_profit == case.delta_profit == 5.0
+    assert view.programme_full.expected_loss == 20.0
+    unadjusted = _analytics(subject, [subject], yelt).views["UNADJUSTED"]
+    assert unadjusted.current.gross_full.portfolio_roc.with_expected_profit == 15.0
+
+    periods = [point.return_period for point in roc.series[0].points]
+    assert periods == [10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
+    assert {row.basis for row in roc.series} >= {"TVAR", "VAR", "ECONOMIC", "COLLATERAL"}
+    assert roc.collateral_available is True
+    assert roc.without_collateral == 0.0
+    assert roc.with_collateral == 75.0
+
+    for tail in ("AEP", "OEP"):
+        tvar = _roc_at(roc, "TVAR", 200.0, tail)
+        var = _roc_at(roc, "VAR", 200.0, tail)
+        economic = _roc_at(roc, "ECONOMIC", 200.0, tail)
+        assert tvar.without_capital == 0.0
+        assert tvar.with_capital == 10.0
+        assert var.with_capital == 10.0
+        assert tvar.without_roc_pct is None
+        assert tvar.with_roc_pct == 50.0
+        assert tvar.delta_bps is None
+        assert economic.with_capital == round(tvar.with_capital - roc.with_expected_profit, 4)
+        assert economic.without_capital == round(tvar.without_capital - roc.without_expected_profit, 4)
+        assert tvar.marginal_roc_pct == round(roc.delta_expected_profit / tvar.delta_capital * 100.0, 4)
+
+    collateral = _roc_at(roc, "COLLATERAL", 250.0, "BOOK")
+    assert collateral.with_capital == 75.0
+    assert collateral.without_capital == 0.0
+    assert collateral.marginal_roc_pct == round(5.0 / 75.0 * 100.0, 4)
+
+
+def test_hedge_that_cuts_tail_capital_has_no_marginal_roc():
+    yelt = _yelt([0.0, 0.0, 0.0, 40.0])
+    assumed_layer = _occ("book", premium=20.0, placed=1.0)
+    assumed_layer.params["occLimit"] = 100.0
+    assumed = _deal(
+        "book",
+        status=ProgrammeStatus.BOUND,
+        direction=ContractDirection.ASSUMED,
+        graph=_graph([_source(), assumed_layer], [_edge("src", "book")]),
+    )
+    hedge_layer = _occ("cover", premium=5.0, placed=1.0)
+    hedge_layer.params["occLimit"] = 100.0
+    hedge = _deal(
+        "hedge",
+        status=ProgrammeStatus.BOUND,
+        direction=ContractDirection.EXTERNAL_RETRO,
+        graph=_graph([_source(), hedge_layer], [_edge("src", "cover")]),
+    )
+    view = _adjusted(_analytics(hedge, [assumed, hedge], yelt))
+    roc = view.current.gross_full.portfolio_roc
+    assert roc.without_expected_profit == 10.0
+    assert roc.with_expected_profit == 15.0
+    assert roc.delta_expected_profit == 5.0
+    assert roc.without_collateral == 80.0
+    assert roc.with_collateral == 85.0
+
+    tvar = _roc_at(roc, "TVAR", 200.0)
+    assert tvar.delta_capital < 0
+    assert tvar.capital_reducing is True
+    assert tvar.marginal_roc_pct is None
+    assert tvar.with_capital < tvar.without_capital
+
+    var = _roc_at(roc, "VAR", 200.0)
+    assert var.capital_reducing is True
+    assert var.marginal_roc_pct is None
+
+    economic = _roc_at(roc, "ECONOMIC", 200.0)
+    assert economic.with_capital == round(tvar.with_capital - roc.with_expected_profit, 4)
+    assert economic.without_capital == round(tvar.without_capital - roc.without_expected_profit, 4)
+    assert economic.capital_reducing is True
+    assert economic.marginal_roc_pct is None
+
+    collateral = _roc_at(roc, "COLLATERAL", 200.0, "BOOK")
+    assert collateral.delta_capital == 5.0
+    assert collateral.capital_reducing is False
+    assert collateral.marginal_roc_pct == 100.0
+    assert collateral.delta_bps == round((collateral.with_roc_pct - collateral.without_roc_pct) * 100.0, 2)
+
+
+def test_missing_limit_does_not_invent_collateral():
+    from app.engine.deal_analytics import _Bucket, _pair_collateral, build_portfolio_roc
+    from app.models.deal_analytics import EpPack
+    from app.models.domain import PortfolioEpPoint
+
+    book = _Bucket(events=np.zeros(1), assumed_premium=10.0, assumed_el=4.0)
+    deal = _Bucket(events=np.zeros(1), assumed_premium=5.0, assumed_el=1.0)
+    without, with_collateral = _pair_collateral(book, deal)
+    assert without is None
+    assert with_collateral is None
+
+    def pack(profit: float) -> EpPack:
+        curve = [
+            PortfolioEpPoint(return_period=rp, probability=1 / rp, oep=12, oep_tvar=14, aep=12, aep_tvar=14)
+            for rp in (200.0, 250.0)
+        ]
+        return EpPack(ep_curve=curve, expected_profit=profit)
+
+    roc = build_portfolio_roc(pack(4.0), pack(6.0), without_collateral=None, with_collateral=None)
+    assert roc.collateral_available is False
+    assert roc.with_collateral is None
+    assert all(row.basis != "COLLATERAL" for row in roc.series)
+    assert [point.return_period for point in roc.series[0].points] == [200.0, 250.0]
+
+    # A stored limit that premium fully funds is zero collateral, not a made-up positive.
+    funded = build_portfolio_roc(pack(4.0), pack(6.0), without_collateral=0.0, with_collateral=0.0)
+    assert funded.collateral_available is False
+    assert funded.with_collateral == 0.0
+    assert all(row.basis != "COLLATERAL" for row in funded.series)

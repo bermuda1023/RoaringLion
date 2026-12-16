@@ -76,7 +76,7 @@ from app.services.portfolio_snapshot import (
 from app.services.sim_sets import _trim_memory
 
 DEFAULT_RETURN_PERIODS = [10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
-PORTFOLIO_EP_RETURN_PERIODS = [10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0]
+PORTFOLIO_EP_RETURN_PERIODS = [10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
 
 _REGION_LABELS: dict[str, str] = {
     "US": "US · United States",

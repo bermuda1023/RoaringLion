@@ -96,6 +96,15 @@ function marginal(scale: number, order: number[]): MarginalCase {
     epDeltas: order.map((rp) => delta(rp, scale)),
     withBook: pack(scale, order),
     withoutBook: pack(scale + 1, order),
+    portfolioRoc: {
+      withoutExpectedProfit: 1,
+      withExpectedProfit: 2,
+      deltaExpectedProfit: 1,
+      withoutCollateral: null,
+      withCollateral: null,
+      collateralAvailable: false,
+      series: [],
+    },
   };
 }
 

@@ -20,7 +20,12 @@ import numpy as np
 import roaring_lion_engine as rle
 
 from app.engine.experience_blend import active_experience_mix, economics_from_candidates, rollup_mix_keys, view_economics_el
-from app.engine.pricing_link import LAYER_NODE_TYPES, extract_rollup_layers, graph_uses_explicit_pricing_links
+from app.engine.pricing_link import (
+    LAYER_NODE_TYPES,
+    deployed_capital_m,
+    extract_rollup_layers,
+    graph_uses_explicit_pricing_links,
+)
 from app.engine.sim_generator import RP_TO_ID, YeltTable
 from app.engine.slice_runner import (
     _compute_portfolio_ep_splits,
@@ -34,7 +39,10 @@ from app.models.deal_analytics import (
     LayerDragRow,
     MarginalCase,
     NodeEp,
+    PortfolioRoc,
     RetroCoverRow,
+    RocReading,
+    RocSeries,
     TailBasisView,
     ViewAnalytics,
 )
@@ -162,6 +170,8 @@ class _Bucket:
     hedge_rip: float = 0.0
     covers: list[tuple[set[str], float, bool]] = field(default_factory=list)
     extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
+    deployed_collateral: float = 0.0
+    collateral_tracked: bool = False
 
     def profit(self) -> float:
         assumed = self.assumed_premium + self.assumed_rip - self.assumed_el
@@ -211,6 +221,21 @@ def _accumulate_entry(
         bucket.assumed_premium += float(entry.premium)
         bucket.assumed_el += float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
         bucket.assumed_rip += float(entry.expected_rip)
+    _track_entry_collateral(bucket, entry)
+
+
+def _track_entry_collateral(bucket: _Bucket, entry) -> None:
+    """Deployed collateral already defined for a rollup layer. A missing limit stays unknown."""
+    limit = float(getattr(entry, "limit", 0.0) or 0.0)
+    premium = float(getattr(entry, "premium", 0.0) or 0.0)
+    if bool(getattr(entry, "is_hedge", False)):
+        if premium > 1e-12:
+            bucket.deployed_collateral += deployed_capital_m(limit, premium, is_hedge=True)
+            bucket.collateral_tracked = True
+        return
+    if limit > 1e-9:
+        bucket.deployed_collateral += deployed_capital_m(limit, premium, is_hedge=False)
+        bucket.collateral_tracked = True
 
 
 def _pack_from_events(
@@ -297,6 +322,172 @@ def _combine(left: _Bucket, right: _Bucket) -> _Bucket:
         hedge_rip=left.hedge_rip + right.hedge_rip,
         covers=[*left.covers, *right.covers],
         extra_chunks=[*left.extra_chunks, *right.extra_chunks],
+        deployed_collateral=left.deployed_collateral + right.deployed_collateral,
+        collateral_tracked=left.collateral_tracked or right.collateral_tracked,
+    )
+
+
+_ROC_EPS = 1e-6
+
+
+def roc_reading(
+    return_period: float,
+    without_capital: float | None,
+    with_capital: float | None,
+    without_profit: float,
+    with_profit: float,
+) -> RocReading:
+    """RoC in percent, and the change in that percent as basis points.
+
+    Marginal RoC is undefined when capital does not increase. A negative change
+    is a diversifying or hedging deal, not a negative return to display.
+    """
+    if without_capital is None or with_capital is None:
+        delta_capital = None
+    else:
+        delta_capital = round(with_capital - without_capital, 4)
+    without_roc = _roc_pct(without_profit, without_capital)
+    with_roc = _roc_pct(with_profit, with_capital)
+    if without_roc is None or with_roc is None:
+        delta_bps = None
+    else:
+        delta_bps = round((with_roc - without_roc) * 100.0, 2)
+    reducing = delta_capital is not None and delta_capital < -_ROC_EPS
+    if delta_capital is None or delta_capital <= _ROC_EPS:
+        marginal = None
+    else:
+        marginal = round((with_profit - without_profit) / delta_capital * 100.0, 4)
+    return RocReading(
+        return_period=return_period,
+        without_capital=None if without_capital is None else round(without_capital, 4),
+        with_capital=None if with_capital is None else round(with_capital, 4),
+        delta_capital=delta_capital,
+        without_roc_pct=without_roc,
+        with_roc_pct=with_roc,
+        delta_bps=delta_bps,
+        marginal_roc_pct=marginal,
+        capital_reducing=reducing,
+    )
+
+
+def _roc_pct(profit: float, capital: float | None) -> float | None:
+    if capital is None or capital <= _ROC_EPS:
+        return None
+    return round((profit / capital) * 100.0, 4)
+
+
+def _tail_capital(point, tail: str, basis: str, profit: float) -> float:
+    if tail == "OEP":
+        var, tvar = point.oep, point.oep_tvar
+    else:
+        var, tvar = point.aep, point.aep_tvar
+    if basis == "VAR":
+        return float(var)
+    if basis == "ECONOMIC":
+        return float(tvar) - profit
+    return float(tvar)
+
+
+def _matched_curve(with_pack: EpPack, without_pack: EpPack):
+    without = {pt.return_period: pt for pt in without_pack.ep_curve}
+    rows = []
+    for point in with_pack.ep_curve:
+        other = without.get(point.return_period)
+        if other is None:
+            continue
+        rows.append((point, other))
+    return rows
+
+
+def _bucket_active(bucket: _Bucket) -> bool:
+    return (
+        abs(bucket.assumed_premium)
+        + abs(bucket.assumed_el)
+        + abs(bucket.assumed_rip)
+        + abs(bucket.hedge_premium)
+        + abs(bucket.hedge_recovery)
+        + abs(bucket.hedge_rip)
+    ) > 1e-9
+
+
+def _side_collateral(bucket: _Bucket) -> float | None:
+    if _bucket_active(bucket) and not bucket.collateral_tracked:
+        return None
+    if not bucket.collateral_tracked:
+        return 0.0
+    return round(bucket.deployed_collateral, 4)
+
+
+def _pair_collateral(book: _Bucket, deal: _Bucket) -> tuple[float | None, float | None]:
+    without = _side_collateral(book)
+    if _bucket_active(deal) and not deal.collateral_tracked:
+        return without, None
+    if without is None:
+        return None, None
+    extra = deal.deployed_collateral if deal.collateral_tracked else 0.0
+    return without, round(without + extra, 4)
+
+
+def build_portfolio_roc(
+    without_pack: EpPack,
+    with_pack: EpPack,
+    *,
+    without_collateral: float | None,
+    with_collateral: float | None,
+) -> PortfolioRoc:
+    """Profit over VaR, TVaR, economic capital, and real deployed collateral."""
+    without_profit = float(without_pack.expected_profit)
+    with_profit = float(with_pack.expected_profit)
+    matched = _matched_curve(with_pack, without_pack)
+    series: list[RocSeries] = []
+    for tail in ("AEP", "OEP"):
+        for basis in ("TVAR", "VAR", "ECONOMIC"):
+            series.append(
+                RocSeries(
+                    basis=basis,
+                    tail=tail,
+                    points=[
+                        roc_reading(
+                            with_pt.return_period,
+                            _tail_capital(without_pt, tail, basis, without_profit),
+                            _tail_capital(with_pt, tail, basis, with_profit),
+                            without_profit,
+                            with_profit,
+                        )
+                        for with_pt, without_pt in matched
+                    ],
+                )
+            )
+    available = (
+        without_collateral is not None
+        and with_collateral is not None
+        and (without_collateral > 1e-6 or with_collateral > 1e-6)
+    )
+    if available:
+        series.append(
+            RocSeries(
+                basis="COLLATERAL",
+                tail="BOOK",
+                points=[
+                    roc_reading(
+                        with_pt.return_period,
+                        without_collateral,
+                        with_collateral,
+                        without_profit,
+                        with_profit,
+                    )
+                    for with_pt, _without_pt in matched
+                ],
+            )
+        )
+    return PortfolioRoc(
+        without_expected_profit=without_profit,
+        with_expected_profit=with_profit,
+        delta_expected_profit=round(with_profit - without_profit, 4),
+        without_collateral=without_collateral,
+        with_collateral=with_collateral,
+        collateral_available=available,
+        series=series,
     )
 
 
@@ -305,6 +496,7 @@ def _marginal(book: _Bucket, deal: _Bucket, yelt: YeltTable) -> MarginalCase:
     with_pack = _pack_from_bucket(combined, yelt)
     without_pack = _pack_from_bucket(book, yelt)
     delta = with_pack.expected_profit - without_pack.expected_profit
+    without_collateral, with_collateral = _pair_collateral(book, deal)
     del combined
     return MarginalCase(
         without_profit=without_pack.expected_profit,
@@ -320,6 +512,12 @@ def _marginal(book: _Bucket, deal: _Bucket, yelt: YeltTable) -> MarginalCase:
         ep_deltas=_deltas(with_pack.ep_curve, without_pack.ep_curve),
         with_book=with_pack,
         without_book=without_pack,
+        portfolio_roc=build_portfolio_roc(
+            without_pack,
+            with_pack,
+            without_collateral=without_collateral,
+            with_collateral=with_collateral,
+        ),
     )
 
 
@@ -704,6 +902,8 @@ def build_deal_analytics(
         curve_full = np.zeros(n_subject_events, dtype=np.float64)
         curve_line = np.zeros(n_subject_events, dtype=np.float64)
         prem_full = prem_line = rip_full = rip_line = el_full = el_line = 0.0
+        collateral_full = collateral_line = 0.0
+        collateral_tracked = False
         entries = _rollup_for(
             subject,
             subject_vecs["annual"][key],
@@ -742,6 +942,16 @@ def build_deal_analytics(
             rip_line += rip_1x * line_share
             el_full += layer_el
             el_line += layer_el_line
+            limit_1x = float(entry.limit_1x or 0.0)
+            if subject_hedge:
+                if prem_1x > 1e-12:
+                    collateral_tracked = True
+                    collateral_full += deployed_capital_m(limit_1x, prem_1x, is_hedge=True)
+                    collateral_line += deployed_capital_m(limit_1x * line_share, prem_1x * line_share, is_hedge=True)
+            elif limit_1x > 1e-9:
+                collateral_tracked = True
+                collateral_full += deployed_capital_m(limit_1x, prem_1x, is_hedge=False)
+                collateral_line += deployed_capital_m(limit_1x * line_share, prem_1x * line_share, is_hedge=False)
             streams[key].append(
                 _LayerStream(
                     layer_id=str(entry.layer_id),
@@ -798,6 +1008,10 @@ def build_deal_analytics(
             line_bucket.assumed_premium = prem_line
             line_bucket.assumed_el = el_line
             line_bucket.assumed_rip = rip_line
+        full_bucket.deployed_collateral = collateral_full
+        full_bucket.collateral_tracked = collateral_tracked
+        line_bucket.deployed_collateral = collateral_line
+        line_bucket.collateral_tracked = collateral_tracked
         deal_full[key] = full_bucket
         deal_line[key] = line_bucket
         ev_map.clear()

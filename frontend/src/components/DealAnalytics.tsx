@@ -6,6 +6,7 @@ import type { PortfolioEpSlice } from '../types/contracts';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { buildAppPath } from '../utils/urlRouting';
+import { DealRocProfile } from './DealRocProfile';
 import { SortableTh } from './SortableTh';
 import { PortfolioCompareEpChart, PortfolioEpChart, type EpDimension, type EpMetricKey, type MatchedEpView } from './PortfolioEpChart';
 
@@ -459,6 +460,9 @@ export function DealAnalytics({
             </div>
           </div>
 
+          <DealRocProfile profile={shown.marginal.portfolioRoc} tail={basis} currency={data.currency} />
+
+          <h3 className="deal-section-title">Tail loss</h3>
           <div className="deal-charts">
             <section>
               <div className="deal-chart-title">
