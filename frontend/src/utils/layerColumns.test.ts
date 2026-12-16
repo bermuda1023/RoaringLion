@@ -10,7 +10,10 @@ import {
   moveColumn,
   reorderColumns,
   resetLayerColumnPrefs,
+  sanitizeLayerColumnPrefs,
   saveLayerColumnPrefs,
+  shareLayoutForWidth,
+  shownLayerColumns,
 } from './layerColumns';
 import { unlinkedLayersForBind } from './pricingBind';
 import type { GraphSpec } from '../types/contracts';
@@ -70,6 +73,30 @@ describe('layerColumns preferences', () => {
     expect(reset.widths).toEqual({});
     expect(isDefaultLayerColumnPrefs(reset)).toBe(true);
     expect(db.has(LAYER_COLUMNS_STORAGE_KEY)).toBe(false);
+  });
+
+  it('turns a saved Our share column into Our Limit, Our Gross, and Our Net', () => {
+    const saved = sanitizeLayerColumnPrefs({
+      order: ['label', 'ours', 'layerCode'],
+      widths: { ours: 80, label: 160 },
+    });
+    expect(saved.order.slice(0, 4)).toEqual(['label', 'ourLimit', 'ourGross', 'ourNet']);
+    expect(saved.order).toContain('layerCode');
+    expect('ours' in saved.widths).toBe(false);
+    expect(saved.widths.label).toBe(160);
+  });
+
+  it('uses three share columns only when the table is wide enough', () => {
+    expect(shareLayoutForWidth(999)).toBe('stack');
+    expect(shareLayoutForWidth(1000)).toBe('columns');
+    const wide = shownLayerColumns(['label', 'ourLimit', 'ourGross', 'ourNet'], 'columns');
+    expect(wide.map((col) => col.kind === 'column' ? col.id : 'stack')).toEqual(['label', 'ourLimit', 'ourGross', 'ourNet']);
+    const narrow = shownLayerColumns(['label', 'ourLimit', 'type', 'ourGross', 'ourNet'], 'stack');
+    expect(narrow).toEqual([
+      { kind: 'column', id: 'label' },
+      { kind: 'shareStack' },
+      { kind: 'column', id: 'type' },
+    ]);
   });
 });
 

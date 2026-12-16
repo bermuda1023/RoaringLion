@@ -269,6 +269,14 @@ export function composeLabel(name: string, terms: string | null): string {
   return n ? `${n}${LABEL_SEP}${terms}` : terms;
 }
 
+/** Structure or peril text worth a second line. A repeat of the name is not. */
+export function distinctTermsLine(name: string, terms: string | null | undefined): string | null {
+  const n = (name ?? '').trim();
+  const t = (terms ?? '').replace(/\s+/g, ' ').trim();
+  if (!t || t === n || n.includes(t)) return null;
+  return t;
+}
+
 export const isAutoLabel = (params: Params | undefined) => params?.autoLabel !== false;
 
 /** The label a node should carry given its params; custom or term-less nodes keep their label. */

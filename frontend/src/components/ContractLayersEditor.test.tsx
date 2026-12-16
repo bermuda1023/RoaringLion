@@ -133,6 +133,22 @@ describe('ContractLayersEditor', () => {
     expect(screen.queryByText(/limit-weighted/i)).toBeNull();
     expect(screen.getByText(/Written and signed lines give more weight to bigger limits/)).toBeTruthy();
 
+    // Structure tags stay. A second copy of the name does not.
+    expect(screen.getByText('50m xs 80m (1@100%) · 50% share')).toBeTruthy();
+    expect(screen.getByText('50m xs 130m · 50% share')).toBeTruthy();
+    expect(screen.queryByText('1st Cat XL — 50m xs 80m (1@100%) · 50% share')).toBeNull();
+    const termLines = Array.from(document.querySelectorAll('.layer-terms-line')).map((node) => node.textContent);
+    expect(termLines.filter((text) => text === '1st Cat XL' || text === '2nd Cat XL')).toEqual([]);
+
+    // Narrow layout (jsdom has no width) labels Lim / Gross / Net, including the total row.
+    expect(screen.getAllByText('Lim')).toHaveLength(3);
+    expect(screen.getAllByText('Gross')).toHaveLength(3);
+    expect(screen.getAllByText('Net')).toHaveLength(3);
+    expect(screen.getByTestId('total-est-line').textContent).toBe('—');
+    expect(screen.getByTestId('total-writ-line').textContent).toBe('65');
+    expect(screen.getByTestId('total-sign-line').textContent).toBe('50');
+    expect(screen.getByTestId('total-brok-line').textContent).toBe('10');
+
     // Loss ratio values are shown read-only: layer1 = 19.0%, layer2 = 10.0%, total = 1.25 / 7.75 = 16.1%
     expect(screen.getByText('19.0%')).toBeTruthy();
     expect(screen.getByText('10.0%')).toBeTruthy();

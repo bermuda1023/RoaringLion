@@ -8,20 +8,31 @@ export type LayerColumnId =
   | 'rarc'
   | 'lr'
   | 'el'
-  | 'ours';
+  | 'ourLimit'
+  | 'ourGross'
+  | 'ourNet';
 
 export interface LayerColumnDef {
   id: LayerColumnId;
   /** Full heading, also the accessible name for move and resize controls. */
   label: string;
-  /** Stacked heading lines. Defaults to a single line of `label`. */
-  labelLines?: readonly string[];
   title: string;
   defaultWidth: number;
   minWidth: number;
   maxWidth: number;
   numeric?: boolean;
 }
+
+/** The three share figures. A saved `ours` column expands into these, in this order. */
+export const SHARE_COLUMN_IDS: readonly LayerColumnId[] = ['ourLimit', 'ourGross', 'ourNet'];
+
+/**
+ * Container width at which Our Limit, Our Gross, and Our Net fit as their own
+ * columns with single-line headings. Narrower tables use one labeled stack.
+ * Measured against the layer table, not the browser window: the sidebar and
+ * the dossier padding sit between the viewport and this table.
+ */
+export const SHARE_COLUMNS_MIN_WIDTH = 1000;
 
 export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   {
@@ -36,7 +47,7 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
     id: 'label',
     label: 'Name',
     title: 'Layer name (truncated — hover for full name & terms)',
-    defaultWidth: 136,
+    defaultWidth: 148,
     minWidth: 84,
     maxWidth: 340,
   },
@@ -51,68 +62,80 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   {
     id: 'xs',
     label: 'Limit xs attachment',
-    labelLines: ['Limit xs', 'attachment'],
     title: 'Limit and attachment, $ millions at 100%',
-    defaultWidth: 156,
-    minWidth: 140,
-    maxWidth: 240,
+    defaultWidth: 168,
+    minWidth: 120,
+    maxWidth: 260,
   },
   {
     id: 'price',
     label: 'Premium / ROL',
-    labelLines: ['Premium', '/ ROL'],
     title: 'Deposit premium, $ millions at 100%, and rate on line',
-    defaultWidth: 140,
-    minWidth: 124,
+    defaultWidth: 128,
+    minWidth: 96,
     maxWidth: 220,
   },
   {
     id: 'lines',
     label: 'Written / Signed / Brokerage',
-    labelLines: ['Written / Signed', '/ Brokerage'],
-    title: 'Written line, signed line, and brokerage, percent',
-    defaultWidth: 196,
-    minWidth: 180,
-    maxWidth: 280,
+    title: 'Written line, estimated signed line, signed line, and brokerage, percent',
+    defaultWidth: 220,
+    minWidth: 168,
+    maxWidth: 320,
   },
   {
     id: 'rarc',
     label: 'Rate change',
-    labelLines: ['Rate', 'change'],
     title: 'Risk-adjusted rate change for this layer, percent',
-    defaultWidth: 68,
-    minWidth: 48,
-    maxWidth: 120,
+    defaultWidth: 92,
+    minWidth: 72,
+    maxWidth: 140,
     numeric: true,
   },
   {
     id: 'lr',
     label: 'Loss ratio',
-    labelLines: ['Loss', 'ratio'],
     title: 'Modelled loss ratio: adjusted expected loss divided by deposit premium plus expected reinstatement premium',
-    defaultWidth: 64,
-    minWidth: 52,
-    maxWidth: 120,
+    defaultWidth: 84,
+    minWidth: 64,
+    maxWidth: 140,
     numeric: true,
   },
   {
     id: 'el',
     label: 'EL / adequacy',
-    labelLines: ['EL /', 'adequacy'],
     title: 'Adjusted expected loss, $ millions, and rate adequacy',
-    defaultWidth: 72,
-    minWidth: 64,
+    defaultWidth: 104,
+    minWidth: 80,
+    maxWidth: 180,
+    numeric: true,
+  },
+  {
+    id: 'ourLimit',
+    label: 'Our Limit',
+    title: 'Our limit: 100% limit times the signed line',
+    defaultWidth: 88,
+    minWidth: 72,
     maxWidth: 160,
     numeric: true,
   },
   {
-    id: 'ours',
-    label: 'Our share',
-    labelLines: ['Our', 'share'],
-    title: 'Our limit, our premium, and our premium after brokerage',
-    defaultWidth: 64,
-    minWidth: 56,
-    maxWidth: 140,
+    id: 'ourGross',
+    label: 'Our Gross',
+    title: 'Our gross premium: 100% deposit premium times the signed line',
+    defaultWidth: 92,
+    minWidth: 76,
+    maxWidth: 160,
+    numeric: true,
+  },
+  {
+    id: 'ourNet',
+    label: 'Our Net',
+    title: 'Our premium after brokerage',
+    defaultWidth: 84,
+    minWidth: 68,
+    maxWidth: 160,
+    numeric: true,
   },
 ] as const;
 
@@ -152,9 +175,14 @@ export function sanitizeLayerColumnPrefs(raw: unknown): LayerColumnPrefs {
       const seen = new Set<LayerColumnId>();
       const next: LayerColumnId[] = [];
       for (const item of obj.order) {
-        if (typeof item === 'string' && validSet.has(item) && !seen.has(item as LayerColumnId)) {
-          seen.add(item as LayerColumnId);
-          next.push(item as LayerColumnId);
+        if (typeof item !== 'string') continue;
+        const expanded: LayerColumnId[] =
+          item === 'ours' ? [...SHARE_COLUMN_IDS] : validSet.has(item) ? [item as LayerColumnId] : [];
+        for (const id of expanded) {
+          if (!seen.has(id)) {
+            seen.add(id);
+            next.push(id);
+          }
         }
       }
       for (const id of DEFAULT_LAYER_COLUMN_ORDER) {
@@ -208,6 +236,62 @@ export function reorderColumns(order: LayerColumnId[], fromId: LayerColumnId, to
   next.splice(toIdx, 0, moved);
   return next;
 }
+
+export type ShareLayout = 'columns' | 'stack';
+
+export function shareLayoutForWidth(width: number): ShareLayout {
+  return width >= SHARE_COLUMNS_MIN_WIDTH ? 'columns' : 'stack';
+}
+
+export type ShownLayerColumn =
+  | { kind: 'column'; id: LayerColumnId }
+  | { kind: 'shareStack' };
+
+const SHARE_COLUMN_SET = new Set<string>(SHARE_COLUMN_IDS);
+
+export function shownLayerColumns(order: LayerColumnId[], layout: ShareLayout): ShownLayerColumn[] {
+  if (layout === 'columns') return order.map((id) => ({ kind: 'column', id }));
+  const out: ShownLayerColumn[] = [];
+  let placed = false;
+  for (const id of order) {
+    if (SHARE_COLUMN_SET.has(id)) {
+      if (!placed) {
+        out.push({ kind: 'shareStack' });
+        placed = true;
+      }
+    } else {
+      out.push({ kind: 'column', id });
+    }
+  }
+  if (!placed) out.push({ kind: 'shareStack' });
+  return out;
+}
+
+/** Keep the three share columns together and slide that block by one slot. */
+export function moveShareBlock(order: LayerColumnId[], delta: -1 | 1): LayerColumnId[] {
+  const shareCols = order.filter((id) => SHARE_COLUMN_SET.has(id));
+  if (shareCols.length === 0) return order;
+  const rest = order.filter((id) => !SHARE_COLUMN_SET.has(id));
+  const firstIdx = order.findIndex((id) => SHARE_COLUMN_SET.has(id));
+  const current = order.slice(0, firstIdx).filter((id) => !SHARE_COLUMN_SET.has(id)).length;
+  const insertAt = Math.min(rest.length, Math.max(0, current + delta));
+  const next = [...rest];
+  next.splice(insertAt, 0, ...shareCols);
+  return next;
+}
+
+/** Drop the share block in front of `beforeId`, or at the end when `beforeId` is null. */
+export function placeShareBlock(order: LayerColumnId[], beforeId: LayerColumnId | null): LayerColumnId[] {
+  const shareCols = order.filter((id) => SHARE_COLUMN_SET.has(id));
+  const rest = order.filter((id) => !SHARE_COLUMN_SET.has(id));
+  const insertAt = beforeId == null ? rest.length : Math.max(0, rest.indexOf(beforeId));
+  const at = beforeId != null && rest.indexOf(beforeId) < 0 ? rest.length : insertAt;
+  const next = [...rest];
+  next.splice(at, 0, ...shareCols);
+  return next;
+}
+
+export const SHARE_STACK_WIDTH = 120;
 
 export function moveColumn(order: LayerColumnId[], id: LayerColumnId, delta: -1 | 1): LayerColumnId[] {
   const idx = order.indexOf(id);

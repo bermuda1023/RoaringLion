@@ -1,20 +1,27 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { apiUrl, fetchJson } from '../api/client';
 import { SortableTh } from './SortableTh';
 import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import {
   LAYER_COLUMN_BY_ID,
+  SHARE_COLUMN_IDS,
+  SHARE_STACK_WIDTH,
   clampColumnWidth,
   fetchLayerColumnPrefs,
   isDefaultLayerColumnPrefs,
   loadLayerColumnPrefs,
   moveColumn,
+  moveShareBlock,
+  placeShareBlock,
   reorderColumns,
   resetLayerColumnPrefs,
   saveLayerColumnPrefs,
+  shareLayoutForWidth,
+  shownLayerColumns,
   type LayerColumnId,
   type LayerColumnPrefs,
+  type ShownLayerColumn,
 } from '../utils/layerColumns';
 import {
   computeLayerLossRatio,
@@ -22,7 +29,7 @@ import {
   computeWeightedRarc,
   type LayerLossRatioInput,
 } from '../utils/layerRollup';
-import { composeLabel, nodeTerms } from '../utils/nodeLabels';
+import { composeLabel, distinctTermsLine, nodeTerms } from '../utils/nodeLabels';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export interface ContractLayer {
@@ -123,6 +130,7 @@ interface NewLayerDraft {
   reinstatements: string;
   brokeragePct: string;
   writtenLine: string;
+  estimatedSignedLine: string;
   signedLine: string;
   rarcPct: string;
 }
@@ -138,9 +146,53 @@ function blankLayer(): NewLayerDraft {
     reinstatements: '',
     brokeragePct: '',
     writtenLine: '',
+    estimatedSignedLine: '',
     signedLine: '',
     rarcPct: '',
   };
+}
+
+const SHARE_STACK_HEADER = {
+  label: 'Our share',
+  title: 'Our limit, our gross premium, and our net premium after brokerage',
+  numeric: false,
+};
+
+function ShareStack({ limit, gross, net }: { limit: number | null; gross: number | null; net: number | null }) {
+  const rows = [
+    ['limit', 'Lim', 'Our limit', limit],
+    ['gross', 'Gross', 'Our gross premium', gross],
+    ['net', 'Net', 'Our net premium', net],
+  ] as const;
+  return (
+    <div className="share-stack">
+      {rows.map(([key, label, title, value]) => (
+        <div key={key} className="share-stack-row">
+          <span className="share-k">{label}</span>
+          <span className="share-v" title={title}>{value == null ? '—' : fmtMoneyM(value, 1)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function LineMetrics({
+  labelled,
+  items,
+}: {
+  labelled: boolean;
+  items: Array<{ key: string; label: string; control: ReactNode; title?: string }>;
+}) {
+  return (
+    <div className={`line-metrics${labelled ? '' : ' is-total'}`}>
+      {items.map((item) => (
+        <div key={item.key} className="line-metric" title={item.title}>
+          <span className="line-metric-k">{item.label}</span>
+          <div className="line-metric-v">{item.control}</div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 function parseNum(text: string | undefined): number | null {
@@ -177,9 +229,11 @@ export function ContractLayersEditor({
       active = false;
     };
   }, []);
-  const [dragColId, setDragColId] = useState<LayerColumnId | null>(null);
-  const [dragOverColId, setDragOverColId] = useState<LayerColumnId | null>(null);
-  const resizeStateRef = useRef<{ id: LayerColumnId; startX: number; startW: number } | null>(null);
+  const [dragColId, setDragColId] = useState<string | null>(null);
+  const [dragOverColId, setDragOverColId] = useState<string | null>(null);
+  const resizeStateRef = useRef<{ id: LayerColumnId; startX: number; startW: number; shareStack: boolean } | null>(null);
+  const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const [tableWidth, setTableWidth] = useState(0);
 
   const updateColPrefs = (updater: (prev: LayerColumnPrefs) => LayerColumnPrefs) => {
     setColPrefs((prev) => {
@@ -193,8 +247,18 @@ export function ContractLayersEditor({
     const onMouseMove = (e: MouseEvent) => {
       const st = resizeStateRef.current;
       if (!st) return;
-      const nextWidth = clampColumnWidth(st.id, st.startW + (e.clientX - st.startX));
-      updateColPrefs((prev) => ({ ...prev, widths: { ...prev.widths, [st.id]: nextWidth } }));
+      const delta = e.clientX - st.startX;
+      const nextWidth = st.shareStack
+        ? Math.round(Math.min(220, Math.max(96, st.startW + delta)))
+        : clampColumnWidth(st.id, st.startW + delta);
+      updateColPrefs((prev) => {
+        const widths = { ...prev.widths, [st.id]: nextWidth };
+        if (st.shareStack) {
+          delete widths.ourGross;
+          delete widths.ourNet;
+        }
+        return { ...prev, widths };
+      });
     };
     const onMouseUp = () => {
       resizeStateRef.current = null;
@@ -209,9 +273,12 @@ export function ContractLayersEditor({
 
   const hasCustomColumns = !isDefaultLayerColumnPrefs(colPrefs);
   const hasCustomWidths = Object.keys(colPrefs.widths).length > 0;
+  const shareLayout = shareLayoutForWidth(tableWidth);
+  const shownCols = shownLayerColumns(colPrefs.order, shareLayout);
   const colWidth = (id: LayerColumnId) => colPrefs.widths[id] ?? LAYER_COLUMN_BY_ID[id].defaultWidth;
-  const totalCustomWidth =
-    28 + 32 + colPrefs.order.reduce((sum, id) => sum + colWidth(id), 0);
+  const shownWidth = (col: ShownLayerColumn) =>
+    col.kind === 'shareStack' ? (colPrefs.widths.ourLimit ?? SHARE_STACK_WIDTH) : colWidth(col.id);
+  const totalCustomWidth = 28 + 32 + shownCols.reduce((sum, col) => sum + shownWidth(col), 0);
 
   const layersQ = useQuery({
     queryKey: ['contractLayers', programmeId],
@@ -283,8 +350,13 @@ export function ContractLayersEditor({
     const rarcPct = num('rarcPct', layer.rarcPct);
     const writtenPct = num('writtenLine', layer.writtenLine * 100);
     const signedPct = num('signedLine', layer.signedLine * 100);
+    const estimatedPct = num(
+      'estimatedSignedLine',
+      layer.estimatedSignedLine == null ? null : layer.estimatedSignedLine * 100,
+    );
     const written = writtenPct == null ? null : writtenPct / 100;
     const signed = signedPct == null ? null : signedPct / 100;
+    const estimated = estimatedPct == null ? null : estimatedPct / 100;
     const reinst = num('reinstatements', layer.reinstatements);
     const ripPct = num('ripRate', layer.ripRate == null ? null : layer.ripRate * 100);
     const att = num('attachment', layer.attachment);
@@ -316,6 +388,7 @@ export function ContractLayersEditor({
       premium,
       written,
       signed,
+      estimated,
       brokerage,
       rarcPct,
       rol,
@@ -329,6 +402,19 @@ export function ContractLayersEditor({
   };
 
   const layers = layersQ.data ?? [];
+  useLayoutEffect(() => {
+    const el = tableWrapRef.current;
+    if (!el) return;
+    const measure = () => setTableWidth(el.clientWidth);
+    measure();
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    observer?.observe(el);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [layers.length]);
   const dirtyIds = Object.keys(draft).filter((id) => Object.keys(draft[id] ?? {}).length > 0);
 
   const problems: string[] = [];
@@ -389,7 +475,12 @@ export function ContractLayersEditor({
       case 'el':
         return l.expectedLoss;
       case 'ours':
+      case 'ourLimit':
         return l.ourLimit;
+      case 'ourGross':
+        return l.ourPremium;
+      case 'ourNet':
+        return l.ourNet;
       case 'actions':
         return null;
       default:
@@ -410,10 +501,16 @@ export function ContractLayersEditor({
       acc.ourNet += l.ourNet ?? 0;
       acc.brokerage += l.premium * l.brokerage;
       acc.written += (l.limit ?? 0) * (l.written ?? 0);
+      if (l.estimated != null) {
+        acc.estimated += (l.limit ?? 0) * l.estimated;
+        acc.estimatedBase += l.limit ?? 0;
+      }
       return acc;
     },
-    { limit: 0, premium: 0, ourLimit: 0, ourPremium: 0, ourNet: 0, brokerage: 0, written: 0 },
+    { limit: 0, premium: 0, ourLimit: 0, ourPremium: 0, ourNet: 0, brokerage: 0, written: 0, estimated: 0, estimatedBase: 0 },
   );
+  const totalEstimated =
+    totals.estimatedBase > 0 ? fmtNum((totals.estimated / totals.estimatedBase) * 100, 0) : '—';
   const weightedRarc = computeWeightedRarc(
     rollupLayers.map(({ live: l }) => ({
       limit: l.limit,
@@ -464,6 +561,7 @@ export function ContractLayersEditor({
     const lim = parseNum(newLayer.limit);
     const att = parseNum(newLayer.attachment);
     const w = parseNum(newLayer.writtenLine);
+    const est = parseNum(newLayer.estimatedSignedLine);
     const sg = parseNum(newLayer.signedLine);
     const nr = parseNum(newLayer.rarcPct);
     if (lim == null || lim <= 0) newLayerProblems.push('limit must be greater than 0');
@@ -471,6 +569,7 @@ export function ContractLayersEditor({
     if ((parseNum(newLayer.depositPremium) ?? 0) < 0) newLayerProblems.push('premium must be 0 or more');
     const b = parseNum(newLayer.brokeragePct);
     if (b == null || b < 0 || b > 90) newLayerProblems.push('brokerage must be 0–90%');
+    if (est != null && (est < 0 || est > 100)) newLayerProblems.push('estimated signed line must be 0–100%');
     if (nr != null && (nr < -100 || nr > 500)) newLayerProblems.push('Rate change must be between -100% and 500%');
     for (const [label, v] of [['written', w], ['signed', sg]] as const) {
       if (v == null || v < 0 || v > 100) newLayerProblems.push(`${label} line must be 0–100%`);
@@ -492,6 +591,7 @@ export function ContractLayersEditor({
           reinstatements: nl.layerType === 'OCC_XL' ? parseNum(nl.reinstatements) : undefined,
           brokeragePct: (parseNum(nl.brokeragePct) ?? 0) / 100,
           writtenLine: (parseNum(nl.writtenLine) ?? 0) / 100,
+          estimatedSignedLine: parseNum(nl.estimatedSignedLine) == null ? undefined : (parseNum(nl.estimatedSignedLine) ?? 0) / 100,
           signedLine: (parseNum(nl.signedLine) ?? 0) / 100,
           rarcPct: parsedRarc ?? undefined,
         }),
@@ -570,7 +670,7 @@ export function ContractLayersEditor({
   const totalTechPrice = rollupLayers.reduce((s, { layer }) => s + (layer.technicalPrice ?? 0), 0);
   const totalAdequacy =
     totalTechPrice > 1e-6 && totals.ourPremium > 0 ? (totals.ourPremium / totalTechPrice) * 100 : null;
-  const colSpanAll = colPrefs.order.length + 2;
+  const colSpanAll = shownCols.length + 2;
 
   if (layersQ.isError) return <div className="error-banner">{String((layersQ.error as Error).message)}</div>;
   if (!layersQ.data) return <div style={{ color: 'var(--text-muted)', padding: 12 }}>Loading layers…</div>;
@@ -583,7 +683,7 @@ export function ContractLayersEditor({
             Layer Terms &amp; Lines
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Limits, attachments and premiums are $M at 100%. Drag column headers to reorder or drag edges to resize. Our share = 100% × signed line ({currency}).
+            Limits, attachments and premiums are $M at 100%. Drag column headers to reorder or drag edges to resize. Our limit, gross and net = 100% × signed line ({currency}).
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -640,7 +740,7 @@ export function ContractLayersEditor({
       {problems.length > 0 && <div className="error-banner">{problems.join(' · ')}</div>}
       {warnings.length > 0 && <div className="warning-banner">{warnings.join(' · ')}</div>}
       {newLayer &&
-        [newLayer.layerCode, newLayer.name, newLayer.limit, newLayer.attachment, newLayer.depositPremium, newLayer.reinstatements, newLayer.brokeragePct, newLayer.writtenLine, newLayer.signedLine, newLayer.rarcPct].some((v) => v.trim() !== '') &&
+        [newLayer.layerCode, newLayer.name, newLayer.limit, newLayer.attachment, newLayer.depositPremium, newLayer.reinstatements, newLayer.brokeragePct, newLayer.writtenLine, newLayer.estimatedSignedLine, newLayer.signedLine, newLayer.rarcPct].some((v) => v.trim() !== '') &&
         newLayerProblems.length > 0 && (
         <div className="warning-banner">New layer: {newLayerProblems.join(' · ')}</div>
       )}
@@ -680,16 +780,29 @@ export function ContractLayersEditor({
       {layers.length === 0 && !newLayer ? (
         <div className="empty-cell">This programme has no layers yet. Use “+ Add layer” or add financial-terms nodes in the Structuring Studio.</div>
       ) : (
-        <div className={`table-wrap layer-terms${hasCustomWidths ? ' has-custom-widths' : ''}`}>
+        <div
+          ref={tableWrapRef}
+          className={`table-wrap layer-terms ${shareLayout === 'columns' ? 'share-columns' : 'share-stack-mode'}${hasCustomWidths ? ' has-custom-widths' : ''}`}
+        >
           <table style={hasCustomWidths ? { width: `${totalCustomWidth}px`, minWidth: '100%' } : undefined}>
             <colgroup>
               <col className="col-toggle" />
-              {colPrefs.order.map((colId) => {
-                const customW = colPrefs.widths[colId];
+              {shownCols.map((col) => {
+                if (col.kind === 'shareStack') {
+                  const customW = colPrefs.widths.ourLimit;
+                  return (
+                    <col
+                      key="shareStack"
+                      className="col-ours"
+                      style={customW != null ? { width: `${Math.max(customW, 96)}px` } : undefined}
+                    />
+                  );
+                }
+                const customW = colPrefs.widths[col.id];
                 return (
                   <col
-                    key={colId}
-                    className={`col-${colId}`}
+                    key={col.id}
+                    className={`col-${col.id}`}
                     style={customW != null ? { width: `${customW}px` } : undefined}
                   />
                 );
@@ -699,9 +812,12 @@ export function ContractLayersEditor({
             <thead>
               <tr>
                 <SortableTh column="detail" sort={layerSort} onSort={onLayerSort}>{''}</SortableTh>
-                {colPrefs.order.map((colId, idx) => {
-                  const def = LAYER_COLUMN_BY_ID[colId];
+                {shownCols.map((col, idx) => {
+                  const shareStack = col.kind === 'shareStack';
+                  const colId = shareStack ? 'ours' : col.id;
+                  const def = shareStack ? SHARE_STACK_HEADER : LAYER_COLUMN_BY_ID[col.id];
                   const isDragOver = dragOverColId === colId && dragColId !== colId;
+                  const sortColumn = shareStack ? 'ours' : col.id;
                   return (
                     <th
                       key={colId}
@@ -709,7 +825,7 @@ export function ContractLayersEditor({
                       draggable
                       className={`${def.numeric ? 'num ' : ''}layer-col-th${isDragOver ? ' th-drag-over' : ''}`}
                       title={`${def.title} (drag to reorder, drag right edge to resize)`}
-                      aria-sort={layerSort?.column === colId ? (layerSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                      aria-sort={layerSort?.column === sortColumn ? (layerSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
                       onDragStart={(e) => {
                         setDragColId(colId);
                         e.dataTransfer.effectAllowed = 'move';
@@ -728,13 +844,25 @@ export function ContractLayersEditor({
                       }}
                       onDrop={(e) => {
                         e.preventDefault();
-                        const from = dragColId ?? (e.dataTransfer?.getData('text/plain') as LayerColumnId | '');
-                        if (from && from in LAYER_COLUMN_BY_ID && from !== colId) {
-                          updateColPrefs((prev) => ({
-                            ...prev,
-                            order: reorderColumns(prev.order, from as LayerColumnId, colId),
-                          }));
-                        }
+                        const from = dragColId ?? e.dataTransfer?.getData('text/plain') ?? '';
+                        updateColPrefs((prev) => {
+                          if (!from || from === colId) return prev;
+                          if (from === 'ours') {
+                            const before = colId === 'ours' ? null : (colId as LayerColumnId);
+                            return { ...prev, order: placeShareBlock(prev.order, before) };
+                          }
+                          if (colId === 'ours' && from in LAYER_COLUMN_BY_ID) {
+                            const without = prev.order.filter((id) => id !== from);
+                            const at = without.findIndex((id) => (SHARE_COLUMN_IDS as readonly string[]).includes(id));
+                            const next = [...without];
+                            next.splice(at < 0 ? next.length : at, 0, from as LayerColumnId);
+                            return { ...prev, order: next };
+                          }
+                          if (from in LAYER_COLUMN_BY_ID && colId in LAYER_COLUMN_BY_ID) {
+                            return { ...prev, order: reorderColumns(prev.order, from as LayerColumnId, colId as LayerColumnId) };
+                          }
+                          return prev;
+                        });
                         setDragColId(null);
                         setDragOverColId(null);
                       }}
@@ -750,18 +878,11 @@ export function ContractLayersEditor({
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onLayerSort(colId);
+                            onLayerSort(sortColumn);
                           }}
                         >
-                          <span className="layer-th-label">
-                            {(def.labelLines ?? [def.label]).map((line, lineIdx, lines) => (
-                              <span key={line} className="layer-th-line">
-                                {line}
-                                {lineIdx < lines.length - 1 ? ' ' : ''}
-                              </span>
-                            ))}
-                          </span>
-                          {layerSort?.column === colId && (
+                          <span className="layer-th-label">{def.label}</span>
+                          {layerSort?.column === sortColumn && (
                             <span className="th-sort-mark" aria-hidden="true">
                               {layerSort.dir === 'asc' ? '▲' : '▼'}
                             </span>
@@ -776,7 +897,10 @@ export function ContractLayersEditor({
                             disabled={idx === 0}
                             onClick={(e) => {
                               e.stopPropagation();
-                              updateColPrefs((prev) => ({ ...prev, order: moveColumn(prev.order, colId, -1) }));
+                              updateColPrefs((prev) => ({
+                                ...prev,
+                                order: shareStack ? moveShareBlock(prev.order, -1) : moveColumn(prev.order, col.id, -1),
+                              }));
                             }}
                           >
                             ‹
@@ -786,10 +910,13 @@ export function ContractLayersEditor({
                             className="col-move-btn"
                             aria-label={`Move ${def.label} column right`}
                             title={`Move ${def.label} right`}
-                            disabled={idx === colPrefs.order.length - 1}
+                            disabled={idx === shownCols.length - 1}
                             onClick={(e) => {
                               e.stopPropagation();
-                              updateColPrefs((prev) => ({ ...prev, order: moveColumn(prev.order, colId, 1) }));
+                              updateColPrefs((prev) => ({
+                                ...prev,
+                                order: shareStack ? moveShareBlock(prev.order, 1) : moveColumn(prev.order, col.id, 1),
+                              }));
                             }}
                           >
                             ›
@@ -806,18 +933,24 @@ export function ContractLayersEditor({
                           e.preventDefault();
                           e.stopPropagation();
                           const thEl = e.currentTarget.parentElement;
-                          const measured = thEl ? thEl.getBoundingClientRect().width : colWidth(colId);
+                          const fallback = shareStack ? shownWidth({ kind: 'shareStack' }) : colWidth(col.id);
+                          const measured = thEl ? thEl.getBoundingClientRect().width : fallback;
                           resizeStateRef.current = {
-                            id: colId,
+                            id: shareStack ? 'ourLimit' : col.id,
                             startX: e.clientX,
-                            startW: measured > 0 ? measured : colWidth(colId),
+                            startW: measured > 0 ? measured : fallback,
+                            shareStack,
                           };
                         }}
                         onDoubleClick={(e) => {
                           e.stopPropagation();
                           updateColPrefs((prev) => {
                             const nextW = { ...prev.widths };
-                            delete nextW[colId];
+                            if (shareStack) {
+                              for (const id of SHARE_COLUMN_IDS) delete nextW[id];
+                            } else {
+                              delete nextW[col.id];
+                            }
                             return { ...prev, widths: nextW };
                           });
                         }}
@@ -831,14 +964,24 @@ export function ContractLayersEditor({
             <tbody>
               {sortedLiveLayers.map(({ layer, live: l }) => {
                 const open = Boolean(openRows[layer.nodeId]);
-                const fullLabel = l.terms ? composeLabel(text(layer, 'label'), l.terms) : layer.label;
+                const nameText = text(layer, 'label');
+                const fullLabel = l.terms ? composeLabel(nameText, l.terms) : nameText;
+                const termsLine = distinctTermsLine(nameText, l.terms);
                 const linkTitle = layer.linkedPricingLabel
                   ? layer.linkedFeederLabel
                     ? `1:1 linked Pricing Output: ${layer.linkedPricingLabel} · Feeder: ${layer.linkedFeederLabel}`
                     : `1:1 linked Pricing Output: ${layer.linkedPricingLabel}`
                   : 'No pricing output linked — cannot bind until linked in Structuring Studio';
 
-                const renderDataCell = (colId: LayerColumnId) => {
+                const renderDataCell = (col: ShownLayerColumn) => {
+                  if (col.kind === 'shareStack') {
+                    return (
+                      <td key="shareStack" className="share-cell">
+                        <ShareStack limit={l.ourLimit} gross={l.ourPremium} net={l.ourNet} />
+                      </td>
+                    );
+                  }
+                  const colId = col.id;
                   switch (colId) {
                     case 'layerCode':
                       return (
@@ -850,9 +993,9 @@ export function ContractLayersEditor({
                       return (
                         <td key={colId} className="layer-name-cell" title={fullLabel || layer.label}>
                           {cell(layer, 'label', { title: fullLabel || layer.label })}
-                          {fullLabel && (
-                            <div className="layer-terms-line" title={fullLabel}>
-                              {fullLabel}
+                          {termsLine && (
+                            <div className="layer-terms-line" title={termsLine}>
+                              {termsLine}
                             </div>
                           )}
                         </td>
@@ -897,30 +1040,26 @@ export function ContractLayersEditor({
                       );
                     case 'lines':
                       return (
-                        <td key={colId}>
-                          <div className="layer-cluster" style={{ gap: 4 }}>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Writ %</span>
-                              {cell(layer, 'writtenLine', { step: '0.5', ariaLabel: `Written line for ${layer.label}` })}
-                            </div>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Est %</span>
-                              {cell(layer, 'estimatedSignedLine', {
-                                step: '0.5',
-                                ariaLabel: `Estimated signed line for ${layer.label}`,
-                                placeholder: '—',
+                        <td key={colId} className="lines-cell">
+                          <LineMetrics
+                            labelled
+                            items={[
+                              { key: 'writ', label: 'Writ %', control: cell(layer, 'writtenLine', { step: '0.5', ariaLabel: `Written line for ${layer.label}` }) },
+                              {
+                                key: 'est',
+                                label: 'Est %',
                                 title: 'Estimated signed line (%) before final signing',
-                              })}
-                            </div>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Sign %</span>
-                              {cell(layer, 'signedLine', { step: '0.5', ariaLabel: `Signed line for ${layer.label}` })}
-                            </div>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-                              <span style={{ fontSize: 9, color: 'var(--text-faint)' }}>Brok %</span>
-                              {cell(layer, 'brokeragePct', { step: '0.5', ariaLabel: `Brokerage for ${layer.label}` })}
-                            </div>
-                          </div>
+                                control: cell(layer, 'estimatedSignedLine', {
+                                  step: '0.5',
+                                  ariaLabel: `Estimated signed line for ${layer.label}`,
+                                  placeholder: '—',
+                                  title: 'Estimated signed line (%) before final signing',
+                                }),
+                              },
+                              { key: 'sign', label: 'Sign %', control: cell(layer, 'signedLine', { step: '0.5', ariaLabel: `Signed line for ${layer.label}` }) },
+                              { key: 'brok', label: 'Brok %', control: cell(layer, 'brokeragePct', { step: '0.5', ariaLabel: `Brokerage for ${layer.label}` }) },
+                            ]}
+                          />
                         </td>
                       );
                     case 'rarc':
@@ -984,12 +1123,22 @@ export function ContractLayersEditor({
                           </span>
                         </td>
                       );
-                    case 'ours':
+                    case 'ourLimit':
                       return (
-                        <td key={colId} className="ours">
-                          <span title="Our limit">{l.ourLimit == null ? '—' : fmtMoneyM(l.ourLimit, 1)}</span>
-                          <span title="Our premium">{l.ourPremium == null ? '—' : fmtMoneyM(l.ourPremium, 1)}</span>
-                          <span title="Our premium net of brokerage">{l.ourNet == null ? '—' : fmtMoneyM(l.ourNet, 1)}</span>
+                        <td key={colId} className="num share-cell" title="Our limit">
+                          {l.ourLimit == null ? '—' : fmtMoneyM(l.ourLimit, 1)}
+                        </td>
+                      );
+                    case 'ourGross':
+                      return (
+                        <td key={colId} className="num share-cell" title="Our gross premium">
+                          {l.ourPremium == null ? '—' : fmtMoneyM(l.ourPremium, 1)}
+                        </td>
+                      );
+                    case 'ourNet':
+                      return (
+                        <td key={colId} className="num share-cell" title="Our net premium">
+                          {l.ourNet == null ? '—' : fmtMoneyM(l.ourNet, 1)}
                         </td>
                       );
                   }
@@ -1010,7 +1159,7 @@ export function ContractLayersEditor({
                           {open ? '▾' : '▸'}
                         </button>
                       </td>
-                      {colPrefs.order.map(renderDataCell)}
+                      {shownCols.map(renderDataCell)}
                       <td>
                         <button
                           className="icon-btn"
@@ -1099,8 +1248,19 @@ export function ContractLayersEditor({
                     : null;
                 const brokerage = parseNum(newLayer.brokeragePct);
                 const net = sg != null && brokerage != null ? ((prem * sg) / 100) * (1 - brokerage / 100) : null;
+                const newOurLimit = lim != null && sg != null ? (lim * sg) / 100 : null;
+                const newOurGross = sg != null ? (prem * sg) / 100 : null;
+                const newTermsLine = distinctTermsLine(newLayer.name.trim(), terms);
 
-                const renderNewCell = (colId: LayerColumnId) => {
+                const renderNewCell = (col: ShownLayerColumn) => {
+                  if (col.kind === 'shareStack') {
+                    return (
+                      <td key="shareStack" className="share-cell">
+                        <ShareStack limit={newOurLimit} gross={newOurGross} net={net} />
+                      </td>
+                    );
+                  }
+                  const colId = col.id;
                   switch (colId) {
                     case 'layerCode':
                       return <td key={colId}>{nlField('layerCode', { placeholder: 'L1' })}</td>;
@@ -1108,9 +1268,9 @@ export function ContractLayersEditor({
                       return (
                         <td key={colId} className="layer-name-cell">
                           {nlField('name', { placeholder: 'Name' })}
-                          {terms && (
-                            <div className="layer-terms-line" title={composeLabel(newLayer.name.trim() || 'New layer', terms)}>
-                              {composeLabel(newLayer.name.trim() || 'New layer', terms)}
+                          {newTermsLine && (
+                            <div className="layer-terms-line" title={newTermsLine}>
+                              {newTermsLine}
                             </div>
                           )}
                         </td>
@@ -1151,12 +1311,16 @@ export function ContractLayersEditor({
                       );
                     case 'lines':
                       return (
-                        <td key={colId}>
-                          <div className="layer-cluster">
-                            {nlField('writtenLine', { step: '0.5' })}
-                            {nlField('signedLine', { step: '0.5' })}
-                            {nlField('brokeragePct', { step: '0.5' })}
-                          </div>
+                        <td key={colId} className="lines-cell">
+                          <LineMetrics
+                            labelled
+                            items={[
+                              { key: 'writ', label: 'Writ %', control: nlField('writtenLine', { step: '0.5' }) },
+                              { key: 'est', label: 'Est %', control: nlField('estimatedSignedLine', { step: '0.5', placeholder: '—' }) },
+                              { key: 'sign', label: 'Sign %', control: nlField('signedLine', { step: '0.5' }) },
+                              { key: 'brok', label: 'Brok %', control: nlField('brokeragePct', { step: '0.5' }) },
+                            ]}
+                          />
                         </td>
                       );
                     case 'rarc':
@@ -1164,14 +1328,12 @@ export function ContractLayersEditor({
                     case 'lr':
                     case 'el':
                       return <td key={colId} className="num" style={{ color: 'var(--text-faint)' }}>—</td>;
-                    case 'ours':
-                      return (
-                        <td key={colId} className="ours">
-                          <span title="Our limit">{lim != null && sg != null ? fmtMoneyM((lim * sg) / 100, 1) : '—'}</span>
-                          <span title="Our premium">{sg != null ? fmtMoneyM((prem * sg) / 100, 1) : '—'}</span>
-                          <span title="Our premium net of brokerage">{net == null ? '—' : fmtMoneyM(net, 1)}</span>
-                        </td>
-                      );
+                    case 'ourLimit':
+                      return <td key={colId} className="num share-cell" title="Our limit">{newOurLimit == null ? '—' : fmtMoneyM(newOurLimit, 1)}</td>;
+                    case 'ourGross':
+                      return <td key={colId} className="num share-cell" title="Our gross premium">{newOurGross == null ? '—' : fmtMoneyM(newOurGross, 1)}</td>;
+                    case 'ourNet':
+                      return <td key={colId} className="num share-cell" title="Our net premium">{net == null ? '—' : fmtMoneyM(net, 1)}</td>;
                   }
                 };
 
@@ -1179,7 +1341,7 @@ export function ContractLayersEditor({
                   <Fragment key="new-layer">
                     <tr className="new-layer-row">
                       <td />
-                      {colPrefs.order.map(renderNewCell)}
+                      {shownCols.map(renderNewCell)}
                       <td>
                         <button
                           className="btn"
@@ -1214,7 +1376,15 @@ export function ContractLayersEditor({
               })()}
               <tr className="total-row">
                 <td />
-                {colPrefs.order.map((colId) => {
+                {shownCols.map((col) => {
+                  if (col.kind === 'shareStack') {
+                    return (
+                      <td key="shareStack" className="share-cell">
+                        <ShareStack limit={totals.ourLimit} gross={totals.ourPremium} net={totals.ourNet} />
+                      </td>
+                    );
+                  }
+                  const colId = col.id;
                   switch (colId) {
                     case 'layerCode':
                       return <td key={colId} />;
@@ -1235,12 +1405,16 @@ export function ContractLayersEditor({
                       );
                     case 'lines':
                       return (
-                        <td key={colId} title="Written and signed lines weighted by limit. Brokerage weighted by premium.">
-                          <div className="layer-cluster">
-                            <span>{totals.limit ? fmtNum((totals.written / totals.limit) * 100, 0) : '—'}</span>
-                            <span>{totals.limit ? fmtNum((totals.ourLimit / totals.limit) * 100, 0) : '—'}</span>
-                            <span>{totals.premium ? fmtNum((totals.brokerage / totals.premium) * 100, 0) : '—'}</span>
-                          </div>
+                        <td key={colId} className="lines-cell" title="Written and estimated lines weighted by limit where set. Signed line weighted by limit. Brokerage weighted by premium.">
+                          <LineMetrics
+                            labelled={false}
+                            items={[
+                              { key: 'writ', label: 'Writ %', control: <span data-testid="total-writ-line">{totals.limit ? fmtNum((totals.written / totals.limit) * 100, 0) : '—'}</span> },
+                              { key: 'est', label: 'Est %', control: <span data-testid="total-est-line">{totalEstimated}</span> },
+                              { key: 'sign', label: 'Sign %', control: <span data-testid="total-sign-line">{totals.limit ? fmtNum((totals.ourLimit / totals.limit) * 100, 0) : '—'}</span> },
+                              { key: 'brok', label: 'Brok %', control: <span data-testid="total-brok-line">{totals.premium ? fmtNum((totals.brokerage / totals.premium) * 100, 0) : '—'}</span> },
+                            ]}
+                          />
                         </td>
                       );
                     case 'rarc':
@@ -1279,14 +1453,12 @@ export function ContractLayersEditor({
                           </span>
                         </td>
                       );
-                    case 'ours':
-                      return (
-                        <td key={colId} className="ours">
-                          <span title="Our limit">{fmtMoneyM(totals.ourLimit, 1)}</span>
-                          <span title="Our premium">{fmtMoneyM(totals.ourPremium, 1)}</span>
-                          <span title="Our premium net of brokerage">{fmtMoneyM(totals.ourNet, 1)}</span>
-                        </td>
-                      );
+                    case 'ourLimit':
+                      return <td key={colId} className="num share-cell" title="Our limit">{fmtMoneyM(totals.ourLimit, 1)}</td>;
+                    case 'ourGross':
+                      return <td key={colId} className="num share-cell" title="Our gross premium">{fmtMoneyM(totals.ourPremium, 1)}</td>;
+                    case 'ourNet':
+                      return <td key={colId} className="num share-cell" title="Our net premium">{fmtMoneyM(totals.ourNet, 1)}</td>;
                   }
                 })}
                 <td />
@@ -1296,7 +1468,7 @@ export function ContractLayersEditor({
         </div>
       )}
       <p className="layer-roll-note">
-        Totals add up the layers. Written and signed lines give more weight to bigger limits. Brokerage gives more weight to bigger premiums. Rate change gives more weight to the limit we sign (limit × signed line). Expected loss, loss ratio, and adequacy come from the linked pricing. Saving stores a new version of this programme.
+        Totals add up the layers. Written and signed lines give more weight to bigger limits. Estimated line does too when it is filled in, and stays blank in the total when every layer leaves it empty. Brokerage gives more weight to bigger premiums. Rate change gives more weight to the limit we sign (limit × signed line). Expected loss, loss ratio, and adequacy come from the linked pricing. Saving stores a new version of this programme.
       </p>
     </div>
   );

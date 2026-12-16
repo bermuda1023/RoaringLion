@@ -756,7 +756,9 @@ select { min-width: 0; text-overflow: ellipsis; }
   overflow: auto;
   max-width: 100%;
   min-width: 0;
-  max-height: min(18rem, 42vh);
+  max-height: min(26rem, 56vh);
+  padding-bottom: 6px;
+  scroll-padding-bottom: 8px;
 }
 .dossier-expand-cell .layer-terms { width: 100%; min-width: 0; max-width: 100%; }
 /* Default columns share the dossier width. A resized table keeps pixel tracks.
@@ -766,18 +768,40 @@ select { min-width: 0; text-overflow: ellipsis; }
   width: 100%;
   min-width: 56rem;
 }
-.layer-terms:not(.has-custom-widths) .col-toggle { width: 3.2%; }
-.layer-terms:not(.has-custom-widths) .col-layerCode { width: 5.97%; }
-.layer-terms:not(.has-custom-widths) .col-label { width: 9.57%; }
-.layer-terms:not(.has-custom-widths) .col-type { width: 4.85%; }
-.layer-terms:not(.has-custom-widths) .col-xs { width: 14.55%; }
-.layer-terms:not(.has-custom-widths) .col-price { width: 13.06%; }
-.layer-terms:not(.has-custom-widths) .col-lines { width: 18.28%; }
-.layer-terms:not(.has-custom-widths) .col-rarc { width: 6.34%; }
-.layer-terms:not(.has-custom-widths) .col-lr { width: 5.97%; }
-.layer-terms:not(.has-custom-widths) .col-el { width: 6.72%; }
-.layer-terms:not(.has-custom-widths) .col-ours { width: 8.5%; }
-.layer-terms:not(.has-custom-widths) .col-act { width: 2.99%; }
+/* The stacked share layout is the narrow-desk fallback, so it stays inside the
+   dossier instead of scrolling Our share off the right edge. */
+.layer-terms.share-stack-mode:not(.has-custom-widths) > table {
+  min-width: 0;
+}
+/* Wide desk: Our Limit, Our Gross, and Our Net are their own columns.
+   Shares below are of that full table, sized so each heading stays one line. */
+.layer-terms.share-columns:not(.has-custom-widths) .col-toggle { width: 2.6%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-layerCode { width: 4.4%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-label { width: 7.0%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-type { width: 3.6%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-xs { width: 11.6%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-price { width: 9.6%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-lines { width: 16.6%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-rarc { width: 8.0%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-lr { width: 6.4%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-el { width: 9.0%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-ourLimit { width: 6.2%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-ourGross { width: 6.8%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-ourNet { width: 5.6%; }
+.layer-terms.share-columns:not(.has-custom-widths) .col-act { width: 2.6%; }
+/* Narrower desk: one Our share column. Long headings wrap; the share stack stays readable. */
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-toggle { width: 3.0%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-layerCode { width: 5.0%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-label { width: 8.4%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-type { width: 4.0%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-xs { width: 12.2%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-price { width: 10.6%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-lines { width: 15.8%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-rarc { width: 8.6%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-lr { width: 7.2%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-el { width: 9.2%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-ours { width: 13.0%; }
+.layer-terms.share-stack-mode:not(.has-custom-widths) .col-act { width: 3.0%; }
 .layer-terms.has-custom-widths > table { table-layout: fixed; width: 100%; min-width: 0; }
 .layer-terms th, .layer-terms td {
   white-space: nowrap;
@@ -803,17 +827,27 @@ select { min-width: 0; text-overflow: ellipsis; }
 .layer-terms th {
   overflow: visible;
   font-size: 11px;
-  line-height: 1.15;
+  line-height: 1.2;
   letter-spacing: 0;
   vertical-align: bottom;
+  white-space: normal;
 }
 .layer-terms thead th .th-sort {
   white-space: normal;
   align-items: flex-end;
-  line-height: 1.15;
+  line-height: 1.2;
+  min-width: 0;
+  max-width: 100%;
 }
 .layer-terms tr.layer-detail td,
 .layer-terms tr.total-row td { overflow: visible; white-space: normal; }
+.layer-terms tr.total-row td {
+  vertical-align: bottom;
+  padding-top: 4px;
+  padding-bottom: 6px;
+}
+.layer-terms td.lines-cell,
+.layer-terms td.share-cell { overflow: visible; }
 .layer-terms tr.layer-detail td {
   width: auto;
   min-width: 0;
@@ -824,15 +858,18 @@ select { min-width: 0; text-overflow: ellipsis; }
 .layer-terms.has-custom-widths .col-layerCode,
 .layer-terms.has-custom-widths .col-id { width: 64px; }
 .layer-terms.has-custom-widths .col-label,
-.layer-terms.has-custom-widths .col-name { width: 136px; }
+.layer-terms.has-custom-widths .col-name { width: 148px; }
 .layer-terms.has-custom-widths .col-type { width: 52px; }
-.layer-terms.has-custom-widths .col-xs { width: 156px; }
-.layer-terms.has-custom-widths .col-price { width: 140px; }
-.layer-terms.has-custom-widths .col-lines { width: 196px; }
-.layer-terms.has-custom-widths .col-rarc { width: 68px; }
-.layer-terms.has-custom-widths .col-lr { width: 64px; }
-.layer-terms.has-custom-widths .col-el { width: 72px; }
-.layer-terms.has-custom-widths .col-ours { width: 64px; }
+.layer-terms.has-custom-widths .col-xs { width: 168px; }
+.layer-terms.has-custom-widths .col-price { width: 128px; }
+.layer-terms.has-custom-widths .col-lines { width: 220px; }
+.layer-terms.has-custom-widths .col-rarc { width: 92px; }
+.layer-terms.has-custom-widths .col-lr { width: 84px; }
+.layer-terms.has-custom-widths .col-el { width: 104px; }
+.layer-terms.has-custom-widths .col-ourLimit { width: 88px; }
+.layer-terms.has-custom-widths .col-ourGross { width: 92px; }
+.layer-terms.has-custom-widths .col-ourNet { width: 84px; }
+.layer-terms.has-custom-widths .col-ours { width: 120px; }
 .layer-terms.has-custom-widths .col-act { width: 32px; }
 .layer-terms .layer-col-th {
   position: relative;
@@ -850,25 +887,17 @@ select { min-width: 0; text-overflow: ellipsis; }
   min-width: 0;
 }
 .layer-terms .layer-th-label {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  display: block;
+  min-width: 0;
   overflow: visible;
   text-overflow: unset;
   white-space: normal;
-  line-height: 1.15;
-}
-.layer-terms th.num .layer-th-label {
-  align-items: flex-end;
-  text-align: right;
-}
-.layer-terms .layer-th-label,
-.layer-terms .layer-th-line {
   overflow-wrap: normal;
   word-break: normal;
+  line-height: 1.2;
 }
-.layer-terms .layer-th-line {
-  display: block;
+.layer-terms th.num .layer-th-label {
+  text-align: right;
 }
 .layer-terms .col-move-controls {
   position: absolute;
@@ -1018,12 +1047,75 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 /* Keep the share cell in the table grid. display:flex on the td itself
    drops it out of the column and paints the amounts under the previous header. */
-.layer-terms td.ours {
-  font-size: 10px;
-  line-height: 1.2;
+.layer-terms td.share-cell {
   font-variant-numeric: tabular-nums;
 }
+.share-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 1px 0 2px;
+  line-height: 1.45;
+}
+.share-stack-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 1.45em;
+}
+.share-k {
+  flex: 0 0 auto;
+  font-size: 9px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.share-v {
+  flex: 0 0 auto;
+  font-weight: 600;
+  text-align: right;
+}
+.layer-terms td.ours {
+  overflow: visible;
+  line-height: 1.4;
+}
 .layer-terms td.ours > span { display: block; }
+.line-metrics {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.line-metric {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.line-metric-k {
+  font-size: 9px;
+  line-height: 1.15;
+  color: var(--text-faint);
+  text-align: right;
+  white-space: nowrap;
+}
+.line-metrics.is-total .line-metric-k { visibility: hidden; }
+.line-metric-v {
+  min-height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  font-variant-numeric: tabular-nums;
+}
+.layer-terms .line-metric-v > .cell-input {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100%;
+}
 .layer-detail td { background: var(--surface-sunken); }
 .layer-detail-grid {
   display: grid;

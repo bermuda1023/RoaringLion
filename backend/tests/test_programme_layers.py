@@ -88,13 +88,14 @@ def test_add_and_remove_layers():
 
     added = client.post(
         f"/api/contracts/{pid}/layers",
-        json={"name": "Top", "limit": 60, "attachment": 100, "depositPremium": 6.0, "signedLine": 0.5},
+        json={"name": "Top", "limit": 60, "attachment": 100, "depositPremium": 6.0, "signedLine": 0.5, "estimatedSignedLine": 0.4},
     )
     assert added.status_code == 200, added.text
     layers = added.json()
     assert [l["name"] for l in layers] == ["Grow Tower", "Top"]
     top = layers[1]
     assert top["writtenLine"] == 0.5 and top["signedLine"] == 0.5
+    assert top["estimatedSignedLine"] == 0.4
 
     contract = client.get(f"/api/contracts/{pid}/dossier").json()["contract"]
     assert contract["limit"] == 100

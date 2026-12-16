@@ -345,6 +345,8 @@ def _layer_node(spec: ContractLayerSpec, node_id: str, written: float, signed: f
     if spec.rol is not None:
         params["depositPremium"] = round(spec.rol * spec.limit, 6)
     params["writtenLine"] = written_line
+    if spec.estimated_signed_line is not None:
+        params["estimatedSignedLine"] = spec.estimated_signed_line
     if spec.brokerage_pct is not None:
         params["brokeragePct"] = spec.brokerage_pct
     if spec.rarc_pct is not None:
