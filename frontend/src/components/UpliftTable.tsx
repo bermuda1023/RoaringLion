@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   appliedUpliftFactor,
   paretoCurveSummary,
@@ -80,6 +82,17 @@ export function UpliftTable({
     return !Number.isFinite(applied) || applied < 0 || applied > 20;
   });
   const [open, setOpen] = useState(false);
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column));
+  const sortedRows = sortBy(rows, sort, (row, column) => {
+    if (column === 'region') return regionLabel(row.region);
+    if (column === 'peril') return perilLabel(row.peril);
+    if (column === 'growth') return row.growthFactor;
+    if (column === 'itv') return row.itvLoad;
+    if (column === 'lae') return row.leLoad;
+    if (column === 'applied') return appliedUpliftFactor(row.growthFactor, row.itvLoad, row.leLoad);
+    return null;
+  });
 
   return (
     <div className={`card uplift-panel${open ? ' is-open' : ''}`} data-testid="uplift-table">
@@ -106,16 +119,16 @@ export function UpliftTable({
           <table className="dense-table">
             <thead>
               <tr>
-                <th>Region</th>
-                <th>Peril</th>
-                <th className="num">Growth / scale</th>
-                <th className="num">ITV</th>
-                <th className="num">LAE</th>
-                <th className="num">Applied</th>
+                <SortableTh column="region" sort={sort} onSort={onSort}>Region</SortableTh>
+                <SortableTh column="peril" sort={sort} onSort={onSort}>Peril</SortableTh>
+                <SortableTh column="growth" sort={sort} onSort={onSort} className="num">Growth / scale</SortableTh>
+                <SortableTh column="itv" sort={sort} onSort={onSort} className="num">ITV</SortableTh>
+                <SortableTh column="lae" sort={sort} onSort={onSort} className="num">LAE</SortableTh>
+                <SortableTh column="applied" sort={sort} onSort={onSort} className="num">Applied</SortableTh>
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => {
+              {sortedRows.map((row) => {
                 const applied = appliedUpliftFactor(row.growthFactor, row.itvLoad, row.leLoad);
                 const pareto = row.calibrationSource === 'PARETO';
                 const curveNote = paretoCurveSummary(row);

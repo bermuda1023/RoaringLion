@@ -1,6 +1,8 @@
 import { Fragment, useState } from 'react';
 import type { NodeViewMetrics, RegionPerilContribution } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import { SortableTh } from './SortableTh';
 
 export interface ReviewStatRow {
   u: NodeViewMetrics;
@@ -15,6 +17,63 @@ export interface ContributionLine {
   elU: number | null;
   elA: number | null;
   shareA: number | null;
+}
+
+function RegionPerilTable({
+  lines,
+  fmtLoss,
+}: {
+  lines: ContributionLine[];
+  fmtLoss: (value: number | null, digits: number) => string;
+}) {
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const sorted = sortBy(lines, sort, (line, column) => {
+    if (column === 'peril') return line.regionPeril;
+    if (column === 'elU') return line.elU;
+    if (column === 'elA') return line.elA;
+    if (column === 'delta') {
+      return line.elU != null && line.elU > 0 && line.elA != null ? ((line.elA - line.elU) / line.elU) * 100 : null;
+    }
+    if (column === 'share') return line.shareA;
+    return null;
+  });
+  return (
+    <table className="review-contrib">
+      <thead>
+        <tr>
+          <SortableTh column="peril" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))}>
+            Region / peril
+          </SortableTh>
+          <SortableTh column="elU" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))} className="num">
+            EL U
+          </SortableTh>
+          <SortableTh column="elA" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))} className="num">
+            EL A
+          </SortableTh>
+          <SortableTh column="delta" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))} className="num">
+            Δ
+          </SortableTh>
+          <SortableTh column="share" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))} className="num">
+            Share of EL A
+          </SortableTh>
+        </tr>
+      </thead>
+      <tbody>
+        {sorted.map((line) => {
+          const delta = line.elU != null && line.elU > 0 && line.elA != null ? ((line.elA - line.elU) / line.elU) * 100 : null;
+          return (
+            <tr key={line.regionPeril} data-testid="region-peril-contrib">
+              <td>{line.regionPeril}</td>
+              <td className="num">{fmtLoss(line.elU, 3)}</td>
+              <td className="num">{fmtLoss(line.elA, 3)}</td>
+              <td className="num">{fmtPct(delta, 1, { signed: true })}</td>
+              <td className="num">{fmtRatioPct(line.shareA, 1)}</td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
 }
 
 /** Lines to expand. One contributor, or none, stays a plain row. */
@@ -119,33 +178,7 @@ export function ReviewStatRows({
             {open ? (
               <tr className="review-contrib-row" data-testid={`region-peril-breakdown-${u.nodeId}`}>
                 <td colSpan={9}>
-                  <table className="review-contrib">
-                    <thead>
-                      <tr>
-                        <th>Region / peril</th>
-                        <th className="num">EL U</th>
-                        <th className="num">EL A</th>
-                        <th className="num">Δ</th>
-                        <th className="num">Share of EL A</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {lines.map((line) => {
-                        const delta = line.elU != null && line.elU > 0 && line.elA != null
-                          ? ((line.elA - line.elU) / line.elU) * 100
-                          : null;
-                        return (
-                          <tr key={line.regionPeril} data-testid="region-peril-contrib">
-                            <td>{line.regionPeril}</td>
-                            <td className="num">{fmtLoss(line.elU, 3)}</td>
-                            <td className="num">{fmtLoss(line.elA, 3)}</td>
-                            <td className="num">{fmtPct(delta, 1, { signed: true })}</td>
-                            <td className="num">{fmtRatioPct(line.shareA, 1)}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                  <RegionPerilTable lines={lines} fmtLoss={fmtLoss} />
                 </td>
               </tr>
             ) : null}

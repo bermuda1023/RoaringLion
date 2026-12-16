@@ -122,8 +122,10 @@ export function SubmissionReviewCard({
   const [error, setError] = useState<string | null>(null);
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const [lossSort, setLossSort] = useState<TableSort | null>(null);
+  const [exposureSort, setExposureSort] = useState<TableSort | null>(null);
   const onLayerSort = (column: string) => setLayerSort((current) => toggleSort(current, column));
   const onLossSort = (column: string) => setLossSort((current) => toggleSort(current, column));
+  const onExposureSort = (column: string) => setExposureSort((current) => toggleSort(current, column));
   const sortedLayers = sortBy(
     extracted.layers.map((lyr, idx) => ({ lyr, idx })),
     layerSort,
@@ -613,15 +615,22 @@ export function SubmissionReviewCard({
             <table>
               <thead>
                 <tr>
-                  <th>Year</th>
-                  <th className="num">Policies</th>
-                  <th className="num">Premium ($M)</th>
-                  <th className="num">TIV ($M)</th>
-                  <th className="num">Score</th>
+                  <SortableTh column="year" sort={exposureSort} onSort={onExposureSort}>Year</SortableTh>
+                  <SortableTh column="policies" sort={exposureSort} onSort={onExposureSort} className="num">Policies</SortableTh>
+                  <SortableTh column="premium" sort={exposureSort} onSort={onExposureSort} className="num">Premium ($M)</SortableTh>
+                  <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">TIV ($M)</SortableTh>
+                  <SortableTh column="score" sort={exposureSort} onSort={onExposureSort} className="num">Score</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {extracted.exposureHistory?.map((row) => (
+                {sortBy(extracted.exposureHistory ?? [], exposureSort, (row, column) => {
+                  if (column === 'year') return row.year;
+                  if (column === 'policies') return row.policyCount;
+                  if (column === 'premium') return row.premiumM;
+                  if (column === 'tiv') return row.tivM;
+                  if (column === 'score') return row.confidence;
+                  return null;
+                }).map((row) => (
                   <tr key={`${row.year}-${row.sourceFilename}`}>
                     <td>{row.year}</td>
                     <td className="num">{row.policyCount ?? '—'}</td>

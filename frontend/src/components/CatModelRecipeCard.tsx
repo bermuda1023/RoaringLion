@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 import { fetchJson, postJson, putJson } from '../api/client';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import { SortableTh } from './SortableTh';
 
 interface EdmPortfolioItem {
   portfolioNum: number;
@@ -142,6 +144,8 @@ export function CatModelRecipeWorkbench({
   });
 
   const [draftRuns, setDraftRuns] = useState<PerilPortfolioRunSpec[]>([]);
+  const [recipeSort, setRecipeSort] = useState<TableSort | null>(null);
+  const [revalSort, setRevalSort] = useState<TableSort | null>(null);
   const [recipeNotice, setRecipeNotice] = useState<string | null>(null);
 
   // Book-wide revaluation controls
@@ -393,18 +397,27 @@ export function CatModelRecipeWorkbench({
               <table className="dense-table">
                 <thead>
                   <tr>
-                    <th>Peril(s)</th>
-                    <th>Vendor &amp; Version</th>
-                    <th>EDM / CEDE File</th>
-                    <th>Selected Portfolios</th>
-                    <th>Event Rate Set</th>
-                    <th>Settings (DS / Surge / SecUnc)</th>
-                    <th className="num">Modeled TIV</th>
-                    <th />
+                    <SortableTh column="peril" sort={recipeSort} onSort={(column) => setRecipeSort((current) => toggleSort(current, column))}>Peril(s)</SortableTh>
+                    <SortableTh column="vendor" sort={recipeSort} onSort={(column) => setRecipeSort((current) => toggleSort(current, column))}>Vendor &amp; Version</SortableTh>
+                    <SortableTh column="edm" sort={recipeSort} onSort={(column) => setRecipeSort((current) => toggleSort(current, column))}>EDM / CEDE File</SortableTh>
+                    <SortableTh column="ports" sort={recipeSort} onSort={(column) => setRecipeSort((current) => toggleSort(current, column))}>Selected Portfolios</SortableTh>
+                    <SortableTh column="rate" sort={recipeSort} onSort={(column) => setRecipeSort((current) => toggleSort(current, column))}>Event Rate Set</SortableTh>
+                    <SortableTh column="settings" sort={recipeSort} onSort={(column) => setRecipeSort((current) => toggleSort(current, column))}>Settings (DS / Surge / SecUnc)</SortableTh>
+                    <SortableTh column="tiv" sort={recipeSort} onSort={(column) => setRecipeSort((current) => toggleSort(current, column))} className="num">Modeled TIV</SortableTh>
+                    <SortableTh column="remove" sort={recipeSort} onSort={() => undefined} sortable={false} resizable={false}>{''}</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {draftRuns.map((run, idx) => {
+                  {sortBy(draftRuns.map((run, idx) => ({ run, idx })), recipeSort, ({ run }, column) => {
+                    if (column === 'peril') return run.perils[0] ?? '';
+                    if (column === 'vendor') return `${run.vendor} ${run.modelVersion}`;
+                    if (column === 'edm') return run.edmDatabaseName;
+                    if (column === 'ports') return run.portfolioNums.join(',');
+                    if (column === 'rate') return run.eventRateSet;
+                    if (column === 'settings') return `${Number(run.demandSurge)}${Number(run.stormSurge)}${Number(run.secondaryUncertainty)}`;
+                    if (column === 'tiv') return run.activeTivM;
+                    return null;
+                  }).map(({ run, idx }) => {
                     const rowEdm = edms.find((e) => e.dbName === run.edmDatabaseName) ?? activeEdm;
                     const ports = rowEdm?.portfolios ?? [];
                     const calcTiv = ports
@@ -728,17 +741,26 @@ export function CatModelRecipeWorkbench({
                 <table className="dense-table">
                   <thead>
                     <tr>
-                      <th>Deal</th>
-                      <th>EDM / Portfolios Replayed</th>
-                      <th>Model Shift</th>
-                      <th className="num">Before EL</th>
-                      <th className="num">After EL</th>
-                      <th className="num">Δ EL</th>
-                      <th className="num">Loss Ratio Shift</th>
+                      <SortableTh column="deal" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>Deal</SortableTh>
+                      <SortableTh column="edm" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>EDM / Portfolios Replayed</SortableTh>
+                      <SortableTh column="shift" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>Model Shift</SortableTh>
+                      <SortableTh column="before" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Before EL</SortableTh>
+                      <SortableTh column="after" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">After EL</SortableTh>
+                      <SortableTh column="delta" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Δ EL</SortableTh>
+                      <SortableTh column="lr" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Loss Ratio Shift</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
-                    {revalResult.deals.slice(0, 15).map((d) => (
+                    {sortBy(revalResult.deals, revalSort, (d, column) => {
+                      if (column === 'deal') return `${d.cedentName} ${d.programmeName}`;
+                      if (column === 'edm') return `${d.edmDatabaseName} ${d.portfoliosUsed}`;
+                      if (column === 'shift') return `${d.vendor} ${d.fromVersion} ${d.toVersion}`;
+                      if (column === 'before') return d.beforeElM;
+                      if (column === 'after') return d.afterElM;
+                      if (column === 'delta') return d.deltaElM;
+                      if (column === 'lr') return d.afterLrPct != null && d.beforeLrPct != null ? d.afterLrPct - d.beforeLrPct : null;
+                      return null;
+                    }).slice(0, 15).map((d) => (
                       <tr key={d.programmeId}>
                         <td>
                           <strong>{d.cedentName}</strong> — {d.programmeName}

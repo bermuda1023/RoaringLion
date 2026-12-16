@@ -538,6 +538,7 @@ export function PortfolioOptimizer({
   const [summarySort, setSummarySort] = useState<TableSort | null>(null);
   const [constraintSort, setConstraintSort] = useState<TableSort | null>(null);
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
+  const [storedSort, setStoredSort] = useState<TableSort | null>(null);
   const [forkedBranchMsg, setForkedBranchMsg] = useState<string | null>(null);
   const [lastSolvedConstraintSig, setLastSolvedConstraintSig] = useState<string | null>(null);
 
@@ -3341,14 +3342,20 @@ export function PortfolioOptimizer({
                   <table className="compact-table">
                     <thead>
                       <tr>
-                        <th>Portfolio</th>
-                        <th>Saved</th>
-                        <th className="num">Exp return</th>
-                        <th className="num">TVaR 250</th>
+                        <SortableTh column="label" sort={storedSort} onSort={(column) => setStoredSort((current) => toggleSort(current, column))}>Portfolio</SortableTh>
+                        <SortableTh column="saved" sort={storedSort} onSort={(column) => setStoredSort((current) => toggleSort(current, column))}>Saved</SortableTh>
+                        <SortableTh column="profit" sort={storedSort} onSort={(column) => setStoredSort((current) => toggleSort(current, column))} className="num">Exp return</SortableTh>
+                        <SortableTh column="tvar" sort={storedSort} onSort={(column) => setStoredSort((current) => toggleSort(current, column))} className="num">TVaR 250</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
-                      {storedList.map((row) => (
+                      {sortBy(storedList, storedSort, (row, column) => {
+                        if (column === 'label') return row.label;
+                        if (column === 'saved') return row.savedAt;
+                        if (column === 'profit') return row.expectedProfitM;
+                        if (column === 'tvar') return row.tvar250M;
+                        return null;
+                      }).map((row) => (
                         <tr key={row.resultId} data-testid={`stored-portfolio-${row.resultId}`}>
                           <td>
                             <button

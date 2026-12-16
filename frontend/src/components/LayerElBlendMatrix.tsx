@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type SortValue, type TableSort } from '../utils/tableSort';
 
 export const WEIGHT_SAVE_MS = 450;
 import type { FittedPerilModel } from '../utils/paretoMath';
@@ -23,6 +25,25 @@ import {
 } from '../utils/experienceBlend';
 
 type Layout = 'matrix' | 'layers';
+
+function mixValue(
+  layer: BlendLayerInput,
+  peril: string,
+  column: string,
+  weights: Record<string, ElWeights>,
+  models: FittedPerilModel[],
+  catRows: CatElRow[],
+): SortValue {
+  if (column === 'layer') return `${layer.code ?? ''} ${layer.label}`.trim();
+  if (column === 'peril') return peril;
+  const current = weights[weightKey(layer.layerId, peril)] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
+  if (column === 'total') return weightTotal(current);
+  if (column === 'unadj' || column === 'adj' || column === 'burn' || column === 'pareto') return current[column];
+  const blended = blendedEl100(current, perilElsFor(layer, peril, models, catRows));
+  if (column === 'el') return blended;
+  if (column === 'lr') return blended != null && layer.premium > 1e-6 ? (blended / layer.premium) * 100 : null;
+  return null;
+}
 
 function MixCells({
   layer,
@@ -135,6 +156,8 @@ export function LayerElBlendMatrix({
 }) {
   const shownPerils = useMemo(() => individualPerils(perils), [perils]);
   const [layout, setLayout] = useState<Layout>('matrix');
+  const [mixSort, setMixSort] = useState<TableSort | null>(null);
+  const onMixSort = (column: string) => setMixSort((current) => toggleSort(current, column));
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const savedKey = savedFits
     .map(
@@ -272,14 +295,38 @@ export function LayerElBlendMatrix({
     persistDebounced({ ...currentWeights, [key]: { ...current, [source]: value } });
   };
 
+  const sortedLayers = useMemo(() => {
+    if (!mixSort || mixSort.column === 'peril') return layers;
+    return sortBy(layers, mixSort, (layer, column) => {
+      if (column === 'layer') return mixValue(layer, shownPerils[0] ?? '', column, weights, models, catRows);
+      let sum = 0;
+      let any = false;
+      for (const peril of shownPerils) {
+        const value = mixValue(layer, peril, column, weights, models, catRows);
+        if (typeof value === 'number') {
+          sum += value;
+          any = true;
+        }
+      }
+      return any ? sum : null;
+    });
+  }, [layers, mixSort, shownPerils, weights, models, catRows]);
+
+  const perilsFor = (layer: BlendLayerInput) => {
+    if (!mixSort || mixSort.column === 'layer') return shownPerils;
+    return sortBy(shownPerils, mixSort, (peril, column) => mixValue(layer, peril, column, weights, models, catRows));
+  };
+
   if (layers.length === 0 || shownPerils.length === 0) return null;
 
   const head = (includeLayer: boolean) => (
     <tr>
-      {includeLayer && <th>Layer</th>}
-      <th>Peril</th>
+      {includeLayer && (
+        <SortableTh column="layer" sort={mixSort} onSort={onMixSort}>Layer</SortableTh>
+      )}
+      <SortableTh column="peril" sort={mixSort} onSort={onMixSort}>Peril</SortableTh>
       {EL_SOURCES.map((source) => (
-        <th key={source.id} className="el-mix-source-col">
+        <SortableTh key={source.id} column={source.id} sort={mixSort} onSort={onMixSort} className="el-mix-source-col" splitSort>
           <div className="el-mix-colhead">
             <span className="el-mix-coltitle">{source.label}</span>
             <span className="el-mix-pills" role="group" aria-label={`${source.label} for every row`}>
@@ -299,11 +346,11 @@ export function LayerElBlendMatrix({
               </button>
             </span>
           </div>
-        </th>
+        </SortableTh>
       ))}
-      <th className="el-mix-total-col">Total</th>
-      <th className="num">Mix EL</th>
-      <th className="num">LR</th>
+      <SortableTh column="total" sort={mixSort} onSort={onMixSort} className="el-mix-total-col">Total</SortableTh>
+      <SortableTh column="el" sort={mixSort} onSort={onMixSort} className="num">Mix EL</SortableTh>
+      <SortableTh column="lr" sort={mixSort} onSort={onMixSort} className="num">LR</SortableTh>
     </tr>
   );
 
@@ -365,13 +412,13 @@ export function LayerElBlendMatrix({
           <table className="dense-table el-mix-table">
             <thead>{head(true)}</thead>
             <tbody>
-              {layers.map((layer) => shownPerils.map((peril, index) => row(layer, peril, index === 0)))}
+              {sortedLayers.map((layer) => perilsFor(layer).map((peril, index) => row(layer, peril, index === 0)))}
             </tbody>
           </table>
         </div>
       ) : (
         <div className="el-mix-layers">
-          {layers.map((layer) => {
+          {sortedLayers.map((layer) => {
             const expanded = open[layer.layerId] ?? true;
             return (
               <section key={layer.layerId}>
@@ -393,7 +440,7 @@ export function LayerElBlendMatrix({
                   <div className="table-wrap">
                     <table className="dense-table el-mix-table">
                       <thead>{head(false)}</thead>
-                      <tbody>{shownPerils.map((peril) => row(layer, peril, false))}</tbody>
+                      <tbody>{perilsFor(layer).map((peril) => row(layer, peril, false))}</tbody>
                     </table>
                   </div>
                 )}

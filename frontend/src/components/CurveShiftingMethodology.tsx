@@ -1,3 +1,30 @@
+import { useState } from 'react';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+
+const METHOD_GUIDE = [
+  {
+    problem: 'Occurrence XL (model too light on severity)',
+    technique: 'Structuring Studio → Skew Adjusted View',
+    why: 'Fast piecewise severity curve; flows straight into Deal Analytics & Optimizer.',
+  },
+  {
+    problem: 'Industry Curve / ILW (match broker OEP points)',
+    technique: 'YELT Reshaper → OEP Targets',
+    why: 'Two-way top-down event cloning/thinning hits exact OEP return periods.',
+  },
+  {
+    problem: 'Aggregate XL (model lacks frequency, events capped)',
+    technique: 'YELT Reshaper → Frequency × (NegBin) + AEP Targets',
+    why: 'Stacks multiple events in bursty seasons so aggregate retention erodes realistically.',
+  },
+  {
+    problem: 'Multi-Deal Portfolio Rollup (keep deal correlation)',
+    technique: 'YELT Reshaper → Year-Block Resampling on shared SimSet',
+    why: 'Moves whole active seasons together, keeping event-year correlation intact across programmes.',
+  },
+];
+
 /**
  * Methodology note for Curve Shifting & YELT Reshaping.
  * Explains Severity Uplift, Poisson Frequency Cloning, Clustered Negative Binomial,
@@ -311,6 +338,13 @@ function OepVsAepShiftChart() {
 }
 
 export function CurveShiftingMethodology({ onClose }: { onClose?: () => void }) {
+  const [guideSort, setGuideSort] = useState<TableSort | null>(null);
+  const guideRows = sortBy(METHOD_GUIDE, guideSort, (row, column) => {
+    if (column === 'problem') return row.problem;
+    if (column === 'technique') return row.technique;
+    if (column === 'why') return row.why;
+    return null;
+  });
   return (
     <div className="method-note" data-testid="curve-shifting-methodology" style={{ maxWidth: 860, margin: '0 auto' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 12 }}>
@@ -452,32 +486,19 @@ export function CurveShiftingMethodology({ onClose }: { onClose?: () => void }) 
           <table className="dense-table">
             <thead>
               <tr>
-                <th>Deal / Problem</th>
-                <th>Recommended Technique</th>
-                <th>Why</th>
+                <SortableTh column="problem" sort={guideSort} onSort={(column) => setGuideSort((current) => toggleSort(current, column))}>Deal / Problem</SortableTh>
+                <SortableTh column="technique" sort={guideSort} onSort={(column) => setGuideSort((current) => toggleSort(current, column))}>Recommended Technique</SortableTh>
+                <SortableTh column="why" sort={guideSort} onSort={(column) => setGuideSort((current) => toggleSort(current, column))}>Why</SortableTh>
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <td><strong>Occurrence XL</strong> (model too light on severity)</td>
-                <td>Structuring Studio → <strong>Skew Adjusted View</strong></td>
-                <td>Fast piecewise severity curve; flows straight into Deal Analytics &amp; Optimizer.</td>
-              </tr>
-              <tr>
-                <td><strong>Industry Curve / ILW</strong> (match broker OEP points)</td>
-                <td>YELT Reshaper → <strong>OEP Targets</strong></td>
-                <td>Two-way top-down event cloning/thinning hits exact OEP return periods.</td>
-              </tr>
-              <tr>
-                <td><strong>Aggregate XL</strong> (model lacks frequency, events capped)</td>
-                <td>YELT Reshaper → <strong>Frequency × (NegBin)</strong> + <strong>AEP Targets</strong></td>
-                <td>Stacks multiple events in bursty seasons so aggregate retention erodes realistically.</td>
-              </tr>
-              <tr>
-                <td><strong>Multi-Deal Portfolio Rollup</strong> (keep deal correlation)</td>
-                <td>YELT Reshaper → <strong>Year-Block Resampling</strong> on shared SimSet</td>
-                <td>Moves whole active seasons together, keeping event-year correlation intact across programmes.</td>
-              </tr>
+              {guideRows.map((row) => (
+                <tr key={row.problem}>
+                  <td><strong>{row.problem}</strong></td>
+                  <td>{row.technique}</td>
+                  <td>{row.why}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

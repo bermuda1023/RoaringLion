@@ -5,6 +5,8 @@ import { postJson, type SimSetDetail } from '../api/client';
 import { chartTheme } from './chartTheme';
 import { CurveShiftingMethodology } from './CurveShiftingMethodology';
 import { fmtInt, fmtNum } from '../utils/format';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 type FrequencyMode = 'POISSON' | 'NEGATIVE_BINOMIAL' | 'YEAR_BLOCK';
 
@@ -155,6 +157,7 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
   const [seriesMode, setSeriesMode] = useState<'BOTH' | 'OEP' | 'AEP'>('BOTH');
   const [saveAsName, setSaveAsName] = useState('');
   const [result, setResult] = useState<YeltReshapeResponse | null>(null);
+  const [curveSort, setCurveSort] = useState<TableSort | null>(null);
   const [showMethod, setShowMethod] = useState(false);
 
   useEffect(() => {
@@ -542,15 +545,22 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
             <table className="dense-table">
               <thead>
                 <tr>
-                  <th>Return Period</th>
-                  <th className="num">Original OEP ({result.unitLabel})</th>
-                  <th className="num">Reshaped OEP ({result.unitLabel})</th>
-                  <th className="num">Original AEP ({result.unitLabel})</th>
-                  <th className="num">Reshaped AEP ({result.unitLabel})</th>
+                  <SortableTh column="rp" sort={curveSort} onSort={(column) => setCurveSort((current) => toggleSort(current, column))}>Return Period</SortableTh>
+                  <SortableTh column="oep0" sort={curveSort} onSort={(column) => setCurveSort((current) => toggleSort(current, column))} className="num">Original OEP ({result.unitLabel})</SortableTh>
+                  <SortableTh column="oep1" sort={curveSort} onSort={(column) => setCurveSort((current) => toggleSort(current, column))} className="num">Reshaped OEP ({result.unitLabel})</SortableTh>
+                  <SortableTh column="aep0" sort={curveSort} onSort={(column) => setCurveSort((current) => toggleSort(current, column))} className="num">Original AEP ({result.unitLabel})</SortableTh>
+                  <SortableTh column="aep1" sort={curveSort} onSort={(column) => setCurveSort((current) => toggleSort(current, column))} className="num">Reshaped AEP ({result.unitLabel})</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {result.curve.map((r) => (
+                {sortBy(result.curve, curveSort, (r, column) => {
+                  if (column === 'rp') return r.returnPeriod;
+                  if (column === 'oep0') return r.beforeOep;
+                  if (column === 'oep1') return r.afterOep;
+                  if (column === 'aep0') return r.beforeAep;
+                  if (column === 'aep1') return r.afterAep;
+                  return null;
+                }).map((r) => (
                   <tr key={r.returnPeriod}>
                     <td>1-in-{r.returnPeriod} yr</td>
                     <td className="num">{fmtNum(r.beforeOep, 2)}</td>

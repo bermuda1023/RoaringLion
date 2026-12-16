@@ -2,6 +2,8 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { BusinessPlanSummary } from '../types/businessPlanning';
 import type { PortfolioSnapshotLayer, PortfolioSnapshotProgramme } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtRatioPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import { SortableTh } from './SortableTh';
 import {
   includedLayerIds,
   normalizeSelection,
@@ -87,6 +89,7 @@ export function PortfolioScopeModal({
   const [kind, setKind] = useState<KindFilter>('ALL');
   const [status, setStatus] = useState<StatusFilter>('ALL');
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [scopeSort, setScopeSort] = useState<TableSort | null>(null);
   const wasOpen = useRef(false);
 
   useEffect(() => {
@@ -150,6 +153,22 @@ export function PortfolioScopeModal({
       return hay.includes(term);
     });
   }, [programmes, search, office, underwriter, peril, kind, status, draft]);
+
+  const sorted = useMemo(
+    () => sortBy(filtered, scopeSort, (row, column) => {
+      const onIds = includedLayerIds(row, draft);
+      if (column === 'include') return onIds.length;
+      if (column === 'programme') return row.uniqueCode || row.cedentName;
+      if (column === 'type') return row.dealKind;
+      if (column === 'office') return row.office;
+      if (column === 'underwriter') return row.underwriter;
+      if (column === 'perils') return row.regionPerils.join(', ');
+      if (column === 'limit') return row.limit;
+      if (column === 'layers') return row.layers.length;
+      return null;
+    }),
+    [filtered, scopeSort, draft],
+  );
 
   if (!open) return null;
 
@@ -352,19 +371,19 @@ export function PortfolioScopeModal({
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
             <thead>
               <tr style={{ textAlign: 'left', color: 'var(--text-muted)', position: 'sticky', top: 0, background: 'var(--surface, #fff)' }}>
-                <th style={{ padding: 6 }} />
-                <th style={{ padding: 6 }} />
-                <th style={{ padding: 6 }}>Programme</th>
-                <th style={{ padding: 6 }}>Type</th>
-                <th style={{ padding: 6 }}>Office</th>
-                <th style={{ padding: 6 }}>Underwriter</th>
-                <th style={{ padding: 6 }}>Perils</th>
-                <th style={{ padding: 6 }}>Limit</th>
-                <th style={{ padding: 6 }}>Layers</th>
+                <SortableTh column="expand" sort={scopeSort} onSort={() => undefined} sortable={false} resizable={false} style={{ padding: 6 }}>{''}</SortableTh>
+                <SortableTh column="include" sort={scopeSort} onSort={() => undefined} sortable={false} resizable={false} style={{ padding: 6 }}>{''}</SortableTh>
+                <SortableTh column="programme" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Programme</SortableTh>
+                <SortableTh column="type" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Type</SortableTh>
+                <SortableTh column="office" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Office</SortableTh>
+                <SortableTh column="underwriter" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Underwriter</SortableTh>
+                <SortableTh column="perils" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Perils</SortableTh>
+                <SortableTh column="limit" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Limit</SortableTh>
+                <SortableTh column="layers" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Layers</SortableTh>
               </tr>
             </thead>
             <tbody>
-              {filtered.map((programme) => {
+              {sorted.map((programme) => {
                 const onIds = includedLayerIds(programme, draft);
                 const total = programme.layers.length;
                 const allOn = total === 0 ? onIds.length > 0 : onIds.length === total;
@@ -457,7 +476,7 @@ export function PortfolioScopeModal({
                   </Fragment>
                 );
               })}
-              {filtered.length === 0 && (
+              {sorted.length === 0 && (
                 <tr>
                   <td colSpan={9} style={{ padding: 16, color: 'var(--text-muted)' }}>
                     {loading ? 'Loading programmes…' : 'No programmes match these filters.'}

@@ -1117,6 +1117,33 @@ select { min-width: 0; text-overflow: ellipsis; }
 }
 th.num .th-sort { width: 100%; justify-content: flex-end; }
 .th-sort-mark { font-size: 8px; line-height: 1; opacity: 0.75; }
+th.th-resizable { position: relative; }
+th.th-resizable .th-sort { padding-right: 6px; }
+.col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 3;
+  user-select: none;
+}
+.col-resize-handle:hover,
+.col-resize-handle:focus-visible {
+  background: rgba(56, 189, 248, 0.45);
+}
+body.col-resizing,
+body.col-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+table[style*="--rl-col-sum"] {
+  table-layout: fixed !important;
+  width: var(--rl-col-sum) !important;
+  min-width: var(--rl-col-sum) !important;
+}
 .layer-bounds .bound-input {
   width: 100%;
   min-width: 0;

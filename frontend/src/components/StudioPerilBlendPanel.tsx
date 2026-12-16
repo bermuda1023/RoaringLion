@@ -9,6 +9,8 @@ import { fmtInt, fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
 import { loadProgrammePerilModels, type FittedPerilModel } from '../utils/paretoMath';
 import { LayerElBlendMatrix } from './LayerElBlendMatrix';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   individualPerils,
   mixSaveInvalidationKeys,
@@ -379,6 +381,7 @@ export function StudioPerilBlendPanel({
   const [selectedPeril, setSelectedPeril] = useState<string>('');
   const [showMethod, setShowMethod] = useState(false);
   const [chartSeriesMode, setChartSeriesMode] = useState<'BOTH' | 'OEP' | 'AEP'>('BOTH');
+  const [previewSort, setPreviewSort] = useState<TableSort | null>(null);
   const [yeltRpKey, setYeltRpKey] = useState<string>('');
   const [yeltSev, setYeltSev] = useState<string>('1.0');
   const [yeltFreq, setYeltFreq] = useState<string>('1.0');
@@ -1258,15 +1261,22 @@ export function StudioPerilBlendPanel({
                 <table className="dense-table">
                   <thead>
                     <tr>
-                      <th>Return Period</th>
-                      <th className="num">Original OEP</th>
-                      <th className="num">Proposed OEP</th>
-                      <th className="num">Original AEP</th>
-                      <th className="num">Proposed AEP</th>
+                      <SortableTh column="rp" sort={previewSort} onSort={(column) => setPreviewSort((current) => toggleSort(current, column))}>Return Period</SortableTh>
+                      <SortableTh column="oep0" sort={previewSort} onSort={(column) => setPreviewSort((current) => toggleSort(current, column))} className="num">Original OEP</SortableTh>
+                      <SortableTh column="oep1" sort={previewSort} onSort={(column) => setPreviewSort((current) => toggleSort(current, column))} className="num">Proposed OEP</SortableTh>
+                      <SortableTh column="aep0" sort={previewSort} onSort={(column) => setPreviewSort((current) => toggleSort(current, column))} className="num">Original AEP</SortableTh>
+                      <SortableTh column="aep1" sort={previewSort} onSort={(column) => setPreviewSort((current) => toggleSort(current, column))} className="num">Proposed AEP</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
-                    {unifiedPreviewRows.map((r) => (
+                    {sortBy(unifiedPreviewRows, previewSort, (r, column) => {
+                      if (column === 'rp') return r.returnPeriod;
+                      if (column === 'oep0') return r.beforeOep;
+                      if (column === 'oep1') return r.afterOep;
+                      if (column === 'aep0') return r.beforeAep;
+                      if (column === 'aep1') return r.afterAep;
+                      return null;
+                    }).map((r) => (
                       <tr key={r.returnPeriod}>
                         <td>1-in-{r.returnPeriod} yr</td>
                         <td className="num">{fmtMoneyM(r.beforeOep, 2)}</td>

@@ -6,7 +6,9 @@ import { fetchJson } from '../api/client';
 import { fetchPreference, persistPreference } from '../api/preferences';
 import type { ViewOfRisk } from '../types/contracts';
 import { fmtMoneyM, fmtPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { chartTheme } from './chartTheme';
+import { SortableTh } from './SortableTh';
 
 interface PlanPortfolioKpiPack {
   label: string;
@@ -152,6 +154,8 @@ export function PlanVarianceTrackerCard({
 }) {
   const [selectedPlanId, setSelectedPlanId] = useState<string>(initialPlanId ?? '');
   const [pinnedPlanId, setPinnedPlanId] = useState<string>('');
+  const [metricSort, setMetricSort] = useState<TableSort | null>(null);
+  const [dealSort, setDealSort] = useState<TableSort | null>(null);
 
   useEffect(() => {
     if (initialPlanId) {
@@ -282,15 +286,15 @@ export function PlanVarianceTrackerCard({
             <table className="dense-table">
               <thead>
                 <tr>
-                  <th>Portfolio Metric</th>
-                  <th className="num">Current Bound ({v.currentBound.dealCount})</th>
-                  <th className="num">Bound + Pipeline ({v.boundPlusPipeline.dealCount})</th>
-                  <th className="num">Target Plan: {v.planName} ({v.plannedTarget.dealCount})</th>
-                  <th className="num">Variance (Bound − Plan)</th>
+                  <SortableTh column="metric" sort={metricSort} onSort={(column) => setMetricSort((current) => toggleSort(current, column))}>Portfolio Metric</SortableTh>
+                  <SortableTh column="bound" sort={metricSort} onSort={(column) => setMetricSort((current) => toggleSort(current, column))} className="num">Current Bound ({v.currentBound.dealCount})</SortableTh>
+                  <SortableTh column="pipe" sort={metricSort} onSort={(column) => setMetricSort((current) => toggleSort(current, column))} className="num">Bound + Pipeline ({v.boundPlusPipeline.dealCount})</SortableTh>
+                  <SortableTh column="plan" sort={metricSort} onSort={(column) => setMetricSort((current) => toggleSort(current, column))} className="num">Target Plan: {v.planName} ({v.plannedTarget.dealCount})</SortableTh>
+                  <SortableTh column="variance" sort={metricSort} onSort={(column) => setMetricSort((current) => toggleSort(current, column))} className="num">Variance (Bound − Plan)</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {[
+                {sortBy([
                   {
                     lbl: 'Gross Written Premium',
                     b: v.currentBound.grossPremiumM,
@@ -327,7 +331,14 @@ export function PlanVarianceTrackerCard({
                     pipe: v.boundPlusPipeline.tvar250M,
                     p: v.plannedTarget.tvar250M,
                   },
-                ].map((row) => {
+                ], metricSort, (row, column) => {
+                  if (column === 'metric') return row.lbl;
+                  if (column === 'bound') return row.b;
+                  if (column === 'pipe') return row.pipe;
+                  if (column === 'plan') return row.p;
+                  if (column === 'variance') return row.b - row.p;
+                  return null;
+                }).map((row) => {
                   const diff = row.b - row.p;
                   return (
                     <tr key={row.lbl}>
@@ -356,19 +367,30 @@ export function PlanVarianceTrackerCard({
             <table className="dense-table">
               <thead>
                 <tr>
-                  <th>Programme</th>
-                  <th>CMS Status</th>
-                  <th>Drift Status</th>
-                  <th className="num">Bound Share %</th>
-                  <th className="num">Planned Share %</th>
-                  <th className="num">Bound GWP</th>
-                  <th className="num">Planned GWP</th>
-                  <th className="num">Δ GWP</th>
-                  <th className="num">ROL (Actual / Plan)</th>
+                  <SortableTh column="programme" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))}>Programme</SortableTh>
+                  <SortableTh column="status" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))}>CMS Status</SortableTh>
+                  <SortableTh column="drift" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))}>Drift Status</SortableTh>
+                  <SortableTh column="boundShare" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">Bound Share %</SortableTh>
+                  <SortableTh column="planShare" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">Planned Share %</SortableTh>
+                  <SortableTh column="boundGwp" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">Bound GWP</SortableTh>
+                  <SortableTh column="planGwp" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">Planned GWP</SortableTh>
+                  <SortableTh column="delta" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">Δ GWP</SortableTh>
+                  <SortableTh column="rol" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">ROL (Actual / Plan)</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {v.dealRows.slice(0, 25).map((r) => (
+                {sortBy(v.dealRows.slice(0, 25), dealSort, (r, column) => {
+                  if (column === 'programme') return `${r.cedentName} ${r.programmeName}`;
+                  if (column === 'status') return r.currentStatus;
+                  if (column === 'drift') return r.driftTag;
+                  if (column === 'boundShare') return r.currentSignedPct;
+                  if (column === 'planShare') return r.plannedSignedPct;
+                  if (column === 'boundGwp') return r.currentOurGwpM;
+                  if (column === 'planGwp') return r.plannedOurGwpM;
+                  if (column === 'delta') return r.deltaGwpM;
+                  if (column === 'rol') return r.currentRolPct;
+                  return null;
+                }).map((r) => (
                   <tr key={r.programmeId}>
                     <td>
                       <strong>{r.cedentName}</strong> — {r.programmeName}

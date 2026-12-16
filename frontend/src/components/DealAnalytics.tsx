@@ -4,7 +4,9 @@ import { api } from '../api/client';
 import type { EpPack, HorizonMarginal, MarginalCase, NodeEp, RetroCoverRow } from '../types/dealAnalytics';
 import type { PortfolioEpSlice } from '../types/contracts';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { buildAppPath } from '../utils/urlRouting';
+import { SortableTh } from './SortableTh';
 import { PortfolioCompareEpChart, PortfolioEpChart, type EpDimension, type EpMetricKey, type MatchedEpView } from './PortfolioEpChart';
 
 type RiskView = 'ADJUSTED' | 'UNADJUSTED';
@@ -137,6 +139,7 @@ function UpcomingRetroPurchase({
   share: ShareBasis;
   lineBasisLabel: string;
 }) {
+  const [dragSort, setDragSort] = useState<TableSort | null>(null);
   const basis = share === 'full' ? '100% of each layer' : `the line (${lineBasisLabel})`;
   const cost = amountAt(share, book.outwardsCostFull, book.outwardsCostLine);
   const added = share === 'full' ? book.addedElFull : book.addedElLine;
@@ -189,15 +192,26 @@ function UpcomingRetroPurchase({
             <table className="retro-deal-table" data-testid="deal-drag-table">
               <thead>
                 <tr>
-                  <th>Layer</th>
-                  <th className="num">Expected profit</th>
-                  <th className="num">Extra recovery</th>
-                  <th className="num">Retro cost</th>
-                  <th>Result</th>
+                  <SortableTh column="layer" sort={dragSort} onSort={(column) => setDragSort((current) => toggleSort(current, column))}>Layer</SortableTh>
+                  <SortableTh column="profit" sort={dragSort} onSort={(column) => setDragSort((current) => toggleSort(current, column))} className="num">Expected profit</SortableTh>
+                  <SortableTh column="recovery" sort={dragSort} onSort={(column) => setDragSort((current) => toggleSort(current, column))} className="num">Extra recovery</SortableTh>
+                  <SortableTh column="cost" sort={dragSort} onSort={(column) => setDragSort((current) => toggleSort(current, column))} className="num">Retro cost</SortableTh>
+                  <SortableTh column="result" sort={dragSort} onSort={(column) => setDragSort((current) => toggleSort(current, column))}>Result</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {book.layers.map((row) => {
+                {sortBy(book.layers, dragSort, (row, column) => {
+                  const profit = share === 'full' ? row.profitFull : row.profitLine;
+                  const layerAdded = share === 'full' ? row.addedElFull : row.addedElLine;
+                  const layerCost = amountAt(share, row.retroCostFull, row.retroCostLine);
+                  const layerAccretive = share === 'full' ? row.accretiveFull : row.accretiveLine;
+                  if (column === 'layer') return row.layerName;
+                  if (column === 'profit') return profit;
+                  if (column === 'recovery') return layerAdded;
+                  if (column === 'cost') return layerCost;
+                  if (column === 'result') return purchaseVerdict(book.covers.length, layerAccretive);
+                  return null;
+                }).map((row) => {
                   const profit = share === 'full' ? row.profitFull : row.profitLine;
                   const layerAdded = share === 'full' ? row.addedElFull : row.addedElLine;
                   const layerCost = amountAt(share, row.retroCostFull, row.retroCostLine);
@@ -267,6 +281,7 @@ export function DealAnalytics({
   const [horizon, setHorizon] = useState<BookHorizon>('current');
   const [netting, setNetting] = useState<Netting>('net');
   const [basis, setBasis] = useState<TailBasis>('AEP');
+  const [marginalSort, setMarginalSort] = useState<TableSort | null>(null);
   const [statistic, setStatistic] = useState<LossStatistic>('exceedance');
   const [dimension, setDimension] = useState<EpDimension>('TOTAL');
   const [lineDraft, setLineDraft] = useState('');
@@ -486,16 +501,29 @@ export function DealAnalytics({
             <table className="dense-table" data-testid="deal-marginal-table">
               <thead>
                 <tr>
-                  <th>Return</th>
-                  <th className="num">Without {basis}</th>
-                  <th className="num">With {basis}</th>
-                  <th className="num">Delta</th>
-                  <th className="num">Without TVaR</th>
-                  <th className="num">With TVaR</th>
+                  <SortableTh column="rp" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))}>Return</SortableTh>
+                  <SortableTh column="without" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">Without {basis}</SortableTh>
+                  <SortableTh column="with" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">With {basis}</SortableTh>
+                  <SortableTh column="delta" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">Delta</SortableTh>
+                  <SortableTh column="tvWithout" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">Without TVaR</SortableTh>
+                  <SortableTh column="tvWith" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">With TVaR</SortableTh>
                 </tr>
               </thead>
               <tbody>
-                {shown.marginal.epDeltas.map((row) => {
+                {sortBy(shown.marginal.epDeltas, marginalSort, (row, column) => {
+                  const lossA = basis === 'OEP' ? row.oepA : row.aepA;
+                  const lossB = basis === 'OEP' ? row.oepB : row.aepB;
+                  const lossD = basis === 'OEP' ? row.deltaOep : row.deltaAep;
+                  const tvA = basis === 'OEP' ? row.oepTvarA : row.aepTvarA;
+                  const tvB = basis === 'OEP' ? row.oepTvarB : row.aepTvarB;
+                  if (column === 'rp') return row.returnPeriod;
+                  if (column === 'without') return lossB;
+                  if (column === 'with') return lossA;
+                  if (column === 'delta') return lossD;
+                  if (column === 'tvWithout') return tvB;
+                  if (column === 'tvWith') return tvA;
+                  return null;
+                }).map((row) => {
                   const lossA = basis === 'OEP' ? row.oepA : row.aepA;
                   const lossB = basis === 'OEP' ? row.oepB : row.aepB;
                   const lossD = basis === 'OEP' ? row.deltaOep : row.deltaAep;

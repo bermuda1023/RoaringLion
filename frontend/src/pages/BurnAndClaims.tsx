@@ -2281,7 +2281,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         <SortableTh column="reported" sort={extractSort} onSort={onExtractSort} className="num">Reported Loss ($M)</SortableTh>
                         <SortableTh column="override" sort={extractSort} onSort={onExtractSort} className="num">Override Loss ($M)</SortableTh>
                         <SortableTh column="source" sort={extractSort} onSort={onExtractSort}>Source</SortableTh>
-                        <th className="col-actions">Actions</th>
+                        <SortableTh column="actions" sort={extractSort} onSort={onExtractSort} sortable={false} resizable={false} className="col-actions">Actions</SortableTh>
                       </tr>
                     </thead>
                     <tbody>
@@ -3011,8 +3011,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                     </SortableTh>
                   )}
                   <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ($M)</SortableTh>
-                  <th>Status</th>
-                  <th className="col-actions">Actions</th>
+                  <SortableTh column="status" sort={eventSort} onSort={onEventSort}>Status</SortableTh>
+                  <SortableTh column="actions" sort={eventSort} onSort={onEventSort} sortable={false} resizable={false} className="col-actions">Actions</SortableTh>
                 </tr>
               </thead>
               <tbody>
@@ -3678,7 +3678,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 <SortableTh column="loss" sort={claimSort} onSort={onClaimSort} className="num">Ground-Up ($M)</SortableTh>
                 <SortableTh column="note" sort={claimSort} onSort={onClaimSort}>Note</SortableTh>
                 <SortableTh column="source" sort={claimSort} onSort={onClaimSort}>Source</SortableTh>
-                <th className="col-actions">Actions</th>
+                <SortableTh column="actions" sort={claimSort} onSort={onClaimSort} sortable={false} resizable={false} className="col-actions">Actions</SortableTh>
               </tr>
             </thead>
             <tbody>

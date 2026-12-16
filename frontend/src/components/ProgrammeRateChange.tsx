@@ -1,7 +1,9 @@
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fmtMoneyM, fmtPct } from '../utils/format';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { chartTheme } from './chartTheme';
+import { SortableTh } from './SortableTh';
 
 export interface RateCurvePoint {
   elPct: number;
@@ -293,6 +295,7 @@ function useVisibleFrame(active: boolean) {
 
 export function ProgrammeRateChange({ comparison }: { comparison: RateChangeComparison | null }) {
   const [viewName, setViewName] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
+  const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const [methodId, setMethodId] = useState(PRIMARY_METHOD);
   const frame = useVisibleFrame(comparison != null);
   const adjusted = comparison?.views.ADJUSTED;
@@ -397,16 +400,24 @@ export function ProgrammeRateChange({ comparison }: { comparison: RateChangeComp
                 </colgroup>
                 <thead>
                   <tr>
-                    <th>Layer</th>
-                    <th className="num">EL %</th>
-                    <th className="num">ROL %</th>
-                    <th className="num">Premium</th>
-                    <th className="num">Last year would pay</th>
-                    <th className="num">Rate change</th>
+                    <SortableTh column="layer" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))}>Layer</SortableTh>
+                    <SortableTh column="el" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">EL %</SortableTh>
+                    <SortableTh column="rol" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">ROL %</SortableTh>
+                    <SortableTh column="prem" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Premium</SortableTh>
+                    <SortableTh column="last" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Last year would pay</SortableTh>
+                    <SortableTh column="rate" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Rate change</SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {selected.layers.map((row) => {
+                  {sortBy(selected.layers, layerSort, (row, column) => {
+                    if (column === 'layer') return row.label;
+                    if (column === 'el') return row.elPct;
+                    if (column === 'rol') return row.rolPct;
+                    if (column === 'prem') return row.premiumM;
+                    if (column === 'last') return row.theoreticalPremiumM;
+                    if (column === 'rate') return row.rateChangePct;
+                    return null;
+                  }).map((row) => {
                     const shortLabel = row.label.split(' — ')[0] || row.label;
                     const reference = row.matchedLabel
                       ? `Paired with ${row.matchedLabel.split(' — ')[0]}${row.elGapPts != null ? ` (${fmtPct(row.elGapPts, 2, { signed: true })} EL)` : ''}.`

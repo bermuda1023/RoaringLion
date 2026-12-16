@@ -99,6 +99,8 @@ export function BusinessPlanning({
   const [dispositionFilter, setDispositionFilter] = useState<PlanDisposition | 'ALL'>('ALL');
   const [expandedDeals, setExpandedDeals] = useState<Record<string, boolean>>({});
   const [dealSort, setDealSort] = useState<TableSort | null>(null);
+  const [layerSort, setLayerSort] = useState<TableSort | null>(null);
+  const [cohortSort, setCohortSort] = useState<TableSort | null>(null);
   const [splitSort, setSplitSort] = useState<TableSort | null>(null);
   const [curveMode, setCurveMode] = useState<CompareCurveMode>('oep_aep');
   const [splitDim, setSplitDim] = useState<'REGION' | 'PERIL' | 'REGION_PERIL'>('REGION_PERIL');
@@ -363,6 +365,10 @@ export function BusinessPlanning({
           return d.projectedRenewalPeriod;
         case 'rate':
           return d.effectiveRateChangePct;
+        case 'nonRenew':
+          return overrideMap.get(d.programmeId)?.nonRenew ? 1 : 0;
+        case 'exp':
+          return d.effectiveExposureGrowthPct;
         case 'line':
           return d.projectedSignedLine;
         case 'limit':
@@ -375,7 +381,7 @@ export function BusinessPlanning({
           return null;
       }
     });
-  }, [evalData?.deals, dealSearch, dispositionFilter, dealSort]);
+  }, [evalData?.deals, dealSearch, dispositionFilter, dealSort, overrideMap]);
 
   const splitRows: EpSplitDeltaRow[] = useMemo(() => {
     if (!comp) return [];
@@ -844,20 +850,31 @@ export function BusinessPlanning({
                 <table>
                   <thead>
                     <tr>
-                      <th>Label</th>
-                      <th>Cohort / Season</th>
-                      <th>Region</th>
-                      <th>Peril</th>
-                      <th>Direction</th>
-                      <th className="num">Market Rate Δ (%)</th>
-                      <th className="num">Exposure / TIV Δ (%)</th>
-                      <th className="num">Our Line Scale (×)</th>
-                      <th className="num">Attach Shift (%)</th>
-                      <th />
+                      <SortableTh column="label" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Label</SortableTh>
+                      <SortableTh column="cohort" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Cohort / Season</SortableTh>
+                      <SortableTh column="region" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Region</SortableTh>
+                      <SortableTh column="peril" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Peril</SortableTh>
+                      <SortableTh column="direction" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Direction</SortableTh>
+                      <SortableTh column="rate" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Market Rate Δ (%)</SortableTh>
+                      <SortableTh column="exp" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Exposure / TIV Δ (%)</SortableTh>
+                      <SortableTh column="line" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Our Line Scale (×)</SortableTh>
+                      <SortableTh column="attach" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Attach Shift (%)</SortableTh>
+                      <SortableTh column="remove" sort={cohortSort} onSort={() => undefined} sortable={false} resizable={false}>{''}</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
-                    {spec.cohortRules.map((r) => (
+                    {sortBy(spec.cohortRules, cohortSort, (r, column) => {
+                      if (column === 'label') return r.label;
+                      if (column === 'cohort') return r.renewalPeriod;
+                      if (column === 'region') return r.region;
+                      if (column === 'peril') return r.peril;
+                      if (column === 'direction') return r.direction;
+                      if (column === 'rate') return r.rateChangePct;
+                      if (column === 'exp') return r.exposureGrowthPct;
+                      if (column === 'line') return r.lineScaleFactor;
+                      if (column === 'attach') return r.attachmentShiftPct;
+                      return null;
+                    }).map((r) => (
                       <tr key={r.ruleId}>
                         <td>
                           <input
@@ -1239,7 +1256,9 @@ export function BusinessPlanning({
                     <SortableTh column="period" sort={dealSort} onSort={(c) => setDealSort((s) => toggleSort(s, c))}>
                       Term
                     </SortableTh>
-                    <th>Non-Renew</th>
+                    <SortableTh column="nonRenew" sort={dealSort} onSort={(c) => setDealSort((s) => toggleSort(s, c))}>
+                      Non-Renew
+                    </SortableTh>
                     <SortableTh
                       column="rate"
                       sort={dealSort}
@@ -1248,7 +1267,14 @@ export function BusinessPlanning({
                     >
                       Rate Δ (%)
                     </SortableTh>
-                    <th className="num">Exp Δ (%)</th>
+                    <SortableTh
+                      column="exp"
+                      sort={dealSort}
+                      onSort={(c) => setDealSort((s) => toggleSort(s, c))}
+                      className="num"
+                    >
+                      Exp Δ (%)
+                    </SortableTh>
                     <SortableTh
                       column="line"
                       sort={dealSort}
@@ -1461,18 +1487,29 @@ export function BusinessPlanning({
                                 </colgroup>
                                 <thead>
                                   <tr>
-                                    <th>Drop</th>
-                                    <th>Layer</th>
-                                    <th>Type</th>
-                                    <th className="num">Attachment ($M)</th>
-                                    <th className="num">100% Limit ($M)</th>
-                                    <th className="num">ROL (%)</th>
-                                    <th className="num">Our Line (%)</th>
-                                    <th className="num">Projected Our Prem</th>
+                                    <SortableTh column="drop" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} resizable={false}>Drop</SortableTh>
+                                    <SortableTh column="layer" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))}>Layer</SortableTh>
+                                    <SortableTh column="type" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))}>Type</SortableTh>
+                                    <SortableTh column="attach" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Attachment ($M)</SortableTh>
+                                    <SortableTh column="limit" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">100% Limit ($M)</SortableTh>
+                                    <SortableTh column="rol" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">ROL (%)</SortableTh>
+                                    <SortableTh column="line" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Our Line (%)</SortableTh>
+                                    <SortableTh column="prem" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Projected Our Prem</SortableTh>
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {d.layers.map((lr) => {
+                                  {sortBy(d.layers, layerSort, (lr, column) => {
+                                    const lo = ov?.layerOverrides.find((x) => x.nodeId === lr.nodeId);
+                                    if (column === 'drop') return lo?.excluded ? 1 : 0;
+                                    if (column === 'layer') return `${lr.layerCode} ${lr.layerName}`;
+                                    if (column === 'type') return lr.layerType;
+                                    if (column === 'attach') return lo?.attachment ?? lr.projectedAttachmentM;
+                                    if (column === 'limit') return lo?.limit ?? lr.projectedLimit1xM;
+                                    if (column === 'rol') return lo?.rolPct ?? lr.projectedRolPct;
+                                    if (column === 'line') return lo?.placedShare ?? lr.projectedShare;
+                                    if (column === 'prem') return lr.projectedOurPremiumM;
+                                    return null;
+                                  }).map((lr) => {
                                     const lo = ov?.layerOverrides.find((x) => x.nodeId === lr.nodeId);
                                     return (
                                       <tr key={lr.nodeId} style={{ opacity: lr.excluded ? 0.5 : 1 }}>

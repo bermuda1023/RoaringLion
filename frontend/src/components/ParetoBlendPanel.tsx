@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { chartTheme } from './chartTheme';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   loadProgrammePerilModels,
   saveProgrammePerilModels,
@@ -263,6 +265,7 @@ export function ParetoBlendPanel({
   const [thresholdStr, setThresholdStr] = useState('');
   const [tailCapStr, setTailCapStr] = useState('');
   const [fitResult, setFitResult] = useState<ParetoFitResponse | null>(null);
+  const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
   const hasScopeFlags = useMemo(() => events.some((e) => e.included === true), [events]);
@@ -835,16 +838,24 @@ function fitParetoLocal(
                 <table className="dense-table">
                   <thead>
                     <tr>
-                      <th>Layer (100% Basis)</th>
-                      <th className="num">Limit xs Att</th>
-                      <th className="num">Cat Model EL ({selectedPeril}, 100%)</th>
-                      <th className="num">Hist Burn EL ({selectedPeril}, 100%)</th>
-                      <th className="num">Fitted {fitResult.modelFamily} EL ({selectedPeril}, 100%)</th>
-                      <th className="num">Implied {fitResult.modelFamily} LR</th>
+                      <SortableTh column="layer" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))}>Layer (100% Basis)</SortableTh>
+                      <SortableTh column="limit" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Limit xs Att</SortableTh>
+                      <SortableTh column="model" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Cat Model EL ({selectedPeril}, 100%)</SortableTh>
+                      <SortableTh column="burn" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Hist Burn EL ({selectedPeril}, 100%)</SortableTh>
+                      <SortableTh column="fitted" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Fitted {fitResult.modelFamily} EL ({selectedPeril}, 100%)</SortableTh>
+                      <SortableTh column="lr" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num">Implied {fitResult.modelFamily} LR</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
-                    {fitResult.layers.map((r) => (
+                    {sortBy(fitResult.layers, layerSort, (r, column) => {
+                      if (column === 'layer') return `${r.layerCode} ${r.label}`;
+                      if (column === 'limit') return r.limit;
+                      if (column === 'model') return r.modeledElM;
+                      if (column === 'burn') return r.histBurnElM;
+                      if (column === 'fitted') return r.paretoElM;
+                      if (column === 'lr') return r.paretoLrPct;
+                      return null;
+                    }).map((r) => (
                       <tr key={r.layerId}>
                         <td>
                           <span className="mono" style={{ marginRight: 5, color: 'var(--text-muted)' }}>{r.layerCode}</span>
