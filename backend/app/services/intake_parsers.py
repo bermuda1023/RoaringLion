@@ -932,8 +932,8 @@ def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
     """Shrink one picture to a JPEG the provider can take. The bitmap is not kept.
 
     Returns ``(mime, bytes)`` or a reason token: ``too-large``, ``decode``, or ``tiny``.
-    A JPEG is drafted down before it is fully decoded. Any other picture whose header
-    already exceeds the pixel cap is refused before it is decoded.
+    Any picture whose header already exceeds the pixel cap, including a JPEG, is
+    refused before it is decoded. A JPEG under the cap is drafted down first.
     """
     try:
         from PIL import Image
@@ -950,12 +950,10 @@ def _downscale_image(blob: bytes) -> tuple[str, bytes] | str:
         width, height = image.size
         if width <= 0 or height <= 0:
             return "decode"
-        if image.format == "JPEG":
-            if width * height > _DECODE_MAX_PIXELS * 64:
-                return "too-large"
-            image.draft("RGB", (_DOWNSCALE_MAX_SIDE, _DOWNSCALE_MAX_SIDE))
-        elif width * height > _DECODE_MAX_PIXELS:
+        if width * height > _DECODE_MAX_PIXELS:
             return "too-large"
+        if image.format == "JPEG":
+            image.draft("RGB", (_DOWNSCALE_MAX_SIDE, _DOWNSCALE_MAX_SIDE))
         image.load()
         if image.width * image.height > _DECODE_MAX_PIXELS:
             return "too-large"

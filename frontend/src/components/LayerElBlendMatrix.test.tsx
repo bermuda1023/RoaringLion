@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LayerElBlendMatrix } from './LayerElBlendMatrix';
+import { LayerElBlendMatrix, WEIGHT_SAVE_MS } from './LayerElBlendMatrix';
 import type { BlendLayerInput, CatElRow, SavedLayerPerilFit } from '../utils/experienceBlend';
 import type { FittedPerilModel } from '../utils/paretoMath';
 
@@ -210,5 +210,38 @@ describe('layer EL blend matrix', () => {
     expect(weightOf('Layer A WS Pareto weight')?.className).not.toContain('is-active');
     expect(screen.getByTestId('el-mix-total-L1-WS').textContent).toBe('100%');
     expect(screen.getByTestId('el-mix-total-L1-WS').className).not.toContain('is-off');
+  });
+
+  it('debounces typed weights and lets a preset replace a pending edit', () => {
+    vi.useFakeTimers();
+    try {
+      const onPersist = renderMatrix();
+      fireEvent.change(screen.getByLabelText('Layer A WS Burn weight'), { target: { value: '40' } });
+      expect(screen.getByTestId('el-mix-total-L1-WS').textContent).toBe('140%');
+      expect(onPersist).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(WEIGHT_SAVE_MS - 50);
+      fireEvent.change(screen.getByLabelText('Layer A WS Burn weight'), { target: { value: '25' } });
+      vi.advanceTimersByTime(WEIGHT_SAVE_MS - 50);
+      expect(onPersist).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(50);
+      expect(onPersist).toHaveBeenCalledTimes(1);
+      const typed = onPersist.mock.calls[0][0].find((row: { peril: string }) => row.peril === 'WS');
+      expect(typed.histBurnWeight).toBeCloseTo(0.25);
+
+      fireEvent.change(screen.getByLabelText('Layer A WS Burn weight'), { target: { value: '10' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Set every layer and peril to 50% Burn' }));
+      expect(onPersist).toHaveBeenCalledTimes(2);
+      const preset = onPersist.mock.calls[1][0].find((row: { peril: string }) => row.peril === 'WS');
+      expect(preset.histBurnWeight).toBeCloseTo(0.5);
+      vi.advanceTimersByTime(WEIGHT_SAVE_MS);
+      expect(onPersist).toHaveBeenCalledTimes(2);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Set every layer and peril to 50% Burn' }));
+      expect(onPersist).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

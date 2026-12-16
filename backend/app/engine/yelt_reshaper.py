@@ -721,15 +721,39 @@ def _occurrence_layer_el(
     attachment: float,
     limit: float,
     reinstatements: float | None,
+    *,
+    raw: np.ndarray | None = None,
+    annual: np.ndarray | None = None,
+    idx: np.ndarray | None = None,
+    valid_lo: np.ndarray | None = None,
+    valid_hi: np.ndarray | None = None,
 ) -> float:
+    """Occurrence expected loss. Pass scratch buffers to reuse them across a fit."""
     if limit <= 1e-12 or num_trials <= 0 or losses.size == 0:
         return 0.0
-    raw = np.minimum(np.maximum(losses - float(attachment), 0.0), float(limit))
-    annual = np.zeros(num_trials, dtype=np.float64)
-    idx = trial_ids.astype(np.int64) - 1
-    valid = (idx >= 0) & (idx < num_trials)
-    if np.any(valid):
-        np.add.at(annual, idx[valid], raw[valid])
+    n_events = int(losses.shape[0])
+    if raw is None or raw.shape[0] != n_events:
+        raw = np.empty(n_events, dtype=np.float64)
+    np.subtract(losses, float(attachment), out=raw)
+    np.maximum(raw, 0.0, out=raw)
+    np.minimum(raw, float(limit), out=raw)
+    if annual is None or annual.shape[0] != num_trials:
+        annual = np.zeros(num_trials, dtype=np.float64)
+    else:
+        annual.fill(0.0)
+    if idx is None or idx.shape[0] != n_events:
+        idx = np.empty(n_events, dtype=np.int64)
+    idx[:] = trial_ids
+    idx -= 1
+    if valid_lo is None or valid_lo.shape[0] != n_events:
+        valid_lo = np.empty(n_events, dtype=bool)
+    if valid_hi is None or valid_hi.shape[0] != n_events:
+        valid_hi = np.empty(n_events, dtype=bool)
+    np.greater_equal(idx, 0, out=valid_lo)
+    np.less(idx, num_trials, out=valid_hi)
+    np.logical_and(valid_lo, valid_hi, out=valid_lo)
+    if np.any(valid_lo):
+        np.add.at(annual, idx[valid_lo], raw[valid_lo])
     if reinstatements is not None:
         cap = float(limit) * (1.0 + max(0.0, float(reinstatements)))
         np.minimum(annual, cap, out=annual)
@@ -788,10 +812,29 @@ def _fit_layer_el_curve(
             freq = 1.0 + w * (raw - 1.0)
 
     keep = frequency_keep_mask(event_ids, freq) if freq < 0.999 else None
-    base = [
-        _occurrence_layer_el(losses, trial_ids, num_trials, layer.attachment, layer.limit, layer.reinstatements)
-        for layer in usable
-    ]
+    n_events = int(losses.shape[0])
+    raw = np.empty(n_events, dtype=np.float64)
+    annual = np.empty(num_trials, dtype=np.float64)
+    idx = np.empty(n_events, dtype=np.int64)
+    valid_lo = np.empty(n_events, dtype=bool)
+    valid_hi = np.empty(n_events, dtype=bool)
+
+    def el_of(source: np.ndarray, layer: LayerElTarget) -> float:
+        return _occurrence_layer_el(
+            source,
+            trial_ids,
+            num_trials,
+            layer.attachment,
+            layer.limit,
+            layer.reinstatements,
+            raw=raw,
+            annual=annual,
+            idx=idx,
+            valid_lo=valid_lo,
+            valid_hi=valid_hi,
+        )
+
+    base = [el_of(losses, layer) for layer in usable]
     targets = [(1.0 - w) * base_el + w * float(layer.target_el) for base_el, layer in zip(base, usable)]
     owners: list[list[int]] = [[] for _ in knots]
     for index, layer in enumerate(usable):
@@ -800,7 +843,7 @@ def _fit_layer_el_curve(
     work = np.empty_like(losses)
 
     def el_at(layer: LayerElTarget) -> float:
-        return _occurrence_layer_el(work, trial_ids, num_trials, layer.attachment, layer.limit, layer.reinstatements)
+        return el_of(work, layer)
 
     def paint(values: np.ndarray) -> None:
         np.multiply(losses, np.interp(losses, knots, values), out=work)

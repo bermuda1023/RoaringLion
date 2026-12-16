@@ -1038,6 +1038,58 @@ def test_picture_extensions_are_accepted_by_folder_watch():
 
 
 
+def test_an_oversized_jpeg_is_refused_from_its_header():
+    from PIL import Image
+
+    from app.services.intake_parsers import _DECODE_MAX_PIXELS, _downscale_image
+
+    def jpeg_header(width: int, height: int) -> bytes:
+        sof = bytes(
+            [
+                0xFF,
+                0xC0,
+                0x00,
+                0x11,
+                0x08,
+                (height >> 8) & 0xFF,
+                height & 0xFF,
+                (width >> 8) & 0xFF,
+                width & 0xFF,
+                0x03,
+                0x01,
+                0x11,
+                0x00,
+                0x02,
+                0x11,
+                0x00,
+                0x03,
+                0x11,
+                0x00,
+            ]
+        )
+        app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        return b"\xff\xd8" + app0 + sof + b"\xff\xd9"
+
+    wide, tall = 5000, 4000
+    assert wide * tall > _DECODE_MAX_PIXELS
+    blob = jpeg_header(wide, tall)
+    with Image.open(io.BytesIO(blob)) as header:
+        assert header.size == (wide, tall)
+    loads = {"count": 0}
+    real_load = Image.Image.load
+
+    def counting_load(self, *args, **kwargs):
+        loads["count"] += 1
+        return real_load(self, *args, **kwargs)
+
+    Image.Image.load = counting_load
+    try:
+        assert _downscale_image(blob) == "too-large"
+    finally:
+        Image.Image.load = real_load
+    assert loads["count"] == 0
+
+
 def json_lib_answer(answer: str) -> str:
     return json.dumps(
         {

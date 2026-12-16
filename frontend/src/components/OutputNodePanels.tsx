@@ -5,7 +5,7 @@ import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
 import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ProgrammeDeal, ViewOfRisk } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
-import { percentsFromFractions } from '../utils/experienceBlend';
+import { mixSaveInvalidationKeys, percentsFromFractions } from '../utils/experienceBlend';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 type Params = Record<string, unknown>;
@@ -254,11 +254,9 @@ function PricingOutputLinkSelectors({
       });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['layerPerilFits', contractId] });
-      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
-      qc.invalidateQueries({ queryKey: ['dagEval'] });
-      qc.invalidateQueries({ queryKey: ['contractDossier', contractId] });
-      qc.invalidateQueries({ queryKey: ['contractLayers', contractId] });
+      for (const queryKey of mixSaveInvalidationKeys(contractId, 'weights')) {
+        qc.invalidateQueries({ queryKey: [...queryKey] });
+      }
       setBlendMsg('Per-peril 100%-basis EL blends saved.');
     },
   });

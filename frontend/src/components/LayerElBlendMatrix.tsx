@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+
+export const WEIGHT_SAVE_MS = 450;
 import type { FittedPerilModel } from '../utils/paretoMath';
 import { fmtMoneyM, fmtPct } from '../utils/format';
 import {
@@ -150,10 +152,21 @@ export function LayerElBlendMatrix({
   const syncToken = `${gridKey}@@${savedKey}`;
   const seenToken = useRef(syncToken);
 
+  const weightsRef = useRef(weights);
+  const pendingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingWeights = useRef<Record<string, ElWeights> | null>(null);
+  const lastEmitted = useRef('');
+  const onPersistRef = useRef(onPersist);
+  onPersistRef.current = onPersist;
+  const contextRef = useRef({ layers, shownPerils, models, catRows });
+  contextRef.current = { layers, shownPerils, models, catRows };
+
   useEffect(() => {
     if (seenToken.current === syncToken) return;
     seenToken.current = syncToken;
-    setWeights(weightsFromSaved(layers, shownPerils, savedFits));
+    const next = weightsFromSaved(layers, shownPerils, savedFits);
+    weightsRef.current = next;
+    setWeights(next);
   }, [syncToken, layers, shownPerils, savedFits]);
 
   const refreshRef = useRef(onRefreshLosses);
@@ -192,10 +205,52 @@ export function LayerElBlendMatrix({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedElKey, liveElKey]);
 
-  const persist = (next: Record<string, ElWeights>) => {
-    setWeights(next);
-    onPersist(buildFitPayloads(layers, shownPerils, next, models, catRows));
+  const emitRef = useRef<(next: Record<string, ElWeights>) => void>(() => {});
+  emitRef.current = (next) => {
+    const ctx = contextRef.current;
+    const payload = buildFitPayloads(ctx.layers, ctx.shownPerils, next, ctx.models, ctx.catRows);
+    const key = JSON.stringify(payload);
+    if (key === lastEmitted.current) return;
+    lastEmitted.current = key;
+    onPersistRef.current(payload);
   };
+
+  const clearPending = () => {
+    if (pendingTimer.current != null) clearTimeout(pendingTimer.current);
+    pendingTimer.current = null;
+    pendingWeights.current = null;
+  };
+
+  const persistNow = (next: Record<string, ElWeights>) => {
+    clearPending();
+    weightsRef.current = next;
+    setWeights(next);
+    emitRef.current(next);
+  };
+
+  const persistDebounced = (next: Record<string, ElWeights>) => {
+    weightsRef.current = next;
+    setWeights(next);
+    pendingWeights.current = next;
+    if (pendingTimer.current != null) clearTimeout(pendingTimer.current);
+    pendingTimer.current = setTimeout(() => {
+      pendingTimer.current = null;
+      const queued = pendingWeights.current;
+      pendingWeights.current = null;
+      if (queued) emitRef.current(queued);
+    }, WEIGHT_SAVE_MS);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pendingTimer.current == null) return;
+      clearTimeout(pendingTimer.current);
+      pendingTimer.current = null;
+      const queued = pendingWeights.current;
+      pendingWeights.current = null;
+      if (queued) emitRef.current(queued);
+    };
+  }, []);
 
   const setColumn = (source: ElSource, pct: 50 | 100) => {
     const preset = applySourcePreset(source, pct);
@@ -203,17 +258,18 @@ export function LayerElBlendMatrix({
     for (const layer of layers) {
       for (const peril of shownPerils) next[weightKey(layer.layerId, peril)] = { ...preset };
     }
-    persist(next);
+    persistNow(next);
   };
 
   const setRow = (layerId: string, peril: string, source: ElSource, pct: 50 | 100) => {
-    persist({ ...weights, [weightKey(layerId, peril)]: applySourcePreset(source, pct) });
+    persistNow({ ...weightsRef.current, [weightKey(layerId, peril)]: applySourcePreset(source, pct) });
   };
 
   const setCell = (layerId: string, peril: string, source: ElSource, value: number) => {
+    const currentWeights = weightsRef.current;
     const key = weightKey(layerId, peril);
-    const current = weights[key] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
-    persist({ ...weights, [key]: { ...current, [source]: value } });
+    const current = currentWeights[key] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
+    persistDebounced({ ...currentWeights, [key]: { ...current, [source]: value } });
   };
 
   if (layers.length === 0 || shownPerils.length === 0) return null;

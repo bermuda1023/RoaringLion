@@ -7,6 +7,7 @@ import gc
 import io
 import json
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +23,10 @@ from app.models.enums import SimSetFormat
 from app.models.phase1 import EltIngestRequest, LossFileRecord, SimSetDetail
 from app.services.loss_files import files_from_keys, files_from_stored, loss_file
 from app.services.lineage import LineageRegistry, canonical_hash
+
+
+# Base, industry, and a few programme or reshaped tables. Older ones reload from Parquet.
+_YELT_CACHE_MAX = 6
 
 
 def _sim_dir() -> Path:
@@ -133,7 +138,16 @@ class SimSetStore:
     """Persistent Parquet + SQLite registry for YELT, ELT-simulated, and Industry simulation sets."""
 
     def __init__(self) -> None:
-        self._cache: dict[str, YeltTable] = {}
+        self._cache: OrderedDict[str, YeltTable] = OrderedDict()
+
+    def remember_yelt(self, table: YeltTable) -> None:
+        """Keep a loaded table, dropping the least recently used past the cap."""
+        sid = table.sim_set_id
+        if sid in self._cache:
+            self._cache.move_to_end(sid)
+        self._cache[sid] = table
+        while len(self._cache) > _YELT_CACHE_MAX:
+            self._cache.popitem(last=False)
 
     def ensure_seeded(self, num_trials: int = 100_000) -> tuple[YeltTable, YeltTable]:
         with get_session() as db:
@@ -192,18 +206,20 @@ class SimSetStore:
             is_industry_catalog=is_industry,
         )
         db.merge(rec)
-        self._cache[table.sim_set_id] = table
+        self.remember_yelt(table)
         return rec
 
     def get_yelt(self, sim_set_id: str) -> YeltTable:
-        if sim_set_id in self._cache:
-            return self._cache[sim_set_id]
+        cached = self._cache.get(sim_set_id)
+        if cached is not None:
+            self._cache.move_to_end(sim_set_id)
+            return cached
         with get_session() as db:
             rec = db.get(SimSetRecord, sim_set_id)
             if not rec:
                 raise KeyError(f"SimSet not found: {sim_set_id}")
             table = read_yelt_parquet(rec)
-            self._cache[sim_set_id] = table
+            self.remember_yelt(table)
             return table
 
     def programme_yelt(self, sim_set_id: str, *, num_trials: int) -> YeltTable:

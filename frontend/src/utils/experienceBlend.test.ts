@@ -4,6 +4,7 @@ import {
   blendReady,
   blendedEl100,
   individualPerils,
+  mixSaveInvalidationKeys,
   percentsFromFractions,
   perilElsFor,
   weightTotal,
@@ -84,5 +85,20 @@ describe('experience blend weights', () => {
     ]);
     expect(els.adj).toBeNull();
     expect(els.unadj).toBeNull();
+  });
+});
+
+describe('experience mix save refresh', () => {
+  it('refreshes pricing after a weight save and leaves the DAG alone', () => {
+    const keys = mixSaveInvalidationKeys('prog-1', 'weights').map((key) => [...key]);
+    expect(keys).toEqual([
+      ['layerPerilFits', 'prog-1'],
+      ['deal-analytics', 'prog-1'],
+      ['deal-analytics'],
+    ]);
+  });
+
+  it('does not refetch whole-book analytics when only stored losses were synced', () => {
+    expect(mixSaveInvalidationKeys('prog-1', 'losses')).toEqual([['layerPerilFits', 'prog-1']]);
   });
 });

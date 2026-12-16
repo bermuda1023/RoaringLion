@@ -56,6 +56,7 @@ from app.engine.yelt_reshaper import (
     resolve_calibration_keys,
     uplift_rules_for_calibration,
 )
+from app.services.heavy_eval import single_flight
 from app.services.uw_memo import (
     UwMemoResponse,
     UwMemoSaveRequest,
@@ -1973,6 +1974,7 @@ def create_extended_router(
         return save_layer_peril_fits(programme_id, payload.fits, losses_only=payload.losses_only)
 
     @router.get("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
+    @single_flight
     def get_layer_peril_cat_el(programme_id: str) -> list[LayerPerilCatElRow]:
         """Exact 100%-basis Adjusted Cat Model EL broken down by peril (WS, EQ, CS, WF, etc.) per layer."""
         c = contract_store.get_contract(programme_id)
@@ -2047,6 +2049,7 @@ def create_extended_router(
         return resp
 
     @router.post("/api/programmes/{programme_id}/calibrate-uplift", response_model=CalibrateUpliftResponse)
+    @single_flight
     def post_calibrate_programme_uplift(programme_id: str, req: CalibrateUpliftRequest) -> CalibrateUpliftResponse:
         c = contract_store.get_contract(programme_id)
         if not c:

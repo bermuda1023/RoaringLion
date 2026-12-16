@@ -71,6 +71,7 @@ from app.services.calc_dispatch import (
     dispatch_programme_dag,
     dispatch_tail_basis,
 )
+from app.services.heavy_eval import heavy_eval
 from app.services.intake_gate import run_exclusive
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
@@ -422,11 +423,12 @@ def update_programme_uplifts(programme_id: str, rules: list[UpliftRule]) -> Prog
 
 @app.post("/api/programmes/{programme_id}/evaluate", response_model=DagEvalResponse)
 def evaluate_programme(programme_id: str) -> DagEvalResponse:
-    c = CONTRACT_STORE.get_contract(programme_id)
-    if not c:
-        raise HTTPException(status_code=404, detail="Programme not found")
-    resp, _, _ = _evaluate_contract(c, LINEAGE)
-    return resp
+    with heavy_eval():
+        c = CONTRACT_STORE.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        resp, _, _ = _evaluate_contract(c, LINEAGE)
+        return resp
 
 
 def _custom_yelts_for_deals(deals: list[ProgrammeDeal], base_sim_id: str) -> dict[str, YeltTable]:
@@ -445,29 +447,30 @@ def _custom_yelts_for_deals(deals: list[ProgrammeDeal], base_sim_id: str) -> dic
 @app.get("/api/programmes/{programme_id}/deal-analytics", response_model=DealAnalyticsResponse)
 def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
     """Programme EP and marginal impact. Aggregates and existing trials only."""
-    c = CONTRACT_STORE.get_contract(programme_id)
-    if not c:
-        raise HTTPException(status_code=404, detail="Programme not found")
-    all_contracts = CONTRACT_STORE.list_contracts()
-    all_deals = {row.programme_id: contract_to_programme_deal(row) for row in all_contracts}
-    yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
-    ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
-    try:
-        return dispatch_deal_analytics(
-            subject=all_deals[programme_id],
-            book=list(all_deals.values()),
-            yelt=yelt,
-            industry_yelt=ind_yelt,
-            all_programmes=all_deals,
-            portfolio_unl_resolver=_make_portfolio_unl_resolver(exclude_programme_id=programme_id),
-            unl_snapshot_loader=_book_snapshot,
-            unl_yelt=yelt,
-            exclude_programme_id=programme_id,
-            yelt_by_sim_id=custom_yelts or None,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with heavy_eval():
+        c = CONTRACT_STORE.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        all_contracts = CONTRACT_STORE.list_contracts()
+        all_deals = {row.programme_id: contract_to_programme_deal(row) for row in all_contracts}
+        yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
+        ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+        custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+        try:
+            return dispatch_deal_analytics(
+                subject=all_deals[programme_id],
+                book=list(all_deals.values()),
+                yelt=yelt,
+                industry_yelt=ind_yelt,
+                all_programmes=all_deals,
+                portfolio_unl_resolver=_make_portfolio_unl_resolver(exclude_programme_id=programme_id),
+                unl_snapshot_loader=_book_snapshot,
+                unl_yelt=yelt,
+                exclude_programme_id=programme_id,
+                yelt_by_sim_id=custom_yelts or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/api/optimizer/tail-view", response_model=TailBasisView)

@@ -229,3 +229,13 @@ export function buildFitPayloads(
   }
   return payloads;
 }
+
+/** What a weight or stored-loss save should refresh. Weight edits change expected profit only. */
+export function mixSaveInvalidationKeys(
+  programmeId: string,
+  kind: 'weights' | 'losses',
+): ReadonlyArray<readonly unknown[]> {
+  const fits: readonly unknown[] = ['layerPerilFits', programmeId];
+  if (kind === 'losses') return [fits];
+  return [fits, ['deal-analytics', programmeId], ['deal-analytics']];
+}

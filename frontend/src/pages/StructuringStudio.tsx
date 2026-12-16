@@ -1378,7 +1378,12 @@ export function StructuringStudio({
         </table></div>
         ) : null}
       </div>
-      <StudioPerilBlendPanel programme={selectedProg} draftGraph={draftGraph} adjById={adjById} />
+      <StudioPerilBlendPanel
+        programme={selectedProg}
+        draftGraph={draftGraph}
+        adjById={adjById}
+        dagSettled={!dagEvalQ.isFetching}
+      />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
     </div>
   );

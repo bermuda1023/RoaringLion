@@ -9,7 +9,12 @@ import { fmtInt, fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
 import { loadProgrammePerilModels, type FittedPerilModel } from '../utils/paretoMath';
 import { LayerElBlendMatrix } from './LayerElBlendMatrix';
-import { individualPerils, type BlendFitPayload, type SavedLayerPerilFit } from '../utils/experienceBlend';
+import {
+  individualPerils,
+  mixSaveInvalidationKeys,
+  type BlendFitPayload,
+  type SavedLayerPerilFit,
+} from '../utils/experienceBlend';
 import {
   buildCalibrateUpliftBody,
   layerElCalibrationTargets,
@@ -307,10 +312,13 @@ export function StudioPerilBlendPanel({
   programme,
   draftGraph,
   adjById,
+  dagSettled = true,
 }: {
   programme: ProgrammeDeal;
   draftGraph: GraphSpec;
   adjById: Record<string, NodeViewMetrics>;
+  /** Hold layer-peril EL until the studio DAG query has finished, so the two walks don't overlap. */
+  dagSettled?: boolean;
 }) {
   const qc = useQueryClient();
   const programmeId = programme.programmeId;
@@ -346,6 +354,7 @@ export function StudioPerilBlendPanel({
       }
     },
     staleTime: 30_000,
+    enabled: dagSettled,
   });
 
   const perilCatByLayer = useMemo(
@@ -401,14 +410,14 @@ export function StudioPerilBlendPanel({
         method: 'PUT',
         body: JSON.stringify({ fits: input.fits, lossesOnly: Boolean(input.lossesOnly) }),
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['layerPerilFits', programmeId] });
-      qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
-      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
-      qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
-      qc.invalidateQueries({ queryKey: ['contractLayers', programmeId] });
-      qc.invalidateQueries({ queryKey: ['dagEval'] });
-      setSaveMsg('Experience mix saved. Expected profit uses each row that totals 100%.');
+    onSuccess: (_data, input) => {
+      const kind = input.lossesOnly ? 'losses' : 'weights';
+      for (const queryKey of mixSaveInvalidationKeys(programmeId, kind)) {
+        qc.invalidateQueries({ queryKey: [...queryKey] });
+      }
+      if (!input.lossesOnly) {
+        setSaveMsg('Experience mix saved. Expected profit uses each row that totals 100%.');
+      }
     },
   });
 
