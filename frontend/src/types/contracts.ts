@@ -478,6 +478,11 @@ export interface PortfolioSnapshotLayer {
   trigger: number | null;
   signedLine: number | null;
   premium: number | null;
+  ourLimit?: number | null;
+  ourPremium?: number | null;
+  ourShare?: number | null;
+  shareBasis?: string | null;
+  shareBasisLabel?: string | null;
   regionPerils: string[];
 }
 
@@ -500,6 +505,11 @@ export interface PortfolioSnapshotProgramme {
   expiryDate: string | null;
   limit: number;
   signedLine: number;
+  ourLimit?: number | null;
+  ourPremium?: number | null;
+  ourShare?: number | null;
+  shareBasis?: string | null;
+  shareBasisLabel?: string | null;
   defaultIncluded: boolean;
   layers: PortfolioSnapshotLayer[];
 }

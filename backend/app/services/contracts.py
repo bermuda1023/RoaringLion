@@ -6,6 +6,7 @@ import json
 import re
 import uuid
 from collections.abc import Iterable
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db.database import get_session
 from app.db.models import ContractNoteRecord, ContractRecord, DeskPreferenceRecord, IssuedProgrammeIdRecord, SimSetRecord
 from app.engine.pricing_link import deployed_capital_m
+from app.services.our_share import programme_our_amount
 from app.models.domain import (
     GraphEdgeSpec,
     GraphNodeSpec,
@@ -3369,6 +3371,21 @@ class ContractStore:
                 return []
             by_id = {r.programme_id: r for r in ordered_asc}
 
+            ours_by_id = {}
+            for r in ordered_asc:
+                graph = _graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name)
+                ours_by_id[r.programme_id] = programme_our_amount(
+                    SimpleNamespace(
+                        status=r.status,
+                        signed_line=r.signed_line,
+                        estimated_signed_line=getattr(r, "estimated_signed_line", None),
+                        written_line=r.written_line,
+                        limit=r.limit,
+                        deposit_premium=r.deposit_premium,
+                        graph=graph,
+                    )
+                )
+
             rows: list[RenewalChainRow] = []
             for idx, r in enumerate(ordered_asc):
                 prof = ProgrammeProfile(**json.loads(r.profile_json)) if r.profile_json else ProgrammeProfile()
@@ -3376,6 +3393,18 @@ class ContractStore:
                 yoy_lim = round(r.limit - prior_rec.limit, 2) if prior_rec else None
                 yoy_rol = round((r.rol - prior_rec.rol) * 100.0, 2) if prior_rec else None
                 yoy_prem = round(r.deposit_premium - prior_rec.deposit_premium, 2) if prior_rec else None
+                ours = ours_by_id[r.programme_id]
+                prior_ours = ours_by_id.get(prior_rec.programme_id) if prior_rec else None
+                yoy_our_lim = (
+                    round(ours.our_limit - prior_ours.our_limit, 2)
+                    if prior_ours and ours.our_limit is not None and prior_ours.our_limit is not None
+                    else None
+                )
+                yoy_our_prem = (
+                    round(ours.our_premium - prior_ours.our_premium, 2)
+                    if prior_ours and ours.our_premium is not None and prior_ours.our_premium is not None
+                    else None
+                )
                 rows.append(
                     RenewalChainRow(
                         programme_id=r.programme_id,
@@ -3396,6 +3425,11 @@ class ContractStore:
                         yoy_limit_delta_m=yoy_lim,
                         yoy_rol_delta_pts=yoy_rol,
                         yoy_premium_delta_m=yoy_prem,
+                        our_limit=ours.our_limit,
+                        our_premium=ours.our_premium,
+                        share_basis=ours.basis,
+                        yoy_our_limit_delta_m=yoy_our_lim,
+                        yoy_our_premium_delta_m=yoy_our_prem,
                         is_current=(r.programme_id == programme_id),
                     )
                 )

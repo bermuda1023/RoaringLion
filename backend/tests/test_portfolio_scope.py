@@ -346,7 +346,12 @@ def test_snapshot_info_lists_inwards_ilw_and_a_saved_plan():
     assert "office" in ilws[0] and "underwriter" in ilws[0]
     sample = next(row for row in snap["programmes"] if row["defaultIncluded"])
     assert sample["layers"]
-    assert {"nodeId", "limit", "attachment", "signedLine"} <= set(sample["layers"][0])
+    assert {"nodeId", "limit", "attachment", "signedLine", "ourLimit", "ourPremium"} <= set(sample["layers"][0])
+    layer = sample["layers"][0]
+    if layer["limit"] is not None and layer["ourShare"] is not None:
+        assert layer["ourLimit"] == pytest.approx(layer["limit"] * layer["ourShare"])
+    if layer["premium"] is not None and layer["ourShare"] is not None:
+        assert layer["ourPremium"] == pytest.approx(layer["premium"] * layer["ourShare"])
 
     created = client.post(
         "/api/contracts",
@@ -386,6 +391,11 @@ def test_snapshot_info_lists_inwards_ilw_and_a_saved_plan():
         assert retro_row["secondaryUnderwriter"] == "Second UW"
         assert retro_row["regionPerils"] == ["EU-DE-WS"]
         assert retro_row["signedLine"] == pytest.approx(0.25)
+        assert retro_row["shareBasis"] == "SIGNED"
+        assert retro_row["ourLimit"] == pytest.approx(5.0)
+        assert retro_row["ourPremium"] == pytest.approx(0.5)
+        assert retro_row["layers"][0]["ourLimit"] == pytest.approx(5.0)
+        assert retro_row["layers"][0]["ourPremium"] == pytest.approx(0.5)
 
         empty = client.get("/api/portfolio/snapshot-info?asOfDate=2020-01-01").json()
         assert empty["programmeCount"] == 0
@@ -443,6 +453,10 @@ def test_snapshot_info_lists_inwards_ilw_and_a_saved_plan():
         probe = next(row for row in planned["programmes"] if row["programmeId"] == "plan-deal-scope-probe")
         assert probe["defaultIncluded"] is True
         assert probe["signedLine"] == pytest.approx(0.15)
+        assert probe["shareBasis"] == "SIGNED"
+        assert probe["shareBasisLabel"] == "Planned line"
+        assert probe["ourLimit"] == pytest.approx(3.0)
+        assert probe["ourPremium"] == pytest.approx(0.3)
         assert probe["layers"]
         assert probe["layers"][0]["label"]
         client.delete(f"/api/business-plans/{plan_id}")

@@ -14,6 +14,7 @@ import '../styles/kraken-workflows.css';
 import { bindBlockMessage } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import { ourShareTitle, programmeOurAmount } from '../utils/ourShare';
 
 export type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 
@@ -118,8 +119,20 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   { key: 'signed', label: 'Signed', title: 'Signed line, percent', kind: 'num', get: (c) => c.signedLine * 100 },
   { key: 'brokerage', label: 'Brokerage', title: 'Saved brokerage, percent', kind: 'num', get: (c) => c.brokeragePct * 100 },
   { key: 'layers', label: 'Lyr', title: 'Number of layers', kind: 'num', get: (c) => layerCount(c) },
-  { key: 'limit', label: 'Lim', title: 'Limit, $M', kind: 'num', get: (c) => c.limit },
-  { key: 'prem', label: 'Prem', title: 'Deposit premium, $M', kind: 'num', get: (c) => c.depositPremium },
+  {
+    key: 'limit',
+    label: 'Our Limit',
+    title: 'Our limit, $M. Each layer’s 100% limit times our share (signed line when the deal is bound, planned, or closed; otherwise the estimated signed line, then a positive signed line, then the written line), summed.',
+    kind: 'num',
+    get: (c) => programmeOurAmount(c).ourLimit,
+  },
+  {
+    key: 'prem',
+    label: 'Our Premium',
+    title: 'Our premium, $M. Each layer’s 100% deposit premium times the same share, summed.',
+    kind: 'num',
+    get: (c) => programmeOurAmount(c).ourPremium,
+  },
   { key: 'rol', label: 'ROL', title: 'Rate on line, percent', kind: 'num', get: (c) => c.rol * 100 },
   { key: 'rarc', label: 'RARC', title: 'Risk-adjusted rate change', kind: 'num', get: (c) => c.profile?.rarcTotalPct ?? 0 },
 ];
@@ -127,7 +140,7 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
 /** Identifiers stay on so a filtered book can still be named. */
 const LEDGER_PINNED = new Set(['code', 'cedent', 'programme']);
 /** What fits a laptop screen without clipping the direction menu or the underwriter. */
-const LEDGER_DEFAULT = new Set(['code', 'cedent', 'programme', 'dir', 'type', 'status', 'uw', 'limit']);
+const LEDGER_DEFAULT = new Set(['code', 'cedent', 'programme', 'dir', 'type', 'status', 'uw', 'limit', 'prem']);
 
 interface NewDealLayer {
   layerCode: string;
@@ -184,6 +197,10 @@ interface RenewalChainRow {
   yoyLimitDeltaM?: number | null;
   yoyRolDeltaPts?: number | null;
   yoyPremiumDeltaM?: number | null;
+  ourLimit?: number | null;
+  ourPremium?: number | null;
+  yoyOurLimitDeltaM?: number | null;
+  yoyOurPremiumDeltaM?: number | null;
   isCurrent: boolean;
 }
 
@@ -777,6 +794,7 @@ export function ContractManager({
   });
 
   const d = dossierQ.data;
+  const dossierOurs = d?.contract ? programmeOurAmount(d.contract) : null;
   const visibleNotes =
     d?.notes.filter((n) => (noteScope === 'cedent' ? true : n.programmeId === activeId)) ?? [];
   const visibleNoteKey = visibleNotes.map((n) => n.noteId).join('\0');
@@ -1242,6 +1260,7 @@ export function ContractManager({
               {visibleContracts.map((c) => {
                 const isSelected = c.programmeId === activeId;
                 const rarc = c.profile?.rarcTotalPct ?? 0;
+                const ours = programmeOurAmount(c);
                 const hedge = isHedgeContract(c);
                 const typeLbl = contractTypeLabel(c);
                 const bindBlockedReason = bindBlockMessage(c.programmeId, c.graph, contractsQ.data ?? []);
@@ -1413,9 +1432,17 @@ export function ContractManager({
                         case 'layers':
                           return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{layerCount(c)}</td>;
                         case 'limit':
-                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtMoneyM(c.limit, 1)}</td>;
+                          return (
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" title={ourShareTitle(ours, 'limit')}>
+                              {fmtMoneyM(ours.ourLimit, 1)}
+                            </td>
+                          );
                         case 'prem':
-                          return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtMoneyM(c.depositPremium, 2)}</td>;
+                          return (
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" title={ourShareTitle(ours, 'premium')}>
+                              {fmtMoneyM(ours.ourPremium, 2)}
+                            </td>
+                          );
                         case 'rol':
                           return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtRatioPct(c.rol, 2)}</td>;
                         case 'rarc':
@@ -1629,18 +1656,18 @@ export function ContractManager({
           {/* Executive Programme KPI Ribbon. The Files tab stays on the files themselves. */}
           {dossierTab !== 'intake' && (
           <div className="grid-kpi" data-testid="programme-summary-metrics">
-            <div className="kpi" title="100% treaty limit across active layers, with our signed-share exposure shown underneath.">
-              <div className="kpi-label">Exposure / Limit</div>
-              <div className="kpi-val">{fmtMoneyM(d.contract.limit, 1)}</div>
+            <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'limit') : undefined}>
+              <div className="kpi-label">Our Limit</div>
+              <div className="kpi-val">{fmtMoneyM(dossierOurs?.ourLimit, 1)}</div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                Our Share: {fmtMoneyM(d.contract.limit * (d.contract.signedLine || d.contract.writtenLine || 0), 2)}
+                100% limit: {fmtMoneyM(dossierOurs?.limit100, 2)}
               </div>
             </div>
-            <div className="kpi" title="100% treaty deposit premium, with our signed-share GWP shown underneath.">
-              <div className="kpi-label">GWP / Deposit</div>
-              <div className="kpi-val">{fmtMoneyM(d.contract.depositPremium, 2)}</div>
+            <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'premium') : undefined}>
+              <div className="kpi-label">Our Premium</div>
+              <div className="kpi-val">{fmtMoneyM(dossierOurs?.ourPremium, 2)}</div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                Our GWP: {fmtMoneyM(d.contract.depositPremium * (d.contract.signedLine || d.contract.writtenLine || 0), 2)}
+                100% deposit: {fmtMoneyM(dossierOurs?.premium100, 2)}
               </div>
             </div>
             <div className="kpi" title="Rate on Line (Deposit Premium / Limit) alongside Adjusted Expected Loss Ratio (EL / Premium).">
@@ -2006,8 +2033,12 @@ export function ContractManager({
                     <thead>
                       <tr>
                         <SortableTh column="year" sort={uySort} onSort={onUySort}>Underwriting Year</SortableTh>
-                        <SortableTh column="limit" sort={uySort} onSort={onUySort} className="num">Limit</SortableTh>
-                        <SortableTh column="gwp" sort={uySort} onSort={onUySort} className="num">GWP</SortableTh>
+                        <SortableTh column="limit" sort={uySort} onSort={onUySort} className="num" title="Our limit, $M. Prior year is the stored 100% limit times the stored signed line.">
+                          Our Limit
+                        </SortableTh>
+                        <SortableTh column="gwp" sort={uySort} onSort={onUySort} className="num" title="Our premium, $M, on the same share as Our Limit.">
+                          Our Premium
+                        </SortableTh>
                         <SortableTh column="rol" sort={uySort} onSort={onUySort} className="num">ROL</SortableTh>
                         <SortableTh column="signed" sort={uySort} onSort={onUySort} className="num">Signed</SortableTh>
                       </tr>
@@ -2018,16 +2049,22 @@ export function ContractManager({
                           {
                             current: false,
                             label: `Previous UY (${d.contract.treatyYear - 1})`,
-                            limit: draftProfile.priorYearLimitM,
-                            gwp: draftProfile.priorYearPremiumM,
+                            limit:
+                              draftProfile.priorYearLimitM != null && draftProfile.priorYearSignedLine != null
+                                ? draftProfile.priorYearLimitM * draftProfile.priorYearSignedLine
+                                : null,
+                            gwp:
+                              draftProfile.priorYearPremiumM != null && draftProfile.priorYearSignedLine != null
+                                ? draftProfile.priorYearPremiumM * draftProfile.priorYearSignedLine
+                                : null,
                             rol: draftProfile.priorYearRolPct,
                             signed: draftProfile.priorYearSignedLine == null ? null : draftProfile.priorYearSignedLine * 100,
                           },
                           {
                             current: true,
                             label: `Current UY (${d.contract.treatyYear})`,
-                            limit: d.contract.limit,
-                            gwp: d.contract.depositPremium,
+                            limit: dossierOurs?.ourLimit ?? null,
+                            gwp: dossierOurs?.ourPremium ?? null,
                             rol: d.contract.rol * 100,
                             signed: d.contract.signedLine * 100,
                           },
@@ -2053,20 +2090,16 @@ export function ContractManager({
                         row.current ? (
                           <tr key="current">
                             <td style={{ fontWeight: 600 }}>{row.label}</td>
-                            <td className="num" style={{ fontWeight: 600 }}>${d.contract.limit.toFixed(1)}m</td>
-                            <td className="num" style={{ fontWeight: 600 }}>${d.contract.depositPremium.toFixed(2)}m</td>
+                            <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(row.limit, 1)}</td>
+                            <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(row.gwp, 2)}</td>
                             <td className="num" style={{ fontWeight: 600 }}>{(d.contract.rol * 100).toFixed(2)}%</td>
                             <td className="num" style={{ fontWeight: 600 }}>{(d.contract.signedLine * 100).toFixed(0)}%</td>
                           </tr>
                         ) : (
                           <tr key="prior">
                             <td style={{ color: 'var(--text-muted)' }}>{row.label}</td>
-                            <td className="num">
-                              {draftProfile.priorYearLimitM != null ? `$${draftProfile.priorYearLimitM.toFixed(1)}m` : '—'}
-                            </td>
-                            <td className="num">
-                              {draftProfile.priorYearPremiumM != null ? `$${draftProfile.priorYearPremiumM.toFixed(2)}m` : '—'}
-                            </td>
+                            <td className="num">{fmtMoneyM(row.limit, 1)}</td>
+                            <td className="num">{fmtMoneyM(row.gwp, 2)}</td>
                             <td className="num">
                               {draftProfile.priorYearRolPct != null ? `${draftProfile.priorYearRolPct.toFixed(2)}%` : '—'}
                             </td>
@@ -2154,9 +2187,9 @@ export function ContractManager({
                       <SortableTh column="code" sort={renewalSort} onSort={onRenewalSort} title="Unique code">Code</SortableTh>
                       <SortableTh column="programme" sort={renewalSort} onSort={onRenewalSort}>Programme</SortableTh>
                       <SortableTh column="status" sort={renewalSort} onSort={onRenewalSort}>Status</SortableTh>
-                      <SortableTh column="limit" sort={renewalSort} onSort={onRenewalSort} className="num" title="Limit, $M">Lim</SortableTh>
-                      <SortableTh column="dlim" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year limit change, $M">Δ Lim</SortableTh>
-                      <SortableTh column="gwp" sort={renewalSort} onSort={onRenewalSort} className="num" title="Gross written premium, $M">GWP</SortableTh>
+                      <SortableTh column="limit" sort={renewalSort} onSort={onRenewalSort} className="num" title="Our limit, $M">Our Limit</SortableTh>
+                      <SortableTh column="dlim" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year change in our limit, $M">Δ Our Lim</SortableTh>
+                      <SortableTh column="gwp" sort={renewalSort} onSort={onRenewalSort} className="num" title="Our premium, $M, on the same share as Our Limit">Our Premium</SortableTh>
                       <SortableTh column="rol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Rate on line">ROL</SortableTh>
                       <SortableTh column="drol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year ROL change, points">Δ ROL</SortableTh>
                       <SortableTh column="sign" sort={renewalSort} onSort={onRenewalSort} className="num" title="Signed line">Sign</SortableTh>
@@ -2175,11 +2208,11 @@ export function ContractManager({
                         case 'status':
                           return String(row.status);
                         case 'limit':
-                          return row.limit;
+                          return row.ourLimit;
                         case 'dlim':
-                          return row.yoyLimitDeltaM;
+                          return row.yoyOurLimitDeltaM;
                         case 'gwp':
-                          return row.depositPremium;
+                          return row.ourPremium;
                         case 'rol':
                           return row.rolPct;
                         case 'drol':
@@ -2204,11 +2237,11 @@ export function ContractManager({
                         <td style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--accent-soft)' }}>{row.uniqueCode}</td>
                         <td>{row.programmeName}</td>
                         <td><span className={`badge status-${String(row.status).toLowerCase()}`}>{row.status}</span></td>
-                        <td className="num">{fmtMoneyM(row.limit, 1)}</td>
-                        <td className="num" style={{ color: row.yoyLimitDeltaM == null ? 'var(--text-faint)' : row.yoyLimitDeltaM >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
-                          {fmtMoneyM(row.yoyLimitDeltaM, 1, { signed: true })}
+                        <td className="num">{fmtMoneyM(row.ourLimit, 1)}</td>
+                        <td className="num" style={{ color: row.yoyOurLimitDeltaM == null ? 'var(--text-faint)' : row.yoyOurLimitDeltaM >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
+                          {fmtMoneyM(row.yoyOurLimitDeltaM, 1, { signed: true })}
                         </td>
-                        <td className="num">{fmtMoneyM(row.depositPremium, 2)}</td>
+                        <td className="num">{fmtMoneyM(row.ourPremium, 2)}</td>
                         <td className="num">{fmtPct(row.rolPct, 2)}</td>
                         <td className="num" style={{ color: row.yoyRolDeltaPts == null ? 'var(--text-faint)' : row.yoyRolDeltaPts >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
                           {fmtPts(row.yoyRolDeltaPts, 2)}

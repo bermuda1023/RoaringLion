@@ -1,9 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { BusinessPlanSummary } from '../types/businessPlanning';
 import type { PortfolioSnapshotLayer, PortfolioSnapshotProgramme } from '../types/contracts';
+import { SortableTh } from './SortableTh';
 import { fmtMoneyB, fmtMoneyM, fmtRatioPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
-import { SortableTh } from './SortableTh';
 import {
   includedLayerIds,
   normalizeSelection,
@@ -41,6 +41,33 @@ function layerTerms(layer: PortfolioSnapshotLayer): string {
   }
   if (layer.attachment == null) return fmtMoneyM(layer.limit, 1);
   return `${fmtMoneyM(layer.limit, 1)} xs ${fmtMoneyM(layer.attachment, 1)}`;
+}
+
+function sumKnown(values: Array<number | null | undefined>): number | null {
+  const present = values.filter((value): value is number => value != null && Number.isFinite(value));
+  if (!present.length) return null;
+  return present.reduce((sum, value) => sum + value, 0);
+}
+
+function shareTitle(programme: PortfolioSnapshotProgramme, kind: 'limit' | 'premium'): string {
+  const basis = programme.shareBasisLabel || 'Our share';
+  const hundred = kind === 'limit'
+    ? sumKnown(programme.layers.map((layer) => layer.limit)) ?? programme.limit
+    : sumKnown(programme.layers.map((layer) => layer.premium));
+  const noun = kind === 'limit' ? '100% limit' : '100% premium';
+  const money = hundred == null ? 'not stored' : fmtMoneyM(hundred, 1);
+  if (programme.ourShare == null) return `${basis}. ${noun} ${money}.`;
+  return `${noun} ${money} × ${fmtRatioPct(programme.ourShare, 1)} ${basis}.`;
+}
+
+function layerShareTitle(layer: PortfolioSnapshotLayer, kind: 'limit' | 'premium'): string {
+  const basis = layer.shareBasisLabel || 'Our share';
+  const hundred = kind === 'limit' ? layer.limit : layer.premium;
+  const noun = kind === 'limit' ? '100% limit' : '100% premium';
+  const money = hundred == null ? 'not stored' : fmtMoneyM(hundred, 1);
+  const structure = layerTerms(layer);
+  if (layer.ourShare == null) return `${structure}. ${basis}. ${noun} ${money}.`;
+  return `${structure}. ${noun} ${money} × ${fmtRatioPct(layer.ourShare, 1)} ${basis}.`;
 }
 
 function TriBox({
@@ -102,6 +129,7 @@ export function PortfolioScopeModal({
       setKind('ALL');
       setStatus('ALL');
       setExpanded(new Set());
+      setScopeSort(null);
       onLookup({
         bookSource: initial.bookSource,
         plannedPortfolioId: initial.plannedPortfolioId,
@@ -163,7 +191,8 @@ export function PortfolioScopeModal({
       if (column === 'office') return row.office;
       if (column === 'underwriter') return row.underwriter;
       if (column === 'perils') return row.regionPerils.join(', ');
-      if (column === 'limit') return row.limit;
+      if (column === 'ourLimit') return row.ourLimit;
+      if (column === 'ourPremium') return row.ourPremium;
       if (column === 'layers') return row.layers.length;
       return null;
     }),
@@ -378,7 +407,12 @@ export function PortfolioScopeModal({
                 <SortableTh column="office" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Office</SortableTh>
                 <SortableTh column="underwriter" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Underwriter</SortableTh>
                 <SortableTh column="perils" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Perils</SortableTh>
-                <SortableTh column="limit" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Limit</SortableTh>
+                <SortableTh column="ourLimit" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} className="num" style={{ padding: 6 }} title="Our limit, $M. Layer 100% limit times our share, summed.">
+                  Our Limit
+                </SortableTh>
+                <SortableTh column="ourPremium" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} className="num" style={{ padding: 6 }} title="Our premium, $M. Layer 100% deposit premium times the same share, summed.">
+                  Our Premium
+                </SortableTh>
                 <SortableTh column="layers" sort={scopeSort} onSort={(column) => setScopeSort((current) => toggleSort(current, column))} style={{ padding: 6 }}>Layers</SortableTh>
               </tr>
             </thead>
@@ -442,7 +476,12 @@ export function PortfolioScopeModal({
                       <td style={{ padding: 6 }}>{programme.office || '—'}</td>
                       <td style={{ padding: 6 }}>{programme.underwriter || '—'}</td>
                       <td style={{ padding: 6 }}>{programme.regionPerils.join(', ') || '—'}</td>
-                      <td style={{ padding: 6 }}>{fmtMoneyM(programme.limit, 1)}</td>
+                      <td style={{ padding: 6, textAlign: 'right' }} title={shareTitle(programme, 'limit')}>
+                        {fmtMoneyM(programme.ourLimit, 1)}
+                      </td>
+                      <td style={{ padding: 6, textAlign: 'right' }} title={shareTitle(programme, 'premium')}>
+                        {fmtMoneyM(programme.ourPremium, 1)}
+                      </td>
                       <td style={{ padding: 6 }}>
                         {total === 0 ? (allOn ? '1/1' : '0/0') : `${onIds.length}/${total} layers`}
                       </td>
@@ -464,11 +503,17 @@ export function PortfolioScopeModal({
                             <td style={{ padding: '4px 6px' }} colSpan={2}>
                               {layer.label || layer.layerCode || layer.nodeId}
                             </td>
-                            <td style={{ padding: '4px 6px' }} colSpan={3}>
+                            <td style={{ padding: '4px 6px' }} colSpan={3} title={layerShareTitle(layer, 'limit')}>
                               {layerTerms(layer)}
                             </td>
-                            <td style={{ padding: '4px 6px' }} colSpan={2}>
-                              {fmtRatioPct(layer.signedLine, 1)} share
+                            <td style={{ padding: '4px 6px', textAlign: 'right' }} title={layerShareTitle(layer, 'limit')}>
+                              {fmtMoneyM(layer.ourLimit, 1)}
+                            </td>
+                            <td style={{ padding: '4px 6px', textAlign: 'right' }} title={layerShareTitle(layer, 'premium')}>
+                              {fmtMoneyM(layer.ourPremium, 1)}
+                            </td>
+                            <td style={{ padding: '4px 6px', color: 'var(--text-muted)', fontSize: 10 }} title={layerShareTitle(layer, 'limit')}>
+                              {layer.ourShare == null ? '—' : `${fmtRatioPct(layer.ourShare, 1)} ${layer.shareBasisLabel || 'share'}`}
                             </td>
                           </tr>
                         );
@@ -478,7 +523,7 @@ export function PortfolioScopeModal({
               })}
               {sorted.length === 0 && (
                 <tr>
-                  <td colSpan={9} style={{ padding: 16, color: 'var(--text-muted)' }}>
+                  <td colSpan={10} style={{ padding: 16, color: 'var(--text-muted)' }}>
                     {loading ? 'Loading programmes…' : 'No programmes match these filters.'}
                   </td>
                 </tr>

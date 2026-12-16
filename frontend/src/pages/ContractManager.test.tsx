@@ -917,17 +917,15 @@ describe('ContractManager Files tab', () => {
     );
 
     fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
-    expect(await screen.findByTestId('programme-summary-metrics')).toBeTruthy();
-    expect(screen.getByText('Exposure / Limit')).toBeTruthy();
-    expect(screen.getByText('GWP / Deposit')).toBeTruthy();
+    const metrics = await screen.findByTestId('programme-summary-metrics');
+    expect(metrics.textContent).toContain('Our Limit');
+    expect(metrics.textContent).toContain('Our Premium');
     expect(screen.queryByRole('button', { name: 'Watched folder' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Files' }));
 
     expect(await screen.findByTestId('programme-files-section')).toBeTruthy();
     expect(screen.queryByTestId('programme-summary-metrics')).toBeNull();
-    expect(screen.queryByText('Exposure / Limit')).toBeNull();
-    expect(screen.queryByText('GWP / Deposit')).toBeNull();
     expect(screen.queryByText('ROL / Loss Ratio')).toBeNull();
     expect(screen.queryByText('Risk-Adj Rate Change (RARC)')).toBeNull();
     expect(screen.queryByText('Modelled EL (Adj)')).toBeNull();
@@ -942,8 +940,7 @@ describe('ContractManager Files tab', () => {
     expect(input.accept).toContain('.md');
 
     fireEvent.click(screen.getByRole('button', { name: 'Programme Profile' }));
-    expect(await screen.findByTestId('programme-summary-metrics')).toBeTruthy();
-    expect(screen.getByText('Exposure / Limit')).toBeTruthy();
+    expect((await screen.findByTestId('programme-summary-metrics')).textContent).toContain('Our Limit');
   });
 
   it('shows empty exposure, notes, and pricing for a programme with no uploads', async () => {

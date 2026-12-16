@@ -32,6 +32,7 @@ from app.models.enums import (
 )
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_files import files_from_keys
+from app.services.our_share import layer_our_amount, programme_our_amount
 
 
 def is_ilw_programme(structure: StructureType | str, instrument: InstrumentType | str) -> bool:
@@ -343,23 +344,29 @@ def _layer_terms(node: Any) -> tuple[float | None, float | None, float | None]:
 
 
 def layer_snapshot_row(deal: Any, node: Any) -> dict[str, Any]:
-    limit, attachment, premium = _layer_terms(node)
+    _, attachment, _ = _layer_terms(node)
     params = node.params or {}
     share = _opt_num(params.get("placedShare"))
     if share is None:
         share = _opt_num(getattr(deal, "signed_line", None))
     node_type = node.node_type.value if isinstance(node.node_type, NodeType) else str(node.node_type)
     trigger = _opt_num(params.get("trigger")) if node_type == NodeType.ILW_OPTION.value else None
+    ours = layer_our_amount(deal, node)
     return {
         "nodeId": node.node_id,
         "layerCode": str(params.get("layerCode") or ""),
         "label": str(params.get("labelName") or node.label or ""),
         "nodeType": node_type,
-        "limit": limit,
+        "limit": ours.limit_100,
         "attachment": attachment,
         "trigger": trigger,
         "signedLine": share,
-        "premium": premium,
+        "premium": ours.premium_100,
+        "ourLimit": ours.our_limit,
+        "ourPremium": ours.our_premium,
+        "ourShare": ours.share,
+        "shareBasis": ours.basis,
+        "shareBasisLabel": ours.basis_label,
         "regionPerils": list(getattr(deal, "region_perils", []) or []),
     }
 
@@ -382,6 +389,7 @@ def programme_snapshot_row(deal: Any, *, contract: Any | None = None) -> dict[st
     if not unique:
         unique = str(getattr(deal, "programme_id", "") or "")
     layers = [layer_snapshot_row(deal, node) for node in _layer_nodes(deal)]
+    ours = programme_our_amount(deal)
     return {
         "programmeId": deal.programme_id,
         "uniqueCode": unique,
@@ -401,6 +409,11 @@ def programme_snapshot_row(deal: Any, *, contract: Any | None = None) -> dict[st
         "expiryDate": getattr(deal, "expiry_date", None),
         "limit": float(getattr(deal, "limit", 0.0) or 0.0),
         "signedLine": float(getattr(deal, "signed_line", 0.0) or 0.0),
+        "ourLimit": ours.our_limit,
+        "ourPremium": ours.our_premium,
+        "ourShare": ours.share,
+        "shareBasis": ours.basis,
+        "shareBasisLabel": ours.basis_label,
         "defaultIncluded": default_included(deal),
         "layers": layers,
     }

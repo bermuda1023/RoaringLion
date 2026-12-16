@@ -1,0 +1,213 @@
+/**
+ * Our limit and our premium, on one share.
+ *
+ * Mirrors backend/app/services/our_share.py. Bound, planned, declined, NTU, and
+ * expired deals use the signed line (a planned book's target is already on the
+ * placed share). A stored zero stays zero. Other statuses use an estimated
+ * signed line when one is stored, otherwise a positive signed line, otherwise
+ * the written line. A missing share is not replaced with 100%.
+ */
+
+export type ShareBasis = 'SIGNED' | 'ESTIMATED_SIGNED' | 'WRITTEN';
+
+export interface ShareAmount {
+  limit100: number | null;
+  premium100: number | null;
+  share: number | null;
+  basis: ShareBasis;
+  basisLabel: string;
+  ourLimit: number | null;
+  ourPremium: number | null;
+  uniformShare: boolean;
+}
+
+export interface ShareDeal {
+  status?: string | null;
+  signedLine?: number | null;
+  estimatedSignedLine?: number | null;
+  writtenLine?: number | null;
+  limit?: number | null;
+  depositPremium?: number | null;
+  graph?: { nodes?: ShareNode[] | null } | null;
+}
+
+interface ShareNode {
+  nodeType?: string | null;
+  params?: Record<string, unknown> | null;
+}
+
+const LAYER_LIMIT_KEYS: Record<string, string> = {
+  OCC_XL: 'occLimit',
+  AGG_XL: 'aggLimit',
+  ILW_OPTION: 'limit',
+  QUOTA_SHARE: 'aggCap',
+  AGG_QUOTA_SHARE: 'aggCap',
+};
+const SIGNED_STATUSES = new Set(['BOUND', 'BOUND_FOR_OPS', 'PLANNED', 'DECLINED', 'NTU', 'EXPIRED']);
+const DUST = 1e-9;
+
+function opt(value: unknown): number | null {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function round6(value: number): number {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+function sumPresent(values: unknown[]): number | null {
+  const present = values.map(opt).filter((n): n is number => n != null);
+  if (!present.length) return null;
+  return present.reduce((sum, n) => sum + n, 0);
+}
+
+function paramsOf(node: ShareNode | null | undefined): Record<string, unknown> {
+  return node?.params ?? {};
+}
+
+function layerHundred(node: ShareNode): { limit100: number | null; premium100: number | null } {
+  const kind = node.nodeType ?? '';
+  const params = paramsOf(node);
+  if (kind === 'CASCADING_TOWER') {
+    const subs = Array.isArray(params.layers) ? (params.layers as Record<string, unknown>[]) : [];
+    if (!subs.length) {
+      return { limit100: opt(params.occLimit ?? params.limit), premium100: opt(params.depositPremium) };
+    }
+    return {
+      limit100: sumPresent(subs.map((sub) => sub?.occLimit)),
+      premium100: sumPresent(subs.map((sub) => sub?.depositPremium)),
+    };
+  }
+  let limit: number | null = null;
+  if (kind === 'SURPLUS_SHARE') {
+    limit = opt(params.occLimit);
+    if (limit == null) limit = opt(params.limit);
+  } else {
+    const key = LAYER_LIMIT_KEYS[kind] ?? 'occLimit';
+    limit = opt(params[key]);
+    if (limit == null && !(kind in LAYER_LIMIT_KEYS)) limit = opt(params.limit);
+  }
+  return { limit100: limit, premium100: opt(params.depositPremium) };
+}
+
+function placedShare(node: ShareNode | null): number | null {
+  if (!node) return null;
+  const params = paramsOf(node);
+  if ((node.nodeType ?? '') === 'CASCADING_TOWER') {
+    const subs = Array.isArray(params.layers) ? (params.layers as Record<string, unknown>[]) : [];
+    if (subs.length) return opt(subs[0]?.placedShare);
+  }
+  return opt(params.placedShare);
+}
+
+function writtenShare(node: ShareNode | null): number | null {
+  if (!node) return null;
+  const params = paramsOf(node);
+  return opt(params.writtenLine) ?? opt(params.authorizedLine);
+}
+
+function layerNodes(deal: ShareDeal): ShareNode[] {
+  return (deal.graph?.nodes ?? []).filter((node) => {
+    const kind = node.nodeType ?? '';
+    return kind in LAYER_LIMIT_KEYS || kind === 'SURPLUS_SHARE' || kind === 'CASCADING_TOWER';
+  });
+}
+
+export function layerShare(deal: ShareDeal, node: ShareNode | null = null): { share: number | null; basis: ShareBasis; basisLabel: string } {
+  const status = String(deal.status ?? '');
+  const params = paramsOf(node);
+  const explicit = placedShare(node);
+  const placed = explicit ?? opt(deal.signedLine);
+  const estimated = (node ? opt(params.estimatedSignedLine) : null) ?? opt(deal.estimatedSignedLine);
+  const written = writtenShare(node) ?? opt(deal.writtenLine);
+
+  if (SIGNED_STATUSES.has(status)) {
+    return { share: placed, basis: 'SIGNED', basisLabel: status === 'PLANNED' ? 'Planned line' : 'Signed line' };
+  }
+  if (estimated != null) return { share: estimated, basis: 'ESTIMATED_SIGNED', basisLabel: 'Estimated signed line' };
+  if (explicit != null) return { share: explicit, basis: 'SIGNED', basisLabel: 'Signed line' };
+  if (placed != null && placed > DUST) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
+  if (written != null) return { share: written, basis: 'WRITTEN', basisLabel: 'Written line' };
+  if (placed != null) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
+  return { share: null, basis: 'SIGNED', basisLabel: 'Signed line' };
+}
+
+function amount(
+  limit100: number | null,
+  premium100: number | null,
+  picked: { share: number | null; basis: ShareBasis; basisLabel: string },
+): ShareAmount {
+  return {
+    limit100,
+    premium100,
+    share: picked.share == null ? null : round6(picked.share),
+    basis: picked.basis,
+    basisLabel: picked.basisLabel,
+    ourLimit: limit100 != null && picked.share != null ? round6(limit100 * picked.share) : null,
+    ourPremium: premium100 != null && picked.share != null ? round6(premium100 * picked.share) : null,
+    uniformShare: true,
+  };
+}
+
+export function layerOurAmount(deal: ShareDeal, node: ShareNode): ShareAmount {
+  const hundred = layerHundred(node);
+  return amount(hundred.limit100, hundred.premium100, layerShare(deal, node));
+}
+
+export function programmeOurAmount(deal: ShareDeal): ShareAmount {
+  const layers = layerNodes(deal);
+  const rows = layers.map((node) => layerOurAmount(deal, node));
+  let picked = layerShare(deal, null);
+  if (rows.length && new Set(rows.map((row) => row.basis)).size === 1) {
+    picked = { share: picked.share, basis: rows[0].basis, basisLabel: rows[0].basisLabel };
+  }
+  const known = rows.map((row) => row.share).filter((share): share is number => share != null);
+  let uniform = known.length > 0 && known.every((share) => Math.abs(share - known[0]) <= DUST) && known.length === rows.length;
+  if (!rows.length) uniform = true;
+
+  const limitRows = rows.filter((row) => row.limit100 != null && row.share != null);
+  const premiumRows = rows.filter((row) => row.premium100 != null && row.share != null);
+  let limit100: number | null;
+  let ourLimit: number | null;
+  let premium100: number | null;
+  let ourPremium: number | null;
+  if (limitRows.length) {
+    limit100 = round6(limitRows.reduce((sum, row) => sum + (row.limit100 ?? 0), 0));
+    ourLimit = round6(limitRows.reduce((sum, row) => sum + (row.ourLimit ?? 0), 0));
+  } else {
+    limit100 = opt(deal.limit);
+    ourLimit = limit100 != null && picked.share != null ? round6(limit100 * picked.share) : null;
+  }
+  if (premiumRows.length) {
+    premium100 = round6(premiumRows.reduce((sum, row) => sum + (row.premium100 ?? 0), 0));
+    ourPremium = round6(premiumRows.reduce((sum, row) => sum + (row.ourPremium ?? 0), 0));
+  } else {
+    premium100 = opt(deal.depositPremium);
+    ourPremium = premium100 != null && picked.share != null ? round6(premium100 * picked.share) : null;
+  }
+
+  let shown = uniform && known.length ? known[0] : !rows.length ? picked.share : null;
+  if (rows.length && !uniform) shown = null;
+  let basisLabel = picked.basisLabel;
+  if (rows.length && new Set(rows.map((row) => row.basis)).size > 1) basisLabel = 'Our share';
+  return {
+    limit100,
+    premium100,
+    share: shown == null ? null : round6(shown),
+    basis: picked.basis,
+    basisLabel,
+    ourLimit,
+    ourPremium,
+    uniformShare: rows.length ? uniform : true,
+  };
+}
+
+export function ourShareTitle(amount: ShareAmount, kind: 'limit' | 'premium'): string {
+  const hundred = kind === 'limit' ? amount.limit100 : amount.premium100;
+  const noun = kind === 'limit' ? '100% limit' : '100% premium';
+  const money = hundred == null ? 'not stored' : `$${hundred.toLocaleString('en-US', { maximumFractionDigits: 2 })}m`;
+  if (amount.share == null) return `${amount.basisLabel}. ${noun} ${money}.`;
+  const pct = `${(amount.share * 100).toLocaleString('en-US', { maximumFractionDigits: 2 })}%`;
+  return `${noun} ${money} × ${pct} ${amount.basisLabel}.`;
+}

@@ -252,6 +252,11 @@ class RenewalChainRow(CamelModel):
     yoy_limit_delta_m: float | None = None
     yoy_rol_delta_pts: float | None = None
     yoy_premium_delta_m: float | None = None
+    our_limit: float | None = None
+    our_premium: float | None = None
+    share_basis: str | None = None
+    yoy_our_limit_delta_m: float | None = None
+    yoy_our_premium_delta_m: float | None = None
     is_current: bool = False
 
 
