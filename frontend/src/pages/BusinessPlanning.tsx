@@ -1211,7 +1211,20 @@ export function BusinessPlanning({
             </div>
 
             <div className="table-wrap">
-              <table className="dense-table">
+              <table className="dense-table plan-deals-table">
+                <colgroup>
+                  <col className="plan-col-cedent" />
+                  <col className="plan-col-programme" />
+                  <col className="plan-col-action" />
+                  <col className="plan-col-term" />
+                  <col className="plan-col-nonrenew" />
+                  <col className="plan-col-rate" />
+                  <col className="plan-col-exp" />
+                  <col className="plan-col-line" />
+                  <col className="plan-col-limit" />
+                  <col className="plan-col-prem" />
+                  <col className="plan-col-rol" />
+                </colgroup>
                 <thead>
                   <tr>
                     <SortableTh column="cedent" sort={dealSort} onSort={(c) => setDealSort((s) => toggleSort(s, c))}>
@@ -1435,12 +1448,17 @@ export function BusinessPlanning({
                         </tr>
 
                         {expanded && (
-                          <tr>
-                            <td colSpan={11} style={{ background: 'var(--surface-2)', padding: '8px 14px' }}>
-                              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 6, color: 'var(--accent-soft)' }}>
-                                Layer Structure &amp; Terms — {d.cedentName} ({d.programmeName})
-                              </div>
-                              <table className="dense-table">
+                          <tr className="plan-layer-expand">
+                            <td colSpan={11} className="plan-layer-expand-cell">
+                              <div className="plan-layer-fit">
+                                <div className="plan-layer-title">
+                                  Layer Structure &amp; Terms — {d.cedentName} ({d.programmeName})
+                                </div>
+                                <div className="plan-layer-scroll">
+                              <table className="dense-table plan-layer-table">
+                                <colgroup>
+                                  <col className="plan-layer-col-drop" />
+                                </colgroup>
                                 <thead>
                                   <tr>
                                     <th>Drop</th>
@@ -1586,6 +1604,8 @@ export function BusinessPlanning({
                                   })}
                                 </tbody>
                               </table>
+                                </div>
+                              </div>
                             </td>
                           </tr>
                         )}

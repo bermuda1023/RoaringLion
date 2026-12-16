@@ -249,6 +249,11 @@ describe('BusinessPlanning workbench', () => {
     // Expand deal row to inspect & edit individual layer attachment/ROL
     fireEvent.click(screen.getByText('Farmers Group'));
     const attachInput = await screen.findByLabelText('Attachment for L1');
+    const layerTable = attachInput.closest('table');
+    expect(layerTable?.classList.contains('plan-layer-table')).toBe(true);
+    expect(layerTable?.querySelector('col.plan-layer-col-drop')).toBeTruthy();
+    expect(layerTable?.closest('.plan-layer-scroll')).toBeTruthy();
+    expect(layerTable?.closest('td')?.getAttribute('colspan')).toBe('11');
     fireEvent.change(attachInput, { target: { value: '100' } });
 
     // Add a bulk market rule via preset
