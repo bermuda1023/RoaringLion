@@ -115,7 +115,7 @@ describe('Portfolio return on capital', () => {
     expect(screen.getByTestId('deal-roc-chart').getAttribute('data-with-line')).toBe('solid');
     expect(screen.getByTestId('deal-roc-chart').getAttribute('data-without-line')).toBe('dashed');
     const drawn = lastChart();
-    expect(drawn.series?.map((series) => series.name)).toEqual(['With', 'Without']);
+    expect(drawn.series?.map((series) => series.name)).toEqual(['With Deal', 'Without Deal']);
     expect(drawn.series?.map((series) => series.lineStyle?.type)).toEqual(['solid', 'dashed']);
     expect(drawn.series?.[0]?.lineStyle?.color).toBe(chartTheme.brass);
     expect(drawn.series?.[1]?.lineStyle?.color).toBe(chartTheme.blue);
@@ -127,20 +127,22 @@ describe('Portfolio return on capital', () => {
     expect(screen.getByTestId('deal-roc-delta').textContent).toBe('0.0 bps');
     expect(screen.getByTestId('deal-roc-marginal').textContent).toBe('10.00%');
     expect(screen.getByRole('columnheader', { name: 'Return Period' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'Without Capital' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'With Capital' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'Δ Capital' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'Without RoC' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'With RoC' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'Delta (bps)' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'AEP (Without Deal)' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'AEP (With Deal)' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'TVaR (Without Deal)' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'TVaR (With Deal)' })).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Capital (Without Deal)' })).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: 'Delta (bps)' })).toBeNull();
+    expect(screen.getByRole('columnheader', { name: 'RoC (Without Deal)' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'RoC (With Deal)' })).toBeTruthy();
     expect(screen.getByRole('columnheader', { name: 'Marginal RoC' })).toBeTruthy();
     expect(screen.getByTestId('deal-roc-row-200').textContent).toContain('Capital-reducing');
     expect(screen.getByTestId('deal-roc-row-200').textContent).toContain('1-in-200');
     expect(screen.getByTestId('deal-roc-row-250').textContent).toContain('1-in-250');
 
     const tooltip = drawn.tooltip?.formatter?.([{ dataIndex: 1 }]);
-    expect(tooltip).toContain('Without RoC');
-    expect(tooltip).toContain('With RoC');
+    expect(tooltip).toContain('RoC (Without Deal)');
+    expect(tooltip).toContain('RoC (With Deal)');
     expect(tooltip).toContain('Delta (bps)');
     expect(tooltip).toContain('Expected profit');
     expect(tooltip).toContain('Capital');
@@ -155,6 +157,9 @@ describe('Portfolio return on capital', () => {
 
     fireEvent.change(screen.getByLabelText('Capital basis'), { target: { value: 'ECONOMIC' } });
     expect(screen.getByTestId('deal-roc-profile').textContent).toContain('Economic Capital');
+    expect(screen.getByRole('columnheader', { name: 'Capital (Without Deal)' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'Capital (With Deal)' })).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Delta (bps)' })).toBeNull();
 
     fireEvent.change(screen.getByLabelText('Capital basis'), { target: { value: 'COLLATERAL' } });
     expect(screen.getByText('Collateral does not change with the return period.')).toBeTruthy();
@@ -175,7 +180,7 @@ describe('Portfolio return on capital', () => {
 
   it('sorts the comparison table from the column head', () => {
     render(<DealRocProfile profile={profile()} tail="AEP" currency="USD" />);
-    const withHeader = screen.getByRole('columnheader', { name: 'With RoC' });
+    const withHeader = screen.getByRole('columnheader', { name: 'RoC (With Deal)' });
     const sortButton = withHeader.querySelector('button');
     expect(sortButton).toBeTruthy();
     fireEvent.click(sortButton!);

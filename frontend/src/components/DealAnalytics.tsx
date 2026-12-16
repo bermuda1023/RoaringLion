@@ -282,7 +282,6 @@ export function DealAnalytics({
   const [horizon, setHorizon] = useState<BookHorizon>('current');
   const [netting, setNetting] = useState<Netting>('net');
   const [basis, setBasis] = useState<TailBasis>('AEP');
-  const [marginalSort, setMarginalSort] = useState<TableSort | null>(null);
   const [statistic, setStatistic] = useState<LossStatistic>('exceedance');
   const [dimension, setDimension] = useState<EpDimension>('TOTAL');
   const [lineDraft, setLineDraft] = useState('');
@@ -437,7 +436,7 @@ export function DealAnalytics({
               <div className="kpi-sub">
                 {shown.marginal.returnImproves ? 'Expected return improves' : 'Expected return does not improve'}
                 {' · '}
-                with {fmtMoneyM(shown.marginal.withProfit, 2)} / without {fmtMoneyM(shown.marginal.withoutProfit, 2)}
+                With Deal {fmtMoneyM(shown.marginal.withProfit, 2)} · Without Deal {fmtMoneyM(shown.marginal.withoutProfit, 2)}
               </div>
             </div>
             <div className="kpi" data-testid="deal-retro-drag">
@@ -460,93 +459,48 @@ export function DealAnalytics({
             </div>
           </div>
 
-          <DealRocProfile profile={shown.marginal.portfolioRoc} tail={basis} currency={data.currency} />
-
-          <h3 className="deal-section-title">Tail loss</h3>
-          <div className="deal-charts">
-            <section>
-              <div className="deal-chart-title">
-                {shown.primary.label} {basis} {statisticLabel(statistic)}
-              </div>
-              <PortfolioEpChart
-                epCurve={shown.primary.pack.epCurve}
-                slices={slicesFor(shown.primary.pack, dimension)}
-                dimension={dimension}
-                metric={metricFor(basis, statistic)}
-                primaryLabel={view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
-                currency={data.currency}
-                pairMeasures
-                compact
-              />
-            </section>
-            <section>
-              <div className="deal-chart-title" data-testid="deal-marginal">
-                With and without
-                {' · '}
-                {view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
-                {' · '}
-                {basis} {statisticLabel(statistic)}
-              </div>
-              <div data-testid="deal-marginal-chart">
-                <PortfolioCompareEpChart
-                  epDeltas={shown.marginal.epDeltas}
-                  labelA="With deal"
-                  labelB="Without deal"
-                  curveMode="matched"
-                  views={shown.marginalViews}
-                  metric={metricFor(basis, statistic)}
-                  currency={data.currency}
-                  compact
-                />
-              </div>
-            </section>
-          </div>
-          <div className="table-wrap">
-            <table className="dense-table" data-testid="deal-marginal-table">
-              <thead>
-                <tr>
-                  <SortableTh column="rp" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))}>Return</SortableTh>
-                  <SortableTh column="without" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">Without {basis}</SortableTh>
-                  <SortableTh column="with" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">With {basis}</SortableTh>
-                  <SortableTh column="delta" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">Delta</SortableTh>
-                  <SortableTh column="tvWithout" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">Without TVaR</SortableTh>
-                  <SortableTh column="tvWith" sort={marginalSort} onSort={(column) => setMarginalSort((current) => toggleSort(current, column))} className="num">With TVaR</SortableTh>
-                </tr>
-              </thead>
-              <tbody>
-                {sortBy(shown.marginal.epDeltas, marginalSort, (row, column) => {
-                  const lossA = basis === 'OEP' ? row.oepA : row.aepA;
-                  const lossB = basis === 'OEP' ? row.oepB : row.aepB;
-                  const lossD = basis === 'OEP' ? row.deltaOep : row.deltaAep;
-                  const tvA = basis === 'OEP' ? row.oepTvarA : row.aepTvarA;
-                  const tvB = basis === 'OEP' ? row.oepTvarB : row.aepTvarB;
-                  if (column === 'rp') return row.returnPeriod;
-                  if (column === 'without') return lossB;
-                  if (column === 'with') return lossA;
-                  if (column === 'delta') return lossD;
-                  if (column === 'tvWithout') return tvB;
-                  if (column === 'tvWith') return tvA;
-                  return null;
-                }).map((row) => {
-                  const lossA = basis === 'OEP' ? row.oepA : row.aepA;
-                  const lossB = basis === 'OEP' ? row.oepB : row.aepB;
-                  const lossD = basis === 'OEP' ? row.deltaOep : row.deltaAep;
-                  const tvA = basis === 'OEP' ? row.oepTvarA : row.aepTvarA;
-                  const tvB = basis === 'OEP' ? row.oepTvarB : row.aepTvarB;
-                  return (
-                    <tr key={row.returnPeriod}>
-                      <td>1-in-{fmtNum(row.returnPeriod, 0)}</td>
-                      <td className="num">{fmtMoneyM(lossB, 2)}</td>
-                      <td className="num">{fmtMoneyM(lossA, 2)}</td>
-                      <td className="num">{fmtMoneyM(lossD, 2)}</td>
-                      <td className="num">{fmtMoneyM(tvB, 2)}</td>
-                      <td className="num">{fmtMoneyM(tvA, 2)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <DealRocProfile
+            profile={shown.marginal.portfolioRoc}
+            tail={basis}
+            currency={data.currency}
+            epDeltas={shown.marginal.epDeltas}
+            charts={(
+              <>
+                <section>
+                  <div className="deal-chart-title">
+                    Standalone {basis} {statisticLabel(statistic)}
+                  </div>
+                  <PortfolioEpChart
+                    epCurve={shown.primary.pack.epCurve}
+                    slices={slicesFor(shown.primary.pack, dimension)}
+                    dimension={dimension}
+                    metric={metricFor(basis, statistic)}
+                    primaryLabel={view === 'ADJUSTED' ? 'Adjusted' : 'Unadjusted'}
+                    currency={data.currency}
+                    pairMeasures
+                    compact
+                  />
+                </section>
+                <section>
+                  <div className="deal-chart-title" data-testid="deal-marginal">
+                    Portfolio {basis} {statisticLabel(statistic)}
+                  </div>
+                  <div data-testid="deal-marginal-chart">
+                    <PortfolioCompareEpChart
+                      epDeltas={shown.marginal.epDeltas}
+                      labelA="With Deal"
+                      labelB="Without Deal"
+                      curveMode="matched"
+                      views={shown.marginalViews}
+                      metric={metricFor(basis, statistic)}
+                      currency={data.currency}
+                      compact
+                    />
+                  </div>
+                </section>
+              </>
+            )}
+          />
 
           <UpcomingRetroPurchase
             programmeId={data.programmeId}

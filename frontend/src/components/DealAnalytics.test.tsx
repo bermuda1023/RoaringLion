@@ -174,12 +174,13 @@ describe('Deal analytics exceedance charts', () => {
     expect((screen.getByLabelText('Tail basis') as HTMLSelectElement).value).toBe('AEP');
     expect((screen.getByLabelText('Loss statistic') as HTMLSelectElement).value).toBe('exceedance');
     expect(screen.getByTestId('portfolio-compare-ep-chart').getAttribute('data-series')).toBe(
-      'With deal · Adjusted AEP|Without deal · Adjusted AEP',
+      'With Deal · Adjusted AEP|Without Deal · Adjusted AEP',
     );
-    expect(screen.getByTestId('deal-marginal').textContent).toContain('Adjusted · AEP exceedance');
-    expect(screen.getByRole('columnheader', { name: 'Without AEP' })).toBeTruthy();
+    expect(screen.getByTestId('deal-marginal').textContent).toContain('Portfolio AEP exceedance');
+    expect(screen.getByRole('columnheader', { name: 'AEP (Without Deal)' })).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Delta' })).toBeNull();
     expect(lastChart((option) => option.series[0]?.name === 'Adjusted AEP')?.series[0]?.lineStyle?.color).toBe(chartTheme.brass);
-    expect(lastChart((option) => option.series[0]?.name === 'With deal · Adjusted AEP')?.series.map((series) => series.lineStyle?.color)).toEqual([
+    expect(lastChart((option) => option.series[0]?.name === 'With Deal · Adjusted AEP')?.series.map((series) => series.lineStyle?.color)).toEqual([
       chartTheme.brass,
       chartTheme.brass,
     ]);
@@ -189,16 +190,17 @@ describe('Deal analytics exceedance charts', () => {
     fireEvent.change(screen.getByLabelText('Loss statistic'), { target: { value: 'tvar' } });
     await waitFor(() => expect(screen.getByTestId('portfolio-ep-chart').getAttribute('data-series')).toBe('Unadjusted OEP TVaR'));
     expect(screen.getByTestId('portfolio-compare-ep-chart').getAttribute('data-series')).toBe(
-      'With deal · Unadjusted OEP TVaR|Without deal · Unadjusted OEP TVaR',
+      'With Deal · Unadjusted OEP TVaR|Without Deal · Unadjusted OEP TVaR',
     );
     expect(lastChart((option) => option.series[0]?.name === 'Unadjusted OEP TVaR')?.series[0]?.lineStyle?.color).toBe(chartTheme.slate);
-    const marginal = lastChart((option) => option.series[0]?.name === 'With deal · Unadjusted OEP TVaR');
+    const marginal = lastChart((option) => option.series[0]?.name === 'With Deal · Unadjusted OEP TVaR');
     expect(marginal?.series.map((series) => series.name)).toEqual([
-      'With deal · Unadjusted OEP TVaR',
-      'Without deal · Unadjusted OEP TVaR',
+      'With Deal · Unadjusted OEP TVaR',
+      'Without Deal · Unadjusted OEP TVaR',
     ]);
     expect(marginal?.series.map((series) => series.lineStyle?.color)).toEqual([chartTheme.slate, chartTheme.slate]);
-    expect(screen.getByRole('columnheader', { name: 'Without OEP' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'OEP (Without Deal)' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'TVaR (Without Deal)' })).toBeTruthy();
 
     for (const [dimension, seriesName] of [
       ['PERIL', 'Wind'],
@@ -208,7 +210,7 @@ describe('Deal analytics exceedance charts', () => {
       fireEvent.change(screen.getByLabelText('EP split'), { target: { value: dimension } });
       await waitFor(() => expect(screen.getByTestId('portfolio-ep-chart').getAttribute('data-series')).toBe(seriesName));
       expect(screen.getByTestId('portfolio-compare-ep-chart').getAttribute('data-series')).toBe(
-        'With deal · Unadjusted OEP TVaR|Without deal · Unadjusted OEP TVaR',
+        'With Deal · Unadjusted OEP TVaR|Without Deal · Unadjusted OEP TVaR',
       );
       const split = lastChart((option) => option.series.length === 1 && option.series[0]?.name === seriesName);
       expect(split?.series[0]?.data).toEqual([175, 160]);

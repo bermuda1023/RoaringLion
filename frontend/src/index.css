@@ -2075,7 +2075,7 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
 }
 .deal-charts {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px 12px;
   align-items: start;
   margin-bottom: 6px;
@@ -2084,48 +2084,30 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
   margin: 2px 0 10px;
   padding-top: 2px;
 }
-.deal-roc-head {
+.deal-roc-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  justify-content: space-between;
-  gap: 8px 12px;
-  margin-bottom: 6px;
+  gap: 8px 16px;
+  margin-bottom: 8px;
 }
 .deal-roc-note {
-  flex: 1 1 280px;
+  flex: 1 1 220px;
   margin: 0;
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.35;
 }
-.deal-roc-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(240px, 0.7fr);
-  gap: 10px;
-  align-items: stretch;
-  margin-bottom: 8px;
-}
 .deal-roc-benchmark {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px 10px;
-  background: var(--surface);
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.deal-roc-benchmark-label {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 12px;
-  color: var(--text-muted);
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 14px;
 }
 .deal-roc-metrics {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
 }
 .deal-roc-metric-label {
   font-size: 11px;
@@ -2133,24 +2115,18 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
   color: var(--text-muted);
 }
 .deal-roc-metric-value {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 650;
   line-height: 1.25;
   margin-top: 1px;
 }
-.deal-roc-sub {
-  margin: 0;
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.35;
-}
-.deal-analytics .deal-roc .chart-box { height: 268px; }
 .deal-roc-flat {
+  flex: 1 1 100%;
   color: var(--text-muted);
 }
-@container deal (max-width: 760px) {
-  .deal-roc-layout { grid-template-columns: minmax(0, 1fr); }
-  .deal-analytics .deal-roc .chart-box { height: 240px; }
+.deal-analytics .deal-charts .chart-box { height: 240px; }
+@container deal (max-width: 960px) {
+  .deal-charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .deal-chart-title,
 .deal-section-title {
@@ -2158,6 +2134,9 @@ tr.row-conflict-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warning)
   font-size: 12px;
   line-height: 1.3;
   margin: 0 0 4px;
+}
+.deal-charts .deal-chart-title {
+  min-height: 2.6em;
 }
 .deal-section-title { margin-top: 8px; }
 .deal-analytics .chart-box { height: 208px; }
