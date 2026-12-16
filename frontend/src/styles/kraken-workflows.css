@@ -213,6 +213,11 @@
   font-variant-numeric: tabular-nums;
 }
 
+.kraken-optimizer .frontier-shortfall {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .kraken-optimizer .hurdle-strip {
   display: flex;
   flex-wrap: wrap;

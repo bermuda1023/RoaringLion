@@ -78,14 +78,20 @@ import {
   Y_AXIS_OPTIONS,
   axesForObjective,
   canShowTangent,
+  clampFrontierIndex,
   collateralReturnPct,
   detectActivePreset,
   findObjectivePeak,
   formatRatioDual,
   formatRatioHeadline,
+  frontierPointLabel,
+  frontierShortfallNote,
   getRatioValue,
+  navigableFrontier,
+  navigableIndexForFrontierSlot,
   objectiveHighlight,
   objectivePeakLabel,
+  stepFrontierIndex,
   type FrontierPreset,
 } from '../utils/frontierMetrics';
 import { indexByKey } from '../utils/optimizerBaseline';
@@ -982,8 +988,10 @@ export function PortfolioOptimizer({
       setLastSolvedConstraintSig(sig);
       setForkedBranchMsg(null);
       setStoredPortfolioId(null);
+      const nav = navigableFrontier(res.frontier);
       const peak = findObjectivePeak(res.frontier, objective);
-      setSelectedIdx(peak ? peak.pointIndex : res.recommendedIndex);
+      const peakIdx = peak ? nav.indexOf(peak) : -1;
+      setSelectedIdx(peakIdx >= 0 ? peakIdx : clampFrontierIndex(res.recommendedIndex, nav.length));
       applyObjectiveAxes(objective);
       qc.invalidateQueries({ queryKey: ['optimizerPortfolios'] });
     },
@@ -1028,16 +1036,22 @@ export function PortfolioOptimizer({
   });
 
   const data = exploreMut.data?.res;
+  const navPoints = useMemo(() => (data ? navigableFrontier(data.frontier) : []), [data]);
+  const pointCount = navPoints.length;
+  const safeIdx = clampFrontierIndex(selectedIdx, pointCount);
 
   // A collateral objective must not keep the fund-capital ROC axis. Mean ROC stays a manual choice.
+  // The scrubber index is a position in the navigable list, never a raw pointIndex and never the requested count.
   useEffect(() => {
     applyObjectiveAxes(objective);
     if (!data) return;
+    const nav = navigableFrontier(data.frontier);
     const peak = findObjectivePeak(data.frontier, objective);
-    if (peak) setSelectedIdx(peak.pointIndex);
+    const peakIdx = peak ? nav.indexOf(peak) : -1;
+    if (peakIdx >= 0) setSelectedIdx(peakIdx);
+    else setSelectedIdx((current) => clampFrontierIndex(current, nav.length));
   }, [objective, data]);
-  const activePoint: FrontierExplorerPoint | null =
-    data && data.frontier.length ? data.frontier[Math.min(selectedIdx, data.frontier.length - 1)] : null;
+  const activePoint: FrontierExplorerPoint | null = pointCount ? navPoints[safeIdx] : null;
   const tailShareKey = activePoint
     ? activePoint.layers.map((layer) => `${layer.programmeId}:${layer.layerId}:${layer.optimalShare}`).join('|')
     : '';
@@ -1082,7 +1096,11 @@ export function PortfolioOptimizer({
     () => (data ? findObjectivePeak(data.frontier, objective) : null),
     [data, objective],
   );
-  const isAtPeak = !!activePoint && !!peakPoint && activePoint.pointIndex === peakPoint.pointIndex;
+  const isAtPeak = !!activePoint && !!peakPoint && activePoint === peakPoint;
+  const peakNavIdx = peakPoint ? navPoints.indexOf(peakPoint) : -1;
+  const peakDisplay = peakNavIdx >= 0 ? peakNavIdx + 1 : 0;
+  const shortfall = data ? frontierShortfallNote(data.frontier.length, pointCount, numPoints) : null;
+  const activeFrontierIndex = activePoint && data ? data.frontier.indexOf(activePoint) : -1;
 
   const applyPreset = (preset: FrontierPreset) => {
     setXKey(preset.xKey);
@@ -1408,6 +1426,11 @@ export function PortfolioOptimizer({
   const storedPoint =
     storedDetailQ.data && storedDetailQ.data.resultId === selectedStoredId ? storedDetailQ.data.point : null;
   const portfolioPoint = selectedStoredId ? storedPoint : activePoint;
+  const portfolioPointNumber = portfolioPoint
+    ? portfolioPoint === activePoint
+      ? safeIdx + 1
+      : portfolioPoint.pointIndex + 1
+    : 0;
   const liveInputs = useMemo(
     () => solvedInputsFromCall(optimizerPayload, constraints, portfolioPolicy),
     [optimizerPayload, constraints, portfolioPolicy],
@@ -2671,40 +2694,86 @@ export function PortfolioOptimizer({
                     )}
                   </div>
                   <p className="decision-rec">
-                    {peakPoint
-                      ? `Recommendation is point ${peakPoint.pointIndex + 1} of ${data.frontier.length}, ${objectivePeakDetail(objective, peakPoint.metrics)}.`
+                    {peakPoint && peakDisplay > 0
+                      ? `Recommendation is point ${peakDisplay} of ${pointCount}, ${objectivePeakDetail(objective, peakPoint.metrics)}.`
                       : 'Run the frontier to see a recommendation.'}
                   </p>
                 </div>
                 {/* Interactive Frontier Scrubber + Quick Actions */}
                 <div className="frontier-scrub">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                    <span className="frontier-point">
-                      Point #{activePoint.pointIndex + 1} / {data.frontier.length}
+                    <span className="frontier-point" data-testid="frontier-point-label">
+                      {frontierPointLabel(safeIdx, pointCount)}
                     </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ height: 30, fontSize: 12 }}
+                      aria-label="Previous frontier point"
+                      disabled={safeIdx <= 0}
+                      onClick={() => setSelectedIdx((current) => stepFrontierIndex(current, -1, pointCount))}
+                    >
+                      Prev
+                    </button>
                     <input
                       type="range"
                       aria-label="Frontier point scrubber"
+                      aria-valuemin={0}
+                      aria-valuemax={Math.max(0, pointCount - 1)}
+                      aria-valuenow={pointCount === 0 ? 0 : safeIdx}
+                      aria-valuetext={frontierPointLabel(safeIdx, pointCount)}
                       min={0}
-                      max={data.frontier.length - 1}
-                      value={selectedIdx}
-                      onChange={(e) => setSelectedIdx(Number(e.target.value))}
+                      max={Math.max(0, pointCount - 1)}
+                      step={1}
+                      value={pointCount === 0 ? 0 : safeIdx}
+                      disabled={pointCount <= 1}
+                      onChange={(e) => setSelectedIdx(clampFrontierIndex(Number(e.target.value), pointCount))}
+                      onKeyDown={(event) => {
+                        if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+                          event.preventDefault();
+                          setSelectedIdx((current) => stepFrontierIndex(current, 1, pointCount));
+                        } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+                          event.preventDefault();
+                          setSelectedIdx((current) => stepFrontierIndex(current, -1, pointCount));
+                        } else if (event.key === 'Home') {
+                          event.preventDefault();
+                          setSelectedIdx(0);
+                        } else if (event.key === 'End') {
+                          event.preventDefault();
+                          setSelectedIdx(Math.max(0, pointCount - 1));
+                        }
+                      }}
                       style={{ width: 160 }}
                     />
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ height: 30, fontSize: 12 }}
+                      aria-label="Next frontier point"
+                      disabled={pointCount === 0 || safeIdx >= pointCount - 1}
+                      onClick={() => setSelectedIdx((current) => stepFrontierIndex(current, 1, pointCount))}
+                    >
+                      Next
+                    </button>
                     <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {activePoint.solver} · {activePoint.status} · {data.computeMs} ms ({data.frontier.length} solves)
+                      {activePoint.solver} · {activePoint.status} · {data.computeMs} ms
                     </span>
+                    {shortfall && (
+                      <span className="frontier-shortfall" data-testid="frontier-shortfall">
+                        {shortfall}
+                      </span>
+                    )}
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                    {peakPoint && (
+                    {peakPoint && peakDisplay > 0 && (
                       <button
                         type="button"
                         className={`btn btn-peak ${isAtPeak ? 'at-peak' : ''}`}
-                        onClick={() => setSelectedIdx(peakPoint.pointIndex)}
+                        onClick={() => setSelectedIdx(peakNavIdx)}
                         title={`Jump to the frontier point that wins ${objectivePeakLabel(objective)}`}
                       >
                         {`${isAtPeak ? '★ At Peak' : '★ Jump to Peak'} ${objectivePeakLabel(objective)} (#${
-                          peakPoint.pointIndex + 1
+                          peakDisplay
                         } · ${objectivePeakDetail(objective, peakPoint.metrics)})`}
                       </button>
                     )}
@@ -2976,11 +3045,13 @@ export function PortfolioOptimizer({
                     <ParetoFrontierChart
                       initial={data.initialPortfolio}
                       frontier={data.frontier}
-                      selectedIndex={activePoint.pointIndex}
+                      selectedIndex={activeFrontierIndex >= 0 ? activeFrontierIndex : 0}
                       xKey={xKey}
                       yKey={yKey}
                       showTangent={showTangent}
-                      onSelectPoint={setSelectedIdx}
+                      onSelectPoint={(frontierIndex) =>
+                        setSelectedIdx(navigableIndexForFrontierSlot(data.frontier, frontierIndex))
+                      }
                       markedPeak={peakPoint}
                       markedPeakLabel={objectivePeakLabel(objective)}
                     />
@@ -3393,7 +3464,7 @@ export function PortfolioOptimizer({
             <PortfolioStatusSummary layers={portfolioPoint.layers} stale={selectedStoredId ? false : resultIsStale} />
             <div className="panel" style={{ marginBottom: 14 }}>
               <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 8 }}>
-                Layer Summary — Frontier Point #{portfolioPoint.pointIndex + 1} (TVaR 250: $
+                Layer Summary — Frontier Point #{portfolioPointNumber} (TVaR 250: $
                 {portfolioPoint.metrics.tvar250M.toFixed(1)}m · Exp Return: ${portfolioPoint.metrics.expectedProfitM.toFixed(2)}m · Ret/TVaR 250:{' '}
                 {formatRatioDual(getRatioValue(portfolioPoint.metrics, 'returnToTvar250'))})
               </div>

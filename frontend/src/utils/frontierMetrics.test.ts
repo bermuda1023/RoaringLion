@@ -10,12 +10,18 @@ import {
   findObjectivePeak,
   findPeakReturnOnCollateralPoint,
   findPeakReturnRiskPoint,
+  clampFrontierIndex,
   formatAxisTick,
   formatAxisValue,
   formatRatioDual,
   formatRatioHeadline,
+  frontierPointLabel,
+  frontierShortfallNote,
   getAxisPlotValue,
   getRatioValue,
+  navigableFrontier,
+  navigableIndexForFrontierSlot,
+  stepFrontierIndex,
 } from './frontierMetrics';
 
 function makeMetrics(overrides: Partial<PortfolioMetricsSnapshot> = {}): PortfolioMetricsSnapshot {
@@ -148,5 +154,44 @@ describe('frontierMetrics helpers', () => {
     expect(detectActivePreset('tvar250M', 'returnToTvar250')).toBe('ratio250');
     expect(detectActivePreset('tvar250M', 'expectedProfitM')).toBe('returnVsTvar');
     expect(detectActivePreset('tvar100M', 'returnToTvar1000')).toBeNull();
+  });
+
+  it('clamps scrubbing to the feasible points when fewer than requested were solved', () => {
+    const frontier = [
+      makePoint(0, { expectedProfitM: 10 }),
+      makePoint(2, { expectedProfitM: 12 }),
+      makePoint(5, { expectedProfitM: 18 }),
+      makePoint(8, { expectedProfitM: 40 }, 'Infeasible'),
+      makePoint(11, { expectedProfitM: 50 }, 'Infeasible'),
+    ];
+    const nav = navigableFrontier(frontier);
+    expect(nav.map((point) => point.pointIndex)).toEqual([0, 2, 5]);
+    expect(frontierPointLabel(2, nav.length)).toBe('Point 3 of 3');
+    expect(frontierPointLabel(11, nav.length)).toBe('Point 3 of 3');
+    expect(clampFrontierIndex(11, nav.length)).toBe(2);
+    expect(clampFrontierIndex(-4, nav.length)).toBe(0);
+    expect(clampFrontierIndex(Number.NaN, nav.length)).toBe(0);
+    expect(stepFrontierIndex(0, -1, nav.length)).toBe(0);
+    expect(stepFrontierIndex(2, 1, nav.length)).toBe(2);
+    expect(stepFrontierIndex(1, 1, nav.length)).toBe(2);
+    expect(stepFrontierIndex(11, 1, 7)).toBe(6);
+    // A click reports the array slot. pointIndex 5 sits at slot 2, which is scrubber stop 3.
+    expect(navigableIndexForFrontierSlot(frontier, 2)).toBe(2);
+    // An infeasible slot past the curve clamps onto the last plotted stop instead of indexing off the array.
+    expect(navigableIndexForFrontierSlot(frontier, 11)).toBe(2);
+    expect(navigableIndexForFrontierSlot(frontier, 4)).toBe(2);
+    expect(frontierShortfallNote(12, 7, 12)).toBe('7 feasible of 12 requested');
+    expect(frontierShortfallNote(7, 7, 12)).toBe('7 of 12 requested');
+    expect(frontierShortfallNote(12, 12, 12)).toBeNull();
+  });
+
+  it('keeps an all-infeasible frontier navigable so the diagnostics stay reachable', () => {
+    const frontier = [
+      makePoint(0, { expectedProfitM: 10 }, 'Infeasible'),
+      makePoint(4, { expectedProfitM: 11 }, 'Infeasible'),
+    ];
+    expect(navigableFrontier(frontier)).toHaveLength(2);
+    expect(frontierPointLabel(4, 2)).toBe('Point 2 of 2');
+    expect(stepFrontierIndex(1, 1, 2)).toBe(1);
   });
 });

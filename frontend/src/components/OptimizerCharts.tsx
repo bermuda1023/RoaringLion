@@ -185,7 +185,10 @@ export function ParetoFrontierChart({
       if (Math.abs(dx) > 1e-6) return dx;
       return a.metrics.expectedProfitM - b.metrics.expectedProfitM;
     });
-    const sel = frontier[selectedIndex];
+    const sel =
+      selectedIndex >= 0 && selectedIndex < frontier.length
+        ? frontier[selectedIndex]
+        : frontier.find((point) => point.pointIndex === selectedIndex);
     const axisPeak = findPeakReturnRiskPoint(frontier, horizon.ratioKey);
     const peak = markedPeak !== undefined ? markedPeak : axisPeak;
     const peakLabel = markedPeakLabel ?? horizon.shortLabel;
@@ -211,7 +214,10 @@ export function ParetoFrontierChart({
           if (d.kind === 'initial') {
             return buildPointTooltip('Initial Portfolio', initial, xKey, yKey, false, peakLabel);
           }
-          const pt = frontier[d.pointIndex];
+          const pt =
+            typeof d.frontierIndex === 'number' && frontier[d.frontierIndex]
+              ? frontier[d.frontierIndex]
+              : frontier.find((point) => point.pointIndex === d.pointIndex);
           if (!pt) return '';
           return buildPointTooltip(
             `Frontier Point #${pt.pointIndex + 1} (click to inspect)`,
@@ -300,6 +306,7 @@ export function ParetoFrontierChart({
           data: sorted.map((p) => ({
             value: [getAxisPlotValue(p.metrics, xKey), getAxisPlotValue(p.metrics, yKey)],
             pointIndex: p.pointIndex,
+            frontierIndex: frontier.indexOf(p),
             kind: 'frontier',
           })),
           z: 6,
@@ -316,6 +323,7 @@ export function ParetoFrontierChart({
                   {
                     value: [getAxisPlotValue(peak.metrics, xKey), getAxisPlotValue(peak.metrics, yKey)],
                     pointIndex: peak.pointIndex,
+                    frontierIndex: frontier.indexOf(peak),
                     kind: 'peak',
                   },
                 ],
@@ -335,6 +343,7 @@ export function ParetoFrontierChart({
                   {
                     value: [getAxisPlotValue(sel.metrics, xKey), getAxisPlotValue(sel.metrics, yKey)],
                     pointIndex: sel.pointIndex,
+                    frontierIndex: frontier.indexOf(sel),
                     kind: 'selected',
                   },
                 ],
@@ -355,8 +364,15 @@ export function ParetoFrontierChart({
     });
 
     chart.on('click', (params: any) => {
-      if (params?.data && typeof params.data.pointIndex === 'number') {
-        onSelectPoint(params.data.pointIndex);
+      const dataPoint = params?.data;
+      if (!dataPoint) return;
+      if (typeof dataPoint.frontierIndex === 'number' && dataPoint.frontierIndex >= 0) {
+        onSelectPoint(dataPoint.frontierIndex);
+        return;
+      }
+      if (typeof dataPoint.pointIndex === 'number') {
+        const at = frontier.findIndex((point) => point.pointIndex === dataPoint.pointIndex);
+        onSelectPoint(at >= 0 ? at : dataPoint.pointIndex);
       }
     });
 

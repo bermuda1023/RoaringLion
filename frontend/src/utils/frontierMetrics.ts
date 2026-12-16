@@ -457,3 +457,73 @@ export function detectActivePreset(xKey: XAxisKey, yKey: YAxisKey): FrontierPres
   const match = FRONTIER_PRESETS.find((p) => p.xKey === xKey && p.yKey === yKey);
   return match ? match.id : null;
 }
+
+export function isPlottedFrontierPoint(status: string): boolean {
+  return status === 'Optimal' || status === 'Feasible';
+}
+
+/**
+ * Points the scrubber can land on.
+ * Feasible points are the ones drawn on the frontier. Infeasible budgets stay in the
+ * response but are not a stop, unless every budget failed — then the full list stays
+ * so the infeasible diagnostics are still reachable.
+ */
+export function navigableFrontier<T extends { status: string }>(points: readonly T[]): T[] {
+  const feasible = points.filter((point) => isPlottedFrontierPoint(point.status));
+  return feasible.length > 0 ? feasible : [...points];
+}
+
+/** Clamp a scrubber index into `[0, count - 1]`. An empty frontier stays at 0. */
+export function clampFrontierIndex(index: number, count: number): number {
+  if (count <= 0 || !Number.isFinite(index)) return 0;
+  const whole = Math.trunc(index);
+  if (whole < 0) return 0;
+  if (whole >= count) return count - 1;
+  return whole;
+}
+
+/** Step a scrubber index by `delta` and clamp to the navigable list. */
+export function stepFrontierIndex(index: number, delta: number, count: number): number {
+  if (count <= 0) return 0;
+  return clampFrontierIndex(clampFrontierIndex(index, count) + delta, count);
+}
+
+/**
+ * Map a slot in the returned frontier array onto the scrubber.
+ * `frontierIndex` is an array position, not `pointIndex`.
+ */
+export function navigableIndexForFrontierSlot<T extends { status: string }>(
+  points: readonly T[],
+  frontierIndex: number,
+): number {
+  const nav = navigableFrontier(points);
+  if (nav.length === 0) return 0;
+  const point = Number.isInteger(frontierIndex) ? points[frontierIndex] : undefined;
+  if (point) {
+    const at = nav.indexOf(point);
+    if (at >= 0) return at;
+  }
+  return clampFrontierIndex(frontierIndex, nav.length);
+}
+
+/** 1-based label for the scrubber, bound to the navigable count. */
+export function frontierPointLabel(index: number, count: number): string {
+  if (count <= 0) return 'Point 0 of 0';
+  return `Point ${clampFrontierIndex(index, count) + 1} of ${count}`;
+}
+
+/**
+ * Short note when the curve has fewer stops than the user asked for.
+ * `navigableCount` is the scrubber length. `returnedCount` is `frontier.length`.
+ */
+export function frontierShortfallNote(
+  returnedCount: number,
+  navigableCount: number,
+  requestedCount: number,
+): string | null {
+  if (!Number.isFinite(requestedCount) || requestedCount <= 0 || navigableCount >= requestedCount) return null;
+  if (navigableCount < returnedCount) {
+    return `${navigableCount} feasible of ${requestedCount} requested`;
+  }
+  return `${returnedCount} of ${requestedCount} requested`;
+}

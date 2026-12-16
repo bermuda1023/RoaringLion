@@ -859,7 +859,7 @@ describe('PortfolioOptimizer deal status selection', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
     fireEvent.change(screen.getByRole('slider', { name: 'Frontier point scrubber' }), { target: { value: '1' } });
-    await screen.findByText(/Point #2 \/ 2/);
+    await screen.findByText(/Point 2 of 2/);
     const next = screen.getByTestId('share-summary-scroll').textContent ?? '';
     expect(next).toContain('Unwind Mutual');
     expect(next).toContain('Held Retro');
@@ -1099,7 +1099,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     await screen.findAllByText('Farmers Group');
     expect(screen.queryByText(/status selection changed after this run/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
-    await screen.findByText(/Point #1/);
+    await screen.findByText(/Point 1 of/);
     expect(screen.queryByText(/status selection changed after this run/)).toBeNull();
     fireEvent.click(await openConfig());
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
@@ -1753,7 +1753,7 @@ describe('PortfolioOptimizer deal status selection', () => {
     expect(await screen.findByText('Could not reach backend API')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(screen.queryByText('Could not reach backend API')).toBeNull());
-    expect(await screen.findByText(/Point #1/)).toBeTruthy();
+    expect(await screen.findByText(/Point 1 of/)).toBeTruthy();
   });
 
   it('offers return objectives and treats the 1-in-100 and 1-in-250 tail limits as constraints', async () => {
@@ -2143,7 +2143,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     renderWithMultiPointFrontier();
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
-    await screen.findByText(/Point #3 \/ 3/);
+    await screen.findByText(/Point 3 of 3/);
 
     // KPI strip displays Return / TVaR 100, 250, 1000 and Ret / Std Dev
     const kpiStrip = document.querySelector('.grid-kpi') as HTMLElement;
@@ -2171,7 +2171,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     renderWithMultiPointFrontier();
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
-    await screen.findByText(/Point #3 \/ 3/);
+    await screen.findByText(/Point 3 of 3/);
 
     const ySelect = screen.getByLabelText('Y-axis metric') as HTMLSelectElement;
     const xSelect = screen.getByLabelText('X-axis metric') as HTMLSelectElement;
@@ -2251,7 +2251,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     await waitFor(() => expect(lastExplorePayload().objective).toBe('MAX_RETURN_ON_STD_DEV'));
-    await screen.findByText(/Point #1 \/ 2/);
+    await screen.findByText(/Point 1 of 2/);
 
     expect((screen.getByLabelText('Y-axis metric') as HTMLSelectElement).value).toBe('returnToStdDev');
     expect((screen.getByLabelText('X-axis metric') as HTMLSelectElement).value).toBe('stdDevM');
@@ -2339,7 +2339,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
     fireEvent.click(screen.getByRole('button', { name: '2. Results Dashboard' }));
 
-    expect(await screen.findByText(/Point #1 \/ 3/)).toBeTruthy();
+    expect(await screen.findByText(/Point 1 of 3/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Ret\/TVaR 250/ })).toBeNull();
     expect(screen.getByRole('button', { name: /At Peak On collateral \(#1 · 25\.00%\)/ })).toBeTruthy();
     const ySelect = screen.getByLabelText('Y-axis metric') as HTMLSelectElement;
@@ -2359,7 +2359,7 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(within(tvarCard).queryByText('Peak')).toBeNull();
 
     fireEvent.change(screen.getByRole('slider', { name: 'Frontier point scrubber' }), { target: { value: '1' } });
-    expect(await screen.findByText(/Point #2 \/ 3/)).toBeTruthy();
+    expect(await screen.findByText(/Point 2 of 3/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Ret\/TVaR 250/ })).toBeNull();
     const jump = screen.getByRole('button', { name: /Jump to Peak On collateral \(#1 · 25\.00%\)/ });
     const viewingTvarPeak = screen.getByTestId('expected-return-kpi');
@@ -2371,8 +2371,100 @@ describe('PortfolioOptimizer Return / Risk views and peak jump', () => {
     expect(within(tvarWhileViewing).getByText('78.4%')).toBeTruthy();
 
     fireEvent.click(jump);
-    expect(await screen.findByText(/Point #1 \/ 3/)).toBeTruthy();
+    expect(await screen.findByText(/Point 1 of 3/)).toBeTruthy();
     expect(screen.getByRole('button', { name: /At Peak On collateral \(#1 · 25\.00%\)/ })).toBeTruthy();
+  });
+
+  it('stops the scrubber on the feasible points when a 12-point request returns fewer', async () => {
+    const point = (pointIndex: number, profit: number, status: string) => ({
+      pointIndex,
+      targetTvar250M: 40 + pointIndex,
+      status,
+      solver: 'HiGHS LP',
+      metrics: { ...METRICS, expectedProfitM: profit, tvar250M: 40 + pointIndex },
+      layers: [],
+      constraints: [],
+      returnPeriodContributions: [],
+    });
+    // Seven feasible portfolios, with pointIndex values that are not their array positions,
+    // then five infeasible budgets. The old scrubber treated pointIndex as an array index
+    // and still offered all 12 stops.
+    const feasibleIndexes = [0, 2, 4, 6, 8, 10, 11];
+    const frontier = [
+      ...feasibleIndexes.map((pointIndex, position) =>
+        point(pointIndex, position === 2 ? 40 : 10 + position, 'Optimal'),
+      ),
+      ...[1, 3, 5, 7, 9].map((pointIndex, position) => point(pointIndex, 90 + position, 'Infeasible')),
+    ];
+    const response = {
+      mode: 'FORWARD_PLANNING',
+      granularity: 'LAYER',
+      view: 'ADJUSTED',
+      includedStatuses: defaultStatusesForMode('FORWARD_PLANNING'),
+      computeMs: 20,
+      initialPortfolio: METRICS,
+      initialLayers: [],
+      recommendedIndex: 11,
+      frontier,
+    };
+    fetchMock.mockImplementation(async (url: string) => {
+      const target = String(url);
+      if (target.startsWith('/api/optimizer/runs')) return [] as never;
+      return candidatesPage(target) as never;
+    });
+    postMock.mockImplementation(async (url: string) =>
+      String(url).startsWith('/api/optimizer/baseline') ? (baselineResponse() as never) : (response as never),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PortfolioOptimizer />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Frontier Explorer' }));
+    const label = await screen.findByTestId('frontier-point-label');
+    expect(label.textContent).toBe('Point 3 of 7');
+    expect(screen.getByTestId('frontier-shortfall').textContent).toBe('7 feasible of 12 requested');
+    expect(screen.getByRole('button', { name: /At Peak Expected return \(#3 ·/ })).toBeTruthy();
+    expect(screen.getByTestId('expected-return-kpi').textContent).toContain('$40.00m');
+    expect(screen.queryByText(/Point 12 of 12/)).toBeNull();
+    expect(screen.queryByText(/of 12,/)).toBeNull();
+
+    const slider = screen.getByRole('slider', { name: 'Frontier point scrubber' }) as HTMLInputElement;
+    expect(slider.max).toBe('6');
+    expect(slider.value).toBe('2');
+    expect((screen.getByRole('button', { name: 'Next frontier point' }) as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.change(slider, { target: { value: '11' } });
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 7 of 7');
+    expect(slider.value).toBe('6');
+    expect(screen.getByTestId('expected-return-kpi').textContent).toContain('$16.00m');
+
+    fireEvent.change(slider, { target: { value: '2' } });
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 3 of 7');
+    expect(screen.getByTestId('expected-return-kpi').textContent).toContain('$40.00m');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next frontier point' }));
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 4 of 7');
+
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 5 of 7');
+    fireEvent.keyDown(slider, { key: 'End' });
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 7 of 7');
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 7 of 7');
+    expect((screen.getByRole('button', { name: 'Next frontier point' }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.keyDown(slider, { key: 'Home' });
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 1 of 7');
+    expect((screen.getByRole('button', { name: 'Previous frontier point' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 1 of 7');
+    fireEvent.click(screen.getByRole('button', { name: 'Next frontier point' }));
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 2 of 7');
+    fireEvent.click(screen.getByRole('button', { name: 'Previous frontier point' }));
+    expect(screen.getByTestId('frontier-point-label').textContent).toBe('Point 1 of 7');
   });
 });
 
