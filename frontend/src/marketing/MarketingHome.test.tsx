@@ -26,6 +26,8 @@ describe('MarketingHome', () => {
       disconnect() {}
     });
     vi.spyOn(Storage.prototype, 'setItem');
+    HTMLMediaElement.prototype.play = () => Promise.resolve();
+    HTMLMediaElement.prototype.pause = () => {};
     HTMLCanvasElement.prototype.getContext = (() => ({
       canvas: document.createElement('canvas'),
       clearRect() {},
@@ -65,6 +67,17 @@ describe('MarketingHome', () => {
   it('opens a synthetic demo and leaves storage and the network alone', () => {
     render(<MarketingHome />);
     expect(screen.getByRole('heading', { level: 1, name: 'See the tail before you bind.' })).toBeTruthy();
+    const video = document.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute('poster')).toBe('/media/kraken-hero-poster.jpg');
+    expect(video?.autoplay).toBe(true);
+    expect(video?.getAttribute('preload')).toBe('auto');
+    expect(video?.muted).toBe(true);
+    expect(video?.loop).toBe(true);
+    expect(video?.hasAttribute('playsinline') || video?.playsInline).toBe(true);
+    expect(video?.querySelector('source')?.getAttribute('src')).toBe('/media/kraken-hero.mp4');
+    expect(screen.getByRole('button', { name: /^(Play|Pause)$/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Unmute' })).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Kraken' }).getAttribute('href')).toBe('/');
     expect(screen.getAllByRole('link', { name: 'Open platform' }).every((link) => link.getAttribute('href') === '/structuring')).toBe(true);
     expect(document.body.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);

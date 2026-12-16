@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { PlatformTour } from './PlatformTour';
 import { SyntheticDemo } from './SyntheticDemo';
 import { usePrefersReducedMotion } from './useMedia';
@@ -28,6 +28,94 @@ function KrakenMark() {
   );
 }
 
+function HeroFilm({ reduced, onTry }: { reduced: boolean; onTry: () => void }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [muted, setMuted] = useState(true);
+  const [playing, setPlaying] = useState(!reduced);
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = true;
+    if (reduced) {
+      video.pause();
+      setPlaying(false);
+      return;
+    }
+    try {
+      const pending = video.play?.();
+      if (pending && typeof pending.then === 'function') {
+        pending.then(() => setPlaying(!video.paused)).catch(() => setPlaying(false));
+      }
+    } catch {
+      setPlaying(false);
+    }
+  }, [reduced]);
+
+  const togglePlay = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      const pending = video.play?.();
+      if (pending && typeof pending.then === 'function') {
+        pending.then(() => setPlaying(true)).catch(() => setPlaying(false));
+      } else {
+        setPlaying(true);
+      }
+      return;
+    }
+    video.pause();
+    setPlaying(false);
+  };
+
+  const toggleMuted = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    const next = !video.muted;
+    video.muted = next;
+    setMuted(next);
+  };
+
+  return (
+    <section className="hero hero-film" id="top" aria-label="Introduction">
+      <div className="hero-film-media">
+        <video
+          ref={videoRef}
+          className="hero-video"
+          autoPlay={!reduced}
+          muted={muted}
+          loop
+          playsInline
+          preload="auto"
+          poster="/media/kraken-hero-poster.jpg"
+          aria-label="Kraken film: a storm breaking over the sea, then the platform"
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+        >
+          <source src="/media/kraken-hero.mp4" type="video/mp4" />
+        </video>
+        <div className="hero-film-top" aria-hidden="true" />
+        <div className="hero-film-shade" aria-hidden="true" />
+      </div>
+      <div className="hero-controls" role="group" aria-label="Video">
+        <button type="button" onClick={togglePlay}>
+          {playing ? 'Pause' : 'Play'}
+        </button>
+        <button type="button" onClick={toggleMuted}>
+          {muted ? 'Unmute' : 'Mute'}
+        </button>
+      </div>
+      <div className="hero-copy">
+        <h1>See the tail before you bind.</h1>
+        <p>Price the layer, see what the hedge does to the book, and read the line the optimizer would hold.</p>
+        <button type="button" className="kh-cta" onClick={onTry}>
+          Try it
+        </button>
+      </div>
+    </section>
+  );
+}
+
 export function MarketingHome() {
   const reduced = usePrefersReducedMotion();
   const [scrolled, setScrolled] = useState(false);
@@ -38,9 +126,9 @@ export function MarketingHome() {
     document.documentElement.classList.add('kraken-marketing');
     const theme = document.querySelector('meta[name="theme-color"]');
     const previousTheme = theme?.getAttribute('content');
-    theme?.setAttribute('content', '#e4edf3');
+    theme?.setAttribute('content', '#061018');
     const previousBody = document.body.style.backgroundColor;
-    document.body.style.backgroundColor = '#e4edf3';
+    document.body.style.backgroundColor = '#061018';
     return () => {
       document.documentElement.classList.remove('kraken-marketing');
       if (previousTheme) theme?.setAttribute('content', previousTheme);
@@ -65,7 +153,9 @@ export function MarketingHome() {
 
   useEffect(() => {
     const onScroll = () => {
-      const next = window.scrollY > 12;
+      const hero = document.getElementById('top');
+      const limit = hero ? Math.max(24, hero.offsetHeight - 72) : 12;
+      const next = window.scrollY > limit;
       setScrolled((prev) => (prev === next ? prev : next));
     };
     onScroll();
@@ -89,14 +179,8 @@ export function MarketingHome() {
         </nav>
       </header>
       <main>
-        <section className="hero" id="top">
-          <div className="hero-copy">
-            <h1>See the tail before you bind.</h1>
-            <p>Price the layer, see what the hedge does to the book, and read the line the optimizer would hold.</p>
-            <button type="button" className="kh-cta" onClick={() => setDemoOpen(true)}>
-              Try it
-            </button>
-          </div>
+        <HeroFilm reduced={reduced} onTry={() => setDemoOpen(true)} />
+        <section className="tour-band" aria-label="Platform tour">
           <PlatformTour reduced={reduced} />
         </section>
 
