@@ -89,6 +89,18 @@ from app.services.kraken_ask import (
     schedule_renewal_generations,
     update_draft_body,
 )
+from app.services.directory_settings import (
+    BrokerCompanyUpsert,
+    BrokerContactEntry,
+    BrokerContactUpsert,
+    DirectoryEntry,
+    DirectorySettings,
+    DirectorySettingsOut,
+    get_directory,
+    save_directory,
+    upsert_broker_company,
+    upsert_broker_contact,
+)
 from app.services.llm_router import (
     AiAgentRunRequest,
     AiAgentRunResponse,
@@ -2304,6 +2316,31 @@ def create_extended_router(
     def put_desk_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
         try:
             return save_ai_settings(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/settings/directory", response_model=DirectorySettingsOut)
+    def get_desk_directory() -> DirectorySettingsOut:
+        return get_directory()
+
+    @router.put("/api/settings/directory", response_model=DirectorySettingsOut)
+    def put_desk_directory(req: DirectorySettings) -> DirectorySettingsOut:
+        try:
+            return save_directory(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/settings/directory/broker-companies", response_model=DirectoryEntry)
+    def post_desk_broker_company(req: BrokerCompanyUpsert) -> DirectoryEntry:
+        try:
+            return upsert_broker_company(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/settings/directory/broker-contacts", response_model=BrokerContactEntry)
+    def post_desk_broker_contact(req: BrokerContactUpsert) -> BrokerContactEntry:
+        try:
+            return upsert_broker_contact(req)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

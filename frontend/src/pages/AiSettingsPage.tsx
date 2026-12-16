@@ -12,7 +12,7 @@ const MODE_OPTIONS: { value: SectionMode; label: string }[] = [
   { value: 'ON_NEW_FILES', label: 'When new files arrive' },
 ];
 
-export function AiSettingsPage({ onBack }: { onBack: () => void }) {
+export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => void; embedded?: boolean }) {
   const qc = useQueryClient();
   const settingsQ = useQuery({ queryKey: ['ai-settings'], queryFn: getAiSettings });
   const settings = settingsQ.data ?? null;
@@ -126,12 +126,14 @@ export function AiSettingsPage({ onBack }: { onBack: () => void }) {
 
   return (
     <div className="ai-settings" data-testid="ai-settings-page">
-      <div className="ask-actions">
-        <button type="button" className="btn btn-ghost" onClick={onBack}>
-          Back
-        </button>
-      </div>
-      <h2>AI settings</h2>
+      {embedded ? null : (
+        <div className="ask-actions">
+          <button type="button" className="btn btn-ghost" onClick={onBack}>
+            Back
+          </button>
+        </div>
+      )}
+      {embedded ? null : <h2>AI settings</h2>}
       <p className="ask-muted">
         Each section is Off, or it refreshes when a new submission file arrives for that programme. The draft stays as it is until then, including across page loads. The instruction is the skill-style text for that section. The executive summary may use the submission and the public web. Another section uses the web only when its instruction says so.
       </p>

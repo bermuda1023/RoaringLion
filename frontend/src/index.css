@@ -1527,6 +1527,7 @@ label { color: var(--text-muted); }
   flex: 0 0 auto;
   max-width: 100%;
 }
+.cedent-suggest.full { width: 100%; flex: 1 1 auto; }
 .cedent-suggest.open { z-index: 40; }
 .cedent-suggest > input { width: 100%; }
 .cedent-suggest-list {

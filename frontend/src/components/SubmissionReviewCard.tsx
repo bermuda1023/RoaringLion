@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { CreatableCombobox } from './CreatableCombobox';
+import { getDirectory, upsertBrokerCompany, withCurrentName } from '../settings/directory';
 import { SortableTh } from './SortableTh';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
@@ -123,6 +125,7 @@ export function SubmissionReviewCard({
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const [lossSort, setLossSort] = useState<TableSort | null>(null);
   const [exposureSort, setExposureSort] = useState<TableSort | null>(null);
+  const [brokerNames, setBrokerNames] = useState<string[]>([]);
   const onLayerSort = (column: string) => setLayerSort((current) => toggleSort(current, column));
   const onLossSort = (column: string) => setLossSort((current) => toggleSort(current, column));
   const onExposureSort = (column: string) => setExposureSort((current) => toggleSort(current, column));
@@ -170,6 +173,20 @@ export function SubmissionReviewCard({
     setError(null);
     setSavedMsg(null);
   }, [draft.draftId, draft.updatedAt, draft.matchStatus, allowCreateProgramme, draft.targetProgrammeId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getDirectory()
+      .then((directory) => {
+        if (!cancelled) setBrokerNames(directory.brokerCompanies.map((row) => row.name));
+      })
+      .catch(() => {
+        if (!cancelled) setBrokerNames([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const tone = confidenceTone(draft.overallConfidence);
   const isPending = draft.status === 'PENDING_REVIEW';
@@ -519,16 +536,18 @@ export function SubmissionReviewCard({
             }
           />
         </label>
-        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-          Broker
-          <input
-            type="text"
-            aria-label="Broker"
-            disabled={!isPending}
-            value={extracted.broker}
-            onChange={(e) => setExtracted((p) => ({ ...p, broker: e.target.value }))}
-          />
-        </label>
+        <CreatableCombobox
+          label="Broker"
+          value={extracted.broker}
+          disabled={!isPending}
+          labelStyle={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}
+          options={withCurrentName(brokerNames, extracted.broker)}
+          onChange={(name) => setExtracted((current) => ({ ...current, broker: name }))}
+          onCreate={async (name) => {
+            await upsertBrokerCompany(name);
+            setBrokerNames((current) => withCurrentName(current, name));
+          }}
+        />
       </div>
 
       {extracted.layers.length > 0 && (

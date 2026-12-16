@@ -12,7 +12,7 @@ import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
 import { BusinessPlanning } from './pages/BusinessPlanning';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
-import { AiSettingsPage } from './pages/AiSettingsPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { ContractManager, type DossierTab } from './pages/ContractManager';
 import { ExposureEclipseWorkbench } from './pages/ExposureEclipseWorkbench';
 import { PortfolioOptimizer, type OptimizerSubTab } from './pages/PortfolioOptimizer';
@@ -71,7 +71,7 @@ const NAV_GROUPS: { label: string; className?: string; items: { key: TabKey; lab
   },
   {
     label: 'Platform',
-    items: [{ key: 'aisettings', label: 'AI settings', icon: 'sliders' }],
+    items: [{ key: 'aisettings', label: 'Settings', icon: 'sliders' }],
   },
 ];
 
@@ -89,8 +89,8 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   modelsops: { title: 'Models & Operations', subtitle: 'Model jobs, exposure sync, and fund ops' },
   benchmarks: { title: 'Audit & Benchmarks', subtitle: 'Run history, freshness, and performance' },
   aisettings: {
-    title: 'AI settings',
-    subtitle: 'Process flow for notes: Off or when new files arrive, and a skill-style instruction per section',
+    title: 'Settings',
+    subtitle: 'Directory of underwriters, analysts, and brokers, and AI provider settings',
   },
 };
 
@@ -563,7 +563,7 @@ export function App() {
             <code>VITE_API_BASE_URL</code> in Vercel Project Settings, then redeploy.
           </div>
         )}
-        {tab === 'aisettings' && <AiSettingsPage onBack={closeAiSettings} />}
+        {tab === 'aisettings' && <SettingsPage onBack={closeAiSettings} />}
 
         {tab === 'cms' && (
           <ContractManager

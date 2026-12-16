@@ -2578,6 +2578,9 @@ class ContractStore:
                     merged.update(v)
                     next_prof = ProgrammeProfile(**merged)
                     next_prof.unique_code = prev_code or (next_prof.unique_code or "").strip()
+                    # Program code is a family label shared across renewal years. Profile edits cannot change it.
+                    # Renewal still copies it by cloning the profile, which does not come through this patch.
+                    next_prof.program_code = prev_prof.program_code or ""
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
                     rec.profile_json = next_prof.model_dump_json()
                     _sync_profile_rarc_from_layers(
@@ -2711,6 +2714,14 @@ class ContractStore:
                         programme_id=rec.programme_id,
                         retired_at=now,
                     )
+
+            if "broker" in patch.model_fields_set:
+                try:
+                    broker_prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
+                except Exception:
+                    broker_prof = ProgrammeProfile()
+                broker_prof.broker_group = (rec.broker or "").strip()
+                rec.profile_json = broker_prof.model_dump_json()
 
             rec.version += 1
             rec.content_hash = canonical_hash({

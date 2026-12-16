@@ -37,7 +37,7 @@ export const CANONICAL_TAB_SLUG: Record<TabKey, string> = {
   allocation: 'retro',
   simsets: 'simulations',
   benchmarks: 'audit',
-  aisettings: 'ai-settings',
+  aisettings: 'settings',
 };
 
 const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
@@ -112,7 +112,8 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   benchmarks: { tab: 'benchmarks' },
   lineage: { tab: 'benchmarks' },
 
-  // Ask Kraken settings. Not a programme page and not part of Contracts or Submissions.
+  // Settings. /ai-settings remains a legacy alias and redirects to /settings.
+  settings: { tab: 'aisettings' },
   'ai-settings': { tab: 'aisettings' },
 };
 

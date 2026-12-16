@@ -758,17 +758,28 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(uniqueCodeInput.readOnly).toBe(true);
     expect(uniqueCodeInput.getAttribute('aria-readonly')).toBe('true');
 
+    const programCodeInput = screen.getByTestId('program-code-readonly') as HTMLInputElement;
+    expect(programCodeInput.value).toBe('PGM-001');
+    expect(programCodeInput.readOnly).toBe(true);
+    expect(programCodeInput.getAttribute('aria-readonly')).toBe('true');
+    expect(screen.getByRole('combobox', { name: 'Credit Rating' }).tagName).toBe('SELECT');
+    expect(screen.getByRole('combobox', { name: 'Lead Underwriter' }).tagName).toBe('SELECT');
+    expect(screen.getByRole('combobox', { name: 'Pricing Analyst' }).tagName).toBe('SELECT');
+
     // Attempting to fire change events cannot mutate either identifier
     fireEvent.change(progIdInput, { target: { value: 'prog-hacked' } });
     fireEvent.change(uniqueCodeInput, { target: { value: 'RL-9999-XXX' } });
+    fireEvent.change(programCodeInput, { target: { value: 'PGM-HACK' } });
     expect(progIdInput.value).toBe('prog-farmers-us-27');
     expect(uniqueCodeInput.value).toBe('RL-2027-001');
+    expect(programCodeInput.value).toBe('PGM-001');
 
-    // Saving profile sends the immutable uniqueCode and never sends a modified programmeId
+    // Saving profile sends the immutable uniqueCode and programCode and never sends a modified programmeId
     fireEvent.click(screen.getByRole('button', { name: 'Save Programme Profile' }));
     await waitFor(() => expect(putPayloads.length).toBe(1));
     expect(putPayloads[0].programmeId).toBeUndefined();
     expect(putPayloads[0].profile.uniqueCode).toBe('RL-2027-001');
+    expect(putPayloads[0].profile.programCode).toBe('PGM-001');
   });
 
   it('places Estimated signed between Written and Signed and saves that field only', async () => {

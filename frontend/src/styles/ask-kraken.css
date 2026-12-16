@@ -168,10 +168,16 @@
   cursor: pointer;
 }
 .ask-seg button + button { border-left: 1px solid var(--border-strong); }
-.ask-seg button[aria-checked='true'] {
+.ask-seg button[aria-checked='true'],
+.ask-seg button[aria-selected='true'] {
   background: var(--navy);
   color: #f4f8fb;
 }
+.settings-page { max-width: 1080px; display: flex; flex-direction: column; gap: 16px; }
+.settings-page h2 { margin: 0; font-size: var(--fs-heading); font-weight: 650; }
+.settings-add { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.settings-add input, .settings-add select { flex: 1 1 140px; min-width: 0; }
+.directory-table input, .directory-table select { width: 100%; }
 .ask-field {
   display: flex;
   flex-direction: column;
