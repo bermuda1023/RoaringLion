@@ -13,6 +13,10 @@ interface OptimizerStatusFilterProps {
   counts?: Partial<Record<ProgrammeStatus, number>>;
   /** Programmes across all selected statuses. */
   universeProgrammes?: number;
+  /** True when a saved Business Plan overrides live status filtering. */
+  disabled?: boolean;
+  /** Optional summary text shown while disabled. */
+  disabledReason?: string;
   onToggle: (status: ProgrammeStatus) => void;
   onSelectAll: () => void;
   onReset: () => void;
@@ -33,13 +37,15 @@ export function OptimizerStatusFilter({
   isCustom,
   counts,
   universeProgrammes,
+  disabled = false,
+  disabledReason,
   onToggle,
   onSelectAll,
   onReset,
 }: OptimizerStatusFilterProps) {
   const offRisk = selected.filter(isOffRiskStatus);
   return (
-    <fieldset className="status-filter">
+    <fieldset className="status-filter" disabled={disabled}>
       <legend>Deal statuses in this portfolio</legend>
       <div className="status-filter-options">
         {PROGRAMME_STATUSES.map((status) => {
@@ -49,9 +55,15 @@ export function OptimizerStatusFilter({
             <label
               key={status}
               className={`status-option${checked ? ' on' : ''}`}
-              title={isLast ? 'At least one status must stay selected' : undefined}
+              title={
+                disabled
+                  ? disabledReason ?? 'Status filtering applies to the Live Book only'
+                  : isLast
+                    ? 'At least one status must stay selected'
+                    : undefined
+              }
             >
-              <input type="checkbox" checked={checked} disabled={isLast} onChange={() => onToggle(status)} />
+              <input type="checkbox" checked={checked} disabled={disabled || isLast} onChange={() => onToggle(status)} />
               <DealStatusBadge status={status} />
               <span className="status-option-count">{counts ? fmtInt(counts[status] ?? 0) : '…'}</span>
             </label>
@@ -60,7 +72,11 @@ export function OptimizerStatusFilter({
       </div>
       <div className="status-filter-foot">
         <span className="status-filter-summary">
-          {isCustom ? 'Custom selection' : `Default for ${modeLabel}`}
+          {disabled
+            ? (disabledReason ?? 'Using all deals from the selected Business Plan')
+            : isCustom
+              ? 'Custom selection'
+              : `Default for ${modeLabel}`}
           {universeProgrammes != null &&
             ` · ${fmtInt(universeProgrammes)} ${universeProgrammes === 1 ? 'programme' : 'programmes'}`}
         </span>
@@ -68,15 +84,15 @@ export function OptimizerStatusFilter({
           type="button"
           className="btn btn-ghost"
           onClick={onSelectAll}
-          disabled={selected.length === PROGRAMME_STATUSES.length}
+          disabled={disabled || selected.length === PROGRAMME_STATUSES.length}
         >
           All statuses
         </button>
-        <button type="button" className="btn btn-ghost" onClick={onReset} disabled={!isCustom}>
+        <button type="button" className="btn btn-ghost" onClick={onReset} disabled={disabled || !isCustom}>
           Reset to default
         </button>
       </div>
-      {offRisk.length > 0 && (
+      {!disabled && offRisk.length > 0 && (
         <div className="warning-banner status-filter-note" role="note">
           {listStatuses(offRisk)} deals are not on risk. Each one enters this portfolio at its recorded signed
           line and is labelled with its status in every table.

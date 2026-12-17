@@ -74,4 +74,20 @@ describe('OptimizerStatusFilter', () => {
     expect(box('DECLINED').disabled).toBe(true);
     expect(box('BOUND').disabled).toBe(false);
   });
+
+  it('disables all checkboxes and buttons with a clear summary when a Business Plan overrides live filtering', () => {
+    renderFilter({
+      disabled: true,
+      disabledReason: 'All deals from 2027 Renewal Plan (Live Book filter disabled)',
+      universeProgrammes: 12,
+    });
+    for (const cb of screen.getAllByRole('checkbox') as HTMLInputElement[]) {
+      expect(cb.disabled).toBe(true);
+    }
+    expect((screen.getByRole('button', { name: 'All statuses' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Reset to default' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      screen.getByText(/All deals from 2027 Renewal Plan \(Live Book filter disabled\) · 12 programmes/),
+    ).toBeTruthy();
+  });
 });

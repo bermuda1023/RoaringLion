@@ -3175,4 +3175,46 @@ describe('saved optimization runs on the portfolio dashboard', () => {
     expect(screen.getByText(/kept in the application database/i)).toBeTruthy();
     expect(postMock.mock.calls.some(([url]) => String(url).startsWith('/api/optimizer/explore'))).toBe(false);
   });
+
+  it('shows Book Source with Live Book and disables Horizon Mode and status filters when a Business Plan is selected', async () => {
+    fetchMock.mockImplementation(async (target: string) => {
+      if (target === '/api/business-plans') {
+        return [
+          {
+            planId: 'bp-2027',
+            name: '2027 Renewal Plan',
+            targetDate: '2027-01-01',
+          },
+        ] as never;
+      }
+      if (target.startsWith('/api/optimizer/runs') || target.startsWith('/api/optimizer/portfolios')) return [] as never;
+      if (target.includes('/api/optimizer/layers')) return bookCatalog(target) as never;
+      return candidatesPage(target) as never;
+    });
+    renderOptimizer();
+    await openConfig();
+
+    const bookSource = (await screen.findByLabelText('Book Source')) as HTMLSelectElement;
+    expect(screen.queryByLabelText('Projected Business Plan')).toBeNull();
+    const options = Array.from(bookSource.options).map((o) => o.textContent);
+    expect(options[0]).toBe('Live Book');
+    expect(options.join(' ')).not.toMatch(/CMS/);
+
+    const horizonMode = screen.getByLabelText(/Horizon Mode/) as HTMLSelectElement;
+    expect(horizonMode.disabled).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /^BOUND\b/ }) as HTMLInputElement).disabled).toBe(false);
+
+    fireEvent.change(bookSource, { target: { value: 'bp-2027' } });
+    await waitFor(() => expect(horizonMode.disabled).toBe(true));
+    for (const cb of screen.getAllByRole('checkbox') as HTMLInputElement[]) {
+      if (cb.closest('.status-filter')) {
+        expect(cb.disabled).toBe(true);
+      }
+    }
+    expect(screen.getByText(/All deals from 2027 Renewal Plan/)).toBeTruthy();
+
+    fireEvent.change(bookSource, { target: { value: '' } });
+    await waitFor(() => expect(horizonMode.disabled).toBe(false));
+    expect((screen.getByRole('checkbox', { name: /^BOUND\b/ }) as HTMLInputElement).disabled).toBe(false);
+  });
 });

@@ -28,8 +28,10 @@ from app.engine.retro_market import (
     non_overlapping_cliques,
     occurrence_basis_recovery,
     reprice_market_retro,
+    retro_tower_violations,
     subject_annual,
     summarize_point_retro_stack,
+    tower_contiguity_groups,
 )
 from app.engine.pricing_link import LAYER_NODE_TYPES, _layer_share_and_premium, deployed_capital_m, extract_rollup_layers
 from app.engine.sim_generator import YeltTable
@@ -2891,10 +2893,13 @@ def _build_highs_model(
             tag="retro_spend",
         )
     if n_retro_bin:
-        # A bought cover is at least the stated line. A layer-count minimum still refuses a dust share.
+        # A bought cover is at least the stated line. A layer-count minimum or contiguous tower still refuses a dust/zero share
+        # so the solver cannot activate a zero-weight ghost bridge layer to jump a tower gap.
         min_active_line = float(req.min_retro_line_share)
         if min_active_line <= 1e-6 and req.min_retro_layers is not None and req.min_retro_layers > 0:
             min_active_line = 0.05
+        if min_active_line <= 1e-6 and stack_retro:
+            min_active_line = 0.01
         binary_of = {item_i: retro_y_start + j for j, item_i in enumerate(retro_idxs)}
         for j, i in enumerate(retro_idxs):
             h.addRow(-highspy.kHighsInf, 0.0, 2, [i, retro_y_start + j], [1.0, -1.0])
@@ -2912,10 +2917,35 @@ def _build_highs_model(
                 tag="retro_count",
             )
         if stack_retro:
-            # At most one bought cover on any shared band. Covers that only touch at an exhaust point are not a clique.
+            # 1. Non-overlap: at most one bought cover on any shared loss band within a tower group.
             for clique in non_overlapping_cliques(items, retro_idxs):
                 ys = [binary_of[i] for i in clique]
                 h.addRow(-highspy.kHighsInf, 1.0, len(ys), ys, [1.0] * len(ys))
+                row_cursor += 1
+            # 2. Contiguous stacking ("where one exhausts the other starts"): at most one tower base
+            #    per group; every upper layer must attach at the exact exhaust of a selected layer below.
+            for _group, by_att in tower_contiguity_groups(items, retro_idxs).items():
+                att_keys = sorted(by_att.keys())
+                s_start = next_var
+                h.addVars(
+                    len(att_keys),
+                    np.zeros(len(att_keys), dtype=np.float64),
+                    np.ones(len(att_keys), dtype=np.float64),
+                )
+                next_var = s_start + len(att_keys)
+                for a_offset, att_key in enumerate(att_keys):
+                    out_idxs, in_idxs = by_att[att_key]
+                    r_cols = [binary_of[i] for i in out_idxs] + [binary_of[j] for j in in_idxs] + [s_start + a_offset]
+                    r_vals = [1.0] * len(out_idxs) + [-1.0] * len(in_idxs) + [-1.0]
+                    h.addRow(-highspy.kHighsInf, 0.0, len(r_cols), r_cols, r_vals)
+                    row_cursor += 1
+                h.addRow(
+                    -highspy.kHighsInf,
+                    1.0,
+                    len(att_keys),
+                    list(range(s_start, s_start + len(att_keys))),
+                    [1.0] * len(att_keys),
+                )
                 row_cursor += 1
 
     # 2. 1-in-100 TVaR (Rockafellar-Uryasev) — only added when capped or optimized.
@@ -3861,6 +3891,8 @@ def _portfolio_constraint_breaches(
             act_roc = ((net_income + yield_m - loss_rp) / total_cap) * 100.0 if total_cap > 1e-9 else 0.0
             if act_roc + 0.05 < float(rc.min_roc_pct):
                 breaches.append(f"roc:{rc.metric}:{int(round(rp))}")
+    if req.retro_stack_layers and retro_tower_violations(items, w):
+        breaches.append("retro_tower")
     return breaches
 
 
@@ -5683,6 +5715,10 @@ def _retro_market_snapshot(
             continue
         entry: dict[str, Any] = {
             "i": i,
+            "attachment_m": float(it.get("attachment_m") or 0.0),
+            "attachment_1x_m": float(it.get("attachment_1x_m") or 0.0),
+            "layer_name": str(it.get("layer_name") or ""),
+            "programme_name": str(it.get("programme_name") or ""),
             "prem_1x": float(it.get("prem_1x") or 0.0),
             "el_1x": float(it.get("el_1x") or 0.0),
             "profit_1x": float(it.get("profit_1x") or 0.0),
@@ -5708,6 +5744,10 @@ def _restore_retro_market_snapshot(
     """Put the market-retro rows back to the sweep book. The snapshot arrays themselves are not reused."""
     for row in snap:
         it = items[row["i"]]
+        it["attachment_m"] = row["attachment_m"]
+        it["attachment_1x_m"] = row["attachment_1x_m"]
+        it["layer_name"] = row["layer_name"]
+        it["programme_name"] = row["programme_name"]
         it["prem_1x"] = row["prem_1x"]
         it["el_1x"] = row["el_1x"]
         it["profit_1x"] = row["profit_1x"]
@@ -5727,9 +5767,11 @@ def _retro_market_differs_from_snapshot(
     snap: list[dict[str, Any]],
     occ_mat: np.ndarray | None = None,
 ) -> bool:
-    """True when premium, expected recovery, the annual row, or the largest-event row differs from the sweep."""
+    """True when attachment, premium, expected recovery, the annual row, or the largest-event row differs from the sweep."""
     for row in snap:
         it = items[row["i"]]
+        if abs(float(it.get("attachment_m") or 0.0) - row["attachment_m"]) > 1e-4:
+            return True
         if bool(it.get("retro_blocked")) != row["retro_blocked"]:
             return True
         if abs(float(it.get("prem_1x") or 0.0) - row["prem_1x"]) > 1e-4:

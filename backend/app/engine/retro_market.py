@@ -294,23 +294,36 @@ def subject_annual(
     return np.maximum(acc, 0.0)
 
 
+def _tower_group_key(item: dict[str, Any]) -> str | None:
+    """Loss-band tower group for an excess-of-loss retro cover (None for ILW / Quota Share)."""
+    if item.get("retro_ilw") or item.get("retro_quota_share"):
+        return None
+    structure = str(item.get("retro_structure") or item.get("layer_structure") or "AGGREGATE")
+    peril_carve = item.get("retro_peril_carve")
+    if peril_carve:
+        return f"{structure}:peril:{peril_carve}"
+    return structure
+
+
 def non_overlapping_cliques(items: list[dict[str, Any]], retro_idxs: list[int]) -> list[list[int]]:
-    """Maximal cliques of same-structure retro covers whose [attachment, exhaust) intervals overlap.
+    """Maximal cliques of same-tower-group retro covers whose [attachment, exhaust) intervals overlap.
 
     Adding `sum_{i in clique} w_i <= 1.0` keeps the HiGHS solve linear while preventing
     overlapping covers from double-counting recovery on the same loss band.
     """
-    by_struct: dict[str, list[tuple[int, float, float]]] = {}
+    by_group: dict[str, list[tuple[int, float, float]]] = {}
     for idx in retro_idxs:
         it = items[idx]
-        s = str(it.get("retro_structure") or it.get("layer_structure") or "AGGREGATE")
+        group = _tower_group_key(it)
+        if group is None:
+            continue
         att = float(it.get("attachment_m") or it.get("attachment_1x_m") or 0.0)
         lim = float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0)
         if lim > 1e-9:
-            by_struct.setdefault(s, []).append((idx, att, att + lim))
+            by_group.setdefault(group, []).append((idx, att, att + lim))
 
     cliques: list[set[int]] = []
-    for entries in by_struct.values():
+    for entries in by_group.values():
         if len(entries) < 2:
             continue
         edges = sorted({pt for _, a0, a1 in entries for pt in (a0, a1)})
@@ -330,6 +343,71 @@ def non_overlapping_cliques(items: list[dict[str, Any]], retro_idxs: list[int]) 
         unique = [existing for existing in unique if not existing < c]
         unique.append(c)
     return [sorted(c) for c in unique]
+
+
+def tower_contiguity_groups(
+    items: list[dict[str, Any]], retro_idxs: list[int]
+) -> dict[str, dict[float, tuple[list[int], list[int]]]]:
+    """Per tower group, map each rounded attachment level to (starting_idxs, exhausting_idxs).
+
+    Together with `non_overlapping_cliques`, enforcing:
+        sum_{i in out(a)} y_i - sum_{j in in(a)} y_j <= s_a   (s_a >= 0)
+        sum_{a} s_a <= 1
+    is necessary and sufficient for the selected covers in each tower group to form either
+    the empty set or a single contiguous, gap-free, overlap-free tower where every upper
+    layer attaches exactly where the layer below it exhausts.
+    """
+    by_group: dict[str, list[tuple[int, float, float]]] = {}
+    for idx in retro_idxs:
+        it = items[idx]
+        group = _tower_group_key(it)
+        if group is None:
+            continue
+        att = float(it.get("attachment_m") or it.get("attachment_1x_m") or 0.0)
+        lim = float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0)
+        if lim > 1e-9:
+            by_group.setdefault(group, []).append((idx, round(att, 2), round(att + lim, 2)))
+
+    out: dict[str, dict[float, tuple[list[int], list[int]]]] = {}
+    for group, entries in by_group.items():
+        if len(entries) < 2:
+            continue
+        by_att: dict[float, tuple[list[int], list[int]]] = {}
+        for idx, att_r, _exh_r in entries:
+            by_att.setdefault(att_r, ([], []))[0].append(idx)
+        for idx, _att_r, exh_r in entries:
+            if exh_r in by_att:
+                by_att[exh_r][1].append(idx)
+        if len(by_att) >= 2:
+            out[group] = by_att
+    return out
+
+
+def retro_tower_violations(items: list[dict[str, Any]], weights: np.ndarray) -> list[str]:
+    """Return overlap or gap violations among bought excess-of-loss market retro layers."""
+    by_group: dict[str, list[tuple[float, float]]] = {}
+    for i, it in enumerate(items):
+        if not it.get("retro_market") or it.get("retro_blocked"):
+            continue
+        if float(weights[i]) <= 1e-3:
+            continue
+        group = _tower_group_key(it)
+        if group is None:
+            continue
+        att = float(it.get("attachment_m") or it.get("attachment_1x_m") or 0.0)
+        lim = float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0)
+        if lim > 1e-9:
+            by_group.setdefault(group, []).append((att, att + lim))
+
+    violations: list[str] = []
+    for group, bands in by_group.items():
+        bands.sort(key=lambda b: (b[0], b[1]))
+        for (a0, e0), (a1, e1) in zip(bands, bands[1:]):
+            if a1 < e0 - 1e-3:
+                violations.append(f"overlap:{group}:{a0:.1f}-{e0:.1f}:{a1:.1f}-{e1:.1f}")
+            elif a1 > e0 + 0.05:
+                violations.append(f"gap:{group}:{e0:.1f}->{a1:.1f}")
+    return violations
 
 
 def _candidate_item(
@@ -1132,7 +1210,12 @@ def reprice_market_retro(
                 cit = items[ci]
                 lim = float(cit.get("cover_limit_m") or cit.get("limit_1x") or 0.0)
                 att = float(cit.get("attachment_m") or 0.0)
-                if recenter_attachments and new_att >= RETRO_QUOTE_STEP_M and abs(new_att - att) > max(RETRO_QUOTE_STEP_M, 0.15 * max(att, 1.0)):
+                if (
+                    recenter_attachments
+                    and not bool(getattr(req, "retro_stack_layers", False))
+                    and new_att >= RETRO_QUOTE_STEP_M
+                    and abs(new_att - att) > max(RETRO_QUOTE_STEP_M, 0.15 * max(att, 1.0))
+                ):
                     att = new_att
                     cit["attachment_m"] = att
                     cit["attachment_1x_m"] = att
@@ -1206,7 +1289,10 @@ def reprice_market_retro(
     if not idxs:
         return changed
     subject = subject_annual(items, mat, weights)
-    if recenter_attachments and subject.size > 0:
+    # Never proportionally rescale attachments when tower stacking is active: scaling attachments
+    # while holding cover limits fixed breaks exhaust-to-attachment contiguity and turns stacked
+    # layers into overlapping bands.
+    if recenter_attachments and subject.size > 0 and not bool(getattr(req, "retro_stack_layers", False)):
         new_ref = snap_quote_m(loss_at_return_period(subject, 10.0))
         if new_ref >= RETRO_QUOTE_STEP_M:
             for struct_name in ("OCCURRENCE", "AGGREGATE"):

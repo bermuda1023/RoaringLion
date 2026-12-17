@@ -483,6 +483,9 @@ export function PortfolioOptimizer({
     staleTime: 30_000,
   });
   const savedBusinessPlans = Array.isArray(savedPlansQ.data) ? savedPlansQ.data : [];
+  const selectedBusinessPlan = businessPlanId
+    ? savedBusinessPlans.find((bp) => bp.planId === businessPlanId) ?? null
+    : null;
 
   // Core Optimization Config state
   const [mode, setMode] = useState<OptimizerMode>('FORWARD_PLANNING');
@@ -1621,7 +1624,11 @@ export function PortfolioOptimizer({
                     <select
                       value={mode}
                       disabled={Boolean(businessPlanId)}
-                      title="Forward-Looking Planning widens live CMS statuses to include pipeline deals at stored terms; Current Portfolio includes Quoted, Firm Order & Bound."
+                      title={
+                        businessPlanId
+                          ? 'Horizon Mode applies to the Live Book only; the selected Business Plan defines the deal universe.'
+                          : 'Forward-Looking Planning widens Live Book statuses to include pipeline deals at stored terms; Current Portfolio includes Quoted, Firm Order & Bound.'
+                      }
                       onChange={(e) => {
                         const next = e.target.value as OptimizerMode;
                         setMode(next);
@@ -1639,9 +1646,9 @@ export function PortfolioOptimizer({
                   </label>
                   {savedBusinessPlans.length > 0 && (
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Projected Business Plan
+                      Book Source
                       <select
-                        aria-label="Projected Business Plan"
+                        aria-label="Book Source"
                         value={businessPlanId ?? ''}
                         onChange={(e) => {
                           setBusinessPlanId(e.target.value || null);
@@ -1649,7 +1656,7 @@ export function PortfolioOptimizer({
                         }}
                         style={{ width: '100%', marginTop: 4 }}
                       >
-                        <option value="">Live CMS Book ({MODE_LABELS[mode]})</option>
+                        <option value="">Live Book</option>
                         {savedBusinessPlans.map((bp) => (
                           <option key={bp.planId} value={bp.planId}>
                             {bp.name} ({bp.targetDate})
@@ -2590,6 +2597,12 @@ export function PortfolioOptimizer({
                 isCustom={customStatuses !== null}
                 counts={statusCounts}
                 universeProgrammes={universeProgrammes}
+                disabled={Boolean(businessPlanId)}
+                disabledReason={
+                  businessPlanId
+                    ? `All deals from ${selectedBusinessPlan?.name ?? 'selected Business Plan'} (Live Book filter disabled)`
+                    : undefined
+                }
                 onToggle={(status) => changeStatuses(toggleStatus(customStatuses, defaultStatuses, status))}
                 onSelectAll={() =>
                   changeStatuses(sameStatuses(PROGRAMME_STATUSES, defaultStatuses) ? null : [...PROGRAMME_STATUSES])

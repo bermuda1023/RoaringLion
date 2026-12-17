@@ -685,10 +685,13 @@ def test_frontier_reprices_each_point_from_the_sweep_book(monkeypatch):
     seen: list[tuple[float, ...]] = []
 
     def wrapped(items, mat, weights, req, yelt, **kwargs):
-        prem = tuple(
-            round(float(it["prem_1x"]), 6) for it in items if it.get("retro_market") and not it.get("retro_blocked")
-        )
-        seen.append(prem)
+        if kwargs.get("recenter_attachments", True):
+            prem = tuple(
+                round(float(it["prem_1x"]), 6)
+                for it in items
+                if it.get("retro_market") and not it.get("retro_blocked")
+            )
+            seen.append(prem)
         return real(items, mat, weights, req, yelt, **kwargs)
 
     monkeypatch.setattr(opt, "reprice_market_retro", wrapped)
@@ -1355,3 +1358,274 @@ def test_full_line_tower_rejects_the_overlapping_50m_pair_and_allows_the_exhaust
     handle = _build_highs_model(req=partial, items=items, mat=mat, tail_mat=tail)
     handle.highs.run()
     assert handle.highs.modelStatusToString(handle.highs.getModelStatus()) == "Infeasible"
+
+
+def test_retro_tower_enforces_no_overlaps_no_gaps_and_no_ghost_bridge():
+    """With retro_stack_layers=True, bought covers in a structure must form one contiguous tower.
+
+    - Overlapping pair ($50m xs $5m + $5m xs $25m) -> Infeasible.
+    - Non-overlapping pair with a gap ($10m xs $5m + $10m xs $30m) -> Infeasible.
+    - Even with min_retro_line_share=0.0, a zero-weight bridge cover ($15m xs $15m at w=0) cannot
+      connect a gapped pair ($10m xs $5m + $10m xs $30m) -> Infeasible.
+    - Contiguous 2-layer ($50m xs $5m + $5m xs $55m) and 3-layer ($10m xs $5m + $15m xs $15m + $10m xs $30m)
+      towers where each upper layer attaches where the lower exhausts -> Optimal.
+    """
+    from app.engine.optimizer import LayerParticipationBound, OptimizerRequest, _build_highs_model
+
+    def cover(key: str, att: float, lim: float, structure: str = "OCCURRENCE") -> dict:
+        return {
+            "layer_key": key,
+            "programme_id": key,
+            "direction": "EXTERNAL_RETRO",
+            "status": "PLANNED",
+            "current_share": 0.0,
+            "limit_1x": lim,
+            "prem_1x": 1.0,
+            "net_income_1x": -1.0,
+            "capital_1x": 1.0,
+            "el_1x": 2.0,
+            "profit_1x": 1.0,
+            "region_perils": [],
+            "retro_market": True,
+            "retro_blocked": False,
+            "retro_structure": structure,
+            "layer_structure": structure,
+            "attachment_m": att,
+            "attachment_1x_m": att,
+            "cover_limit_m": lim,
+            "cedent_name": "Retro Market",
+        }
+
+    items = [
+        cover("c_50_xs_5", 5.0, 50.0),      # [5, 55)
+        cover("c_5_xs_25", 25.0, 5.0),      # [25, 30) — overlaps [5, 55)
+        cover("c_5_xs_55", 55.0, 5.0),      # [55, 60) — attaches at 55 (contiguous!)
+        cover("c_10_xs_5", 5.0, 10.0),      # [5, 15)
+        cover("c_15_xs_15", 15.0, 15.0),    # [15, 30) — bridges [5, 15) to [30, 40)
+        cover("c_10_xs_30", 30.0, 10.0),    # [30, 40) — gapped from [5, 15) unless bridged
+        cover("a_20_xs_10", 10.0, 20.0, structure="AGGREGATE"),  # independent Agg XL group
+    ]
+    mat = np.zeros((len(items), 8), dtype=np.float64)
+    tail = mat[:, :2]
+
+    def solve(bounds: dict[str, tuple[float, float]], *, floor: float = 0.5) -> str:
+        req = OptimizerRequest(
+            total_capital=100.0,
+            max_tvar_100_m=1_000.0,
+            max_tvar_250_m=1_000.0,
+            retro_stack_layers=True,
+            min_retro_line_share=floor,
+            lock_in_force_hedges=False,
+            layer_bounds=[
+                LayerParticipationBound(layer_key=k, min_share=lo, max_share=hi) for k, (lo, hi) in bounds.items()
+            ],
+        )
+        handle = _build_highs_model(req=req, items=items, mat=mat, tail_mat=tail)
+        handle.highs.run()
+        return handle.highs.modelStatusToString(handle.highs.getModelStatus())
+
+    # Exact screenshot overlap: $50m xs $5m + $5m xs $25m must be infeasible.
+    assert solve({"c_50_xs_5": (0.5, 0.5), "c_5_xs_25": (0.5, 0.5)}) == "Infeasible"
+    # Contiguous 2-layer Cat XL stack ($50m xs $5m + $5m xs $55m) plus independent Agg XL layer -> Optimal.
+    assert solve({"c_50_xs_5": (0.5, 0.5), "c_5_xs_55": (0.5, 0.5), "a_20_xs_10": (0.5, 0.5)}) == "Optimal"
+    # Gap between [5, 15) and [30, 40) with bridge forced off -> Infeasible.
+    assert solve({"c_10_xs_5": (0.5, 0.5), "c_15_xs_15": (0.0, 0.0), "c_10_xs_30": (0.5, 0.5)}) == "Infeasible"
+    # Even with floor=0.0, forcing the bridge to w=0 cannot let a ghost binary y=1 connect the gap.
+    assert solve({"c_10_xs_5": (0.5, 0.5), "c_15_xs_15": (0.0, 0.0), "c_10_xs_30": (0.5, 0.5)}, floor=0.0) == "Infeasible"
+    # Contiguous 3-layer tower [5, 15) -> [15, 30) -> [30, 40) -> Optimal.
+    assert solve({"c_10_xs_5": (0.5, 0.5), "c_15_xs_15": (0.5, 0.5), "c_10_xs_30": (0.5, 0.5)}) == "Optimal"
+
+
+def test_reprice_with_tower_on_never_squashes_stacked_attachments_into_overlap():
+    """Regression for Point #1 screenshot: reprice_market_retro(recenter_attachments=True)
+    previously scaled attachment_m proportionally while holding limit fixed, turning a valid
+    stack ($50m xs $5m + $5m xs $55m) into an overlapping pair ($50m xs $5m + $5m xs $25m),
+    and _retro_market_snapshot did not save/restore attachment_m.
+    """
+    from types import SimpleNamespace
+
+    from app.engine.optimizer import _restore_retro_market_snapshot, _retro_market_snapshot
+    from app.engine.retro_market import reprice_market_retro, retro_tower_violations
+    from app.engine.sim_generator import YeltTable
+
+    n = 200
+    base_loss = np.zeros(n, dtype=np.float64)
+    base_loss[:20] = 80.0
+    base_loss[20:40] = 40.0
+    yelt = YeltTable(
+        sim_set_id="t",
+        name="t",
+        event_catalog_id="t",
+        num_trials=n,
+        currency="USD",
+        trial_ids=np.arange(1, n + 1, dtype=np.uint32),
+        event_ids=np.arange(n, dtype=np.uint64),
+        day_of_year=np.ones(n, dtype=np.uint16),
+        rp_ids=np.zeros(n, dtype=np.int32),
+        losses=base_loss,
+        content_hash="t",
+    )
+    items = [
+        {
+            "layer_key": "inwards",
+            "programme_id": "inwards",
+            "direction": "ASSUMED",
+            "status": "BOUND",
+            "current_share": 1.0,
+            "limit_1x": 100.0,
+            "prem_1x": 20.0,
+            "el_1x": 10.0,
+            "profit_1x": 10.0,
+            "capital_1x": 80.0,
+            "region_perils": [],
+        },
+        {
+            "layer_key": "cat_base",
+            "programme_id": "cat_base",
+            "layer_name": "Retro Cat XL 50 xs 5.0",
+            "programme_name": "Retro Cat XL 50 xs 5.0",
+            "direction": "EXTERNAL_RETRO",
+            "status": "PLANNED",
+            "current_share": 0.0,
+            "limit_1x": 50.0,
+            "cover_limit_m": 50.0,
+            "attachment_m": 5.0,
+            "attachment_1x_m": 5.0,
+            "prem_1x": 5.0,
+            "el_1x": 4.0,
+            "profit_1x": -1.0,
+            "capital_1x": 5.0,
+            "net_income_1x": -5.0,
+            "retro_market": True,
+            "retro_blocked": False,
+            "retro_structure": "OCCURRENCE",
+            "layer_structure": "OCCURRENCE",
+            "region_perils": [],
+        },
+        {
+            "layer_key": "cat_top",
+            "programme_id": "cat_top",
+            "layer_name": "Retro Cat XL 5 xs 55.0",
+            "programme_name": "Retro Cat XL 5 xs 55.0",
+            "direction": "EXTERNAL_RETRO",
+            "status": "PLANNED",
+            "current_share": 0.0,
+            "limit_1x": 5.0,
+            "cover_limit_m": 5.0,
+            "attachment_m": 55.0,
+            "attachment_1x_m": 55.0,
+            "prem_1x": 0.5,
+            "el_1x": 0.4,
+            "profit_1x": -0.1,
+            "capital_1x": 0.5,
+            "net_income_1x": -0.5,
+            "retro_market": True,
+            "retro_blocked": False,
+            "retro_structure": "OCCURRENCE",
+            "layer_structure": "OCCURRENCE",
+            "region_perils": [],
+        },
+    ]
+    mat = np.zeros((3, n), dtype=np.float32)
+    mat[0] = base_loss.astype(np.float32)
+    # Simulate a low-risk Point #1 where inwards line is only 35% (large >15% 1-in-10 drop).
+    low_point_w = np.array([0.35, 1.0, 1.0], dtype=np.float64)
+    req_stack = SimpleNamespace(
+        retro_stack_layers=True,
+        retro_market_curves=[],
+        cat_xl_reinstatements=1.0,
+        cat_xl_reinstatement_pct=100.0,
+        min_retro_rol_pct=None,
+        max_retro_rol_pct=None,
+    )
+    snap = _retro_market_snapshot(items, mat)
+    reprice_market_retro(items, mat, low_point_w, req_stack, yelt, recenter_attachments=True)
+    # Tower attachments must stay intact at $5m and $55m (never squashed to $25m!).
+    assert items[1]["attachment_m"] == pytest.approx(5.0)
+    assert items[2]["attachment_m"] == pytest.approx(55.0)
+    assert retro_tower_violations(items, low_point_w) == []
+
+    # Even if attachments were mutated (e.g. non-tower recenter), snapshot restore must restore them.
+    items[2]["attachment_m"] = 25.0
+    items[2]["attachment_1x_m"] = 25.0
+    items[2]["layer_name"] = "Retro Cat XL 5 xs 25.0"
+    _restore_retro_market_snapshot(items, mat, snap)
+    assert items[2]["attachment_m"] == pytest.approx(55.0)
+    assert items[2]["attachment_1x_m"] == pytest.approx(55.0)
+    assert items[2]["layer_name"] == "Retro Cat XL 5 xs 55.0"
+
+
+def test_frontier_and_single_point_tower_stack_never_overlaps_or_gaps():
+    """End-to-end: with retro_stack_layers=True, every single-point solve and every legal
+    frontier point must have a strictly non-overlapping, contiguous retro tower per structure.
+    """
+    from app.engine.optimizer import OptimizerRequest, explore_efficient_frontier, solve_portfolio_optimization
+    from app.services.lineage import LineageRegistry
+    from app.services.seed_data import create_phase0_state
+    from app.services.sim_sets import build_aligned_industry_catalog
+
+    sim_sets, programmes = create_phase0_state(num_trials=2_000)
+    yelt = next(iter(sim_sets.values()))
+    ind_yelt = build_aligned_industry_catalog(yelt)
+    deals = list(programmes.values())
+
+    req = OptimizerRequest(
+        mode="FORWARD_PLANNING",
+        granularity="LAYER",
+        objective="MAX_RETURN_ON_TVAR_250",
+        total_capital=160.0,
+        max_deployed_collateral=160.0,
+        max_tvar_100_m=80.0,
+        max_tvar_250_m=100.0,
+        suggest_retro_from_market=True,
+        include_retro_cat_xl=True,
+        include_retro_agg_xl=True,
+        retro_stack_layers=True,
+        min_retro_line_share=0.5,
+    )
+
+    def _assert_clean_tower(layers_list) -> None:
+        by_struct: dict[str, list[tuple[float, float]]] = {}
+        for lyr in layers_list:
+            by_struct.setdefault(lyr.structure, []).append((float(lyr.attachment_m), float(lyr.exhaust_m)))
+        for struct, bands in by_struct.items():
+            bands.sort()
+            for (a0, e0), (a1, e1) in zip(bands, bands[1:]):
+                assert a1 >= e0 - 1e-3, f"Overlapping {struct} layers: [{a0}, {e0}) and [{a1}, {e1})"
+                assert abs(a1 - e0) <= 0.05, f"Gap in {struct} tower: [{a0}, {e0}) -> [{a1}, {e1})"
+
+    single = solve_portfolio_optimization(
+        req=req, programmes=deals, yelt=yelt, ind_yelt=ind_yelt, lineage=LineageRegistry(persist=False), all_programmes=programmes
+    )
+    assert single.status in ("Optimal", "Feasible")
+    # Also verify single-point selected market retro deals form a clean non-overlapping contiguous tower.
+    single_by_struct: dict[str, list[tuple[float, float]]] = {}
+    for row in single.deals:
+        if not row.layer_key.startswith("retro-mkt-") or float(row.optimal_share) <= 1e-3:
+            continue
+        # Key format: retro-mkt-{structure}-{limit}-xs-{attachment}
+        parts = row.layer_key.split("-")
+        struct_s = parts[2].upper()
+        lim_v = float(parts[3])
+        att_v = float(parts[5])
+        single_by_struct.setdefault(struct_s, []).append((att_v, att_v + lim_v))
+    for struct, bands in single_by_struct.items():
+        bands.sort()
+        for (a0, e0), (a1, e1) in zip(bands, bands[1:]):
+            assert a1 >= e0 - 1e-3, f"Single-point overlapping {struct} layers: [{a0}, {e0}) and [{a1}, {e1})"
+            assert abs(a1 - e0) <= 0.05, f"Single-point gap in {struct} tower: [{a0}, {e0}) -> [{a1}, {e1})"
+
+    front = explore_efficient_frontier(
+        req=req,
+        programmes=deals,
+        yelt=yelt,
+        ind_yelt=ind_yelt,
+        lineage=LineageRegistry(persist=False),
+        num_points=6,
+        all_programmes=programmes,
+    )
+    assert len(front.frontier) == 6
+    for pt in front.frontier:
+        if pt.status in ("Optimal", "Feasible") and pt.retro_stack is not None:
+            assert pt.retro_stack.tower is True
+            _assert_clean_tower(pt.retro_stack.layers)
