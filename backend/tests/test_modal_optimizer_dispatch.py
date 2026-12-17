@@ -876,3 +876,94 @@ def test_demoting_a_frontier_point_rebuilds_stability_without_that_book():
     assert guarded.deal_stability.deals[0].recommended_share == pytest.approx(0.2)
     assert guarded.deal_stability.deals[0].min_share == pytest.approx(0.2)
     assert guarded.deal_stability.deals[0].max_share == pytest.approx(0.2)
+
+
+def test_stale_rev1_modal_worker_is_rejected_and_resolved_locally(monkeypatch):
+    """A deployed Modal worker still stamping rev 1 must be bypassed so tower/math fixes take effect."""
+    od._retro_worker_stale_until = 0.0
+    monkeypatch.setenv("MODAL_TOKEN_ID", "tok-id")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "tok-sec")
+
+    local_calls: list[OptimizerRequest] = []
+    fresh = type("Fresh", (), {"frontier": [], "manifest": None})()
+
+    def invoke(payload: dict[str, Any], env: Any = None) -> dict[str, Any]:
+        return {"operation": "explore", "result": {}, "solver_engine_rev": 1}
+
+    def local(**kwargs: Any) -> Any:
+        local_calls.append(kwargs["req"])
+        return fresh
+
+    monkeypatch.setattr(od, "build_optimizer_payload", lambda **kwargs: {"operation": "explore"})
+    monkeypatch.setattr(od, "_invoke_modal_function", invoke)
+    monkeypatch.setattr(od, "_run_optimizer_locally", local)
+    try:
+        out = od.dispatch_optimizer_run(
+            operation="explore",
+            req=OptimizerRequest(
+                suggest_retro_from_market=True,
+                include_retro_cat_xl=True,
+                retro_stack_layers=True,
+                min_retro_line_share=0.5,
+            ),
+            programmes=[],
+            yelt=None,  # type: ignore[arg-type]
+            ind_yelt=None,  # type: ignore[arg-type]
+            lineage=None,  # type: ignore[arg-type]
+        )
+    finally:
+        od._retro_worker_stale_until = 0.0
+    assert od.SOLVER_ENGINE_REV >= 2
+    assert RETRO_ENGINE_REV >= 2
+    assert out is fresh
+    assert len(local_calls) == 1
+
+
+def test_guard_demotes_published_overlapping_retro_tower():
+    """Belt-and-suspenders: guard_returned_optimizer_result demotes any overlapping/gapped tower point."""
+    from types import SimpleNamespace
+    from app.engine.optimizer import guard_returned_optimizer_result
+
+    class _Point:
+        def __init__(self, idx: int, layers: list[Any]):
+            self.point_index = idx
+            self.status = "Optimal"
+            self.metrics = SimpleNamespace(
+                expected_profit_m=10.0,
+                tvar_100_m=30.0,
+                tvar_250_m=40.0,
+                tvar_1000_m=50.0,
+                deployed_collateral_m=50.0,
+                return_to_tvar_100=0.3,
+                return_to_tvar_250=0.25,
+                return_to_tvar_1000=0.2,
+                return_to_std_dev=1.0,
+                return_on_collateral_pct=20.0,
+                mean_roc_pct=10.0,
+            )
+            self.layers = []
+            self.retro_stack = SimpleNamespace(layers=layers)
+
+    overlapping = _Point(
+        0,
+        [
+            SimpleNamespace(structure="OCCURRENCE", attachment_m=5.0, exhaust_m=55.0),
+            SimpleNamespace(structure="OCCURRENCE", attachment_m=30.0, exhaust_m=35.0),
+        ],
+    )
+    clean_stack = _Point(
+        1,
+        [
+            SimpleNamespace(structure="OCCURRENCE", attachment_m=5.0, exhaust_m=55.0),
+            SimpleNamespace(structure="OCCURRENCE", attachment_m=55.0, exhaust_m=60.0),
+        ],
+    )
+    res = SimpleNamespace(frontier=[overlapping, clean_stack], recommended_index=0, deal_stability=None)
+    guarded = guard_returned_optimizer_result(
+        "explore",
+        res,
+        req=OptimizerRequest(retro_stack_layers=True, suggest_retro_from_market=True),
+    )
+    assert guarded.frontier[0].status == "Infeasible"
+    assert guarded.frontier[1].status == "Optimal"
+    assert guarded.recommended_index == 1

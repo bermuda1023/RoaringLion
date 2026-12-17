@@ -54,10 +54,9 @@ MODAL_ENVIRONMENT_ENV = "MODAL_ENVIRONMENT"
 
 DEFAULT_MODAL_APP_NAME = "roaring-lion-optimizer"
 MODAL_FUNCTION_NAME = "run_optimizer_job"
-# A worker that omits this, or sends another number, predates hard portfolio constraints.
-# The production image from before those constraints still stamps retro_engine_rev 1, so
-# that older field cannot tell the two images apart. Absence of this one can.
-SOLVER_ENGINE_REV = 1
+# A worker that omits this, or sends an older number, predates objective-matched frontier axes,
+# SPD Kelley-cut Sharpe QP, exact 1/k RU tail weights, and contiguous non-overlapping retro towers.
+SOLVER_ENGINE_REV = 2
 # After a stale worker is seen, skip it for this long so the next run does not pay for
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0

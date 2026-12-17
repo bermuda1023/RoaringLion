@@ -29,9 +29,10 @@ from app.models.enums import IlwTriggerType, is_hedge_direction
 # each width is priced on its own expected recovery, so its loss on line, and the rate read
 # off the curve, are its own. $5m steps keep that menu finite. The widest cover stays $50m.
 RETRO_QUOTE_STEP_M = 5.0
-# A Modal worker that omits this revision is an older image. It still quotes the raw
-# 1-in-5 and 1-in-10 losses, and it drops the tower and the bought-cover minimum.
-RETRO_ENGINE_REV = 1
+# A Modal worker with an older revision predates contiguous non-overlapping tower stacking
+# and tower-safe repricing (rev 1 allowed reprice attachment recentering to squash stacked
+# covers into overlapping bands).
+RETRO_ENGINE_REV = 2
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(

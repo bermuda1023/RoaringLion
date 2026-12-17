@@ -4015,6 +4015,29 @@ def _fallback_recommended_index(req: OptimizerRequest, points: list[Any]) -> int
     return max(legal, key=lambda p: p.metrics.expected_profit_m).point_index
 
 
+def _published_retro_stack_violates_tower(req: OptimizerRequest, retro_stack: Any) -> bool:
+    """True when tower stacking is on and a published retro stack has overlapping or gapped layers."""
+    if not req.retro_stack_layers or retro_stack is None:
+        return False
+    layers = getattr(retro_stack, "layers", None) or []
+    by_struct: dict[str, list[tuple[float, float]]] = {}
+    for lyr in layers:
+        struct = str(getattr(lyr, "structure", "") or "")
+        if struct in ("ILW", "PROPORTIONAL"):
+            continue
+        att = getattr(lyr, "attachment_m", None)
+        exh = getattr(lyr, "exhaust_m", None)
+        if att is None or exh is None:
+            continue
+        by_struct.setdefault(struct, []).append((float(att), float(exh)))
+    for bands in by_struct.values():
+        bands.sort(key=lambda b: (b[0], b[1]))
+        for (_a0, e0), (a1, _e1) in zip(bands, bands[1:]):
+            if a1 < e0 - 1e-3 or a1 > e0 + 0.05:
+                return True
+    return False
+
+
 def guard_returned_optimizer_result(
     operation: str,
     result: Any,
@@ -4067,6 +4090,7 @@ def guard_returned_optimizer_result(
         over = False
         if getattr(pt, "status", "") in ("Optimal", "Feasible"):
             over = _published_snapshot_over_set_rows(req, getattr(pt, "metrics", None))
+            over = over or _published_retro_stack_violates_tower(req, getattr(pt, "retro_stack", None))
         if over:
             changed = True
             points.append(_with_result_status(pt, "Infeasible"))
