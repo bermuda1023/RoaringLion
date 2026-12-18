@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseAppLocation } from '../utils/urlRouting';
 import { MarketingHome } from './MarketingHome';
 
 function installMatchMedia(reduced: boolean, compact = false) {
@@ -79,7 +80,15 @@ describe('MarketingHome', () => {
     expect(screen.getByRole('button', { name: /^(Play|Pause)$/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Unmute' })).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Kraken' }).getAttribute('href')).toBe('/');
-    expect(screen.getAllByRole('link', { name: 'Open platform' }).every((link) => link.getAttribute('href') === '/structuring')).toBe(true);
+    const openPlatform = screen.getAllByRole('link', { name: 'Open platform' });
+    expect(openPlatform.length).toBeGreaterThan(0);
+    for (const link of openPlatform) {
+      expect(parseAppLocation({ pathname: link.getAttribute('href') ?? '', hash: '' })).toEqual({
+        route: { tab: 'cms', programmeId: null, subView: null },
+        redirectTo: null,
+      });
+    }
+    expect(screen.getByRole('link', { name: 'Open Structuring Studio' }).getAttribute('href')).toBe('/structuring');
     expect(document.body.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);
     for (const href of ['/exposuremap', '/optimizer', '/contracts', '/retro', '/audit']) {
       expect(document.querySelector(`a[href="${href}"]`)).not.toBeNull();

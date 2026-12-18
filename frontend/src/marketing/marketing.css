@@ -153,7 +153,7 @@ html.kraken-marketing {
 
 .kraken-header:not(.is-scrolled) .wordmark,
 .kraken-header:not(.is-scrolled) .kraken-nav a,
-.kraken-header:not(.is-scrolled) .kraken-nav a[href='/structuring'] {
+.kraken-header:not(.is-scrolled) .kraken-nav a[href='/contracts'] {
   color: #f7fafc;
 }
 
@@ -208,7 +208,7 @@ html.kraken-marketing {
   color: var(--teal-hot);
 }
 
-.kraken-nav a[href='/structuring'] {
+.kraken-nav a[href='/contracts'] {
   color: var(--teal-hot);
   font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 700;

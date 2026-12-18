@@ -331,7 +331,7 @@ export function MarketingHome() {
           <a href="#tour-optimizer">Optimizer</a>
           <a href="#models">Models</a>
           <a href="#platform">Platform</a>
-          <a href="/structuring">Open platform</a>
+          <a href="/contracts">Open platform</a>
         </nav>
       </header>
       <main>
@@ -428,9 +428,9 @@ export function MarketingHome() {
           <div className="close-inner">
             <div className="study-copy">
               <h2>Open the platform</h2>
-              <p>This page is the front door. The work starts in Structuring Studio.</p>
+              <p>This page is the front door. The work starts in Programs.</p>
             </div>
-            <a className="kh-cta" href="/structuring">Open platform</a>
+            <a className="kh-cta" href="/contracts">Open platform</a>
           </div>
         </section>
       </main>
