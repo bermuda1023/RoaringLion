@@ -7,12 +7,13 @@ from typing import Any, Literal, Sequence
 
 from pydantic import Field, model_validator
 
+from app.engine.pricing_link import LAYER_NODE_TYPES, pricing_wired_layer_ids
 from app.engine.slice_runner import evaluate_deterministic_run, region_peril_reaches_layer
 from app.services.loss_files import load_sim_loss_files
 from app.engine.sim_generator import RP_TO_ID
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, DeterministicLossRow, DeterministicRunRequest, ProgrammeDeal, RunManifest
-from app.models.enums import LossSourceType, ViewOfRisk
+from app.models.enums import LossSourceType, NodeType, ViewOfRisk
 from app.services.lineage import LineageRegistry, canonical_hash
 
 
@@ -442,6 +443,77 @@ def _annotate_identity(
     return event
 
 
+def _blank_param(raw: Any) -> bool:
+    return raw is None or (isinstance(raw, str) and not raw.strip())
+
+
+def _kernel_placed_share(raw: Any) -> float:
+    """Share the deterministic kernel applies. A blank placedShare is 1.0, not the signed line."""
+    if _blank_param(raw):
+        return 1.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _node_limit_100(node: Any) -> float:
+    params = node.params or {}
+    if node.node_type == NodeType.CASCADING_TOWER:
+        total = 0.0
+        for sub in params.get("layers") or []:
+            if isinstance(sub, dict) and not _blank_param(sub.get("occLimit")):
+                total += float(sub["occLimit"])
+        return total
+    if node.node_type == NodeType.SURPLUS_SHARE:
+        lines = 0.0 if _blank_param(params.get("numLines")) else float(params.get("numLines") or 0.0)
+        retention = 0.0 if _blank_param(params.get("retentionLine")) else float(params.get("retentionLine") or 0.0)
+        return max(0.0, lines * retention)
+    for key in ("occLimit", "aggLimit", "limit", "aggCap", "eventCap"):
+        if not _blank_param(params.get(key)):
+            return float(params[key])
+    return 0.0
+
+
+def _placed_limit_m(programme: ProgrammeDeal, wired: set[str] | None) -> float:
+    """Limit on the same placed share the deterministic run cedes.
+
+    ``placedShare=1.0`` (and a blank share, which the kernel treats as 1.0) is a 100% cession,
+    so the rate uses the 100% limit. A fractional placed share uses that fraction of the 100%
+    limit. Hypotheticals store ``ProgrammeDeal.limit`` on the 100% treaty, the same as a real deal.
+    """
+    chosen = [
+        node
+        for node in programme.graph.nodes
+        if node.node_type in LAYER_NODE_TYPES and (wired is None or node.node_id in wired)
+    ]
+    if not chosen:
+        signed = float(programme.signed_line or 0.0)
+        share = signed if signed > 1e-6 else 1.0
+        return float(programme.limit or 0.0) * share
+    total = 0.0
+    for node in chosen:
+        params = node.params or {}
+        if node.node_type == NodeType.CASCADING_TOWER:
+            for sub in params.get("layers") or []:
+                if not isinstance(sub, dict):
+                    continue
+                limit = 0.0 if _blank_param(sub.get("occLimit")) else float(sub.get("occLimit") or 0.0)
+                raw_share = sub.get("placedShare") if "placedShare" in sub else None
+                total += limit * _kernel_placed_share(raw_share)
+            continue
+        total += _node_limit_100(node) * _kernel_placed_share(params.get("placedShare"))
+    return total
+
+
+def _priced_statements(programme: ProgrammeDeal, statements: list[Any]) -> list[Any]:
+    """Keep layer statements that a Pricing Output on this programme actually prices."""
+    wired = pricing_wired_layer_ids(programme.graph, programme.programme_id)
+    if wired is None:
+        return list(statements)
+    return [stmt for stmt in statements if stmt.layer_id in wired]
+
+
 def evaluate_burning_cost(
     req: BurnCostRequest,
     programme: ProgrammeDeal,
@@ -576,8 +648,13 @@ def evaluate_burning_cost(
             sim_files,
         )
         trended_gu = sum(r.ground_up_loss for r in grouped)
+        priced = _priced_statements(programme, res.layer_statements)
         ceded_by_id: dict[str, float] = {}
-        for layer in res.layer_statements:
+        year_ceded = 0.0
+        year_rip = 0.0
+        for layer in priced:
+            year_ceded += layer.total_ceded_loss
+            year_rip += layer.total_rip_due
             for step in layer.steps:
                 ceded_by_id[step.loss_id] = ceded_by_id.get(step.loss_id, 0.0) + step.ceded_loss
         for e in evs:
@@ -601,29 +678,27 @@ def evaluate_burning_cost(
                     source_ref=e.get("sourceRef") or None,
                 )
             )
-        # evaluate_deterministic_run outputs ceded losses on our placed/signed share; match limit basis
-        eff_share = float(programme.signed_line) if (programme.signed_line and programme.signed_line > 1e-6) else 1.0
-        eff_limit_m = programme.limit * eff_share
-        bc_rate = (res.total_ceded / eff_limit_m) * 100.0 if eff_limit_m > 0 else 0.0
+        # Ceded is on each priced layer's placedShare. A share of 1.0 is the 100% limit.
+        eff_limit_m = _placed_limit_m(programme, pricing_wired_layer_ids(programme.graph, programme.programme_id))
+        bc_rate = (year_ceded / eff_limit_m) * 100.0 if eff_limit_m > 0 else 0.0
         yearly_rows.append(
             YearlyBurnRow(
                 year=yr,
                 events_count=len(grouped),
                 raw_ground_up=round(raw_gu, 4),
                 trended_ground_up=round(trended_gu, 4),
-                ceded_loss=round(res.total_ceded, 4),
-                rip_due=round(res.total_rip_due, 4),
+                ceded_loss=round(year_ceded, 4),
+                rip_due=round(year_rip, 4),
                 burning_cost_rate_pct=round(bc_rate, 3),
                 exposure_factor=round(exp_mult, 4),
             )
         )
-        ceded_list.append(res.total_ceded)
+        ceded_list.append(year_ceded)
 
     num_years = max(1, len(yearly_rows))
     avg_burn = sum(ceded_list) / num_years
     ex_largest = (sum(ceded_list) - max(ceded_list)) / max(1, num_years - 1) if num_years > 1 else avg_burn
-    eff_share_all = float(programme.signed_line) if (programme.signed_line and programme.signed_line > 1e-6) else 1.0
-    eff_limit_all = programme.limit * eff_share_all
+    eff_limit_all = _placed_limit_m(programme, pricing_wired_layer_ids(programme.graph, programme.programme_id))
     bc_rate_avg = (avg_burn / eff_limit_all) * 100.0 if eff_limit_all > 0 else 0.0
 
     mod_el = req.modelled_el if req.modelled_el is not None else modelled_el_override

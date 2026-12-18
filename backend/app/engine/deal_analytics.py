@@ -780,26 +780,78 @@ def _retro_cover(entry, prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal]) 
     )
 
 
-def _recovery_mean(events: np.ndarray, cover: _RetroCover, yelt: YeltTable) -> float:
-    if cover.region_ids is not None:
-        subject = np.where(np.isin(yelt.rp_ids, cover.region_ids), events, 0.0)
-    else:
-        subject = events
+def _subject_rows(
+    events: np.ndarray,
+    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None,
+    yelt: YeltTable,
+    region_ids: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Losses and trial ids the retro layer sees, including a YELT that did not line up with the book."""
+    losses: list[np.ndarray] = []
+    trials: list[np.ndarray] = []
+    if events is not None and len(events):
+        chosen = np.asarray(events, dtype=np.float64)
+        trial_ids = np.asarray(yelt.trial_ids[: len(chosen)])
+        if region_ids is not None and len(yelt.rp_ids) >= len(chosen):
+            keep = np.isin(yelt.rp_ids[: len(chosen)], region_ids)
+            chosen = chosen[keep]
+            trial_ids = trial_ids[keep]
+        if chosen.size:
+            losses.append(np.ascontiguousarray(chosen, dtype=np.float64))
+            trials.append(np.ascontiguousarray(trial_ids))
+    for values, trial_ids, _event_ids, rp_ids in extra_chunks or []:
+        if values.size == 0:
+            continue
+        chunk_values = np.asarray(values, dtype=np.float64)
+        chunk_trials = np.asarray(trial_ids)
+        if region_ids is not None:
+            keep = np.isin(rp_ids, region_ids)
+            chunk_values = chunk_values[keep]
+            chunk_trials = chunk_trials[keep]
+        if chunk_values.size == 0:
+            continue
+        losses.append(np.ascontiguousarray(chunk_values, dtype=np.float64))
+        trials.append(np.ascontiguousarray(chunk_trials))
+    if not losses:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int32)
+    return np.concatenate(losses), np.concatenate(trials)
+
+
+def _recovery_mean(
+    events: np.ndarray,
+    cover: _RetroCover,
+    yelt: YeltTable,
+    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
+) -> float:
+    subject, trial_ids = _subject_rows(events, extra_chunks, yelt, cover.region_ids)
     subject = np.ascontiguousarray(subject, dtype=np.float64)
+    trial_ids = np.ascontiguousarray(trial_ids)
     n = int(yelt.num_trials)
     if cover.kind == "AGG":
-        _ev, ann, _mx = rle.eval_agg_xl_yelt(yelt.trial_ids, subject, n, cover.params_json)
+        _ev, ann, _mx = rle.eval_agg_xl_yelt(trial_ids, subject, n, cover.params_json)
     else:
-        _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(yelt.trial_ids, subject, n, cover.params_json)
+        _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(trial_ids, subject, n, cover.params_json)
     return float(np.mean(ann)) if len(ann) else 0.0
 
 
-def _added_el(base: np.ndarray, extra: np.ndarray, cover: _RetroCover, yelt: YeltTable, base_mean: float) -> float:
-    combined = np.add(base, extra)
-    try:
-        return _recovery_mean(combined, cover, yelt) - base_mean
-    finally:
-        del combined
+def _added_el(
+    base: np.ndarray,
+    extra: np.ndarray,
+    cover: _RetroCover,
+    yelt: YeltTable,
+    base_mean: float,
+    base_chunks: list | None = None,
+    extra_chunks: list | None = None,
+) -> float:
+    chunks = [*(base_chunks or []), *(extra_chunks or [])]
+    if len(base) == len(extra):
+        combined = np.add(base, extra)
+        try:
+            return _recovery_mean(combined, cover, yelt, chunks) - base_mean
+        finally:
+            del combined
+    # A deal that did not line up with the book keeps its losses in extra_chunks.
+    return _recovery_mean(base, cover, yelt, chunks) - base_mean
 
 
 def _priced(added: list[float], covers: list[_RetroCover]) -> float | None:
@@ -837,6 +889,45 @@ def _snapshot_subject(subject: ProgrammeDeal) -> ProgrammeDeal:
     if basis == "SIGNED":
         return subject
     return _retarget(subject, lambda node, p=subject: _layer_line_share(node, p))
+
+
+def _snapshot_share(subject: ProgrammeDeal) -> float:
+    """Participation the in-place UNL recovery was priced at. 100% views scale that delta back up."""
+    basis, _ = participation_basis(_status(subject), subject.estimated_signed_line)
+    if basis == "SIGNED":
+        return float(subject.signed_line or 0.0)
+    if basis == "ESTIMATED_SIGNED":
+        return float(subject.estimated_signed_line or 0.0)
+    return float(subject.written_line or 0.0)
+
+
+def _scale_bucket(bucket: _Bucket, scale: float) -> _Bucket:
+    return _Bucket(
+        events=np.asarray(bucket.events, dtype=np.float64) * scale,
+        assumed_premium=bucket.assumed_premium * scale,
+        assumed_el=bucket.assumed_el * scale,
+        assumed_rip=bucket.assumed_rip * scale,
+        hedge_premium=bucket.hedge_premium * scale,
+        hedge_recovery=bucket.hedge_recovery * scale,
+        hedge_rip=bucket.hedge_rip * scale,
+        covers=list(bucket.covers),
+        extra_chunks=[
+            (np.asarray(values, dtype=np.float64) * scale, trials, event_ids, rps)
+            for values, trials, event_ids, rps in bucket.extra_chunks
+        ],
+        deployed_collateral=bucket.deployed_collateral * scale,
+        collateral_tracked=bucket.collateral_tracked,
+    )
+
+
+def _uplift_on_full_basis(uplift: _Bucket | None, subject: ProgrammeDeal) -> _Bucket | None:
+    """In-place UNL delta is computed at the snapshot share. The 100% view uses the same share ratio."""
+    if uplift is None:
+        return None
+    share = _snapshot_share(subject)
+    if share <= 1e-8 or abs(share - 1.0) < 1e-8:
+        return uplift
+    return _scale_bucket(uplift, 1.0 / share)
 
 
 def _rollup_scopes(prog: ProgrammeDeal):
@@ -1307,9 +1398,16 @@ def build_deal_analytics(
 
         def _against(gross_book: _Bucket, net_book: _Bucket, net_uplift: _Bucket | None) -> HorizonMarginal:
             base_events = gross_book.events
-            means = [_recovery_mean(base_events, cover, yelt) for cover in covers]
-            prog_full_added = [_added_el(base_events, deal_full[key].events, cover, yelt, mean) for cover, mean in zip(covers, means)]
-            prog_line_added = [_added_el(base_events, deal_line[key].events, cover, yelt, mean) for cover, mean in zip(covers, means)]
+            base_chunks = gross_book.extra_chunks
+            means = [_recovery_mean(base_events, cover, yelt, base_chunks) for cover in covers]
+            prog_full_added = [
+                _added_el(base_events, deal_full[key].events, cover, yelt, mean, base_chunks, deal_full[key].extra_chunks)
+                for cover, mean in zip(covers, means)
+            ]
+            prog_line_added = [
+                _added_el(base_events, deal_line[key].events, cover, yelt, mean, base_chunks, deal_line[key].extra_chunks)
+                for cover, mean in zip(covers, means)
+            ]
             cost_full = _priced(prog_full_added, covers)
             cost_line = _priced(prog_line_added, covers)
             cover_rows: list[RetroCoverRow] = []
@@ -1334,12 +1432,12 @@ def build_deal_analytics(
                 signed_line = np.negative(stream.line) if subject_hedge else stream.line
                 same_len = len(signed_full) == len(base_events)
                 layer_full = (
-                    [_added_el(base_events, signed_full, cover, yelt, mean) for cover, mean in zip(covers, means)]
+                    [_added_el(base_events, signed_full, cover, yelt, mean, base_chunks) for cover, mean in zip(covers, means)]
                     if same_len
                     else [0.0 for _ in covers]
                 )
                 layer_line = (
-                    [_added_el(base_events, signed_line, cover, yelt, mean) for cover, mean in zip(covers, means)]
+                    [_added_el(base_events, signed_line, cover, yelt, mean, base_chunks) for cover, mean in zip(covers, means)]
                     if same_len
                     else [0.0 for _ in covers]
                 )
@@ -1371,7 +1469,7 @@ def build_deal_analytics(
                 layers=layer_rows,
                 gross_full=_marginal(gross_book, deal_full[key], yelt),
                 gross_line=_marginal(gross_book, deal_line[key], yelt),
-                net_full=_marginal(net_book, deal_full[key], yelt, net_uplift),
+                net_full=_marginal(net_book, deal_full[key], yelt, _uplift_on_full_basis(net_uplift, subject)),
                 net_line=_marginal(net_book, deal_line[key], yelt, net_uplift),
             )
 

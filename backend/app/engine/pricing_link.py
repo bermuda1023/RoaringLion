@@ -247,6 +247,39 @@ def graph_uses_explicit_pricing_links(graph: Any) -> bool:
     return False
 
 
+def pricing_wired_layer_ids(graph: Any, programme_id: str | None = None) -> set[str] | None:
+    """Layer nodes that feed a Pricing Output on this programme.
+
+    ``None`` means the graph has no Pricing Output, so every financial layer still counts.
+    An empty set means Pricing Outputs exist and none of them is wired to a layer here.
+    A cross-programme link (a different ``contractId``) does not wire this programme's layer.
+    """
+    nodes = list(getattr(graph, "nodes", []) or [])
+    pricing = [node for node in nodes if node.node_type == NodeType.PRICING_OUTPUT]
+    if not pricing:
+        return None
+    by_id = {node.node_id: node for node in nodes}
+    edges = list(getattr(graph, "edges", []) or [])
+    wired: set[str] = set()
+    own = str(programme_id or "").strip()
+    for px in pricing:
+        cid = str(px.params.get("contractId") or "").strip()
+        if cid and own and cid != own:
+            continue
+        if px.params.get("unlinked") is not True:
+            lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+            target = by_id.get(lid)
+            if target is not None and target.node_type in LAYER_NODE_TYPES:
+                wired.add(target.node_id)
+        for edge in edges:
+            if edge.target != px.node_id:
+                continue
+            src = by_id.get(edge.source)
+            if src is not None and src.node_type in LAYER_NODE_TYPES:
+                wired.add(src.node_id)
+    return wired
+
+
 def _feeder_metadata(in_edges: list[Any], nodes_by_id: dict[str, Any]) -> tuple[str | None, str, str]:
     if not in_edges:
         return None, "", ""

@@ -12,8 +12,10 @@ Concepts (industry-standard XOL math):
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
+from app.engine.pricing_link import LAYER_NODE_TYPES, pricing_wired_layer_ids
 from app.models.enums import NodeType
 from app.models.phase1 import ContractFull
 
@@ -37,6 +39,14 @@ class LayerTerms:
     is_ilw: bool = False
     ilw_trigger_type: str | None = None  # BINARY | PRO_RATA
     ilw_exhaustion_bn: float | None = None
+    franchise: float = 0.0
+    num_lines: float = 0.0
+    retention_line: float = 0.0
+    subject_sum_insured: float = 0.0
+    tower_id: str | None = None
+    tower_index: int = 0
+    # None is an unlimited annual cap. 0 is one occurrence limit for the year.
+    reinstatements: float | None = None
 
     def __post_init__(self) -> None:
         if self.deductible < 0:
@@ -278,6 +288,7 @@ def evaluate_layer_filter_routing(
         NodeType.CASCADING_TOWER,
         NodeType.QUOTA_SHARE,
         NodeType.AGG_QUOTA_SHARE,
+        NodeType.SURPLUS_SHARE,
         NodeType.ILW_OPTION,
     }
 
@@ -356,25 +367,29 @@ class ScenarioResult:
     cedent_net_loss: float
 
 
-def apply_layer(gross_loss: float, terms: LayerTerms) -> LayerOutcome:
-    """Run one gross loss ($M) through one layer."""
-    gross = max(0.0, float(gross_loss))
-    if terms.cession_share is not None:
-        in_layer = min(gross * terms.cession_share, terms.limit)
-    elif terms.is_ilw:
-        # ILW trigger/exhaustion are in $Bn while gross_loss is in $M
-        gross_bn = gross / 1000.0
-        trigger_bn = terms.deductible
-        if gross_bn < trigger_bn:
-            in_layer = 0.0
-        elif (terms.ilw_trigger_type or "BINARY").upper() == "PRO_RATA" and terms.ilw_exhaustion_bn and terms.ilw_exhaustion_bn > trigger_bn:
-            frac = min(1.0, (gross_bn - trigger_bn) / (terms.ilw_exhaustion_bn - trigger_bn))
-            in_layer = terms.limit * frac
-        else:
-            in_layer = terms.limit
-    else:
-        in_layer = max(0.0, min(gross - terms.deductible, terms.limit))
+def _surplus_theta(terms: LayerTerms) -> float:
+    """Kernel surplus cession. A missing sum insured is full capacity, not zero."""
+    lines = terms.num_lines
+    retention = terms.retention_line
+    if lines <= 0.0 or retention <= 0.0:
+        return 0.0
+    full_capacity = (lines + 1.0) * retention
+    sum_insured = terms.subject_sum_insured if terms.subject_sum_insured > 0.0 else full_capacity
+    full_share = lines / (lines + 1.0)
+    if sum_insured > 0.0:
+        return min(full_share, max(0.0, (sum_insured - retention) / sum_insured))
+    return full_share
 
+
+def _surplus_pre_share(loss: float, terms: LayerTerms) -> float:
+    theta = _surplus_theta(terms)
+    if terms.num_lines <= 0.0 or terms.retention_line <= 0.0 or loss <= 0.0 or theta <= 0.0:
+        return 0.0
+    cap = terms.num_lines * terms.retention_line
+    return min(cap, theta * loss)
+
+
+def _outcome(terms: LayerTerms, in_layer: float) -> LayerOutcome:
     ceded = in_layer * terms.share
     return LayerOutcome(
         layer_id=terms.layer_id,
@@ -388,6 +403,77 @@ def apply_layer(gross_loss: float, terms: LayerTerms) -> LayerOutcome:
         ceded_loss=round(ceded, 4),
         exhausted=in_layer >= terms.limit - 1e-9,
     )
+
+
+def apply_layer(gross_loss: float, terms: LayerTerms) -> LayerOutcome:
+    """Run one gross loss ($M) through one layer."""
+    gross = max(0.0, float(gross_loss))
+    if terms.layer_type == NodeType.SURPLUS_SHARE.value:
+        in_layer = _surplus_pre_share(gross, terms)
+    elif terms.cession_share is not None:
+        in_layer = min(gross * terms.cession_share, terms.limit)
+    elif terms.is_ilw:
+        # ILW trigger/exhaustion are in $Bn while gross_loss is in $M
+        gross_bn = gross / 1000.0
+        trigger_bn = terms.deductible
+        if gross_bn < trigger_bn:
+            in_layer = 0.0
+        elif (terms.ilw_trigger_type or "BINARY").upper() == "PRO_RATA" and terms.ilw_exhaustion_bn and terms.ilw_exhaustion_bn > trigger_bn:
+            frac = min(1.0, (gross_bn - trigger_bn) / (terms.ilw_exhaustion_bn - trigger_bn))
+            in_layer = terms.limit * frac
+        else:
+            in_layer = terms.limit
+    else:
+        if terms.franchise > 0.0 and gross < terms.franchise:
+            in_layer = 0.0
+        else:
+            in_layer = max(0.0, min(gross - terms.deductible, terms.limit))
+
+    return _outcome(terms, in_layer)
+
+
+def apply_cascading_period(losses: list[float], tranches: list[LayerTerms]) -> list[list[LayerOutcome]]:
+    """One year of a cascading tower. Later events drop by limit already eroded below them.
+
+    A franchise that is not reached pays nothing and does not erode the layer. The corridor
+    between attachments stays retained until the underlying limit is used.
+    """
+    cum_used = [0.0] * len(tranches)
+    annual_caps: list[float] = []
+    for terms in tranches:
+        if terms.reinstatements is None:
+            annual_caps.append(float("inf"))
+        else:
+            annual_caps.append((1.0 + max(0.0, float(terms.reinstatements))) * terms.limit)
+    events: list[list[LayerOutcome]] = []
+    for raw in losses:
+        gross = max(0.0, float(raw))
+        eroded_below = 0.0
+        cursor = 0.0
+        row: list[LayerOutcome] = []
+        for index, terms in enumerate(tranches):
+            cap = annual_caps[index]
+            if math.isfinite(cap):
+                rem_before = max(cap - cum_used[index], 0.0)
+                eroded_here = max(cap - rem_before, 0.0)
+            else:
+                rem_before = float("inf")
+                eroded_here = 0.0
+            attachment = max(terms.deductible, 0.0)
+            a_eff = attachment if index == 0 else max(cursor, max(attachment - eroded_below, 0.0))
+            franchise_blocks = terms.franchise > 0.0 and gross < terms.franchise
+            in_layer = 0.0
+            if not franchise_blocks:
+                avail = min(max(terms.limit, 0.0), rem_before)
+                if avail > 1e-12:
+                    in_layer = min(max(gross - a_eff, 0.0), avail)
+                if in_layer > 0.0:
+                    cum_used[index] += in_layer
+                cursor = a_eff + in_layer
+            eroded_below += eroded_here
+            row.append(_outcome(terms, in_layer))
+        events.append(row)
+    return events
 
 
 def apply_stack(
@@ -406,7 +492,15 @@ def apply_stack(
     $0 loss and is tagged with ``filtered_out=True`` and ``filter_reason``.
     """
     outcomes: list[LayerOutcome] = []
-    for layer in layers:
+    index = 0
+    while index < len(layers):
+        layer = layers[index]
+        group_end = index + 1
+        if layer.tower_id:
+            while group_end < len(layers) and layers[group_end].tower_id == layer.tower_id:
+                group_end += 1
+        group = layers[index:group_end]
+        index = group_end
         route = filter_routing.get(layer.layer_id or "") if filter_routing else None
         if route is not None and not route.passed:
             outcomes.append(
@@ -426,32 +520,57 @@ def apply_stack(
                     upstream_filters=route.upstream_filters,
                 )
             )
+            for _extra in group[1:]:
+                outcomes.append(
+                    LayerOutcome(
+                        layer_id=_extra.layer_id,
+                        layer_code=_extra.layer_code,
+                        layer_type=_extra.layer_type,
+                        name=_extra.name,
+                        deductible=round(_extra.deductible, 4),
+                        limit=round(_extra.limit, 4),
+                        share=round(_extra.share, 6),
+                        loss_to_layer=0.0,
+                        ceded_loss=0.0,
+                        exhausted=False,
+                        filtered_out=True,
+                        filter_reason=route.filter_reason,
+                        upstream_filters=route.upstream_filters,
+                    )
+                )
             continue
 
-        base = apply_layer(
-            industry_gross_loss if (layer.is_ilw and industry_gross_loss is not None) else gross_loss,
-            layer,
-        )
-        if route is not None and route.upstream_filters:
-            outcomes.append(
-                LayerOutcome(
-                    layer_id=base.layer_id,
-                    layer_code=base.layer_code,
-                    layer_type=base.layer_type,
-                    name=base.name,
-                    deductible=base.deductible,
-                    limit=base.limit,
-                    share=base.share,
-                    loss_to_layer=base.loss_to_layer,
-                    ceded_loss=base.ceded_loss,
-                    exhausted=base.exhausted,
-                    filtered_out=False,
-                    filter_reason=None,
-                    upstream_filters=route.upstream_filters,
-                )
-            )
+        if layer.tower_id:
+            bases = apply_cascading_period([gross_loss], group)[0]
         else:
-            outcomes.append(base)
+            bases = [
+                apply_layer(
+                    industry_gross_loss if (one.is_ilw and industry_gross_loss is not None) else gross_loss,
+                    one,
+                )
+                for one in group
+            ]
+        for base in bases:
+            if route is not None and route.upstream_filters:
+                outcomes.append(
+                    LayerOutcome(
+                        layer_id=base.layer_id,
+                        layer_code=base.layer_code,
+                        layer_type=base.layer_type,
+                        name=base.name,
+                        deductible=base.deductible,
+                        limit=base.limit,
+                        share=base.share,
+                        loss_to_layer=base.loss_to_layer,
+                        ceded_loss=base.ceded_loss,
+                        exhausted=base.exhausted,
+                        filtered_out=False,
+                        filter_reason=None,
+                        upstream_filters=route.upstream_filters,
+                    )
+                )
+            else:
+                outcomes.append(base)
     return outcomes
 
 
@@ -524,16 +643,47 @@ def _to_float(value, default: float = 0.0) -> float:
         return default
 
 
+def _blank(raw) -> bool:
+    return raw is None or (isinstance(raw, str) and not raw.strip())
+
+
+def _franchise_of(params: dict) -> float:
+    raw = params.get("occFranchise")
+    if _blank(raw):
+        raw = params.get("perEventFranchise")
+    return max(0.0, _to_float(raw, 0.0))
+
+
+def _reinstatements_of(params: dict) -> float | None:
+    """Missing reinstatements is one limit (0). A blank value is unlimited."""
+    if "reinstatements" not in params:
+        return 0.0
+    if _blank(params.get("reinstatements")):
+        return None
+    return float(params["reinstatements"])
+
+
 def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
-    """Extract deterministic LayerTerms ($M) from a RoaringLion ContractFull's graph."""
+    """Extract deterministic LayerTerms ($M) from a RoaringLion ContractFull's graph.
+
+    When the graph has a Pricing Output, only layers wired to one are returned. A graph
+    with no Pricing Output still returns every financial layer.
+    """
     terms: list[LayerTerms] = []
     default_share = max(0.0, min(1.0, _to_float(contract.signed_line, 1.0)))
+    wired = pricing_wired_layer_ids(contract.graph, contract.programme_id)
+
+    def _kept(node_id: str) -> bool:
+        return wired is None or node_id in wired
 
     for idx, node in enumerate(contract.graph.nodes):
+        if not _kept(node.node_id):
+            continue
         p = node.params or {}
         code = str(p.get("layerCode") or f"L{idx + 1}")
         label = str(p.get("labelName") or node.label or code)
         share = max(0.0, min(1.0, _to_float(p.get("placedShare"), default_share)))
+        franchise = _franchise_of(p)
 
         if node.node_type == NodeType.OCC_XL:
             limit = _to_float(p.get("occLimit"), 0.0)
@@ -548,6 +698,7 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                         layer_id=node.node_id,
                         layer_code=code,
                         layer_type=node.node_type.value,
+                        franchise=franchise,
                     )
                 )
         elif node.node_type == NodeType.AGG_XL:
@@ -563,6 +714,7 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                         layer_id=node.node_id,
                         layer_code=code,
                         layer_type=node.node_type.value,
+                        franchise=franchise,
                     )
                 )
         elif node.node_type == NodeType.CASCADING_TOWER:
@@ -581,8 +733,34 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                             layer_id=f"{node.node_id}-t{s_idx}",
                             layer_code=f"{code}.{s_idx}",
                             layer_type=node.node_type.value,
+                            franchise=_franchise_of(sub),
+                            tower_id=node.node_id,
+                            tower_index=s_idx,
+                            reinstatements=_reinstatements_of(sub),
                         )
                     )
+        elif node.node_type == NodeType.SURPLUS_SHARE:
+            lines = _to_float(p.get("numLines"), 0.0)
+            retention = _to_float(p.get("retentionLine"), 0.0)
+            capacity = lines * retention
+            subject = _to_float(p.get("subjectSumInsured"), 0.0)
+            if subject <= 0.0:
+                subject = _to_float(p.get("insuredValue"), 0.0)
+            if lines > 0.0 and retention > 0.0 and capacity > 0.0:
+                terms.append(
+                    LayerTerms(
+                        deductible=retention,
+                        limit=capacity,
+                        share=share,
+                        name=label,
+                        layer_id=node.node_id,
+                        layer_code=code,
+                        layer_type=node.node_type.value,
+                        num_lines=lines,
+                        retention_line=retention,
+                        subject_sum_insured=max(0.0, subject),
+                    )
+                )
         elif node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
             cession = _to_float(p.get("cessionShare"), 0.25)
             event_cap = _to_float(p.get("eventCap"), 0.0) or _to_float(p.get("aggCap"), 0.0) or _to_float(contract.limit, 50.0)
@@ -620,8 +798,10 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                     )
                 )
 
-    # Fallback if contract has no graph layer nodes yet (e.g. blank draft)
-    if not terms and _to_float(contract.limit, 0.0) > 0:
+    # Fallback if contract has no graph layer nodes yet (e.g. blank draft).
+    # A graph that has layers, none of them wired to a Pricing Output, stays empty.
+    has_layer_nodes = any(node.node_type in LAYER_NODE_TYPES for node in contract.graph.nodes)
+    if not terms and not has_layer_nodes and _to_float(contract.limit, 0.0) > 0:
         fallback_is_ilw = (
             contract.structure.value == "ILW"
             or contract.instrument.value == "INDUSTRY_INDEX"

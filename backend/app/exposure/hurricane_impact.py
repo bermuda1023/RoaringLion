@@ -163,8 +163,6 @@ def mph_band(wind_kt: int) -> tuple[int, int]:
     mph = wind_kt * KT_TO_MPH
     if mph < 41:
         return (0, 40)
-    if mph >= 171:
-        return (161, 170)
     lo = 41 + 10 * int((mph - 41) // 10)
     return (lo, lo + 9)
 
@@ -421,7 +419,17 @@ def compute_storm_impact(
     for pt in track:
         if not (US_BBOX_LAT[0] <= pt.lat <= US_BBOX_LAT[1] and US_BBOX_LON[0] <= pt.lon <= US_BBOX_LON[1]):
             continue
-        if pt.wind_kt < MIN_FOOTPRINT_WIND_KT or pt.status not in ("HU", ""):
+        hurricane = pt.wind_kt >= MIN_FOOTPRINT_WIND_KT and pt.status in ("HU", "")
+        # A tropical-storm fix is painted only when the catalog gives an r34 radius.
+        # An unconfigured TS does not grow the hurricane footprint.
+        r34 = pt.r34_quads
+        configured_ts = (
+            TS_KT <= pt.wind_kt < MIN_FOOTPRINT_WIND_KT
+            and pt.status in ("TS", "HU", "")
+            and r34 is not None
+            and any(v > 0 for v in r34)
+        )
+        if not hurricane and not configured_ts:
             continue
         ib = lookup_ibtracs_fields(storm_id, pt.datetime_utc) if storm_id else None
         if rmax_override_nm:
@@ -434,7 +442,13 @@ def compute_storm_impact(
             rmax, rmax_src = willoughby_rmax_nm(pt.wind_kt, pt.lat), "willoughby"
         raw_r64 = pt.r64_quads or (ib.r64_quads if ib else None)
         quads: tuple[float, float, float, float] | None = None
-        if raw_r64 and any(v > 0 for v in raw_r64):
+        if configured_ts and not hurricane and r34 is not None:
+            quads = tuple(float(v) for v in r34)  # type: ignore[assignment]
+            nonzero = [v for v in quads if v > 0]
+            r64 = sum(nonzero) / len(nonzero)
+            r64_src = "r34"
+            recon_quads += 1
+        elif raw_r64 and any(v > 0 for v in raw_r64):
             quads = tuple(float(v) for v in raw_r64)  # type: ignore[assignment]
             nonzero = [v for v in quads if v > 0]
             r64 = sum(nonzero) / len(nonzero)

@@ -17,9 +17,16 @@ from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, ProgrammeDeal, RunManifest
-from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ViewOfRisk
+from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.portfolio_snapshot import (
+    PortfolioScope,
+    apply_scope,
+    compute_unl_portfolio_events,
+    is_ilw_programme,
+    select_snapshot_candidates,
+)
 
 
 class RetroAllocationRequest(CamelModel):
@@ -88,6 +95,39 @@ class RetroAllocationResponse(CamelModel):
     manifest: RunManifest
 
 
+def _allocation_unl_resolver(programmes, all_programmes, yelt, industry_yelt, yelt_by_sim_id):
+    """Lazy UNL book for a PORTFOLIO_ROLLUP node. Built here so a worker call does not pickle a closure."""
+    cache: dict[str, tuple[np.ndarray, str]] = {}
+
+    def resolve(scope: PortfolioScope, view: ViewOfRisk) -> tuple[np.ndarray, str]:
+        key = f"{scope.cache_token()}:{view.value}"
+        if key not in cache:
+            pool = list((all_programmes or {}).values()) or list(programmes)
+            if scope.book_source != "PLANNED":
+                pool = select_snapshot_candidates(
+                    pool,
+                    as_of_date=scope.as_of_date,
+                    exclude_programme_id=scope.exclude_programme_id,
+                )
+            included = apply_scope(pool, scope)
+            industry = industry_yelt if any(is_ilw_programme(d.structure, d.instrument) for d in included) else None
+            if len(cache) >= 4:
+                cache.pop(next(iter(cache)))
+            cache[key] = compute_unl_portfolio_events(
+                included,
+                yelt,
+                view,
+                all_deals=all_programmes,
+                as_of_date=scope.as_of_date,
+                industry_yelt=industry,
+                scope_token=scope.cache_token(),
+                yelt_by_sim_id=yelt_by_sim_id,
+            )
+        return cache[key]
+
+    return resolve
+
+
 def compute_gross_net_retro_allocation(
     *,
     req: RetroAllocationRequest,
@@ -97,6 +137,7 @@ def compute_gross_net_retro_allocation(
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    portfolio_unl_resolver=None,
 ) -> RetroAllocationResponse:
     """Compute full Gross vs Net-of-Retro layer economics, Euler Co-TVaR relief, and fund IRR waterfall."""
     t0 = time.perf_counter()
@@ -104,11 +145,24 @@ def compute_gross_net_retro_allocation(
     layer_vecs: list[np.ndarray] = []
     rip_vecs: list[np.ndarray] = []
 
+    resolver = portfolio_unl_resolver or _allocation_unl_resolver(
+        programmes, all_programmes, yelt, ind_yelt, yelt_by_sim_id
+    )
     ann_by_prog: dict[str, dict[str, np.ndarray]] = {}
     rip_by_prog: dict[str, dict[str, np.ndarray]] = {}
-    for prog in programmes:
+    ordered = [p for p in programmes if not is_hedge_direction(p.direction)] + [
+        p for p in programmes if is_hedge_direction(p.direction)
+    ]
+    for prog in ordered:
         prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, ind_yelt)
-        _, vecs = evaluate_programme_dag(prog, prog_yelt, LineageRegistry(persist=False), views=[req.view])
+        _, vecs = evaluate_programme_dag(
+            prog,
+            prog_yelt,
+            LineageRegistry(persist=False),
+            views=[req.view],
+            industry_yelt=ind_yelt,
+            portfolio_unl_resolver=resolver,
+        )
         ann_by_prog[prog.programme_id] = vecs["annual"][req.view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][req.view.value]
 
@@ -118,8 +172,15 @@ def compute_gross_net_retro_allocation(
 
         fits_by_programme = load_fit_map(p.programme_id for p in programmes)
     for entry in extract_rollup_layers(programmes, ann_by_prog, rip_by_prog, all_programmes=all_programmes):
-        layer_vecs.append(entry.loss_vec)
-        rip_vecs.append(entry.rip_vec)
+        sign = -1.0 if entry.is_hedge else 1.0
+        loss = np.asarray(entry.loss_vec, dtype=np.float64)
+        rip = np.asarray(entry.rip_vec, dtype=np.float64)
+        if entry.is_hedge:
+            loss = -loss
+            if rip.size:
+                rip = -rip
+        layer_vecs.append(loss)
+        rip_vecs.append(rip)
         model_el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
         blend_delta = 0.0
         if not entry.is_hedge and fits_by_programme:
@@ -134,7 +195,7 @@ def compute_gross_net_retro_allocation(
             "layer_id": entry.layer_id,
             "layer_name": entry.layer_name,
             "cedent_name": entry.cedent_name,
-            "premium": entry.premium,
+            "premium": sign * float(entry.premium),
             "brokerage_cash": 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct),
             "blend_delta": blend_delta,
         })
@@ -181,12 +242,13 @@ def compute_gross_net_retro_allocation(
 
     # Per-layer expected recovery and TVaR relief
     layer_exp_rec = np.mean(mat * rec_ratio[None, :], axis=1) if m > 0 else np.zeros(0)
-    layer_tvar_relief = np.maximum(gross_co - net_co, 0.0) if m > 0 else np.zeros(0)
+    # Signed relief: a layer whose net Co-TVaR exceeds its gross Co-TVaR is a credit, not zero.
+    layer_tvar_relief = (gross_co - net_co) if m > 0 else np.zeros(0)
 
-    # Allocation weights (guaranteed sum = 1.0)
+    # Allocation weights (guaranteed sum = 1.0, including a negative credit)
     sum_relief = float(np.sum(layer_tvar_relief))
     sum_rec = float(np.sum(layer_exp_rec))
-    w_tail = layer_tvar_relief / sum_relief if sum_relief > 1e-12 else np.full(m, 1.0 / max(m, 1))
+    w_tail = layer_tvar_relief / sum_relief if abs(sum_relief) > 1e-12 else np.full(m, 1.0 / max(m, 1))
     w_rec = layer_exp_rec / sum_rec if sum_rec > 1e-12 else np.full(m, 1.0 / max(m, 1))
 
     if req.allocation_method == "EXPECTED_RECOVERY":

@@ -552,6 +552,15 @@ def _quad_radius(quads: tuple[int, int, int, int] | None, bearing: float) -> flo
     return float(quads[idx])
 
 
+def _holland_symmetric(distance_nm: float, vmax_kt: float, rmax_nm: float, holland_b: float) -> float:
+    """Holland (1980). Peaks at Vmax when r = Rmax and is below Vmax on both sides."""
+    if distance_nm <= 1e-9 or rmax_nm <= 0:
+        return 0.0
+    b = max(0.8, min(2.5, float(holland_b)))
+    ratio = (rmax_nm / distance_nm) ** b
+    return float(vmax_kt) * math.sqrt(max(0.0, ratio * math.exp(1.0 - ratio)))
+
+
 def holland_wind_kt(
     distance_nm: float,
     vmax_kt: float,
@@ -565,29 +574,28 @@ def holland_wind_kt(
     r50_quads: tuple[int, int, int, int] | None = None,
     r34_quads: tuple[int, int, int, int] | None = None,
 ) -> float:
-    """Parametric Holland (1980) + Willoughby radial sustained wind (kt) with translational asymmetry.
+    """Parametric Holland (1980) wind (kt) with a Vmax-anchored translational asymmetry.
 
-    Inside Rmax: experienced peak wind equals Vmax (eyewall passage).
-    Outside Rmax: uses published HURDAT2 quadrant radii when present, else Holland B
-    exponential profile ``V(r) = Vmax * ((Rmax/r)^B * exp(1 - (Rmax/r)^B))^0.5``,
-    plus Northern Hemisphere right-front translational asymmetry ``0.5 * V_t * cos(theta - (heading + 90))``.
+    Inside Rmax the point felt the eyewall, so the experienced peak is Vmax plus the full
+    right-of-track boost. Outside Rmax the Holland profile (or the published quadrant radii)
+    starts at that same value and decays, so the field is continuous at Rmax. The boost is
+    ``0.5 * V_t * cos(bearing - (heading + 90))`` and is scaled by V(r) / Vmax outside Rmax.
     """
     if vmax_kt < 34.0 or distance_nm < 0 or rmax_nm <= 0:
         return 0.0
 
-    # Right-of-track translational boost (Northern Hemisphere)
     rel_angle = math.radians(bearing_deg - (heading_deg + 90.0))
     asym_boost = 0.5 * max(0.0, min(forward_speed_kt, 30.0)) * math.cos(rel_angle)
+    v_rmax = float(vmax_kt) + asym_boost
 
-    if distance_nm <= rmax_nm:
-        return max(0.0, vmax_kt + asym_boost * 0.6)
+    if distance_nm <= rmax_nm + 1e-9:
+        return max(0.0, v_rmax)
 
-    # Check if published quadrant radii exist for this fix
     r64 = _quad_radius(r64_quads, bearing_deg)
     r50 = _quad_radius(r50_quads, bearing_deg)
     r34 = _quad_radius(r34_quads, bearing_deg)
     if max(r64, r50, r34) > 0:
-        knots: list[tuple[float, float]] = [(rmax_nm, float(vmax_kt))]
+        knots: list[tuple[float, float]] = [(rmax_nm, v_rmax)]
         if r64 > knots[-1][0] * 1.05 and vmax_kt >= 64:
             knots.append((r64, 64.0))
         if r50 > knots[-1][0] * 1.05 and vmax_kt > 50:
@@ -604,13 +612,9 @@ def holland_wind_kt(
                 return v if v >= 34.0 else 0.0
         return 0.0
 
-    # Pure Holland (1980) radial profile
-    b = max(0.8, min(2.5, float(holland_b)))
-    ratio = (rmax_nm / distance_nm) ** b
-    v_sym = vmax_kt * math.sqrt(max(0.0, ratio * math.exp(1.0 - ratio)))
-    # Taper translational boost smoothly with distance
-    taper = min(1.0, rmax_nm / distance_nm) ** 0.4
-    v = v_sym + asym_boost * taper
+    v_sym = _holland_symmetric(distance_nm, vmax_kt, rmax_nm, holland_b)
+    anchor = 0.0 if vmax_kt <= 0 else v_sym / float(vmax_kt)
+    v = v_sym + asym_boost * anchor
     return v if v >= 34.0 else 0.0
 
 
@@ -832,6 +836,35 @@ def build_track_wind_swaths(
     return {"type": "FeatureCollection", "features": features}
 
 
+def _segment_fraction(lat: float, lon: float, a: TrackPoint, b: TrackPoint) -> tuple[float, float, float, float]:
+    """Project (lat, lon) onto segment a→b in equirectangular nm. Returns t, dist, lat, lon."""
+    mid = 0.5 * (a.lat + b.lat)
+    scale = NM_PER_DEG_LAT * max(math.cos(math.radians(mid)), 0.15)
+    bx = (b.lon - a.lon) * scale
+    by = (b.lat - a.lat) * NM_PER_DEG_LAT
+    px = (lon - a.lon) * scale
+    py = (lat - a.lat) * NM_PER_DEG_LAT
+    denom = bx * bx + by * by
+    t = 0.0 if denom < 1e-9 else max(0.0, min(1.0, (px * bx + py * by) / denom))
+    cy = a.lat + t * (b.lat - a.lat)
+    cx = a.lon + t * (b.lon - a.lon)
+    return t, _distance_nm(cy, cx, lat, lon), cy, cx
+
+
+def _lerp_quads(
+    qa: tuple[int, int, int, int] | None,
+    qb: tuple[int, int, int, int] | None,
+    t: float,
+) -> tuple[int, int, int, int] | None:
+    if not qa and not qb:
+        return None
+    if not qa:
+        return qb
+    if not qb:
+        return qa
+    return tuple(int(round(qa[i] + t * (qb[i] - qa[i]))) for i in range(4))  # type: ignore[return-value]
+
+
 def max_wind_mph_at_point(
     lat: float,
     lon: float,
@@ -841,31 +874,66 @@ def max_wind_mph_at_point(
     holland_b: float = 1.35,
     forward_speed_kt: float = 12.0,
 ) -> float:
-    """Compute peak sustained wind (mph) experienced at (lat, lon) over a storm track."""
+    """Peak sustained wind (mph) at (lat, lon), including the closest point on each track segment."""
     best_kt = 0.0
+
+    def consider(
+        pt_lat: float,
+        pt_lon: float,
+        wind_kt: float,
+        heading: float,
+        r64: tuple[int, int, int, int] | None,
+        r50: tuple[int, int, int, int] | None,
+        r34: tuple[int, int, int, int] | None,
+    ) -> None:
+        nonlocal best_kt
+        if wind_kt < 34.0:
+            return
+        dist = _distance_nm(pt_lat, pt_lon, lat, lon)
+        if dist > 320.0:
+            return
+        rmax = rmax_override_nm or willoughby_rmax_nm(wind_kt, pt_lat)
+        brg = _bearing_deg(pt_lat, pt_lon, lat, lon)
+        w = holland_wind_kt(
+            dist, wind_kt, rmax,
+            holland_b=holland_b, bearing_deg=brg, heading_deg=heading,
+            forward_speed_kt=forward_speed_kt,
+            r64_quads=r64, r50_quads=r50, r34_quads=r34,
+        )
+        if w > best_kt:
+            best_kt = w
+
     n = len(track)
     for idx, pt in enumerate(track):
-        if pt.wind_kt < 34:
-            continue
-        dist = _distance_nm(pt.lat, pt.lon, lat, lon)
-        if dist > 320.0:
-            continue
         if idx + 1 < n:
             hdg = _bearing_deg(pt.lat, pt.lon, track[idx + 1].lat, track[idx + 1].lon)
         elif idx > 0:
             hdg = _bearing_deg(track[idx - 1].lat, track[idx - 1].lon, pt.lat, pt.lon)
         else:
             hdg = 330.0
-        brg = _bearing_deg(pt.lat, pt.lon, lat, lon)
-        rmax = rmax_override_nm or willoughby_rmax_nm(pt.wind_kt, pt.lat)
-        w = holland_wind_kt(
-            dist, pt.wind_kt, rmax,
-            holland_b=holland_b, bearing_deg=brg, heading_deg=hdg,
-            forward_speed_kt=forward_speed_kt,
-            r64_quads=pt.r64_quads, r50_quads=pt.r50_quads, r34_quads=pt.r34_quads,
+        consider(pt.lat, pt.lon, pt.wind_kt, hdg, pt.r64_quads, pt.r50_quads, pt.r34_quads)
+
+    for idx in range(n - 1):
+        a = track[idx]
+        b = track[idx + 1]
+        if a.wind_kt < 34 and b.wind_kt < 34:
+            continue
+        t, dist, cy, cx = _segment_fraction(lat, lon, a, b)
+        if t <= 1e-6 or t >= 1.0 - 1e-6:
+            continue
+        wind = a.wind_kt + t * (b.wind_kt - a.wind_kt)
+        if wind < 34.0 or dist > 320.0:
+            continue
+        heading = _bearing_deg(a.lat, a.lon, b.lat, b.lon)
+        consider(
+            cy,
+            cx,
+            wind,
+            heading,
+            _lerp_quads(a.r64_quads, b.r64_quads, t),
+            _lerp_quads(a.r50_quads, b.r50_quads, t),
+            _lerp_quads(a.r34_quads, b.r34_quads, t),
         )
-        if w > best_kt:
-            best_kt = w
     return round(best_kt * KT_TO_MPH, 1)
 
 

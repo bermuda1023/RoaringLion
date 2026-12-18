@@ -7,6 +7,8 @@ import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { SortableTh } from './SortableTh';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
+  cappedAnnualEl,
+  fitTruncatedLognormal,
   loadProgrammePerilModels,
   saveProgrammePerilModels,
   type CurveFamily,
@@ -327,6 +329,7 @@ function fitParetoLocal(
   tailCap: number | null,
   layers: ContractLayerBrief[],
   histBurnElByLayer?: Record<string, number>,
+  lossYears?: number[],
 ): ParetoFitResponse {
   const pos = losses.filter((x) => Number.isFinite(x) && x > 1e-9).sort((a, b) => a - b);
   let u = thresholdInput != null && thresholdInput > 0 ? thresholdInput : Math.max(0.1, (pos[0] ?? 1) * 0.95);
@@ -377,11 +380,10 @@ function fitParetoLocal(
       return u + (sigVal / xiVal) * (pc ** -xiVal - 1);
     };
   } else {
-    const logs = exc.map((x) => Math.log(x));
-    mu = logs.reduce((s, v) => s + v, 0) / Math.max(1, n);
+    const fitted = fitTruncatedLognormal(exc, u);
+    mu = fitted.mu;
+    sigma = fitted.sigma;
     const muVal = mu;
-    const varLog = n > 1 ? logs.reduce((s, v) => s + (v - muVal) ** 2, 0) / (n - 1) : 0.25;
-    sigma = Math.max(0.05, Math.sqrt(varLog));
     const sigVal = sigma;
     const erf = (z: number) => {
       const sign = z < 0 ? -1 : 1;
@@ -432,10 +434,29 @@ function fitParetoLocal(
     const a = Math.max(0, l.attachment ?? 0);
     const lim = Math.max(0, l.limit ?? 0);
     const b = tailCap != null ? Math.min(a + lim, tailCap) : a + lim;
-    const paretoEl = Number((lam * integrate(a, b)).toFixed(4));
-    const empHistBurn = Number(
-      (pos.reduce((acc, x) => acc + Math.min(Math.max(x - a, 0), lim), 0) / Math.max(1, numYears)).toFixed(4),
-    );
+    const sev = integrate(a, b);
+    const annualCap =
+      l.reinstatements != null && Number.isFinite(l.reinstatements)
+        ? lim * (1 + Math.max(0, l.reinstatements))
+        : null;
+    const paretoEl = Number(cappedAnnualEl(lam, sev, annualCap).toFixed(4));
+    const yearsAlign = lossYears != null && lossYears.length === losses.length;
+    let empTotal = 0;
+    if (yearsAlign && annualCap != null) {
+      const byYear = new Map<number, number>();
+      losses.forEach((x, idx) => {
+        const layerLoss = Math.min(Math.max(x - a, 0), lim);
+        if (layerLoss <= 0) return;
+        const year = lossYears![idx];
+        byYear.set(year, Math.min(annualCap, (byYear.get(year) ?? 0) + layerLoss));
+      });
+      byYear.forEach((v) => {
+        empTotal += v;
+      });
+    } else {
+      empTotal = pos.reduce((acc, x) => acc + Math.min(Math.max(x - a, 0), lim), 0);
+    }
+    const empHistBurn = Number((empTotal / Math.max(1, numYears)).toFixed(4));
     const dep = l.depositPremium ?? 0;
     const share = l.signedLine && l.signedLine > 1e-6 ? l.signedLine : 1;
     const catEl100 = l.expectedLoss != null ? Number((l.expectedLoss / share).toFixed(4)) : null;
@@ -556,11 +577,14 @@ function fitParetoLocal(
         depositPremium: l.depositPremium ?? 0,
         modeledEl: catEl100ForLayer(l, selectedPeril),
         histBurnEl: histBurnElByLayer?.[l.nodeId] ?? histBurn100ForLayer(l),
+        reinstatements:
+          l.reinstatements != null && Number.isFinite(l.reinstatements) ? l.reinstatements : null,
       }));
       try {
         return await postJson<ParetoFitResponse>('/api/burn-cost/fit-pareto', {
           programmeId,
           trendedLosses: filteredEvents.map((e) => e.lossM),
+          lossYears: filteredEvents.map((e) => e.year),
           numYears: Math.max(1, numYears),
           thresholdM: thrVal,
           modelFamily: family,
@@ -579,6 +603,7 @@ function fitParetoLocal(
             capVal,
             layers,
             histBurnElByLayer,
+            filteredEvents.map((e) => e.year),
           );
           return {
             ...local,

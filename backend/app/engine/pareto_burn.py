@@ -31,11 +31,15 @@ class ParetoLayerInput(CamelModel):
     deposit_premium: float = 0.0
     modeled_el: float | None = None
     hist_burn_el: float | None = None
+    # None means no annual cap. 0 means the year stops at one limit.
+    reinstatements: float | None = None
 
 
 class ParetoFitRequest(CamelModel):
     programme_id: str
     trended_losses: list[float] = Field(default_factory=list)
+    # Parallel to trended_losses. Used only to cap the empirical burn by year.
+    loss_years: list[int] | None = None
     num_years: int = Field(default=15, ge=1, le=200)
     threshold_m: float | None = Field(default=None, ge=0.0)
     model_family: CurveFamily = "PARETO"
@@ -122,6 +126,81 @@ class LayerPerilCatElRow(CamelModel):
 
 def _norm_cdf(z: float) -> float:
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _norm_pdf(z: float) -> float:
+    return math.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+
+
+def _mills_ratio(a: float) -> float:
+    """phi(a) / (1 - Phi(a)). Large a uses the mills asymptotic so the tail does not underflow."""
+    if a > 8.0:
+        return a
+    tail = max(1e-15, 1.0 - _norm_cdf(a))
+    return _norm_pdf(a) / tail
+
+
+def _fit_truncated_lognormal(exceedances: list[float], threshold: float) -> tuple[float, float]:
+    """Method of moments for a lognormal left-truncated at the POT threshold.
+
+    The naive mean and sd of ln(exceedances) are the moments of the truncated sample, so they
+    understate the parent sigma. Matching E[Y | Y > c] and Var(Y | Y > c) restores the parent.
+    """
+    logs = np.log(np.maximum(np.asarray(exceedances, dtype=np.float64), 1e-12))
+    n = int(logs.size)
+    sample_mean = float(np.mean(logs)) if n else 0.0
+    sample_var = float(np.var(logs, ddof=1)) if n > 1 else 0.25
+    mu = sample_mean
+    sigma = max(0.05, math.sqrt(max(sample_var, 1e-8)))
+    c = math.log(max(float(threshold), 1e-12))
+    for _ in range(40):
+        a = (c - mu) / sigma
+        lam = _mills_ratio(a)
+        denom = max(1e-6, 1.0 + a * lam - lam * lam)
+        sigma_new = max(0.05, math.sqrt(max(sample_var, 1e-8) / denom))
+        mu_new = sample_mean - sigma_new * lam
+        mu = 0.5 * mu + 0.5 * mu_new
+        sigma = 0.5 * sigma + 0.5 * sigma_new
+    return mu, max(0.05, sigma)
+
+
+def _capped_poisson_el(lam: float, severity: float, annual_cap: float | None) -> float:
+    """E[min(N * severity, cap)] for N ~ Poisson(lam). No cap returns lam * severity."""
+    if annual_cap is None or annual_cap <= 0.0 or lam <= 0.0 or severity <= 0.0:
+        return lam * severity
+    expect = 0.0
+    prob = math.exp(-lam)
+    max_k = int(lam + 12.0 * math.sqrt(max(lam, 1e-9)) + 20.0)
+    for k in range(max_k + 1):
+        expect += min(k * severity, annual_cap) * prob
+        prob *= lam / (k + 1)
+        if prob < 1e-12 and k > lam:
+            break
+    return expect
+
+
+def _hist_layer_burn(
+    losses: list[float],
+    years: list[int] | None,
+    attachment: float,
+    limit: float,
+    num_years: int,
+    reinstatements: float | None,
+) -> float:
+    annual = None if reinstatements is None else limit * (1.0 + max(0.0, float(reinstatements)))
+    use_years = years is not None and len(years) == len(losses)
+    if not use_years:
+        total = sum(min(max(float(x) - attachment, 0.0), limit) for x in losses if float(x) > 1e-9)
+        return total / float(max(1, num_years))
+    by_year: dict[int, float] = {}
+    for year, raw in zip(years or [], losses):
+        layer = min(max(float(raw) - attachment, 0.0), limit)
+        if layer <= 0.0:
+            continue
+        by_year[int(year)] = by_year.get(int(year), 0.0) + layer
+        if annual is not None:
+            by_year[int(year)] = min(by_year[int(year)], annual)
+    return sum(by_year.values()) / float(max(1, num_years))
 
 
 def _integrate_survival(surv_fn: Any, a: float, b: float, steps: int = 256) -> float:
@@ -223,9 +302,7 @@ def fit_pareto_burn_model(req: ParetoFitRequest) -> ParetoFitResponse:
             return u + (sigma / xi) * (p_c ** (-xi) - 1.0)  # type: ignore[operator]
 
     else:  # LOGNORMAL
-        logs = np.log(np.array(exc, dtype=np.float64))
-        mu = float(np.mean(logs))
-        sigma = max(0.05, float(np.std(logs, ddof=1)) if n > 1 else 0.5)
+        mu, sigma = _fit_truncated_lognormal(exc, u)
 
         # Peaks-over-threshold: condition the lognormal on X >= u so S(u) = 1 and the
         # return-period curve is monotonic from the threshold upwards.
@@ -293,12 +370,17 @@ def fit_pareto_burn_model(req: ParetoFitRequest) -> ParetoFitResponse:
         else:
             exp_sev = _integrate_survival(surv, a, b)
 
-        pareto_el = round(lam * exp_sev, 4)
-        # Exact 100%-basis empirical Historical Burn EL from the same peril's trended losses
+        annual_cap = None if l.reinstatements is None else lim * (1.0 + max(0.0, float(l.reinstatements)))
+        pareto_el = round(_capped_poisson_el(lam, exp_sev, annual_cap), 4)
+        # Exact 100%-basis empirical Historical Burn EL from the same peril's trended losses.
+        # Years, when supplied, apply the same annual reinstatement cap as the frontend.
         hist_burn_el = (
             l.hist_burn_el
             if l.hist_burn_el is not None
-            else round(sum(min(max(x - a, 0.0), lim) for x in pos) / float(max(1, req.num_years)), 4)
+            else round(
+                _hist_layer_burn(list(req.trended_losses), req.loss_years, a, lim, req.num_years, l.reinstatements),
+                4,
+            )
         )
         lr_pct = round((pareto_el / l.deposit_premium) * 100.0, 2) if l.deposit_premium > 1e-6 else None
         layer_out.append(

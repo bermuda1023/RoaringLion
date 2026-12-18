@@ -31,6 +31,61 @@ function erfApprox(z: number): number {
   return sign * y;
 }
 
+export function normalCdf(z: number): number {
+  return 0.5 * (1 + erfApprox(z / Math.SQRT2));
+}
+
+function normalPdf(z: number): number {
+  return Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI);
+}
+
+function millsRatio(a: number): number {
+  if (a > 8) return a;
+  const tail = Math.max(1e-15, 1 - normalCdf(a));
+  return normalPdf(a) / tail;
+}
+
+/** Parent (mu, sigma) of a lognormal left-truncated at `threshold`. Matches the backend POT fit. */
+export function fitTruncatedLognormal(
+  exceedances: number[],
+  threshold: number,
+): { mu: number; sigma: number } {
+  const logs = exceedances.map((x) => Math.log(Math.max(x, 1e-12)));
+  const n = logs.length;
+  const sampleMean = logs.reduce((s, v) => s + v, 0) / Math.max(1, n);
+  const sampleVar =
+    n > 1 ? logs.reduce((s, v) => s + (v - sampleMean) ** 2, 0) / (n - 1) : 0.25;
+  let mu = sampleMean;
+  let sigma = Math.max(0.05, Math.sqrt(Math.max(sampleVar, 1e-8)));
+  const c = Math.log(Math.max(threshold, 1e-12));
+  for (let i = 0; i < 40; i += 1) {
+    const a = (c - mu) / sigma;
+    const lam = millsRatio(a);
+    const denom = Math.max(1e-6, 1 + a * lam - lam * lam);
+    const sigmaNew = Math.max(0.05, Math.sqrt(Math.max(sampleVar, 1e-8) / denom));
+    const muNew = sampleMean - sigmaNew * lam;
+    mu = 0.5 * mu + 0.5 * muNew;
+    sigma = 0.5 * sigma + 0.5 * sigmaNew;
+  }
+  return { mu, sigma: Math.max(0.05, sigma) };
+}
+
+/** E[min(N * severity, cap)] for N ~ Poisson(lambda). A missing cap returns lambda * severity. */
+export function cappedAnnualEl(lambda: number, severity: number, annualCap: number | null): number {
+  if (annualCap == null || !Number.isFinite(annualCap) || annualCap <= 0 || lambda <= 0 || severity <= 0) {
+    return lambda * severity;
+  }
+  let expect = 0;
+  let prob = Math.exp(-lambda);
+  const maxK = Math.floor(lambda + 12 * Math.sqrt(Math.max(lambda, 1e-9)) + 20);
+  for (let k = 0; k <= maxK; k += 1) {
+    expect += Math.min(k * severity, annualCap) * prob;
+    prob *= lambda / (k + 1);
+    if (prob < 1e-12 && k > lambda) break;
+  }
+  return expect;
+}
+
 /** Evaluate a saved per-peril fitted Pareto/GPD/Lognormal parametrization + historical burn live through any layer. */
 export function evalPerilModelOnLayer(
   model: FittedPerilModel,
@@ -95,7 +150,12 @@ export function evalPerilModelOnLayer(
   const h = (b - a) / steps;
   let sum = 0.5 * (surv(a) + surv(b));
   for (let i = 1; i < steps; i += 1) sum += surv(a + i * h);
-  const paretoEl100 = Number((model.annualFrequencyLambda * sum * h).toFixed(4));
+  const integral = sum * h;
+  const annualElCap =
+    reinstatements != null && Number.isFinite(reinstatements)
+      ? lim * (1 + Math.max(0, reinstatements))
+      : null;
+  const paretoEl100 = Number(cappedAnnualEl(model.annualFrequencyLambda, integral, annualElCap).toFixed(4));
   return { histBurnEl100, paretoEl100 };
 }
 

@@ -603,6 +603,8 @@ def _build_hypothetical_deal(
     layer_rows: list[ProjectedLayerRow] = []
     total_our_limit = 0.0
     total_our_prem = 0.0
+    total_limit_100 = 0.0
+    total_prem_100 = 0.0
 
     for idx, lyr in enumerate(raw_layers):
         ltype = "ILW_OPTION" if is_ilw else lyr.layer_type
@@ -611,6 +613,8 @@ def _build_hypothetical_deal(
         our_p = prem_1x * h.signed_line
         total_our_limit += our_l
         total_our_prem += our_p
+        total_limit_100 += float(lyr.limit)
+        total_prem_100 += prem_1x
         node_id = f"lyr-{prog_id}" if idx == 0 else f"lyr-{prog_id}-{idx + 1}"
         lname = lyr.name.strip() or f"{lyr.layer_code or f'L{idx + 1}'} {h.programme_name}"
 
@@ -668,9 +672,9 @@ def _build_hypothetical_deal(
         portfolio_snapshot_date=inc_iso if direction != ContractDirection.ASSUMED and not is_ilw else None,
         written_line=h.signed_line,
         signed_line=h.signed_line,
-        limit=round(total_our_limit, 6),
+        limit=round(total_limit_100, 6),
         attachment=raw_layers[0].attachment,
-        deposit_premium=round(total_our_prem, 6),
+        deposit_premium=round(total_prem_100, 6),
         sim_set_id=sim_id,
         region_perils=rps,
         layers=layer_specs,
@@ -683,8 +687,11 @@ def _build_hypothetical_deal(
         }
     )
 
+    # ProgrammeDeal.limit and deposit_premium stay on the 100% treaty, the same basis as a
+    # carried deal. Our share lives on signed_line and on the layer placedShare. Collateral
+    # stays the signed amount.
     is_hedge = is_hedge_direction(direction)
-    rol_val = (total_our_prem / total_our_limit) if total_our_limit > 1e-9 else 0.0
+    rol_val = (total_prem_100 / total_limit_100) if total_limit_100 > 1e-9 else 0.0
     collateral = total_our_prem if is_hedge else max(0.0, total_our_limit - total_our_prem)
 
     deal = ProgrammeDeal(
@@ -717,8 +724,8 @@ def _build_hypothetical_deal(
         written_line=h.signed_line,
         signed_line=h.signed_line,
         estimated_signed_line=h.signed_line,
-        deposit_premium=round(total_our_prem, 6),
-        limit=round(total_our_limit, 6),
+        deposit_premium=round(total_prem_100, 6),
+        limit=round(total_limit_100, 6),
         rol=round(rol_val, 6),
         collateral_required=round(collateral, 6),
         region_perils=rps,
