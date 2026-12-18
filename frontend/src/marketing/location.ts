@@ -15,6 +15,7 @@ const HOMEPAGE_ANCHORS = new Set([
   'tour-structuring',
   'tour-portfolio',
   'tour-optimizer',
+  'models',
 ]);
 
 export function isMarketingLocation(loc: { pathname: string; hash: string }): boolean {

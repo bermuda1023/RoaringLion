@@ -107,6 +107,15 @@ describe('MarketingHome', () => {
     expect(localStorage.setItem).not.toHaveBeenCalled();
     expect(document.body.textContent).not.toMatch(/[—–]/);
     expect(document.body.textContent?.toLowerCase()).not.toMatch(/seamless|elevate|reimagined/);
+    expect(screen.getByRole('heading', { level: 2, name: 'See the solvers behind the price' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Frontier' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: 'Euler capital' }));
+    expect(screen.getByRole('heading', { level: 3, name: 'Split portfolio capital so the parts add up' })).toBeTruthy();
+    expect(screen.getByText(/Acerbi and Tasche/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: 'Wind field' }));
+    expect(screen.getByRole('heading', { level: 3, name: 'Place wind on the exposure from the track' })).toBeTruthy();
+    expect(document.body.textContent).toContain('the platform');
+    expect(document.body.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);
   });
 
   it('shows every platform decision when motion is reduced', () => {

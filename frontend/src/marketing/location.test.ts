@@ -13,6 +13,7 @@ describe('isMarketingLocation', () => {
     expect(isMarketingLocation({ pathname: '/', hash: '#platform' })).toBe(true);
     expect(isMarketingLocation({ pathname: '/', hash: '#tour-structuring' })).toBe(true);
     expect(isMarketingLocation({ pathname: '/', hash: '#top' })).toBe(true);
+    expect(isMarketingLocation({ pathname: '/', hash: '#models' })).toBe(true);
   });
 
   it('sends programme links, platform paths, and legacy hashes to the app', () => {

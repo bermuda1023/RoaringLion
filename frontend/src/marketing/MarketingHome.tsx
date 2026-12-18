@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { MathModels } from './MathModels';
 import { PlatformTour } from './PlatformTour';
 import { SyntheticDemo } from './SyntheticDemo';
 import { usePrefersReducedMotion } from './useMedia';
@@ -289,16 +290,29 @@ export function MarketingHome() {
     const onScroll = () => {
       const hero = document.getElementById('top');
       const studies = document.querySelector('.studies') as HTMLElement | null;
+      const models = document.getElementById('models');
+      const tour = document.querySelector('.tour-band') as HTMLElement | null;
       const y = window.scrollY;
       const heroLimit = hero ? Math.max(24, hero.offsetHeight - 72) : 12;
       const lightAt = studies ? Math.max(heroLimit, studies.offsetTop - 8) : heroLimit;
-      const next = y >= lightAt ? 'light' : y > heroLimit ? 'dark' : 'hero';
+      const line = 160;
+      const modelsRect = models?.getBoundingClientRect();
+      const tourTop = tour?.getBoundingClientRect().top ?? Number.POSITIVE_INFINITY;
+      const inModels = !!modelsRect && modelsRect.top <= line && modelsRect.bottom > line && tourTop > line;
+      const next = inModels || (y > heroLimit && y < lightAt) ? 'dark' : y >= lightAt ? 'light' : 'hero';
       setBar((prev) => (prev === next ? prev : next));
     };
     onScroll();
+    let live = true;
+    const late = window.setTimeout(onScroll, 400);
+    document.fonts?.ready.then(() => {
+      if (live) onScroll();
+    });
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', onScroll);
     return () => {
+      live = false;
+      window.clearTimeout(late);
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onScroll);
     };
@@ -315,6 +329,7 @@ export function MarketingHome() {
           <a href="#tour-structuring">Structuring</a>
           <a href="#tour-portfolio">Portfolio</a>
           <a href="#tour-optimizer">Optimizer</a>
+          <a href="#models">Models</a>
           <a href="#platform">Platform</a>
           <a href="/structuring">Open platform</a>
         </nav>
@@ -377,6 +392,8 @@ export function MarketingHome() {
             <OptimizerFigure />
           </article>
         </div>
+
+        <MathModels />
 
         <section className="tour-band" aria-label="Platform tour">
           <div className="tour-lead">
