@@ -63,6 +63,13 @@ from app.exposure.wind_field_map import (
     regrid_with_recon,
     wind_field_grid,
 )
+from app.exposure.wind_diff import (
+    DIFF_KINDS,
+    WindDiffCell,
+    diff_step_deg,
+    ecmwf_minus_gfs,
+    obs_minus_model,
+)
 from app.exposure.wind_forecast import (
     ModelWindGrid,
     daily_forecast,
@@ -120,6 +127,29 @@ def _wind_cells_wire(cells: list[WindGridCell]) -> list[dict[str, Any]]:
             "countScore": c.count_score,
             "agreementScore": c.agreement_score,
             "contributorSpreadKt": c.contributor_spread_kt,
+        }
+        for c in cells
+    ]
+
+
+def _wind_diff_wire(cells: list[WindDiffCell]) -> list[dict[str, Any]]:
+    return [
+        {
+            "lat": c.lat,
+            "lon": c.lon,
+            "windKt": c.wind_kt,
+            "windDirDeg": c.wind_dir_deg,
+            "sources": c.sources,
+            "confidence": c.confidence,
+            "nearestObsKm": c.nearest_obs_km,
+            "distScore": c.dist_score,
+            "countScore": c.count_score,
+            "agreementScore": c.agreement_score,
+            "contributorSpreadKt": c.contributor_spread_kt,
+            "obsKt": c.obs_kt,
+            "modelKt": c.model_kt,
+            "gfsKt": c.gfs_kt,
+            "ecmwfKt": c.ecmwf_kt,
         }
         for c in cells
     ]
@@ -582,6 +612,62 @@ def create_live_weather_router(
             "bbox": [west, south, east, north],
             "stepDeg": step,
             "cells": _wind_cells_wire(cells),
+            "obsPool": _wind_obs_wire(obs_pool),
+            "counts": {"cells": len(cells), "obs": len(obs_pool)},
+        }
+
+    @router.get("/api/live/wind-diff-grid")
+    def get_wind_diff_grid(
+        bbox: str = Query(..., description="west,south,east,north"),
+        kind: str = Query(..., description="obs-gfs | obs-ecmwf | ec-gfs"),
+        include_recon: bool = Query(default=True, alias="includeRecon"),
+    ) -> dict[str, Any]:
+        west, south, east, north = _parse_bbox(bbox)
+        mode = kind.strip().lower()
+        if mode not in DIFF_KINDS:
+            raise HTTPException(status_code=422, detail="kind must be 'obs-gfs', 'obs-ecmwf', or 'ec-gfs'")
+
+        obs_cells: list[WindGridCell] = []
+        obs_step: float | None = None
+        obs_pool: list[WindObs] = []
+        gfs = None
+        ecmwf = None
+
+        if mode in {"obs-gfs", "obs-ecmwf"}:
+            extra_obs: list[WindObs] = []
+            if include_recon:
+                recon = fetch_live_recon(include_replay_fallback=False)
+                extra_obs = advect_live_recon(recon, datetime.now(timezone.utc))
+            obs_cells, obs_step, obs_pool = wind_field_grid(
+                west, south, east, north, extra_obs=extra_obs or None,
+            )
+
+        if mode in {"obs-gfs", "ec-gfs"}:
+            gfs = fetch_model_wind_grid(west, south, east, north, "gfs")
+        if mode in {"obs-ecmwf", "ec-gfs"}:
+            ecmwf = fetch_model_wind_grid(west, south, east, north, "ecmwf")
+
+        if mode == "obs-gfs":
+            cells = obs_minus_model(obs_cells, gfs) if gfs is not None else []
+            model_step = gfs.step_deg if gfs is not None else None
+        elif mode == "obs-ecmwf":
+            cells = obs_minus_model(obs_cells, ecmwf) if ecmwf is not None else []
+            model_step = ecmwf.step_deg if ecmwf is not None else None
+        else:
+            cells = ecmwf_minus_gfs(ecmwf, gfs) if ecmwf is not None and gfs is not None else []
+            model_step = (ecmwf.step_deg if ecmwf is not None else None) or (
+                gfs.step_deg if gfs is not None else None
+            )
+
+        rate_limited = bool(
+            (gfs is not None and gfs.rate_limited) or (ecmwf is not None and ecmwf.rate_limited)
+        )
+        return {
+            "bbox": [west, south, east, north],
+            "kind": mode,
+            "stepDeg": diff_step_deg(mode, obs_step, model_step),
+            "rateLimited": rate_limited,
+            "cells": _wind_diff_wire(cells),
             "obsPool": _wind_obs_wire(obs_pool),
             "counts": {"cells": len(cells), "obs": len(obs_pool)},
         }

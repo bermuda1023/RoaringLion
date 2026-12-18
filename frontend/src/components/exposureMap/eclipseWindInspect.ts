@@ -169,6 +169,7 @@ function modeLabel(mode: WindMapMode | null): string {
   if (mode === 'ecmwf') return 'ECMWF forecast';
   if (mode === 'diff-gfs') return 'Obs − GFS';
   if (mode === 'diff-ecmwf') return 'Obs − ECMWF';
+  if (mode === 'diff-ec-gfs') return 'ECMWF − GFS';
   if (mode === 'shear-gfs') return 'GFS 850–200 hPa shear';
   if (mode === 'shear-ecmwf') return 'ECMWF 850–200 hPa shear';
   return 'Wind';
@@ -214,6 +215,8 @@ export function renderWindPopupHtml(
       point = { a: obsAtClick, b: gfs.windKt, aLabel: 'Obs', bLabel: 'GFS' };
     } else if (mode === 'diff-ecmwf' && obsAtClick != null && ecmwf) {
       point = { a: obsAtClick, b: ecmwf.windKt, aLabel: 'Obs', bLabel: 'ECMWF' };
+    } else if (mode === 'diff-ec-gfs' && ecmwf && gfs) {
+      point = { a: ecmwf.windKt, b: gfs.windKt, aLabel: 'ECMWF', bLabel: 'GFS' };
     }
     if (point) {
       const delta = point.a - point.b;

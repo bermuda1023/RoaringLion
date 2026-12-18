@@ -183,7 +183,7 @@ export function LiveWeatherOverlayLayer({
           : EMPTY_FC;
       setGeo(map, WIND_SRC, windFc);
       const paintExpr = (isShear ? SHEAR_COLOR : isDiff ? WIND_DIFF_COLOR : WIND_MAP_COLOR) as unknown as mapboxgl.ExpressionSpecification;
-      const fillOpacity = isShear ? 0.18 : 0.5;
+      const fillOpacity = isShear ? 0.18 : isDiff ? 0.62 : 0.5;
       if (!map.getLayer('ee-live-wind-fill')) {
         map.addLayer({
           id: 'ee-live-wind-fill',

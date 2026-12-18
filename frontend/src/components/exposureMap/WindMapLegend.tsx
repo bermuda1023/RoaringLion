@@ -44,6 +44,7 @@ const MODE_TITLES: Record<WindMapMode, string> = {
   ecmwf: 'ECMWF wind speed (kt)',
   'diff-gfs': 'Obs vs GFS (Δ kt)',
   'diff-ecmwf': 'Obs vs ECMWF (Δ kt)',
+  'diff-ec-gfs': 'ECMWF vs GFS (Δ kt)',
   'shear-gfs': 'GFS 850–200 hPa shear (kt)',
   'shear-ecmwf': 'ECMWF 850–200 hPa shear (kt)',
 };
@@ -51,6 +52,7 @@ const MODE_TITLES: Record<WindMapMode, string> = {
 const DIFF_ENDS: Partial<Record<WindMapMode, [string, string]>> = {
   'diff-gfs': ['GFS more', 'Obs more'],
   'diff-ecmwf': ['ECMWF more', 'Obs more'],
+  'diff-ec-gfs': ['GFS more', 'ECMWF more'],
 };
 
 export function WindMapLegend({
@@ -82,7 +84,8 @@ export function WindMapLegend({
         padding: '6px 10px 8px',
         fontSize: '0.68rem',
         color: '#334155',
-        maxWidth: 260,
+        minWidth: 248,
+        maxWidth: 320,
         pointerEvents: 'none',
       }}
     >
@@ -95,10 +98,20 @@ export function WindMapLegend({
         ))}
       </div>
       {isDiff && ends ? (
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 3, fontSize: '0.63rem' }}>
-          <span style={{ color: '#1e3a8a', fontWeight: 600 }}>← {ends[0]}</span>
-          <span style={{ color: '#94a3b8' }}>even</span>
-          <span style={{ color: '#7f1d1d', fontWeight: 600 }}>{ends[1]} →</span>
+        <div
+          data-testid="ee-wind-diff-legend-labels"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
+            columnGap: 10,
+            alignItems: 'center',
+            marginTop: 4,
+            fontSize: '0.63rem',
+          }}
+        >
+          <span style={{ color: '#1e3a8a', fontWeight: 600, whiteSpace: 'nowrap' }}>− {ends[0]}</span>
+          <span style={{ color: '#94a3b8', whiteSpace: 'nowrap', textAlign: 'center' }}>even</span>
+          <span style={{ color: '#7f1d1d', fontWeight: 600, whiteSpace: 'nowrap', textAlign: 'right' }}>{ends[1]} +</span>
         </div>
       ) : (
         <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 3, fontSize: '0.63rem', color: '#64748b' }}>

@@ -38,10 +38,12 @@ import type {
   ObservedWindFieldResponse,
   SSTPoint,
   ShapeTivResponse,
+  WindDiffGridResponse,
   WindGridCell,
   WindMapMode,
   WindModelGrid,
 } from '../components/exposureMap/weatherTypes';
+import { windDiffKindForMode } from '../components/exposureMap/windDiff';
 import { HurricaneControls } from '../components/HurricaneControls';
 import { SortableTh } from '../components/SortableTh';
 import {
@@ -1221,17 +1223,25 @@ export function ExposureEclipseWorkbench({
     enabled: Boolean(activeLiveStormId) && showStrikeProb,
   });
 
+  const windDiffKind = windDiffKindForMode(windMode);
+
   const windFieldQ = useQuery({
     queryKey: ['liveWindField', weatherBboxStr],
     queryFn: () => fetchJson<ObservedWindFieldResponse>(`/api/live/wind-field?bbox=${weatherBboxStr}`),
     enabled: windMode === 'observed' || windMode === 'diff-gfs' || windMode === 'diff-ecmwf',
   });
 
-  const nwpModelKey = windMode === 'ecmwf' || windMode === 'diff-ecmwf' || windMode === 'shear-ecmwf' ? 'ecmwf' : 'gfs';
+  const nwpModelKey = windMode === 'ecmwf' || windMode === 'shear-ecmwf' ? 'ecmwf' : 'gfs';
   const windModelQ = useQuery({
     queryKey: ['liveWindModel', nwpModelKey, weatherBboxStr],
     queryFn: () => fetchJson<WindModelGrid>(`/api/live/wind-model-grid?bbox=${weatherBboxStr}&model=${nwpModelKey}`),
-    enabled: windMode === 'gfs' || windMode === 'ecmwf' || windMode === 'diff-gfs' || windMode === 'diff-ecmwf',
+    enabled: windMode === 'gfs' || windMode === 'ecmwf',
+  });
+
+  const windDiffQ = useQuery({
+    queryKey: ['liveWindDiff', windDiffKind, weatherBboxStr],
+    queryFn: () => fetchJson<WindDiffGridResponse>(`/api/live/wind-diff-grid?bbox=${weatherBboxStr}&kind=${windDiffKind}`),
+    enabled: windDiffKind !== null,
   });
 
   const windShearQ = useQuery({
@@ -1311,20 +1321,12 @@ export function ExposureEclipseWorkbench({
     if (windMode === 'gfs' || windMode === 'ecmwf') {
       return { cells: modelCells, stepDeg: g?.stepDeg ?? 0.5, bbox: weatherBboxTuple };
     }
-    // Obs - Model diff
-    const modelByKey = new Map<string, number>();
-    for (const c of modelCells) {
-      modelByKey.set(`${Math.round(c.lat * 4)},${Math.round(c.lon * 4)}`, c.windKt);
-    }
-    const diffCells: WindGridCell[] = (windFieldQ.data?.cells ?? [])
-      .map((c) => {
-        const mKt = modelByKey.get(`${Math.round(c.lat * 4)},${Math.round(c.lon * 4)}`);
-        if (mKt === undefined) return null;
-        return { ...c, windKt: Math.round((c.windKt - mKt) * 10) / 10 };
-      })
-      .filter((x): x is WindGridCell => x !== null);
-    return { cells: diffCells, stepDeg: windFieldQ.data?.stepDeg ?? 0.25, bbox: weatherBboxTuple };
-  }, [windMode, windFieldQ.data, windModelQ.data, windShearQ.data]);
+    return {
+      cells: windDiffQ.data?.cells ?? [],
+      stepDeg: windDiffQ.data?.stepDeg ?? 0.25,
+      bbox: windDiffQ.data?.bbox ?? weatherBboxTuple,
+    };
+  }, [windMode, windFieldQ.data, windModelQ.data, windShearQ.data, windDiffQ.data]);
 
   const matchingPresets = useMemo(() => {
     const all = Array.isArray(presetsQ.data) ? presetsQ.data : [];
@@ -3121,7 +3123,7 @@ export function ExposureEclipseWorkbench({
                 showWindParticles: showWindParticles && Boolean(windMode) && !windMode?.startsWith('diff-'),
                 windMode,
                 windCells: resolvedWindGrid.cells,
-                windObs: windFieldQ.data?.obsPool ?? [],
+                windObs: windFieldQ.data?.obsPool ?? windDiffQ.data?.obsPool ?? [],
                 particleCells: resolvedWindGrid.cells,
                 windStepDeg: resolvedWindGrid.stepDeg,
                 windBbox: resolvedWindGrid.bbox,

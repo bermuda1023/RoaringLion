@@ -299,7 +299,27 @@ export interface ShapeTivResponse {
   notes: string[];
 }
 
-export type WindMapMode = 'observed' | 'gfs' | 'ecmwf' | 'diff-gfs' | 'diff-ecmwf' | 'shear-gfs' | 'shear-ecmwf';
+export type WindMapMode =
+  | 'observed'
+  | 'gfs'
+  | 'ecmwf'
+  | 'diff-gfs'
+  | 'diff-ecmwf'
+  | 'diff-ec-gfs'
+  | 'shear-gfs'
+  | 'shear-ecmwf';
+
+export type WindDiffKind = 'obs-gfs' | 'obs-ecmwf' | 'ec-gfs';
+
+export interface WindDiffGridResponse {
+  bbox: [number, number, number, number];
+  kind: WindDiffKind | string;
+  stepDeg: number;
+  rateLimited?: boolean;
+  cells: WindGridCell[];
+  obsPool: ObservedWindFieldResponse['obsPool'];
+  counts: { cells: number; obs: number };
+}
 
 export interface ImageryStatus {
   satellite: string | null;

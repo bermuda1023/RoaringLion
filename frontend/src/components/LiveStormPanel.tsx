@@ -349,6 +349,7 @@ export function LiveStormPanel({
                     ['ecmwf', 'ECMWF'],
                     ['diff-gfs', 'Obs−GFS'],
                     ['diff-ecmwf', 'Obs−EC'],
+                    ['diff-ec-gfs', 'EC−GFS'],
                     ['shear-gfs', 'Shear'],
                   ] as [WindMapMode | null, string][]
                 ).map(([m, label]) => (
