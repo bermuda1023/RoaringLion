@@ -502,6 +502,8 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     if operation == "allocation":
         yelt = decode_yelt(payload["yelt"])
+        raw_yelts = payload.get("yelt_by_sim_id") or {}
+        yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_yelts.items()} if raw_yelts else None
 
         def _run(lineage: LineageRegistry):
             return compute_gross_net_retro_allocation(
@@ -511,6 +513,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 ind_yelt=decode_yelt(payload["ind_yelt"]),
                 lineage=lineage,
                 all_programmes=_load_deal_map(payload.get("all_programmes")),
+                yelt_by_sim_id=yelt_by_sim_id,
             )
 
         result, manifests = _capture(_run)
@@ -846,6 +849,7 @@ def dispatch_gross_net_allocation(
     ind_yelt: YeltTable,
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> RetroAllocationResponse:
     def run_local() -> RetroAllocationResponse:
@@ -856,6 +860,7 @@ def dispatch_gross_net_allocation(
             ind_yelt=ind_yelt,
             lineage=lineage,
             all_programmes=all_programmes,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -866,6 +871,7 @@ def dispatch_gross_net_allocation(
             "yelt": encode_yelt(yelt, is_industry=False),
             "ind_yelt": encode_yelt(ind_yelt, is_industry=True),
             "all_programmes": _dump_deal_map(all_programmes),
+            "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
         }
 
     def hydrate(envelope: dict[str, Any]) -> RetroAllocationResponse:

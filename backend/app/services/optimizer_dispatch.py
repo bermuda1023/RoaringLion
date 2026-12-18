@@ -56,8 +56,9 @@ DEFAULT_MODAL_APP_NAME = "roaring-lion-optimizer"
 MODAL_FUNCTION_NAME = "run_optimizer_job"
 # A worker that omits this, or sends an older number, predates objective-matched frontier axes,
 # SPD Kelley-cut Sharpe QP, exact 1/k RU tail weights, corridor-preserving drop-down,
-# event-level OEP netting, and tied-quantile Euler Co-TVaR.
-SOLVER_ENGINE_REV = 3
+# event-level OEP netting, tied-quantile Euler Co-TVaR, collateral-credit parity,
+# and stochastic RIP in the Sharpe covariance.
+SOLVER_ENGINE_REV = 4
 # After a stale worker is seen, skip it for this long so the next run does not pay for
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0
@@ -234,6 +235,7 @@ def build_optimizer_payload(
     num_points: int | None = None,
     unl_snapshot_deals: list[ProgrammeDeal] | None = None,
     unl_linked_deals: dict[str, ProgrammeDeal] | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> dict[str, Any]:
     """Serialize all inputs needed to execute an optimizer job remotely on Modal."""
     payload: dict[str, Any] = {
@@ -247,6 +249,7 @@ def build_optimizer_payload(
         ),
         "yelt": encode_yelt(yelt, is_industry=False),
         "ind_yelt": encode_yelt(ind_yelt, is_industry=True),
+        "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
         "num_points": num_points,
         "sim_loss_files": load_sim_loss_files(),
     }
@@ -269,6 +272,7 @@ def _make_remote_unl_resolver(
     yelt: YeltTable,
     ind_yelt: YeltTable | None,
     planned_books: dict[str, list[dict[str, Any]]] | None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> PortfolioUnlResolver:
     books = planned_books or {}
 
@@ -284,6 +288,7 @@ def _make_remote_unl_resolver(
         load_industry_yelt=lambda: ind_yelt,
         plan_loader=_plan_loader,
         extra_deals=lambda: list(unl_linked_deals.values()),
+        load_yelt_by_sim_id=(lambda _deals: dict(yelt_by_sim_id)) if yelt_by_sim_id else None,
     )
 
 
@@ -313,6 +318,8 @@ def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
     )
     yelt = decode_yelt(payload["yelt"])
     ind_yelt = decode_yelt(payload["ind_yelt"])
+    raw_yelts = payload.get("yelt_by_sim_id") or {}
+    yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_yelts.items()} if raw_yelts else None
 
     resolver = None
     if payload.get("unl_snapshot_deals") is not None:
@@ -327,6 +334,7 @@ def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
             yelt,
             ind_yelt,
             payload.get("planned_books"),
+            yelt_by_sim_id,
         )
 
     lineage = LineageRegistry(persist=False)
@@ -341,6 +349,7 @@ def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
             lineage=lineage,
             all_programmes=all_programmes,
             portfolio_unl_resolver=resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
         return _result_envelope(operation, res.model_dump(mode="json"))
 
@@ -356,6 +365,7 @@ def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
             lineage=lineage,
             all_programmes=all_programmes,
             portfolio_unl_resolver=resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
             **kwargs,
         )
         return _result_envelope(operation, [pt.model_dump(mode="json") for pt in pts])
@@ -372,6 +382,7 @@ def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
             lineage=lineage,
             all_programmes=all_programmes,
             portfolio_unl_resolver=resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
             **kwargs,
         )
         return _result_envelope(operation, res.model_dump(mode="json"))
@@ -466,6 +477,7 @@ def _run_optimizer_locally(
     all_programmes: dict[str, ProgrammeDeal] | None,
     portfolio_unl_resolver: PortfolioUnlResolver | None,
     num_points: int | None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> Any:
     kwargs: dict[str, Any] = {}
     if num_points is not None:
@@ -479,6 +491,7 @@ def _run_optimizer_locally(
             lineage=lineage,
             all_programmes=all_programmes,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
     if operation == "frontier":
         return compute_efficient_frontier(
@@ -489,6 +502,7 @@ def _run_optimizer_locally(
             lineage=lineage,
             all_programmes=all_programmes,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
             **kwargs,
         )
     if operation == "explore":
@@ -500,6 +514,7 @@ def _run_optimizer_locally(
             lineage=lineage,
             all_programmes=all_programmes,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
             **kwargs,
         )
     raise ValueError(f"Unknown optimizer operation: {operation!r}")
@@ -517,6 +532,7 @@ def dispatch_optimizer_run(
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
     num_points: int | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Any:
     """Run an optimizer/frontier job on Modal when configured, otherwise locally in-process.
@@ -536,6 +552,7 @@ def dispatch_optimizer_run(
         all_programmes=all_programmes,
         portfolio_unl_resolver=portfolio_unl_resolver,
         num_points=num_points,
+        yelt_by_sim_id=yelt_by_sim_id,
     )
 
     def _return_local() -> Any:
@@ -573,6 +590,7 @@ def dispatch_optimizer_run(
         num_points=num_points,
         unl_snapshot_deals=unl_deals,
         unl_linked_deals=unl_linked,
+        yelt_by_sim_id=yelt_by_sim_id,
     )
     try:
         envelope = _invoke_modal_function(payload, env=env)

@@ -234,6 +234,23 @@ def view_economics_el(
     return economics_expected_loss(programme_id, layer_id, model_el, share, fits=fits)
 
 
+def load_fit_map(programme_ids: Any) -> dict[str, list[Any]]:
+    """Load persisted peril fits once. A missing database leaves the model EL unchanged."""
+    out: dict[str, list[Any]] = {}
+    for programme_id in programme_ids:
+        pid = str(programme_id or "").strip()
+        if not pid or pid in out:
+            continue
+        try:
+            rows = _load_fits(pid)
+        except SQLAlchemyError:
+            rows = []
+        except Exception:
+            rows = []
+        out[pid] = list(rows or [])
+    return out
+
+
 def active_experience_mix(programme_id: str | None, fits: Sequence[Any] | None = None) -> bool:
     rows = fits
     if rows is None:

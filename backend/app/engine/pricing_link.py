@@ -76,6 +76,8 @@ class RollupLayerEntry:
     attachment_1x_m: float | None = None
     # Largest event in each trial, scaled like loss_vec_1x. Empty unless a constraint asked for OEP.
     occ_vec_1x: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    # Fraction of gross premium. Zero when the layer did not record brokeragePct.
+    brokerage_pct: float = 0.0
 
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
@@ -163,6 +165,27 @@ def _layer_share_and_premium(node: Any, default_signed: float = 1.0) -> tuple[fl
     explicit = _opt_float(p.get("placedShare"))
     share = default_signed if explicit is None else explicit
     return share, _safe_float(p.get("depositPremium"), 0.0)
+
+
+def _node_brokerage_pct(node: Any, *, is_hedge: bool) -> float:
+    """Brokerage stored on the layer, as a fraction of gross premium.
+
+    A missing value is zero. The contract default of 10% is not filled in here,
+    because a layer that never recorded brokerage must not change every profit figure.
+    Hedges do not pay this brokerage.
+    """
+    if is_hedge or node is None:
+        return 0.0
+    raw = (getattr(node, "params", None) or {}).get("brokeragePct")
+    if raw is None or raw == "":
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if value != value or value < 0.0:
+        return 0.0
+    return min(value, 0.9)
 
 
 def _layer_limit_1x(node: Any, fallback_limit: float) -> float:
@@ -573,6 +596,7 @@ def extract_rollup_layers(
                     layer_structure=target_struct,
                     attachment_1x_m=target_att_1x,
                     occ_vec_1x=occ_1x,
+                    brokerage_pct=_node_brokerage_pct(target_layer, is_hedge=target_is_hedge),
                 )
             )
 
@@ -667,6 +691,7 @@ def extract_rollup_layers(
                     layer_structure=node_struct,
                     attachment_1x_m=att_1x,
                     occ_vec_1x=occ_1x,
+                    brokerage_pct=_node_brokerage_pct(node, is_hedge=prog_is_hedge),
                 )
             )
 

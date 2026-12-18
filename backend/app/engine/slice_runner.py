@@ -1336,6 +1336,7 @@ def evaluate_portfolio_rollup(
                 as_of_date=scope.as_of_date,
                 industry_yelt=industry,
                 scope_token=scope.cache_token(),
+                yelt_by_sim_id=yelt_by_sim_id,
             )
         return fallback_unl_cache[key]
 
@@ -1391,6 +1392,13 @@ def evaluate_portfolio_rollup(
     m_layers = len(entries)
     layer_matrix = np.empty((m_layers, yelt.num_trials), dtype=np.float64)
     expected_hedge_recovery = 0.0
+    fits_by_programme = None
+    if view == ViewOfRisk.ADJUSTED and entries:
+        from app.engine.experience_blend import load_fit_map
+
+        fits_by_programme = load_fit_map(
+            [e.programme_id for e in entries] + [getattr(e, "source_programme_id", "") for e in entries]
+        )
 
     for idx in range(m_layers):
         entry = entries[idx]
@@ -1407,6 +1415,17 @@ def evaluate_portfolio_rollup(
                 port_rip += entry.rip_vec
         ep_l = _ep_stats_from_vector(entry.loss_vec)
         sa_tvar_250_pos = next(p["tvar"] for p in ep_l["ep_points"] if abs(p["return_period"] - 250.0) < 1e-6)
+        model_el = float(ep_l["el"])
+        blend_delta = 0.0
+        if not entry.is_hedge and fits_by_programme:
+            from app.engine.experience_blend import economics_from_candidates, rollup_mix_keys
+
+            share = float(entry.signed_line) if entry.signed_line > 1e-12 else 1.0
+            blended = economics_from_candidates(
+                rollup_mix_keys(entry, entry.programme_id), model_el, share, fits_by_programme
+            )
+            blend_delta = float(blended) - model_el
+        brokerage_cash = 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct)
         layer_rows_meta.append({
             "programme_id": entry.programme_id,
             "layer_id": entry.layer_id,
@@ -1418,7 +1437,9 @@ def evaluate_portfolio_rollup(
             "premium": entry.premium,
             "signed_premium": sign * entry.premium,
             "signed_line": entry.signed_line,
-            "raw_el": ep_l["el"],
+            "raw_el": model_el,
+            "blend_delta": blend_delta,
+            "brokerage_cash": brokerage_cash,
             "sa_tvar_250_pos": sa_tvar_250_pos,
             "signed_exp_rip": sign * entry.expected_rip,
         })
@@ -1438,7 +1459,9 @@ def evaluate_portfolio_rollup(
     hedge_count = sum(1 for r in layer_rows_meta if r["is_hedge"])
 
     net_yield_on_capital = total_capital * 0.03
-    trial_profit = net_premium + port_rip + net_yield_on_capital - port_loss
+    brokerage_cash = sum(float(r["brokerage_cash"]) for r in layer_rows_meta)
+    blend_extra_loss = sum(float(r["blend_delta"]) for r in layer_rows_meta)
+    trial_profit = net_premium - brokerage_cash + port_rip + net_yield_on_capital - port_loss - blend_extra_loss
     trial_roc_pct = (trial_profit / total_capital) * 100.0
 
     port_var_250, port_tvar_250, co_tvars = rle.euler_cotvar(
@@ -1460,14 +1483,14 @@ def evaluate_portfolio_rollup(
         is_hedge = meta["is_hedge"]
         sa_tvar_250_pos = meta["sa_tvar_250_pos"]
         co_tvar = float(co_tvars[idx])
-        el_signed = -meta["raw_el"] if is_hedge else meta["raw_el"]
+        el_signed = (-meta["raw_el"] if is_hedge else meta["raw_el"]) + float(meta["blend_delta"])
         sa_tvar_signed = -sa_tvar_250_pos if is_hedge else sa_tvar_250_pos
         if is_hedge:
             div_credit = (1.0 - abs(co_tvar) / sa_tvar_250_pos) * 100.0 if sa_tvar_250_pos > 0 else 0.0
         else:
             div_credit = (1.0 - co_tvar / sa_tvar_250_pos) * 100.0 if sa_tvar_250_pos > 0 else 0.0
         exp_rip_l = meta["signed_exp_rip"]
-        exp_profit_l = meta["signed_premium"] + exp_rip_l - el_signed
+        exp_profit_l = meta["signed_premium"] + exp_rip_l - el_signed - float(meta["brokerage_cash"])
         if is_hedge:
             # Cost per dollar of tail TVaR saved (positive = cost % of capital released)
             m_roc = (exp_profit_l / co_tvar) * 100.0 if co_tvar < -1e-9 else 0.0
@@ -1508,7 +1531,7 @@ def evaluate_portfolio_rollup(
     quantiles = {
         "mean": round(float(np.mean(trial_roc_pct)), 2),
         "max": round(float(sorted_roc_desc[0]), 2),
-        "noEvents": round(((net_premium + net_yield_on_capital) / total_capital) * 100.0, 2),
+        "noEvents": round(((net_premium - brokerage_cash + net_yield_on_capital) / total_capital) * 100.0, 2),
         "25.0th": pct_val(0.25),
         "50.0th": pct_val(0.50),
         "75.0th": pct_val(0.75),
@@ -1527,7 +1550,7 @@ def evaluate_portfolio_rollup(
     ]
 
     compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    exp_loss = float(np.mean(port_loss))
+    exp_loss = float(np.mean(port_loss)) + blend_extra_loss
     exp_rip = float(np.mean(port_rip))
     exp_profit = float(np.mean(trial_profit))
     break_even_prob = float(np.mean(trial_profit >= 0.0)) * 100.0

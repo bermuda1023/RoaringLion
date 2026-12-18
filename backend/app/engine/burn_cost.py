@@ -16,8 +16,37 @@ from app.models.enums import LossSourceType, ViewOfRisk
 from app.services.lineage import LineageRegistry, canonical_hash
 
 
+def _pcs_token(row: DeterministicLossRow) -> str:
+    return (row.source_ref or "").strip().upper()
+
+
+def _peril_token(region_peril_key: str) -> str:
+    text = (region_peril_key or "").strip().upper()
+    if "-" not in text:
+        return text
+    return text.rsplit("-", 1)[-1]
+
+
+def _same_hours_occurrence(prev: DeterministicLossRow, row: DeterministicLossRow) -> bool:
+    """One catastrophe for the hours clause, including a storm that crosses states.
+
+    A PCS id present on both rows groups only that catastrophe, across states.
+    Differing PCS ids stay separate. A PCS id on only one row does not group them.
+    With no PCS id, the same peril groups across states.
+    """
+    pcs_prev = _pcs_token(prev)
+    pcs_row = _pcs_token(row)
+    if pcs_prev and pcs_row:
+        return pcs_prev == pcs_row
+    if pcs_prev or pcs_row:
+        return False
+    peril_prev = _peril_token(prev.region_peril_key)
+    peril_row = _peril_token(row.region_peril_key)
+    return bool(peril_prev) and peril_prev == peril_row
+
+
 def group_by_hours_clause(losses: list[DeterministicLossRow], hours_clause: int) -> list[DeterministicLossRow]:
-    """Group chronologically close losses of the same region_peril_key within `hours_clause` into single occurrences."""
+    """Group chronologically close losses of one catastrophe within `hours_clause`."""
     if hours_clause <= 0 or len(losses) <= 1:
         return sorted(losses, key=lambda r: r.occurrence_datetime)
 
@@ -33,7 +62,7 @@ def group_by_hours_clause(losses: list[DeterministicLossRow], hours_clause: int)
         merged = False
         for idx in range(len(grouped) - 1, -1, -1):
             prev = grouped[idx]
-            if prev.region_peril_key == row.region_peril_key and (dt - _parse(prev.occurrence_datetime)) <= window:
+            if _same_hours_occurrence(prev, row) and (dt - _parse(prev.occurrence_datetime)) <= window:
                 grouped[idx] = prev.model_copy(
                     update={
                         "event_name": f"{prev.event_name} + {row.event_name}",

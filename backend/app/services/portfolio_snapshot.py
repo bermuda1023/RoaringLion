@@ -680,6 +680,7 @@ def make_snapshot_resolver(
     load_industry_yelt: Callable[[], YeltTable | None] | None = None,
     plan_loader: Callable[[str], tuple[list[Any], str]] | None = None,
     extra_deals: Callable[[], list[Any]] | None = None,
+    load_yelt_by_sim_id: Callable[[list[Any]], dict[str, YeltTable]] | None = None,
     max_entries: int = SNAPSHOT_CACHE_LIMIT,
 ) -> PortfolioUnlResolver:
     """Resolve a scope to an event vector. The cache key is the whole scope, not the date alone."""
@@ -735,6 +736,7 @@ def make_snapshot_resolver(
         if extra_deals is not None:
             for extra in extra_deals():
                 catalog.setdefault(extra.programme_id, extra)
+        yelt_by_sim_id = load_yelt_by_sim_id(included) if load_yelt_by_sim_id is not None else None
         result = compute_unl_portfolio_events(
             included,
             yelt,
@@ -743,6 +745,7 @@ def make_snapshot_resolver(
             as_of_date=scope.as_of_date,
             industry_yelt=industry,
             scope_token=scope.cache_token(),
+            yelt_by_sim_id=yelt_by_sim_id,
         )
         cache.put(key, result)
         return result
@@ -847,6 +850,35 @@ def _rolled_up_programme_events(
     return total
 
 
+def _accumulate_unl_events(
+    total: np.ndarray,
+    house: YeltTable,
+    contrib: np.ndarray,
+    prog_yelt: YeltTable,
+) -> None:
+    """Add one programme's events onto the house index.
+
+    Matching shapes add in place. A different event count is scattered by trial and
+    event id. Events the house catalogue does not contain are left out. Nothing is
+    invented for a missing loss file.
+    """
+    arr = np.asarray(contrib, dtype=np.float64)
+    if arr.shape == total.shape:
+        total += arr
+        return
+    if arr.ndim != 1 or prog_yelt.trial_ids.shape[0] != arr.shape[0]:
+        return
+    if house.trial_ids.shape[0] != total.shape[0] or house.event_ids.shape[0] != total.shape[0]:
+        return
+    index: dict[tuple[int, int], int] = {}
+    for i, (trial, event) in enumerate(zip(house.trial_ids.tolist(), house.event_ids.tolist())):
+        index[(int(trial), int(event))] = i
+    for i, (trial, event) in enumerate(zip(prog_yelt.trial_ids.tolist(), prog_yelt.event_ids.tolist())):
+        dest = index.get((int(trial), int(event)))
+        if dest is not None:
+            total[dest] += float(arr[i])
+
+
 def compute_unl_portfolio_events(
     deals: list[Any],
     yelt: YeltTable,
@@ -856,9 +888,10 @@ def compute_unl_portfolio_events(
     as_of_date: str | None = None,
     industry_yelt: YeltTable | None = None,
     scope_token: str = "",
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> tuple[np.ndarray, str]:
     """Sum event-level losses of the given programmes. Pass only the layers that stay in scope."""
-    from app.engine.slice_runner import evaluate_programme_dag
+    from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag
 
     catalog = dict(all_deals or {})
     for d in deals:
@@ -873,10 +906,11 @@ def compute_unl_portfolio_events(
     total = np.zeros_like(yelt.losses, dtype=np.float64)
     sig_parts: list[dict[str, Any]] = []
     for prog in sorted(deals, key=lambda p: p.programme_id):
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
         use_industry = industry_yelt if is_ilw_programme(prog.structure, prog.instrument) else None
         _, vecs = evaluate_programme_dag(
             prog,
-            yelt,
+            prog_yelt,
             LineageRegistry(persist=False),
             views=[view],
             industry_yelt=use_industry,
@@ -886,7 +920,7 @@ def compute_unl_portfolio_events(
         ev_map = vecs["events"][view.value]
         contrib = _rolled_up_programme_events(prog, ev_map, catalog)
         if contrib is not None:
-            total += contrib
+            _accumulate_unl_events(total, yelt, contrib, prog_yelt)
         layer_ids = [n.node_id for n in _layer_nodes(prog)]
         sig_parts.append({
             "id": prog.programme_id,
@@ -894,6 +928,7 @@ def compute_unl_portfolio_events(
             "layers": layer_ids,
             "uplift": prog.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
             "signed": prog.signed_line,
+            "sim": prog_yelt.content_hash,
         })
 
     snap_hash = canonical_hash({

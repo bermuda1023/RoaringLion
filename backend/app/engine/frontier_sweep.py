@@ -21,9 +21,13 @@ from app.engine.optimizer import (
     _active_tvar_cap,
     _build_highs_model,
     _compute_portfolio_snapshot,
+    _deployed_collateral,
     _fast_var_tvar_multi,
-    _item_capital_1x,
-    _loss_covariance,
+    _income_with_tail_rip,
+    _loss_net_of_rip,
+    _pnl_covariance,
+    _retro_credit_fraction,
+    _return_period_roc_pct,
     _missing_for_basis,
     _portfolio_has_integer_decisions,
     _portfolio_loss_vec,
@@ -232,8 +236,8 @@ def _pass_hessian(h, m: int, n_cols: int, cov: np.ndarray) -> None:
         raise RuntimeError(f"HiGHS passHessian failed with status {status}")
 
 
-def _prepare_covariance(mat: np.ndarray) -> np.ndarray:
-    cov = _loss_covariance(mat)
+def _prepare_covariance(mat: np.ndarray, items: list | None = None) -> np.ndarray:
+    cov = _pnl_covariance(mat, items)
     cov = 0.5 * (cov + cov.T)
     m = cov.shape[0]
     if m:
@@ -265,14 +269,11 @@ def _build_variance_qp(handle, layer_req: OptimizerRequest, mat: np.ndarray, cov
     _pass_hessian(h, m, m, cov)
 
     assumed_idxs = [i for i, it in enumerate(items) if not opt.is_hedge_direction(it["direction"])]
-    retro_credit = max(0.0, min(1.0, float(layer_req.retro_collateral_credit_pct or 0.0) / 100.0))
+    retro_credit = _retro_credit_fraction(layer_req)
     cap_idxs: list[int] = []
     cap_coeffs: list[float] = []
     for i in range(m):
-        c1x = _item_capital_1x(items[i])
-        if retro_credit > 0.0 and items[i].get("retro_market") and not items[i].get("retro_ilw"):
-            cover_lim = float(items[i].get("cover_limit_m") or items[i].get("contract_limit_1x") or 0.0)
-            c1x -= retro_credit * cover_lim
+        c1x = opt._item_capital_after_retro_credit(items[i], retro_credit)
         if abs(c1x) > 1e-12:
             cap_idxs.append(i)
             cap_coeffs.append(c1x)
@@ -403,7 +404,7 @@ def _solve_min_variance(handle, *, mu: float, layer_req: OptimizerRequest, mat: 
 
     if handle.variance_qp is None:
         if cov is None:
-            cov = _prepare_covariance(mat)
+            cov = _prepare_covariance(mat, handle.scope_items)
         handle.variance_qp = _build_variance_qp(handle, layer_req, mat, cov)
         handle.variance_ready = True
 
@@ -516,7 +517,17 @@ def _solve_min_variance(handle, *, mu: float, layer_req: OptimizerRequest, mat: 
                     port_loss_rc = aep_loss
                     pair = aep_vt[rp]
                 loss_rp = opt.tail_statistic(pair[0], pair[1], rc.metric)
-                act_roc = ((net_inc + yield_m - loss_rp) / float(layer_req.total_capital)) * 100.0
+                act_roc = _return_period_roc_pct(
+                    net_income=net_inc,
+                    yield_m=yield_m,
+                    loss_rp=loss_rp,
+                    total_capital=float(layer_req.total_capital),
+                    items=items,
+                    weights=opt_w,
+                    port_loss=port_loss_rc,
+                    return_period=rp,
+                    metric=rc.metric,
+                )
                 if act_roc < float(rc.min_roc_pct) - 0.01:
                     is_local_var = rc.metric == "VAR" and it_num < 10
                     g = (
@@ -526,7 +537,8 @@ def _solve_min_variance(handle, *, mu: float, layer_req: OptimizerRequest, mat: 
                     )
                     rhs = yield_m - (float(rc.min_roc_pct) / 100.0) * float(layer_req.total_capital)
                     row_idx = int(h.getNumRow())
-                    h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), [float(g[i] - net_income_1x[i]) for i in range(m)])
+                    income = _income_with_tail_rip(net_income_1x, items, port_loss_rc, rp, rc.metric)
+                    h.addRow(-highspy.kHighsInf, rhs, m, list(range(m)), [float(g[i] - income[i]) for i in range(m)])
                     if is_local_var:
                         temp_var_rows.append(row_idx)
                     cuts_added += 1
@@ -625,6 +637,7 @@ def _point_from(
         layer_req.total_capital,
         w_mat_buf=w_mat_buf,
         collateral_yield_pct=float(layer_req.collateral_yield_pct),
+        retro_collateral_credit_pct=float(layer_req.retro_collateral_credit_pct),
     )
     if axis == "tvar_250":
         target_250 = round(float(budget), 2)
@@ -697,15 +710,15 @@ class _Anchors:
 
 def _catalogue_metric(axis: str, items, mat, weights, layer_req, buf) -> float:
     """Unrounded full-catalogue risk metric so LP bounds and anchor intervals never suffer display rounding."""
-    del layer_req, buf
+    del buf
     w = np.asarray(weights, dtype=np.float64)
     if axis == "collateral":
-        return float(sum(float(w[i]) * _item_capital_1x(items[i]) for i in range(len(items))))
+        return _deployed_collateral(items, w, _retro_credit_fraction(layer_req))
     if axis == "std_dev":
         if mat.shape[1] == 0:
             return 0.0
-        port_loss = _portfolio_loss_vec(mat, w)
-        return float(np.std(port_loss))
+        pnl = _portfolio_loss_vec(_loss_net_of_rip(mat, items), w)
+        return float(np.std(pnl))
     rp = 100.0 if axis == "tvar_100" else (1000.0 if axis == "tvar_1000" else 250.0)
     return float(_fast_var_tvar_multi(mat, w, [rp])[0][1])
 
@@ -1229,7 +1242,7 @@ def _trace_sharpe(
         )
 
     mu_max = _profit(handle, w_max)
-    cov = _prepare_covariance(mat)
+    cov = _prepare_covariance(mat, items)
     solver_min, status_min, w_min, diags_min = _solve_min_variance(
         handle, mu=-1.0e12, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf, cov=cov
     )

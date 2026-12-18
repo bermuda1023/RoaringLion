@@ -51,7 +51,7 @@ export interface RetroRiskSummary {
 }
 
 export interface RetroPackageLayer {
-  structure: 'AGGREGATE' | 'OCCURRENCE';
+  structure: 'AGGREGATE' | 'OCCURRENCE' | 'PROPORTIONAL' | 'ILW';
   stackPosition: number;
   addedStep: number;
   attachmentM: number;

@@ -22,7 +22,7 @@ except Exception:
 
 from app.engine.ilw import IlwPriceRequest, evaluate_ilw_trial_payouts
 from app.engine.pricing_link import deployed_capital_m
-from app.engine.sim_generator import YeltTable
+from app.engine.sim_generator import RP_TO_ID, YeltTable
 from app.models.enums import IlwTriggerType, is_hedge_direction
 
 # Quoted covers sit on a $5m grid. The limit is not a variable inside the linear programme:
@@ -30,10 +30,10 @@ from app.models.enums import IlwTriggerType, is_hedge_direction
 # off the curve, are its own. $5m steps keep that menu finite. The widest cover stays $50m.
 RETRO_QUOTE_STEP_M = 5.0
 # A Modal worker with an older revision predates contiguous non-overlapping tower stacking
-# and tower-safe repricing (rev 1 allowed reprice attachment recentering to squash stacked
-# covers into overlapping bands). Rev 3 keeps each layer's attachment and drops it only
-# by limit already eroded underneath.
-RETRO_ENGINE_REV = 3
+# and tower-safe repricing. Rev 3 keeps each layer's attachment and drops it only by limit
+# already eroded underneath. Rev 4 prices Cat XL on the active book's perils, releases
+# quota-share collateral, and accepts proportional and ILW package layers.
+RETRO_ENGINE_REV = 4
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(
@@ -150,6 +150,42 @@ def _event_subject(
     denom = trial_total[trials]
     share = np.divide(weights, denom, out=np.zeros(weights.shape, dtype=np.float64), where=denom > 1e-12)
     return trials, share * annual[trials]
+
+
+def active_book_event_losses(yelt: YeltTable, items: list[dict[str, Any]] | None) -> np.ndarray:
+    """Event weights of the perils the assumed book actually writes.
+
+    Cat XL splits a year's subject in proportion to these weights. An event from a
+    peril the book does not write does not take a share of that subject. When the
+    book has no peril tags, or none of them appear in the catalogue, the full
+    catalogue is kept so a cover is not priced against a zero event split.
+    """
+    losses = np.asarray(yelt.losses, dtype=np.float64)
+    if not items:
+        return losses
+    keys: set[str] = set()
+    for it in items:
+        if it.get("retro_market") or is_hedge_direction(it.get("direction")):
+            continue
+        for key in it.get("region_perils") or []:
+            text = str(key or "").strip()
+            if text and text.upper() != "ALL":
+                keys.add(text)
+    if not keys:
+        return losses
+    ids = {RP_TO_ID[key] for key in keys if key in RP_TO_ID}
+    if not ids:
+        return losses
+    rp_ids = np.asarray(yelt.rp_ids)
+    if rp_ids.shape[0] != losses.shape[0]:
+        return losses
+    mask = np.isin(rp_ids, list(ids))
+    if not bool(np.any(mask)):
+        return losses
+    filtered = np.where(mask, losses, 0.0)
+    if float(np.sum(np.maximum(filtered, 0.0))) <= 1e-12:
+        return losses
+    return filtered
 
 
 def occurrence_basis_recovery(
@@ -444,7 +480,10 @@ def _candidate_item(
         "direction": "EXTERNAL_RETRO",
         "status": "PLANNED",
         "current_share": 0.0,
-        "limit_1x": float(limit),
+        # Hedge rows keep limit_1x at 0. The treaty width is cover_limit_m / contract_limit_1x,
+        # the same split the ILW and quota-share candidates already use.
+        "limit_1x": 0.0,
+        "contract_limit_1x": float(limit),
         "prem_1x": premium,
         "net_income_1x": -premium,
         "capital_1x": capital,
@@ -475,6 +514,7 @@ def _priced_candidates(
     req: Any,
     *,
     only: list[tuple[str, float, float]] | None = None,
+    event_losses: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Price covers from one event split. `only` restricts the menu to existing (structure, attachment, limit) rows."""
     if subject.size == 0:
@@ -483,17 +523,18 @@ def _priced_candidates(
     n = int(subject.shape[0])
     reinstatements, rip_rate = cat_xl_terms(req)
     wanted = {(s, round(a, 4), round(lim, 4)) for s, a, lim in only} if only is not None else None
+    weights = yelt.losses if event_losses is None else event_losses
     items: list[dict[str, Any]] = []
     if only is not None:
         menu = only
-        split = _event_subject(subject, yelt.trial_ids, yelt.losses) if any(s == "OCCURRENCE" for s, _, _ in menu) else None
+        split = _event_subject(subject, yelt.trial_ids, weights) if any(s == "OCCURRENCE" for s, _, _ in menu) else None
     else:
         structures: list[str] = []
         if getattr(req, "include_retro_agg_xl", True):
             structures.append("AGGREGATE")
         if getattr(req, "include_retro_cat_xl", True):
             structures.append("OCCURRENCE")
-        split = _event_subject(subject, yelt.trial_ids, yelt.losses) if "OCCURRENCE" in structures else None
+        split = _event_subject(subject, yelt.trial_ids, weights) if "OCCURRENCE" in structures else None
         occ_basis = subject
         if split is not None:
             trials_s, ev_s = split
@@ -947,7 +988,7 @@ def build_quota_share_retro_item(
     ceded_prem_1x = gross_prem * (1.0 - comm)
     el_1x = float(np.mean(subject))
     profit_1x = el_1x - ceded_prem_1x
-    cap_1x = deployed_capital_m(gross_lim, ceded_prem_1x, is_hedge=True)
+    cap_1x = quota_share_capital_1x(ceded_prem_1x, _released_assumed_collateral(items, weights, assumed_idxs))
     rol_pct = (ceded_prem_1x / gross_lim * 100.0) if gross_lim > 1e-9 else 0.0
     sa_roc = (profit_1x / cap_1x * 100.0) if cap_1x > 1e-9 else 0.0
 
@@ -1007,7 +1048,7 @@ def build_multi_peril_ilw_items(ind_yelt: YeltTable | None) -> list[dict[str, An
             trigger_bn=trigger_bn,
             exhaustion_bn=None,
             limit_m=limit_m,
-            rol_pct=rol * 100.0,
+            rol=rol,
         )
         payout, _, _ = evaluate_ilw_trial_payouts(ind_yelt, ilw_req)
         el_1x = float(np.mean(payout))
@@ -1157,7 +1198,44 @@ def build_peril_carved_unl_retro_items(
     return out
 
 
-def build_market_retro_items(subject: np.ndarray, yelt: YeltTable, req: Any) -> list[dict[str, Any]]:
+def _released_assumed_collateral(
+    items: list[dict[str, Any]],
+    weights: np.ndarray,
+    assumed_idxs: list[int],
+) -> float:
+    """Collateral the assumed book posted on the subject a quota share would cede."""
+    released = 0.0
+    for i in assumed_idxs:
+        it = items[i]
+        if "capital_1x" in it:
+            posted = float(it["capital_1x"])
+        else:
+            posted = deployed_capital_m(
+                float(it.get("limit_1x") or 0.0),
+                float(it.get("prem_1x") or 0.0),
+                is_hedge=False,
+            )
+        released += float(weights[i]) * max(0.0, posted)
+    return released
+
+
+def quota_share_capital_1x(ceded_premium: float, released_collateral: float) -> float:
+    """Premium posted for the cession, minus the trust collateral that cession releases.
+
+    A full cession of the subject frees the collateral those assumed lines posted.
+    The result is negative when the release exceeds the premium paid.
+    """
+    posted = deployed_capital_m(0.0, ceded_premium, is_hedge=True)
+    return posted - max(0.0, float(released_collateral))
+
+
+def build_market_retro_items(
+    subject: np.ndarray,
+    yelt: YeltTable,
+    req: Any,
+    *,
+    items: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Market covers priced off the curves.
 
     The ordinary menu is two structures, the $5m-grid attachments near 1-in-5 and 1-in-10, and
@@ -1167,7 +1245,8 @@ def build_market_retro_items(subject: np.ndarray, yelt: YeltTable, req: Any) -> 
     """
     if subject.size == 0 or float(np.max(subject)) <= 1e-6:
         return []
-    return [it for it in _priced_candidates(subject, yelt, req) if not it.get("blocked")]
+    event_losses = active_book_event_losses(yelt, items)
+    return [it for it in _priced_candidates(subject, yelt, req, event_losses=event_losses) if not it.get("blocked")]
 
 
 def reprice_market_retro(
@@ -1265,7 +1344,7 @@ def reprice_market_retro(
         ceded_prem_1x = gross_prem * (1.0 - comm)
         el_1x = float(np.mean(gross_sub)) if gross_sub.size else 0.0
         profit_1x = el_1x - ceded_prem_1x
-        cap_1x = deployed_capital_m(gross_lim, ceded_prem_1x, is_hedge=True)
+        cap_1x = quota_share_capital_1x(ceded_prem_1x, _released_assumed_collateral(items, weights, assumed_idxs))
         rol_pct = (ceded_prem_1x / gross_lim * 100.0) if gross_lim > 1e-9 else 0.0
         sa_roc = (profit_1x / cap_1x * 100.0) if cap_1x > 1e-9 else 0.0
         for qi in qs_idxs:
@@ -1329,6 +1408,7 @@ def reprice_market_retro(
 
     priced: list[dict[str, Any]] = []
     cat_rec = np.zeros(subject.shape[0], dtype=np.float64)
+    event_losses = active_book_event_losses(yelt, items)
     if occ_idxs:
         occ_only = [
             (
@@ -1338,7 +1418,7 @@ def reprice_market_retro(
             )
             for i in occ_idxs
         ]
-        occ_priced = _priced_candidates(subject, yelt, req, only=occ_only)
+        occ_priced = _priced_candidates(subject, yelt, req, only=occ_only, event_losses=event_losses)
         priced.extend(occ_priced)
         occ_by_key = {
             (
@@ -1371,7 +1451,7 @@ def reprice_market_retro(
             )
             for i in agg_idxs
         ]
-        priced.extend(_priced_candidates(agg_subject, yelt, req, only=agg_only))
+        priced.extend(_priced_candidates(agg_subject, yelt, req, only=agg_only, event_losses=event_losses))
 
     by_key = {
         (
@@ -1431,7 +1511,7 @@ def reprice_market_retro(
                 recovery,
                 basis,
                 yelt.trial_ids,
-                yelt.losses,
+                event_losses,
                 float(it.get("attachment_m") or 0.0),
                 float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
                 structure,
@@ -1471,7 +1551,7 @@ def summarize_point_retro_stack(
     has_occ = any(str(items[i].get("retro_structure") or "AGGREGATE") == "OCCURRENCE" for i in bought_idxs)
     max_event = np.zeros(n, dtype=np.float64)
     if has_occ and n > 0:
-        split = _event_subject(current, yelt.trial_ids, yelt.losses)
+        split = _event_subject(current, yelt.trial_ids, active_book_event_losses(yelt, items))
         if split is not None:
             trials_s, ev_s = split
             if ev_s.size:

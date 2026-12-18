@@ -44,16 +44,49 @@ def _premium_load_denominator(expense_ratio: float) -> float:
     return denom
 
 
+def _rip_premium_ratio(req: TechnicalPricingRequest) -> float:
+    """RIP as a fraction of premium, taken from the quoted rate rather than subtracted as a fixed dollar.
+
+    Reinstatement premium is proportional to the deposit being solved. Subtracting a
+    previously observed dollar amount from the numerator, then dividing by the expense
+    load, counts that credit twice. The ratio is expected RIP divided by the quoted
+    premium when both a rate and a limit are known. With no observation the ratio is
+    zero: an absolute RIP is not a solvable credit.
+    """
+    if req.expected_rip_m <= 1e-12 or req.quoted_rol_pct is None or req.limit_m <= 1e-12:
+        return 0.0
+    quoted = req.limit_m * float(req.quoted_rol_pct) / 100.0
+    if quoted <= 1e-12:
+        return 0.0
+    return max(0.0, req.expected_rip_m / quoted)
+
+
+def _loaded_premium(numerator: float, expense_denom: float, rip_ratio: float) -> float:
+    denom = expense_denom + rip_ratio
+    if denom <= 1e-9:
+        raise ValueError(
+            "Brokerage, fronting, expenses, and margin use the whole premium, so a technical premium cannot be loaded."
+        )
+    return numerator / denom
+
+
 def compute_technical_pricing(req: TechnicalPricingRequest) -> TechnicalPricingResponse:
-    """Technical Premium = (EL + Capital Charge - Exp RIP) / (1 - brokerage - fronting - opex - margin)."""
+    """Technical premium solves P = (EL + capital charge) / (expense load + RIP ratio).
+
+    RIP ratio is expected reinstatement premium divided by the quoted premium, so the
+    credit stays proportional to the premium being solved.
+    """
     cap_charge = req.allocated_capital_m * req.target_return_on_capital
     expense_ratio = req.brokerage_pct + req.fronting_and_tax_pct + req.operating_expense_pct + req.margin_pct
-    denom = _premium_load_denominator(expense_ratio)
-    tech_prem = (req.expected_loss_m + cap_charge - req.expected_rip_m) / denom
-    walk_away_prem = (req.expected_loss_m + cap_charge * 0.75 - req.expected_rip_m) / _premium_load_denominator(expense_ratio - req.margin_pct)
+    expense_denom = _premium_load_denominator(expense_ratio)
+    walk_denom = _premium_load_denominator(expense_ratio - req.margin_pct)
+    rip_ratio = _rip_premium_ratio(req)
+    tech_prem = _loaded_premium(req.expected_loss_m + cap_charge, expense_denom, rip_ratio)
+    walk_away_prem = _loaded_premium(req.expected_loss_m + cap_charge * 0.75, walk_denom, rip_ratio)
     tech_rol = (tech_prem / req.limit_m) * 100.0 if req.limit_m > 0 else 0.0
     walk_rol = (walk_away_prem / req.limit_m) * 100.0 if req.limit_m > 0 else 0.0
     adequacy = (req.quoted_rol_pct / tech_rol) * 100.0 if (req.quoted_rol_pct is not None and tech_rol > 1e-6) else None
+    rip_credit = rip_ratio * tech_prem
 
     return TechnicalPricingResponse(
         technical_premium_m=round(tech_prem, 4),
@@ -63,7 +96,7 @@ def compute_technical_pricing(req: TechnicalPricingRequest) -> TechnicalPricingR
         components_m={
             "expectedLoss": round(req.expected_loss_m, 4),
             "capitalCharge": round(cap_charge, 4),
-            "lessExpectedRip": round(-req.expected_rip_m, 4),
+            "lessExpectedRip": round(-rip_credit, 4),
             "expensesAndMargin": round(tech_prem * expense_ratio, 4),
         },
     )

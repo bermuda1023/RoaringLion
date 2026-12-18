@@ -14,7 +14,7 @@ import roaring_lion_engine as rle
 from app.engine.ilw import evaluate_ilw_trial_payouts
 from app.engine.pricing_link import extract_rollup_layers
 from app.engine.sim_generator import YeltTable
-from app.engine.slice_runner import evaluate_programme_dag
+from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, ProgrammeDeal, RunManifest
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ViewOfRisk
@@ -96,6 +96,7 @@ def compute_gross_net_retro_allocation(
     ind_yelt: YeltTable,
     lineage: LineageRegistry,
     all_programmes: dict[str, ProgrammeDeal] | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> RetroAllocationResponse:
     """Compute full Gross vs Net-of-Retro layer economics, Euler Co-TVaR relief, and fund IRR waterfall."""
     t0 = time.perf_counter()
@@ -106,19 +107,36 @@ def compute_gross_net_retro_allocation(
     ann_by_prog: dict[str, dict[str, np.ndarray]] = {}
     rip_by_prog: dict[str, dict[str, np.ndarray]] = {}
     for prog in programmes:
-        _, vecs = evaluate_programme_dag(prog, yelt, LineageRegistry(persist=False), views=[req.view])
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, ind_yelt)
+        _, vecs = evaluate_programme_dag(prog, prog_yelt, LineageRegistry(persist=False), views=[req.view])
         ann_by_prog[prog.programme_id] = vecs["annual"][req.view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][req.view.value]
 
+    fits_by_programme = None
+    if req.view == ViewOfRisk.ADJUSTED:
+        from app.engine.experience_blend import load_fit_map
+
+        fits_by_programme = load_fit_map(p.programme_id for p in programmes)
     for entry in extract_rollup_layers(programmes, ann_by_prog, rip_by_prog, all_programmes=all_programmes):
         layer_vecs.append(entry.loss_vec)
         rip_vecs.append(entry.rip_vec)
+        model_el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
+        blend_delta = 0.0
+        if not entry.is_hedge and fits_by_programme:
+            from app.engine.experience_blend import economics_from_candidates, rollup_mix_keys
+
+            share = float(entry.signed_line) if entry.signed_line > 1e-12 else 1.0
+            blend_delta = float(
+                economics_from_candidates(rollup_mix_keys(entry, entry.programme_id), model_el, share, fits_by_programme)
+            ) - model_el
         layer_meta.append({
             "programme_id": entry.programme_id,
             "layer_id": entry.layer_id,
             "layer_name": entry.layer_name,
             "cedent_name": entry.cedent_name,
             "premium": entry.premium,
+            "brokerage_cash": 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct),
+            "blend_delta": blend_delta,
         })
 
     currencies = {(p.currency or "USD") for p in programmes}
@@ -184,13 +202,13 @@ def compute_gross_net_retro_allocation(
 
     rows: list[GrossNetLayerRow] = []
     for i, meta in enumerate(layer_meta):
-        g_el = float(np.mean(mat[i]))
+        g_el = float(np.mean(mat[i])) + float(meta["blend_delta"])
         g_rip = float(np.mean(rip_mat[i]))
         g_co = float(gross_co[i])
         n_co = float(net_co[i])
         r_cost = float(alloc_retro_cost[i])
         r_rec = float(layer_exp_rec[i])
-        g_prof = meta["premium"] + g_rip - g_el
+        g_prof = meta["premium"] - float(meta["brokerage_cash"]) + g_rip - g_el
         n_prof = g_prof - r_cost + r_rec
         g_mroc = (g_prof / g_co) * 100.0 if g_co > 1e-9 else 0.0
         n_mroc = (n_prof / n_co) * 100.0 if n_co > 1e-9 else 0.0
@@ -216,12 +234,14 @@ def compute_gross_net_retro_allocation(
 
     # Collateralized fund waterfall + trapped collateral effective IRR
     gross_prem = sum(m_item["premium"] for m_item in layer_meta)
+    brokerage_cash = sum(float(m_item["brokerage_cash"]) for m_item in layer_meta)
+    blend_extra = sum(float(m_item["blend_delta"]) for m_item in layer_meta)
     exp_rip = float(np.mean(port_rip))
     coll_yield = req.total_capital * req.collateral_yield_pct
     amf = req.total_capital * req.amf_pct
 
-    gross_profit_trial = gross_prem + port_rip + coll_yield - amf - gross_port
-    net_pre_perf_trial = gross_prem + port_rip - retro_prem + coll_yield - amf - net_port
+    gross_profit_trial = gross_prem - brokerage_cash + port_rip + coll_yield - amf - gross_port - blend_extra
+    net_pre_perf_trial = gross_prem - brokerage_cash + port_rip - retro_prem + coll_yield - amf - net_port - blend_extra
     hurdle_dollars = req.total_capital * req.perf_hurdle_pct
     perf_fee_trial = np.maximum(net_pre_perf_trial - hurdle_dollars, 0.0) * req.perf_fee_pct
     net_profit_trial = net_pre_perf_trial - perf_fee_trial

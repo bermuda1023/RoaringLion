@@ -378,6 +378,18 @@ def create_extended_router(
         )
         return deals, status
 
+    def _yelts_for(deals: list) -> dict:
+        """Loss files assigned to these programmes, other than the house catalogue."""
+        out: dict = {}
+        for deal in deals:
+            sid = (getattr(deal, "sim_set_id", "") or "").strip()
+            if sid and sid != base_sim_id and sid not in out:
+                try:
+                    out[sid] = sim_store.get_yelt(sid)
+                except KeyError:
+                    pass
+        return out
+
     def _make_unl_resolver(*, exclude_programme_id: str | None = None):
         del exclude_programme_id
         return make_snapshot_resolver(
@@ -385,6 +397,7 @@ def create_extended_router(
             load_yelt=lambda: sim_store.get_yelt(base_sim_id),
             load_industry_yelt=lambda: sim_store.get_yelt(ind_sim_id),
             plan_loader=_plan_loader,
+            load_yelt_by_sim_id=_yelts_for,
         )
 
     def _optimizer_universe(
@@ -628,6 +641,7 @@ def create_extended_router(
             load_yelt=lambda: sim_store.get_yelt(base_sim_id),
             load_industry_yelt=lambda: sim_store.get_yelt(ind_sim_id),
             plan_loader=_plan_loader,
+            load_yelt_by_sim_id=_yelts_for,
         )
 
     def _load_optimizer_unl_deals() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
@@ -703,6 +717,15 @@ def create_extended_router(
             deals, lookup, _ = _optimizer_universe(req.mode, req.included_statuses, with_ilw_hedges=True)
             eff_req = req
         try:
+            universe = list(deals)
+            if lookup:
+                universe.extend(lookup.values())
+            try:
+                snap_deals, snap_linked = _load_optimizer_unl_deals()
+                universe.extend(snap_deals)
+                universe.extend(snap_linked.values())
+            except Exception:
+                pass
             return dispatch_optimizer_run(
                 operation=operation,
                 req=eff_req,
@@ -714,6 +737,7 @@ def create_extended_router(
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
                 unl_snapshot_loader=_load_optimizer_unl_deals,
                 num_points=num_points,
+                yelt_by_sim_id=_yelts_for(universe),
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -884,13 +908,15 @@ def create_extended_router(
     @router.post("/api/allocation/gross-net", response_model=RetroAllocationResponse)
     def run_gross_net_allocation(req: RetroAllocationRequest) -> RetroAllocationResponse:
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
+        bound = _bound_deals()
         return dispatch_gross_net_allocation(
             req=req,
-            programmes=_bound_deals(),
+            programmes=bound,
             yelt=sim_store.get_yelt(base_sim_id),
             ind_yelt=sim_store.get_yelt(ind_sim_id),
             lineage=lineage,
             all_programmes=all_deals,
+            yelt_by_sim_id=_yelts_for([*bound, *all_deals.values()]),
         )
 
     # ── Phase 3b: Portfolio Branching, All-Direction Backtest Matrix & Scenario Forge ──
