@@ -66,6 +66,7 @@ from app.exposure.wind_field_map import (
 from app.exposure.wind_diff import (
     DIFF_KINDS,
     WindDiffCell,
+    choose_ec_gfs_step,
     diff_step_deg,
     ecmwf_minus_gfs,
     obs_minus_model,
@@ -654,10 +655,14 @@ def create_live_weather_router(
             cells = obs_minus_model(obs_cells, ecmwf) if ecmwf is not None else []
             model_step = ecmwf.step_deg if ecmwf is not None else None
         else:
-            cells = ecmwf_minus_gfs(ecmwf, gfs) if ecmwf is not None and gfs is not None else []
-            model_step = (ecmwf.step_deg if ecmwf is not None else None) or (
-                gfs.step_deg if gfs is not None else None
+            cells = (
+                ecmwf_minus_gfs(
+                    ecmwf, gfs, west=west, south=south, east=east, north=north,
+                )
+                if ecmwf is not None and gfs is not None
+                else []
             )
+            model_step = choose_ec_gfs_step(west, south, east, north)
 
         rate_limited = bool(
             (gfs is not None and gfs.rate_limited) or (ecmwf is not None and ecmwf.rate_limited)

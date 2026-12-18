@@ -107,25 +107,53 @@ export function obsMinusModelAt(
   return out;
 }
 
+export function chooseEcGfsStep(west: number, south: number, east: number, north: number): number {
+  const spanLat = Math.max(north - south, 0.25);
+  const spanLon = Math.max(east - west, 0.25);
+  let step = 0.25;
+  while (step < 2) {
+    const nlat = Math.floor(spanLat / step) + 1;
+    const nlon = Math.floor(spanLon / step) + 1;
+    if (nlat * nlon <= 3000) return Math.round(step * 100) / 100;
+    step = Math.round((step + 0.25) * 100) / 100;
+  }
+  return 2;
+}
+
 export function ecmwfMinusGfs(
   ecmwf: WindModelGrid,
   gfs: WindModelGrid,
+  bbox?: [number, number, number, number],
+  stepDeg?: number,
 ): { lat: number; lon: number; windKt: number }[] {
   const eLookup = modelWindLookup(ecmwf);
   const gLookup = modelWindLookup(gfs);
   if (eLookup.size === 0 || gLookup.size === 0) return [];
-  const points = new Map<string, { lat: number; lon: number }>();
-  for (const cell of ecmwf.cells) points.set(coordKey(cell.lat, cell.lon), cell);
-  for (const cell of gfs.cells) {
-    const key = coordKey(cell.lat, cell.lon);
-    if (!points.has(key)) points.set(key, cell);
+
+  let west: number;
+  let south: number;
+  let east: number;
+  let north: number;
+  if (bbox) {
+    [west, south, east, north] = bbox;
+  } else {
+    const coords = [...ecmwf.cells, ...gfs.cells];
+    west = Math.min(...coords.map((c) => c.lon));
+    east = Math.max(...coords.map((c) => c.lon));
+    south = Math.min(...coords.map((c) => c.lat));
+    north = Math.max(...coords.map((c) => c.lat));
   }
+  const step = stepDeg && stepDeg > 0 ? stepDeg : chooseEcGfsStep(west, south, east, north);
   const out: { lat: number; lon: number; windKt: number }[] = [];
-  for (const cell of points.values()) {
-    const eKt = sampleModelWind(ecmwf, cell.lat, cell.lon, eLookup);
-    const gKt = sampleModelWind(gfs, cell.lat, cell.lon, gLookup);
-    if (eKt == null || gKt == null) continue;
-    out.push({ lat: cell.lat, lon: cell.lon, windKt: Math.round((eKt - gKt) * 10) / 10 });
+  for (let lat = south; lat <= north + 1e-9; lat += step) {
+    for (let lon = west; lon <= east + 1e-9; lon += step) {
+      const plat = Math.round(lat * 1000) / 1000;
+      const plon = Math.round(lon * 1000) / 1000;
+      const eKt = sampleModelWind(ecmwf, plat, plon, eLookup);
+      const gKt = sampleModelWind(gfs, plat, plon, gLookup);
+      if (eKt == null || gKt == null) continue;
+      out.push({ lat: plat, lon: plon, windKt: Math.round((eKt - gKt) * 10) / 10 });
+    }
   }
   return out;
 }

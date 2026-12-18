@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from app.exposure.wind_field_map import WindGridCell
+from app.exposure.wind_field_map import WindGridCell, _choose_idw_step
 from app.exposure.wind_forecast import ModelWindGrid
 
 DIFF_KINDS = ("obs-gfs", "obs-ecmwf", "ec-gfs")
@@ -165,32 +165,66 @@ def obs_minus_model(
     return out
 
 
+def choose_ec_gfs_step(west: float, south: float, east: float, north: float) -> float:
+    """Output lattice for EC−GFS. Matches the Obs IDW step so map squares stay aligned."""
+    return _choose_idw_step(west, south, east, north)
+
+
+def _fine_lattice(
+    west: float, south: float, east: float, north: float, step: float,
+) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    lat = south
+    while lat <= north + 1e-9:
+        lon = west
+        while lon <= east + 1e-9:
+            points.append((round(lat, 3), round(lon, 3)))
+            lon += step
+        lat += step
+    return points
+
+
 def ecmwf_minus_gfs(
     ecmwf: ModelWindGrid,
     gfs: ModelWindGrid,
+    *,
+    west: float | None = None,
+    south: float | None = None,
+    east: float | None = None,
+    north: float | None = None,
+    step_deg: float | None = None,
 ) -> list[WindDiffCell]:
-    """ECMWF minus GFS on the union of both model domains."""
+    """ECMWF minus GFS, bilinearly resampled onto a fine output lattice.
+
+    Native GFS/ECMWF fetches stay coarse because of the Open-Meteo location
+    budget. The map overlay uses the finer Obs IDW step so EC−GFS squares
+    match Obs−GFS / Obs−EC.
+    """
     ecmwf_lookup = model_wind_lookup(ecmwf)
     gfs_lookup = model_wind_lookup(gfs)
     if not ecmwf_lookup or not gfs_lookup:
         return []
 
-    points: dict[tuple[float, float], tuple[float, float]] = {}
-    for cell in ecmwf.cells:
-        points[_coord_key(cell.lat, cell.lon)] = (cell.lat, cell.lon)
-    for cell in gfs.cells:
-        points.setdefault(_coord_key(cell.lat, cell.lon), (cell.lat, cell.lon))
+    if None not in (west, south, east, north):
+        out_west, out_south, out_east, out_north = float(west), float(south), float(east), float(north)
+    else:
+        lats = [lat for lat, _lon in ecmwf_lookup] + [lat for lat, _lon in gfs_lookup]
+        lons = [lon for _lat, lon in ecmwf_lookup] + [lon for _lat, lon in gfs_lookup]
+        out_west, out_south, out_east, out_north = min(lons), min(lats), max(lons), max(lats)
 
+    step = float(step_deg) if step_deg and step_deg > 0 else choose_ec_gfs_step(
+        out_west, out_south, out_east, out_north,
+    )
     out: list[WindDiffCell] = []
-    for lat, lon in points.values():
+    for lat, lon in _fine_lattice(out_west, out_south, out_east, out_north, step):
         e_kt = sample_model_wind(ecmwf, lat, lon, ecmwf_lookup)
         g_kt = sample_model_wind(gfs, lat, lon, gfs_lookup)
         if e_kt is None or g_kt is None:
             continue
         out.append(
             WindDiffCell(
-                lat=round(lat, 3),
-                lon=round(lon, 3),
+                lat=lat,
+                lon=lon,
                 wind_kt=round(e_kt - g_kt, 1),
                 wind_dir_deg=None,
                 ecmwf_kt=round(e_kt, 1),
@@ -198,19 +232,19 @@ def ecmwf_minus_gfs(
                 model_kt=round(g_kt, 1),
             )
         )
-    out.sort(key=lambda c: (c.lat, c.lon))
     return out
 
 
 def diff_step_deg(kind: str, obs_step: float | None, model_step: float | None) -> float:
     if kind == "ec-gfs":
-        return float(model_step or 0.25)
+        return float(obs_step or model_step or 0.25)
     return float(obs_step or 0.25)
 
 
 __all__ = [
     "DIFF_KINDS",
     "WindDiffCell",
+    "choose_ec_gfs_step",
     "diff_step_deg",
     "ecmwf_minus_gfs",
     "model_wind_lookup",

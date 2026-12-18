@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app.exposure.wind_diff import ecmwf_minus_gfs, obs_minus_model, sample_model_wind
+from app.exposure.wind_diff import choose_ec_gfs_step, ecmwf_minus_gfs, obs_minus_model, sample_model_wind
 from app.exposure.wind_field_map import WindGridCell, _choose_idw_step
 from app.exposure.wind_forecast import ModelWindFrame, ModelWindGrid, WindCoord, choose_model_step
 from app.main import app
@@ -114,11 +114,29 @@ def test_obs_minus_ecmwf_covers_observation_cells_between_model_nodes():
 def test_ecmwf_minus_gfs_is_full_domain_and_signed():
     gfs = _model_grid("gfs", -90.0, 24.0, -86.5, 27.5, 1.75, lambda _la, _lo: 14.0)
     ecmwf = _model_grid("ecmwf", -90.0, 24.0, -86.5, 27.5, 1.75, lambda la, _lo: 20.0 if la >= 25.75 else 11.0)
-    diffs = ecmwf_minus_gfs(ecmwf, gfs)
-    assert len(diffs) == len(ecmwf.cells)
-    by_lat = {c.lat: c.wind_kt for c in diffs}
-    assert by_lat[24.0] == -3.0
-    assert by_lat[25.75] == 6.0
+    diffs = ecmwf_minus_gfs(ecmwf, gfs, west=-90.0, south=24.0, east=-86.5, north=27.5)
+    assert len(diffs) > len(ecmwf.cells)
+    by_key = {(c.lat, c.lon): c.wind_kt for c in diffs}
+    # Interior points sit inside a complete bilinear stencil. The east/north
+    # rim can fall back to IDW when the coarse model lattice is incomplete.
+    assert by_key[(24.0, -88.25)] == -3.0
+    assert by_key[(26.0, -88.25)] == 6.0
+    steps = sorted({round(diffs[i + 1].lon - diffs[i].lon, 3) for i in range(len(diffs) - 1) if diffs[i].lat == diffs[i + 1].lat})
+    assert steps == [0.25]
+
+
+def test_live_bbox_ec_gfs_matches_obs_idw_step():
+    west, south, east, north = LIVE_BBOX
+    assert choose_ec_gfs_step(west, south, east, north) == 0.5
+    assert _choose_idw_step(west, south, east, north) == 0.5
+    gfs = _model_grid("gfs", west, south, east, north, 1.75, lambda _la, _lo: 14.0)
+    ecmwf = _model_grid("ecmwf", west, south, east, north, 1.75, lambda _la, _lo: 18.0)
+    diffs = ecmwf_minus_gfs(ecmwf, gfs, west=west, south=south, east=east, north=north)
+    assert len(gfs.cells) == 165
+    assert len(diffs) == 37 * 53
+    assert all(abs(c.wind_kt - 4.0) < 1e-6 for c in diffs)
+    lons = sorted({c.lon for c in diffs if c.lat == 18.0})
+    assert round(lons[1] - lons[0], 3) == 0.5
 
 
 def test_diff_helpers_return_empty_when_a_source_is_missing():
@@ -165,7 +183,8 @@ def test_wind_diff_grid_api_obs_gfs_obs_ecmwf_and_ec_gfs():
     assert model_diff.status_code == 200
     model_body = model_diff.json()
     assert model_body["kind"] == "ec-gfs"
-    assert model_body["counts"]["cells"] == len(ecmwf.cells)
+    assert model_body["stepDeg"] == 0.25
+    assert model_body["counts"]["cells"] > len(ecmwf.cells)
     assert all(abs(c["windKt"] - 3.0) < 1e-6 for c in model_body["cells"])
 
     assert bad.status_code == 422

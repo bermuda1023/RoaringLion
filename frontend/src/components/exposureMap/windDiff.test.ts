@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { renderWindPopupHtml, type InspectCell } from './eclipseWindInspect';
 import type { WindModelGrid } from './weatherTypes';
 import {
+  chooseEcGfsStep,
   ecmwfMinusGfs,
   legacyQuarterDegreeMatchCount,
   obsMinusModelAt,
@@ -69,9 +70,20 @@ describe('wind difference overlays', () => {
     const gfs = modelGrid('gfs', -90, 24, -86.5, 27.5, 1.75, 14);
     const ecmwf = modelGrid('ecmwf', -90, 24, -86.5, 27.5, 1.75, 18);
     expect(sampleModelWind(gfs, 24.8, -89.2)).toBeCloseTo(14, 5);
-    const diffs = ecmwfMinusGfs(ecmwf, gfs);
-    expect(diffs).toHaveLength(ecmwf.cells.length);
+    const diffs = ecmwfMinusGfs(ecmwf, gfs, [-90, 24, -86.5, 27.5]);
+    expect(diffs.length).toBeGreaterThan(ecmwf.cells.length);
     expect(diffs.every((c) => c.windKt === 4)).toBe(true);
+  });
+
+  it('resamples live-bbox EC−GFS onto the same 0.5° step as Obs IDW', () => {
+    expect(chooseEcGfsStep(-98, 18, -72, 36)).toBe(0.5);
+    const gfs = modelGrid('gfs', -98, 18, -72, 36, 1.75, 14);
+    const ecmwf = modelGrid('ecmwf', -98, 18, -72, 36, 1.75, 18);
+    const diffs = ecmwfMinusGfs(ecmwf, gfs, [-98, 18, -72, 36]);
+    expect(gfs.cells).toHaveLength(165);
+    expect(diffs.length).toBeGreaterThan(1400);
+    const row = diffs.filter((c) => c.lat === 18).map((c) => c.lon).sort((a, b) => a - b);
+    expect(row[1] - row[0]).toBeCloseTo(0.5, 5);
   });
 
   it('returns no cells when a source grid is empty', () => {
