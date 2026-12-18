@@ -103,21 +103,63 @@ def _opt_float(raw: Any) -> float | None:
     return float(raw)
 
 
+_SHARE_EPS = 1e-12
+
+
+def _blank_share(raw: Any) -> bool:
+    return raw is None or (isinstance(raw, str) and raw.strip() == "")
+
+
+def cascade_participation(node: Any, default_share: float) -> tuple[float, float, float, float, float]:
+    """Per-tranche placed share of a cascading tower.
+
+    Returns `(share, premium_100, premium_placed, limit_100, limit_placed)`.
+
+    Each tranche uses its own `placedShare`. A blank tranche uses `default_share`
+    (1.0 where the kernel does, the programme line where the book does). When every
+    tranche resolves to the same share, that share is returned. When they differ,
+    `share` is the limit-weighted average, and the placed premium and limit keep
+    each tranche's own share.
+    """
+    subs = node.params.get("layers") or []
+    layers = [layer for layer in subs if isinstance(layer, dict)] if isinstance(subs, list) else []
+    if not layers:
+        return default_share, 0.0, 0.0, 0.0, 0.0
+    shares: list[float] = []
+    prem_100 = prem_placed = lim_100 = lim_placed = 0.0
+    for layer in layers:
+        raw = layer.get("placedShare")
+        share = default_share if _blank_share(raw) else float(raw)
+        dep = _safe_float(layer.get("depositPremium"), 0.0)
+        lim = _safe_float(layer.get("occLimit"), 0.0)
+        shares.append(share)
+        prem_100 += dep
+        prem_placed += dep * share
+        lim_100 += lim
+        lim_placed += lim * share
+    if all(abs(share - shares[0]) <= _SHARE_EPS for share in shares):
+        share = shares[0]
+    elif lim_100 > _SHARE_EPS:
+        share = lim_placed / lim_100
+    elif prem_100 > _SHARE_EPS:
+        share = prem_placed / prem_100
+    else:
+        share = sum(shares) / len(shares)
+    return share, prem_100, prem_placed, lim_100, lim_placed
+
+
 def _layer_share_and_premium(node: Any, default_signed: float = 1.0) -> tuple[float, float]:
     """Share the kernel applied, and deposit at 100% of limit.
 
     A missing placed share is the kernel default of 1.0 unless the caller passes the
-    programme signed line as the booked share. A cascading tower is one layer at the
-    first tranche's share, or at that default when the first tranche names no share.
+    programme signed line as the booked share. A cascading tower uses each tranche's
+    own placed share. When those shares agree, that share is returned. When they
+    differ, the share is the limit-weighted average of the tranches.
     """
     p = node.params
     if node.node_type == NodeType.CASCADING_TOWER:
-        subs = p.get("layers", []) or []
-        if not subs:
-            return default_signed, 0.0
-        prem_100 = sum(_safe_float(layer.get("depositPremium"), 0.0) for layer in subs)
-        first = _opt_float(subs[0].get("placedShare"))
-        return (default_signed if first is None else first), prem_100
+        share, prem_100, _, _, _ = cascade_participation(node, default_signed)
+        return share, prem_100
     explicit = _opt_float(p.get("placedShare"))
     share = default_signed if explicit is None else explicit
     return share, _safe_float(p.get("depositPremium"), 0.0)
@@ -414,8 +456,15 @@ def extract_rollup_layers(
                 continue
             claimed_targets.add(target_key)
 
-            target_signed, target_prem_1x = _layer_share_and_premium(target_layer, target_prog.signed_line)
-            target_limit_1x = _layer_limit_1x(target_layer, target_prog.limit)
+            if target_layer.node_type == NodeType.CASCADING_TOWER:
+                target_signed, target_prem_1x, target_prem_placed, target_limit_1x, target_lim_placed = cascade_participation(
+                    target_layer, target_prog.signed_line
+                )
+            else:
+                target_signed, target_prem_1x = _layer_share_and_premium(target_layer, target_prog.signed_line)
+                target_limit_1x = _layer_limit_1x(target_layer, target_prog.limit)
+                target_prem_placed = target_prem_1x * target_signed
+                target_lim_placed = target_limit_1x * target_signed
             _, target_att_1x = _layer_limit_attachment(target_layer)
             target_struct = _layer_structure_type(target_layer)
 
@@ -506,8 +555,8 @@ def extract_rollup_layers(
                     signed_line=target_signed,
                     limit_1x=target_limit_1x,
                     prem_1x=target_prem_1x,
-                    limit=target_limit_1x * target_signed,
-                    premium=target_prem_1x * target_signed,
+                    limit=target_lim_placed,
+                    premium=target_prem_placed,
                     loss_vec=loss_placed,
                     rip_vec=rip_placed,
                     loss_vec_1x=loss_1x,
@@ -539,10 +588,16 @@ def extract_rollup_layers(
                 continue
             if (prog.programme_id, node.node_id) in claimed_targets:
                 continue
-            kernel_share, prem_1x = _layer_share_and_premium(node)
-            book_share, _ = _layer_share_and_premium(node, prog.signed_line)
+            if node.node_type == NodeType.CASCADING_TOWER:
+                kernel_share, prem_1x, _, _, _ = cascade_participation(node, 1.0)
+                book_share, _, prem_placed, lim_1x, lim_placed = cascade_participation(node, prog.signed_line)
+            else:
+                kernel_share, prem_1x = _layer_share_and_premium(node)
+                book_share, _ = _layer_share_and_premium(node, prog.signed_line)
+                lim_1x = _layer_limit_1x(node, prog.limit)
+                prem_placed = prem_1x * book_share
+                lim_placed = lim_1x * book_share
             placed = book_share
-            lim_1x = _layer_limit_1x(node, prog.limit)
             _, att_1x = _layer_limit_attachment(node)
             node_struct = _layer_structure_type(node)
             inv_placed = 1.0 / max(kernel_share, 1e-6)
@@ -594,8 +649,8 @@ def extract_rollup_layers(
                     signed_line=placed,
                     limit_1x=lim_1x,
                     prem_1x=prem_1x,
-                    limit=lim_1x * placed,
-                    premium=prem_1x * placed,
+                    limit=lim_placed,
+                    premium=prem_placed,
                     loss_vec=loss_placed,
                     rip_vec=rip_placed,
                     loss_vec_1x=loss_1x,

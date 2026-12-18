@@ -121,6 +121,7 @@ mod py_bindings {
         py: Python<'py>,
         events: PyReadonlyArray1<'py, f64>,
         trial_ids: PyReadonlyArray1<'py, u32>,
+        event_ids: PyReadonlyArray1<'py, u64>,
         rp_ids: PyReadonlyArray1<'py, i32>,
         num_trials: usize,
         return_periods: Vec<f64>,
@@ -128,12 +129,14 @@ mod py_bindings {
     ) -> PyResult<String> {
         let events_slice = events.as_slice()?;
         let trial_slice = trial_ids.as_slice()?;
+        let event_slice = event_ids.as_slice()?;
         let rp_slice = rp_ids.as_slice()?;
         let splits = py
             .allow_threads(|| {
                 compute_portfolio_ep_splits(
                     events_slice,
                     trial_slice,
+                    event_slice,
                     rp_slice,
                     num_trials,
                     &return_periods,

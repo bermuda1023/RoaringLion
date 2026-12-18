@@ -154,19 +154,54 @@ fn zero_curve(return_periods: &[f64]) -> Vec<EpPairPoint> {
         .collect()
 }
 
-/// Occurrence is the largest event in each trial. Aggregate is the full-year sum.
-/// Region and peril splits use the same two reductions on the events in that group.
+fn region_of(key: &str) -> &str {
+    key.split_once('-').map(|(head, _)| head).unwrap_or(key)
+}
+
+fn peril_of(key: &str) -> &str {
+    key.rsplit_once('-').map(|(_, tail)| tail).unwrap_or(key)
+}
+
+fn fold_event_nets(
+    nets: &std::collections::HashMap<(u32, u64), f64>,
+    num_trials: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut aep = vec![0.0_f64; num_trials];
+    let mut oep = vec![0.0_f64; num_trials];
+    for (&(trial_id, _), &net) in nets {
+        if trial_id == 0 {
+            continue;
+        }
+        let trial = (trial_id as usize) - 1;
+        if trial >= num_trials {
+            continue;
+        }
+        aep[trial] += net;
+        if net > oep[trial] {
+            oep[trial] = net;
+        }
+    }
+    (aep, oep)
+}
+
+/// Occurrence is the largest event in each trial, after rows that share
+/// `(trial_id, event_id)` have been summed. Aggregate is the full-year sum.
+/// Region and peril occurrence use the same rule on `(trial_id, event_id, region)`
+/// and `(trial_id, event_id, peril)`, so one event that touches several perils is
+/// one occurrence, and a negative retro hedge nets against the assumed loss on
+/// that same event before the maximum is taken.
 /// `region_peril_keys[rp_id]` is the key, split on the first `-` for region and the last `-` for peril.
 pub fn compute_portfolio_ep_splits(
     events: &[f64],
     trial_ids: &[u32],
+    event_ids: &[u64],
     rp_ids: &[i32],
     num_trials: usize,
     return_periods: &[f64],
     region_peril_keys: &[String],
 ) -> Result<PortfolioEpSplits, String> {
-    if events.len() != trial_ids.len() || events.len() != rp_ids.len() {
-        return Err("event, trial, and region-peril arrays must be the same length".to_string());
+    if events.len() != trial_ids.len() || events.len() != event_ids.len() || events.len() != rp_ids.len() {
+        return Err("event, trial, event-id, and region-peril arrays must be the same length".to_string());
     }
     if num_trials == 0 || return_periods.is_empty() {
         return Ok(PortfolioEpSplits {
@@ -177,10 +212,10 @@ pub fn compute_portfolio_ep_splits(
         });
     }
 
-    let mut total_aep = vec![0.0_f64; num_trials];
-    let mut total_oep = vec![0.0_f64; num_trials];
-    let mut by_rp: Vec<Option<(Vec<f64>, Vec<f64>)>> = vec![None; region_peril_keys.len()];
     let mut any = false;
+    let mut by_event: std::collections::HashMap<(u32, u64), f64> = std::collections::HashMap::new();
+    let mut by_event_rp: std::collections::HashMap<(u32, u64, usize), f64> = std::collections::HashMap::new();
+    let mut rp_seen = vec![false; region_peril_keys.len()];
 
     for i in 0..events.len() {
         let loss = events[i];
@@ -196,10 +231,8 @@ pub fn compute_portfolio_ep_splits(
             continue;
         }
         any = true;
-        total_aep[trial] += loss;
-        if loss > total_oep[trial] {
-            total_oep[trial] = loss;
-        }
+        let event_id = event_ids[i];
+        *by_event.entry((trial_id, event_id)).or_insert(0.0) += loss;
         let rp = rp_ids[i];
         if rp < 0 {
             continue;
@@ -208,11 +241,8 @@ pub fn compute_portfolio_ep_splits(
         if rp_u >= region_peril_keys.len() {
             continue;
         }
-        let slot = by_rp[rp_u].get_or_insert_with(|| (vec![0.0; num_trials], vec![0.0; num_trials]));
-        slot.0[trial] += loss;
-        if loss > slot.1[trial] {
-            slot.1[trial] = loss;
-        }
+        rp_seen[rp_u] = true;
+        *by_event_rp.entry((trial_id, event_id, rp_u)).or_insert(0.0) += loss;
     }
 
     if !any {
@@ -224,85 +254,99 @@ pub fn compute_portfolio_ep_splits(
         });
     }
 
-    let mut present: Vec<usize> = by_rp
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, slot)| slot.as_ref().map(|_| idx))
-        .collect();
-    present.sort_unstable();
-
+    let (total_aep, total_oep) = fold_event_nets(&by_event, num_trials);
     let curve = {
         let aep_stats = compute_ep_stats(&total_aep, return_periods);
         let oep_stats = compute_ep_stats(&total_oep, return_periods);
         pair_points(&oep_stats, &aep_stats, return_periods)
     };
 
-    fn region_of(key: &str) -> &str {
-        key.split_once('-').map(|(head, _)| head).unwrap_or(key)
-    }
-    fn peril_of(key: &str) -> &str {
-        key.rsplit_once('-').map(|(_, tail)| tail).unwrap_or(key)
-    }
+    let mut present: Vec<usize> = rp_seen
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, seen)| if *seen { Some(idx) } else { None })
+        .collect();
+    present.sort_unstable();
 
     let mut region_order: Vec<String> = Vec::new();
-    let mut region_ids: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut region_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut peril_order: Vec<String> = Vec::new();
-    let mut peril_ids: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut peril_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut rp_region = vec![0usize; region_peril_keys.len()];
+    let mut rp_peril = vec![0usize; region_peril_keys.len()];
     for &rp in &present {
         let key = &region_peril_keys[rp];
         let region = region_of(key).to_string();
-        if !region_ids.contains_key(&region) {
-            region_order.push(region.clone());
-        }
-        region_ids.entry(region).or_default().push(rp);
+        let ridx = if let Some(&idx) = region_index.get(&region) {
+            idx
+        } else {
+            let idx = region_order.len();
+            region_index.insert(region.clone(), idx);
+            region_order.push(region);
+            idx
+        };
+        rp_region[rp] = ridx;
         let peril = peril_of(key).to_string();
-        if !peril_ids.contains_key(&peril) {
-            peril_order.push(peril.clone());
-        }
-        peril_ids.entry(peril).or_default().push(rp);
+        let pidx = if let Some(&idx) = peril_index.get(&peril) {
+            idx
+        } else {
+            let idx = peril_order.len();
+            peril_index.insert(peril.clone(), idx);
+            peril_order.push(peril);
+            idx
+        };
+        rp_peril[rp] = pidx;
     }
 
-    fn combine(by_rp: &[Option<(Vec<f64>, Vec<f64>)>], ids: &[usize], num_trials: usize) -> (Vec<f64>, Vec<f64>) {
-        let mut aep = vec![0.0_f64; num_trials];
-        let mut oep = vec![0.0_f64; num_trials];
-        for &id in ids {
-            if let Some((ra, ro)) = &by_rp[id] {
-                for t in 0..num_trials {
-                    aep[t] += ra[t];
-                    if ro[t] > oep[t] {
-                        oep[t] = ro[t];
-                    }
-                }
+    let mut by_event_region: std::collections::HashMap<(u32, u64, usize), f64> = std::collections::HashMap::new();
+    let mut by_event_peril: std::collections::HashMap<(u32, u64, usize), f64> = std::collections::HashMap::new();
+    let mut by_rp_event: Vec<std::collections::HashMap<(u32, u64), f64>> =
+        (0..region_peril_keys.len()).map(|_| std::collections::HashMap::new()).collect();
+    for (&(trial_id, event_id, rp), &net) in &by_event_rp {
+        *by_rp_event[rp].entry((trial_id, event_id)).or_insert(0.0) += net;
+        *by_event_region
+            .entry((trial_id, event_id, rp_region[rp]))
+            .or_insert(0.0) += net;
+        *by_event_peril
+            .entry((trial_id, event_id, rp_peril[rp]))
+            .or_insert(0.0) += net;
+    }
+
+    fn group_dim(
+        grouped: &std::collections::HashMap<(u32, u64, usize), f64>,
+        dim: usize,
+        num_trials: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let mut nets: std::collections::HashMap<(u32, u64), f64> = std::collections::HashMap::new();
+        for (&(trial_id, event_id, which), &net) in grouped {
+            if which == dim {
+                *nets.entry((trial_id, event_id)).or_insert(0.0) += net;
             }
         }
-        (aep, oep)
+        fold_event_nets(&nets, num_trials)
     }
 
     let by_region = region_order
         .into_iter()
-        .map(|key| {
-            let (aep, oep) = combine(&by_rp, &region_ids[&key], num_trials);
+        .enumerate()
+        .map(|(idx, key)| {
+            let (aep, oep) = group_dim(&by_event_region, idx, num_trials);
             slice_from_vectors(key, "REGION", &aep, &oep, return_periods)
         })
         .collect();
     let by_peril = peril_order
         .into_iter()
-        .map(|key| {
-            let (aep, oep) = combine(&by_rp, &peril_ids[&key], num_trials);
+        .enumerate()
+        .map(|(idx, key)| {
+            let (aep, oep) = group_dim(&by_event_peril, idx, num_trials);
             slice_from_vectors(key, "PERIL", &aep, &oep, return_periods)
         })
         .collect();
     let by_region_peril = present
         .into_iter()
-        .filter_map(|rp| {
-            let slot = by_rp[rp].as_ref()?;
-            Some(slice_from_vectors(
-                region_peril_keys[rp].clone(),
-                "REGION_PERIL",
-                &slot.0,
-                &slot.1,
-                return_periods,
-            ))
+        .map(|rp| {
+            let (aep, oep) = fold_event_nets(&by_rp_event[rp], num_trials);
+            slice_from_vectors(region_peril_keys[rp].clone(), "REGION_PERIL", &aep, &oep, return_periods)
         })
         .collect();
 
@@ -314,9 +358,83 @@ pub fn compute_portfolio_ep_splits(
     })
 }
 
+/// Acerbi–Tasche conditional expectation on the tied quantile.
+///
+/// `idx` is trials sorted by portfolio loss, worst first. `q` is the loss at
+/// rank `k`. Trials strictly above `q` are taken in full. The remaining tail
+/// count is spread evenly across every trial tied at `q`, so the allocation
+/// does not depend on which tied trials an unstable sort happened to keep.
+fn euler_tail_allocation(
+    layer_matrix: &[f64],
+    port: &[f64],
+    idx: &[usize],
+    num_layers: usize,
+    num_trials: usize,
+    k: usize,
+) -> (f64, f64, Vec<f64>) {
+    let q = port[idx[k - 1]];
+    let mut n_gt = 0usize;
+    while n_gt < num_trials && port[idx[n_gt]] > q {
+        n_gt += 1;
+    }
+    let mut eq_end = n_gt;
+    while eq_end < num_trials && port[idx[eq_end]] == q {
+        eq_end += 1;
+    }
+    let n_eq = eq_end - n_gt;
+    let k_rem = k.saturating_sub(n_gt);
+    let port_tvar = if n_eq == 0 {
+        idx[..k].iter().map(|&t| port[t]).sum::<f64>() / (k as f64)
+    } else {
+        let mut sum_gt = 0.0_f64;
+        for i in 0..n_gt {
+            sum_gt += port[idx[i]];
+        }
+        (sum_gt + (k_rem as f64) * q) / (k as f64)
+    };
+    let frac = if n_eq == 0 {
+        0.0
+    } else {
+        (k_rem as f64) / (n_eq as f64)
+    };
+    let co_tvars: Vec<f64> = (0..num_layers)
+        .into_par_iter()
+        .map(|l| {
+            let row = &layer_matrix[l * num_trials..(l + 1) * num_trials];
+            if n_eq == 0 {
+                return idx[..k].iter().map(|&t| row[t]).sum::<f64>() / (k as f64);
+            }
+            let mut sum_gt = 0.0_f64;
+            for i in 0..n_gt {
+                sum_gt += row[idx[i]];
+            }
+            let mut sum_eq = 0.0_f64;
+            for i in n_gt..eq_end {
+                sum_eq += row[idx[i]];
+            }
+            (sum_gt + frac * sum_eq) / (k as f64)
+        })
+        .collect();
+    (q, port_tvar, co_tvars)
+}
+
+fn portfolio_and_order(layer_matrix: &[f64], num_layers: usize, num_trials: usize) -> (Vec<f64>, Vec<usize>) {
+    let mut port = vec![0.0_f64; num_trials];
+    for l in 0..num_layers {
+        let row = &layer_matrix[l * num_trials..(l + 1) * num_trials];
+        for t in 0..num_trials {
+            port[t] += row[t];
+        }
+    }
+    let mut idx: Vec<usize> = (0..num_trials).collect();
+    idx.par_sort_unstable_by(|&a, &b| port[b].total_cmp(&port[a]));
+    (port, idx)
+}
+
 /// Exact Euler / Co-TVaR allocation across `num_layers` layers for `num_trials` trials.
 /// `layer_matrix` is row-major `[num_layers][num_trials]`.
-/// Guaranteed: sum(co_tvar[i]) == portfolio_tvar to floating-point precision.
+/// Guaranteed: sum(co_tvar[i]) == portfolio_tvar to floating-point precision,
+/// including when the quantile is tied.
 pub fn compute_euler_cotvar(
     layer_matrix: &[f64],
     num_layers: usize,
@@ -326,35 +444,10 @@ pub fn compute_euler_cotvar(
     if num_layers == 0 || num_trials == 0 {
         return (0.0, 0.0, vec![]);
     }
-    // Portfolio total per trial
-    let mut port = vec![0.0_f64; num_trials];
-    for l in 0..num_layers {
-        let row = &layer_matrix[l * num_trials..(l + 1) * num_trials];
-        for t in 0..num_trials {
-            port[t] += row[t];
-        }
-    }
-
-    let mut idx: Vec<usize> = (0..num_trials).collect();
-    idx.par_sort_unstable_by(|&a, &b| port[b].total_cmp(&port[a]));
-
+    let (port, idx) = portfolio_and_order(layer_matrix, num_layers, num_trials);
     let p = 1.0 / return_period;
     let k = ((p * (num_trials as f64)).round() as usize).clamp(1, num_trials);
-    let tail_indices = &idx[..k];
-
-    let port_var = port[idx[k - 1]];
-    let port_tvar = tail_indices.iter().map(|&t| port[t]).sum::<f64>() / (k as f64);
-
-    let co_tvars: Vec<f64> = (0..num_layers)
-        .into_par_iter()
-        .map(|l| {
-            let row = &layer_matrix[l * num_trials..(l + 1) * num_trials];
-            let s: f64 = tail_indices.iter().map(|&t| row[t]).sum();
-            s / (k as f64)
-        })
-        .collect();
-
-    (port_var, port_tvar, co_tvars)
+    euler_tail_allocation(layer_matrix, &port, &idx, num_layers, num_trials, k)
 }
 
 /// Compute exact Euler Co-TVaR across multiple return periods with a single parallel sort.
@@ -367,34 +460,14 @@ pub fn compute_euler_cotvar_multi(
     if num_layers == 0 || num_trials == 0 {
         return return_periods.iter().map(|_| (0.0, 0.0, vec![])).collect();
     }
-    let mut port = vec![0.0_f64; num_trials];
-    for l in 0..num_layers {
-        let row = &layer_matrix[l * num_trials..(l + 1) * num_trials];
-        for t in 0..num_trials {
-            port[t] += row[t];
-        }
-    }
-
-    let mut idx: Vec<usize> = (0..num_trials).collect();
-    idx.par_sort_unstable_by(|&a, &b| port[b].total_cmp(&port[a]));
+    let (port, idx) = portfolio_and_order(layer_matrix, num_layers, num_trials);
 
     return_periods
         .iter()
         .map(|&rp| {
             let p = 1.0 / rp;
             let k = ((p * (num_trials as f64)).round() as usize).clamp(1, num_trials);
-            let tail_indices = &idx[..k];
-            let port_var = port[idx[k - 1]];
-            let port_tvar = tail_indices.iter().map(|&t| port[t]).sum::<f64>() / (k as f64);
-            let co_tvars: Vec<f64> = (0..num_layers)
-                .into_par_iter()
-                .map(|l| {
-                    let row = &layer_matrix[l * num_trials..(l + 1) * num_trials];
-                    let s: f64 = tail_indices.iter().map(|&t| row[t]).sum();
-                    s / (k as f64)
-                })
-                .collect();
-            (port_var, port_tvar, co_tvars)
+            euler_tail_allocation(layer_matrix, &port, &idx, num_layers, num_trials, k)
         })
         .collect()
 }
@@ -579,7 +652,8 @@ mod tests {
         let trials = [1_u32, 1, 2];
         let rps = [0_i32, 0, 1];
         let keys = vec!["US-FL-WS".to_string(), "JP-TY-WS".to_string()];
-        let splits = compute_portfolio_ep_splits(&events, &trials, &rps, 2, &[10.0], &keys).unwrap();
+        let event_ids = [11_u64, 12, 13];
+        let splits = compute_portfolio_ep_splits(&events, &trials, &event_ids, &rps, 2, &[10.0], &keys).unwrap();
         let total = &splits.curve[0];
         // Two trials. The worse aggregate year is 13, the worse occurrence is 10.
         assert!((total.aep - 13.0).abs() < 1e-9);
@@ -591,5 +665,73 @@ mod tests {
         let us = splits.by_region.iter().find(|s| s.key == "US").unwrap();
         assert!((us.ep_points[0].oep - 10.0).abs() < 1e-9);
         assert!((us.ep_points[0].aep - 13.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_portfolio_oep_nets_same_event_and_retro_hedge() {
+        // One hurricane is split across two regions and a retro hedge on the same
+        // (trial, event). A second, smaller event sits in the same trial.
+        // Assumed 10 + 8, hedge -6, other event 5.
+        let events = [10.0_f64, 8.0, -6.0, 5.0];
+        let trials = [1_u32, 1, 1, 1];
+        let event_ids = [7_u64, 7, 7, 8];
+        let rps = [0_i32, 1, 0, 0];
+        let keys = vec!["US-FL-HU".to_string(), "US-TX-HU".to_string()];
+        let splits = compute_portfolio_ep_splits(&events, &trials, &event_ids, &rps, 1, &[1.0], &keys).unwrap();
+        let total = &splits.curve[0];
+        // Netted occurrence is max(12, 5) = 12. Aggregate is 17.
+        assert!((total.oep - 12.0).abs() < 1e-9);
+        assert!((total.aep - 17.0).abs() < 1e-9);
+        assert!(total.oep <= total.aep + 1e-9);
+        let us = splits.by_region.iter().find(|s| s.key == "US").unwrap();
+        assert!((us.ep_points[0].oep - 12.0).abs() < 1e-9);
+        let hu = splits.by_peril.iter().find(|s| s.key == "HU").unwrap();
+        assert!((hu.ep_points[0].oep - 12.0).abs() < 1e-9);
+        let fl = splits.by_region_peril.iter().find(|s| s.key == "US-FL-HU").unwrap();
+        // Florida nets 10 - 6 + 5 = 9 on two events, so the occurrence is max(4, 5) = 5.
+        assert!((fl.ep_points[0].oep - 5.0).abs() < 1e-9);
+        assert!((fl.ep_points[0].aep - 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_euler_cotvar_tasche_ties_are_additive_and_symmetric() {
+        // Three-way tie at the quantile. k = 2 of 4 trials (return period 2).
+        // CoTVaR_A = (2/3 * (6+4+2)) / 2 = 4
+        // CoTVaR_B = (2/3 * (4+6+8)) / 2 = 6
+        // TVaR = 10. The old top-k slice would have depended on sort order.
+        let num_trials = 4usize;
+        let a = [6.0_f64, 4.0, 2.0, 0.0];
+        let b = [4.0_f64, 6.0, 8.0, 0.0];
+        let mut mat = vec![0.0_f64; 2 * num_trials];
+        mat[..num_trials].copy_from_slice(&a);
+        mat[num_trials..].copy_from_slice(&b);
+        let (var, tvar, co) = compute_euler_cotvar(&mat, 2, num_trials, 2.0);
+        assert!((var - 10.0).abs() < 1e-12);
+        assert!((tvar - 10.0).abs() < 1e-12);
+        assert!((co[0] - 4.0).abs() < 1e-12);
+        assert!((co[1] - 6.0).abs() < 1e-12);
+        assert!((co.iter().sum::<f64>() - tvar).abs() < 1e-12);
+
+        // Identical capped layers split the tied tail exactly in half, in either trial order.
+        let capped = [8.0_f64, 8.0, 8.0, 1.0, 0.0];
+        let mut same = vec![0.0_f64; 2 * capped.len()];
+        same[..capped.len()].copy_from_slice(&capped);
+        same[capped.len()..].copy_from_slice(&capped);
+        let (_v, tv, co_same) = compute_euler_cotvar(&same, 2, capped.len(), 2.5);
+        assert!((co_same[0] - co_same[1]).abs() < 1e-12);
+        assert!((co_same[0] - 8.0).abs() < 1e-12);
+        assert!((co_same.iter().sum::<f64>() - tv).abs() < 1e-12);
+
+        let order = [2usize, 0, 4, 1, 3];
+        let mut shuffled = vec![0.0_f64; same.len()];
+        for l in 0..2 {
+            for (dst, &src) in order.iter().enumerate() {
+                shuffled[l * capped.len() + dst] = same[l * capped.len() + src];
+            }
+        }
+        let (_sv, stv, sco) = compute_euler_cotvar(&shuffled, 2, capped.len(), 2.5);
+        assert!((stv - tv).abs() < 1e-12);
+        assert!((sco[0] - co_same[0]).abs() < 1e-12);
+        assert!((sco[1] - co_same[1]).abs() < 1e-12);
     }
 }

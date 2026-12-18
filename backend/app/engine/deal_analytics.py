@@ -22,6 +22,7 @@ import roaring_lion_engine as rle
 from app.engine.experience_blend import active_experience_mix, economics_from_candidates, rollup_mix_keys, view_economics_el
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
+    cascade_participation,
     deployed_capital_m,
     extract_rollup_layers,
     graph_uses_explicit_pricing_links,
@@ -98,12 +99,8 @@ def participation_basis(status: str, estimated_signed_line: float | None) -> tup
 
 def _placed_share(node, fallback: float) -> float:
     if node.node_type == NodeType.CASCADING_TOWER:
-        subs = node.params.get("layers") or []
-        if subs:
-            raw = subs[0].get("placedShare")
-            if raw not in (None, ""):
-                return float(raw)
-        return fallback
+        share, _, _, _, _ = cascade_participation(node, fallback)
+        return share
     raw = node.params.get("placedShare")
     if raw in (None, ""):
         return fallback
@@ -177,7 +174,7 @@ class _Bucket:
     hedge_recovery: float = 0.0
     hedge_rip: float = 0.0
     covers: list[tuple[set[str], float, bool]] = field(default_factory=list)
-    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
+    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
     deployed_collateral: float = 0.0
     collateral_tracked: bool = False
 
@@ -218,6 +215,7 @@ def _accumulate_entry(
                         (
                             np.ascontiguousarray(ev[nz] * mult, dtype=np.float64),
                             prog_yelt.trial_ids[nz],
+                            prog_yelt.event_ids[nz],
                             prog_yelt.rp_ids[nz],
                         )
                     )
@@ -508,7 +506,7 @@ def _negate_bucket(bucket: _Bucket) -> _Bucket:
         hedge_premium=-bucket.hedge_premium,
         hedge_recovery=-bucket.hedge_recovery,
         hedge_rip=-bucket.hedge_rip,
-        extra_chunks=[(np.negative(values), trials, rps) for values, trials, rps in bucket.extra_chunks],
+        extra_chunks=[(np.negative(values), trials, event_ids, rps) for values, trials, event_ids, rps in bucket.extra_chunks],
         deployed_collateral=0.0,
         collateral_tracked=False,
     )
@@ -939,15 +937,20 @@ def build_deal_analytics(
             if kind == "LAYER":
                 placed = _placed_share(node, subject.signed_line)
                 line_share = _layer_line_share(node, subject)
+                prem_100 = _premium_1x(node)
+                prem_line_amount = prem_100 * line_share
+                if node.node_type == NodeType.CASCADING_TOWER and basis == "SIGNED":
+                    _, prem_100, prem_line_amount, _, _ = cascade_participation(node, subject.signed_line)
                 if placed > 1e-8:
                     scale_full = 1.0 / placed
-                    prem_used = _premium_1x(node)
+                    prem_used = prem_100
                     rip_vec = rip_map.get(node.node_id)
                     rip_at_placed = float(np.mean(rip_vec)) if rip_vec is not None and len(rip_vec) else 0.0
                     rip_used = rip_at_placed * scale_full
                 else:
                     scale_full = 0.0
                     prem_used = 0.0
+                    prem_line_amount = 0.0
                     rip_used = 0.0
                     limitations.append(_zero_share_note(node.label))
                 ev_full = ev if abs(scale_full - 1.0) < 1e-12 else ev * scale_full
@@ -962,7 +965,7 @@ def build_deal_analytics(
                 node_line = _pack_from_events(
                     ev_line,
                     subject_yelt,
-                    premium=prem_used * line_share,
+                    premium=prem_line_amount,
                     rip=rip_used * line_share,
                     el=el_line,
                     is_hedge=subject_hedge,
@@ -1024,29 +1027,36 @@ def build_deal_analytics(
                 else layer_model
             )
             layer_el_line = layer_el * line_share
+            limit_1x = float(entry.limit_1x or 0.0)
+            if basis == "SIGNED":
+                line_premium = float(entry.premium)
+                line_limit = float(entry.limit or 0.0)
+            else:
+                line_premium = prem_1x * line_share
+                line_limit = limit_1x * line_share
             if subject_hedge:
                 profit_full = layer_el - prem_1x - rip_1x
+                profit_line = layer_el_line - line_premium - rip_1x * line_share
             else:
                 profit_full = prem_1x + rip_1x - layer_el
-            profit_line = profit_full * line_share
+                profit_line = line_premium + rip_1x * line_share - layer_el_line
             np.add(curve_full, full_ev, out=curve_full)
             np.add(curve_line, line_ev, out=curve_line)
             prem_full += prem_1x
-            prem_line += prem_1x * line_share
+            prem_line += line_premium
             rip_full += rip_1x
             rip_line += rip_1x * line_share
             el_full += layer_el
             el_line += layer_el_line
-            limit_1x = float(entry.limit_1x or 0.0)
             if subject_hedge:
                 if prem_1x > 1e-12:
                     collateral_tracked = True
                     collateral_full += deployed_capital_m(limit_1x, prem_1x, is_hedge=True)
-                    collateral_line += deployed_capital_m(limit_1x * line_share, prem_1x * line_share, is_hedge=True)
+                    collateral_line += deployed_capital_m(line_limit, line_premium, is_hedge=True)
             elif limit_1x > 1e-9:
                 collateral_tracked = True
                 collateral_full += deployed_capital_m(limit_1x, prem_1x, is_hedge=False)
-                collateral_line += deployed_capital_m(limit_1x * line_share, prem_1x * line_share, is_hedge=False)
+                collateral_line += deployed_capital_m(line_limit, line_premium, is_hedge=False)
             streams[key].append(
                 _LayerStream(
                     layer_id=str(entry.layer_id),
@@ -1077,6 +1087,7 @@ def build_deal_analytics(
                     (
                         np.ascontiguousarray(signed_full[nz_f], dtype=np.float64),
                         subject_yelt.trial_ids[nz_f],
+                        subject_yelt.event_ids[nz_f],
                         subject_yelt.rp_ids[nz_f],
                     )
                 )
@@ -1086,6 +1097,7 @@ def build_deal_analytics(
                     (
                         np.ascontiguousarray(signed_line[nz_l], dtype=np.float64),
                         subject_yelt.trial_ids[nz_l],
+                        subject_yelt.event_ids[nz_l],
                         subject_yelt.rp_ids[nz_l],
                     )
                 )

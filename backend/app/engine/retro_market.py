@@ -31,8 +31,9 @@ from app.models.enums import IlwTriggerType, is_hedge_direction
 RETRO_QUOTE_STEP_M = 5.0
 # A Modal worker with an older revision predates contiguous non-overlapping tower stacking
 # and tower-safe repricing (rev 1 allowed reprice attachment recentering to squash stacked
-# covers into overlapping bands).
-RETRO_ENGINE_REV = 2
+# covers into overlapping bands). Rev 3 keeps each layer's attachment and drops it only
+# by limit already eroded underneath.
+RETRO_ENGINE_REV = 3
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(

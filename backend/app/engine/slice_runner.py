@@ -595,7 +595,10 @@ def evaluate_programme_dag(
                     combined = np.zeros_like(base_losses)
                     for e in in_edges:
                         combined += (e.sign * e.weight) * node_event_streams[e.source]
-                    combined = np.maximum(combined, 0.0)
+                    # A combination is allowed to go negative on one event so that gain offsets
+                    # a later loss in the same trial. Term nodes still refuse a negative subject.
+                    if node.node_type != NodeType.COMBINATION:
+                        combined = np.maximum(combined, 0.0)
                 else:
                     # An output with nothing feeding it is empty. A loss source still reads the
                     # programme loss table in its own branch below.
@@ -730,6 +733,7 @@ def evaluate_programme_dag(
                         "retention_line": _opt_float(node.params.get("retentionLine"), 25.0),
                         "num_lines": _opt_float(node.params.get("numLines"), 4.0),
                         "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                        "subject_sum_insured": _surplus_sum_insured(node.params),
                     })
                     ev_out, ann, mx = rle.eval_surplus_share_yelt(
                         yelt.trial_ids,
@@ -747,17 +751,16 @@ def evaluate_programme_dag(
                     cap = lim * placed
                     trial_idx = yelt.trial_ids - 1
                     if trig_type == "PRO_RATA" and exh > trig:
-                        raw_ev = np.clip((combined - trig) / (exh - trig), 0.0, 1.0) * cap
-                        mx = np.zeros(yelt.num_trials, dtype=np.float64)
-                        np.maximum.at(mx, trial_idx, raw_ev)
-                        ev_out = np.zeros_like(combined)
-                        at_max = (raw_ev > 0.0) & (raw_ev >= mx[trial_idx] - 1e-12)
-                        hit_pos = np.flatnonzero(at_max)
-                        if len(hit_pos):
-                            _, first_idx = np.unique(trial_idx[hit_pos], return_index=True)
-                            first_pos = hit_pos[first_idx]
-                            ev_out[first_pos] = mx[trial_idx[first_pos]]
-                        ann = mx.copy()
+                        ev_out, ann, mx = _pro_rata_occurrence_payments(
+                            combined,
+                            yelt.trial_ids,
+                            yelt.day_of_year,
+                            yelt.event_ids,
+                            trig,
+                            exh,
+                            cap,
+                            yelt.num_trials,
+                        )
                     elif trig_type == "AGGREGATE":
                         ann_ind = np.bincount(trial_idx, weights=combined, minlength=yelt.num_trials)
                         if exh > trig:
@@ -1058,37 +1061,47 @@ def _resolve_prog_yelt(
     return blank_yelt(num_trials=default_yelt.num_trials, sim_set_id=sid)
 
 
+# Loss, trial id, event id, region-peril id. Same-event rows net before occurrence is taken.
+EventChunk = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
 def _compute_portfolio_ep_splits(
     port_events: np.ndarray,
     yelt: YeltTable,
-    extra_event_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    extra_event_chunks: list[EventChunk] | None = None,
 ) -> tuple[list[PortfolioEpPoint], list[PortfolioEpSlice], list[PortfolioEpSlice], list[PortfolioEpSlice]]:
     """OEP, AEP, and the region and peril splits, computed in the Rust kernel.
 
-    One call reduces the event stream. Occurrence is the largest event in the trial.
+    Rows that share a trial and an event are summed first, so a retro hedge on that
+    event reduces the occurrence. Occurrence is then the largest net event in the trial.
     Aggregate is the full-year sum. The same `compute_ep_stats` routine supplies VaR and TVaR.
     """
     if extra_event_chunks:
         ev_parts = [np.ascontiguousarray(port_events, dtype=np.float64)]
         tr_parts = [np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)]
+        eid_parts = [np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)]
         rp_parts = [np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)]
-        for ev_c, tr_c, rp_c in extra_event_chunks:
+        for ev_c, tr_c, eid_c, rp_c in extra_event_chunks:
             if len(ev_c):
                 ev_parts.append(np.ascontiguousarray(ev_c, dtype=np.float64))
                 tr_parts.append(np.ascontiguousarray(tr_c, dtype=np.uint32))
+                eid_parts.append(np.ascontiguousarray(eid_c, dtype=np.uint64))
                 rp_parts.append(np.ascontiguousarray(rp_c, dtype=np.int32))
         all_events = np.ascontiguousarray(np.concatenate(ev_parts), dtype=np.float64)
         all_trials = np.ascontiguousarray(np.concatenate(tr_parts), dtype=np.uint32)
+        all_event_ids = np.ascontiguousarray(np.concatenate(eid_parts), dtype=np.uint64)
         all_rps = np.ascontiguousarray(np.concatenate(rp_parts), dtype=np.int32)
     else:
         all_events = np.ascontiguousarray(port_events, dtype=np.float64)
         all_trials = np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)
+        all_event_ids = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
         all_rps = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
 
     raw = json.loads(
         rle.portfolio_ep_splits(
             all_events,
             all_trials,
+            all_event_ids,
             all_rps,
             int(yelt.num_trials),
             PORTFOLIO_EP_RETURN_PERIODS,
@@ -1203,7 +1216,7 @@ def evaluate_portfolio_rollup(
     deferred_progs: list[ProgrammeDeal] = []
     port_rip = np.zeros(yelt.num_trials, dtype=np.float64)
     port_events = np.zeros(len(yelt.losses), dtype=np.float64)
-    extra_event_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    extra_event_chunks: list[EventChunk] = []
     prog_yelt_map: dict[str, YeltTable] = {}
     _empty_f64 = np.empty(0, dtype=np.float64)
 
@@ -1233,6 +1246,7 @@ def evaluate_portfolio_rollup(
                     (
                         np.ascontiguousarray(ev[nz] * mult, dtype=np.float64),
                         prog_yelt.trial_ids[nz],
+                        prog_yelt.event_ids[nz],
                         prog_yelt.rp_ids[nz],
                     )
                 )
@@ -2009,6 +2023,79 @@ def _quota_share_limit_states(node: Any, subject: np.ndarray) -> list[tuple[Laye
     return states
 
 
+def _surplus_sum_insured(params: dict[str, Any]) -> float:
+    """Subject sum insured for proportional surplus. Zero means full treaty capacity."""
+    explicit = _opt_float(params.get("subjectSumInsured"), 0.0)
+    if explicit > 0.0:
+        return explicit
+    return max(_opt_float(params.get("insuredValue"), 0.0), 0.0)
+
+
+def _erode_occurrence_limit(raw: np.ndarray, cap: float) -> np.ndarray:
+    """Pay each event in order, up to whatever limit is still left."""
+    raw = np.asarray(raw, dtype=np.float64)
+    if raw.size == 0 or cap <= 0.0:
+        return np.zeros(raw.shape, dtype=np.float64)
+    capped = np.minimum(np.cumsum(np.maximum(raw, 0.0)), cap)
+    prev = np.empty_like(capped)
+    prev[0] = 0.0
+    if capped.size > 1:
+        prev[1:] = capped[:-1]
+    return capped - prev
+
+
+def _pro_rata_occurrence_payments(
+    subject: np.ndarray,
+    trial_ids: np.ndarray,
+    day_of_year: np.ndarray | None,
+    event_ids: np.ndarray | None,
+    trigger: float,
+    exhaustion: float,
+    cap: float,
+    num_trials: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Occurrence pro-rata ILW, eroded in chronological order inside each trial.
+
+    Annual recovery is `min(cap, sum of per-event recoveries)`. Each triggering
+    event keeps the slice of limit that was still available when it happened.
+    """
+    subject = np.asarray(subject, dtype=np.float64)
+    n = int(subject.shape[0])
+    ev = np.zeros(n, dtype=np.float64)
+    ann = np.zeros(num_trials, dtype=np.float64)
+    mx = np.zeros(num_trials, dtype=np.float64)
+    if n == 0 or cap <= 0.0 or exhaustion <= trigger:
+        return ev, ann, mx
+    raw = np.clip((subject - trigger) / (exhaustion - trigger), 0.0, 1.0) * cap
+    trials = np.asarray(trial_ids)
+    days = np.zeros(n, dtype=np.int64) if day_of_year is None else np.asarray(day_of_year, dtype=np.int64)
+    eids = np.arange(n, dtype=np.int64) if event_ids is None else np.asarray(event_ids, dtype=np.int64)
+    order = np.lexsort((np.arange(n, dtype=np.int64), eids, days, trials))
+    raw_ord = raw[order]
+    trial_ord = trials[order]
+    change = np.empty(n, dtype=bool)
+    change[0] = True
+    if n > 1:
+        change[1:] = trial_ord[1:] != trial_ord[:-1]
+    cs = np.cumsum(raw_ord)
+    prev = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        prev[1:] = cs[:-1]
+    seg = cs - np.maximum.accumulate(np.where(change, prev, 0.0))
+    capped = np.minimum(seg, cap)
+    prev_cap = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        prev_cap[1:] = capped[:-1]
+    prev_cap[change] = 0.0
+    ev[order] = capped - prev_cap
+    trial_idx = np.asarray(trials, dtype=np.int64) - 1
+    valid = (trial_idx >= 0) & (trial_idx < num_trials)
+    if np.any(valid):
+        np.add.at(ann, trial_idx[valid], ev[valid])
+        np.maximum.at(mx, trial_idx[valid], ev[valid])
+    return ev, ann, mx
+
+
 def _ilw_limit_usage(node: Any, subject: np.ndarray) -> np.ndarray:
     """100% of `limit` consumed per event. Recoveries in the statement are this times placed share."""
     trig = _opt_float(node.params.get("trigger"), 40.0)
@@ -2020,12 +2107,8 @@ def _ilw_limit_usage(node: Any, subject: np.ndarray) -> np.ndarray:
     if lim <= 0.0 or len(subject) == 0:
         return used
     if trig_type == "PRO_RATA" and exh > trig:
-        frac = np.clip((subject - trig) / (exh - trig), 0.0, 1.0)
-        mx = float(frac.max())
-        if mx > 0.0:
-            hit = np.flatnonzero(frac >= mx - 1e-12)
-            if len(hit):
-                used[int(hit[0])] = mx * lim
+        raw = np.clip((subject - trig) / (exh - trig), 0.0, 1.0) * lim
+        used = _erode_occurrence_limit(raw, lim)
     elif trig_type == "AGGREGATE":
         total = float(np.sum(subject))
         if total > 1e-12:
@@ -2132,31 +2215,40 @@ def _tower_limit_snapshot(layers: list[dict[str, float | None]]) -> LayerStateSn
 
 
 def _cascading_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
-    """Walk the tower the way the kernel does. Limits and reinstatements live on each layer."""
+    """Walk the tower the way the kernel does. Each layer keeps its attachment and franchise."""
     raw_layers = node.params.get("layers") or []
     layers = [_cascade_layer_terms(layer) for layer in raw_layers]
-    base = float(raw_layers[0]["occAttachment"]) if raw_layers else 0.0
     annuals = [float(layer["annual"]) for layer in layers]
     occ_limits = [float(layer["occ_limit"]) for layer in layers]
+    attachments = [max(_opt_float(layer.get("occAttachment"), 0.0), 0.0) for layer in raw_layers]
+    franchises = [max(_opt_float(layer.get("occFranchise"), 0.0), 0.0) for layer in raw_layers]
     states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
     for gross in subject:
         before = _tower_limit_snapshot(layers)
         loss = float(gross)
-        if loss > base and layers:
-            cursor = base
-            for index, layer in enumerate(layers):
-                rem_cap = max(annuals[index] - float(layer["cum"]), 0.0)
-                if rem_cap <= 1e-12:
-                    continue
-                avail = min(max(occ_limits[index], 0.0), rem_cap)
-                in_layer = min(max(loss - cursor, 0.0), avail)
+        eroded_below = 0.0
+        cursor = 0.0
+        for index, layer in enumerate(layers):
+            annual = annuals[index]
+            cum = float(layer["cum"])
+            if np.isfinite(annual):
+                rem_before = max(annual - cum, 0.0)
+                eroded_here = max(annual - rem_before, 0.0)
+            else:
+                rem_before = float("inf")
+                eroded_here = 0.0
+            if index == 0:
+                a_eff = attachments[index]
+            else:
+                a_eff = max(cursor, max(attachments[index] - eroded_below, 0.0))
+            franchise_blocks = franchises[index] > 0.0 and loss < franchises[index]
+            if not franchise_blocks:
+                avail = min(max(occ_limits[index], 0.0), rem_before)
+                in_layer = min(max(loss - a_eff, 0.0), avail) if avail > 1e-12 else 0.0
                 if in_layer > 0.0:
-                    layer["cum"] = float(layer["cum"]) + in_layer
-                    cursor += in_layer
-                else:
-                    cursor += avail
-                if cursor >= loss:
-                    break
+                    layer["cum"] = cum + in_layer
+                cursor = a_eff + in_layer
+            eroded_below += eroded_here
         states.append((before, _tower_limit_snapshot(layers)))
     return states
 

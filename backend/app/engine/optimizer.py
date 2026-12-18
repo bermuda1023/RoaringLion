@@ -973,7 +973,7 @@ def _is_unplaced(node: GraphNodeSpec, programme_signed_line: float) -> bool:
 def _at_full_share(node: GraphNodeSpec) -> GraphNodeSpec:
     params = dict(node.params)
     if node.node_type == NodeType.CASCADING_TOWER:
-        # The rollup treats a tower as one layer at its first sub-layer's share.
+        # An unplaced tower is re-priced at 100% on every tranche, not only the first.
         params["layers"] = [{**l, "placedShare": 1.0} for l in params.get("layers") or []]
     else:
         params["placedShare"] = 1.0

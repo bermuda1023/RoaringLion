@@ -336,9 +336,10 @@ def test_shared_line_erodes_the_full_limit_and_a_tower_uses_its_layers():
     assert qs_steps[1].state_after.exhausted is True
 
     surplus_steps = by_id["surplus"].steps
-    assert surplus_steps[0].ceded_loss == pytest.approx(0.0)
+    # 4 lines of 25 on a full treaty cedes 80% , capped at 100. $15 cedes 12; $100 cedes 80.
+    assert surplus_steps[0].ceded_loss == pytest.approx(12.0)
     assert surplus_steps[0].state_before.remaining_agg_limit == pytest.approx(-1.0)
-    assert surplus_steps[1].ceded_loss == pytest.approx(75.0)
+    assert surplus_steps[1].ceded_loss == pytest.approx(80.0)
     assert surplus_steps[1].state_after.remaining_agg_limit == pytest.approx(-1.0)
     assert surplus_steps[1].state_after.exhausted is False
 

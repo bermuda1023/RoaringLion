@@ -55,8 +55,9 @@ MODAL_ENVIRONMENT_ENV = "MODAL_ENVIRONMENT"
 DEFAULT_MODAL_APP_NAME = "roaring-lion-optimizer"
 MODAL_FUNCTION_NAME = "run_optimizer_job"
 # A worker that omits this, or sends an older number, predates objective-matched frontier axes,
-# SPD Kelley-cut Sharpe QP, exact 1/k RU tail weights, and contiguous non-overlapping retro towers.
-SOLVER_ENGINE_REV = 2
+# SPD Kelley-cut Sharpe QP, exact 1/k RU tail weights, corridor-preserving drop-down,
+# event-level OEP netting, and tied-quantile Euler Co-TVaR.
+SOLVER_ENGINE_REV = 3
 # After a stale worker is seen, skip it for this long so the next run does not pay for
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0

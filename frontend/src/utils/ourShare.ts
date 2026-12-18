@@ -83,6 +83,11 @@ function layerHundred(node: ShareNode): { limit100: number | null; premium100: n
   if (kind === 'SURPLUS_SHARE') {
     limit = opt(params.occLimit);
     if (limit == null) limit = opt(params.limit);
+    if (limit == null) {
+      const retention = opt(params.retentionLine);
+      const lines = opt(params.numLines);
+      if (retention != null && lines != null) limit = retention * lines;
+    }
   } else {
     const key = LAYER_LIMIT_KEYS[kind] ?? 'occLimit';
     limit = opt(params[key]);

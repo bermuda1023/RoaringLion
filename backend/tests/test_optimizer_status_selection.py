@@ -405,10 +405,13 @@ def test_zero_line_layer_fed_by_another_zero_line_layer(shapes):
     assert items[shapes.zero]["el_1x"] == pytest.approx(shapes.el_zero)
 
 
-@pytest.mark.parametrize("sub_shares, programme_line", [((0.0, 0.0), 0.5), ((None, None), 0.0), ((0.0, 0.5), 0.5)])
-def test_zero_line_cascading_tower(shapes, sub_shares, programme_line):
-    """The rollup reads a tower as one layer at its first sub-layer's share (the programme line when
-    the sub-layer names none), so that is what decides whether the tower is unplaced."""
+@pytest.mark.parametrize(
+    "sub_shares, programme_line, expect_share",
+    [((0.0, 0.0), 0.5, 0.0), ((None, None), 0.0, 0.0), ((0.0, 0.5), 0.5, 0.25)],
+)
+def test_zero_line_cascading_tower(shapes, sub_shares, programme_line, expect_share):
+    """A tower is unplaced only when every tranche resolves to 0%. Mixed tranche shares stay on
+    their own lines, and the reported share is the limit-weighted average."""
     def tower(shares):
         subs = [
             {"occLimit": 20.0, "occAttachment": 40.0, "depositPremium": 3.0},
@@ -427,9 +430,14 @@ def test_zero_line_cascading_tower(shapes, sub_shares, programme_line):
 
     full_el = float(shapes.annual(with_tower((1.0, 1.0)))[shapes.zero].mean())
     assert full_el > 0.1
-    item = shapes.items(with_tower(sub_shares, signed_line=programme_line))[shapes.zero]
-    assert item["current_share"] == 0.0
-    assert item["el_1x"] == pytest.approx(full_el)
+    placed_deal = with_tower(sub_shares, signed_line=programme_line)
+    item = shapes.items(placed_deal)[shapes.zero]
+    assert item["current_share"] == pytest.approx(expect_share)
+    if expect_share == 0.0:
+        assert item["el_1x"] == pytest.approx(full_el)
+    else:
+        raw = float(shapes.annual(placed_deal)[shapes.zero].mean())
+        assert item["el_1x"] == pytest.approx(raw / expect_share)
     assert (item["prem_1x"], item["limit_1x"]) == (5.0, 40.0)
 
 

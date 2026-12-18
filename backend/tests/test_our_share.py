@@ -181,3 +181,29 @@ def test_cascading_tower_sums_tranche_limit_and_premium_at_the_first_share():
     assert total.premium_100 == 3
     assert total.our_limit == 5
     assert total.our_premium == 0.6
+
+
+def test_surplus_share_limit_is_retention_times_lines_when_no_limit_is_named():
+    deal = _deal(
+        "BOUND",
+        signed=0.25,
+        nodes=[_node("SURPLUS_SHARE", retentionLine=25, numLines=4, depositPremium=3, placedShare=0.25)],
+    )
+    total = programme_our_amount(deal)
+    layer = layer_our_amount(deal, deal.graph.nodes[0])
+    assert total.limit_100 == 100
+    assert total.our_limit == 25
+    assert total.our_premium == 0.75
+    assert layer.limit_100 == 100
+    assert layer.our_limit == 25
+
+
+def test_surplus_share_keeps_an_explicit_limit():
+    deal = _deal(
+        "BOUND",
+        signed=1.0,
+        nodes=[_node("SURPLUS_SHARE", occLimit=40, retentionLine=25, numLines=4, depositPremium=1)],
+    )
+    total = programme_our_amount(deal)
+    assert total.limit_100 == 40
+    assert total.our_limit == 40

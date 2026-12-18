@@ -49,6 +49,10 @@ pub struct SurplusShareParams {
     pub retention_line: f64,
     pub num_lines: f64,
     pub placed_share: f64,
+    /// Sum insured the surplus lines are written against. `0` means the treaty is
+    /// full: capacity is `(num_lines + 1) * retention_line`.
+    #[serde(default)]
+    pub subject_sum_insured: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,25 +612,109 @@ pub fn eval_quota_share_parallel(
     (event_ceded, annual_ceded, max_occ)
 }
 
-/// Parallel Surplus Share: cedes excess over retention_line up to (retention_line * num_lines).
+/// Ceding share of a proportional surplus treaty.
+///
+/// `V` is the subject sum insured, or `(L + 1) * R` when that sum is not given.
+/// `theta = min(L / (L + 1), max(0, (V - R) / V))` when `V > 0`, else `L / (L + 1)`.
+fn surplus_cession_share(params: &SurplusShareParams) -> f64 {
+    let lines = params.num_lines;
+    let retention = params.retention_line;
+    if lines <= 0.0 || retention <= 0.0 {
+        return 0.0;
+    }
+    let full_capacity = (lines + 1.0) * retention;
+    let sum_insured = if params.subject_sum_insured > 0.0 {
+        params.subject_sum_insured
+    } else {
+        full_capacity
+    };
+    let full_share = lines / (lines + 1.0);
+    if sum_insured > 0.0 {
+        full_share.min(((sum_insured - retention) / sum_insured).max(0.0))
+    } else {
+        full_share
+    }
+}
+
+/// One event of proportional surplus: `min(L * R, theta * X) * placed_share`.
+/// Non-positive loss, non-positive lines, or a non-positive retention cedes nothing.
+fn surplus_event_payout(loss: f64, params: &SurplusShareParams, theta: f64) -> f64 {
+    if params.num_lines <= 0.0 || params.retention_line <= 0.0 || loss <= 0.0 || theta <= 0.0 {
+        return 0.0;
+    }
+    let cap = params.num_lines * params.retention_line;
+    cap.min(theta * loss) * params.placed_share
+}
+
+fn eval_surplus_share_period(
+    losses: &[f64],
+    params: &SurplusShareParams,
+    out_ceded: &mut [f64],
+) -> (f64, f64) {
+    let theta = surplus_cession_share(params);
+    let mut total = 0.0_f64;
+    let mut max_occ = 0.0_f64;
+    for (i, &loss) in losses.iter().enumerate() {
+        let pay = surplus_event_payout(loss, params, theta);
+        out_ceded[i] = pay;
+        total += pay;
+        if pay > max_occ {
+            max_occ = pay;
+        }
+    }
+    (total, max_occ)
+}
+
+/// Parallel proportional Surplus Share. Each event cedes `theta` of the loss,
+/// capped at `num_lines * retention_line`, then multiplied by the placed share.
 pub fn eval_surplus_share_parallel(
     trial_ids: &[u32],
     losses: &[f64],
     num_trials: usize,
     params: &SurplusShareParams,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let max_cession = (params.retention_line * params.num_lines).max(0.0);
-    let occ_equiv = OccXlParams {
-        occ_limit: max_cession,
-        occ_attachment: params.retention_line.max(0.0),
-        occ_franchise: 0.0,
-        reinstatements: None,
-        rip_rate: 0.0,
-        deposit_premium: 0.0,
-        placed_share: params.placed_share,
-    };
-    let (ev, ann, mx, _rip) = eval_occ_xl_parallel(trial_ids, losses, num_trials, &occ_equiv);
-    (ev, ann, mx)
+    let offsets = build_trial_offsets(trial_ids, num_trials);
+    let mut event_ceded = vec![0.0_f64; losses.len()];
+    let mut annual_ceded = vec![0.0_f64; num_trials];
+    let mut max_occ = vec![0.0_f64; num_trials];
+    let chunk_size = (num_trials / (rayon::current_num_threads() * 4).max(1)).max(256);
+
+    let results: Vec<(usize, usize, Vec<f64>, Vec<f64>, Vec<f64>)> = (0..num_trials)
+        .step_by(chunk_size)
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|t_start| {
+            let t_end = (t_start + chunk_size).min(num_trials);
+            let ev_start = offsets[t_start];
+            let ev_end = offsets[t_end];
+            let mut local_ev = vec![0.0_f64; ev_end - ev_start];
+            let mut local_ann = vec![0.0_f64; t_end - t_start];
+            let mut local_max = vec![0.0_f64; t_end - t_start];
+            for t in t_start..t_end {
+                let s = offsets[t];
+                let e = offsets[t + 1];
+                if s < e {
+                    let (ann, mx) = eval_surplus_share_period(
+                        &losses[s..e],
+                        params,
+                        &mut local_ev[(s - ev_start)..(e - ev_start)],
+                    );
+                    local_ann[t - t_start] = ann;
+                    local_max[t - t_start] = mx;
+                }
+            }
+            (t_start, ev_start, local_ev, local_ann, local_max)
+        })
+        .collect();
+
+    for (t_start, ev_start, local_ev, local_ann, local_max) in results {
+        if !local_ev.is_empty() {
+            event_ceded[ev_start..(ev_start + local_ev.len())].copy_from_slice(&local_ev);
+        }
+        annual_ceded[t_start..(t_start + local_ann.len())].copy_from_slice(&local_ann);
+        max_occ[t_start..(t_start + local_max.len())].copy_from_slice(&local_max);
+    }
+    (event_ceded, annual_ceded, max_occ)
 }
 
 /// Parallel Event-Order Filter: keeps only events whose chronological rank within the trial
@@ -677,9 +765,12 @@ pub fn eval_event_order_filter_parallel(
     out
 }
 
-/// Single-period Cascading / Drop-Down Tower:
-/// As lower layers exhaust their annual limits, upper layers drop down to attach immediately above
-/// the remaining active retention + remaining underlying limit.
+/// Single-period Cascading / Drop-Down Tower.
+///
+/// Each layer keeps its own attachment and occurrence franchise. A layer drops
+/// only by the limit lower layers have already eroded on earlier events in the
+/// trial, so a retained corridor between the layers stays retained until that
+/// underlying limit is actually used up.
 pub fn eval_cascading_period(
     losses: &[f64],
     layers: &[OccXlParams],
@@ -694,23 +785,41 @@ pub fn eval_cascading_period(
             None => f64::INFINITY,
         })
         .collect();
-    let base_retention = layers.first().map(|l| l.occ_attachment).unwrap_or(0.0);
     let mut total_ceded = 0.0_f64;
     let mut max_occ = 0.0_f64;
     let mut total_rip = 0.0_f64;
 
     for (ev_idx, &gross) in losses.iter().enumerate() {
         let mut ev_ceded = 0.0_f64;
-        if gross > base_retention {
-            let mut cursor = base_retention;
-            for l in 0..m {
-                let p = &layers[l];
-                let rem_cap = (annual_caps[l] - cum_used[l]).max(0.0);
-                if rem_cap <= 1e-12 {
-                    continue;
-                }
-                let avail_this_occ = p.occ_limit.max(0.0).min(rem_cap);
-                let in_layer = (gross - cursor).clamp(0.0, avail_this_occ);
+        let mut eroded_below = 0.0_f64;
+        let mut cursor = 0.0_f64;
+        for l in 0..m {
+            let p = &layers[l];
+            let rem_before = if annual_caps[l].is_finite() {
+                (annual_caps[l] - cum_used[l]).max(0.0)
+            } else {
+                f64::INFINITY
+            };
+            // E_<l> is limit already eroded by layers below this one, before this event.
+            let eroded_here = if annual_caps[l].is_finite() {
+                (annual_caps[l] - rem_before).max(0.0)
+            } else {
+                0.0
+            };
+            let attachment = p.occ_attachment.max(0.0);
+            let a_eff = if l == 0 {
+                attachment
+            } else {
+                cursor.max((attachment - eroded_below).max(0.0))
+            };
+            let franchise_blocks = p.occ_franchise > 0.0 && gross < p.occ_franchise;
+            if !franchise_blocks {
+                let avail_this_occ = p.occ_limit.max(0.0).min(rem_before);
+                let in_layer = if avail_this_occ > 1e-12 {
+                    (gross - a_eff).clamp(0.0, avail_this_occ)
+                } else {
+                    0.0
+                };
                 if in_layer > 0.0 {
                     let prev_cum = cum_used[l];
                     cum_used[l] += in_layer;
@@ -720,17 +829,14 @@ pub fn eval_cascading_period(
                             None => f64::INFINITY,
                         };
                         let newly_r = (cum_used[l].min(r_cap) - prev_cum.min(r_cap)).max(0.0);
-                        total_rip += (newly_r / p.occ_limit) * p.rip_rate * p.deposit_premium * p.placed_share;
+                        total_rip +=
+                            (newly_r / p.occ_limit) * p.rip_rate * p.deposit_premium * p.placed_share;
                     }
                     ev_ceded += in_layer * p.placed_share;
-                    cursor += in_layer;
-                } else {
-                    cursor += avail_this_occ;
                 }
-                if cursor >= gross {
-                    break;
-                }
+                cursor = a_eff + in_layer;
             }
+            eroded_below += eroded_here;
         }
         out_total_ceded[ev_idx] = ev_ceded;
         total_ceded += ev_ceded;
@@ -883,8 +989,9 @@ mod tests {
         let filtered = eval_event_order_filter_parallel(&[1, 1, 1], &[5.0, 20.0, 30.0], 1, &eo);
         assert_eq!(filtered, vec![0.0, 0.0, 30.0]);
 
-        // Cascading tower: Layer 1 = 30 xs 50 (0 reinst), Layer 2 = 40 xs 80 (0 reinst)
-        // Event 1 = 80 -> Layer 1 exhausts (30). Event 2 = 70 -> Layer 2 drops down to 50 and pays 20!
+        // Contiguous cascading tower: Layer 1 = 30 xs 50 (0 reinst), Layer 2 = 40 xs 80 (0 reinst).
+        // Event 1 = 80 exhausts Layer 1 (30) and leaves the $80 attachment of Layer 2 untouched.
+        // Event 2 = 70 drops Layer 2 by the eroded $30, to $50, and pays 20.
         let layers = vec![
             OccXlParams {
                 occ_limit: 30.0,
@@ -910,6 +1017,97 @@ mod tests {
         assert!((casc_out[0] - 30.0).abs() < 1e-9);
         assert!((casc_out[1] - 20.0).abs() < 1e-9);
         assert!((c_ann - 50.0).abs() < 1e-9);
+    }
+
+    fn xl(limit: f64, attachment: f64, franchise: f64, share: f64) -> OccXlParams {
+        OccXlParams {
+            occ_limit: limit,
+            occ_attachment: attachment,
+            occ_franchise: franchise,
+            reinstatements: Some(0.0),
+            rip_rate: 0.0,
+            deposit_premium: 0.0,
+            placed_share: share,
+        }
+    }
+
+    #[test]
+    fn test_surplus_share_is_proportional_not_excess_of_loss() {
+        let full = SurplusShareParams {
+            retention_line: 25.0,
+            num_lines: 4.0,
+            placed_share: 1.0,
+            subject_sum_insured: 0.0,
+        };
+        // Full capacity V = 125, theta = 4/5. A $15 loss cedes 12, not zero.
+        // A $100 loss cedes 80, capped at L*R = 100. A $200 loss hits that cap.
+        let (ev, ann, mx) = eval_surplus_share_parallel(&[1, 1, 1], &[15.0, 100.0, 200.0], 1, &full);
+        assert!((ev[0] - 12.0).abs() < 1e-9);
+        assert!((ev[1] - 80.0).abs() < 1e-9);
+        assert!((ev[2] - 100.0).abs() < 1e-9);
+        assert!((ann[0] - 192.0).abs() < 1e-9);
+        assert!((mx[0] - 100.0).abs() < 1e-9);
+
+        let partial = SurplusShareParams {
+            retention_line: 25.0,
+            num_lines: 4.0,
+            placed_share: 0.5,
+            subject_sum_insured: 50.0,
+        };
+        // V = 50, theta = min(0.8, 0.5) = 0.5. $40 loss cedes min(100, 20) * 0.5 = 10.
+        let (ev, _, _) = eval_surplus_share_parallel(&[1], &[40.0], 1, &partial);
+        assert!((ev[0] - 10.0).abs() < 1e-9);
+
+        let retained = SurplusShareParams {
+            retention_line: 25.0,
+            num_lines: 4.0,
+            placed_share: 1.0,
+            subject_sum_insured: 20.0,
+        };
+        let (ev, _, _) = eval_surplus_share_parallel(&[1], &[100.0], 1, &retained);
+        assert!(ev[0].abs() < 1e-12);
+
+        let dead = SurplusShareParams {
+            retention_line: 0.0,
+            num_lines: 4.0,
+            placed_share: 1.0,
+            subject_sum_insured: 0.0,
+        };
+        let (ev, _, _) = eval_surplus_share_parallel(&[1], &[100.0], 1, &dead);
+        assert!(ev[0].abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_cascading_preserves_corridor_then_drops_and_respects_franchise() {
+        // $10M xs $10M and $10M xs $30M. The $20M–$30M corridor stays with the cedent
+        // until Layer 1's $10M has been eroded.
+        let both = vec![xl(10.0, 10.0, 0.0, 1.0), xl(10.0, 30.0, 0.0, 1.0)];
+        let mut out = vec![0.0; 2];
+        let (ann, _, _) = eval_cascading_period(&[25.0, 25.0], &both, &mut out);
+        assert!((out[0] - 10.0).abs() < 1e-9, "event 1 ceded {}", out[0]);
+        assert!((out[1] - 5.0).abs() < 1e-9, "event 2 ceded {}", out[1]);
+        assert!((ann - 15.0).abs() < 1e-9);
+
+        // Event 1 is only Layer 1: silencing Layer 2 does not change that $10M.
+        let layer1_only = vec![xl(10.0, 10.0, 0.0, 1.0), xl(10.0, 30.0, 0.0, 0.0)];
+        let mut only1 = vec![0.0; 2];
+        eval_cascading_period(&[25.0, 25.0], &layer1_only, &mut only1);
+        assert!((only1[0] - 10.0).abs() < 1e-9);
+        assert!(only1[1].abs() < 1e-12);
+
+        // Event 1 pays nothing from Layer 2, and event 2's $5M is Layer 2 after the drop.
+        let layer2_only = vec![xl(10.0, 10.0, 0.0, 0.0), xl(10.0, 30.0, 0.0, 1.0)];
+        let mut only2 = vec![0.0; 2];
+        eval_cascading_period(&[25.0, 25.0], &layer2_only, &mut only2);
+        assert!(only2[0].abs() < 1e-12, "layer 2 must not fill the corridor");
+        assert!((only2[1] - 5.0).abs() < 1e-9, "layer 2 drops by the eroded 10");
+
+        // A franchise above the gross loss pays nothing and does not erode the layer.
+        let franchised = vec![xl(10.0, 10.0, 30.0, 1.0)];
+        let mut fr = vec![0.0; 2];
+        eval_cascading_period(&[25.0, 40.0], &franchised, &mut fr);
+        assert!(fr[0].abs() < 1e-12);
+        assert!((fr[1] - 10.0).abs() < 1e-9);
     }
 
     #[test]

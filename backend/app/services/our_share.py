@@ -100,6 +100,11 @@ def layer_hundred(node: Any) -> tuple[float | None, float | None]:
         limit = _opt(params.get("occLimit"))
         if limit is None:
             limit = _opt(params.get("limit"))
+        if limit is None:
+            retention = _opt(params.get("retentionLine"))
+            lines = _opt(params.get("numLines"))
+            if retention is not None and lines is not None:
+                limit = retention * lines
     return limit, _opt(params.get("depositPremium"))
 
 

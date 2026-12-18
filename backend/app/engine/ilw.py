@@ -50,13 +50,41 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
         attach_prob = float(np.mean(hit)) * 100.0
         exhaust_prob = attach_prob
     elif req.trigger_type == IlwTriggerType.PRO_RATA:
-        max_ev = np.zeros(n_trials, dtype=np.float64)
-        np.maximum.at(max_ev, ind_yelt.trial_ids - 1, ind_vals)
+        # Each triggering event recovers on its own index, in catalogue order, until the
+        # limit is used up. The year pays min(limit, sum of those recoveries), not the
+        # single largest event.
         span = max(exh - trig, 1e-6)
-        frac = np.clip((max_ev - trig) / span, 0.0, 1.0)
-        payout = frac * req.limit_m
-        attach_prob = float(np.mean(max_ev > trig)) * 100.0
-        exhaust_prob = float(np.mean(max_ev >= exh)) * 100.0
+        raw_ev = np.clip((ind_vals - trig) / span, 0.0, 1.0) * req.limit_m
+        order = np.lexsort((
+            np.arange(len(ind_vals), dtype=np.int64),
+            ind_yelt.event_ids,
+            ind_yelt.day_of_year,
+            ind_yelt.trial_ids,
+        ))
+        raw_ord = raw_ev[order]
+        trial_ord = ind_yelt.trial_ids[order]
+        change = np.empty(len(raw_ord), dtype=bool)
+        if len(raw_ord):
+            change[0] = True
+            if len(raw_ord) > 1:
+                change[1:] = trial_ord[1:] != trial_ord[:-1]
+            cs = np.cumsum(raw_ord)
+            prev = np.zeros(len(raw_ord), dtype=np.float64)
+            if len(raw_ord) > 1:
+                prev[1:] = cs[:-1]
+            seg = cs - np.maximum.accumulate(np.where(change, prev, 0.0))
+            capped = np.minimum(seg, req.limit_m)
+            prev_cap = np.zeros(len(raw_ord), dtype=np.float64)
+            if len(raw_ord) > 1:
+                prev_cap[1:] = capped[:-1]
+            prev_cap[change] = 0.0
+            pay = np.zeros(len(raw_ord), dtype=np.float64)
+            pay[order] = capped - prev_cap
+        else:
+            pay = raw_ev
+        payout = np.bincount(ind_yelt.trial_ids - 1, weights=pay, minlength=n_trials)
+        attach_prob = float(np.mean(payout > 1e-12)) * 100.0
+        exhaust_prob = float(np.mean(payout >= req.limit_m - 1e-9)) * 100.0
     elif req.trigger_type == IlwTriggerType.AGGREGATE:
         ann_ind = np.bincount(ind_yelt.trial_ids - 1, weights=ind_vals, minlength=n_trials)
         if exh > trig:
