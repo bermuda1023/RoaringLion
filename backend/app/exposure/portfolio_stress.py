@@ -225,12 +225,12 @@ def _shape_county_overlap_map(geom: dict[str, Any]) -> tuple[dict[str, float], l
         hits = sum(1 for la, lo in pts if w <= lo <= e and s <= la <= n and point_in_geometry(lo, la, geom))
         if hits > 0:
             fracs[geoid] = hits / len(pts)
-            if meta.state:
-                states.add(meta.state.upper())
+            if meta.state_usps:
+                states.add(meta.state_usps.upper())
         elif w <= meta.lon <= e and s <= meta.lat <= n and point_in_geometry(meta.lon, meta.lat, geom):
             fracs[geoid] = 1.0 / max(1, len(pts))
-            if meta.state:
-                states.add(meta.state.upper())
+            if meta.state_usps:
+                states.add(meta.state_usps.upper())
     # If the drawn polygon is very narrow (e.g. thin tornado path between county sample points),
     # include the nearest county centroid(s) whose bbox overlaps the polygon bbox with a modest footprint share.
     if not fracs and candidates:
@@ -241,8 +241,8 @@ def _shape_county_overlap_map(geom: dict[str, Any]) -> tuple[dict[str, float], l
             key=lambda g: (candidates[g].lat - cy) ** 2 + (candidates[g].lon - cx) ** 2,
         )
         fracs[best_geoid] = 0.15
-        if candidates[best_geoid].state:
-            states.add(candidates[best_geoid].state.upper())
+        if candidates[best_geoid].state_usps:
+            states.add(candidates[best_geoid].state_usps.upper())
     return fracs, sorted(states)
 
 
@@ -295,13 +295,13 @@ def _programme_shape_county_tiv(
         for geoid, tiv_m in by_geoid.items():
             meta = c_meta.get(geoid)
             row = ExposureGeoRow(
-                geography_id=f"US-{meta.state}-{geoid}" if meta else geoid,
-                name=f"{meta.name}, {meta.state}" if meta else geoid,
+                geography_id=f"US-{meta.state_usps}-{geoid}" if meta else geoid,
+                name=f"{meta.name}, {meta.state_usps}" if meta else geoid,
                 country="US",
-                region=f"US-{meta.state}" if meta else "US",
+                region=f"US-{meta.state_usps}" if meta else "US",
                 lat=meta.lat if meta else 0.5 * (shape_bbox[1] + shape_bbox[3]),
                 lon=meta.lon if meta else 0.5 * (shape_bbox[0] + shape_bbox[2]),
-                region_peril=f"US-{meta.state}-{peril_tiv or 'WS'}" if meta else (peril_tiv or "WS"),
+                region_peril=f"US-{meta.state_usps}-{peril_tiv or 'WS'}" if meta else (peril_tiv or "WS"),
                 peril=peril_tiv or "WS",
                 tiv_m=round(tiv_m, 4),
                 building_m=0.0,
