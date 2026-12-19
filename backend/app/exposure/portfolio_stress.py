@@ -41,9 +41,9 @@ from app.exposure.hurricane_impact import (
     price_county,
 )
 from app.exposure.shape_tiv import (
+    _geom_bbox,
     _intersecting_counties,
     _tiv_for_row,
-    geometry_bbox,
     point_in_geometry,
 )
 from app.exposure.edm_lineage import parquet_paths_for_programme
@@ -213,7 +213,9 @@ _DEFAULT_SHAPE_DAMAGE_BY_PERIL: dict[str, float] = {
 
 def _shape_county_overlap_map(geom: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
     """Return ({geoid: fraction_inside_shape}, sorted_usps_states) for counties touching `geom`."""
-    bbox = geometry_bbox(geom)
+    bbox = _geom_bbox(geom)
+    if bbox is None:
+        return {}, []
     candidates = _intersecting_counties(bbox)
     fracs: dict[str, float] = {}
     states: set[str] = set()
@@ -338,7 +340,9 @@ def compute_drawn_shape_tiv(
     """Quick in-shape TIV preview across scoped programmes (location Parquet + county fallback)."""
     if not isinstance(geometry, dict) or geometry.get("type") not in ("Polygon", "MultiPolygon"):
         raise ValueError("shape geometry must be a GeoJSON Polygon or MultiPolygon")
-    shape_bbox = geometry_bbox(geometry)
+    shape_bbox = _geom_bbox(geometry)
+    if shape_bbox is None:
+        raise ValueError("shape geometry has no coordinates")
     county_fracs, states = _shape_county_overlap_map(geometry)
     peril_norm = peril.strip().upper() if peril and peril.strip() and peril.strip().upper() != "ALL" else None
     status_set = (
@@ -429,7 +433,9 @@ def run_portfolio_stress_test(
     if req.event_kind == "SHAPE":
         if not isinstance(req.shape_geometry, dict) or req.shape_geometry.get("type") not in ("Polygon", "MultiPolygon"):
             raise ValueError("shapeGeometry (GeoJSON Polygon or MultiPolygon) is required for eventKind='SHAPE'")
-        shape_bbox = geometry_bbox(req.shape_geometry)
+        shape_bbox = _geom_bbox(req.shape_geometry)
+        if shape_bbox is None:
+            raise ValueError("shapeGeometry has no coordinates")
         shape_county_fracs, shape_states = _shape_county_overlap_map(req.shape_geometry)
         raw_tiv_peril = (req.shape_peril_tiv or "").strip().upper()
         shape_peril_tiv = raw_tiv_peril if raw_tiv_peril and raw_tiv_peril != "ALL" else None

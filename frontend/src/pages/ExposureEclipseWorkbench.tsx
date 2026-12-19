@@ -1555,6 +1555,22 @@ export function ExposureEclipseWorkbench({
     return null;
   }, [drawnPolygon, drawVertices]);
 
+  const simRegionPerilsQ = useQuery({
+    queryKey: ['simSetRegionPerils'],
+    queryFn: () =>
+      fetchJson<{ regionPerils: string[]; regions: string[]; perils: string[] }>('/api/burn-cost/region-perils'),
+    staleTime: 10 * 60_000,
+  });
+
+  const simRegionPerilOptions = useMemo(() => {
+    const raw = (simRegionPerilsQ.data?.regionPerils ?? []).filter((rp) => !rp.endsWith('-CY'));
+    if (!latchedShapeTivPeril) return raw;
+    const suffix = `-${latchedShapeTivPeril}`;
+    const matching = raw.filter((rp) => rp.endsWith(suffix));
+    const rest = raw.filter((rp) => !rp.endsWith(suffix));
+    return [...matching, ...rest];
+  }, [simRegionPerilsQ.data, latchedShapeTivPeril]);
+
   const drawnShapeTivQ = useQuery({
     queryKey: ['drawnShapeTiv', effectiveDrawnPolygon, latchedShapeTivPeril, portStatuses],
     queryFn: () =>
@@ -1618,6 +1634,38 @@ export function ExposureEclipseWorkbench({
     const features: GeoJSON.Feature[] = [];
     if (wfRadiusQ.data?.circleGeoJson?.features?.length) {
       features.push(...wfRadiusQ.data.circleGeoJson.features);
+    } else {
+      // Render the exact geodesic circle immediately on click / radius change without waiting on the API
+      const earthMiles = 3958.7613;
+      const latR = (wfRadiusCenter.lat * Math.PI) / 180;
+      const lonR = (wfRadiusCenter.lon * Math.PI) / 180;
+      const angDist = Math.max(0, wfRadiusMiles) / earthMiles;
+      const steps = 72;
+      const ring: [number, number][] = [];
+      for (let i = 0; i <= steps; i += 1) {
+        const brg = (2 * Math.PI * i) / steps;
+        const lat2 = Math.asin(
+          Math.max(
+            -1,
+            Math.min(
+              1,
+              Math.sin(latR) * Math.cos(angDist) + Math.cos(latR) * Math.sin(angDist) * Math.cos(brg),
+            ),
+          ),
+        );
+        const lon2 =
+          lonR +
+          Math.atan2(
+            Math.sin(brg) * Math.sin(angDist) * Math.cos(latR),
+            Math.cos(angDist) - Math.sin(latR) * Math.sin(lat2),
+          );
+        ring.push([Number(((lon2 * 180) / Math.PI).toFixed(5)), Number(((lat2 * 180) / Math.PI).toFixed(5))]);
+      }
+      features.push({
+        type: 'Feature',
+        properties: { radiusMiles: wfRadiusMiles, centerLat: wfRadiusCenter.lat, centerLon: wfRadiusCenter.lon },
+        geometry: { type: 'Polygon', coordinates: [ring] },
+      });
     }
     features.push({
       type: 'Feature',
@@ -3434,7 +3482,9 @@ export function ExposureEclipseWorkbench({
                       <div style={{ color: '#94a3b8' }}>Computing in-shape TIV…</div>
                     ) : drawnShapeTivQ.isError ? (
                       <div style={{ color: '#fca5a5', fontSize: 11 }}>
-                        Could not compute in-shape TIV yet — try again in a moment.
+                        {drawnShapeTivQ.error instanceof Error
+                          ? drawnShapeTivQ.error.message
+                          : 'Could not compute in-shape TIV.'}
                       </div>
                     ) : drawnShapeTivQ.data ? (
                       <div
@@ -3474,26 +3524,29 @@ export function ExposureEclipseWorkbench({
                       </div>
                     )}
 
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: 6 }}>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: '#cbd5e1' }}>
-                        Event Peril (Structure Filter)
+                        Simulation Set Region-Peril
                         <select
                           className="ee-select"
-                          value={shapeEventPeril}
+                          value={shapeRegionPerilOverride}
                           onChange={(e) => {
-                            const p = e.target.value;
+                            const rp = e.target.value;
+                            setShapeRegionPerilOverride(rp);
+                            const p = rp ? rp.split('-').pop() || latchedShapeTivPeril || 'CS' : (latchedShapeTivPeril || 'CS');
                             setShapeEventPeril(p);
-                            setShapeDamagePct(p === 'CS' ? 20 : p === 'WF' ? 35 : p === 'EQ' ? 15 : p === 'WS' ? 10 : 12);
+                            setShapeDamagePct(p === 'CS' || p === 'SCS' ? 20 : p === 'WF' ? 35 : p === 'EQ' ? 15 : p === 'WS' ? 10 : 12);
                           }}
                           style={{ fontSize: 11 }}
                         >
-                          {EVENT_PERIL_OPTIONS.map((o) => (
-                            <option key={o.code} value={o.code}>{o.label}</option>
+                          <option value="">Auto ({latchedShapeTivPeril ?? 'peril'} + states)</option>
+                          {simRegionPerilOptions.map((rp) => (
+                            <option key={rp} value={rp}>{rp}</option>
                           ))}
                         </select>
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: '#cbd5e1' }}>
-                        Damage Ratio (%)
+                        Damage (%)
                         <input
                           type="number"
                           min={0}
@@ -3507,18 +3560,6 @@ export function ExposureEclipseWorkbench({
                       </label>
                     </div>
 
-                    <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: '#cbd5e1' }}>
-                      Region-Peril Tag (optional — blank = auto from states)
-                      <input
-                        type="text"
-                        placeholder={`e.g. US-MW-${shapeEventPeril}`}
-                        value={shapeRegionPerilOverride}
-                        onChange={(e) => setShapeRegionPerilOverride(e.target.value.toUpperCase())}
-                        className="ee-select"
-                        style={{ fontSize: 11 }}
-                      />
-                    </label>
-
                     <button
                       type="button"
                       className="ee-btn ee-btn-amber"
@@ -3527,13 +3568,16 @@ export function ExposureEclipseWorkbench({
                         setDrawnPolygon(effectiveDrawnPolygon);
                         setMapToolMode('default');
                         const rpTrim = shapeRegionPerilOverride.trim();
+                        const resolvedPeril = rpTrim
+                          ? (rpTrim.split('-').pop() || latchedShapeTivPeril || shapeEventPeril || 'CS')
+                          : (latchedShapeTivPeril || shapeEventPeril || 'CS');
                         stressMut.mutate(
                           {
                             eventKind: 'SHAPE',
-                            eventName: `Drawn ${shapeEventPeril} Shape (${shapeDamagePct}% DR)`,
+                            eventName: `Drawn ${rpTrim || resolvedPeril} Shape (${shapeDamagePct}% DR)`,
                             shapeGeometry: effectiveDrawnPolygon,
                             shapePerilTiv: latchedShapeTivPeril,
-                            eventPeril: shapeEventPeril,
+                            eventPeril: resolvedPeril,
                             eventRegionPerils: rpTrim ? [rpTrim] : undefined,
                             damageRatio: shapeDamagePct / 100,
                           },
@@ -3632,6 +3676,12 @@ export function ExposureEclipseWorkbench({
                     </div>
                   ) : wfRadiusQ.isFetching ? (
                     <div style={{ color: '#94a3b8' }}>Aggregating wildfire TIV within {wfRadiusMiles} mi…</div>
+                  ) : wfRadiusQ.isError ? (
+                    <div style={{ color: '#fca5a5', fontSize: 11 }}>
+                      {wfRadiusQ.error instanceof Error
+                        ? wfRadiusQ.error.message
+                        : 'Could not aggregate wildfire radius TIV.'}
+                    </div>
                   ) : wfRadiusQ.data ? (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                       <div style={{ fontSize: 10, color: '#94a3b8' }}>

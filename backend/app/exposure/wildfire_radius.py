@@ -30,8 +30,8 @@ from app.exposure.edm_store import column_as_pylist, iter_parquet_batches, numer
 from app.exposure.hurricane_impact import county_geo
 from app.exposure.overlays import fetch_live_wildfire
 from app.exposure.shape_tiv import (
+    _geom_bbox,
     _intersecting_counties,
-    geometry_bbox,
     point_in_geometry,
 )
 from app.models.common import CamelModel
@@ -184,7 +184,7 @@ def extract_matched_wildfires(
                     "distanceMiles": round(min_dist, 1),
                     "lat": round(clat, 4),
                     "lon": round(clon, 4),
-                    "bbox": geometry_bbox(geom),
+                    "bbox": _geom_bbox(geom) or (-180.0, -90.0, 180.0, 90.0),
                     "geometry": geom,
                 }
             )
@@ -216,7 +216,9 @@ def evaluate_wildfire_radius_clause(
     - `circleTivM`: Total Wildfire TIV sitting anywhere inside the radius circle.
     """
     circle_geom = geodesic_circle_polygon(req.center_lat, req.center_lon, req.radius_miles)
-    circle_bbox = geometry_bbox(circle_geom)
+    circle_bbox = _geom_bbox(circle_geom)
+    if circle_bbox is None:
+        raise ValueError("Could not build radius circle geometry")
     matched_fires = extract_matched_wildfires(
         req.center_lat,
         req.center_lon,
