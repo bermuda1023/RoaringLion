@@ -1546,15 +1546,24 @@ export function ExposureEclipseWorkbench({
   // Latched peril TIV from the top-of-page peril filter (no separate dropdown needed)
   const latchedShapeTivPeril = activePerils.length === 1 ? activePerils[0] : null;
 
+  // Auto-closed polygon: uses loaded GeoJSON polygon or automatically closes 3+ drawn vertices
+  const effectiveDrawnPolygon = useMemo<GeoJSON.Polygon | GeoJSON.MultiPolygon | null>(() => {
+    if (drawnPolygon) return drawnPolygon;
+    if (drawVertices.length >= 3) {
+      return { type: 'Polygon', coordinates: [[...drawVertices, drawVertices[0]]] };
+    }
+    return null;
+  }, [drawnPolygon, drawVertices]);
+
   const drawnShapeTivQ = useQuery({
-    queryKey: ['drawnShapeTiv', drawnPolygon, latchedShapeTivPeril, portStatuses],
+    queryKey: ['drawnShapeTiv', effectiveDrawnPolygon, latchedShapeTivPeril, portStatuses],
     queryFn: () =>
-      postJson<DrawnShapeTivResponse>('/api/exposure/shape-tiv', {
-        geometry: drawnPolygon,
+      postJson<DrawnShapeTivResponse>('/api/exposure/drawn-shape-tiv', {
+        geometry: effectiveDrawnPolygon,
         peril: latchedShapeTivPeril,
         statuses: portStatuses.length ? portStatuses : ['ALL'],
       }),
-    enabled: Boolean(drawnPolygon),
+    enabled: Boolean(effectiveDrawnPolygon),
     staleTime: 30_000,
   });
 
@@ -2917,7 +2926,7 @@ export function ExposureEclipseWorkbench({
                 }}
               >
                 <span style={{ fontWeight: 700, color: 'var(--ee-ink-500)', fontSize: 10.5 }}>Risk:</span>
-                {(['tornado', 'hail', 'wildfire'] as const).map((h) => (
+                {(['tornado', 'hail'] as const).map((h) => (
                   <button
                     key={h}
                     type="button"
@@ -2925,7 +2934,7 @@ export function ExposureEclipseWorkbench({
                     style={
                       activeHazard === h
                         ? {
-                            background: h === 'tornado' ? '#dc2626' : h === 'hail' ? '#3730a3' : '#b45309',
+                            background: h === 'tornado' ? '#dc2626' : '#3730a3',
                             borderColor: 'transparent',
                             color: '#fff',
                           }
@@ -2933,7 +2942,7 @@ export function ExposureEclipseWorkbench({
                     }
                     onClick={() => setActiveHazard((prev) => (prev === h ? null : h))}
                   >
-                    {h === 'tornado' ? 'Tornado' : h === 'hail' ? 'Hail' : 'Wildfire'}
+                    {h === 'tornado' ? 'Tornado' : 'Hail'}
                   </button>
                 ))}
               </div>
@@ -3342,7 +3351,7 @@ export function ExposureEclipseWorkbench({
             )}
 
             {/* Floating Drawn Shape & Deterministic Stress Panel */}
-            {(mapToolMode === 'draw-shape' || Boolean(drawnPolygon)) && (
+            {(mapToolMode === 'draw-shape' || Boolean(effectiveDrawnPolygon)) && (
               <div
                 data-testid="ee-drawn-shape-panel"
                 style={{
@@ -3375,6 +3384,16 @@ export function ExposureEclipseWorkbench({
                         e.target.value = '';
                       }}
                     />
+                    {drawVertices.length > 0 && !drawnPolygon && (
+                      <button
+                        type="button"
+                        className="ee-chip"
+                        style={{ fontSize: 10, padding: '1px 6px' }}
+                        onClick={() => setDrawVertices((prev) => prev.slice(0, -1))}
+                      >
+                        Undo Pt
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="ee-chip"
@@ -3398,39 +3417,25 @@ export function ExposureEclipseWorkbench({
                   </div>
                 </div>
 
-                {!drawnPolygon ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div style={{ color: '#cbd5e1', fontSize: 11 }}>
-                      Click on the map to trace a polygon (e.g. tornado track). Double-click or click{' '}
-                      <strong>Close Shape</strong> when done ({drawVertices.length} pts).
-                    </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="ee-btn ee-btn-amber"
-                        disabled={drawVertices.length < 3}
-                        onClick={handleCloseDrawnShape}
-                      >
-                        Close Shape ({drawVertices.length} pts)
-                      </button>
-                      <button
-                        type="button"
-                        className="ee-chip"
-                        disabled={drawVertices.length === 0}
-                        onClick={() => setDrawVertices((prev) => prev.slice(0, -1))}
-                      >
-                        Undo Pt
-                      </button>
-                    </div>
+                {!effectiveDrawnPolygon ? (
+                  <div style={{ color: '#cbd5e1', fontSize: 11 }}>
+                    Click at least 3 points on the map to form a closed shape ({drawVertices.length}/3 pts), or load a GeoJSON file.
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     <div style={{ fontSize: 11, color: '#cbd5e1' }}>
                       TIV Peril (from top filter):{' '}
                       <strong style={{ color: '#e2e8f0' }}>{latchedShapeTivPeril ?? 'ALL (max across perils)'}</strong>
+                      {mapToolMode === 'draw-shape' && (
+                        <span style={{ color: '#94a3b8' }}> · {drawVertices.length} pts (auto-closed)</span>
+                      )}
                     </div>
                     {drawnShapeTivQ.isFetching ? (
                       <div style={{ color: '#94a3b8' }}>Computing in-shape TIV…</div>
+                    ) : drawnShapeTivQ.isError ? (
+                      <div style={{ color: '#fca5a5', fontSize: 11 }}>
+                        Could not compute in-shape TIV yet — try again in a moment.
+                      </div>
                     ) : drawnShapeTivQ.data ? (
                       <div
                         style={{
@@ -3451,16 +3456,16 @@ export function ExposureEclipseWorkbench({
                         <div>
                           <div style={{ fontSize: 10, color: '#94a3b8' }}>Programmes / States</div>
                           <strong>
-                            {drawnShapeTivQ.data.programmesImpacted} ·{' '}
-                            {drawnShapeTivQ.data.statesTouched.slice(0, 4).join(', ') || '—'}
+                            {drawnShapeTivQ.data.programmesImpacted ?? 0} ·{' '}
+                            {(drawnShapeTivQ.data.statesTouched ?? []).slice(0, 4).join(', ') || '—'}
                           </strong>
                         </div>
                       </div>
                     ) : null}
 
-                    {drawnShapeTivQ.data && drawnShapeTivQ.data.byClient.length > 0 && (
+                    {drawnShapeTivQ.data && (drawnShapeTivQ.data.byClient ?? []).length > 0 && (
                       <div style={{ maxHeight: 110, overflowY: 'auto', fontSize: 11 }}>
-                        {drawnShapeTivQ.data.byClient.slice(0, 8).map((cl) => (
+                        {(drawnShapeTivQ.data.byClient ?? []).slice(0, 8).map((cl) => (
                           <div key={cl.cedentName} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', borderBottom: '1px solid rgba(148,163,184,0.15)' }}>
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 210 }}>{cl.cedentName}</span>
                             <strong style={{ color: '#5eead4' }}>{fmtMoneyM(cl.tivM, 1)}</strong>
@@ -3519,12 +3524,14 @@ export function ExposureEclipseWorkbench({
                       className="ee-btn ee-btn-amber"
                       disabled={stressMut.isPending}
                       onClick={() => {
+                        setDrawnPolygon(effectiveDrawnPolygon);
+                        setMapToolMode('default');
                         const rpTrim = shapeRegionPerilOverride.trim();
                         stressMut.mutate(
                           {
                             eventKind: 'SHAPE',
                             eventName: `Drawn ${shapeEventPeril} Shape (${shapeDamagePct}% DR)`,
-                            shapeGeometry: drawnPolygon,
+                            shapeGeometry: effectiveDrawnPolygon,
                             shapePerilTiv: latchedShapeTivPeril,
                             eventPeril: shapeEventPeril,
                             eventRegionPerils: rpTrim ? [rpTrim] : undefined,
@@ -3539,7 +3546,7 @@ export function ExposureEclipseWorkbench({
                         );
                       }}
                     >
-                      {stressMut.isPending ? 'Pushing Through Structures…' : 'Push Shape Through Book Structures →'}
+                      {stressMut.isPending ? 'Running Through Structures…' : 'Run Shape Through Book Structures →'}
                     </button>
                   </div>
                 )}

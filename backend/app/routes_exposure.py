@@ -252,7 +252,7 @@ def create_exposure_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @router.post("/api/exposure/shape-tiv")
+    @router.post("/api/exposure/drawn-shape-tiv")
     def post_drawn_shape_tiv(payload: dict) -> dict:
         """Compute in-shape TIV across scoped programmes (latched to the active top-bar peril filter)."""
         geom = payload.get("geometry")
