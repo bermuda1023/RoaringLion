@@ -19,6 +19,7 @@ class TechnicalPricingRequest(CamelModel):
     allocated_capital_m: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
     limit_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
     expected_rip_m: float = Field(default=0.0, ge=0, le=1_000_000, allow_inf_nan=False)
+    expected_rip_ratio: float | None = Field(default=None, ge=0, le=10, allow_inf_nan=False)
     target_return_on_capital: float = Field(default=0.14, ge=0, le=2, allow_inf_nan=False)
     brokerage_pct: float = Field(default=0.10, ge=0, le=0.9, allow_inf_nan=False)
     fronting_and_tax_pct: float = Field(default=0.03, ge=0, le=0.9, allow_inf_nan=False)
@@ -45,14 +46,15 @@ def _premium_load_denominator(expense_ratio: float) -> float:
 
 
 def _rip_premium_ratio(req: TechnicalPricingRequest) -> float:
-    """RIP as a fraction of premium, taken from the quoted rate rather than subtracted as a fixed dollar.
+    """RIP as a fraction of deposit premium, independent of quote when `expected_rip_ratio` is supplied.
 
-    Reinstatement premium is proportional to the deposit being solved. Subtracting a
-    previously observed dollar amount from the numerator, then dividing by the expense
-    load, counts that credit twice. The ratio is expected RIP divided by the quoted
-    premium when both a rate and a limit are known. With no observation the ratio is
-    zero: an absolute RIP is not a solvable credit.
+    Reinstatement premium is proportional to the deposit being solved. When the caller
+    passes `expected_rip_ratio` (expected reinstated limit fraction * rip_rate from the
+    DAG), unquoted layers still receive exact reinstatement credit. Otherwise falls back
+    to `expected_rip_m / quoted_premium` when both a quoted rate and limit are known.
     """
+    if req.expected_rip_ratio is not None:
+        return max(0.0, float(req.expected_rip_ratio))
     if req.expected_rip_m <= 1e-12 or req.quoted_rol_pct is None or req.limit_m <= 1e-12:
         return 0.0
     quoted = req.limit_m * float(req.quoted_rol_pct) / 100.0

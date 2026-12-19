@@ -574,18 +574,18 @@ def holland_wind_kt(
     r50_quads: tuple[int, int, int, int] | None = None,
     r34_quads: tuple[int, int, int, int] | None = None,
 ) -> float:
-    """Parametric Holland (1980) wind (kt) with a Vmax-anchored translational asymmetry.
+    """Parametric Holland (1980) wind (kt) with Earth-relative Vmax-anchored asymmetry.
 
-    Inside Rmax the point felt the eyewall, so the experienced peak is Vmax plus the full
-    right-of-track boost. Outside Rmax the Holland profile (or the published quadrant radii)
-    starts at that same value and decays, so the field is continuous at Rmax. The boost is
-    ``0.5 * V_t * cos(bearing - (heading + 90))`` and is scaled by V(r) / Vmax outside Rmax.
+    NOAA HURDAT2 ``vmax_kt`` is already Earth-relative (including right-front forward
+    motion). Anchoring the translational term as ``0.5 * V_t * (cos(rel_angle) - 1)``
+    peaks at ``Vmax`` in the right-front eyewall, drops to ``Vmax - V_t`` on the left-rear
+    side, and decays continuously outside ``Rmax`` via Holland B or published quadrant radii.
     """
     if vmax_kt < 34.0 or distance_nm < 0 or rmax_nm <= 0:
         return 0.0
 
     rel_angle = math.radians(bearing_deg - (heading_deg + 90.0))
-    asym_boost = 0.5 * max(0.0, min(forward_speed_kt, 30.0)) * math.cos(rel_angle)
+    asym_boost = 0.5 * max(0.0, min(forward_speed_kt, 30.0)) * (math.cos(rel_angle) - 1.0)
     v_rmax = float(vmax_kt) + asym_boost
 
     if distance_nm <= rmax_nm + 1e-9:

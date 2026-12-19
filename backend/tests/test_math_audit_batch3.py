@@ -505,6 +505,11 @@ def test_m22_holland_is_continuous_and_the_track_is_interpolated():
     assert just_outside == pytest.approx(at, abs=0.05)
     # The old profile jumped by 0.4 of the boost (2.4 kt) at Rmax.
     assert abs(just_outside - at) < 0.5
+    # Right-front eyewall peaks at Earth-relative HURDAT2 Vmax (never artificially above it),
+    # while the left-rear quadrant drops by the full translational speed Vt.
+    assert at == pytest.approx(130.0, abs=1e-6)
+    left_rear = holland_wind_kt(18.0, 130.0, 18.0, bearing_deg=270.0, heading_deg=0.0, forward_speed_kt=12.0)
+    assert left_rear == pytest.approx(118.0, abs=1e-6)
 
     core = holland_wind_kt(15.0, 130.0, 18.0)
     mid = holland_wind_kt(60.0, 130.0, 18.0)

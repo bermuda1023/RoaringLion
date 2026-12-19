@@ -295,6 +295,45 @@ def _feeder_metadata(in_edges: list[Any], nodes_by_id: dict[str, Any]) -> tuple[
     return sources[0].node_id, "", " + ".join(s.label for s in sources)
 
 
+def _unit_rip_ratio(
+    in_edges: list[Any],
+    nodes_by_id: dict[str, Any],
+    ann: np.ndarray,
+    rip: np.ndarray,
+    upstream_share: float,
+    upstream_premium: float | None,
+) -> float | None:
+    """Expected reinstatement premium per $1 of deposit premium, even when no quote is stored."""
+    if upstream_share <= 1e-12:
+        return None
+    if upstream_premium is not None and upstream_premium > 1e-12:
+        if len(rip) == 0:
+            return 0.0
+        return max(0.0, (float(np.mean(rip)) / upstream_share) / upstream_premium)
+    if len(in_edges) != 1:
+        return None
+    src = nodes_by_id.get(in_edges[0].source)
+    if src is None or src.node_type != NodeType.OCC_XL:
+        return None
+    p = src.params or {}
+    occ_limit = _opt_float(p.get("occLimit"))
+    rip_rate = _opt_float(p.get("ripRate"))
+    if occ_limit is None or occ_limit <= 1e-12 or rip_rate is None or rip_rate <= 1e-12:
+        return 0.0
+    ann_100 = np.asarray(ann, dtype=np.float64) / upstream_share
+    if ann_100.size == 0:
+        return 0.0
+    raw_reinst = p.get("reinstatements")
+    if raw_reinst is None or (isinstance(raw_reinst, str) and not raw_reinst.strip()):
+        reinstated = np.maximum(ann_100, 0.0)
+    else:
+        reinst_count = max(0.0, float(raw_reinst))
+        if reinst_count <= 1e-12:
+            return 0.0
+        reinstated = np.minimum(np.maximum(ann_100, 0.0), reinst_count * occ_limit)
+    return max(0.0, float(np.mean(reinstated)) / occ_limit * rip_rate)
+
+
 def compute_pricing_economics(
     link: PricingLink,
     in_edges: list[Any],
@@ -381,12 +420,14 @@ def compute_pricing_economics(
     if our_limit_val and our_limit_val > 0 and not link.is_hedge:
         from app.engine.pricing_periods_fx import TechnicalPricingRequest, compute_technical_pricing
 
+        unit_rip_ratio = _unit_rip_ratio(in_edges, nodes_by_id, ann, rip, upstream_share, upstream_premium)
         tech = compute_technical_pricing(
             TechnicalPricingRequest(
                 expected_loss_m=max(0.0, exp_loss),
                 allocated_capital_m=max(0.0, our_tvar),
                 limit_m=our_limit_val,
                 expected_rip_m=max(0.0, exp_rip),
+                expected_rip_ratio=unit_rip_ratio,
                 brokerage_pct=max(0.0, min(0.9, link.brokerage_pct)),
                 quoted_rol_pct=(rol * 100.0) if rol is not None else None,
             )

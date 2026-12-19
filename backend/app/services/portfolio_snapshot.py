@@ -850,33 +850,51 @@ def _rolled_up_programme_events(
     return total
 
 
+_EVENT_KEY_DTYPE = np.dtype([("t", np.int64), ("e", np.int64)])
+
+
+def _pack_event_keys(trial_ids: np.ndarray, event_ids: np.ndarray) -> np.ndarray:
+    keys = np.empty(len(trial_ids), dtype=_EVENT_KEY_DTYPE)
+    keys["t"] = np.asarray(trial_ids, dtype=np.int64)
+    keys["e"] = np.asarray(event_ids, dtype=np.int64)
+    return keys
+
+
+def _build_house_event_index(house: YeltTable) -> tuple[np.ndarray, np.ndarray]:
+    """Sorted (trial_id, event_id) keys and stable row indices for vectorized UNL scatter."""
+    keys = _pack_event_keys(house.trial_ids, house.event_ids)
+    order = np.argsort(keys, kind="stable")
+    return keys[order], order
+
+
 def _accumulate_unl_events(
     total: np.ndarray,
     house: YeltTable,
     contrib: np.ndarray,
     prog_yelt: YeltTable,
+    house_index: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
     """Add one programme's events onto the house index.
 
     Matching shapes add in place. A different event count is scattered by trial and
-    event id. Events the house catalogue does not contain are left out. Nothing is
-    invented for a missing loss file.
+    event id via vectorized binary search. Events the house catalogue does not contain
+    are left out. Nothing is invented for a missing loss file.
     """
     arr = np.asarray(contrib, dtype=np.float64)
     if arr.shape == total.shape:
         total += arr
         return
-    if arr.ndim != 1 or prog_yelt.trial_ids.shape[0] != arr.shape[0]:
+    if arr.ndim != 1 or arr.size == 0 or prog_yelt.trial_ids.shape[0] != arr.shape[0]:
         return
-    if house.trial_ids.shape[0] != total.shape[0] or house.event_ids.shape[0] != total.shape[0]:
+    if house.trial_ids.shape[0] != total.shape[0] or house.event_ids.shape[0] != total.shape[0] or total.size == 0:
         return
-    index: dict[tuple[int, int], int] = {}
-    for i, (trial, event) in enumerate(zip(house.trial_ids.tolist(), house.event_ids.tolist())):
-        index[(int(trial), int(event))] = i
-    for i, (trial, event) in enumerate(zip(prog_yelt.trial_ids.tolist(), prog_yelt.event_ids.tolist())):
-        dest = index.get((int(trial), int(event)))
-        if dest is not None:
-            total[dest] += float(arr[i])
+    sorted_keys, order = house_index if house_index is not None else _build_house_event_index(house)
+    prog_keys = _pack_event_keys(prog_yelt.trial_ids, prog_yelt.event_ids)
+    pos = np.searchsorted(sorted_keys, prog_keys, side="right") - 1
+    valid = (pos >= 0) & (sorted_keys[np.maximum(pos, 0)] == prog_keys)
+    if np.any(valid):
+        dest = order[pos[valid]]
+        np.add.at(total, dest, arr[valid])
 
 
 def compute_unl_portfolio_events(
@@ -904,6 +922,7 @@ def compute_unl_portfolio_events(
         )
 
     total = np.zeros_like(yelt.losses, dtype=np.float64)
+    house_index: tuple[np.ndarray, np.ndarray] | None = None
     sig_parts: list[dict[str, Any]] = []
     for prog in sorted(deals, key=lambda p: p.programme_id):
         prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
@@ -920,7 +939,9 @@ def compute_unl_portfolio_events(
         ev_map = vecs["events"][view.value]
         contrib = _rolled_up_programme_events(prog, ev_map, catalog)
         if contrib is not None:
-            _accumulate_unl_events(total, yelt, contrib, prog_yelt)
+            if contrib.shape != total.shape and house_index is None and total.size > 0:
+                house_index = _build_house_event_index(yelt)
+            _accumulate_unl_events(total, yelt, contrib, prog_yelt, house_index=house_index)
         layer_ids = [n.node_id for n in _layer_nodes(prog)]
         sig_parts.append({
             "id": prog.programme_id,

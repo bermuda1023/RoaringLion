@@ -425,6 +425,25 @@ def test_m12_technical_premium_solves_rip_without_subtracting_it_from_loss():
     assert priced.components_m["lessExpectedRip"] == pytest.approx(round(-(2.0 / 20.0) * (10.0 / 0.60), 4))
     assert priced.technical_premium_m != pytest.approx((10.0 - 2.0) / 0.50)
 
+    # Unquoted deals still receive reinstatement credit when expected_rip_ratio is supplied.
+    unquoted = compute_technical_pricing(
+        TechnicalPricingRequest(
+            expected_loss_m=10.0,
+            allocated_capital_m=0.0,
+            limit_m=100.0,
+            target_return_on_capital=0.0,
+            brokerage_pct=0.40,
+            fronting_and_tax_pct=0.05,
+            operating_expense_pct=0.03,
+            margin_pct=0.02,
+            expected_rip_m=0.0,
+            expected_rip_ratio=0.10,
+            quoted_rol_pct=None,
+        )
+    )
+    assert unquoted.technical_premium_m == pytest.approx(round(10.0 / 0.60, 4))
+    assert unquoted.rate_adequacy_pct is None
+
 
 def test_m15_covariance_and_return_period_roc_include_trial_rip():
     assumed = _book_row(expected_rip_1x=2.0, profit_1x=4.0, prem_1x=4.0, el_1x=2.0)
