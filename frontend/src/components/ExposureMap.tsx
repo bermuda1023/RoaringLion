@@ -94,6 +94,8 @@ const IMPACT_COUNTY_SRC = 'ee-hurricane-impact-counties';
 const HURR_MULTI_SRC = 'ee-hurricanes-multi';
 const HURR_MULTI_PTS_SRC = 'ee-hurricanes-multi-pts';
 const IMPACT_FOCUS_SRC = 'ee-hurricane-focus-county';
+const DRAWN_SHAPE_SRC = 'ee-drawn-shape';
+const WF_RADIUS_SRC = 'ee-wf-radius';
 
 export interface HurricaneImpactOverlay {
   geojson: GeoJSON.FeatureCollection;
@@ -288,6 +290,12 @@ interface ExposureMapProps {
   hurricaneImpact?: HurricaneImpactOverlay | null;
   focusedCounty?: { geoid: string; name: string; state: string; lat: number; lon: number } | null;
   weatherLayers?: WeatherLayersProps | null;
+  interactionMode?: 'default' | 'draw-shape' | 'wildfire-radius';
+  drawnShapeGeoJson?: GeoJSON.FeatureCollection | null;
+  wildfireRadiusGeoJson?: GeoJSON.FeatureCollection | null;
+  onMapDrawVertex?: (lon: number, lat: number) => void;
+  onMapDrawFinish?: () => void;
+  onRadiusCenterPick?: (lon: number, lat: number) => void;
 }
 
 type Grain = 'state' | 'county';
@@ -426,7 +434,21 @@ export function ExposureMap({
   hurricaneImpact = null,
   focusedCounty = null,
   weatherLayers = null,
+  interactionMode = 'default',
+  drawnShapeGeoJson = null,
+  wildfireRadiusGeoJson = null,
+  onMapDrawVertex,
+  onMapDrawFinish,
+  onRadiusCenterPick,
 }: ExposureMapProps) {
+  const interactionModeRef = useRef(interactionMode);
+  interactionModeRef.current = interactionMode;
+  const onDrawVertexRef = useRef(onMapDrawVertex);
+  onDrawVertexRef.current = onMapDrawVertex;
+  const onDrawFinishRef = useRef(onMapDrawFinish);
+  onDrawFinishRef.current = onMapDrawFinish;
+  const onRadiusPickRef = useRef(onRadiusCenterPick);
+  onRadiusPickRef.current = onRadiusCenterPick;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
@@ -877,6 +899,77 @@ export function ExposureMap({
         type: 'line',
         source: FLOOD_SRC,
         paint: { 'line-color': '#1e3a8a', 'line-width': 1.4 },
+      });
+
+      // Custom drawn shape overlay (tornado path, hail swath, arbitrary polygon)
+      map.addSource(DRAWN_SHAPE_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${DRAWN_SHAPE_SRC}-fill`,
+        type: 'fill',
+        source: DRAWN_SHAPE_SRC,
+        filter: ['==', '$type', 'Polygon'],
+        paint: { 'fill-color': '#7c3aed', 'fill-opacity': 0.24 },
+      });
+      map.addLayer({
+        id: `${DRAWN_SHAPE_SRC}-line`,
+        type: 'line',
+        source: DRAWN_SHAPE_SRC,
+        paint: {
+          'line-color': '#6d28d9',
+          'line-width': 2.5,
+          'line-dasharray': [2, 1.5],
+        },
+      });
+      map.addLayer({
+        id: `${DRAWN_SHAPE_SRC}-pts`,
+        type: 'circle',
+        source: DRAWN_SHAPE_SRC,
+        filter: ['==', '$type', 'Point'],
+        paint: {
+          'circle-radius': 4.5,
+          'circle-color': '#ffffff',
+          'circle-stroke-color': '#6d28d9',
+          'circle-stroke-width': 2,
+        },
+      });
+
+      // Wildfire Radius Clause circle & center point
+      map.addSource(WF_RADIUS_SRC, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: `${WF_RADIUS_SRC}-fill`,
+        type: 'fill',
+        source: WF_RADIUS_SRC,
+        filter: ['==', '$type', 'Polygon'],
+        paint: { 'fill-color': '#f97316', 'fill-opacity': 0.14 },
+      });
+      map.addLayer({
+        id: `${WF_RADIUS_SRC}-line`,
+        type: 'line',
+        source: WF_RADIUS_SRC,
+        filter: ['==', '$type', 'Polygon'],
+        paint: {
+          'line-color': '#c2410c',
+          'line-width': 2.4,
+          'line-dasharray': [3, 2],
+        },
+      });
+      map.addLayer({
+        id: `${WF_RADIUS_SRC}-center`,
+        type: 'circle',
+        source: WF_RADIUS_SRC,
+        filter: ['==', '$type', 'Point'],
+        paint: {
+          'circle-radius': 6,
+          'circle-color': '#ea580c',
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.2,
+        },
       });
 
       map.addSource(HURR_SWATH_SRC, {
@@ -1612,6 +1705,14 @@ export function ExposureMap({
       map.getCanvas().style.cursor = '';
     };
     const onClick = (e: mapboxgl.MapMouseEvent) => {
+      if (interactionModeRef.current === 'draw-shape') {
+        onDrawVertexRef.current?.(e.lngLat.lng, e.lngLat.lat);
+        return;
+      }
+      if (interactionModeRef.current === 'wildfire-radius') {
+        onRadiusPickRef.current?.(e.lngLat.lng, e.lngLat.lat);
+        return;
+      }
       const outsideHits = map.queryRenderedFeatures(e.point, { layers: [`${OUTSIDE_US}-circles`] });
       const outsideId = outsideHits[0]?.properties?.geographyId;
       if (outsideId && outsideById.has(String(outsideId))) {
@@ -1635,6 +1736,39 @@ export function ExposureMap({
       map.off('click', onClick);
     };
   }, [mapReady, totalTivM, painted, grain, mapDisplay, metric, yoyMode]);
+
+  // Sync custom drawn shape & wildfire radius circle overlays + interactive mode cursor/dblclick
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const drawSrc = map.getSource(DRAWN_SHAPE_SRC) as mapboxgl.GeoJSONSource | undefined;
+    drawSrc?.setData(drawnShapeGeoJson ?? { type: 'FeatureCollection', features: [] });
+  }, [mapReady, drawnShapeGeoJson]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const radSrc = map.getSource(WF_RADIUS_SRC) as mapboxgl.GeoJSONSource | undefined;
+    radSrc?.setData(wildfireRadiusGeoJson ?? { type: 'FeatureCollection', features: [] });
+  }, [mapReady, wildfireRadiusGeoJson]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const canvas = map.getCanvas();
+    canvas.style.cursor = interactionMode === 'default' ? '' : 'crosshair';
+    const onDblClick = (e: mapboxgl.MapMouseEvent) => {
+      if (interactionModeRef.current === 'draw-shape') {
+        e.preventDefault();
+        onDrawFinishRef.current?.();
+      }
+    };
+    map.on('dblclick', onDblClick);
+    return () => {
+      map.off('dblclick', onDblClick);
+      canvas.style.cursor = '';
+    };
+  }, [mapReady, interactionMode]);
 
   useEffect(() => {
     const map = mapRef.current;

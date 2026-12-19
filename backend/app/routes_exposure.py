@@ -40,7 +40,15 @@ from app.exposure.overlays import (
     load_hazard_grid,
 )
 from app.exposure.impact_payload import HurricaneImpactRequest, build_hurricane_impact
-from app.exposure.portfolio_stress import PortfolioStressTestRequest, run_portfolio_stress_test
+from app.exposure.portfolio_stress import (
+    PortfolioStressTestRequest,
+    compute_drawn_shape_tiv,
+    run_portfolio_stress_test,
+)
+from app.exposure.wildfire_radius import (
+    WildfireRadiusClauseRequest,
+    evaluate_wildfire_radius_clause,
+)
 from app.exposure.recon import fetch_live_recon
 from app.exposure.engine import (
     PushExposureRequest,
@@ -241,6 +249,35 @@ def create_exposure_router(
             return run_portfolio_stress_test(req, contracts, linked_edm_by_prog=_edm_map())
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'\"")) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/exposure/shape-tiv")
+    def post_drawn_shape_tiv(payload: dict) -> dict:
+        """Compute in-shape TIV across scoped programmes (latched to the active top-bar peril filter)."""
+        geom = payload.get("geometry")
+        if not isinstance(geom, dict):
+            raise HTTPException(status_code=422, detail="geometry (GeoJSON Polygon or MultiPolygon) is required")
+        peril = payload.get("peril")
+        statuses = payload.get("statuses")
+        contracts = contract_store.list_contracts()
+        try:
+            return compute_drawn_shape_tiv(
+                geometry=geom,
+                contracts=contracts,
+                peril=str(peril) if peril else None,
+                statuses=list(statuses) if isinstance(statuses, list) else None,
+                linked_edm_by_prog=_edm_map(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/exposure/wildfire/radius-clause")
+    def post_wildfire_radius_clause(req: WildfireRadiusClauseRequest) -> dict:
+        """Wildfire-only Radius Clause: aggregate TIV under active burning fires within R miles of a map center."""
+        contracts = contract_store.list_contracts()
+        try:
+            return evaluate_wildfire_radius_clause(req, contracts, linked_edm_by_prog=_edm_map())
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

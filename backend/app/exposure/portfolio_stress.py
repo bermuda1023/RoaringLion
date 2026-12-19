@@ -36,8 +36,22 @@ from app.exposure.hurricane_impact import (
     StormImpact,
     cached_storm_impact,
     client_county_tiv,
+    county_geo,
     normalize_assumptions,
     price_county,
+)
+from app.exposure.shape_tiv import (
+    _intersecting_counties,
+    _tiv_for_row,
+    geometry_bbox,
+    point_in_geometry,
+)
+from app.exposure.edm_lineage import parquet_paths_for_programme
+from app.exposure.edm_schema import ERT_PERILS, net_tiv_column
+from app.exposure.edm_store import column_as_pylist, iter_parquet_batches, numeric_or_zero
+from app.exposure.wildfire_radius import (
+    WildfireRadiusClauseRequest,
+    evaluate_wildfire_radius_clause,
 )
 from app.exposure.hurdat2 import (
     KT_TO_MPH,
@@ -98,7 +112,7 @@ class PortfolioStressTestRequest(CamelModel):
     coastal_bands: list[str] | None = None
 
     # Event definition
-    event_kind: Literal["HURRICANE", "WILDFIRE", "FLOOD", "PRESET", "CUSTOM"] = "HURRICANE"
+    event_kind: Literal["HURRICANE", "WILDFIRE", "FLOOD", "PRESET", "CUSTOM", "SHAPE", "WILDFIRE_RADIUS"] = "HURRICANE"
     event_name: str | None = None
     storm_id: str | None = None
     custom_storm: CustomStormInput | None = None
@@ -106,6 +120,17 @@ class PortfolioStressTestRequest(CamelModel):
     wind_mph: float | None = Field(default=None, ge=0.0, le=250.0)
     damage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     exposed_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    # Drawn-shape footprint (event_kind == "SHAPE")
+    shape_geometry: dict[str, Any] | None = None
+    shape_peril_tiv: str | None = None
+
+    # Wildfire radius clause footprint (event_kind == "WILDFIRE_RADIUS")
+    radius_center_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    radius_center_lon: float | None = Field(default=None, ge=-180.0, le=180.0)
+    radius_miles: float | None = Field(default=None, gt=0.0, le=1000.0)
+    radius_use_circle_tiv: bool = False
+    radius_perimeters: dict[str, Any] | None = None
 
     # Event loss-type tags (auto-inferred if omitted; user-editable for filter-node testing)
     event_peril: str | None = None
@@ -175,6 +200,203 @@ def _dedup_geos(geos: list[ExposureGeoRow]) -> list[ExposureGeoRow]:
     return list(by_gid.values())
 
 
+_DEFAULT_SHAPE_DAMAGE_BY_PERIL: dict[str, float] = {
+    "CS": 0.20,
+    "SCS": 0.20,
+    "WF": 0.35,
+    "FR": 0.35,
+    "FL": 0.12,
+    "EQ": 0.15,
+    "WS": 0.10,
+}
+
+
+def _shape_county_overlap_map(geom: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
+    """Return ({geoid: fraction_inside_shape}, sorted_usps_states) for counties touching `geom`."""
+    bbox = geometry_bbox(geom)
+    candidates = _intersecting_counties(bbox)
+    fracs: dict[str, float] = {}
+    states: set[str] = set()
+    w, s, e, n = bbox
+    for geoid, meta in candidates.items():
+        pts = list(meta.samples) if meta.samples else [(meta.lat, meta.lon)]
+        hits = sum(1 for la, lo in pts if w <= lo <= e and s <= la <= n and point_in_geometry(lo, la, geom))
+        if hits > 0:
+            fracs[geoid] = hits / len(pts)
+            if meta.state:
+                states.add(meta.state.upper())
+        elif w <= meta.lon <= e and s <= meta.lat <= n and point_in_geometry(meta.lon, meta.lat, geom):
+            fracs[geoid] = 1.0 / max(1, len(pts))
+            if meta.state:
+                states.add(meta.state.upper())
+    # If the drawn polygon is very narrow (e.g. thin tornado path between county sample points),
+    # include the nearest county centroid(s) whose bbox overlaps the polygon bbox with a modest footprint share.
+    if not fracs and candidates:
+        cx = 0.5 * (w + e)
+        cy = 0.5 * (s + n)
+        best_geoid = min(
+            candidates.keys(),
+            key=lambda g: (candidates[g].lat - cy) ** 2 + (candidates[g].lon - cx) ** 2,
+        )
+        fracs[best_geoid] = 0.15
+        if candidates[best_geoid].state:
+            states.add(candidates[best_geoid].state.upper())
+    return fracs, sorted(states)
+
+
+def _programme_shape_county_tiv(
+    c: ContractFull,
+    geom: dict[str, Any],
+    shape_bbox: tuple[float, float, float, float],
+    county_fracs: dict[str, float],
+    unique_geos: list[ExposureGeoRow],
+    attr_scale: float,
+    peril_tiv: str | None,
+) -> tuple[list[tuple[ExposureGeoRow, float]], bool]:
+    """Return ([(geo_row, exposed_tiv_m)], used_location_parquet) for one programme inside `geom`."""
+    from pathlib import Path
+
+    snapshots = parquet_paths_for_programme(c.programme_id, peril=peril_tiv)
+    existing = [(ck, p, cur) for ck, p, cur in snapshots if Path(p).exists()]
+    c_meta = county_geo()
+    if existing and county_fracs:
+        scan_cols = ["LOCID", "LATITUDE", "LONGITUDE", "GEOID", "COUNTYCODE"] + [
+            net_tiv_column(p) for p in ERT_PERILS
+        ] + [f"{p}_TOTAL_TIV" for p in ERT_PERILS]
+        by_geoid: dict[str, float] = {}
+        w, s, e, n = shape_bbox
+        for _ck, parquet_path, _cur in existing:
+            for batch in iter_parquet_batches(
+                Path(parquet_path),
+                columns=scan_cols,
+                bbox=shape_bbox,
+                lat_col="LATITUDE",
+                lon_col="LONGITUDE",
+            ):
+                cols = {name: column_as_pylist(batch, name) for name in batch.schema.names}
+                lats = cols.get("LATITUDE") or []
+                lons = cols.get("LONGITUDE") or []
+                geoids = cols.get("GEOID") or [""] * batch.num_rows
+                for i in range(batch.num_rows):
+                    la = numeric_or_zero(lats[i] if i < len(lats) else 0.0)
+                    lo = numeric_or_zero(lons[i] if i < len(lons) else 0.0)
+                    if not (w <= lo <= e and s <= la <= n):
+                        continue
+                    if not point_in_geometry(lo, la, geom):
+                        continue
+                    tiv_m = _tiv_for_row(cols, i, peril_tiv) * attr_scale
+                    if tiv_m <= 0:
+                        continue
+                    geoid = str(geoids[i] or "00000")
+                    by_geoid[geoid] = by_geoid.get(geoid, 0.0) + tiv_m
+        rows: list[tuple[ExposureGeoRow, float]] = []
+        for geoid, tiv_m in by_geoid.items():
+            meta = c_meta.get(geoid)
+            row = ExposureGeoRow(
+                geography_id=f"US-{meta.state}-{geoid}" if meta else geoid,
+                name=f"{meta.name}, {meta.state}" if meta else geoid,
+                country="US",
+                region=f"US-{meta.state}" if meta else "US",
+                lat=meta.lat if meta else 0.5 * (shape_bbox[1] + shape_bbox[3]),
+                lon=meta.lon if meta else 0.5 * (shape_bbox[0] + shape_bbox[2]),
+                region_peril=f"US-{meta.state}-{peril_tiv or 'WS'}" if meta else (peril_tiv or "WS"),
+                peril=peril_tiv or "WS",
+                tiv_m=round(tiv_m, 4),
+                building_m=0.0,
+                contents_m=0.0,
+                bi_m=0.0,
+                location_count=0,
+                coastal_band="",
+            )
+            rows.append((row, tiv_m))
+        return rows, True
+
+    # County-level overlap fallback when no location Parquet is stored for this programme
+    rows = []
+    for g in unique_geos:
+        gid = g.geography_id
+        geoid_key = gid.split("-")[-1] if "-" in gid else gid
+        frac = county_fracs.get(geoid_key, 0.0)
+        if frac <= 0.0:
+            if point_in_geometry(g.lon, g.lat, geom):
+                frac = 1.0
+        if frac > 0.0:
+            exp_tiv = g.tiv_m * attr_scale * frac
+            if exp_tiv > 1e-6:
+                rows.append((g, exp_tiv))
+    return rows, False
+
+
+def compute_drawn_shape_tiv(
+    *,
+    geometry: dict[str, Any],
+    contracts: list[ContractFull],
+    peril: str | None = None,
+    statuses: list[str] | None = None,
+    linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Quick in-shape TIV preview across scoped programmes (location Parquet + county fallback)."""
+    if not isinstance(geometry, dict) or geometry.get("type") not in ("Polygon", "MultiPolygon"):
+        raise ValueError("shape geometry must be a GeoJSON Polygon or MultiPolygon")
+    shape_bbox = geometry_bbox(geometry)
+    county_fracs, states = _shape_county_overlap_map(geometry)
+    peril_norm = peril.strip().upper() if peril and peril.strip() and peril.strip().upper() != "ALL" else None
+    status_set = (
+        {s.strip().upper() for s in statuses if s.strip() and s.strip().upper() != "ALL"}
+        if statuses
+        else None
+    )
+    linked_map = linked_edm_by_prog or {}
+    by_id = {c.programme_id: c for c in contracts}
+
+    by_client: dict[str, dict[str, Any]] = {}
+    total_tiv = 0.0
+    used_parquet = False
+    programmes_hit = 0
+    currencies: set[str] = set()
+
+    for c in contracts:
+        if status_set and c.status.value not in status_set:
+            continue
+        if c.structure.value == "ILW" or "industry" in c.cedent_name.lower():
+            continue
+        prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
+        edm_ov, job_id = linked_map.get(c.programme_id, (None, None))
+        detail = build_client_exposure_detail(c, prior_contract=prior, linked_edm_override=edm_ov, linked_job_id=job_id)
+        geos = [
+            g for g in detail.geographies
+            if not peril_norm or (g.peril or "").upper() == peril_norm or (peril_norm == "WF" and (g.peril or "").upper() == "FR")
+        ]
+        unique_geos = _dedup_geos(geos)
+        rows, used_pq = _programme_shape_county_tiv(c, geometry, shape_bbox, county_fracs, unique_geos, 1.0, peril_norm)
+        if used_pq:
+            used_parquet = True
+        prog_tiv = sum(t for _, t in rows)
+        if prog_tiv <= 1e-6:
+            continue
+        currencies.add(detail.currency or c.currency or "USD")
+        programmes_hit += 1
+        total_tiv += prog_tiv
+        slot = by_client.setdefault(c.cedent_name, {"cedentName": c.cedent_name, "tivM": 0.0, "programmeCount": 0})
+        slot["tivM"] += prog_tiv
+        slot["programmeCount"] += 1
+
+    client_list = [
+        {"cedentName": s["cedentName"], "tivM": round(s["tivM"], 2), "programmeCount": s["programmeCount"]}
+        for s in sorted(by_client.values(), key=lambda x: (-x["tivM"], x["cedentName"]))
+    ]
+    return {
+        "currency": next(iter(currencies), "USD") if len(currencies) <= 1 else sorted(currencies)[0],
+        "peril": peril_norm,
+        "totalTivM": round(total_tiv, 2),
+        "programmesImpacted": programmes_hit,
+        "countiesTouched": len(county_fracs),
+        "statesTouched": states,
+        "locationSource": "edm_parquet" if used_parquet else "county_rollup",
+        "byClient": client_list,
+    }
+
+
 def run_portfolio_stress_test(
     req: PortfolioStressTestRequest,
     contracts: list[ContractFull],
@@ -198,7 +420,67 @@ def run_portfolio_stress_test(
     inferred_rps: list[str] = []
     preset = None
 
-    if req.event_kind == "HURRICANE":
+    shape_bbox: tuple[float, float, float, float] | None = None
+    shape_county_fracs: dict[str, float] = {}
+    shape_peril_tiv: str | None = None
+    radius_prog_tiv: dict[str, float] = {}
+    radius_center_geo: ExposureGeoRow | None = None
+
+    if req.event_kind == "SHAPE":
+        if not isinstance(req.shape_geometry, dict) or req.shape_geometry.get("type") not in ("Polygon", "MultiPolygon"):
+            raise ValueError("shapeGeometry (GeoJSON Polygon or MultiPolygon) is required for eventKind='SHAPE'")
+        shape_bbox = geometry_bbox(req.shape_geometry)
+        shape_county_fracs, shape_states = _shape_county_overlap_map(req.shape_geometry)
+        raw_tiv_peril = (req.shape_peril_tiv or "").strip().upper()
+        shape_peril_tiv = raw_tiv_peril if raw_tiv_peril and raw_tiv_peril != "ALL" else None
+        inferred_peril = (req.event_peril or shape_peril_tiv or "CS").strip().upper()
+        inferred_regions = [f"US-{st}" for st in shape_states] if shape_states else ["US-MW"]
+        inferred_rps = [f"{r}-{inferred_peril}" for r in inferred_regions]
+        event_title = event_title or f"Custom {inferred_peril} Shape ({len(shape_county_fracs)} counties)"
+    elif req.event_kind == "WILDFIRE_RADIUS":
+        if req.radius_center_lat is None or req.radius_center_lon is None:
+            raise ValueError("radiusCenterLat and radiusCenterLon are required for eventKind='WILDFIRE_RADIUS'")
+        rad_miles = float(req.radius_miles or 150.0)
+        wf_res = evaluate_wildfire_radius_clause(
+            WildfireRadiusClauseRequest(
+                center_lat=req.radius_center_lat,
+                center_lon=req.radius_center_lon,
+                radius_miles=rad_miles,
+                perimeters=req.radius_perimeters,
+                statuses=req.statuses,
+                offices=req.offices,
+                cedents=req.cedents,
+                search=req.search,
+            ),
+            contracts,
+            linked_edm_by_prog=linked_map,
+        )
+        for prow in wf_res["byProgramme"]:
+            tiv_val = float(prow["circleTivM"] if req.radius_use_circle_tiv else prow["burningFireTivM"])
+            if tiv_val > 1e-6:
+                radius_prog_tiv[prow["programmeId"]] = tiv_val
+        matched_states = sorted({f["state"] for f in wf_res["matchedFires"] if f.get("state")})
+        inferred_peril = "WF"
+        inferred_regions = [f"US-{st}" for st in matched_states] if matched_states else list(req.event_regions or ["US-CA"])
+        inferred_rps = [f"{r}-WF" for r in inferred_regions]
+        event_title = event_title or f"Wildfire Radius Clause ({rad_miles:.0f} mi · {wf_res['summary']['matchedFireCount']} fires)"
+        radius_center_geo = ExposureGeoRow(
+            geography_id=f"WF-RAD-{round(req.radius_center_lat, 2)}-{round(req.radius_center_lon, 2)}",
+            name=f"Radius Center ({req.radius_center_lat:.2f}, {req.radius_center_lon:.2f})",
+            country="US",
+            region=inferred_regions[0] if inferred_regions else "US-CA",
+            lat=req.radius_center_lat,
+            lon=req.radius_center_lon,
+            region_peril=inferred_rps[0] if inferred_rps else "US-CA-WF",
+            peril="WF",
+            tiv_m=0.0,
+            building_m=0.0,
+            contents_m=0.0,
+            bi_m=0.0,
+            location_count=0,
+            coastal_band="",
+        )
+    elif req.event_kind == "HURRICANE":
         inferred_peril = "WS"
         if req.custom_storm and req.custom_storm.track:
             cs = req.custom_storm
@@ -378,7 +660,31 @@ def run_portfolio_stress_test(
         # Per-geography exposure & ground-up loss strictly respecting geographic overlap
         geo_losses: list[tuple[ExposureGeoRow, float, float, float]] = []  # (geo, peak_wind_mph, exp_tiv_m, gu_loss_m)
         prog_peak_wind = 0.0
-        if storm_impact is not None:
+        if req.event_kind == "SHAPE" and req.shape_geometry is not None and shape_bbox is not None:
+            shape_rows, _ = _programme_shape_county_tiv(
+                c,
+                req.shape_geometry,
+                shape_bbox,
+                shape_county_fracs,
+                unique_geos,
+                attr_scale,
+                shape_peril_tiv,
+            )
+            dr_shape = (
+                req.damage_ratio
+                if req.damage_ratio is not None
+                else _DEFAULT_SHAPE_DAMAGE_BY_PERIL.get(ev_peril or "CS", 0.15)
+            )
+            for row, exp_tiv in shape_rows:
+                gu_g = round(exp_tiv * dr_shape, 4)
+                geo_losses.append((row, 0.0, round(exp_tiv, 4), gu_g))
+        elif req.event_kind == "WILDFIRE_RADIUS" and radius_center_geo is not None:
+            rad_tiv = radius_prog_tiv.get(c.programme_id, 0.0) * attr_scale
+            if rad_tiv > 1e-6:
+                dr_wf = req.damage_ratio if req.damage_ratio is not None else 0.35
+                gu_g = round(rad_tiv * dr_wf, 4)
+                geo_losses.append((radius_center_geo, 0.0, round(rad_tiv, 4), gu_g))
+        elif storm_impact is not None:
             county_tiv = client_county_tiv(filtered_geos, raw_seg)
             live_weights = {k: v for k, v in seg_weights.items() if v > 0}
             for ci in storm_impact.counties:
@@ -401,7 +707,7 @@ def run_portfolio_stress_test(
                     tiv_m=scaled_tiv,
                 )
                 geo_losses.append((row, w_mph, scaled_tiv, round(gu_g, 4)))
-        for g in unique_geos if storm_impact is None else ():
+        for g in unique_geos if (storm_impact is None and req.event_kind not in ("SHAPE", "WILDFIRE_RADIUS")) else ():
             if track_pts is not None:
                 w_mph = _wind_mph_for_geo(g)
                 if w_mph < 39.1:  # < 34 kt TS -> outside wind field

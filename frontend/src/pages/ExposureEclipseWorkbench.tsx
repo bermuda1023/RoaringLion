@@ -282,8 +282,7 @@ const EVENT_PERIL_OPTIONS: { code: string; label: string }[] = [
   { code: 'EQ', label: 'EQ · Earthquake' },
   { code: 'WF', label: 'WF · Wildfire' },
   { code: 'FL', label: 'FL · Flood' },
-  { code: 'CS', label: 'CS · Convective Storm' },
-  { code: 'CY', label: 'CY · Cyber' },
+  { code: 'CS', label: 'CS · Convective Storm / Tornado' },
 ];
 
 const EVENT_REGION_OPTIONS: { code: string; label: string }[] = [
@@ -298,8 +297,55 @@ const EVENT_REGION_OPTIONS: { code: string; label: string }[] = [
   { code: 'JP-TY', label: 'JP-TY · Japan Wind' },
   { code: 'JP-KANTO', label: 'JP-KANTO · Japan Kanto' },
   { code: 'AU-QLD', label: 'AU-QLD · Australia QLD' },
-  { code: 'GL-CY', label: 'GL-CY · Global' },
 ];
+
+interface DrawnShapeTivResponse {
+  currency: string;
+  peril: string | null;
+  totalTivM: number;
+  programmesImpacted: number;
+  countiesTouched: number;
+  statesTouched: string[];
+  locationSource: string;
+  byClient: { cedentName: string; tivM: number; programmeCount: number }[];
+}
+
+interface WildfireRadiusClauseResponse {
+  currency: string;
+  centerLat: number;
+  centerLon: number;
+  radiusMiles: number;
+  circleGeoJson: GeoJSON.FeatureCollection;
+  matchedFires: {
+    fireId: string;
+    name: string;
+    state: string;
+    acres: number;
+    containmentPct: number | null;
+    distanceMiles: number;
+    lat: number;
+    lon: number;
+  }[];
+  summary: {
+    matchedFireCount: number;
+    clientsImpacted: number;
+    clientsInCircle: number;
+    programmesInCircle: number;
+    totalBurningFireTivM: number;
+    totalCircleTivM: number;
+    locationSource: string;
+  };
+  byClient: {
+    cedentName: string;
+    burningFireTivM: number;
+    circleTivM: number;
+    burningFireLocations: number;
+    circleLocations: number;
+    programmeCount: number;
+    matchedFires: string[];
+  }[];
+  notes: string[];
+}
 
 const WIND_GEN_HUBS: { label: string; lat: number; lon: number; heading: number }[] = [
   { label: 'Miami, FL', lat: 25.76, lon: -80.19, heading: 305 },
@@ -579,7 +625,7 @@ const ATTR_CONSTRUCTIONS = ['Wood', 'Masonry', 'Reinforced Concrete', 'Steel'];
 const ATTR_YEAR_BUILT = ['Pre-1970', '1970–1994', '1995–2009', '2010+'];
 const ATTR_STORIES = ['1–3 Stories', '4–7 Stories', '8+ Stories'];
 
-const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF', 'CY'];
+const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF'];
 
 function perilMatchesFilter(stored: string | undefined, selected: Set<string>): boolean {
   if (!stored) return false;
@@ -986,6 +1032,18 @@ export function ExposureEclipseWorkbench({
   const [countyExposure, setCountyExposure] = useState<Record<string, number>>({});
   const [activeHazard, setActiveHazard] = useState<'tornado' | 'hail' | 'wildfire' | null>(null);
   const [wildfireEnabled, setWildfireEnabled] = useState(false);
+  // Interactive map tools: drawn shape deterministic stress & wildfire-only radius clause
+  const [mapToolMode, setMapToolMode] = useState<'default' | 'draw-shape' | 'wildfire-radius'>('default');
+  const [drawVertices, setDrawVertices] = useState<[number, number][]>([]);
+  const [drawnPolygon, setDrawnPolygon] = useState<GeoJSON.Polygon | GeoJSON.MultiPolygon | null>(null);
+  const [shapeEventPeril, setShapeEventPeril] = useState<string>('CS');
+  const [shapeRegionPerilOverride, setShapeRegionPerilOverride] = useState<string>('');
+  const [shapeDamagePct, setShapeDamagePct] = useState<number>(20);
+  const [wfRadiusCenter, setWfRadiusCenter] = useState<{ lat: number; lon: number } | null>(null);
+  const [wfRadiusMiles, setWfRadiusMiles] = useState<number>(150);
+  const [wfRadiusDamagePct, setWfRadiusDamagePct] = useState<number>(35);
+  const [wfRadiusUseCircleTiv, setWfRadiusUseCircleTiv] = useState<boolean>(false);
+  const shapeFileInputRef = useRef<HTMLInputElement | null>(null);
   const [floodEnabled, setFloodEnabled] = useState(false);
   const [floodMinSeverity, setFloodMinSeverity] = useState<'Minor' | 'Moderate' | 'Severe'>('Minor');
   const [nwmInundationEnabled, setNwmInundationEnabled] = useState(false);
@@ -1421,13 +1479,22 @@ export function ExposureEclipseWorkbench({
 
   const stressMut = useMutation({
     mutationFn: async (overrides?: {
-      eventKind?: 'HURRICANE' | 'WILDFIRE' | 'FLOOD' | 'PRESET' | 'CUSTOM';
+      eventKind?: 'HURRICANE' | 'WILDFIRE' | 'FLOOD' | 'PRESET' | 'CUSTOM' | 'SHAPE' | 'WILDFIRE_RADIUS';
       stormId?: string;
       customStorm?: HurricaneOverlayStorm;
       presetId?: string;
       eventName?: string;
       eventPeril?: string;
       eventRegions?: string[];
+      eventRegionPerils?: string[];
+      damageRatio?: number;
+      shapeGeometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon;
+      shapePerilTiv?: string | null;
+      radiusCenterLat?: number;
+      radiusCenterLon?: number;
+      radiusMiles?: number;
+      radiusUseCircleTiv?: boolean;
+      radiusPerimeters?: GeoJSON.FeatureCollection;
     }) => {
       const kind = overrides?.eventKind ?? 'HURRICANE';
       const payload: Record<string, unknown> = {
@@ -1446,6 +1513,8 @@ export function ExposureEclipseWorkbench({
         eventName: overrides?.eventName,
         eventPeril: overrides?.eventPeril,
         eventRegions: overrides?.eventRegions,
+        eventRegionPerils: overrides?.eventRegionPerils,
+        damageRatio: overrides?.damageRatio,
         damageModel,
         byCategory: sshws,
       };
@@ -1457,6 +1526,15 @@ export function ExposureEclipseWorkbench({
         }
       } else if (kind === 'PRESET') {
         payload.presetId = overrides?.presetId;
+      } else if (kind === 'SHAPE') {
+        payload.shapeGeometry = overrides?.shapeGeometry;
+        payload.shapePerilTiv = overrides?.shapePerilTiv ?? undefined;
+      } else if (kind === 'WILDFIRE_RADIUS') {
+        payload.radiusCenterLat = overrides?.radiusCenterLat;
+        payload.radiusCenterLon = overrides?.radiusCenterLon;
+        payload.radiusMiles = overrides?.radiusMiles;
+        payload.radiusUseCircleTiv = overrides?.radiusUseCircleTiv ?? false;
+        payload.radiusPerimeters = overrides?.radiusPerimeters;
       }
       return postJson<PortfolioStressTestResponse>('/api/exposure/portfolio/stress-test', payload);
     },
@@ -1464,6 +1542,126 @@ export function ExposureEclipseWorkbench({
       setStressResult(data);
     },
   });
+
+  // Latched peril TIV from the top-of-page peril filter (no separate dropdown needed)
+  const latchedShapeTivPeril = activePerils.length === 1 ? activePerils[0] : null;
+
+  const drawnShapeTivQ = useQuery({
+    queryKey: ['drawnShapeTiv', drawnPolygon, latchedShapeTivPeril, portStatuses],
+    queryFn: () =>
+      postJson<DrawnShapeTivResponse>('/api/exposure/shape-tiv', {
+        geometry: drawnPolygon,
+        peril: latchedShapeTivPeril,
+        statuses: portStatuses.length ? portStatuses : ['ALL'],
+      }),
+    enabled: Boolean(drawnPolygon),
+    staleTime: 30_000,
+  });
+
+  const wfRadiusQ = useQuery({
+    queryKey: ['wfRadiusClause', wfRadiusCenter, wfRadiusMiles, wildfireQ.data?.perimeters, portStatuses, portOffices, portCedent, portSearch],
+    queryFn: () =>
+      postJson<WildfireRadiusClauseResponse>('/api/exposure/wildfire/radius-clause', {
+        centerLat: wfRadiusCenter!.lat,
+        centerLon: wfRadiusCenter!.lon,
+        radiusMiles: wfRadiusMiles,
+        perimeters: wildfireQ.data?.perimeters ?? undefined,
+        statuses: portStatuses.length ? portStatuses : ['ALL'],
+        offices: portOffices.length ? portOffices : undefined,
+        cedents: portCedent ? [portCedent] : undefined,
+        search: portSearch.trim() || undefined,
+      }),
+    enabled: Boolean(wfRadiusCenter) && (wildfireEnabled || activePerils.includes('WF')),
+    staleTime: 30_000,
+  });
+
+  const drawnShapeGeoJson = useMemo<GeoJSON.FeatureCollection | null>(() => {
+    const features: GeoJSON.Feature[] = [];
+    if (drawnPolygon) {
+      features.push({ type: 'Feature', properties: { kind: 'closed' }, geometry: drawnPolygon });
+    } else if (drawVertices.length >= 1) {
+      if (drawVertices.length >= 3) {
+        features.push({
+          type: 'Feature',
+          properties: { kind: 'draft' },
+          geometry: { type: 'Polygon', coordinates: [[...drawVertices, drawVertices[0]]] },
+        });
+      } else if (drawVertices.length === 2) {
+        features.push({
+          type: 'Feature',
+          properties: { kind: 'line' },
+          geometry: { type: 'LineString', coordinates: drawVertices },
+        });
+      }
+      for (const pt of drawVertices) {
+        features.push({
+          type: 'Feature',
+          properties: { kind: 'vertex' },
+          geometry: { type: 'Point', coordinates: pt },
+        });
+      }
+    }
+    return features.length ? { type: 'FeatureCollection', features } : null;
+  }, [drawnPolygon, drawVertices]);
+
+  const wildfireRadiusGeoJson = useMemo<GeoJSON.FeatureCollection | null>(() => {
+    if (!wfRadiusCenter) return null;
+    const features: GeoJSON.Feature[] = [];
+    if (wfRadiusQ.data?.circleGeoJson?.features?.length) {
+      features.push(...wfRadiusQ.data.circleGeoJson.features);
+    }
+    features.push({
+      type: 'Feature',
+      properties: { kind: 'center', radiusMiles: wfRadiusMiles },
+      geometry: { type: 'Point', coordinates: [wfRadiusCenter.lon, wfRadiusCenter.lat] },
+    });
+    return { type: 'FeatureCollection', features };
+  }, [wfRadiusCenter, wfRadiusQ.data, wfRadiusMiles]);
+
+  const handleCloseDrawnShape = () => {
+    if (drawVertices.length < 3) return;
+    setDrawnPolygon({
+      type: 'Polygon',
+      coordinates: [[...drawVertices, drawVertices[0]]],
+    });
+    setMapToolMode('default');
+    if (activePerils.length === 1) {
+      const p = activePerils[0];
+      setShapeEventPeril(p);
+      setShapeDamagePct(p === 'CS' ? 20 : p === 'WF' ? 35 : p === 'EQ' ? 15 : p === 'WS' ? 10 : 12);
+    }
+  };
+
+  const handleLoadShapeGeoJson = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+      let geom: GeoJSON.Polygon | GeoJSON.MultiPolygon | null = null;
+      if (parsed.type === 'Polygon' || parsed.type === 'MultiPolygon') {
+        geom = parsed as unknown as GeoJSON.Polygon | GeoJSON.MultiPolygon;
+      } else if (parsed.type === 'Feature' && parsed.geometry && typeof parsed.geometry === 'object') {
+        const g = parsed.geometry as { type?: string };
+        if (g.type === 'Polygon' || g.type === 'MultiPolygon') {
+          geom = g as unknown as GeoJSON.Polygon | GeoJSON.MultiPolygon;
+        }
+      } else if (parsed.type === 'FeatureCollection' && Array.isArray(parsed.features)) {
+        const polys: GeoJSON.Position[][][] = [];
+        for (const f of parsed.features as { geometry?: GeoJSON.Geometry }[]) {
+          if (f?.geometry?.type === 'Polygon') polys.push(f.geometry.coordinates);
+          else if (f?.geometry?.type === 'MultiPolygon') polys.push(...f.geometry.coordinates);
+        }
+        if (polys.length === 1) geom = { type: 'Polygon', coordinates: polys[0] };
+        else if (polys.length > 1) geom = { type: 'MultiPolygon', coordinates: polys };
+      }
+      if (geom) {
+        setDrawVertices([]);
+        setDrawnPolygon(geom);
+        setMapToolMode('default');
+      }
+    } catch {
+      // Ignore malformed JSON file
+    }
+  };
 
   const runCatModelMut = useMutation({
     mutationFn: () =>
@@ -2344,7 +2542,9 @@ export function ExposureEclipseWorkbench({
                 <div className="ee-card">
                   <div className="ee-section-label">Peril</div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                    {(portfolioQ.data?.availablePerils ?? ALL_PERILS).map((p) => (
+                    {(portfolioQ.data?.availablePerils ?? ALL_PERILS)
+                      .filter((p) => p !== 'CY')
+                      .map((p) => (
                       <button
                         key={p}
                         type="button"
@@ -2748,9 +2948,63 @@ export function ExposureEclipseWorkbench({
                     : undefined
                 }
                 aria-pressed={wildfireEnabled}
-                onClick={() => setWildfireEnabled((v) => !v)}
+                onClick={() => {
+                  const next = !wildfireEnabled;
+                  setWildfireEnabled(next);
+                  if (!next && mapToolMode === 'wildfire-radius') {
+                    setMapToolMode('default');
+                    setWfRadiusCenter(null);
+                  }
+                }}
               >
                 Wildfire (live)
+              </button>
+              {(wildfireEnabled || activePerils.includes('WF')) && (
+                <button
+                  type="button"
+                  className="ee-chip"
+                  data-testid="ee-wf-radius-btn"
+                  style={
+                    mapToolMode === 'wildfire-radius' || Boolean(wfRadiusCenter)
+                      ? { background: '#c2410c', borderColor: '#c2410c', color: '#fff' }
+                      : undefined
+                  }
+                  aria-pressed={mapToolMode === 'wildfire-radius'}
+                  title="Wildfire-only Radius Clause: click the map to set a center point and aggregate burning-fire TIV within R miles by client"
+                  onClick={() => {
+                    if (mapToolMode === 'wildfire-radius') {
+                      setMapToolMode('default');
+                    } else {
+                      setWildfireEnabled(true);
+                      setMapToolMode('wildfire-radius');
+                    }
+                  }}
+                >
+                  WF Radius ({wfRadiusMiles}mi)
+                </button>
+              )}
+              <button
+                type="button"
+                className="ee-chip"
+                data-testid="ee-draw-shape-btn"
+                style={
+                  mapToolMode === 'draw-shape' || Boolean(drawnPolygon)
+                    ? { background: '#6d28d9', borderColor: '#6d28d9', color: '#fff' }
+                    : undefined
+                }
+                aria-pressed={mapToolMode === 'draw-shape'}
+                title="Draw a custom footprint (e.g. tornado path) on the map, latch TIV to the top peril filter, and push deterministically through book structures"
+                onClick={() => {
+                  if (mapToolMode === 'draw-shape') {
+                    setMapToolMode('default');
+                  } else {
+                    setDrawnPolygon(null);
+                    setDrawVertices([]);
+                    setMapToolMode('draw-shape');
+                  }
+                }}
+              >
+                {mapToolMode === 'draw-shape' ? 'Drawing Shape…' : drawnPolygon ? 'Custom Shape ✓' : 'Draw Shape'}
               </button>
               <button
                 type="button"
@@ -3087,6 +3341,405 @@ export function ExposureEclipseWorkbench({
               </div>
             )}
 
+            {/* Floating Drawn Shape & Deterministic Stress Panel */}
+            {(mapToolMode === 'draw-shape' || Boolean(drawnPolygon)) && (
+              <div
+                data-testid="ee-drawn-shape-panel"
+                style={{
+                  position: 'absolute',
+                  top: 12,
+                  right: 12,
+                  zIndex: 25,
+                  width: 340,
+                  maxHeight: '72%',
+                  overflowY: 'auto',
+                  background: 'rgba(15, 23, 42, 0.94)',
+                  color: '#f8fafc',
+                  border: '1px solid #6d28d9',
+                  borderRadius: 10,
+                  padding: '10px 12px',
+                  boxShadow: '0 8px 24px rgba(15,23,42,0.35)',
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <strong style={{ color: '#c4b5fd' }}>Custom Shape Footprint</strong>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <input
+                      ref={shapeFileInputRef}
+                      type="file"
+                      accept=".geojson,.json"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        void handleLoadShapeGeoJson(e.target.files?.[0] ?? null);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="ee-chip"
+                      style={{ fontSize: 10, padding: '1px 6px' }}
+                      onClick={() => shapeFileInputRef.current?.click()}
+                    >
+                      Load GeoJSON
+                    </button>
+                    <button
+                      type="button"
+                      className="ee-chip"
+                      style={{ fontSize: 10, padding: '1px 6px' }}
+                      onClick={() => {
+                        setDrawVertices([]);
+                        setDrawnPolygon(null);
+                        setMapToolMode('default');
+                      }}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                {!drawnPolygon ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ color: '#cbd5e1', fontSize: 11 }}>
+                      Click on the map to trace a polygon (e.g. tornado track). Double-click or click{' '}
+                      <strong>Close Shape</strong> when done ({drawVertices.length} pts).
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="ee-btn ee-btn-amber"
+                        disabled={drawVertices.length < 3}
+                        onClick={handleCloseDrawnShape}
+                      >
+                        Close Shape ({drawVertices.length} pts)
+                      </button>
+                      <button
+                        type="button"
+                        className="ee-chip"
+                        disabled={drawVertices.length === 0}
+                        onClick={() => setDrawVertices((prev) => prev.slice(0, -1))}
+                      >
+                        Undo Pt
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontSize: 11, color: '#cbd5e1' }}>
+                      TIV Peril (from top filter):{' '}
+                      <strong style={{ color: '#e2e8f0' }}>{latchedShapeTivPeril ?? 'ALL (max across perils)'}</strong>
+                    </div>
+                    {drawnShapeTivQ.isFetching ? (
+                      <div style={{ color: '#94a3b8' }}>Computing in-shape TIV…</div>
+                    ) : drawnShapeTivQ.data ? (
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '1fr 1fr',
+                          gap: 6,
+                          padding: '6px 8px',
+                          background: 'rgba(30,41,59,0.8)',
+                          borderRadius: 6,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 10, color: '#94a3b8' }}>In-Shape TIV</div>
+                          <strong style={{ color: '#5eead4', fontSize: 14 }}>
+                            {fmtMoneyM(drawnShapeTivQ.data.totalTivM, 1)}
+                          </strong>
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 10, color: '#94a3b8' }}>Programmes / States</div>
+                          <strong>
+                            {drawnShapeTivQ.data.programmesImpacted} ·{' '}
+                            {drawnShapeTivQ.data.statesTouched.slice(0, 4).join(', ') || '—'}
+                          </strong>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {drawnShapeTivQ.data && drawnShapeTivQ.data.byClient.length > 0 && (
+                      <div style={{ maxHeight: 110, overflowY: 'auto', fontSize: 11 }}>
+                        {drawnShapeTivQ.data.byClient.slice(0, 8).map((cl) => (
+                          <div key={cl.cedentName} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', borderBottom: '1px solid rgba(148,163,184,0.15)' }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 210 }}>{cl.cedentName}</span>
+                            <strong style={{ color: '#5eead4' }}>{fmtMoneyM(cl.tivM, 1)}</strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: '#cbd5e1' }}>
+                        Event Peril (Structure Filter)
+                        <select
+                          className="ee-select"
+                          value={shapeEventPeril}
+                          onChange={(e) => {
+                            const p = e.target.value;
+                            setShapeEventPeril(p);
+                            setShapeDamagePct(p === 'CS' ? 20 : p === 'WF' ? 35 : p === 'EQ' ? 15 : p === 'WS' ? 10 : 12);
+                          }}
+                          style={{ fontSize: 11 }}
+                        >
+                          {EVENT_PERIL_OPTIONS.map((o) => (
+                            <option key={o.code} value={o.code}>{o.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: '#cbd5e1' }}>
+                        Damage Ratio (%)
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={shapeDamagePct}
+                          onChange={(e) => setShapeDamagePct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+                          className="ee-select"
+                          style={{ fontSize: 11 }}
+                        />
+                      </label>
+                    </div>
+
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10, color: '#cbd5e1' }}>
+                      Region-Peril Tag (optional — blank = auto from states)
+                      <input
+                        type="text"
+                        placeholder={`e.g. US-MW-${shapeEventPeril}`}
+                        value={shapeRegionPerilOverride}
+                        onChange={(e) => setShapeRegionPerilOverride(e.target.value.toUpperCase())}
+                        className="ee-select"
+                        style={{ fontSize: 11 }}
+                      />
+                    </label>
+
+                    <button
+                      type="button"
+                      className="ee-btn ee-btn-amber"
+                      disabled={stressMut.isPending}
+                      onClick={() => {
+                        const rpTrim = shapeRegionPerilOverride.trim();
+                        stressMut.mutate(
+                          {
+                            eventKind: 'SHAPE',
+                            eventName: `Drawn ${shapeEventPeril} Shape (${shapeDamagePct}% DR)`,
+                            shapeGeometry: drawnPolygon,
+                            shapePerilTiv: latchedShapeTivPeril,
+                            eventPeril: shapeEventPeril,
+                            eventRegionPerils: rpTrim ? [rpTrim] : undefined,
+                            damageRatio: shapeDamagePct / 100,
+                          },
+                          {
+                            onSuccess: () => {
+                              setDrawerTab('stress');
+                              setDrawerOpen(true);
+                            },
+                          },
+                        );
+                      }}
+                    >
+                      {stressMut.isPending ? 'Pushing Through Structures…' : 'Push Shape Through Book Structures →'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Floating Wildfire-Only Radius Clause Panel */}
+            {(wildfireEnabled || activePerils.includes('WF')) &&
+              (mapToolMode === 'wildfire-radius' || Boolean(wfRadiusCenter)) && (
+                <div
+                  data-testid="ee-wf-radius-panel"
+                  style={{
+                    position: 'absolute',
+                    top: mapToolMode === 'draw-shape' || Boolean(drawnPolygon) ? 310 : 12,
+                    right: 12,
+                    zIndex: 24,
+                    width: 350,
+                    maxHeight: '68%',
+                    overflowY: 'auto',
+                    background: 'rgba(15, 23, 42, 0.94)',
+                    color: '#f8fafc',
+                    border: '1px solid #ea580c',
+                    borderRadius: 10,
+                    padding: '10px 12px',
+                    boxShadow: '0 8px 24px rgba(15,23,42,0.35)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                    <strong style={{ color: '#fdba74' }}>Wildfire Radius Clause (WF Only)</strong>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button
+                        type="button"
+                        className="ee-chip"
+                        style={{ fontSize: 10, padding: '1px 6px' }}
+                        onClick={() => setMapToolMode('wildfire-radius')}
+                      >
+                        {mapToolMode === 'wildfire-radius' ? 'Click Map…' : 'Move Center'}
+                      </button>
+                      <button
+                        type="button"
+                        className="ee-chip"
+                        style={{ fontSize: 10, padding: '1px 6px' }}
+                        onClick={() => {
+                          setWfRadiusCenter(null);
+                          if (mapToolMode === 'wildfire-radius') setMapToolMode('default');
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 11, color: '#cbd5e1' }}>Radius (mi):</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      step={5}
+                      value={wfRadiusMiles}
+                      onChange={(e) => setWfRadiusMiles(Math.max(1, Math.min(1000, Number(e.target.value) || 150)))}
+                      className="ee-select"
+                      style={{ width: 64, fontSize: 11 }}
+                    />
+                    {[50, 100, 150, 200, 250].map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        className={`ee-chip ${wfRadiusMiles === r ? 'active' : ''}`}
+                        style={{ fontSize: 10, padding: '1px 5px' }}
+                        onClick={() => setWfRadiusMiles(r)}
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </div>
+
+                  {!wfRadiusCenter ? (
+                    <div style={{ color: '#cbd5e1', fontSize: 11 }}>
+                      Click anywhere on the map to place the Radius Clause center point. All active burning wildfires
+                      within <strong>{wfRadiusMiles} miles</strong> will be aggregated by client.
+                    </div>
+                  ) : wfRadiusQ.isFetching ? (
+                    <div style={{ color: '#94a3b8' }}>Aggregating wildfire TIV within {wfRadiusMiles} mi…</div>
+                  ) : wfRadiusQ.data ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ fontSize: 10, color: '#94a3b8' }}>
+                        Center: {wfRadiusCenter.lat.toFixed(3)}, {wfRadiusCenter.lon.toFixed(3)} ·{' '}
+                        <strong>{wfRadiusQ.data.summary.matchedFireCount}</strong> burning fire(s) within {wfRadiusMiles} mi
+                      </div>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '1fr 1fr',
+                          gap: 6,
+                          padding: '6px 8px',
+                          background: 'rgba(30,41,59,0.8)',
+                          borderRadius: 6,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 10, color: '#94a3b8' }}>Burning-Fire WF TIV</div>
+                          <strong style={{ color: '#fb923c', fontSize: 14 }}>
+                            {fmtMoneyM(wfRadiusQ.data.summary.totalBurningFireTivM, 1)}
+                          </strong>
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 10, color: '#94a3b8' }}>Total Circle WF TIV</div>
+                          <strong style={{ color: '#5eead4', fontSize: 14 }}>
+                            {fmtMoneyM(wfRadiusQ.data.summary.totalCircleTivM, 1)}
+                          </strong>
+                        </div>
+                      </div>
+
+                      {wfRadiusQ.data.byClient.length > 0 ? (
+                        <div style={{ maxHeight: 150, overflowY: 'auto', fontSize: 11 }}>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto auto', gap: 8, fontSize: 10, color: '#94a3b8', paddingBottom: 3, borderBottom: '1px solid rgba(148,163,184,0.25)' }}>
+                            <span>Client</span>
+                            <span>Burning TIV</span>
+                            <span>Circle TIV</span>
+                          </div>
+                          {wfRadiusQ.data.byClient.map((cl) => (
+                            <div
+                              key={cl.cedentName}
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: '1fr auto auto',
+                                gap: 8,
+                                padding: '3px 0',
+                                borderBottom: '1px solid rgba(148,163,184,0.12)',
+                              }}
+                              title={cl.matchedFires.length ? `Fires: ${cl.matchedFires.join(', ')}` : 'Inside radius circle'}
+                            >
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cl.cedentName}</span>
+                              <strong style={{ color: '#fb923c' }}>{fmtMoneyM(cl.burningFireTivM, 1)}</strong>
+                              <span style={{ color: '#cbd5e1' }}>{fmtMoneyM(cl.circleTivM, 1)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: 11, color: '#94a3b8' }}>No Wildfire client TIV inside this radius.</div>
+                      )}
+
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10, color: '#cbd5e1' }}>
+                          <input
+                            type="checkbox"
+                            checked={wfRadiusUseCircleTiv}
+                            onChange={(e) => setWfRadiusUseCircleTiv(e.target.checked)}
+                          />
+                          Use full circle TIV
+                        </label>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10, color: '#cbd5e1' }}>
+                          DR %
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={wfRadiusDamagePct}
+                            onChange={(e) => setWfRadiusDamagePct(Math.max(1, Math.min(100, Number(e.target.value) || 35)))}
+                            className="ee-select"
+                            style={{ width: 52, fontSize: 11 }}
+                          />
+                        </label>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="ee-btn ee-btn-amber"
+                        disabled={stressMut.isPending}
+                        onClick={() => {
+                          stressMut.mutate(
+                            {
+                              eventKind: 'WILDFIRE_RADIUS',
+                              eventName: `WF Radius Clause (${wfRadiusMiles} mi · ${wfRadiusQ.data?.summary.matchedFireCount ?? 0} fires)`,
+                              radiusCenterLat: wfRadiusCenter.lat,
+                              radiusCenterLon: wfRadiusCenter.lon,
+                              radiusMiles: wfRadiusMiles,
+                              radiusUseCircleTiv: wfRadiusUseCircleTiv,
+                              radiusPerimeters: wildfireQ.data?.perimeters ?? undefined,
+                              eventPeril: 'WF',
+                              damageRatio: wfRadiusDamagePct / 100,
+                            },
+                            {
+                              onSuccess: () => {
+                                setDrawerTab('stress');
+                                setDrawerOpen(true);
+                              },
+                            },
+                          );
+                        }}
+                      >
+                        {stressMut.isPending ? 'Pushing Through Structures…' : 'Push Radius Losses Through Structures →'}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
             <ExposureMap
               points={mapPoints}
               currency={industryActive ? 'USD' : subView === 'portfolio' ? portfolioQ.data?.currency ?? 'USD' : detail?.currency ?? 'USD'}
@@ -3164,6 +3817,17 @@ export function ExposureEclipseWorkbench({
                     }
                   : null
               }
+              interactionMode={mapToolMode}
+              drawnShapeGeoJson={drawnShapeGeoJson}
+              wildfireRadiusGeoJson={wildfireRadiusGeoJson}
+              onMapDrawVertex={(lon, lat) => {
+                setDrawVertices((prev) => [...prev, [Number(lon.toFixed(5)), Number(lat.toFixed(5))]]);
+              }}
+              onMapDrawFinish={handleCloseDrawnShape}
+              onRadiusCenterPick={(lon, lat) => {
+                setWfRadiusCenter({ lat: Number(lat.toFixed(5)), lon: Number(lon.toFixed(5)) });
+                setMapToolMode('default');
+              }}
             />
           </div>
 
