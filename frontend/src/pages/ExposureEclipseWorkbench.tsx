@@ -522,7 +522,7 @@ function computeDealFallbackMixes(
 
   const matchedByGeo = new Map<string, ExposureGeoRow>();
   for (const g of detail.geographies) {
-    if (perilSet && (!g.peril || !perilSet.has(g.peril))) continue;
+    if (perilSet && (!g.peril || !perilMatchesFilter(g.peril, perilSet))) continue;
     if (gidU) {
       const gIdU = g.geographyId.toUpperCase();
       const gRegU = g.region.toUpperCase();
@@ -580,6 +580,15 @@ const ATTR_YEAR_BUILT = ['Pre-1970', '1970–1994', '1995–2009', '2010+'];
 const ATTR_STORIES = ['1–3 Stories', '4–7 Stories', '8+ Stories'];
 
 const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF', 'CY'];
+
+function perilMatchesFilter(stored: string | undefined, selected: Set<string>): boolean {
+  if (!stored) return false;
+  if (selected.has(stored)) return true;
+  // RMS ert_fast stores fire TIV as FR. The map chip is WF.
+  if (stored === 'FR' && selected.has('WF')) return true;
+  if (stored === 'WF' && selected.has('FR')) return true;
+  return false;
+}
 
 const STATE_TO_EVENT_REGION: Record<string, string> = {
   FL: 'US-FL',
@@ -1657,8 +1666,8 @@ export function ExposureEclipseWorkbench({
     const set = new Set(activePerils);
     return base
       .filter((p) => {
-        if (p.peril && set.has(p.peril)) return true;
-        if (p.perils?.some((pe) => set.has(pe))) return true;
+        if (p.peril && perilMatchesFilter(p.peril, set)) return true;
+        if (p.perils?.some((pe) => perilMatchesFilter(pe, set))) return true;
         return false;
       })
       .map(({ shareOfPortfolioPct: _staleShare, ...rest }) => rest);

@@ -292,14 +292,28 @@ def upsert_exposure_database(req: ExposureDatabaseUpsertRequest) -> ExposureData
         return _record_to_edm_out(rec)
 
 
+def _resolve_edm(
+    edms_by_name: dict[str, ExposureDatabaseOut],
+    name: str,
+    programme_id: str | None = None,
+) -> ExposureDatabaseOut | None:
+    hit = edms_by_name.get(name)
+    if hit is not None and (not programme_id or not hit.programme_id or hit.programme_id == programme_id):
+        return hit
+    if programme_id:
+        return edms_by_name.get(f"{programme_id}::{name}")
+    return None
+
+
 def _compute_peril_tiv_map(
     runs: list[PerilPortfolioRunSpec],
     edms_by_name: dict[str, ExposureDatabaseOut],
+    programme_id: str | None = None,
 ) -> tuple[list[PerilPortfolioRunSpec], dict[str, float]]:
     peril_tiv: dict[str, float] = {}
     enriched: list[PerilPortfolioRunSpec] = []
     for r in runs:
-        edm = edms_by_name.get(r.edm_database_name)
+        edm = _resolve_edm(edms_by_name, r.edm_database_name, programme_id)
         tiv = 0.0
         if edm:
             wanted = set(r.portfolio_nums)
@@ -352,10 +366,10 @@ def get_or_init_programme_recipe(
         if rec is None:
             return _empty_recipe(c.programme_id)
         out = _record_to_recipe_out(rec)
-        kept = [run for run in out.peril_runs if run.edm_database_name in edms]
+        kept = [run for run in out.peril_runs if _resolve_edm(edms, run.edm_database_name, c.programme_id)]
         if len(kept) == len(out.peril_runs):
             return out
-        kept, tiv_map = _compute_peril_tiv_map(kept, edms)
+        kept, tiv_map = _compute_peril_tiv_map(kept, edms, c.programme_id)
         rec.peril_runs_json = json.dumps([run.model_dump() for run in kept])
         rec.peril_exposure_tiv_json = json.dumps(tiv_map)
         rec.composite_sim_set_id = None
@@ -370,7 +384,7 @@ def save_programme_recipe(
     all_contracts: list[ContractFull],
 ) -> ProgrammeModelRecipeOut:
     edms = {e.db_name: e for e in ensure_exposure_databases_seeded(all_contracts)}
-    runs, tiv_map = _compute_peril_tiv_map(req.peril_runs, edms)
+    runs, tiv_map = _compute_peril_tiv_map(req.peril_runs, edms, c.programme_id)
     with get_session() as db:
         rec = db.get(ProgrammeModelRecipeRecord, c.programme_id)
         next_ver = (rec.recipe_version + 1) if rec is not None else 1
@@ -462,6 +476,7 @@ def _build_scaled_yelt_for_runs(
     *,
     sim_id: str,
     sim_name: str,
+    programme_id: str | None = None,
 ) -> YeltTable:
     """Apply per-peril portfolio share & vendor model-version/setting hazard calibration to build a composite YELT."""
     losses = np.asarray(base_yelt.losses, dtype=np.float64).copy()
@@ -470,7 +485,7 @@ def _build_scaled_yelt_for_runs(
     # Map peril -> multiplicative factor from portfolio selection + model settings
     peril_factor: dict[str, float] = {}
     for r in runs:
-        edm = edms_by_name.get(r.edm_database_name)
+        edm = _resolve_edm(edms_by_name, r.edm_database_name, programme_id)
         port_ratio = 1.0
         if edm and edm.total_tiv_m > 1e-6:
             sel_tiv = sum(p.tiv_m for p in edm.portfolios if p.portfolio_num in set(r.portfolio_nums))
@@ -542,13 +557,20 @@ def execute_programme_recipe(
     vers_lbl = "/".join(sorted({r.model_version for r in recipe.peril_runs})) or "v23.0"
     sim_name = f"{c.cedent_name} ({vendors_lbl} {vers_lbl} · Recipe v{recipe.recipe_version})"
 
-    new_yelt = _build_scaled_yelt_for_runs(base_yelt, recipe.peril_runs, edms, sim_id=sim_id, sim_name=sim_name)
+    new_yelt = _build_scaled_yelt_for_runs(
+        base_yelt,
+        recipe.peril_runs,
+        edms,
+        sim_id=sim_id,
+        sim_name=sim_name,
+        programme_id=c.programme_id,
+    )
     breadcrumbs = [
         BreadcrumbStep(
             entity_type="EXPOSURE_DB",
             entity_id=r.edm_database_name,
             label=f"{r.edm_database_name} Portfolios {r.portfolio_nums} -> {','.join(r.perils)} ({r.vendor} {r.model_version})",
-            content_hash=edms[r.edm_database_name].content_hash if r.edm_database_name in edms else "",
+            content_hash=(_resolve_edm(edms, r.edm_database_name, c.programme_id).content_hash if _resolve_edm(edms, r.edm_database_name, c.programme_id) else ""),
         )
         for r in recipe.peril_runs
     ]

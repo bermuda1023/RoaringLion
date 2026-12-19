@@ -134,6 +134,11 @@ def real_exposure_for_programme(programme_id: str) -> tuple[str, float, int, str
             (rec.db_name, rec.portfolios_json or "[]", rec.currency or "USD")
             for rec in rows
         ]
+    names: list[str] = []
+    tiv = 0.0
+    locations = 0
+    currencies: set[str] = set()
+    found = False
     for db_name, raw, currency in copied:
         if portfolios_are_synthetic(raw):
             continue
@@ -143,12 +148,16 @@ def real_exposure_for_programme(programme_id: str) -> tuple[str, float, int, str
             continue
         if not isinstance(ports, list) or not ports:
             continue
-        tiv = 0.0
-        locations = 0
+        found = True
+        names.append(db_name)
+        currencies.add(currency or "USD")
         for port in ports:
             if not isinstance(port, dict):
                 continue
             tiv += float(port.get("tiv_m") or port.get("tivM") or 0.0)
             locations += int(port.get("location_count") or port.get("locationCount") or 0)
-        return db_name, round(tiv, 2), locations, currency or "USD"
-    return None
+    if not found:
+        return None
+    if len(currencies) > 1:
+        return names[0], 0.0, 0, "MIXED"
+    return names[0], round(tiv, 2), locations, next(iter(currencies), "USD")

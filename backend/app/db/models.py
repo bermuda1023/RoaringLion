@@ -587,6 +587,92 @@ class ExposureDatabaseRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+class ExposureSnapshotRecord(Base):
+    """One ingested location snapshot for a client / EDM / portfolio.
+
+    Location rows live in the Parquet file named here. The API process never
+    loads that file in full. County and state rollups are stored separately.
+    """
+
+    __tablename__ = "exposure_snapshots"
+    __table_args__ = (
+        Index(
+            "uq_exposure_snapshot_prog_client_edm_port",
+            "programme_id",
+            "client_key",
+            "edm_name",
+            "portfolio_id",
+            unique=True,
+        ),
+    )
+
+    snapshot_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    client_key: Mapped[str] = mapped_column(String(200), default="", index=True)
+    edm_name: Mapped[str] = mapped_column(String(160), index=True)
+    portfolio_id: Mapped[str] = mapped_column(String(80), default="")
+    portname: Mapped[str] = mapped_column(String(200), default="")
+    source_type: Mapped[str] = mapped_column(String(40), default="ert_fast_parquet")
+    parquet_path: Mapped[str] = mapped_column(String(500), default="")
+    manifest_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    location_count: Mapped[int] = mapped_column(Integer, default=0)
+    currency: Mapped[str] = mapped_column(String(12), default="USD")
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class ExposureGeoRollupRecord(Base):
+    """County or state net TIV for one snapshot and peril. Map reads these rows only."""
+
+    __tablename__ = "exposure_geo_rollups"
+    __table_args__ = (
+        Index("ix_exposure_geo_rollups_prog", "programme_id", "peril", "grain"),
+    )
+
+    rollup_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    snapshot_id: Mapped[str] = mapped_column(String(80), index=True)
+    programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    edm_name: Mapped[str] = mapped_column(String(160), index=True)
+    portfolio_id: Mapped[str] = mapped_column(String(80), default="")
+    peril: Mapped[str] = mapped_column(String(8), index=True)
+    grain: Mapped[str] = mapped_column(String(12), default="county")  # county | state
+    geography_id: Mapped[str] = mapped_column(String(40), default="")
+    geoid: Mapped[str] = mapped_column(String(16), default="")
+    name: Mapped[str] = mapped_column(String(160), default="")
+    state: Mapped[str] = mapped_column(String(8), default="")
+    tiv_m: Mapped[float] = mapped_column(Float, default=0.0)
+    location_count: Mapped[int] = mapped_column(Integer, default=0)
+    lat: Mapped[float] = mapped_column(Float, default=0.0)
+    lon: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(12), default="USD")
+
+
+class ExposureLineageRecord(Base):
+    """Programme → EDM → Portfolio → Peril → Loss Run / YELT mapping.
+
+    One portfolio may feed several perils (1-to-many). Distinct portfolios may
+    each feed one peril YELT (1-to-1). The mapping is explicit; it is not inferred
+    from a second recipe model.
+    """
+
+    __tablename__ = "exposure_lineage"
+    __table_args__ = (
+        Index("ix_exposure_lineage_programme", "programme_id", "edm_name", "peril"),
+    )
+
+    link_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    programme_id: Mapped[str] = mapped_column(String(80), index=True)
+    edm_name: Mapped[str] = mapped_column(String(160), index=True)
+    portfolio_id: Mapped[str] = mapped_column(String(80), default="")
+    portname: Mapped[str] = mapped_column(String(200), default="")
+    peril: Mapped[str] = mapped_column(String(8), default="")
+    yelt_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    loss_run_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    source_type: Mapped[str] = mapped_column(String(40), default="ert_fast_parquet")
+    snapshot_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class ProgrammeModelRecipeRecord(Base):
     """Repeatable Peril x Portfolio cat-modeling recipe & immutable bind-time snapshot per programme.
 

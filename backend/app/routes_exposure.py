@@ -12,9 +12,12 @@ Serves:
 
 from __future__ import annotations
 
+import json
+import tempfile
+from pathlib import Path
 from typing import Callable
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import Field
 
 from app.exposure.catalog import (
@@ -410,7 +413,10 @@ def create_exposure_router(
         for c in contracts:
             if status_u and status_u != "ALL" and c.status.value != status_u:
                 continue
-            if peril_u and peril_u != "ALL" and peril_u not in {p.value for p in c.perils}:
+            from app.exposure.edm_schema import expand_peril_filter
+
+            wanted = expand_peril_filter({peril_u} if peril_u and peril_u != "ALL" else None)
+            if wanted and not wanted.intersection({p.value for p in c.perils}):
                 continue
             if search_l and search_l not in c.cedent_name.lower() and search_l not in c.programme_name.lower() and search_l not in c.programme_id.lower():
                 continue
@@ -576,5 +582,175 @@ def create_exposure_router(
                 for r in results
             ]
         )
+
+    @router.post("/api/exposure/edm/ingest")
+    async def post_edm_location_ingest(
+        file: UploadFile = File(...),
+        edm_name: str = Form(..., alias="edmName"),
+        programme_id: str | None = Form(default=None, alias="programmeId"),
+        cedent_name: str = Form(default="", alias="cedentName"),
+        currency: str = Form(default="USD"),
+        valuation_date: str = Form(default="", alias="valuationDate"),
+        source_type: str = Form(default="ert_fast_parquet", alias="sourceType"),
+        portfolio_id: str | None = Form(default=None, alias="portfolioId"),
+        lineage_json: str | None = Form(default=None, alias="lineageJson"),
+    ) -> dict:
+        """Ingest an ert_fast Location Parquet, persist county/state rollups, and optionally record lineage."""
+        from app.exposure.edm_ingest import IngestError, ingest_ert_fast_parquet
+        from app.exposure.edm_lineage import save_lineage_links
+
+        suffix = Path(file.filename or "locations.parquet").suffix or ".parquet"
+        tmp_path: Path | None = None
+        wrote = 0
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    tmp.write(chunk)
+                    wrote += len(chunk)
+            if wrote == 0:
+                raise HTTPException(status_code=422, detail="Uploaded Location Parquet is empty.")
+            result = ingest_ert_fast_parquet(
+                tmp_path,
+                edm_name=edm_name,
+                programme_id=programme_id,
+                cedent_name=cedent_name,
+                currency=currency,
+                valuation_date=valuation_date,
+                source_type=source_type,
+                portfolio_id=portfolio_id,
+            )
+        except IngestError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+        if lineage_json and programme_id:
+            try:
+                links = json.loads(lineage_json)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=422, detail="lineageJson must be JSON.") from exc
+            if not isinstance(links, list):
+                raise HTTPException(status_code=422, detail="lineageJson must be a list of links.")
+            try:
+                result["lineage"] = save_lineage_links(programme_id, links)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return result
+
+    def _lineage_with_manifest(programme_id: str) -> dict:
+        from app.exposure.edm_lineage import resolve_programme_lineage
+        from app.models.domain import BreadcrumbStep
+        from app.services.lineage import LineageRegistry
+
+        payload = resolve_programme_lineage(programme_id)
+        hashes = {
+            str(link.get("snapshotId") or link.get("edmName") or "link"): str(link.get("contentHash") or "")
+            for link in payload["links"]
+        }
+        recorded = LineageRegistry(persist=True).record_manifest(
+            run_type="EXPOSURE_LINEAGE",
+            input_hashes=hashes or {"programmeId": programme_id},
+            parameters={"mapping": payload["mapping"]},
+            output_payload={"mapping": payload["mapping"], "linkCount": len(payload["links"])},
+            breadcrumb=[
+                BreadcrumbStep(
+                    entity_type=str(step.get("entityType") or "programme"),
+                    entity_id=str(step.get("entityId") or programme_id),
+                    label=str(step.get("label") or "Programme"),
+                    content_hash=str(step.get("contentHash") or "") or None,
+                )
+                for step in payload["breadcrumb"]
+            ]
+            or [BreadcrumbStep(entity_type="programme", entity_id=programme_id, label="Programme")],
+        )
+        payload["manifestId"] = recorded.manifest_id
+        payload["breadcrumb"] = [step.model_dump(by_alias=True) for step in recorded.breadcrumb]
+        return payload
+
+    @router.get("/api/programmes/{programme_id}/exposure-lineage")
+    def get_programme_exposure_lineage(programme_id: str) -> dict:
+
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return _lineage_with_manifest(programme_id)
+
+    @router.put("/api/programmes/{programme_id}/exposure-lineage")
+    def put_programme_exposure_lineage(programme_id: str, payload: dict) -> dict:
+        from app.exposure.edm_lineage import save_lineage_links
+
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        links = payload.get("links") if isinstance(payload, dict) else None
+        if not isinstance(links, list):
+            raise HTTPException(status_code=422, detail="Body must include a links array.")
+        try:
+            save_lineage_links(programme_id, links)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _lineage_with_manifest(programme_id)
+
+    @router.get("/api/exposure/edm/{edm_name}/rollups")
+    def get_edm_rollups(
+        edm_name: str,
+        grain: str = Query(default="county"),
+        peril: str | None = Query(default=None),
+        programme_id: str | None = Query(default=None, alias="programmeId"),
+    ) -> dict:
+        from app.exposure.edm_rollups import list_rollups
+
+        rows = list_rollups(programme_id=programme_id, edm_name=edm_name, grain=grain, peril=peril)
+        currency = rows[0]["currency"] if rows else "USD"
+        from app.models.domain import BreadcrumbStep
+        from app.services.lineage import LineageRegistry
+
+        from app.db.database import get_session
+        from app.db.models import ExposureSnapshotRecord
+
+        hashes: dict[str, str] = {}
+        with get_session() as db:
+            snaps = db.query(ExposureSnapshotRecord).filter(ExposureSnapshotRecord.edm_name == edm_name).all()
+            hashes = {s.snapshot_id: s.content_hash or "" for s in snaps}
+        recorded = LineageRegistry(persist=True).record_manifest(
+            run_type="EDM_GEO_ROLLUP",
+            input_hashes=hashes or {"edmName": edm_name},
+            parameters={"grain": grain, "peril": peril, "currency": currency},
+            output_payload={"rowCount": len(rows)},
+            breadcrumb=[
+                BreadcrumbStep(
+                    entity_type="edm",
+                    entity_id=edm_name,
+                    label="EDM",
+                    content_hash=next(iter(hashes.values()), None),
+                ),
+                *[
+                    BreadcrumbStep(
+                        entity_type="snapshot",
+                        entity_id=snap_id,
+                        label="Location snapshot",
+                        content_hash=content_hash or None,
+                    )
+                    for snap_id, content_hash in hashes.items()
+                ],
+            ],
+        )
+        return {
+            "edmName": edm_name,
+            "grain": grain,
+            "peril": peril,
+            "currency": currency,
+            "rows": rows,
+            "locationRowsRead": False,
+            "manifestId": recorded.manifest_id,
+            "breadcrumb": [step.model_dump(by_alias=True) for step in recorded.breadcrumb],
+        }
 
     return router

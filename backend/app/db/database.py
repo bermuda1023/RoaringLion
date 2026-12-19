@@ -189,6 +189,8 @@ def init_engine(db_url: str | None = None):
     ensure_claim_source_columns(_engine)
     ensure_exposure_source_columns(_engine)
     ensure_layer_peril_fit_columns(_engine)
+    ensure_exposure_geo_rollup_columns(_engine)
+    ensure_exposure_snapshot_client_index(_engine)
     if "uw_memos" in insp.get_table_names():
         memo_cols = {c["name"] for c in insp.get_columns("uw_memos")}
         if "note_meta_json" not in memo_cols:
@@ -213,6 +215,37 @@ def ensure_layer_peril_fit_columns(engine) -> None:
     with engine.begin() as conn:
         for stmt in alters:
             conn.execute(text(stmt))
+
+
+def ensure_exposure_snapshot_client_index(engine) -> None:
+    """Scope snapshot uniqueness to client + EDM + portfolio. Safe to run twice."""
+    insp = inspect(engine)
+    if "exposure_snapshots" not in insp.get_table_names():
+        return
+    indexes = {idx["name"] for idx in insp.get_indexes("exposure_snapshots")}
+    with engine.begin() as conn:
+        if "uq_exposure_snapshot_edm_port" in indexes:
+            conn.execute(text("DROP INDEX IF EXISTS uq_exposure_snapshot_edm_port"))
+        if "uq_exposure_snapshot_client_edm_port" in indexes:
+            conn.execute(text("DROP INDEX IF EXISTS uq_exposure_snapshot_client_edm_port"))
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_exposure_snapshot_prog_client_edm_port "
+                "ON exposure_snapshots (programme_id, client_key, edm_name, portfolio_id)"
+            )
+        )
+
+
+def ensure_exposure_geo_rollup_columns(engine) -> None:
+    """Add currency to an existing geo-rollup table. Safe to run twice."""
+    insp = inspect(engine)
+    if "exposure_geo_rollups" not in insp.get_table_names():
+        return
+    cols = {c["name"] for c in insp.get_columns("exposure_geo_rollups")}
+    if "currency" in cols:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE exposure_geo_rollups ADD COLUMN currency VARCHAR(12) DEFAULT 'USD'"))
 
 
 def ensure_claim_source_columns(engine) -> None:

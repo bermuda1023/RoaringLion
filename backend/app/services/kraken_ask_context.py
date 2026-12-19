@@ -685,6 +685,7 @@ def _exposure_aggregate(programme_id: str) -> dict[str, Any]:
     total = 0.0
     currency = ""
     database = ""
+    currencies: set[str] = set()
     for db_name, raw, stored_currency in copied:
         if portfolios_are_synthetic(raw):
             continue
@@ -696,6 +697,7 @@ def _exposure_aggregate(programme_id: str) -> dict[str, Any]:
             continue
         database = db_name
         currency = stored_currency
+        currencies.add(stored_currency or "USD")
         for port in ports:
             if not isinstance(port, dict):
                 continue
@@ -716,6 +718,19 @@ def _exposure_aggregate(programme_id: str) -> dict[str, Any]:
             "programmeId": programme_id,
             "stored": False,
             "note": "No county or state exposure aggregate is stored. Location rows were not read.",
+            "citation": "Exposure aggregate",
+        }
+    if len(currencies) > 1:
+        return {
+            "programmeId": programme_id,
+            "stored": True,
+            "database": database,
+            "currency": "MIXED",
+            "totalTivM": 0.0,
+            "byStateOrRegion": {},
+            "byCounty": {},
+            "perilTivM": {},
+            "note": "Exposure spans multiple currencies; totals are not combinable without FX conversion.",
             "citation": "Exposure aggregate",
         }
     return {

@@ -284,6 +284,7 @@ class ShapeTivRequest(CamelModel):
     items: list[ShapeTivItemIn] = Field(default_factory=list)
     statuses: list[str] | None = None
     max_area_deg2: float = Field(default=MAX_SHAPE_AREA_DEG2, gt=0.0, le=MAX_SHAPE_AREA_DEG2)
+    peril: str | None = None
 
 
 def _init_utc(yyyymmddhh: str) -> datetime | None:
@@ -1267,6 +1268,7 @@ def create_live_weather_router(
                 statuses=status_set or None,
                 linked_edm_by_prog=_edm_map(),
                 max_area_deg2=req.max_area_deg2,
+                peril=req.peril,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

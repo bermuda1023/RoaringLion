@@ -613,18 +613,54 @@ def _empty_or_uploaded_exposure_detail(
 ) -> ExposureClientDetail:
     """Honest exposure profile: uploaded database totals, or nothing.
 
-    Geographies stay empty. County and location rows are not synthesized from
-    region-peril anchors or from another programme's book.
+    County geographies come from persisted ert_fast rollups when a location
+    snapshot was ingested. They are never synthesized from region-peril anchors
+    or from another programme's book. Location rows are not loaded here.
     """
     from app.exposure.layer_calc import layers_from_contract
     from app.exposure.stored_exposure import real_exposure_for_programme
 
     uploaded = real_exposure_for_programme(contract.programme_id)
+    geo_rows: list[ExposureGeoRow] = []
+    granular_tiv_m: dict[str, float] = {}
     if uploaded is None:
         db_name, total_tiv_m, location_count, currency, ert = "", 0.0, 0, contract.currency or "USD", "NO_EXPOSURE"
     else:
         db_name, total_tiv_m, location_count, currency = uploaded
         ert = "UPLOADED"
+        from app.exposure.edm_rollups import geography_rows_for_programme, programme_rollup_currencies
+
+        geo_rows = geography_rows_for_programme(contract.programme_id)
+        rollup_currencies = programme_rollup_currencies(contract.programme_id)
+        if len(rollup_currencies) > 1:
+            # CONTRACTS: never add monetary fields across currencies without FX.
+            total_tiv_m = 0.0
+            currency = "MIXED"
+            geo_rows = []
+            granular_tiv_m = {}
+            location_count = 0
+        elif geo_rows:
+            ert = "ERT_READY"
+            max_by_geo: dict[str, float] = {}
+            for row in geo_rows:
+                granular_tiv_m[row.region_peril] = round(
+                    granular_tiv_m.get(row.region_peril, 0.0) + row.tiv_m, 4
+                )
+                prev = max_by_geo.get(row.geography_id, 0.0)
+                if row.tiv_m > prev:
+                    max_by_geo[row.geography_id] = row.tiv_m
+            rolled = round(sum(max_by_geo.values()), 2)
+            if rolled > 0:
+                total_tiv_m = rolled
+            location_count = int(
+                sum(
+                    max(
+                        (g.location_count for g in geo_rows if g.geography_id == gid),
+                        default=0,
+                    )
+                    for gid in max_by_geo
+                )
+            )
     prior_tiv_m: float | None = None
     yoy_pct: float | None = None
     if prior_contract is not None:
@@ -676,11 +712,11 @@ def _empty_or_uploaded_exposure_detail(
         signed_line=round(float(contract.signed_line or 0.0), 6),
         region_perils=stated_regions,
         perils=[p.value for p in contract.perils],
-        granular_tiv_m={},
+        granular_tiv_m=granular_tiv_m,
         segment_tiv_m={},
         linked_edm_database_name=db_name or None,
         linked_via_cat_model_job=linked_job_id,
-        geographies=[],
+        geographies=geo_rows,
         construction_mix={},
         year_built_mix={},
         stories_mix={},
@@ -988,6 +1024,8 @@ def build_portfolio_exposure_rollup(
         if c.cedent_name:
             avail_cedents.add(c.cedent_name)
 
+    from app.exposure.edm_schema import expand_peril_filter
+
     filtered: list[ContractFull] = []
     search_l = (search or "").strip().lower()
     peril_u = (peril or "").strip().upper()
@@ -1001,6 +1039,7 @@ def build_portfolio_exposure_rollup(
         office_set = (office_set or set()) | {office_u}
     region_set: set[str] | None = {r.upper() for r in regions} if regions else None
     cedent_set: set[str] | None = {c.strip().lower() for c in cedents if c.strip()} if cedents else None
+    expanded_perils = expand_peril_filter(peril_set)
 
     for c in contracts:
         # Exclude outbound retro hedges from primary client TIV rollup, and exclude retired/dead contracts unless explicitly requested
@@ -1018,7 +1057,7 @@ def build_portfolio_exposure_rollup(
         if search_l and search_l not in c.cedent_name.lower() and search_l not in c.programme_name.lower() and search_l not in c.programme_id.lower():
             continue
         c_perils = {p.value for p in c.perils}
-        if peril_set and not c_perils.intersection(peril_set):
+        if expanded_perils and not c_perils.intersection(expanded_perils):
             continue
         c_rps = _effective_region_perils(c)
         if rp_u and rp_u != "ALL" and rp_u not in c_rps:
@@ -1072,7 +1111,7 @@ def build_portfolio_exposure_rollup(
         # Per-programme max across perils at geography grain
         prog_geo_max: dict[str, ExposureGeoRow] = {}
         for g in detail.geographies:
-            if peril_set and g.peril not in peril_set:
+            if expanded_perils and g.peril not in expanded_perils:
                 continue
             if rp_u and rp_u != "ALL" and g.region_peril != rp_u:
                 continue
@@ -1217,7 +1256,9 @@ def _match_geography_rows(
     matched_perils: set[str] = set()
     area_name = gid_u
     for g in geographies:
-        if peril_set and g.peril not in peril_set:
+        from app.exposure.edm_schema import expand_peril_filter
+
+        if expand_peril_filter(peril_set) and g.peril not in expand_peril_filter(peril_set):
             continue
         if not geo_matches_region_set(g, region_set):
             continue
@@ -1513,7 +1554,9 @@ def build_programme_geography_detail(
     # Compute programme scope TIV under the same active map filters (max-across-perils per geography)
     scope_by_geo: dict[str, ExposureGeoRow] = {}
     for g in detail.geographies:
-        if peril_set and g.peril not in peril_set:
+        from app.exposure.edm_schema import expand_peril_filter
+
+        if expand_peril_filter(peril_set) and g.peril not in expand_peril_filter(peril_set):
             continue
         if not geo_matches_region_set(g, region_set):
             continue

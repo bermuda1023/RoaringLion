@@ -14,21 +14,24 @@ Implementation:
 2. Reject unbounded / overly large shapes (area > ``MAX_SHAPE_AREA_DEG2`` or
    bbox area > ``MAX_BBOX_AREA_DEG2``) BEFORE querying any location rows.
 3. Identify ONLY the counties whose bounding box intersects the shape bbox
-   (via `county_geo()`), and pull/materialize location rows ONLY for those
+   (via `county_geo()`), and scan stored location Parquet ONLY for those
    intersecting counties — never scanning or caching the full book's location
    table.
 4. Ray-cast candidate locations inside the polygon(s), deduplicating across
-   overlapping polygons, enforcing max-across-perils/treaty-years per
-   (cedent, county), and keeping ILW industry exposure strictly excluded.
+   overlapping polygons, and keeping ILW industry exposure strictly excluded.
+5. When no location Parquet is stored, report empty in-shape TIV. Do not
+   invent jittered county points.
 """
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from app.exposure.catalog import build_client_exposure_detail
+from app.exposure.edm_lineage import parquet_paths_for_programme
+from app.exposure.edm_schema import ERT_PERILS, canonical_peril, net_tiv_column
+from app.exposure.edm_store import column_as_pylist, iter_parquet_batches, numeric_or_zero
 from app.exposure.hurricane_impact import CountyMeta, county_geo
 from app.models.phase1 import ContractFull
 
@@ -37,9 +40,6 @@ MAX_SHAPE_AREA_DEG2 = 25.0
 MAX_BBOX_AREA_DEG2 = 36.0
 MAX_POLYGONS = 64
 MAX_WORK = 4_000_000
-
-_POINTS_PER_COUNTY = 4
-_JITTER_DEG = 0.10
 
 
 @dataclass(slots=True, frozen=True)
@@ -142,25 +142,100 @@ def point_in_geometry(lon: float, lat: float, geom: dict) -> bool:
     return False
 
 
-def _jitter(seed: str) -> tuple[float, float]:
-    h = hashlib.sha1(seed.encode()).digest()
-    fx = int.from_bytes(h[0:4], "big") / 0xFFFFFFFF
-    fy = int.from_bytes(h[4:8], "big") / 0xFFFFFFFF
-    return (fx * 2 - 1) * _JITTER_DEG, (fy * 2 - 1) * _JITTER_DEG
-
-
 def _intersecting_counties(
     bbox: tuple[float, float, float, float],
 ) -> dict[str, CountyMeta]:
-    """Return ONLY counties whose centroid/jitter window overlaps ``bbox``."""
+    """Return ONLY counties whose centroid window overlaps ``bbox``."""
     west, south, east, north = bbox
-    pad = _JITTER_DEG + 0.15
+    pad = 0.15
     w, s, e, n = west - pad, south - pad, east + pad, north + pad
     out: dict[str, CountyMeta] = {}
     for geoid, meta in county_geo().items():
         if s <= meta.lat <= n and w <= meta.lon <= e:
             out[geoid] = meta
+            continue
+        if any(s <= lat <= n and w <= lon <= e for lat, lon in meta.samples):
+            out[geoid] = meta
     return out
+
+
+def _tiv_for_row(batch_cols: dict[str, list], index: int, peril: str | None) -> float:
+    if peril:
+        prefix = canonical_peril(peril)
+        col = net_tiv_column(prefix)
+        values = batch_cols.get(col) or batch_cols.get(f"{prefix}_TOTAL_TIV") or []
+        if index < len(values):
+            return max(0.0, numeric_or_zero(values[index]))
+        return 0.0
+    best = 0.0
+    for prefix in ERT_PERILS:
+        values = batch_cols.get(net_tiv_column(prefix)) or batch_cols.get(f"{prefix}_TOTAL_TIV") or []
+        if index < len(values):
+            best = max(best, numeric_or_zero(values[index]))
+    return max(0.0, best)
+
+
+def _iter_locations_for_counties(
+    contracts: list[ContractFull],
+    target_counties: dict[str, CountyMeta],
+    *,
+    statuses: set[str] | None = None,
+    peril: str | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
+):
+    """Yield location hits from stored Parquet for intersecting counties only."""
+    target_geoids = set(target_counties.keys())
+    scan_cols = ["LOCID", "LATITUDE", "LONGITUDE", "GEOID", "COUNTYCODE"] + [
+        net_tiv_column(p) for p in ERT_PERILS
+    ] + [f"{p}_TOTAL_TIV" for p in ERT_PERILS]
+    scanned_any = False
+    currencies: set[str] = set()
+
+    for c in contracts:
+        if statuses and c.status.value not in statuses:
+            continue
+        if c.structure.value == "ILW" or "industry" in c.cedent_name.lower():
+            continue
+        snapshots = parquet_paths_for_programme(c.programme_id, peril=peril)
+        if not snapshots:
+            continue
+        for client_key, parquet, currency in snapshots:
+            path = Path(parquet)
+            if not path.exists():
+                continue
+            scanned_any = True
+            currencies.add(currency or c.currency or "USD")
+            client_name = c.cedent_name or client_key
+            for batch in iter_parquet_batches(
+                path,
+                columns=scan_cols,
+                bbox=bbox,
+                lat_col="LATITUDE",
+                lon_col="LONGITUDE",
+            ):
+                cols = {name: column_as_pylist(batch, name) for name in batch.schema.names}
+                lats = cols.get("LATITUDE") or []
+                lons = cols.get("LONGITUDE") or []
+                geoids = cols.get("GEOID") or [""] * batch.num_rows
+                for i in range(batch.num_rows):
+                    geoid = str(geoids[i] or "")
+                    if not geoid or geoid not in target_geoids:
+                        continue
+                    tiv_m = _tiv_for_row(cols, i, peril)
+                    if tiv_m <= 0:
+                        continue
+                    yield (
+                        ShapeLocation(
+                            lon=numeric_or_zero(lons[i] if i < len(lons) else 0.0),
+                            lat=numeric_or_zero(lats[i] if i < len(lats) else 0.0),
+                            tiv_m=tiv_m,
+                            client=client_name,
+                            geoid=geoid,
+                        ),
+                        scanned_any,
+                        currencies,
+                    )
+    yield (None, scanned_any, currencies)
 
 
 def _query_locations_for_counties(
@@ -169,68 +244,43 @@ def _query_locations_for_counties(
     *,
     statuses: set[str] | None = None,
     linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
+    peril: str | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[list[ShapeLocation], str, list[str]]:
-    """Pull location rows ONLY for ``target_counties`` (never full book scan).
+    """Scan stored location Parquet ONLY for ``target_counties``.
 
-    Excludes ILW / industry structures so industry TIV never mixes into client TIV.
-    Uses max-across-perils / treaty years at the (cedent, county) grain.
+    Kept for callers that still expect a list. Shape counting itself streams
+    and does not retain every candidate location.
     """
+    del linked_edm_by_prog
     if not target_counties:
         return [], "USD", []
-
-    target_geoids = set(target_counties.keys())
-    linked = linked_edm_by_prog or {}
-    # (client, geoid) -> max TIV ($M) across programmes/perils for that cedent
-    by_client_county: dict[tuple[str, str], float] = {}
+    locs: list[ShapeLocation] = []
+    scanned_any = False
     currencies: set[str] = set()
     notes: list[str] = []
-
-    for c in contracts:
-        if statuses and c.status.value not in statuses:
-            continue
-        # Keep ILW industry TIV strictly out of client TIV
-        if c.structure.value == "ILW" or "industry" in c.cedent_name.lower():
-            continue
-        edm_ov, job_id = linked.get(c.programme_id, (None, None))
-        detail = build_client_exposure_detail(
-            c, linked_edm_override=edm_ov, linked_job_id=job_id,
+    for loc, scanned_any, currencies in _iter_locations_for_counties(
+        contracts,
+        target_counties,
+        statuses=statuses,
+        peril=peril,
+        bbox=bbox,
+    ):
+        if loc is not None:
+            locs.append(loc)
+    if not scanned_any:
+        notes.append(
+            "No location Parquet is stored for the selected programmes. "
+            "In-shape TIV is 0 until an EDM location snapshot is ingested. "
+            "Location rows were not invented."
         )
-        for geo in detail.geographies:
-            geoid = geo.geography_id.split("-")[-1]
-            if geoid not in target_geoids:
-                continue
-            tiv_m = float(geo.tiv_m)
-            if tiv_m <= 0:
-                continue
-            currencies.add(detail.currency or "USD")
-            key = (detail.cedent_name, geoid)
-            if tiv_m > by_client_county.get(key, 0.0):
-                by_client_county[key] = tiv_m
-
     if len(currencies) > 1:
         notes.append(
             "Exposure spans multiple currencies (" + ", ".join(sorted(currencies))
             + "); in-shape TIV is not combinable and is reported as 0."
         )
         return [], sorted(currencies)[0], notes
-
-    currency = next(iter(currencies), "USD")
-    locs: list[ShapeLocation] = []
-    for (client, geoid), tiv_m in by_client_county.items():
-        meta = target_counties[geoid]
-        per_loc = tiv_m / _POINTS_PER_COUNTY
-        for i in range(_POINTS_PER_COUNTY):
-            dx, dy = _jitter(f"{client}:{geoid}:{i}")
-            locs.append(
-                ShapeLocation(
-                    lon=meta.lon + dx,
-                    lat=meta.lat + dy,
-                    tiv_m=per_loc,
-                    client=client,
-                    geoid=geoid,
-                )
-            )
-    return locs, currency, notes
+    return locs, next(iter(currencies), "USD"), notes
 
 
 def count_tiv_in_shapes(
@@ -241,6 +291,7 @@ def count_tiv_in_shapes(
     statuses: set[str] | None = None,
     linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
     max_area_deg2: float = MAX_SHAPE_AREA_DEG2,
+    peril: str | None = None,
 ) -> dict[str, Any]:
     """Count exposed client TIV inside one or more small predefined shapes.
 
@@ -262,6 +313,23 @@ def count_tiv_in_shapes(
         valid.append((idx, g, bb, area))
 
     if not valid:
+        from app.models.domain import BreadcrumbStep
+        from app.services.lineage import LineageRegistry
+
+        recorded = LineageRegistry(persist=True).record_manifest(
+            run_type="SHAPE_TIV",
+            input_hashes={"geometries": "none"},
+            parameters={"peril": peril, "maxAreaDeg2": max_area_deg2},
+            output_payload={"totalTivM": 0.0, "locationsInside": 0},
+            breadcrumb=[
+                BreadcrumbStep(
+                    entity_type="shape",
+                    entity_id="constrained-shape",
+                    label="Disaster shape",
+                    content_hash="none",
+                )
+            ],
+        )
         return {
             "totalTivM": 0.0,
             "locationsInside": 0,
@@ -270,10 +338,12 @@ def count_tiv_in_shapes(
             "shapeAreaDeg2": 0.0,
             "maxAreaDeg2": max_area_deg2,
             "currency": "USD",
-            "synthetic": True,
+            "synthetic": False,
             "byClient": [],
             "perPolygon": [],
             "notes": ["No valid Polygon/MultiPolygon geometries supplied."],
+            "manifestId": recorded.manifest_id,
+            "breadcrumb": [step.model_dump(by_alias=True) for step in recorded.breadcrumb],
         }
 
     if len(valid) > MAX_POLYGONS:
@@ -299,67 +369,168 @@ def count_tiv_in_shapes(
             "Zoom in or evaluate a smaller predefined shape."
         )
 
-    # Query ONLY counties overlapping the small shape's bounding box
-    target_counties = _intersecting_counties((u_west, u_south, u_east, u_north))
-    locs, currency, notes = _query_locations_for_counties(
-        contracts,
-        target_counties,
-        statuses=statuses,
-        linked_edm_by_prog=linked_edm_by_prog,
-    )
+    union_bbox = (u_west, u_south, u_east, u_north)
+    target_counties = _intersecting_counties(union_bbox)
+    del linked_edm_by_prog
 
     total_vertices = sum(max(1, _vertex_count(item[1])) for item in valid)
-    work = len(locs) * total_vertices
-    if work > MAX_WORK:
-        raise ValueError(
-            f"Geometry too expensive ({work:,} ops > {MAX_WORK:,}); simplify the polygon."
-        )
+    notes: list[str] = []
+    scanned_any = False
+    currencies: set[str] = set()
+    evaluated = 0
+    union_tiv = 0.0
+    union_count = 0
+    by_client: dict[str, list] = {}
+    per_poly_tiv = [0.0] * len(valid)
+    per_poly_count = [0] * len(valid)
+    seen_union: set[tuple[str, str, float, float]] = set()
 
-    union_hits: set[int] = set()
-    per_poly_out: list[dict[str, Any]] = []
-    for orig_idx, geom, (w, s, e, n), area in valid:
-        hits: set[int] = set()
-        for loc_i, loc in enumerate(locs):
-            if w <= loc.lon <= e and s <= loc.lat <= n and point_in_geometry(loc.lon, loc.lat, geom):
-                hits.add(loc_i)
-        union_hits |= hits
-        poly_tiv = round(sum(locs[i].tiv_m for i in hits), 2)
+    if target_counties:
+        for loc, scanned_any, currencies in _iter_locations_for_counties(
+            contracts,
+            target_counties,
+            statuses=statuses,
+            peril=peril,
+            bbox=union_bbox,
+        ):
+            if loc is None:
+                break
+            evaluated += 1
+            work = evaluated * total_vertices
+            if work > MAX_WORK:
+                raise ValueError(
+                    f"Geometry too expensive ({work:,} ops > {MAX_WORK:,}); simplify the polygon."
+                )
+            hit_any = False
+            for idx, (_orig, geom, (w, s, e, n), _area) in enumerate(valid):
+                if w <= loc.lon <= e and s <= loc.lat <= n and point_in_geometry(loc.lon, loc.lat, geom):
+                    per_poly_tiv[idx] += loc.tiv_m
+                    per_poly_count[idx] += 1
+                    hit_any = True
+            if hit_any:
+                key = (loc.client, loc.geoid, loc.lat, loc.lon)
+                if key not in seen_union:
+                    seen_union.add(key)
+                    union_tiv += loc.tiv_m
+                    union_count += 1
+                    slot = by_client.setdefault(loc.client, [0.0, 0])
+                    slot[0] += loc.tiv_m
+                    slot[1] += 1
+
+    if not scanned_any:
+        notes.append(
+            "No location Parquet is stored for the selected programmes. "
+            "In-shape TIV is 0 until an EDM location snapshot is ingested. "
+            "Location rows were not invented."
+        )
+    if len(currencies) > 1:
+        notes.append(
+            "Exposure spans multiple currencies (" + ", ".join(sorted(currencies))
+            + "); in-shape TIV is not combinable and is reported as 0."
+        )
+        union_tiv = 0.0
+        union_count = 0
+        by_client = {}
+        per_poly_tiv = [0.0] * len(valid)
+        per_poly_count = [0] * len(valid)
+
+    currency = next(iter(currencies), "USD") if len(currencies) <= 1 else sorted(currencies)[0]
+    per_poly_out = []
+    for idx, (orig_idx, _geom, _bb, area) in enumerate(valid):
         per_poly_out.append(
             {
                 "index": orig_idx,
                 "label": labels[orig_idx] if labels and orig_idx < len(labels) else f"Shape {orig_idx + 1}",
                 "areaDeg2": round(area, 4),
-                "totalTivM": poly_tiv,
-                "locationsInside": len(hits),
+                "totalTivM": round(per_poly_tiv[idx], 2),
+                "locationsInside": per_poly_count[idx],
+                "currency": currency,
             }
         )
 
-    by_client: dict[str, list] = {}
-    total_tiv = 0.0
-    for i in union_hits:
-        loc = locs[i]
-        total_tiv += loc.tiv_m
-        slot = by_client.setdefault(loc.client, [0.0, 0])
-        slot[0] += loc.tiv_m
-        slot[1] += 1
-
     by_client_list = [
-        {"client": name, "tivM": round(vals[0], 2), "locations": vals[1]}
+        {"client": name, "tivM": round(vals[0], 2), "locations": vals[1], "currency": currency}
         for name, vals in sorted(by_client.items(), key=lambda kv: -kv[1][0])
     ]
 
+    from app.models.domain import BreadcrumbStep
+    from app.services.lineage import LineageRegistry
+
+    payload_core = {
+        "totalTivM": round(union_tiv, 2),
+        "locationsInside": union_count,
+        "locationsEvaluated": evaluated,
+        "countiesQueried": len(target_counties),
+    }
+    from app.db.database import get_session
+    from app.db.models import ExposureSnapshotRecord
+
+    snap_hashes: dict[str, str] = {}
+    programme_ids = [c.programme_id for c in contracts]
+    if programme_ids:
+        with get_session() as db:
+            snaps = (
+                db.query(ExposureSnapshotRecord)
+                .filter(ExposureSnapshotRecord.programme_id.in_(programme_ids))
+                .all()
+            )
+            snap_hashes = {s.snapshot_id: s.content_hash or "" for s in snaps}
+    recorded = LineageRegistry(persist=True).record_manifest(
+        run_type="SHAPE_TIV",
+        input_hashes=snap_hashes or {"shapeAreaDeg2": str(round(total_area, 4))},
+        parameters={"peril": peril, "currency": currency, "maxAreaDeg2": max_area_deg2},
+        output_payload=payload_core,
+        breadcrumb=[
+            BreadcrumbStep(
+                entity_type="shape",
+                entity_id="constrained-shape",
+                label="Disaster shape",
+                content_hash=next(iter(snap_hashes.values()), str(round(total_area, 4))),
+            ),
+            *[
+                BreadcrumbStep(
+                    entity_type="programme",
+                    entity_id=c.programme_id,
+                    label="Programme",
+                    content_hash=next(
+                        (
+                            snap_hashes[sid]
+                            for sid in snap_hashes
+                            if snap_hashes[sid]
+                        ),
+                        None,
+                    ),
+                )
+                for c in contracts
+            ],
+            *[
+                BreadcrumbStep(
+                    entity_type="snapshot",
+                    entity_id=snap_id,
+                    label="Location snapshot",
+                    content_hash=content_hash or None,
+                )
+                for snap_id, content_hash in snap_hashes.items()
+            ],
+        ],
+    )
+
     return {
-        "totalTivM": round(total_tiv, 2),
-        "locationsInside": len(union_hits),
-        "locationsEvaluated": len(locs),
+        "totalTivM": round(union_tiv, 2),
+        "locationsInside": union_count,
+        "locationsEvaluated": evaluated,
         "countiesQueried": len(target_counties),
         "shapeAreaDeg2": round(total_area, 4),
         "maxAreaDeg2": max_area_deg2,
         "currency": currency,
-        "synthetic": True,
+        "synthetic": False,
+        "peril": peril.strip().upper() if peril else None,
         "byClient": by_client_list,
         "perPolygon": per_poly_out,
         "notes": notes,
+        "locationSource": "edm_parquet" if scanned_any else "none",
+        "manifestId": recorded.manifest_id,
+        "breadcrumb": [step.model_dump(by_alias=True) for step in recorded.breadcrumb],
     }
 
 
