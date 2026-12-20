@@ -31,7 +31,10 @@ WORKDIR /app
 
 COPY --from=rust-builder /wheels/*.whl /tmp/wheels/
 COPY backend/pyproject.toml /app/backend/pyproject.toml
+COPY backend/alembic.ini /app/backend/alembic.ini
+COPY backend/alembic /app/backend/alembic
 COPY backend/app /app/backend/app
+COPY backend/scripts /app/backend/scripts
 COPY bench/results.json /app/bench/results.json
 
 RUN pip install --no-cache-dir /tmp/wheels/*.whl \

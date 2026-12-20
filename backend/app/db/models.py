@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, Text, text
+from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, Text, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.database import Base
@@ -38,7 +38,7 @@ class ContractRecord(Base):
     status: Mapped[str] = mapped_column(String(30), index=True)
     direction: Mapped[str] = mapped_column(String(30), index=True, default="ASSUMED")
     # Long assumed retro. Outwards hedges stay on direction and are not this flag.
-    is_inwards_retro: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_inwards_retro: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     # Null follows the default: standard inwards UNL is in in-place UNL retro; inwards retro and ILWs are not.
     retro_eligible: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     structure: Mapped[str] = mapped_column(String(30), default="OCC_XL")
@@ -111,7 +111,7 @@ class SimSetRecord(Base):
     loss_files_json: Mapped[str] = mapped_column(Text, default="[]")
     parquet_path: Mapped[str] = mapped_column(String(400))
     content_hash: Mapped[str] = mapped_column(String(32))
-    is_industry_catalog: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    is_industry_catalog: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
@@ -293,7 +293,7 @@ class SubmissionDraftRecord(Base):
     match_status: Mapped[str] = mapped_column(String(20), default="")
     match_candidates_json: Mapped[str] = mapped_column(Text, default="[]")
     # Left out of underwriting-note context. Existing databases gain the column on startup.
-    ignored_for_notes: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    ignored_for_notes: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     sim_set_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     overall_confidence: Mapped[float] = mapped_column(Float, default=0.5)
     extracted_json: Mapped[str] = mapped_column(Text, default="{}")
@@ -708,7 +708,7 @@ class AiNoteDraftRecord(Base):
     scope: Mapped[str] = mapped_column(String(20), default="programme")
     status: Mapped[str] = mapped_column(String(30), index=True)
     body: Mapped[str] = mapped_column(Text, default="")
-    sourced_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    sourced_fallback: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     question: Mapped[str] = mapped_column(Text, default="")
     instruction: Mapped[str] = mapped_column(Text, default="")
     headline: Mapped[str] = mapped_column(Text, default="")

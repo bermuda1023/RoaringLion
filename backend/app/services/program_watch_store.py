@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, String, Text
+from sqlalchemy import Boolean, DateTime, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.database import Base
@@ -20,7 +20,7 @@ class ProgramWatchSourceRecord(Base):
     source_id: Mapped[str] = mapped_column(String(120), primary_key=True)
     kind: Mapped[str] = mapped_column(String(20))
     programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="DISABLED")
     last_error: Mapped[str] = mapped_column(String(500), default="")
     last_tick_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -43,7 +43,7 @@ class ProgramWatchEmailTextRecord(Base):
     group_id: Mapped[str] = mapped_column(String(80), primary_key=True)
     subject: Mapped[str] = mapped_column(String(512), default="")
     excerpt: Mapped[str] = mapped_column(Text, default="")
-    body_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    body_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
 
 
 class ProgramWatchEventRecord(Base):
@@ -57,7 +57,7 @@ class ProgramWatchEventRecord(Base):
     group_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     door: Mapped[str] = mapped_column(String(20), default="")
     email_text: Mapped[str] = mapped_column(Text, default="")
-    body_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    body_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 

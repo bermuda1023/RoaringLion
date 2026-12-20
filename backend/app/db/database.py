@@ -41,14 +41,50 @@ class Base(DeclarativeBase):
 _engine = None
 _SessionLocal = None
 
+# One API process on a 2 GB RAM / 1 CPU host. Keep the pool small so Postgres
+# backends stay inside that memory budget; overflow covers a short burst.
+_POSTGRES_POOL_SIZE = 5
+_POSTGRES_MAX_OVERFLOW = 5
+_POSTGRES_POOL_TIMEOUT = 30
+_POSTGRES_POOL_RECYCLE = 1800
+
+
+def import_all_models() -> None:
+    """Register every ORM table on Base.metadata (48 tables across three modules)."""
+    from app.db import models as _models  # noqa: F401
+    from app.db import program_changes as _program_changes  # noqa: F401
+    from app.services import program_watch_store as _program_watch_store  # noqa: F401
+
+
+def boolean_server_default_sql(dialect_name: str) -> str:
+    """Literal DEFAULT for a BOOLEAN column. Postgres rejects integer 0."""
+    return "false" if dialect_name == "postgresql" else "0"
+
+
+def engine_kwargs(url: str) -> dict:
+    """create_engine kwargs. SQLite keeps the local-dev connect args; Postgres gets a bounded pool."""
+    kwargs: dict = {"future": True, "pool_pre_ping": True}
+    if url.startswith("sqlite"):
+        # timeout is the sqlite3 busy handler, in seconds. The connect listener also
+        # sets PRAGMA busy_timeout so a pooled connection waits the same 30s.
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30.0}
+        return kwargs
+    kwargs.update(
+        {
+            "pool_size": _POSTGRES_POOL_SIZE,
+            "max_overflow": _POSTGRES_MAX_OVERFLOW,
+            "pool_timeout": _POSTGRES_POOL_TIMEOUT,
+            "pool_recycle": _POSTGRES_POOL_RECYCLE,
+        }
+    )
+    return kwargs
+
 
 def init_engine(db_url: str | None = None):
     global _engine, _SessionLocal
     url = db_url or get_database_url()
-    # timeout is the sqlite3 busy handler, in seconds. The connect listener also
-    # sets PRAGMA busy_timeout so a pooled connection waits the same 30s.
-    connect_args = {"check_same_thread": False, "timeout": 30.0} if url.startswith("sqlite") else {}
-    _engine = create_engine(url, connect_args=connect_args, future=True)
+    import_all_models()
+    _engine = create_engine(url, **engine_kwargs(url))
     if url.startswith("sqlite"):
         # WAL lets a health read proceed during a short write. synchronous=NORMAL
         # is the usual partner of WAL on a local disk. busy_timeout is milliseconds.
@@ -102,7 +138,7 @@ def init_engine(db_url: str | None = None):
                 conn.execute(text("ALTER TABLE contracts ADD COLUMN estimated_signed_line FLOAT"))
         if "is_inwards_retro" not in cols:
             with _engine.begin() as conn:
-                default_sql = "false" if _engine.dialect.name == "postgresql" else "0"
+                default_sql = boolean_server_default_sql(_engine.dialect.name)
                 conn.execute(
                     text(
                         f"ALTER TABLE contracts ADD COLUMN is_inwards_retro BOOLEAN NOT NULL DEFAULT {default_sql}"
@@ -176,8 +212,10 @@ def init_engine(db_url: str | None = None):
         if "match_candidates_json" not in draft_cols:
             draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN match_candidates_json TEXT DEFAULT '[]'")
         if "ignored_for_notes" not in draft_cols:
+            default_sql = boolean_server_default_sql(_engine.dialect.name)
             draft_alters.append(
-                "ALTER TABLE submission_drafts ADD COLUMN ignored_for_notes BOOLEAN NOT NULL DEFAULT 0"
+                "ALTER TABLE submission_drafts ADD COLUMN ignored_for_notes "
+                f"BOOLEAN NOT NULL DEFAULT {default_sql}"
             )
         if draft_alters:
             with _engine.begin() as conn:
