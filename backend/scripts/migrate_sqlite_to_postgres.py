@@ -16,6 +16,7 @@ checks row-count parity.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -97,16 +98,37 @@ def destination_row_counts(engine: Engine, metadata: MetaData | None = None) -> 
     return counts
 
 
+def run_alembic_upgrade(url: str) -> None:
+    """Apply Alembic head. Stamps when init_engine() already created the 48 tables."""
+    from alembic import command
+    from alembic.config import Config
+
+    prev = os.environ.get("ROARING_LION_DB_URL")
+    os.environ["ROARING_LION_DB_URL"] = url
+    try:
+        cfg = Config(str(BACKEND_ROOT / "alembic.ini"))
+        command.upgrade(cfg, "head")
+    finally:
+        if prev is None:
+            os.environ.pop("ROARING_LION_DB_URL", None)
+        else:
+            os.environ["ROARING_LION_DB_URL"] = prev
+
+
 def ensure_postgres_schema(engine: Engine, *, dry_run: bool = False) -> list[str]:
     """Create any missing ORM tables on the destination. Returns names that were missing."""
     metadata = load_metadata()
     missing = missing_tables(engine, metadata)
     if dry_run:
         return missing
+    dest_url = engine.url.render_as_string(hide_password=False)
+    run_alembic_upgrade(dest_url)
     metadata.create_all(bind=engine)
     still_missing = missing_tables(engine, metadata)
     if still_missing:
-        raise RuntimeError(f"destination is still missing tables after create_all: {still_missing}")
+        raise RuntimeError(f"destination is still missing tables after schema apply: {still_missing}")
+    if "alembic_version" not in table_names(engine):
+        run_alembic_upgrade(dest_url)
     return missing
 
 

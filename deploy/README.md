@@ -14,10 +14,11 @@ Local `uvicorn` still defaults to SQLite at `{ROARING_LION_DATA_DIR}/roaring_lio
 ## PostgreSQL cutover
 
 1. Provision PostgreSQL 16 and set `DATABASE_URL=postgresql+psycopg://USER:PASS@HOST:5432/DB` (bare `postgresql://` and `postgres://` are rewritten to the psycopg 3 driver).
-2. Apply the schema:
+2. Apply the schema on an empty database, or stamp/upgrade a database the API already created with `init_engine()`:
    ```bash
    cd backend && PYTHONPATH=. alembic upgrade head
    ```
+   `upgrade head` is safe in both cases: an empty database gets revision `0001`, and a database that already has the 48 ORM tables is stamped at head instead of failing with DuplicateTable.
 3. Copy an existing SQLite file:
    ```bash
    python backend/scripts/migrate_sqlite_to_postgres.py --dry-run \
@@ -28,7 +29,7 @@ Local `uvicorn` still defaults to SQLite at `{ROARING_LION_DATA_DIR}/roaring_lio
      --postgres-url "$DATABASE_URL"
    ```
 4. Copy Parquet and upload files (`sim_sets/`, `edm_locations/`, `intake_files/`, watch/spool folders) onto the same `ROARING_LION_DATA_DIR` the API process reads. Those bytes stay on disk; Postgres holds catalogue rows and paths.
-5. Start the API. `init_engine()` still creates missing tables and applies additive SQLite/Postgres column patches so existing local DBs keep working.
+5. Start the API. `init_engine()` still creates missing tables and applies additive SQLite/Postgres column patches so existing local DBs keep working. After the API has started once, `alembic upgrade head` remains safe.
 
 The API process pool is sized for a 2 GB RAM / 1 CPU host: `pool_pre_ping=True`, `pool_size=5`, `max_overflow=5`.
 

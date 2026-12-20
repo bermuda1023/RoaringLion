@@ -251,6 +251,13 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
     assert result["copied"]["contracts"] == 1
     assert result["copied"]["lineage_links"] == 1
     assert "lineage_links.id" in result["sequences_reset"]
+    stamped = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
+    with stamped.connect() as conn:
+        version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+    stamped.dispose()
+    assert version == "0001"
+    upgrade_again = _run_alembic(POSTGRES_URL)
+    assert upgrade_again.returncode == 0, upgrade_again.stdout + upgrade_again.stderr
 
     dst = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
     with dst.connect() as conn:
@@ -299,6 +306,36 @@ def test_alembic_upgrade_head_on_fresh_postgres():
     assert set(Base.metadata.tables) <= names
     assert "false" in str(ignored_default).lower()
     assert ignored is False
+
+
+@pytest.mark.skipif(not _postgres_available(), reason="live PostgreSQL is not available")
+def test_alembic_upgrade_stamps_schema_created_by_init_engine():
+    _reset_postgres()
+    import app.db.database as db_mod
+
+    prev_engine, prev_session = db_mod._engine, db_mod._SessionLocal
+    try:
+        engine = init_engine(POSTGRES_URL)
+        names = set(inspect(engine).get_table_names())
+        import_all_models()
+        assert set(Base.metadata.tables) <= names
+        assert "alembic_version" not in names
+        engine.dispose()
+    finally:
+        if db_mod._engine is not None:
+            db_mod._engine.dispose()
+        db_mod._engine, db_mod._SessionLocal = prev_engine, prev_session
+
+    result = _run_alembic(POSTGRES_URL)
+    assert result.returncode == 0, result.stdout + result.stderr
+    engine = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
+    with engine.connect() as conn:
+        version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+    names = set(inspect(engine).get_table_names())
+    engine.dispose()
+    assert version == "0001"
+    import_all_models()
+    assert set(Base.metadata.tables) <= names
 
 
 @pytest.mark.skipif(not _postgres_available(), reason="live PostgreSQL is not available")
