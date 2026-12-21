@@ -190,6 +190,15 @@ def _mask_key(key: str) -> str:
     return mask_secret(key)
 
 
+_DEFAULT_PROVIDER_URLS = {
+    "OPENAI": "https://api.openai.com/v1",
+    "ANTHROPIC": "https://api.anthropic.com",
+    "GEMINI": "https://generativelanguage.googleapis.com",
+    "GROK": GROK_BASE_URL,
+    "DATA_SYNTHESIS": "",
+}
+
+
 def _destination_fingerprint(raw: dict[str, Any]) -> tuple[str, str]:
     """Provider and outbound URL a saved key would be sent to."""
     probe = dict(raw)
@@ -197,6 +206,34 @@ def _destination_fingerprint(raw: dict[str, Any]) -> tuple[str, str]:
         probe["api_key"] = "sk-destination-probe"
     provider, _model, _key, url = resolve_active_provider(probe)
     return provider, (url or "").rstrip("/")
+
+
+def _secret_in_use(raw: dict[str, Any]) -> str:
+    """The credential the router would send for these settings, if any."""
+    _provider, _model, key, _url = resolve_active_provider(raw)
+    if not key or key == "local":
+        return ""
+    return key
+
+
+def _custom_destination(provider: str, url: str) -> bool:
+    if provider in {"MODAL", "OPENAI_COMPATIBLE"}:
+        return bool((url or "").strip())
+    default = _DEFAULT_PROVIDER_URLS.get(provider, "")
+    cleaned = (url or "").rstrip("/")
+    return bool(cleaned) and cleaned != default.rstrip("/")
+
+
+def _openai_url_for_env_key(pref_url: str) -> str:
+    """Environment OpenAI keys stay on the official endpoint unless the process URL matches."""
+    default = "https://api.openai.com/v1"
+    cleaned = (pref_url or "").strip()
+    if not cleaned or cleaned.rstrip("/") == default:
+        return default
+    env_base = (os.environ.get("ROARING_LION_AI_BASE_URL") or "").strip()
+    if env_base and cleaned.rstrip("/") == env_base.rstrip("/"):
+        return cleaned
+    return default
 
 
 def _real_api_key(value: str | None) -> str | None:
@@ -393,7 +430,10 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
             return "GROK", (pref_model or DEFAULT_MODELS["GROK"]), stored_key, GROK_BASE_URL
         return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
     if pref_prov == "OPENAI" and (stored_key or openai_key):
-        return "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), (stored_key or openai_key), (pref_url or "https://api.openai.com/v1")
+        openai_url = pref_url or "https://api.openai.com/v1"
+        if not stored_key:
+            openai_url = _openai_url_for_env_key(pref_url)
+        return "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), (stored_key or openai_key), openai_url
     if pref_prov == "ANTHROPIC" and (stored_key or anth_key):
         return "ANTHROPIC", (pref_model or DEFAULT_MODELS["ANTHROPIC"]), (stored_key or anth_key), "https://api.anthropic.com"
     if pref_prov == "GEMINI" and (stored_key or gem_key):
@@ -524,9 +564,13 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
 
     after = _destination_fingerprint(raw)
     destination_changed = before != after
-    keeping_saved_key = incoming_key is None and bool(stored_key)
-    if destination_changed and keeping_saved_key:
-        raise ValueError("Enter the API key again when the provider destination changes.")
+    new_key_supplied = bool(incoming_key)
+    stored_after = str(raw.get("api_key") or "").strip()
+    if destination_changed and not new_key_supplied:
+        # A saved key must be entered again for any destination change. An
+        # environment key must not follow settings onto a custom endpoint.
+        if stored_after or (_secret_in_use(raw) and _custom_destination(*after)):
+            raise ValueError("Enter the API key again when the provider destination changes.")
 
     with get_session() as db:
         rec = db.get(DeskPreferenceRecord, AI_SETTINGS_PREF_KEY)

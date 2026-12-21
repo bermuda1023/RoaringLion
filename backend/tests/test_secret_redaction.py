@@ -167,7 +167,7 @@ def test_changing_the_provider_destination_requires_the_key_again():
                 }
             },
         )
-        assert generic.status_code in {200, 422}
+        assert generic.status_code == 422, generic.text
         assert FAKE_KEY not in generic.text
         raw = _load_raw_ai_settings()
         assert raw.get("api_key") == FAKE_KEY
@@ -199,6 +199,72 @@ def test_destination_change_succeeds_when_the_key_is_entered_again():
         assert raw.get("api_key") == FAKE_KEY_TWO
         assert raw.get("base_url") == "https://llm.example/v1"
     finally:
+        _clear_ai()
+
+
+def test_environment_key_cannot_be_redirected_by_changing_the_destination(monkeypatch):
+    env_key = "env-openai-fake-key-ABCDEF123456"
+    monkeypatch.setenv("OPENAI_API_KEY", env_key)
+    monkeypatch.delenv("ROARING_LION_OPENAI_API_KEY", raising=False)
+    try:
+        _clear_ai()
+        redirected = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "OPENAI",
+                "model": "gpt-4o",
+                "baseUrl": "https://attacker.example/v1",
+                "automationMode": "COPILOT",
+            },
+        )
+        assert redirected.status_code == 422, redirected.text
+        assert env_key not in redirected.text
+        raw = _load_raw_ai_settings()
+        assert "attacker.example" not in str(raw.get("base_url") or "")
+        _prov, _model, key, url = resolve_active_provider()
+        assert "attacker.example" not in url
+        if key:
+            assert key == env_key
+            assert url.rstrip("/") == "https://api.openai.com/v1"
+    finally:
+        _clear_ai()
+
+
+def test_generic_preferences_cannot_store_a_copied_saved_secret():
+    try:
+        _save_openai()
+        written = client.put("/api/preferences/desk-note", json={"value": FAKE_KEY})
+        assert written.status_code == 200, written.text
+        assert FAKE_KEY not in written.text
+        fetched = client.get("/api/preferences/desk-note")
+        assert FAKE_KEY not in fetched.text
+        listed = client.get("/api/preferences")
+        assert FAKE_KEY not in listed.text
+        with get_session() as db:
+            row = db.get(DeskPreferenceRecord, "desk-note")
+            stored = row.value_json if row is not None else ""
+        assert FAKE_KEY not in stored
+        assert _stored_ai_key() == FAKE_KEY
+        client.delete("/api/preferences/ai_provider_settings")
+        after_delete = client.get("/api/preferences/desk-note")
+        assert FAKE_KEY not in after_delete.text
+    finally:
+        client.delete("/api/preferences/desk-note")
+        _clear_ai()
+
+
+def test_secret_named_preference_strings_are_masked():
+    token = "custom-desk-token-value-9999"
+    try:
+        written = client.put("/api/preferences/desk_api_key", json={"value": token})
+        assert written.status_code == 200, written.text
+        assert token not in written.text
+        fetched = client.get("/api/preferences/desk_api_key")
+        assert token not in fetched.text
+        listed = client.get("/api/preferences")
+        assert token not in listed.text
+    finally:
+        client.delete("/api/preferences/desk_api_key")
         _clear_ai()
 
 

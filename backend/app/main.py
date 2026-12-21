@@ -112,7 +112,12 @@ app.add_middleware(
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Ensure unexpected 500s still return JSON + CORS headers instead of browser 'Failed to fetch'."""
-    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    logger.error(
+        "Unhandled error on %s %s: %s",
+        request.method,
+        request.url.path,
+        scrub_text(f"{type(exc).__name__}: {exc}"),
+    )
     origin = request.headers.get("origin")
     headers = (
         {

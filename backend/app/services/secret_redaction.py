@@ -8,6 +8,7 @@ rule. Values that are already masks are left alone.
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
@@ -19,6 +20,19 @@ _SECRET_VALUE_RE = re.compile(
     r"(?i)bearer\s+\S+|\b(?:sk-|xai-|AIza|wk-|ws-)[A-Za-z0-9_\-]{6,}"
 )
 _MASK_MARKERS = ("…", "...", "••••", "****", "[redacted]")
+_ENV_SECRET_NAMES = (
+    "OPENAI_API_KEY",
+    "ROARING_LION_OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ROARING_LION_ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ROARING_LION_GEMINI_API_KEY",
+    "XAI_API_KEY",
+    "ROARING_LION_XAI_API_KEY",
+    "MODAL_API_KEY",
+    "ROARING_LION_MODAL_API_KEY",
+)
 _SAFE_SECRET_FIELDS = frozenset(
     {
         "hasapikey",
@@ -80,6 +94,15 @@ def looks_masked(value: str) -> bool:
     return any(marker in text for marker in _MASK_MARKERS)
 
 
+def redact_preference(pref_key: str, value: Any) -> Any:
+    """Mask a preference value, including a bare string stored under a secret name."""
+    if is_secret_field(pref_key):
+        if isinstance(value, str):
+            return mask_secret(value)
+        return redact_secrets(value)
+    return redact_secrets(value)
+
+
 def redact_secrets(value: Any) -> Any:
     """Return a copy of ``value`` with secret fields and secret-shaped strings masked."""
     if isinstance(value, dict):
@@ -132,20 +155,42 @@ def restore_stored_secrets(incoming: Any, stored: Any) -> Any:
     return incoming
 
 
-def collect_secret_values(value: Any) -> list[str]:
+def collect_secret_values(value: Any, field_name: str = "") -> list[str]:
     found: list[str] = []
+    if field_name and is_secret_field(field_name) and isinstance(value, str):
+        text = value.strip()
+        if len(text) >= 8 and not looks_masked(text):
+            found.append(text)
+        return found
     if isinstance(value, dict):
         for key, item in value.items():
-            if is_secret_field(str(key)) and isinstance(item, str):
-                text = item.strip()
-                if len(text) >= 8 and not looks_masked(text):
-                    found.append(text)
-            else:
-                found.extend(collect_secret_values(item))
+            found.extend(collect_secret_values(item, str(key)))
     elif isinstance(value, list):
         for item in value:
             found.extend(collect_secret_values(item))
+    elif isinstance(value, str) and not looks_masked(value):
+        for match in _SECRET_VALUE_RE.findall(value):
+            text = match.strip()
+            if len(text) >= 8:
+                found.append(text)
     return found
+
+
+def strip_secret_values(value: Any, secrets: list[str]) -> Any:
+    """Replace known secret strings so a copied value is not stored in full."""
+    if not secrets:
+        return value
+    if isinstance(value, dict):
+        return {key: strip_secret_values(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [strip_secret_values(item, secrets) for item in value]
+    if isinstance(value, str):
+        cleaned = value
+        for secret in secrets:
+            if secret and secret in cleaned:
+                cleaned = cleaned.replace(secret, mask_secret(secret))
+        return cleaned
+    return value
 
 
 def stored_secret_values() -> list[str]:
@@ -159,9 +204,13 @@ def stored_secret_values() -> list[str]:
                     parsed = json.loads(row.value_json)
                 except Exception:
                     continue
-                values.extend(collect_secret_values(parsed))
+                values.extend(collect_secret_values(parsed, row.pref_key))
     except Exception:
         return []
+    for name in _ENV_SECRET_NAMES:
+        text = (os.environ.get(name) or "").strip()
+        if len(text) >= 8:
+            values.append(text)
     # Longest first so a key is replaced before any substring of it.
     unique = sorted(set(values), key=len, reverse=True)
     return unique
