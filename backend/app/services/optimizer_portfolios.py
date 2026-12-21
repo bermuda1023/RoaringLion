@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db.database import get_session
 from app.db.models import OptimizerPortfolioResultRecord
 from app.models.common import CamelModel
+from app.services.fund_assumptions import load_fund_assumptions, result_is_out_of_date
 
 _log = logging.getLogger(__name__)
 
@@ -46,6 +47,8 @@ class StoredPortfolioSummary(CamelModel):
     expected_profit_m: float
     tvar_250_m: float
     mean_roc_pct: float
+    out_of_date: bool = False
+    fund_assumptions: dict | None = None
 
 
 class StoredPortfolioDetail(StoredPortfolioSummary):
@@ -73,7 +76,17 @@ def _label(objective: str, point_index: int) -> str:
     return f"{name} · point {point_index + 1}"[:120]
 
 
-def _summary(rec: OptimizerPortfolioResultRecord) -> StoredPortfolioSummary:
+def _freshness(payload_json: str) -> tuple[bool, dict | None]:
+    current = load_fund_assumptions()
+    try:
+        point = json.loads(payload_json or "{}")
+    except json.JSONDecodeError:
+        return True, None
+    recorded = point.get("fundAssumptions") if isinstance(point, dict) else None
+    return result_is_out_of_date(recorded, current), recorded if isinstance(recorded, dict) else None
+
+
+def _summary(rec: OptimizerPortfolioResultRecord, *, out_of_date: bool = False, fund_assumptions: dict | None = None) -> StoredPortfolioSummary:
     saved_at = rec.saved_at
     if saved_at.tzinfo is None:
         saved_at = saved_at.replace(tzinfo=timezone.utc)
@@ -87,6 +100,8 @@ def _summary(rec: OptimizerPortfolioResultRecord) -> StoredPortfolioSummary:
         expected_profit_m=rec.expected_profit_m,
         tvar_250_m=rec.tvar_250_m,
         mean_roc_pct=rec.mean_roc_pct,
+        out_of_date=out_of_date,
+        fund_assumptions=fund_assumptions,
     )
 
 
@@ -189,6 +204,9 @@ def store_explored_portfolio(req: Any, result: Any) -> StoredPortfolioSummary | 
     document = point_document(frontier[idx])
     if document is None:
         return None
+    recorded = getattr(result, "fund_assumptions", None)
+    if isinstance(recorded, dict):
+        document["fundAssumptions"] = recorded
     objective = str(getattr(req, "objective", "") or "")
     return store_point(objective=objective, point=document)
 
@@ -228,11 +246,19 @@ def list_portfolio_results() -> list[StoredPortfolioSummary]:
             )
             .all()
         )
+        payloads = {
+            rec.result_id: rec.payload_json
+            for rec in db.query(
+                OptimizerPortfolioResultRecord.result_id,
+                OptimizerPortfolioResultRecord.payload_json,
+            ).all()
+        }
         out: list[StoredPortfolioSummary] = []
         for row in rows:
             saved_at = row.saved_at
             if saved_at.tzinfo is None:
                 saved_at = saved_at.replace(tzinfo=timezone.utc)
+            stale, recorded = _freshness(payloads.get(row.result_id, "{}"))
             out.append(
                 StoredPortfolioSummary(
                     result_id=row.result_id,
@@ -244,6 +270,8 @@ def list_portfolio_results() -> list[StoredPortfolioSummary]:
                     expected_profit_m=row.expected_profit_m,
                     tvar_250_m=row.tvar_250_m,
                     mean_roc_pct=row.mean_roc_pct,
+                    out_of_date=stale,
+                    fund_assumptions=recorded,
                 )
             )
         return out
@@ -259,7 +287,8 @@ def get_portfolio_result(result_id: str) -> StoredPortfolioDetail | None:
         except json.JSONDecodeError:
             _log.warning("Stored optimizer portfolio %s could not be read", result_id)
             return None
-        summary = _summary(rec)
+        stale, recorded = _freshness(rec.payload_json)
+        summary = _summary(rec, out_of_date=stale, fund_assumptions=recorded)
     return StoredPortfolioDetail(**summary.model_dump(), point=point)
 
 

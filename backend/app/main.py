@@ -65,6 +65,7 @@ from app.services.contracts import (
     enrich_layers_with_loss_ratio,
 )
 from app.services.graph_templates import GraphTemplate, build_graph_templates
+from app.services.fund_assumptions import FundAssumptionsReadError
 from app.services.calc_dispatch import (
     dispatch_bound_gross_loss,
     dispatch_deal_analytics,
@@ -110,6 +111,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(FundAssumptionsReadError)
+async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 @app.exception_handler(Exception)

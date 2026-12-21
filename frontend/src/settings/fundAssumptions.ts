@@ -1,0 +1,47 @@
+import { fetchJson, putJson } from '../api/client';
+
+export interface FundAssumptionChange {
+  changeId: string;
+  changedAt: string;
+  enteredName: string;
+  nameUnverified: boolean;
+  nameNote: string;
+  collateralYieldPct: number;
+  managementFeePct: number;
+  performanceFeePct: number;
+  performanceHurdlePct: number;
+}
+
+export interface FundAssumptions {
+  collateralYieldPct: number;
+  managementFeePct: number;
+  performanceFeePct: number;
+  performanceHurdlePct: number;
+  source: 'default' | 'saved';
+  netYieldPct: number;
+  history: FundAssumptionChange[];
+}
+
+export function getFundAssumptions(): Promise<FundAssumptions> {
+  return fetchJson<FundAssumptions>('/api/settings/fund-assumptions');
+}
+
+export function saveFundAssumptions(body: {
+  collateralYieldPct: number;
+  managementFeePct: number;
+  performanceFeePct: number;
+  performanceHurdlePct: number;
+  enteredName: string;
+}): Promise<FundAssumptions> {
+  return putJson<FundAssumptions>('/api/settings/fund-assumptions', body);
+}
+
+export function percentFromFraction(fraction: number): string {
+  return String(Math.round(fraction * 1000000) / 10000);
+}
+
+export function fractionFromPercent(text: string): number {
+  const value = Number(text);
+  if (!Number.isFinite(value)) throw new Error('Enter a percent');
+  return value / 100;
+}

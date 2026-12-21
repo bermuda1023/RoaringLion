@@ -214,6 +214,23 @@ class BusinessPlanRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+class FundAssumptionChangeRecord(Base):
+    """One saved change to the fund yield and fee assumptions.
+
+    The name is typed by the person saving. There is no login, so the name is unverified.
+    """
+
+    __tablename__ = "fund_assumption_changes"
+
+    change_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    entered_name: Mapped[str] = mapped_column(String(120))
+    collateral_yield_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    management_fee_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    performance_fee_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    performance_hurdle_pct: Mapped[float] = mapped_column(Float, default=0.0)
+
+
 class OptimizerSavedRunRecord(Base):
     """One solved frontier point kept for later comparison.
 

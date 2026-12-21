@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.db.database import get_session
 from app.db.models import OptimizerSavedRunRecord
+from app.services.fund_assumptions import load_fund_assumptions, rates_record, result_is_out_of_date
 from app.models.common import CamelModel
 
 # Same set as OptimizerObjective. Listed here so saving a run does not import the solver.
@@ -137,6 +138,7 @@ class SaveOptimizerRunRequest(CamelModel):
     layer_bounds: list[SavedLayerBound] = Field(default_factory=list, max_length=2000)
     retro: SavedRunRetro
     constraints: list[SavedRunConstraint] = Field(default_factory=list, max_length=100)
+    fund_assumptions: dict | None = None
 
     @field_validator("included_statuses")
     @classmethod
@@ -182,6 +184,7 @@ class SaveOptimizerRunRequest(CamelModel):
 class SavedOptimizerRun(SaveOptimizerRunRequest):
     run_id: str
     saved_at: str
+    out_of_date: bool = False
 
 
 def _iso(moment: datetime) -> str:
@@ -201,7 +204,9 @@ def _stored(run_id: str, saved_at: datetime, body: SaveOptimizerRunRequest) -> S
 
 
 def _from_row(rec: OptimizerSavedRunRecord) -> SavedOptimizerRun:
-    return SavedOptimizerRun.model_validate(json.loads(rec.payload_json or "{}"))
+    run = SavedOptimizerRun.model_validate(json.loads(rec.payload_json or "{}"))
+    current = load_fund_assumptions()
+    return run.model_copy(update={"out_of_date": result_is_out_of_date(run.fund_assumptions, current)})
 
 
 def _find_by_client_request(client_request_id: str) -> SavedOptimizerRun | None:
@@ -220,6 +225,8 @@ def save_optimizer_run(body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
     The same clientRequestId is one save. A retry of that post returns the run
     already stored instead of inserting a second copy.
     """
+    if body.fund_assumptions is None:
+        body = body.model_copy(update={"fund_assumptions": rates_record(load_fund_assumptions())})
     if body.client_request_id:
         existing = _find_by_client_request(body.client_request_id)
         if existing is not None:

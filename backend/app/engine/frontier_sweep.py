@@ -369,7 +369,10 @@ def _build_variance_qp(handle, layer_req: OptimizerRequest, mat: np.ndarray, cov
         ]
         h.addRow(-highspy.kHighsInf, 0.0, len(assumed_idxs), assumed_idxs, occ_coeffs)
 
-    yield_rate = float(getattr(layer_req, "collateral_yield_pct", 3.0) or 0.0) / 100.0
+    yield_rate = (
+        float(getattr(layer_req, "collateral_yield_pct", 0.0) or 0.0)
+        - float(getattr(layer_req, "management_fee_pct", 0.0) or 0.0)
+    ) / 100.0
     yield_m = float(layer_req.total_capital) * yield_rate
     for rc in layer_req.roc_constraints:
         if rc.metric == "EXPECTED":
@@ -422,7 +425,13 @@ def _solve_min_variance(handle, *, mu: float, layer_req: OptimizerRequest, mat: 
         for tc in layer_req.tvar_caps
     ]
     extra_caps = [(tc, sub) for tc, sub in extra_caps if sub]
-    yield_m = float(layer_req.total_capital) * (float(getattr(layer_req, "collateral_yield_pct", 3.0) or 0.0) / 100.0)
+    yield_m = float(layer_req.total_capital) * (
+        (
+            float(getattr(layer_req, "collateral_yield_pct", 0.0) or 0.0)
+            - float(getattr(layer_req, "management_fee_pct", 0.0) or 0.0)
+        )
+        / 100.0
+    )
     net_income_1x = np.asarray(handle.net_income_1x, dtype=np.float64)
 
     status = "Infeasible"
@@ -637,6 +646,7 @@ def _point_from(
         layer_req.total_capital,
         w_mat_buf=w_mat_buf,
         collateral_yield_pct=float(layer_req.collateral_yield_pct),
+        management_fee_pct=float(getattr(layer_req, "management_fee_pct", 0.0) or 0.0),
         retro_collateral_credit_pct=float(layer_req.retro_collateral_credit_pct),
     )
     if axis == "tvar_250":

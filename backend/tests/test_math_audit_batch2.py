@@ -361,8 +361,8 @@ def test_m11_brokerage_and_experience_blend_change_income_not_the_loss_vector(mo
         total_capital=100.0,
         lineage=LineageRegistry(persist=False),
     )
-    # Net premium 9 plus the 3% yield on 100 of fund capital.
-    assert rolled.expected_profit == pytest.approx(12.0)
+    # Net premium 9. Fund yield is 0 until Settings saves a rate.
+    assert rolled.expected_profit == pytest.approx(9.0)
 
     allocated = compute_gross_net_retro_allocation(
         req=RetroAllocationRequest(

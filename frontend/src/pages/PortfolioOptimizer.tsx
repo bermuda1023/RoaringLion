@@ -250,6 +250,7 @@ interface StoredPortfolioSummary {
   expectedProfitM: number;
   tvar250M: number;
   meanRocPct: number;
+  outOfDate?: boolean;
 }
 
 interface StoredPortfolioDetail extends StoredPortfolioSummary {
@@ -523,7 +524,8 @@ export function PortfolioOptimizer({
   const [appliedRetroResult, setAppliedRetroResult] = useState<RetroApplyResponse | null>(null);
   const [numPoints, setNumPoints] = useState(12);
   const [useAllScenarios, setUseAllScenarios] = useState(false);
-  const [collateralYieldPct, setCollateralYieldPct] = useState(3.0);
+  const [collateralYieldPct, setCollateralYieldPct] = useState(0);
+  const [yieldOverride, setYieldOverride] = useState(false);
   const [includeRetroQuotaShare, setIncludeRetroQuotaShare] = useState(false);
   const [retroQsMaxCessionPct, setRetroQsMaxCessionPct] = useState(25);
   const [retroQsCedingCommissionPct, setRetroQsCedingCommissionPct] = useState(25);
@@ -881,7 +883,7 @@ export function PortfolioOptimizer({
       maxRetroRolPct: useRetro ? maxRetroRol : null,
       retroCostOfCapitalPct: retroCostOfCapital,
       useAllScenarios,
-      collateralYieldPct,
+      ...(yieldOverride ? { collateralYieldPct } : {}),
       includeRetroQuotaShare: useRetro ? includeRetroQuotaShare : false,
       retroQsMaxCessionPct,
       retroQsCedingCommissionPct,
@@ -924,6 +926,7 @@ export function PortfolioOptimizer({
       maxRetroRol,
       retroCostOfCapital,
       useAllScenarios,
+      yieldOverride,
       collateralYieldPct,
       includeRetroQuotaShare,
       retroQsMaxCessionPct,
@@ -1427,8 +1430,9 @@ export function PortfolioOptimizer({
     staleTime: 15_000,
   });
   const storedList = Array.isArray(storedListQ.data) ? storedListQ.data : [];
+  const currentStored = storedList.find((row) => !row.outOfDate);
   const selectedStoredId =
-    storedPortfolioId ?? (!activePoint ? (storedList[0]?.resultId ?? null) : null);
+    storedPortfolioId ?? (!activePoint ? (currentStored?.resultId ?? null) : null);
   const storedDetailQ = useQuery({
     queryKey: ['optimizerPortfolio', selectedStoredId],
     queryFn: () => fetchJson<StoredPortfolioDetail>(`/api/optimizer/portfolios/${selectedStoredId}`),
@@ -1771,19 +1775,25 @@ export function PortfolioOptimizer({
                   </label>
                   <label
                     style={{ fontSize: 11, color: 'var(--text-muted)' }}
-                    title="Risk-free / trust collateral investment yield (%) added to underwriting profit in Fund RoC."
+                    title="One-off gross collateral yield for this run. It is not saved to Settings."
                   >
-                    Collateral Yield (%)
+                    <input
+                      type="checkbox"
+                      checked={yieldOverride}
+                      onChange={(e) => setYieldOverride(e.target.checked)}
+                    />
+                    One-off yield override (%) — not saved
                     <input
                       type="number"
-                      aria-label="Collateral Yield percent"
+                      aria-label="One-off collateral yield percent"
                       min={0}
                       max={20}
                       step={0.25}
+                      disabled={!yieldOverride}
                       value={collateralYieldPct}
                       onChange={(e) => {
-                        const v = e.target.value === '' ? 3 : Number(e.target.value);
-                        setCollateralYieldPct(Number.isFinite(v) ? Math.min(20, Math.max(0, v)) : 3);
+                        const v = e.target.value === '' ? 0 : Number(e.target.value);
+                        setCollateralYieldPct(Number.isFinite(v) ? Math.min(20, Math.max(0, v)) : 0);
                       }}
                       style={{ width: '100%', marginTop: 4 }}
                     />

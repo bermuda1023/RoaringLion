@@ -16,7 +16,7 @@ from app.engine.pricing_link import extract_rollup_layers, link_catalog_for_prog
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag
 from app.models.common import CamelModel
-from app.models.domain import BreadcrumbStep, ProgrammeDeal, RunManifest
+from app.models.domain import BreadcrumbStep, ProfitBuildUp, ProfitBuildUpLine, ProgrammeDeal, RunManifest
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
@@ -40,10 +40,10 @@ class RetroAllocationRequest(CamelModel):
     retro_ilw_limit_m: float = Field(default=25.0, ge=0, le=1_000_000, allow_inf_nan=False)
     retro_ilw_rol: float = Field(default=0.20, ge=0, le=5, allow_inf_nan=False)
     # Collateralized fund fee & holdback waterfall assumptions
-    amf_pct: float = Field(default=0.015, ge=0, le=1, allow_inf_nan=False)
-    perf_fee_pct: float = Field(default=0.15, ge=0, le=1, allow_inf_nan=False)
-    perf_hurdle_pct: float = Field(default=0.08, ge=0, le=1, allow_inf_nan=False)
-    collateral_yield_pct: float = Field(default=0.045, ge=0, le=1, allow_inf_nan=False)
+    amf_pct: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
+    perf_fee_pct: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
+    perf_hurdle_pct: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
+    collateral_yield_pct: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
     holdback_buffer_ratio: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)  # Fraction of tail loss trapped
 
 
@@ -82,6 +82,8 @@ class FundWaterfallSummary(CamelModel):
     net_effective_irr_pct: float
     gross_tvar_250: float
     net_tvar_250: float
+    expected_net_profit: float = 0.0
+    profit_build_up: ProfitBuildUp | None = None
 
 
 class RetroAllocationResponse(CamelModel):
@@ -319,6 +321,57 @@ def compute_gross_net_retro_allocation(
     net_roc_pct = float(np.mean(net_profit_trial / req.total_capital)) * 100.0
     net_irr_pct = (float(np.mean(net_profit_trial)) / (req.total_capital + exp_trapped)) * 100.0
     gross_roc_pct = float(np.mean(gross_profit_trial / req.total_capital)) * 100.0
+    expected_net_profit = float(np.mean(net_profit_trial))
+    expected_perf_fee = float(np.mean(perf_fee_trial))
+    build_lines: list[ProfitBuildUpLine] = []
+
+    def _add_line(key: str, label: str, amount: float, rate: float | None = None) -> None:
+        if abs(amount) < 1e-9:
+            return
+        build_lines.append(
+            ProfitBuildUpLine(
+                key=key,
+                label=label,
+                amount_m=round(amount, 4),
+                rate_pct=None if rate is None else round(rate * 100.0, 4),
+                capital_m=None if rate is None else round(req.total_capital, 4),
+            )
+        )
+
+    _add_line("grossPremium", "Gross premium", gross_prem)
+    _add_line("brokerage", "Brokerage", -brokerage_cash)
+    _add_line("rip", "Reinstatement premium", exp_rip)
+    _add_line("retroPremium", "Retro premium", -retro_prem)
+    _add_line("retroRecovery", "Expected retro recovery", exp_retro_rec)
+    _add_line(
+        "collateralYield",
+        f"Gross collateral yield on ${req.total_capital:.4g}m capital",
+        coll_yield,
+        req.collateral_yield_pct,
+    )
+    _add_line(
+        "managementFee",
+        f"Management fee on ${req.total_capital:.4g}m capital",
+        -amf,
+        req.amf_pct,
+    )
+    _add_line("expectedLoss", "Expected net loss", -float(np.mean(net_port)) - blend_extra)
+    if req.perf_fee_pct:
+        _add_line(
+            "performanceFee",
+            (
+                f"Performance fee {req.perf_fee_pct * 100:.4g}% above "
+                f"{req.perf_hurdle_pct * 100:.4g}% hurdle on ${req.total_capital:.4g}m capital"
+            ),
+            -expected_perf_fee,
+            req.perf_fee_pct,
+        )
+    profit_build_up = ProfitBuildUp(
+        label="Retro profit after fees and retro cost",
+        capital_m=round(req.total_capital, 4),
+        expected_profit_m=round(expected_net_profit, 4),
+        lines=build_lines,
+    )
 
     waterfall = FundWaterfallSummary(
         total_capital=round(req.total_capital, 4),
@@ -328,7 +381,9 @@ def compute_gross_net_retro_allocation(
         expected_retro_recovery=round(exp_retro_rec, 4),
         collateral_yield=round(coll_yield, 4),
         amf_fee=round(amf, 4),
-        expected_perf_fee=round(float(np.mean(perf_fee_trial)), 4),
+        expected_perf_fee=round(expected_perf_fee, 4),
+        expected_net_profit=round(expected_net_profit, 4),
+        profit_build_up=profit_build_up,
         expected_gross_loss=round(float(np.mean(gross_port)), 4),
         expected_net_loss=round(float(np.mean(net_port)), 4),
         expected_trapped_collateral=round(float(np.mean(trapped_trial)), 4),

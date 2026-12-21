@@ -264,6 +264,22 @@ export interface PortfolioEpSlice {
   epPoints: PortfolioEpPoint[];
 }
 
+export interface ProfitBuildUpLine {
+  key: string;
+  label: string;
+  amountM: number;
+  ratePct?: number | null;
+  capitalM?: number | null;
+}
+
+export interface ProfitBuildUp {
+  label: string;
+  capitalM: number;
+  expectedProfitM: number;
+  lines: ProfitBuildUpLine[];
+  note?: string | null;
+}
+
 export interface PortfolioRollupResponse {
   portfolioId: string;
   portfolioName: string;
@@ -285,6 +301,8 @@ export interface PortfolioRollupResponse {
   expectedLoss: number;
   expectedHedgeRecovery?: number;
   expectedProfit: number;
+  brokerage?: number;
+  profitBuildUp?: ProfitBuildUp | null;
   meanRocPct: number;
   noEventRocPct: number;
   breakEvenProbPct: number;

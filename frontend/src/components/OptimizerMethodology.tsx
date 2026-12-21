@@ -243,8 +243,9 @@ export function OptimizerMethodology() {
         </p>
         <p>
           Return on fund, shown beside trust collateral, is a different ratio. It is (expected
-          underwriting profit + the Collateral Yield % of fund capital) ÷ fund capital. The yield
-          defaults to 3%. That yield is not added to the profit the dropdown maximizes. Profit divided
+          underwriting profit + the net collateral yield on fund capital) ÷ fund capital. Net yield
+          is the saved gross yield less the saved management fee, and both are 0% until saved in
+          Settings. That yield is not added to the profit the dropdown maximizes. Profit divided
           by 1-in-500 TVaR, and profit divided by standard deviation on the results chart, are the same
           kind of display. Choosing max expected return does not optimize them.
         </p>
@@ -621,8 +622,9 @@ export function OptimizerMethodology() {
             that trust collateral, shown as a percent. It is 0 when no collateral is posted.
           </li>
           <li>
-            Return on fund is expected underwriting profit plus 3% of fund capital, divided by fund
-            capital. The 3% is not underwriting profit.
+            Return on fund is expected underwriting profit plus the saved net yield on fund capital,
+            divided by fund capital. Net yield is gross yield less the management fee, and it is 0%
+            until someone saves a rate in Settings. That yield is not underwriting profit.
           </li>
           <li>
             1-in-100, 1-in-250, 1-in-500, and 1-in-1000 TVaR, and the VaR beside them, are the

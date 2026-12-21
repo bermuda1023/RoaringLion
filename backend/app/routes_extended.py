@@ -252,6 +252,16 @@ from app.services.contracts import (
 from app.services.rate_change import build_programme_rate_change
 from app.services.node_outputs import resolve_pricing_links
 from app.services.exports import build_portfolio_csv, build_portfolio_tearsheet_html, build_programme_tearsheet_html
+from app.services.fund_assumptions import (
+    FundAssumptionsOut,
+    FundAssumptionsSave,
+    apply_optimizer_assumptions,
+    apply_retro_assumptions,
+    load_fund_assumptions,
+    optimizer_assumption_record,
+    rollup_rate_kwargs,
+    save_fund_assumptions,
+)
 from app.services.fund_ops import CashEntry, EventReserve, FundOpsStore, InvestorSeries, MarketMark, SlipIntakeDraft, check_permission
 from app.services.lineage import LineageRegistry
 from app.services.node_outputs import resolve_pricing_links
@@ -709,7 +719,14 @@ def create_extended_router(
                         deals.append(d)
         return deals, proforma_lookup, total, non_ilw
 
+    def _stamp_assumptions(result, req: OptimizerRequest):
+        record = optimizer_assumption_record(req)
+        if hasattr(result, "model_copy"):
+            return result.model_copy(update={"fund_assumptions": record})
+        return result
+
     def _run_optimizer(operation: OptimizerOperation, req: OptimizerRequest, *, num_points: int | None = None):
+        req = apply_optimizer_assumptions(req)
         if req.business_plan_id:
             deals, lookup, _, _ = _plan_optimizer_universe(req.business_plan_id, with_ilw_hedges=True)
             eff_req = req.model_copy(update={"included_statuses": list(ProgrammeStatus)})
@@ -726,7 +743,7 @@ def create_extended_router(
                 universe.extend(snap_linked.values())
             except Exception:
                 pass
-            return dispatch_optimizer_run(
+            result = dispatch_optimizer_run(
                 operation=operation,
                 req=eff_req,
                 programmes=deals,
@@ -739,6 +756,9 @@ def create_extended_router(
                 num_points=num_points,
                 yelt_by_sim_id=_yelts_for(universe),
             )
+            if operation == "frontier":
+                return result
+            return _stamp_assumptions(result, eff_req)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -913,6 +933,7 @@ def create_extended_router(
 
     @router.post("/api/allocation/gross-net", response_model=RetroAllocationResponse)
     def run_gross_net_allocation(req: RetroAllocationRequest) -> RetroAllocationResponse:
+        req = apply_retro_assumptions(req)
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
         bound = _bound_deals()
         return dispatch_gross_net_allocation(
@@ -962,11 +983,13 @@ def create_extended_router(
         br = branch_svc.get_branch(req.branch_id) if req.branch_id else None
         if req.branch_id and br is None:
             raise HTTPException(status_code=404, detail="Branch not found")
+        rates = rollup_rate_kwargs()
         return run_all_direction_backtest(
             req=req,
             baseline_programmes=_bound_deals(),
             branch=br,
             lineage=lineage,
+            net_yield_pct=rates["collateral_yield_pct"] - rates["management_fee_pct"],
         )
 
     @router.get("/api/books/{book_id}/retro-market-curves", response_model=BookRetroCurves)
@@ -1004,7 +1027,13 @@ def create_extended_router(
 
     @router.post("/api/scenarios/reverse-stress", response_model=ReverseStressResponse)
     def run_reverse_stress(req: ReverseStressRequest) -> ReverseStressResponse:
-        return forge_svc.reverse_stress(req, _bound_deals(), lineage)
+        rates = rollup_rate_kwargs()
+        return forge_svc.reverse_stress(
+            req,
+            _bound_deals(),
+            lineage,
+            net_yield_pct=rates["collateral_yield_pct"] - rates["management_fee_pct"],
+        )
 
     # ── Business Planning (Snapshot -> Pro-Forma Target Date Projection) ──
 
@@ -2368,6 +2397,17 @@ def create_extended_router(
     def put_desk_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
         try:
             return save_ai_settings(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/settings/fund-assumptions", response_model=FundAssumptionsOut)
+    def get_fund_assumptions() -> FundAssumptionsOut:
+        return load_fund_assumptions()
+
+    @router.put("/api/settings/fund-assumptions", response_model=FundAssumptionsOut)
+    def put_fund_assumptions(req: FundAssumptionsSave) -> FundAssumptionsOut:
+        try:
+            return save_fund_assumptions(req)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

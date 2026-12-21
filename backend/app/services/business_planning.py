@@ -20,6 +20,7 @@ from app.db.models import BusinessPlanRecord
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import evaluate_portfolio_rollup
 from app.services.calc_dispatch import dispatch_portfolio_comparison
+from app.services.fund_assumptions import rollup_rate_kwargs
 from app.models.common import CamelModel
 from app.models.domain import PortfolioCompareResponse, ProgrammeDeal
 from app.models.enums import (
@@ -1468,6 +1469,7 @@ def evaluate_current_vs_planned_variance(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             yelt_by_sim_id=yelt_by_sim_id,
+            **rollup_rate_kwargs(),
         )
 
     def _finish(name: str, programmes: list[ProgrammeDeal], rollup: Any) -> tuple[PlanPortfolioKpiPack, dict[float, tuple[float, float]], float]:

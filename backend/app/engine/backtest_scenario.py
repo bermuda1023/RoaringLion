@@ -60,11 +60,12 @@ def run_all_direction_backtest(
     baseline_programmes: list[ProgrammeDeal],
     branch: BranchOut | None,
     lineage: LineageRegistry,
+    net_yield_pct: float = 0.0,
 ) -> BacktestMatrixResponse:
     branch_progs = apply_branch_overrides(baseline_programmes, branch) if branch else None
     gross_prem_base = sum(p.deposit_premium * p.signed_line for p in baseline_programmes)
     gross_prem_br = sum(p.deposit_premium * p.signed_line for p in branch_progs) if branch_progs else 0.0
-    yield_m = req.total_capital * 0.03
+    yield_m = req.total_capital * float(net_yield_pct)
 
     # A year with no stored programme claims stays empty. Industry PCS names are a
     # matching catalogue, not this book's loss history.
@@ -233,10 +234,11 @@ class ScenarioForgeService:
         req: ReverseStressRequest,
         programmes: list[ProgrammeDeal],
         lineage: LineageRegistry,
+        net_yield_pct: float = 0.0,
     ) -> ReverseStressResponse:
         """Binary-search the minimum severity multiplier on a synthetic event that pushes fund ROC <= target."""
         gross_prem = sum(p.deposit_premium * p.signed_line for p in programmes)
-        yield_m = req.total_capital * 0.03
+        yield_m = req.total_capital * float(net_yield_pct)
 
         def eval_mult(mult: float) -> tuple[float, float]:
             row = DeterministicLossRow(

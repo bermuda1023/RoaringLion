@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { type EpDimension, type EpMetricKey, PortfolioEpChart } from '../components/PortfolioEpChart';
 import { PlanVarianceTrackerCard } from '../components/PlanVarianceTrackerCard';
+import { ProfitBuildUp } from '../components/ProfitBuildUp';
 import { PortfolioTimelineCompare } from '../components/PortfolioTimelineCompare';
 import { RocCdfChart } from '../components/RocCdfChart';
 import { SortableTh } from '../components/SortableTh';
@@ -444,6 +445,7 @@ export function PortfolioReturnsView({
                 <div className="kpi-label">Expected Profit</div>
                 <div className="kpi-val">{fmtMoneyM(active.expectedProfit, 2)}</div>
               </div>
+              <ProfitBuildUp build={active.profitBuildUp} />
               <div className="kpi">
                 <div className="kpi-label">1-in-250 TVaR</div>
                 <div className="kpi-val">{fmtMoneyM(active.portfolioTvar250, 2)}</div>

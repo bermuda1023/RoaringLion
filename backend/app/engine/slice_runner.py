@@ -60,6 +60,8 @@ from app.models.domain import (
     PortfolioEpSlice,
     PortfolioHedgeComparisonResponse,
     PortfolioRollupResponse,
+    ProfitBuildUp,
+    ProfitBuildUpLine,
     ProgrammeDeal,
     UpliftSet,
 )
@@ -1149,6 +1151,66 @@ def _compute_portfolio_ep_splits(
     )
 
 
+def _portfolio_profit_build_up(
+    *,
+    capital: float,
+    net_premium: float,
+    brokerage: float,
+    expected_rip: float,
+    expected_loss: float,
+    expected_profit: float,
+    collateral_yield_pct: float,
+    management_fee_pct: float,
+    performance_fee_pct: float,
+    performance_hurdle_pct: float,
+) -> ProfitBuildUp:
+    lines: list[ProfitBuildUpLine] = []
+
+    def add(key: str, label: str, amount: float, rate: float | None = None) -> None:
+        if abs(amount) < 1e-9:
+            return
+        lines.append(
+            ProfitBuildUpLine(
+                key=key,
+                label=label,
+                amount_m=round(amount, 4),
+                rate_pct=None if rate is None else round(rate * 100.0, 4),
+                capital_m=None if rate is None else round(capital, 4),
+            )
+        )
+
+    add("netPremium", "Net premium", net_premium)
+    add("brokerage", "Brokerage", -brokerage)
+    add("rip", "Reinstatement premium", expected_rip)
+    add(
+        "collateralYield",
+        f"Gross collateral yield on ${capital:.4g}m capital",
+        capital * float(collateral_yield_pct),
+        collateral_yield_pct,
+    )
+    add(
+        "managementFee",
+        f"Management fee on ${capital:.4g}m capital",
+        -capital * float(management_fee_pct),
+        management_fee_pct,
+    )
+    add("expectedLoss", "Expected loss", -expected_loss)
+    note = None
+    if abs(float(performance_fee_pct)) >= 1e-12:
+        note = (
+            f"Performance fee {float(performance_fee_pct) * 100:.2f}% above a "
+            f"{float(performance_hurdle_pct) * 100:.2f}% hurdle is deducted from retro profit "
+            "after fees and retro cost. It is not part of this planning profit."
+        )
+    return ProfitBuildUp(
+        label="Planning and portfolio profit",
+        capital_m=round(capital, 4),
+        expected_profit_m=round(expected_profit, 4),
+        lines=lines,
+        note=note,
+    )
+
+
 def evaluate_portfolio_rollup(
     *,
     portfolio_id: str,
@@ -1163,6 +1225,10 @@ def evaluate_portfolio_rollup(
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     include_hedges: bool = True,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    collateral_yield_pct: float = 0.0,
+    management_fee_pct: float = 0.0,
+    performance_fee_pct: float = 0.0,
+    performance_hurdle_pct: float = 0.0,
 ) -> PortfolioRollupResponse:
     """Roll up bound programmes/layers into a fund portfolio with ROC/IRR CDF and Euler Co-TVaR.
 
@@ -1460,7 +1526,9 @@ def evaluate_portfolio_rollup(
     capital_exceeded = deployed_collateral > total_capital + 1e-6
     hedge_count = sum(1 for r in layer_rows_meta if r["is_hedge"])
 
-    net_yield_on_capital = total_capital * 0.03
+    gross_yield_on_capital = total_capital * float(collateral_yield_pct)
+    management_fee_on_capital = total_capital * float(management_fee_pct)
+    net_yield_on_capital = gross_yield_on_capital - management_fee_on_capital
     brokerage_cash = sum(float(r["brokerage_cash"]) for r in layer_rows_meta)
     blend_extra_loss = sum(float(r["blend_delta"]) for r in layer_rows_meta)
     trial_profit = net_premium - brokerage_cash + port_rip + net_yield_on_capital - port_loss - blend_extra_loss
@@ -1596,6 +1664,19 @@ def evaluate_portfolio_rollup(
         expected_loss=round(exp_loss, 4),
         expected_hedge_recovery=round(expected_hedge_recovery, 4),
         expected_profit=round(exp_profit, 4),
+        brokerage=round(brokerage_cash, 4),
+        profit_build_up=_portfolio_profit_build_up(
+            capital=total_capital,
+            net_premium=net_premium,
+            brokerage=brokerage_cash,
+            expected_rip=exp_rip,
+            expected_loss=exp_loss,
+            expected_profit=exp_profit,
+            collateral_yield_pct=collateral_yield_pct,
+            management_fee_pct=management_fee_pct,
+            performance_fee_pct=performance_fee_pct,
+            performance_hurdle_pct=performance_hurdle_pct,
+        ),
         mean_roc_pct=quantiles["mean"],
         no_event_roc_pct=quantiles["noEvents"],
         break_even_prob_pct=round(break_even_prob, 2),
@@ -1627,8 +1708,18 @@ def evaluate_portfolio_hedge_comparison(
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
+    collateral_yield_pct: float = 0.0,
+    management_fee_pct: float = 0.0,
+    performance_fee_pct: float = 0.0,
+    performance_hurdle_pct: float = 0.0,
 ) -> PortfolioHedgeComparisonResponse:
     """Compare portfolio metrics with hedges (net) vs without hedges (long-only) and evaluate accretion."""
+    rate_kwargs = dict(
+        collateral_yield_pct=collateral_yield_pct,
+        management_fee_pct=management_fee_pct,
+        performance_fee_pct=performance_fee_pct,
+        performance_hurdle_pct=performance_hurdle_pct,
+    )
     without_hedges = evaluate_portfolio_rollup(
         portfolio_id=f"{portfolio_id}-gross",
         portfolio_name=f"{portfolio_name} (Without Hedges)",
@@ -1641,6 +1732,7 @@ def evaluate_portfolio_hedge_comparison(
         industry_yelt=industry_yelt,
         portfolio_unl_resolver=portfolio_unl_resolver,
         include_hedges=False,
+        **rate_kwargs,
     )
     with_hedges = evaluate_portfolio_rollup(
         portfolio_id=portfolio_id,
@@ -1654,6 +1746,7 @@ def evaluate_portfolio_hedge_comparison(
         industry_yelt=industry_yelt,
         portfolio_unl_resolver=portfolio_unl_resolver,
         include_hedges=True,
+        **rate_kwargs,
     )
 
     has_hedges = with_hedges.hedge_count > 0
@@ -1843,6 +1936,10 @@ def evaluate_portfolio_comparison(
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
+    collateral_yield_pct: float = 0.0,
+    management_fee_pct: float = 0.0,
+    performance_fee_pct: float = 0.0,
+    performance_hurdle_pct: float = 0.0,
 ) -> PortfolioCompareResponse:
     """Compare any two portfolio slices (e.g., YoY 2027 vs 2026, Plan vs Current, Net vs Gross) sequentially."""
     rollup_a = evaluate_portfolio_rollup(
@@ -1857,6 +1954,10 @@ def evaluate_portfolio_comparison(
         industry_yelt=industry_yelt,
         portfolio_unl_resolver=portfolio_unl_resolver,
         include_hedges=include_hedges_a,
+        collateral_yield_pct=collateral_yield_pct,
+        management_fee_pct=management_fee_pct,
+        performance_fee_pct=performance_fee_pct,
+        performance_hurdle_pct=performance_hurdle_pct,
     )
     rollup_b = evaluate_portfolio_rollup(
         portfolio_id="compare-b",
@@ -1870,6 +1971,10 @@ def evaluate_portfolio_comparison(
         industry_yelt=industry_yelt,
         portfolio_unl_resolver=portfolio_unl_resolver,
         include_hedges=include_hedges_b,
+        collateral_yield_pct=collateral_yield_pct,
+        management_fee_pct=management_fee_pct,
+        performance_fee_pct=performance_fee_pct,
+        performance_hurdle_pct=performance_hurdle_pct,
     )
 
     if rollup_a.currency != rollup_b.currency:

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { businessPlanningApi } from '../api/businessPlanning';
 import { type CompareCurveMode, PortfolioCompareEpChart } from '../components/PortfolioEpChart';
+import { ProfitBuildUp } from '../components/ProfitBuildUp';
 import { SortableTh } from '../components/SortableTh';
 import type {
   BusinessPlanEvaluateResponse,
@@ -725,6 +726,7 @@ export function BusinessPlanning({
                 Was {fmtMoneyM(baseline.expectedProfit, 2)} (
                 {fmtMoneyM(delta.deltaExpectedProfitM, 2, { signed: true })})
               </div>
+              <ProfitBuildUp build={proforma.profitBuildUp} />
             </div>
             <div className="kpi">
               <div className="kpi-label">Mean ROC / No-Event ROC</div>

@@ -440,6 +440,22 @@ class GuidelineCheck(CamelModel):
     passed: bool
 
 
+class ProfitBuildUpLine(CamelModel):
+    key: str
+    label: str
+    amount_m: float
+    rate_pct: float | None = None
+    capital_m: float | None = None
+
+
+class ProfitBuildUp(CamelModel):
+    label: str
+    capital_m: float
+    expected_profit_m: float
+    lines: list[ProfitBuildUpLine] = []
+    note: str | None = None
+
+
 class PortfolioRollupResponse(CamelModel):
     portfolio_id: str
     portfolio_name: str
@@ -461,6 +477,8 @@ class PortfolioRollupResponse(CamelModel):
     expected_loss: float
     expected_hedge_recovery: float = 0.0
     expected_profit: float
+    brokerage: float = 0.0
+    profit_build_up: ProfitBuildUp | None = None
     mean_roc_pct: float
     no_event_roc_pct: float
     break_even_prob_pct: float

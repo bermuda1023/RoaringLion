@@ -27,6 +27,7 @@ from app.models.domain import BreadcrumbStep, ProgrammeDeal
 from app.models.enums import ProgrammeStatus, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import ContractFull, ContractUpdate
 from app.services.contracts import ContractStore, contract_to_programme_deal
+from app.services.fund_assumptions import rollup_rate_kwargs
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.sim_sets import SimSetStore
 
@@ -791,6 +792,7 @@ def run_book_model_revaluation(
         all_programmes=all_deals_map,
         industry_yelt=ind_yelt,
         yelt_by_sim_id=before_yelts or None,
+        **rollup_rate_kwargs(),
     )
     roll_after = evaluate_portfolio_rollup(
         portfolio_id="reval-after",
@@ -803,6 +805,7 @@ def run_book_model_revaluation(
         all_programmes=after_all_map,
         industry_yelt=ind_yelt,
         yelt_by_sim_id=combined_after_yelts or None,
+        **rollup_rate_kwargs(),
     )
 
     before_el_by_prog: dict[str, float] = {}

@@ -12,9 +12,16 @@ import {
   type DirectorySettings,
 } from '../settings/directory';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import {
+  fractionFromPercent,
+  getFundAssumptions,
+  percentFromFraction,
+  saveFundAssumptions,
+  type FundAssumptions,
+} from '../settings/fundAssumptions';
 import '../styles/ask-kraken.css';
 
-type Section = 'directory' | 'ai';
+type Section = 'directory' | 'ai' | 'fund';
 
 function newId(prefix: string): string {
   const cryptoApi = globalThis.crypto;
@@ -44,9 +51,110 @@ export function SettingsPage({ onBack }: { onBack: () => void }) {
         <button type="button" role="tab" aria-selected={section === 'ai'} onClick={() => setSection('ai')}>
           AI
         </button>
+        <button type="button" role="tab" aria-selected={section === 'fund'} onClick={() => setSection('fund')}>
+          Fund assumptions
+        </button>
       </div>
-      {section === 'directory' ? <DirectorySettingsPanel /> : <AiSettingsPage embedded onBack={onBack} />}
+      {section === 'directory' ? <DirectorySettingsPanel /> : null}
+      {section === 'ai' ? <AiSettingsPage embedded onBack={onBack} /> : null}
+      {section === 'fund' ? <FundAssumptionsPanel /> : null}
     </div>
+  );
+}
+
+function FundAssumptionsPanel() {
+  const qc = useQueryClient();
+  const assumptionsQ = useQuery({ queryKey: ['fund-assumptions'], queryFn: getFundAssumptions });
+  const [yieldPct, setYieldPct] = useState('0');
+  const [feePct, setFeePct] = useState('0');
+  const [perfPct, setPerfPct] = useState('0');
+  const [hurdlePct, setHurdlePct] = useState('0');
+  const [name, setName] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const data = assumptionsQ.data;
+    if (!data) return;
+    setYieldPct(percentFromFraction(data.collateralYieldPct));
+    setFeePct(percentFromFraction(data.managementFeePct));
+    setPerfPct(percentFromFraction(data.performanceFeePct));
+    setHurdlePct(percentFromFraction(data.performanceHurdlePct));
+  }, [assumptionsQ.data]);
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await saveFundAssumptions({
+        collateralYieldPct: fractionFromPercent(yieldPct),
+        managementFeePct: fractionFromPercent(feePct),
+        performanceFeePct: fractionFromPercent(perfPct),
+        performanceHurdlePct: fractionFromPercent(hurdlePct),
+        enteredName: name.trim(),
+      });
+      qc.setQueryData(['fund-assumptions'], saved);
+      setName('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (assumptionsQ.isError) {
+    return <div className="error-banner">Fund assumptions could not be read. Nothing was treated as 0%.</div>;
+  }
+  const data: FundAssumptions | undefined = assumptionsQ.data;
+  const net = (Number(yieldPct) || 0) - (Number(feePct) || 0);
+  return (
+    <section data-testid="fund-assumptions">
+      <p>
+        These rates are the only yield and fee assumptions. Nothing is saved until you save it here.
+        A blank setting is 0%. Net yield is gross collateral yield less the management fee, on fund capital.
+        The performance fee and its hurdle apply to retro profit after fees and retro cost.
+      </p>
+      <p>{data?.source === 'saved' ? 'Using the saved rates.' : 'Nothing is saved yet. Every rate is 0%.'}</p>
+      <div style={{ display: 'grid', gap: 10, maxWidth: 420 }}>
+        <label>
+          Gross yield on collateral (%)
+          <input aria-label="Gross yield on collateral percent" value={yieldPct} onChange={(e) => setYieldPct(e.target.value)} />
+        </label>
+        <label>
+          Management fee (%)
+          <input aria-label="Management fee percent" value={feePct} onChange={(e) => setFeePct(e.target.value)} />
+        </label>
+        <label>
+          Performance fee (%)
+          <input aria-label="Performance fee percent" value={perfPct} onChange={(e) => setPerfPct(e.target.value)} />
+        </label>
+        <label>
+          Performance hurdle (%)
+          <input aria-label="Performance hurdle percent" value={hurdlePct} onChange={(e) => setHurdlePct(e.target.value)} />
+        </label>
+        <div>Net yield {net.toFixed(2)}% of fund capital.</div>
+        <label>
+          Your name
+          <input aria-label="Name for this change" value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <button type="button" className="btn" disabled={busy || !name.trim()} onClick={() => void save()}>
+          Save fund assumptions
+        </button>
+        {error ? <div className="error-banner">{error}</div> : null}
+      </div>
+      <h3>Change history</h3>
+      <p>The name is unverified. There is no login.</p>
+      {(data?.history.length ?? 0) === 0 ? <p>No changes saved.</p> : null}
+      <ul>
+        {(data?.history ?? []).map((row) => (
+          <li key={row.changeId}>
+            {row.changedAt} · {row.enteredName} (unverified) · yield {(row.collateralYieldPct * 100).toFixed(2)}% · fee{' '}
+            {(row.managementFeePct * 100).toFixed(2)}% · performance {(row.performanceFeePct * 100).toFixed(2)}% above{' '}
+            {(row.performanceHurdlePct * 100).toFixed(2)}%
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

@@ -56,6 +56,7 @@ from app.models.domain import (
     RunManifest,
 )
 from app.models.enums import ViewOfRisk
+from app.services.fund_assumptions import rollup_rate_kwargs
 from app.services.lineage import LineageRegistry
 from app.services.loss_files import bind_sim_loss_files, load_sim_loss_files, reset_sim_loss_files
 from app.services.optimizer_dispatch import (
@@ -71,6 +72,22 @@ from app.services.portfolio_snapshot import (
 )
 
 _log = logging.getLogger(__name__)
+
+
+def _page_fund_rates(
+    collateral_yield_pct: float | None,
+    management_fee_pct: float | None,
+    performance_fee_pct: float | None,
+    performance_hurdle_pct: float | None,
+) -> dict[str, float]:
+    """Saved fund rates. An explicit number overrides one rate for this call only."""
+    saved = rollup_rate_kwargs()
+    return {
+        "collateral_yield_pct": saved["collateral_yield_pct"] if collateral_yield_pct is None else collateral_yield_pct,
+        "management_fee_pct": saved["management_fee_pct"] if management_fee_pct is None else management_fee_pct,
+        "performance_fee_pct": saved["performance_fee_pct"] if performance_fee_pct is None else performance_fee_pct,
+        "performance_hurdle_pct": saved["performance_hurdle_pct"] if performance_hurdle_pct is None else performance_hurdle_pct,
+    }
 
 CALC_FUNCTION_NAME = "run_calc_job"
 # Off by default. Optimizer tokens alone do not send page reads to Modal.
@@ -447,6 +464,10 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 portfolio_unl_resolver=_resolver_from_payload(payload, yelt),
                 include_hedges=bool(payload.get("include_hedges", True)),
                 yelt_by_sim_id=yelt_by_sim_id,
+                collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
+                management_fee_pct=float(payload.get("management_fee_pct", 0.0) or 0.0),
+                performance_fee_pct=float(payload.get("performance_fee_pct", 0.0) or 0.0),
+                performance_hurdle_pct=float(payload.get("performance_hurdle_pct", 0.0) or 0.0),
             )
 
         result, manifests = _capture(_run)
@@ -471,6 +492,10 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 all_programmes=all_programmes,
                 industry_yelt=industry,
                 portfolio_unl_resolver=resolver,
+                collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
+                management_fee_pct=float(payload.get("management_fee_pct", 0.0) or 0.0),
+                performance_fee_pct=float(payload.get("performance_fee_pct", 0.0) or 0.0),
+                performance_hurdle_pct=float(payload.get("performance_hurdle_pct", 0.0) or 0.0),
             )
 
         result, manifests = _capture(_run)
@@ -499,6 +524,10 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 total_capital_b=float(payload["total_capital_b"]),
                 include_hedges_b=bool(payload["include_hedges_b"]),
                 lineage=lineage,
+                collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
+                management_fee_pct=float(payload.get("management_fee_pct", 0.0) or 0.0),
+                performance_fee_pct=float(payload.get("performance_fee_pct", 0.0) or 0.0),
+                performance_hurdle_pct=float(payload.get("performance_hurdle_pct", 0.0) or 0.0),
                 **shared,
             )
 
@@ -669,7 +698,13 @@ def dispatch_portfolio_rollup(
     exclude_programme_id: str | None = None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
+    collateral_yield_pct: float | None = None,
+    management_fee_pct: float | None = None,
+    performance_fee_pct: float | None = None,
+    performance_hurdle_pct: float | None = None,
 ) -> PortfolioRollupResponse:
+    rates = _page_fund_rates(collateral_yield_pct, management_fee_pct, performance_fee_pct, performance_hurdle_pct)
+
     def run_local() -> PortfolioRollupResponse:
         return evaluate_portfolio_rollup(
             portfolio_id=portfolio_id,
@@ -684,6 +719,7 @@ def dispatch_portfolio_rollup(
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges,
             yelt_by_sim_id=yelt_by_sim_id,
+            **rates,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -699,6 +735,7 @@ def dispatch_portfolio_rollup(
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "include_hedges": include_hedges,
+            **rates,
             **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes),
         }
 
@@ -725,7 +762,13 @@ def dispatch_portfolio_hedge_comparison(
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
     env: Mapping[str, str] | None = None,
+    collateral_yield_pct: float | None = None,
+    management_fee_pct: float | None = None,
+    performance_fee_pct: float | None = None,
+    performance_hurdle_pct: float | None = None,
 ) -> PortfolioHedgeComparisonResponse:
+    rates = _page_fund_rates(collateral_yield_pct, management_fee_pct, performance_fee_pct, performance_hurdle_pct)
+
     def run_local() -> PortfolioHedgeComparisonResponse:
         return evaluate_portfolio_hedge_comparison(
             portfolio_id=portfolio_id,
@@ -738,6 +781,7 @@ def dispatch_portfolio_hedge_comparison(
             all_programmes=all_programmes,
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            **rates,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -751,6 +795,7 @@ def dispatch_portfolio_hedge_comparison(
             "total_capital": total_capital,
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
+            **rates,
             **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes),
         }
 
@@ -788,7 +833,13 @@ def dispatch_portfolio_comparison(
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
     env: Mapping[str, str] | None = None,
+    collateral_yield_pct: float | None = None,
+    management_fee_pct: float | None = None,
+    performance_fee_pct: float | None = None,
+    performance_hurdle_pct: float | None = None,
 ) -> PortfolioCompareResponse:
+    rates = _page_fund_rates(collateral_yield_pct, management_fee_pct, performance_fee_pct, performance_hurdle_pct)
+
     def run_local() -> PortfolioCompareResponse:
         return evaluate_portfolio_comparison(
             label_a=label_a,
@@ -806,6 +857,7 @@ def dispatch_portfolio_comparison(
             all_programmes=all_programmes,
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            **rates,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -824,6 +876,7 @@ def dispatch_portfolio_comparison(
             "yelt": encode_yelt(yelt, is_industry=False),
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
+            **rates,
             **_unl_fields(
                 unl_snapshot_loader,
                 yelt,

@@ -414,8 +414,11 @@ class OptimizerRequest(CamelModel):
     # of reduced-tail active-set enrichment. On 8-CPU / 16GB Modal workers the default active-set
     # pool also auto-scales up to 12,000 tail trials with exact convergence checks.
     use_all_scenarios: bool = False
-    # Investment/collateral yield (%) used in RoC constraints (replaces hardcoded 3%).
-    collateral_yield_pct: float = Field(default=3.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    # Gross collateral yield (%). Net yield is this less the management fee. Missing means 0.
+    collateral_yield_pct: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    management_fee_pct: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    performance_fee_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    performance_hurdle_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
     # Additional outwards instruments co-optimized simultaneously with inwards lines.
     include_retro_quota_share: bool = False
     retro_qs_max_cession_pct: float = Field(default=25.0, ge=0.0, le=80.0, allow_inf_nan=False)
@@ -672,6 +675,7 @@ class OptimizerResponse(CamelModel):
     constraints: list[ConstraintDiagnostic]
     conflicts: list[ConstraintConflict] = []
     manifest: RunManifest
+    fund_assumptions: dict | None = None
 
 
 class FrontierPoint(CamelModel):
@@ -925,6 +929,7 @@ class FrontierExplorerResponse(CamelModel):
     deal_stability: DealStabilitySummary | None = None
     conflicts: list[ConstraintConflict] = []
     manifest: RunManifest
+    fund_assumptions: dict | None = None
 
 
 # A layer recorded at a 0% line (usual for a declined or NTU deal) is "unplaced".
@@ -2234,7 +2239,8 @@ def _compute_portfolio_snapshot(
     total_capital: float,
     *,
     w_mat_buf: np.ndarray | None = None,
-    collateral_yield_pct: float = 3.0,
+    collateral_yield_pct: float = 0.0,
+    management_fee_pct: float = 0.0,
     retro_collateral_credit_pct: float = 0.0,
 ) -> tuple[PortfolioMetricsSnapshot, list[OptimizedLayerRow], list[ReturnPeriodStackRow]]:
     """Compute exact full-100k metrics, layer Euler Co-TVaR / Co-VaR, and stacked RP attribution via Rust."""
@@ -2271,7 +2277,7 @@ def _compute_portfolio_snapshot(
         co_var_250 = np.zeros(m)
 
     profit_m = float(sum(weights[i] * items[i]["profit_1x"] for i in range(m)))
-    yield_m = total_capital * (float(collateral_yield_pct) / 100.0)
+    yield_m = total_capital * ((float(collateral_yield_pct) - float(management_fee_pct)) / 100.0)
     mean_roc = ((profit_m + yield_m) / total_capital) * 100.0
     deployed = _deployed_collateral(items, weights, _retro_credit_fraction(pct=retro_collateral_credit_pct))
     roc_on_collateral = return_on_collateral_pct(profit_m, deployed)
@@ -2749,7 +2755,8 @@ class _HighsModelHandle:
     extra_alpha_idxs: list[int] | None = None
     scope_items: list[dict[str, Any]] | None = None
     occ_mat: np.ndarray | None = None
-    collateral_yield_pct: float = 3.0
+    collateral_yield_pct: float = 0.0
+    management_fee_pct: float = 0.0
 
 
 def _request_needs_occurrence(req: OptimizerRequest) -> bool:
@@ -3325,7 +3332,10 @@ def _build_highs_model(
     # - EXPECTED: pure linear constraint on expected profit
     # - TVAR: seed globally valid outer-approximation cuts; refined to exact 100k TVaR via cutting planes
     # - VAR: refined to exact 100k VaR via local Co-VaR cutting planes (+ convex TVaR fallback)
-    yield_rate = float(getattr(req, "collateral_yield_pct", 3.0) or 0.0) / 100.0
+    yield_rate = (
+        float(getattr(req, "collateral_yield_pct", 0.0) or 0.0)
+        - float(getattr(req, "management_fee_pct", 0.0) or 0.0)
+    ) / 100.0
     yield_m = float(req.total_capital) * yield_rate
     for rc in req.roc_constraints:
         if rc.metric == "EXPECTED":
@@ -3440,7 +3450,8 @@ def _build_highs_model(
         extra_alpha_idxs=[a_idx for _tc, a_idx, _z, _sub, _inv, _occ in extra_tvar_specs],
         scope_items=items,
         occ_mat=occ_mat,
-        collateral_yield_pct=float(getattr(req, "collateral_yield_pct", 3.0) or 0.0),
+        collateral_yield_pct=float(getattr(req, "collateral_yield_pct", 0.0) or 0.0),
+        management_fee_pct=float(getattr(req, "management_fee_pct", 0.0) or 0.0),
     )
 
 
@@ -3465,7 +3476,10 @@ def _extract_diagnostics(
     opt_tvar_250 = float(multi[1][1])
 
     diags: list[ConstraintDiagnostic] = []
-    yield_m = handle.total_capital * (float(getattr(handle, "collateral_yield_pct", 3.0) or 0.0) / 100.0)
+    yield_m = handle.total_capital * (
+        (float(getattr(handle, "collateral_yield_pct", 0.0) or 0.0) - float(getattr(handle, "management_fee_pct", 0.0) or 0.0))
+        / 100.0
+    )
     for label, r_idx, orig_ub, tag in handle.named_rows:
         ub = ub_map.get(r_idx, orig_ub)
         raw_act = float(row_values[r_idx]) if r_idx < len(row_values) else 0.0
@@ -3585,7 +3599,7 @@ def _enforce_roc_cutting_planes(
 
     h = handle.highs
     m = handle.m
-    yield_m = handle.total_capital * (float(handle.collateral_yield_pct) / 100.0)
+    yield_m = handle.total_capital * ((float(handle.collateral_yield_pct) - float(handle.management_fee_pct)) / 100.0)
     unique_rps = sorted({float(rc.return_period or 10.0) for rc in rp_rocs})
     temp_var_start = h.getNumRow() if restore_var_cuts else -1
     var_cuts_added = 0
@@ -4125,7 +4139,7 @@ def _portfolio_constraint_breaches(
         if (occ_limit / total_assumed_limit) * 100.0 > float(req.max_occurrence_share_pct) + 0.05:
             breaches.append("max_occ_share")
 
-    yield_m = total_cap * (float(req.collateral_yield_pct) / 100.0)
+    yield_m = total_cap * ((float(req.collateral_yield_pct) - float(req.management_fee_pct)) / 100.0)
     net_income = float(sum(float(w[i]) * _item_net_income_1x(items[i]) for i in range(m)))
     expected_profit = float(sum(float(w[i]) * float(items[i]["profit_1x"]) for i in range(m)))
     for rc in req.roc_constraints:
@@ -4978,7 +4992,10 @@ def _solve_max_sharpe_qp(
             _add_row(0.0, highspy.kHighsInf, all_retro_idxs + [kappa_col], prems_r + [-float(req.min_retro_premium_m)])
 
     # 10. Homogenized Expected RoC constraints: profit^T y - min_profit_m * kappa >= 0
-    yield_rate = float(getattr(req, "collateral_yield_pct", 3.0) or 0.0) / 100.0
+    yield_rate = (
+        float(getattr(req, "collateral_yield_pct", 0.0) or 0.0)
+        - float(getattr(req, "management_fee_pct", 0.0) or 0.0)
+    ) / 100.0
     yield_m = float(req.total_capital) * yield_rate
     for rc in req.roc_constraints:
         if rc.metric == "EXPECTED":
@@ -5345,7 +5362,7 @@ def solve_portfolio_optimization(
     base_tvar_1000 = float(base_multi[2][1])
     base_profit = float(sum(cur_w[i] * items[i]["profit_1x"] for i in range(m)))
     base_deployed = float(sum(cur_w[i] * _item_capital_1x(items[i]) for i in range(m)))
-    yield_m = req.total_capital * (float(req.collateral_yield_pct) / 100.0)
+    yield_m = req.total_capital * ((float(req.collateral_yield_pct) - float(req.management_fee_pct)) / 100.0)
     base_roc = ((base_profit + yield_m) / req.total_capital) * 100.0
 
     conflicts = detect_constraint_conflicts(req, items)
@@ -5574,7 +5591,7 @@ def compute_efficient_frontier(
         occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
     )
     w_mat_buf = np.empty(mat.shape, dtype=np.float64)
-    yield_m = req.total_capital * (float(req.collateral_yield_pct) / 100.0)
+    yield_m = req.total_capital * ((float(req.collateral_yield_pct) - float(req.management_fee_pct)) / 100.0)
 
     user_250 = _active_tvar_cap(req.max_tvar_250_m)
     if user_250 is None:
@@ -6149,7 +6166,7 @@ def explore_efficient_frontier(
     cur_w = np.array([it["current_share"] for it in items], dtype=np.float64)
     w_mat_buf = np.empty(mat.shape, dtype=np.float64)
     init_snap, init_layers, init_rp_stack = _compute_portfolio_snapshot(
-        items, mat, cur_w, req.total_capital, w_mat_buf=w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct), retro_collateral_credit_pct=float(req.retro_collateral_credit_pct)
+        items, mat, cur_w, req.total_capital, w_mat_buf=w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct), management_fee_pct=float(req.management_fee_pct), retro_collateral_credit_pct=float(req.retro_collateral_credit_pct)
     )
 
     conflicts = detect_constraint_conflicts(layer_req, items)
@@ -6385,7 +6402,7 @@ def explore_efficient_frontier(
                     last_good_w = opt_w.copy()
                     pt_w = last_good_w
                     snap, layer_rows, rp_stack = _compute_portfolio_snapshot(
-                        loc_items, loc_mat, pt_w, req.total_capital, w_mat_buf=None if use_local_copy else w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct), retro_collateral_credit_pct=float(req.retro_collateral_credit_pct)
+                        loc_items, loc_mat, pt_w, req.total_capital, w_mat_buf=None if use_local_copy else w_mat_buf, collateral_yield_pct=float(req.collateral_yield_pct), management_fee_pct=float(req.management_fee_pct), retro_collateral_credit_pct=float(req.retro_collateral_credit_pct)
                     )
                     last_good_pt = FrontierExplorerPoint(
                         point_index=idx,
@@ -6420,6 +6437,7 @@ def explore_efficient_frontier(
                     req.total_capital,
                     w_mat_buf=None if use_local_copy else w_mat_buf,
                     collateral_yield_pct=float(req.collateral_yield_pct),
+                    management_fee_pct=float(req.management_fee_pct),
                     retro_collateral_credit_pct=float(req.retro_collateral_credit_pct),
                 )
                 pt = pt.model_copy(
@@ -6670,7 +6688,7 @@ def compute_optimizer_baseline(
     vt_map = _eval_var_tvar_at_rps(port_loss, all_rps)
 
     total_cap = float(req.total_capital)
-    yield_m = total_cap * (float(req.collateral_yield_pct) / 100.0)
+    yield_m = total_cap * ((float(req.collateral_yield_pct) - float(req.management_fee_pct)) / 100.0)
     net_income_m = float(sum(cur_w[i] * _item_net_income_1x(items[i]) for i in range(m)))
     expected_profit_m = float(sum(cur_w[i] * float(items[i]["profit_1x"]) for i in range(m)))
     deployed_capital_m_val = float(sum(cur_w[i] * _item_capital_1x(items[i]) for i in range(m)))

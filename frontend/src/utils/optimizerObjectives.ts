@@ -12,7 +12,7 @@ export interface OptimizerObjectiveOption {
  * Each objective names its numerator and its denominator.
  * Trust collateral for an assumed deal is max(0, limit − premium) × line: the cash
  * left in the trust after premium is credited. A hedge consumes its premium in cash.
- * Return on fund capital is a different ratio: it adds a 3% yield on the whole fund
+ * Return on fund capital is a different ratio: it adds the saved net yield on the whole fund
  * and divides by Fund Capital, so unused cash dilutes it.
  */
 export const OPTIMIZER_OBJECTIVES: OptimizerObjectiveOption[] = [

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { api, fetchJson, postJson } from '../api/client';
+import { ProfitBuildUp } from '../components/ProfitBuildUp';
 import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
 import { SortableTh } from '../components/SortableTh';
 import { fmtMoneyM, fmtPct } from '../utils/format';
@@ -245,10 +246,15 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
                 </div>
               </div>
               <div className="kpi" title="Numerical conservation check verifying allocated layer retro costs sum exactly to total retro premium.">
+                <div className="kpi-label">Retro profit after fees and retro cost</div>
+                <div className="kpi-val">{fmtMoneyM(alloc.waterfall.expectedNetProfit, 2)}</div>
+              </div>
+              <div className="kpi" title="Numerical conservation check verifying allocated layer retro costs sum exactly to total retro premium.">
                 <div className="kpi-label">Retro Conservation Err</div>
                 <div className="kpi-val">{alloc.retroCostConservationError.toExponential(1)}</div>
               </div>
             </div>
+            <ProfitBuildUp build={alloc.waterfall.profitBuildUp} />
             <div className="table-wrap"><table className="dense-table">
               <thead>
                 <tr>
