@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
+import { rememberAuditName, rememberedAuditName } from '../audit/rememberedName';
 
 export interface BindLayerPreview {
   nodeId: string;
@@ -29,7 +30,7 @@ export function BindLayersDialog({
 }) {
   const [rows, setRows] = useState<BindLayerPreview[] | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [actorName, setActorName] = useState('');
+  const [actorName, setActorName] = useState(rememberedAuditName);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -89,6 +90,7 @@ export function BindLayersDialog({
     }
     setPending(true);
     try {
+      rememberAuditName(actorName);
       await api.bindProgramme(programmeId, {
         layerIds: chosen,
         actorName: actorName.trim(),

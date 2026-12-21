@@ -113,6 +113,11 @@ def test_bind_edit_and_setting_are_business_events(isolated_db):
     assert bind["nameUnverified"] is True
     assert "unverified" in bind["nameNote"].lower()
     assert bind["before"]["status"] != bind["after"]["status"]
+    layer_change = next(change for change in bind["changes"] if "Working" in change["label"] or "L1" in change["label"])
+    assert layer_change["before"] == "Firm Order"
+    assert layer_change["after"] == "Bound"
+    lock_rows = [item for item in deal_page["items"] if item["eventType"] == "CAT_RECIPE_BIND_LOCK"]
+    assert lock_rows == []
     edit = next(item for item in deal_page["items"] if item["eventType"] in {"DEAL_EDIT", "AMEND"})
     assert edit["actorLabel"] == "not recorded"
     assert edit["nameUnverified"] is False
@@ -136,6 +141,205 @@ def test_bind_edit_and_setting_are_business_events(isolated_db):
     assert len(pref_rows) == 1
     assert pref_rows[0]["source"] == "lineage"
     assert sources
+
+
+def _plant_recipe(programme_id: str) -> None:
+    from app.db.database import get_session
+    from app.db.models import ProgrammeModelRecipeRecord
+
+    with get_session() as db:
+        db.add(
+            ProgrammeModelRecipeRecord(
+                programme_id=programme_id,
+                recipe_version=1,
+                status="DRAFT",
+                content_hash="recipe-draft",
+            )
+        )
+        db.commit()
+
+
+def _recipe_status(programme_id: str) -> str | None:
+    from app.db.database import get_session
+    from app.db.models import ProgrammeModelRecipeRecord
+
+    with get_session() as db:
+        rec = db.get(ProgrammeModelRecipeRecord, programme_id)
+        return rec.status if rec is not None else None
+
+
+def _assert_bind_left_nothing(client: TestClient, programme_id: str, layer_id: str) -> None:
+    assert client.get(f"/api/programmes/{programme_id}").json()["status"] == "QUOTED"
+    layers = client.get(f"/api/contracts/{programme_id}/layers").json()
+    layer = next(row for row in layers if row["nodeId"] == layer_id)
+    assert layer["status"] == "FIRM_ORDER"
+    assert _events(client, programmeId=programme_id, group="business", eventType="DEAL_BIND")["total"] == 0
+    assert _events(client, programmeId=programme_id, group="business", eventType="CAT_RECIPE_BIND_LOCK")["total"] == 0
+    assert _recipe_status(programme_id) == "DRAFT"
+
+
+def test_bind_is_one_event_and_locks_inside_it(isolated_db):
+    client = _client()
+    deal = _create_deal(client, "OneBind")
+    pid = deal["programmeId"]
+    _plant_recipe(pid)
+    working = client.get(f"/api/contracts/{pid}/layers").json()[0]
+    assert client.put(
+        f"/api/contracts/{pid}/layers",
+        json={"layers": [{"nodeId": working["nodeId"], "status": "FIRM_ORDER"}]},
+    ).status_code == 200
+    before = _events(client, programmeId=pid, group="business")["total"]
+    bound = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [working["nodeId"]], "actorName": "Alex Binder"},
+    )
+    assert bound.status_code == 200, bound.text
+    page = _events(client, programmeId=pid, group="business")
+    assert page["total"] == before + 1
+    bind = next(item for item in page["items"] if item["eventType"] == "DEAL_BIND")
+    assert bind["programmeName"]
+    assert "OneBind" in bind["programmeName"]
+    assert any(change["label"] == "Model recipe" and "locked at bind" in change["after"].lower() for change in bind["changes"])
+    assert _recipe_status(pid) == "LOCKED_AT_BIND"
+    found = _events(client, group="business", deal="OneBind")
+    assert any(item["eventId"] == bind["eventId"] for item in found["items"])
+    saved = client.put(
+        f"/api/contracts/{pid}",
+        json={"status": "BOUND", "broker": "Still Bound", "expectedVersion": bound.json()["contract"]["version"], "auditName": "Pat Editor"},
+    )
+    assert saved.status_code == 200, saved.text
+    again = _events(client, programmeId=pid, group="business", eventType="CAT_RECIPE_BIND_LOCK")
+    assert again["total"] == 0
+    edit = _events(client, programmeId=pid, group="business", name="Pat Editor")
+    assert edit["total"] == 1
+    assert edit["items"][0]["eventType"] == "AMEND"
+
+
+def test_each_bind_step_failure_leaves_nothing(isolated_db, monkeypatch):
+    client = _client()
+
+    def prepare(name: str) -> tuple[str, str]:
+        deal = _create_deal(client, name)
+        pid = deal["programmeId"]
+        _plant_recipe(pid)
+        working = client.get(f"/api/contracts/{pid}/layers").json()[0]
+        assert client.put(
+            f"/api/contracts/{pid}/layers",
+            json={"layers": [{"nodeId": working["nodeId"], "status": "FIRM_ORDER"}]},
+        ).status_code == 200
+        return pid, working["nodeId"]
+
+    quoted = _create_deal(client, "QuotedLayer")
+    qid = quoted["programmeId"]
+    _plant_recipe(qid)
+    quoted_layer = client.get(f"/api/contracts/{qid}/layers").json()[0]["nodeId"]
+    refused = client.post(
+        f"/api/programmes/{qid}/bind",
+        json={"layerIds": [quoted_layer], "actorName": "Should Not Stick"},
+    )
+    assert refused.status_code == 422
+    assert client.get(f"/api/programmes/{qid}").json()["status"] == "QUOTED"
+    still_quoted = next(row for row in client.get(f"/api/contracts/{qid}/layers").json() if row["nodeId"] == quoted_layer)
+    assert still_quoted["status"] == "QUOTED"
+    assert _events(client, programmeId=qid, group="business", eventType="DEAL_BIND")["total"] == 0
+    assert _recipe_status(qid) == "DRAFT"
+
+    pid, layer_id = prepare("LockStep")
+
+    def lock_fails(*_args, **_kwargs):
+        raise RuntimeError("recipe lock failed")
+
+    monkeypatch.setattr("app.services.cat_model_recipes.lock_programme_recipe_at_bind", lock_fails)
+    failed = client.post(f"/api/programmes/{pid}/bind", json={"layerIds": [layer_id], "actorName": "Should Not Stick"})
+    assert failed.status_code == 422
+    _assert_bind_left_nothing(client, pid, layer_id)
+    monkeypatch.undo()
+
+    pid, layer_id = prepare("AuditStep")
+
+    def audit_fails(self, *args, **kwargs):
+        raise RuntimeError("audit event failed")
+
+    monkeypatch.setattr("app.services.lineage.LineageRegistry.record_manifest", audit_fails)
+    failed = client.post(f"/api/programmes/{pid}/bind", json={"layerIds": [layer_id], "actorName": "Should Not Stick"})
+    assert failed.status_code == 422
+    _assert_bind_left_nothing(client, pid, layer_id)
+    monkeypatch.undo()
+
+    pid, layer_id = prepare("RecordStep")
+
+    def record_fails(*_args, **_kwargs):
+        raise RuntimeError("bind record failed")
+
+    monkeypatch.setattr("app.services.contracts.attach_bind_link", record_fails)
+    failed = client.post(f"/api/programmes/{pid}/bind", json={"layerIds": [layer_id], "actorName": "Should Not Stick"})
+    assert failed.status_code == 422
+    _assert_bind_left_nothing(client, pid, layer_id)
+
+
+def test_claim_edit_and_portfolio_save_are_business_events(isolated_db):
+    client = _client()
+    deal = _create_deal(client, "ClaimDeal")
+    pid = deal["programmeId"]
+    created = client.post(
+        "/api/claims",
+        json={
+            "claimNo": "CLM-1",
+            "programmeId": pid,
+            "eventName": "Hurricane",
+            "occurrenceDatetime": "2026-09-01T12:00:00Z",
+            "regionPerilKey": "NA-WS",
+            "groundUpLoss": 12.5,
+            "status": "ESTIMATE",
+            "enteredName": "Claim Clerk",
+        },
+    )
+    assert created.status_code == 200, created.text
+    claim_id = created.json()["claimId"]
+    edited = client.put(
+        f"/api/claims/{claim_id}",
+        json={"groundUpLoss": 14.0, "enteredName": "Claim Clerk"},
+    )
+    assert edited.status_code == 200, edited.text
+    claims = _events(client, programmeId=pid, group="business", eventType="CLAIM_EDIT")
+    assert claims["total"] == 2
+    assert all(item["actorLabel"] == "Claim Clerk" for item in claims["items"])
+    assert any(change["label"] == "Ground-up loss" and change["after"] == "14.0" for item in claims["items"] for change in item["changes"])
+
+    saved = client.post(
+        "/api/optimizer/runs",
+        json={
+            "label": "December book",
+            "objective": "MAX_EXPECTED_PROFIT",
+            "horizon": "CURRENT",
+            "view": "ADJUSTED",
+            "fundCapitalM": 100,
+            "minLineShare": 0,
+            "lockInForceHedges": False,
+            "enteredName": "Book Clerk",
+            "retro": {"enabled": False},
+            "selectedPointIndex": 0,
+            "metrics": {
+                "expectedProfitM": 1,
+                "meanRocPct": 1,
+                "tvar100M": 2,
+                "tvar250M": 3,
+            },
+            "layers": [
+                {
+                    "layerKey": "lyr-1",
+                    "currentShare": 0.2,
+                    "optimalShare": 0.3,
+                    "deltaShare": 0.1,
+                }
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json().get("enteredName") in (None, "")
+    portfolios = _events(client, group="business", eventType="OPTIMIZER_SAVE", name="Book Clerk")
+    assert portfolios["total"] == 1
+    assert "December book" in portfolios["items"][0]["summary"]
 
 
 def test_page_view_does_not_add_a_business_event(isolated_db):

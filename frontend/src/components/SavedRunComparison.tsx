@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { rememberAuditName, rememberedAuditName } from '../audit/rememberedName';
 import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import {
   compareSavedRuns,
@@ -115,6 +116,7 @@ export function SavedRunComparison({
   onRemove: (runId: string) => void;
 }) {
   const [label, setLabel] = useState('');
+  const [auditName, setAuditName] = useState(rememberedAuditName);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [runSort, setRunSort] = useState<TableSort | null>(null);
   const [themeSort, setThemeSort] = useState<TableSort | null>(null);
@@ -203,10 +205,18 @@ export function SavedRunComparison({
           onSubmit={(event) => {
             event.preventDefault();
             if (!canSave || saving) return;
+            rememberAuditName(auditName);
             onSave(label);
             setLabel('');
           }}
         >
+          <input
+            aria-label="Your name for this save"
+            placeholder="Your name, unverified"
+            value={auditName}
+            onChange={(event) => setAuditName(event.target.value)}
+            maxLength={120}
+          />
           <input
             aria-label="Saved run name"
             placeholder="Name (optional)"

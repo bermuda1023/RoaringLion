@@ -11,7 +11,7 @@ from sqlalchemy import String, and_, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.db.database import get_session
-from app.db.models import FundAssumptionChangeRecord, LineageManifestRecord
+from app.db.models import ContractRecord, FundAssumptionChangeRecord, LineageManifestRecord
 from app.models.common import CamelModel
 from app.services.lineage import (
     BUSINESS_RUN_TYPES,
@@ -101,6 +101,8 @@ _RUN_SUMMARY = {
     "SETTINGS_CHANGE": "Settings saved",
     "EXPOSURE_TREND": "Exposure trend saved",
     "EXPOSURE_LINKS": "Exposure links saved",
+    "CLAIM_EDIT": "Claim edited",
+    "OPTIMIZER_SAVE": "Portfolio saved",
     "PORTFOLIO_ROLLUP": "Portfolio rollup",
     "PORTFOLIO_COMPARE": "Portfolio comparison",
     "PORTFOLIO_HEDGE_COMPARISON": "Hedge comparison",
@@ -113,12 +115,20 @@ _RUN_SUMMARY = {
 }
 
 
+class AuditChange(CamelModel):
+    label: str
+    before: str
+    after: str
+
+
 class AuditEventOut(CamelModel):
     event_id: str
     group: AuditGroup
     event_type: str
     programme_id: str | None = None
+    programme_name: str | None = None
     layer_id: str | None = None
+    layer_label: str | None = None
     created_at: str
     actor_name: str | None = None
     actor_label: str
@@ -127,6 +137,7 @@ class AuditEventOut(CamelModel):
     summary: str
     before: dict[str, Any] | list[Any] | None = None
     after: dict[str, Any] | list[Any] | None = None
+    changes: list[AuditChange] = Field(default_factory=list)
     source: str
 
 
@@ -141,6 +152,7 @@ class AuditPage(CamelModel):
 class AuditQuery(CamelModel):
     group: AuditGroup = "business"
     programme_id: str | None = None
+    deal: str | None = None
     layer_id: str | None = None
     event_type: str | None = None
     name: str | None = None
@@ -212,6 +224,173 @@ def _summary(run_type: str, stored: str | None) -> str:
     if text:
         return text
     return _RUN_SUMMARY.get(run_type, run_type.replace("_", " ").title())
+
+
+_SKIP_CHANGE_KEYS = frozenset({"programme_name", "cedent_name", "version", "layer_ids"})
+
+_FIELD_LABELS = {
+    "status": "Deal status",
+    "workflow_stage": "Workflow",
+    "recipe_lock": "Model recipe",
+    "broker": "Broker",
+    "underwriter": "Underwriter",
+    "limit": "Limit",
+    "attachment": "Attachment",
+    "deposit_premium": "Deposit premium",
+    "signed_line": "Signed line",
+    "estimated_signed_line": "Estimated signed line",
+    "rol": "Rate on line",
+    "ground_up_loss": "Ground-up loss",
+    "claim_no": "Claim number",
+    "event_name": "Event",
+    "label": "Name",
+    "objective": "Objective",
+}
+
+
+def _field_label(key: str) -> str:
+    if key in _FIELD_LABELS:
+        return _FIELD_LABELS[key]
+    return key.replace("_", " ").strip().capitalize()
+
+
+def _show_value(value: Any) -> str:
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, dict) and ("label" in item or "status" in item):
+                name = str(item.get("label") or item.get("layer_code") or item.get("layer_id") or "Layer")
+                code = str(item.get("layer_code") or "").strip()
+                title = f"{name} ({code})" if code and code not in name else name
+                status = item.get("status")
+                parts.append(f"{title}: {_show_value(status)}" if status else title)
+            else:
+                parts.append(_show_value(item))
+        return "; ".join(parts) if parts else "—"
+    if isinstance(value, dict):
+        return "; ".join(f"{_field_label(str(key))}: {_show_value(item)}" for key, item in value.items())
+    text = str(value)
+    if text.isupper() and any(ch.isalpha() for ch in text):
+        return text.replace("_", " ").title()
+    return text
+
+
+def describe_changes(before: Any, after: Any) -> list[AuditChange]:
+    """Readable field list. Equal values and stored names are left out."""
+    if isinstance(before, list) or isinstance(after, list):
+        if before == after:
+            return []
+        return [AuditChange(label="Change", before=_show_value(before), after=_show_value(after))]
+    old = before if isinstance(before, dict) else {}
+    new = after if isinstance(after, dict) else {}
+    rows: list[AuditChange] = []
+    def _layer_rows(value: Any) -> list[dict]:
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        return []
+
+    old_layers = {str(item.get("layer_id")): item for item in _layer_rows(old.get("layers"))}
+    new_layers = {str(item.get("layer_id")): item for item in _layer_rows(new.get("layers"))}
+    for layer_id in list(dict.fromkeys([*old_layers, *new_layers])):
+        prev = old_layers.get(layer_id) or {}
+        nxt = new_layers.get(layer_id) or {}
+        if prev == nxt:
+            continue
+        name = str(nxt.get("label") or prev.get("label") or nxt.get("layer_code") or "Layer")
+        code = str(nxt.get("layer_code") or prev.get("layer_code") or "").strip()
+        label = f"{name} ({code})" if code else name
+        rows.append(AuditChange(label=label, before=_show_value(prev.get("status")), after=_show_value(nxt.get("status"))))
+    old_status_map = old.get("layers") if isinstance(old.get("layers"), dict) else {}
+    new_status_map = new.get("layers") if isinstance(new.get("layers"), dict) else {}
+    if old_status_map or new_status_map:
+        for layer_id in list(dict.fromkeys([*old_status_map, *new_status_map])):
+            prev_status = old_status_map.get(layer_id)
+            next_status = new_status_map.get(layer_id)
+            if isinstance(prev_status, dict) or isinstance(next_status, dict):
+                continue
+            if prev_status == next_status:
+                continue
+            rows.append(AuditChange(label="Layer", before=_show_value(prev_status), after=_show_value(next_status)))
+    def _blob_status(blob: Any) -> Any:
+        if not isinstance(blob, dict):
+            return None
+        params = blob.get("params")
+        if isinstance(params, dict) and params.get("status"):
+            return params.get("status")
+        return blob.get("status")
+
+    skip = set(_SKIP_CHANGE_KEYS) | {"layers"}
+    for key in list(dict.fromkeys([*old, *new])):
+        prev = old.get(key)
+        nxt = new.get(key)
+        if isinstance(prev, dict) and prev.get("label") or isinstance(nxt, dict) and nxt.get("label"):
+            if _blob_status(prev) == _blob_status(nxt) and prev == nxt:
+                skip.add(key)
+                continue
+            label = str((nxt or prev or {}).get("label") or "Layer")
+            rows.append(AuditChange(label=label, before=_show_value(_blob_status(prev)), after=_show_value(_blob_status(nxt))))
+            skip.add(key)
+    keys = [key for key in list(dict.fromkeys([*old, *new])) if key not in skip]
+    for key in keys:
+        if old.get(key) == new.get(key) and key in old and key in new:
+            continue
+        if key not in old and key not in new:
+            continue
+        rows.append(AuditChange(label=_field_label(key), before=_show_value(old.get(key)), after=_show_value(new.get(key))))
+    return rows
+
+
+def _stored_deal_name(before: Any, after: Any) -> str | None:
+    for payload in (after, before):
+        if not isinstance(payload, dict):
+            continue
+        cedent = str(payload.get("cedent_name") or "").strip()
+        programme = str(payload.get("programme_name") or "").strip()
+        if cedent and programme:
+            return f"{cedent} — {programme}"
+        if programme:
+            return programme
+    return None
+
+
+def _stored_layer_label(before: Any, after: Any, layer_id: str | None) -> str | None:
+    layers: list[Any] = []
+    for payload in (after, before):
+        if isinstance(payload, dict) and isinstance(payload.get("layers"), list):
+            layers.extend(payload["layers"])
+    chosen = None
+    for item in layers:
+        if not isinstance(item, dict):
+            continue
+        if layer_id and str(item.get("layer_id") or "") == layer_id:
+            chosen = item
+            break
+        chosen = chosen or item
+    if chosen is None:
+        for payload in (after, before):
+            if not isinstance(payload, dict):
+                continue
+            for key, value in payload.items():
+                if not isinstance(value, dict) or not value.get("label"):
+                    continue
+                if layer_id is None or key == layer_id:
+                    chosen = value
+                    break
+            if chosen is not None:
+                break
+    if not isinstance(chosen, dict):
+        return None
+    name = str(chosen.get("label") or "").strip()
+    code = str(chosen.get("layer_code") or "").strip()
+    if name and code:
+        return f"{name} ({code})"
+    return name or code or None
 
 
 def _diff(before: dict[str, Any], after: dict[str, Any], keys: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -304,69 +483,117 @@ def note_contract_updated(
     before_row: dict[str, Any],
     before_profile: dict[str, Any],
     layer_changes: list[dict[str, Any]] | None = None,
+    *,
+    actor_name: str | None = None,
 ) -> None:
+    """One save is one event. Status, workflow, layers, and field changes are listed inside it."""
     after_row = commercial_snapshot(rec)
     after_profile = _profile(rec.profile_json)
     programme_id = rec.programme_id
     status_before = str(before_row.get("status") or "")
     status_after = str(after_row.get("status") or "")
-    if status_before != status_after:
-        kind = "UNBIND" if status_before in _BOUND and status_after not in _BOUND else "STATUS_CHANGE"
-        before_payload: dict[str, Any] = {"status": status_before}
-        after_payload: dict[str, Any] = {"status": status_after}
-        # The layers that follow the deal are part of this same status event.
-        if layer_changes:
-            before_payload["layers"] = {row["node_id"]: row.get("before") for row in layer_changes}
-            after_payload["layers"] = {row["node_id"]: row.get("after") for row in layer_changes}
-        _record(
-            db,
-            run_type=kind,
-            programme_id=programme_id,
-            summary="Deal unbound" if kind == "UNBIND" else f"Status {status_before} → {status_after}",
-            before=before_payload,
-            after=after_payload,
-        )
+    stage_before = str(before_profile.get("workflow_stage") or before_profile.get("workflowStage") or "")
+    stage_after = str(after_profile.get("workflow_stage") or after_profile.get("workflowStage") or "")
     rate_before, rate_after = _diff(before_profile, after_profile, _RATE_KEYS)
-    if rate_before or rate_after:
-        entered = str(after_profile.get("rate_change_entered_name") or "").strip()
-        _record(
-            db,
-            run_type="RATE_CHANGE",
-            programme_id=programme_id,
-            summary="Rate-change choice saved",
-            before=rate_before,
-            after=rate_after,
-            actor_name=entered or None,
-            parameters={"programme_id": programme_id, "actor_name": entered},
-        )
     skipped_profile = set(_RATE_KEYS) | {"workflow_stage", "workflowStage"}
     profile_keys = tuple(key for key in sorted(set(before_profile) | set(after_profile)) if key not in skipped_profile)
     prof_before, prof_after = _diff(before_profile, after_profile, profile_keys)
     field_before, field_after = _diff(before_row, after_row, _COMMERCIAL)
+    before: dict[str, Any] = {}
+    after: dict[str, Any] = {}
+    if status_before != status_after:
+        before["status"] = status_before
+        after["status"] = status_after
+    if stage_before != stage_after:
+        before["workflow_stage"] = stage_before
+        after["workflow_stage"] = stage_after
+    before.update(field_before)
+    after.update(field_after)
     if prof_before:
-        field_before = {**field_before, "profile": prof_before}
-        field_after = {**field_after, "profile": prof_after}
-    if field_before:
-        bound = status_before in _BOUND or status_after in _BOUND
-        _record(
-            db,
-            run_type="AMEND" if bound else "DEAL_EDIT",
-            programme_id=programme_id,
-            summary="Bound deal amended" if bound else "Deal edited",
-            before=field_before,
-            after=field_after,
+        before["profile"] = prof_before
+        after["profile"] = prof_after
+    if layer_changes:
+        before["layers"] = {row["node_id"]: row.get("before") for row in layer_changes if row.get("node_id")}
+        after["layers"] = {row["node_id"]: row.get("after") for row in layer_changes if row.get("node_id")}
+    rate_only = bool(rate_before) and not before
+    if rate_before:
+        before = {**rate_before, **before}
+        after = {**rate_after, **after}
+    if not before and not after:
+        return
+    leaving_bound = status_before in _BOUND and status_after not in _BOUND
+    bound = status_before in _BOUND or status_after in _BOUND
+    if leaving_bound:
+        kind = "UNBIND"
+        summary = "Deal unbound"
+    elif rate_only:
+        kind = "RATE_CHANGE"
+        summary = "Rate-change choice saved"
+    elif set(before) <= {"status", "workflow_stage", "layers"}:
+        kind = "STATUS_CHANGE"
+        summary = f"Status {status_before or 'unset'} → {status_after or 'unset'}" if "status" in before else (
+            f"Workflow {stage_before or 'unset'} → {stage_after or 'unset'}"
         )
-    stage_before = str(before_profile.get("workflow_stage") or before_profile.get("workflowStage") or "")
-    stage_after = str(after_profile.get("workflow_stage") or after_profile.get("workflowStage") or "")
-    if stage_before != stage_after and status_before == status_after:
-        _record(
-            db,
-            run_type="STATUS_CHANGE",
-            programme_id=programme_id,
-            summary=f"Workflow {stage_before or 'unset'} → {stage_after or 'unset'}",
-            before={"workflow_stage": stage_before},
-            after={"workflow_stage": stage_after},
-        )
+    elif bound:
+        kind = "AMEND"
+        summary = "Bound deal amended"
+    else:
+        kind = "DEAL_EDIT"
+        summary = "Deal edited"
+    entered = str(after_profile.get("rate_change_entered_name") or "").strip()
+    name = entered if kind == "RATE_CHANGE" and entered else (actor_name or entered or None)
+    names = {"programme_name": after_row.get("programme_name"), "cedent_name": getattr(rec, "cedent_name", None)}
+    _record(
+        db,
+        run_type=kind,
+        programme_id=programme_id,
+        summary=summary,
+        before={**before, **{k: v for k, v in names.items() if v}},
+        after={**after, **{k: v for k, v in names.items() if v}},
+        actor_name=name,
+        layer_id=str(layer_changes[0]["node_id"]) if layer_changes and len(layer_changes) == 1 else None,
+        layer_ids=[str(row["node_id"]) for row in layer_changes if row.get("node_id")] if layer_changes else None,
+        parameters={"programme_id": programme_id, "actor_name": name or ""},
+    )
+
+
+def note_claim(
+    db: Session,
+    *,
+    programme_id: str,
+    summary: str,
+    before: Any = None,
+    after: Any = None,
+    actor_name: str | None = None,
+) -> None:
+    _record(
+        db,
+        run_type="CLAIM_EDIT",
+        programme_id=programme_id,
+        summary=summary,
+        before=before,
+        after=after,
+        actor_name=(actor_name or "").strip() or None,
+    )
+
+
+def note_optimizer_save(
+    db: Session,
+    *,
+    summary: str,
+    before: Any = None,
+    after: Any = None,
+    actor_name: str | None = None,
+) -> None:
+    _record(
+        db,
+        run_type="OPTIMIZER_SAVE",
+        programme_id=None,
+        summary=summary,
+        before=before,
+        after=after,
+        actor_name=(actor_name or "").strip() or None,
+    )
 
 
 def note_workflow(db: Session, programme_id: str, before: str, after: str) -> None:
@@ -571,6 +798,22 @@ def _lineage_filters(query: AuditQuery):
         )
     if query.programme_id:
         filters.append(LineageManifestRecord.programme_id == query.programme_id.strip())
+    if (query.deal or "").strip():
+        needle = query.deal.strip().lower()
+        matching_deals = select(ContractRecord.programme_id).where(
+            or_(
+                func.lower(ContractRecord.cedent_name).contains(needle),
+                func.lower(ContractRecord.programme_name).contains(needle),
+                func.lower(ContractRecord.programme_id).contains(needle),
+            )
+        )
+        filters.append(
+            or_(
+                func.lower(LineageManifestRecord.programme_id).contains(needle),
+                func.lower(LineageManifestRecord.summary).contains(needle),
+                LineageManifestRecord.programme_id.in_(matching_deals),
+            )
+        )
     if query.layer_id:
         layer = query.layer_id.strip()
         filters.append(
@@ -596,7 +839,7 @@ def _lineage_filters(query: AuditQuery):
 def _include_fund(query: AuditQuery) -> bool:
     if query.group != "business":
         return False
-    if (query.programme_id or "").strip() or (query.layer_id or "").strip():
+    if (query.programme_id or "").strip() or (query.layer_id or "").strip() or (query.deal or "").strip():
         return False
     event = (query.event_type or "").strip()
     return not event or event == "SETTINGS_CHANGE"
@@ -665,6 +908,11 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                 row.change_id: row
                 for row in db.query(FundAssumptionChangeRecord).filter(FundAssumptionChangeRecord.change_id.in_(fund_ids)).all()
             }
+        programme_ids = {row.programme_id for row in manifests.values() if row.programme_id}
+        deal_names: dict[str, str] = {}
+        if programme_ids:
+            for contract in db.query(ContractRecord).filter(ContractRecord.programme_id.in_(programme_ids)).all():
+                deal_names[contract.programme_id] = f"{contract.cedent_name} — {contract.programme_name}"
         items: list[AuditEventOut] = []
         for row in page_rows:
             if row.source == "lineage":
@@ -674,21 +922,26 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                 parameters = _loads(rec.parameters_json)
                 name, label, unverified, note = actor_display(rec.actor_name, rec.actor, parameters)
                 group: AuditGroup = "business" if (rec.category == "business" or is_business_run_type(rec.run_type)) else "routine"
+                before = _loads(rec.before_json)
+                after = _loads(rec.after_json)
                 items.append(
                     AuditEventOut(
                         event_id=rec.manifest_id,
                         group=group,
                         event_type=rec.run_type,
-                        programme_id=rec.programme_id,
+                        programme_id=rec.programme_id or None,
+                        programme_name=_stored_deal_name(before, after) or deal_names.get(rec.programme_id or ""),
                         layer_id=rec.layer_id,
+                        layer_label=_stored_layer_label(before, after, rec.layer_id),
                         created_at=_iso(rec.created_at),
                         actor_name=name,
                         actor_label=label,
                         name_unverified=unverified,
                         name_note=note,
                         summary=_summary(rec.run_type, rec.summary),
-                        before=_loads(rec.before_json),
-                        after=_loads(rec.after_json),
+                        before=before,
+                        after=after,
+                        changes=describe_changes(before, after),
                         source="lineage",
                     )
                 )
@@ -704,6 +957,8 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                 .one_or_none()
             )
             name, label, unverified, note = actor_display(fund.entered_name, None, None)
+            fund_before = _fund_rates(previous)
+            fund_after = _fund_rates(fund)
             items.append(
                 AuditEventOut(
                     event_id=fund.change_id,
@@ -715,8 +970,9 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                     name_unverified=unverified,
                     name_note=note,
                     summary="Pricing settings saved",
-                    before=_fund_rates(previous),
-                    after=_fund_rates(fund),
+                    before=fund_before,
+                    after=fund_after,
+                    changes=describe_changes(fund_before, fund_after),
                     source="fund_assumptions",
                 )
             )

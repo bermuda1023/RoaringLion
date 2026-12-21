@@ -405,45 +405,53 @@ def save_programme_recipe(
         return _record_to_recipe_out(rec)
 
 
-def lock_programme_recipe_at_bind(
+def _apply_recipe_lock(
+    db,
     c: ContractFull,
-    all_contracts: list[ContractFull],
-    lineage: LineageRegistry,
+    lineage: LineageRegistry | None,
+    *,
+    record_event: bool,
 ) -> ProgrammeModelRecipeOut:
-    """Freeze an immutable modeling snapshot + lineage breadcrumb when a deal is bound."""
-    cur = get_or_init_programme_recipe(c, all_contracts, lineage=lineage)
+    """Lock the stored recipe on ``db``. Does not commit.
+
+    A recipe that is already locked is left unchanged, so a later save cannot
+    write another lock. No recipe row means there is nothing to lock.
+    """
+    rec = db.get(ProgrammeModelRecipeRecord, c.programme_id)
+    if rec is None or (rec.status == "LOCKED_AT_BIND" and rec.bound_snapshot_json):
+        return _record_to_recipe_out(rec) if rec is not None else _empty_recipe(c.programme_id)
+    previous = rec.status
     now = datetime.now(timezone.utc)
-    breadcrumbs = [
-        BreadcrumbStep(
-            entity_type="EDM_PORTFOLIO_RECIPE",
-            entity_id=f"{r.edm_database_name}[{','.join(str(n) for n in r.portfolio_nums)}]",
-            label=f"{r.vendor} {r.model_version} ({','.join(r.perils)}) · Portfolios {r.portfolio_nums}",
+    cur = _record_to_recipe_out(rec)
+    manifest_id = rec.manifest_id
+    if record_event and lineage is not None:
+        manifest = lineage.record_manifest(
+            session=db,
+            run_type="CAT_RECIPE_BIND_LOCK",
+            programme_id=c.programme_id,
+            summary=f"Model recipe locked for {c.programme_name}",
+            before={"status": previous, "programme_name": c.programme_name, "cedent_name": c.cedent_name},
+            after={
+                "status": "LOCKED_AT_BIND",
+                "recipe_version": cur.recipe_version,
+                "programme_name": c.programme_name,
+                "cedent_name": c.cedent_name,
+            },
+            actor_name=None,
+            input_hashes={"recipe": cur.content_hash, "sim_set": c.sim_set_id, "graph": c.graph.content_hash},
+            parameters={"programme_id": c.programme_id, "recipe_version": cur.recipe_version},
+            output_payload={"programme_id": c.programme_id, "status": "LOCKED_AT_BIND"},
+            breadcrumb=[
+                BreadcrumbStep(
+                    entity_type="PROGRAMME",
+                    entity_id=c.programme_id,
+                    label=f"{c.cedent_name} — {c.programme_name}",
+                    version=f"v{cur.recipe_version}",
+                    content_hash=cur.content_hash,
+                )
+            ],
         )
-        for r in cur.peril_runs
-    ]
-    breadcrumbs.append(
-        BreadcrumbStep(
-            entity_type="PROGRAMME_BIND_LOCK",
-            entity_id=c.programme_id,
-            label=f"{c.cedent_name} — {c.programme_name} ({c.status.value})",
-            version=f"v{cur.recipe_version}",
-            content_hash=cur.content_hash,
-        )
-    )
-    manifest = lineage.record_manifest(
-        run_type="CAT_RECIPE_BIND_LOCK",
-        programme_id=c.programme_id,
-        summary=f"Model recipe locked at bind for {c.programme_name}",
-        input_hashes={
-            "recipe": cur.content_hash,
-            "sim_set": c.sim_set_id,
-            "graph": c.graph.content_hash,
-            "uplift": c.uplift_set.content_hash,
-        },
-        parameters={"peril_runs": [r.model_dump() for r in cur.peril_runs]},
-        output_payload={"programme_id": c.programme_id, "peril_exposure_tiv_m": cur.peril_exposure_tiv_m},
-        breadcrumb=breadcrumbs,
-    )
+        manifest_id = manifest.manifest_id
     snap = BoundModelSnapshot(
         locked_at=now.isoformat(),
         programme_id=c.programme_id,
@@ -456,20 +464,39 @@ def lock_programme_recipe_at_bind(
         uplift_hash=c.uplift_set.content_hash,
         peril_runs=cur.peril_runs,
         peril_exposure_tiv_m=cur.peril_exposure_tiv_m,
-        manifest_id=manifest.manifest_id,
+        manifest_id=manifest_id,
     )
+    rec.status = "LOCKED_AT_BIND"
+    rec.manifest_id = manifest_id
+    rec.bound_snapshot_json = snap.model_dump_json()
+    rec.locked_at = now
+    rec.updated_at = now
+    return _record_to_recipe_out(rec)
+
+
+def lock_programme_recipe_at_bind(
+    c: ContractFull,
+    all_contracts: list[ContractFull],
+    lineage: LineageRegistry | None = None,
+    *,
+    session=None,
+    record_event: bool = True,
+) -> ProgrammeModelRecipeOut:
+    """Freeze the stored modeling recipe.
+
+    A bind passes ``session`` so the lock is part of the bind transaction and
+    does not write its own audit row. The bind event lists the lock. Calling
+    this again after the recipe is locked changes nothing and writes nothing.
+    """
+    if session is not None:
+        return _apply_recipe_lock(session, c, lineage, record_event=False)
+    current = get_or_init_programme_recipe(c, all_contracts, lineage=lineage)
+    if current.status == "LOCKED_AT_BIND" and current.bound_snapshot is not None:
+        return current
     with get_session() as db:
-        rec = db.get(ProgrammeModelRecipeRecord, c.programme_id)
-        if rec is not None:
-            rec.status = "LOCKED_AT_BIND"
-            rec.manifest_id = manifest.manifest_id
-            rec.bound_snapshot_json = snap.model_dump_json()
-            rec.locked_at = now
-            rec.updated_at = now
-            db.commit()
-            db.refresh(rec)
-            return _record_to_recipe_out(rec)
-    return cur
+        locked = _apply_recipe_lock(db, c, lineage, record_event=record_event)
+        db.commit()
+        return locked
 
 
 def _build_scaled_yelt_for_runs(
@@ -611,7 +638,14 @@ def execute_programme_recipe(
         if on_contracts_changed is not None:
             on_contracts_changed()
         if updated_c and updated_c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS):
-            return lock_programme_recipe_at_bind(updated_c, contract_store.list_contracts(), lineage)
+            # The execution is already one event. Do not add a second lock row,
+            # and do not rewrite a snapshot that bind already froze.
+            return lock_programme_recipe_at_bind(
+                updated_c,
+                contract_store.list_contracts(),
+                lineage,
+                record_event=False,
+            )
 
     with get_session() as db:
         rec = db.get(ProgrammeModelRecipeRecord, c.programme_id)

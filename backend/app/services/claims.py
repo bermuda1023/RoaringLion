@@ -31,12 +31,14 @@ class ClaimCreate(CamelModel):
     source_document: str = ""
     source_page: str = ""
     source_snippet: str = ""
+    entered_name: str = ""
 
 
 class ClaimRevision(CamelModel):
     ground_up_loss: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
     status: Literal["ESTIMATE", "CASE_RESERVE", "PAID", "FINAL", "OPEN"]
     note: str = ""
+    entered_name: str = ""
 
 
 ClaimStatus = Literal["ESTIMATE", "CASE_RESERVE", "PAID", "FINAL", "OPEN"]
@@ -53,6 +55,7 @@ class ClaimUpdate(CamelModel):
     ground_up_loss: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     status: ClaimStatus | None = None
     note: str | None = None
+    entered_name: str | None = None
 
 
 class ClaimNotFound(Exception):
@@ -93,6 +96,7 @@ class ClaimOut(CamelModel):
 class ClaimBatchImportRequest(CamelModel):
     programme_id: str
     claims: list[ClaimCreate] = Field(default_factory=list, max_length=500)
+    entered_name: str = ""
 
 
 class ClaimBatchImportResponse(CamelModel):
@@ -175,6 +179,20 @@ class ClaimsService:
             )
             db.add(rec)
             db.add(ver)
+            from app.services.audit_trail import note_claim
+
+            note_claim(
+                db,
+                programme_id=payload.programme_id,
+                summary=f"Claim {payload.claim_no} added",
+                after={
+                    "claim_no": payload.claim_no,
+                    "event_name": payload.event_name,
+                    "ground_up_loss": payload.ground_up_loss,
+                    "status": payload.status,
+                },
+                actor_name=payload.entered_name,
+            )
             db.commit()
             return self._hydrate(db, rec)
 
@@ -182,6 +200,8 @@ class ClaimsService:
         self,
         programme_id: str,
         payloads: list[ClaimCreate],
+        *,
+        entered_name: str = "",
     ) -> ClaimBatchImportResponse:
         """Atomically import a batch of claims for one programme with idempotent dedupe.
 
@@ -257,6 +277,16 @@ class ClaimsService:
                 db.add(ver)
                 created_recs.append(rec)
 
+            if created_recs:
+                from app.services.audit_trail import note_claim
+
+                note_claim(
+                    db,
+                    programme_id=programme_id,
+                    summary=f"{len(created_recs)} claim{'s' if len(created_recs) != 1 else ''} imported",
+                    after={"imported": len(created_recs), "skipped": skipped},
+                    actor_name=entered_name,
+                )
             db.commit()
             created_out = [self._hydrate(db, r) for r in created_recs]
             return ClaimBatchImportResponse(
@@ -276,10 +306,18 @@ class ClaimsService:
         """Update any stored claim field. Loss, status, and note append a version when they change."""
         now = datetime.now(timezone.utc)
         changes = patch.model_dump(exclude_unset=True)
+        entered = str(changes.pop("entered_name", "") or "").strip()
         with get_session() as db:
             rec = db.get(ClaimRecord, claim_id)
             if not rec:
                 raise ClaimNotFound()
+            before = {
+                "claim_no": rec.claim_no,
+                "event_name": rec.event_name,
+                "occurrence_datetime": rec.occurrence_datetime,
+                "region_peril_key": rec.region_peril_key,
+                "currency": rec.currency,
+            }
             if "claim_no" in changes:
                 claim_no = self._require_text(str(changes["claim_no"] or ""), field="Claim number", max_len=80)
                 clash = (
@@ -340,15 +378,57 @@ class ClaimsService:
                         advised_at=now,
                     )
                 )
+            after = {
+                "claim_no": rec.claim_no,
+                "event_name": rec.event_name,
+                "occurrence_datetime": rec.occurrence_datetime,
+                "region_peril_key": rec.region_peril_key,
+                "currency": rec.currency,
+                "ground_up_loss": next_loss,
+                "status": next_status,
+                "note": next_note,
+            }
+            before = {
+                **before,
+                "ground_up_loss": previous_loss,
+                "status": previous_status,
+                "note": previous_note,
+            }
+            if before != after:
+                from app.services.audit_trail import note_claim
+
+                note_claim(
+                    db,
+                    programme_id=rec.programme_id,
+                    summary=f"Claim {rec.claim_no} edited",
+                    before=before,
+                    after=after,
+                    actor_name=entered,
+                )
             db.commit()
             return self._hydrate(db, rec)
 
-    def delete_claim(self, claim_id: str) -> ClaimOut | None:
+    def delete_claim(self, claim_id: str, *, entered_name: str = "") -> ClaimOut | None:
         with get_session() as db:
             rec = db.get(ClaimRecord, claim_id)
             if not rec:
                 return None
             snapshot = self._hydrate(db, rec)
+            from app.services.audit_trail import note_claim
+
+            note_claim(
+                db,
+                programme_id=rec.programme_id,
+                summary=f"Claim {rec.claim_no} deleted",
+                before={
+                    "claim_no": rec.claim_no,
+                    "event_name": rec.event_name,
+                    "ground_up_loss": snapshot.latest_ground_up_loss,
+                    "status": snapshot.latest_status,
+                },
+                after={"deleted": True},
+                actor_name=entered_name,
+            )
             db.query(ClaimVersionRecord).filter(ClaimVersionRecord.claim_id == claim_id).delete(
                 synchronize_session=False
             )
@@ -362,6 +442,12 @@ class ClaimsService:
             rec = db.get(ClaimRecord, claim_id)
             if not rec:
                 return None
+            previous = (
+                db.query(ClaimVersionRecord)
+                .filter(ClaimVersionRecord.claim_id == claim_id)
+                .order_by(ClaimVersionRecord.version.desc())
+                .first()
+            )
             rec.current_version += 1
             ver = ClaimVersionRecord(
                 claim_id=claim_id,
@@ -372,6 +458,20 @@ class ClaimsService:
                 advised_at=now,
             )
             db.add(ver)
+            from app.services.audit_trail import note_claim
+
+            note_claim(
+                db,
+                programme_id=rec.programme_id,
+                summary=f"Claim {rec.claim_no} revised",
+                before={
+                    "ground_up_loss": previous.ground_up_loss if previous else None,
+                    "status": previous.status if previous else None,
+                    "note": previous.note if previous else "",
+                },
+                after={"ground_up_loss": rev.ground_up_loss, "status": rev.status, "note": rev.note},
+                actor_name=rev.entered_name,
+            )
             db.commit()
             return self._hydrate(db, rec)
 

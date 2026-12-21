@@ -421,6 +421,8 @@ class ContractUpdate(CamelModel):
     workflow_stage: str | None = None
     profile: ProgrammeProfile | None = None
     expected_version: int | None = None
+    # Name typed for the audit event. It is not a field on the deal.
+    audit_name: str | None = None
 
     @field_validator("inception_date")
     @classmethod

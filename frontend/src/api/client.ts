@@ -22,7 +22,9 @@ export interface AuditEvent {
   group: 'business' | 'routine';
   eventType: string;
   programmeId?: string | null;
+  programmeName?: string | null;
   layerId?: string | null;
+  layerLabel?: string | null;
   createdAt: string;
   actorName?: string | null;
   actorLabel: string;
@@ -31,6 +33,7 @@ export interface AuditEvent {
   summary: string;
   before?: unknown;
   after?: unknown;
+  changes?: { label: string; before: string; after: string }[];
   source: string;
 }
 
@@ -45,6 +48,7 @@ export interface AuditPage {
 export interface AuditQuery {
   group: 'business' | 'routine';
   programmeId?: string | null;
+  deal?: string;
   layerId?: string;
   eventType?: string;
   name?: string;
@@ -450,6 +454,7 @@ export const api = {
     const params = new URLSearchParams();
     params.set('group', query.group);
     if (query.programmeId) params.set('programmeId', query.programmeId);
+    if (query.deal) params.set('deal', query.deal);
     if (query.layerId) params.set('layerId', query.layerId);
     if (query.eventType) params.set('eventType', query.eventType);
     if (query.name) params.set('name', query.name);

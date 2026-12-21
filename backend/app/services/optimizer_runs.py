@@ -140,6 +140,7 @@ class SaveOptimizerRunRequest(CamelModel):
     retro: SavedRunRetro
     constraints: list[SavedRunConstraint] = Field(default_factory=list, max_length=100)
     fund_assumptions: dict | None = None
+    entered_name: str | None = None
 
     @field_validator("included_statuses")
     @classmethod
@@ -202,7 +203,7 @@ def _default_label(body: SaveOptimizerRunRequest) -> str:
 
 
 def _stored(run_id: str, saved_at: datetime, body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
-    data = body.model_dump()
+    data = body.model_dump(exclude={"entered_name"})
     data["label"] = body.label.strip() or _default_label(body)
     return SavedOptimizerRun(run_id=run_id, saved_at=_iso(saved_at), **data)
 
@@ -236,8 +237,16 @@ def save_optimizer_run(body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
     The same clientRequestId is one save. A retry of that post returns the run
     already stored instead of inserting a second copy.
     """
-    if body.fund_assumptions is None:
-        body = body.model_copy(update={"fund_assumptions": rates_record(load_fund_assumptions())})
+    entered = (body.entered_name or "").strip()
+    if body.fund_assumptions is None or body.entered_name:
+        body = body.model_copy(
+            update={
+                "fund_assumptions": body.fund_assumptions
+                if body.fund_assumptions is not None
+                else rates_record(load_fund_assumptions()),
+                "entered_name": None,
+            }
+        )
     if body.client_request_id:
         existing = _find_by_client_request(body.client_request_id)
         if existing is not None:
@@ -245,7 +254,7 @@ def save_optimizer_run(body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
     run_id = "opt-" + uuid.uuid4().hex[:12]
     saved_at = datetime.now(timezone.utc)
     saved = _stored(run_id, saved_at, body)
-    payload = saved.model_dump(mode="json", by_alias=True)
+    payload = saved.model_dump(mode="json", by_alias=True, exclude={"entered_name"})
     stamp_result_context(payload)
     saved = saved.model_copy(
         update={
@@ -265,6 +274,14 @@ def save_optimizer_run(body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
                 client_request_id=body.client_request_id,
                 payload_json=json.dumps(payload),
             )
+        )
+        from app.services.audit_trail import note_optimizer_save
+
+        note_optimizer_save(
+            db,
+            summary=f"Portfolio saved: {saved.label}",
+            after={"label": saved.label, "objective": saved.objective, "horizon": saved.horizon},
+            actor_name=entered,
         )
         try:
             db.commit()

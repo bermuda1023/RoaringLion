@@ -347,14 +347,8 @@ def update_contract(programme_id: str, patch: ContractUpdate) -> ContractFull:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not full:
         raise HTTPException(status_code=404, detail="Contract not found")
-    # Automatically freeze an immutable EDM/CEDE Peril x Portfolio modeling snapshot when a deal binds
-    if patch.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS) and not is_hedge_direction(full.direction):
-        try:
-            from app.services.cat_model_recipes import lock_programme_recipe_at_bind
-
-            lock_programme_recipe_at_bind(full, CONTRACT_STORE.list_contracts(), LINEAGE)
-        except Exception:
-            pass
+    # A bind freezes the model recipe inside its own transaction. Saving a bound
+    # deal, including a save that repeats status BOUND, must not lock it again.
     _sync_memory_aliases()
     return full
 
@@ -1296,6 +1290,7 @@ def manifest_immutable(manifest_id: str) -> None:
 def list_audit_events(
     group: str = Query(default="business"),
     programme_id: str | None = Query(default=None, alias="programmeId"),
+    deal: str | None = None,
     layer_id: str | None = Query(default=None, alias="layerId"),
     event_type: str | None = Query(default=None, alias="eventType"),
     name: str | None = None,
@@ -1316,6 +1311,7 @@ def list_audit_events(
         page = search_audit(
             group=group,
             programme_id=programme_id,
+            deal=deal,
             layer_id=layer_id,
             event_type=event_type,
             name=name,

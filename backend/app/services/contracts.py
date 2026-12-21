@@ -1801,6 +1801,20 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
     _sync_profile_rarc_from_layers(rec, layers, clear_if_empty=clear_rarc_if_empty)
 
 
+def attach_bind_link(db, programme_id: str, manifest_id: str, created_at) -> None:
+    """Point the deal at its bind event. Same session as the bind; no commit."""
+    from app.db.models import LineageLinkRecord
+
+    db.add(
+        LineageLinkRecord(
+            source_id=programme_id,
+            target_id=manifest_id,
+            link_type=LinkType.BOUND_AS.value,
+            created_at=created_at,
+        )
+    )
+
+
 class ContractStore:
     """SQLAlchemy-backed CMS Contract Ledger."""
 
@@ -2858,6 +2872,7 @@ class ContractStore:
             )
             data = patch.model_dump(exclude_unset=True)
             data.pop("expected_version", None)
+            audit_name = str(data.pop("audit_name", "") or "").strip() or None
             previous_status = ProgrammeStatus(rec.status)
             if "programme_id" in patch.model_fields_set:
                 incoming_pid = (patch.programme_id or "").strip() if patch.programme_id is not None else ""
@@ -3096,6 +3111,7 @@ class ContractStore:
                     before_row,
                     before_profile if isinstance(before_profile, dict) else {},
                     layer_changes=layer_changes,
+                    actor_name=audit_name,
                 )
                 db.commit()
             except IntegrityError as exc:
@@ -3482,6 +3498,15 @@ class ContractStore:
         if not actor:
             raise ValueError(ACTOR_REQUIRED)
 
+        def layer_row(node, deal_status: str) -> dict:
+            status = layer_status(node.params, deal_status)
+            return {
+                "layer_id": node.node_id,
+                "layer_code": str(node.params.get("layerCode") or "").strip(),
+                "label": node.label,
+                "status": status.value,
+            }
+
         def apply(db):
             rec = self._locked_contract(db, programme_id)
             if not rec:
@@ -3506,6 +3531,7 @@ class ContractStore:
                     contracts=self.list_contracts(),
                 )
             ]
+            layers_before = [layer_row(n, previous_status) for n in chosen_layers]
             stamp_layer_status(graph, {n.node_id for n in chosen_layers}, ProgrammeStatus.BOUND)
             graph.version = graph.version + 1
             graph.content_hash = canonical_hash({
@@ -3523,39 +3549,56 @@ class ContractStore:
                 "layers": [n.node_id for n in chosen_layers],
             })
             rec.updated_at = datetime.now(timezone.utc)
-            return _record_to_full(rec), chosen_layers, missing, previous_status
+            layers_after = [layer_row(n, ProgrammeStatus.BOUND.value) for n in chosen_layers]
+            return _record_to_full(rec), chosen_layers, missing, previous_status, layers_before, layers_after
 
         with self._write_lock:
-            # Build the bound deal in memory, then release the write before the recipe
-            # lock so that lock can use its own connection. A failed lock leaves no row.
+            # One transaction: layer change, recipe lock, bind link, and the audit
+            # event commit together. Any failure rolls all of them back.
             with get_session() as db:
+                from app.db.models import ProgrammeModelRecipeRecord
+
                 prepared = apply(db)
                 if prepared is None:
                     return None
-                full, chosen, missing_loss, previous_status = prepared
-                db.rollback()
-            try:
+                full, chosen, missing_loss, previous_status, layers_before, layers_after = prepared
+                recipe_row = db.get(ProgrammeModelRecipeRecord, programme_id)
+                was_locked = (
+                    recipe_row is not None
+                    and recipe_row.status == "LOCKED_AT_BIND"
+                    and bool(recipe_row.bound_snapshot_json)
+                )
+                recipe_note = "No model recipe stored"
                 if not is_hedge_direction(full.direction):
-                    lock_programme_recipe_at_bind(full, self.list_contracts(), lineage)
-            except Exception:
-                raise
-            with get_session() as db:
-                prepared = apply(db)
-                if prepared is None:
-                    return None
-                full, chosen, missing_loss, previous_status = prepared
+                    lock_programme_recipe_at_bind(full, [], lineage, session=db, record_event=False)
+                    recipe_row = db.get(ProgrammeModelRecipeRecord, programme_id)
+                    if recipe_row is not None and recipe_row.status == "LOCKED_AT_BIND":
+                        recipe_note = (
+                            "Model recipe was already locked"
+                            if was_locked
+                            else "Model recipe locked at bind"
+                        )
+                deal_name = f"{full.cedent_name} — {full.programme_name}"
                 manifest = lineage.record_manifest(
                     session=db,
                     run_type="DEAL_BIND",
                     actor_name=actor,
                     programme_id=programme_id,
                     layer_ids=[n.node_id for n in chosen],
-                    summary="Layers bound",
-                    before={"status": previous_status},
+                    summary=f"Bound {deal_name}",
+                    before={
+                        "status": previous_status,
+                        "programme_name": full.programme_name,
+                        "cedent_name": full.cedent_name,
+                        "layers": layers_before,
+                    },
                     after={
                         "status": "BOUND",
+                        "programme_name": full.programme_name,
+                        "cedent_name": full.cedent_name,
                         "version": full.version,
-                        "layer_ids": [n.node_id for n in chosen],
+                        "layers": layers_after,
+                        "recipe_lock": recipe_note,
                     },
                     input_hashes={
                         "contract": full.content_hash,
@@ -3581,12 +3624,13 @@ class ContractStore:
                         "actor_verified": False,
                         "layers_without_loss_data": missing_loss,
                         "no_loss_data_note": no_loss_data_note(missing_loss),
+                        "recipe_lock": recipe_note,
                     },
                     breadcrumb=[
                         BreadcrumbStep(
                             entity_type="PROGRAMME",
                             entity_id=full.programme_id,
-                            label=f"{full.cedent_name} — {full.programme_name}",
+                            label=deal_name,
                             version=f"v{full.version}",
                             content_hash=full.content_hash,
                         ),
@@ -3599,16 +3643,18 @@ class ContractStore:
                         ),
                     ],
                 )
-                from app.db.models import LineageLinkRecord
-
-                db.add(
-                    LineageLinkRecord(
-                        source_id=programme_id,
-                        target_id=manifest.manifest_id,
-                        link_type=LinkType.BOUND_AS.value,
-                        created_at=manifest.created_at,
-                    )
-                )
+                if (
+                    not was_locked
+                    and recipe_row is not None
+                    and recipe_row.status == "LOCKED_AT_BIND"
+                    and recipe_row.bound_snapshot_json
+                ):
+                    snapshot = json.loads(recipe_row.bound_snapshot_json)
+                    if isinstance(snapshot, dict):
+                        snapshot["manifest_id"] = manifest.manifest_id
+                        recipe_row.bound_snapshot_json = json.dumps(snapshot)
+                    recipe_row.manifest_id = manifest.manifest_id
+                attach_bind_link(db, programme_id, manifest.manifest_id, manifest.created_at)
                 db.commit()
         return full, manifest.manifest_id
 

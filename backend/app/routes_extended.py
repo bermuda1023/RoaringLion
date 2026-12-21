@@ -896,7 +896,7 @@ def create_extended_router(
         if not contract_store.get_contract(req.programme_id):
             raise HTTPException(status_code=404, detail="Programme not found")
         try:
-            return claims_svc.import_claims_batch(req.programme_id, req.claims)
+            return claims_svc.import_claims_batch(req.programme_id, req.claims, entered_name=req.entered_name)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -927,9 +927,9 @@ def create_extended_router(
         return _update_claim(claim_id, payload)
 
     @router.delete("/api/claims/{claim_id}", response_model=ClaimOut)
-    def delete_claim(claim_id: str) -> ClaimOut:
+    def delete_claim(claim_id: str, entered_name: str = Query(default="", alias="enteredName")) -> ClaimOut:
         check_permission("underwriter", "delete", "claim")
-        out = claims_svc.delete_claim(claim_id)
+        out = claims_svc.delete_claim(claim_id, entered_name=entered_name)
         if not out:
             raise HTTPException(status_code=404, detail="Claim not found")
         return out

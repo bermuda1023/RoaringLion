@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { rememberedAuditName } from '../audit/rememberedName';
 import type { BusinessPlanSummary } from '../types/businessPlanning';
 import type { TailBasisView } from '../types/dealAnalytics';
 import { ConstraintBaselineChip } from '../components/ConstraintBaselineReadout';
@@ -1486,6 +1487,7 @@ export function PortfolioOptimizer({
   const saveRunMut = useMutation({
     mutationFn: (label: string) => {
       if (!savePoint || !solvedInputs) throw new Error('Run Frontier Explorer before saving a point');
+      const enteredName = rememberedAuditName().trim();
       return postJson<SavedOptimizerRun>('/api/optimizer/runs', {
         ...buildSavedRunBody({
           label,
@@ -1493,6 +1495,7 @@ export function PortfolioOptimizer({
           point: savePoint,
         }),
         clientRequestId: newSaveRequestId(),
+        ...(enteredName ? { enteredName } : {}),
       });
     },
     onSuccess: () => {

@@ -1,39 +1,46 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { api, type AuditEvent } from '../api/client';
+import { buildAppPath } from '../utils/urlRouting';
 import { SortableTh } from './SortableTh';
 import { toggleSort, type TableSort } from '../utils/tableSort';
 
 const PAGE = 50;
 
-const EVENT_TYPES = [
-  'DEAL_BIND',
-  'UNBIND',
-  'AMEND',
-  'STATUS_CHANGE',
-  'RENEWAL',
-  'DELETE',
-  'DEAL_CREATE',
-  'DEAL_EDIT',
-  'LAYER_EDIT',
-  'GRAPH_EDIT',
-  'UPLIFT_EDIT',
-  'RATE_CHANGE',
-  'SETTINGS_CHANGE',
-  'EXPOSURE_TREND',
-  'EXPOSURE_LINKS',
-  'SIM_SET_INGEST_YELT',
-  'SIM_SET_INGEST_ELT',
-  'SUBMISSION_INTAKE_CONFIRM',
-  'CAT_RECIPE_BIND_LOCK',
-  'PORTFOLIO_ROLLUP',
-  'PORTFOLIO_COMPARE',
-  'BURN_COST',
-  'SHAPE_TIV',
-  'DAG_EVAL',
-  'EXPOSURE_LINEAGE',
-  'EDM_GEO_ROLLUP',
-];
+const EVENT_LABELS: Record<string, string> = {
+  DEAL_BIND: 'Bind',
+  UNBIND: 'Unbind',
+  AMEND: 'Amendment',
+  STATUS_CHANGE: 'Status change',
+  RENEWAL: 'Renewal',
+  DELETE: 'Delete',
+  DEAL_CREATE: 'Deal created',
+  DEAL_EDIT: 'Deal edit',
+  LAYER_EDIT: 'Layer edit',
+  GRAPH_EDIT: 'Structure edit',
+  UPLIFT_EDIT: 'Uplift edit',
+  RATE_CHANGE: 'Rate change',
+  SETTINGS_CHANGE: 'Settings',
+  EXPOSURE_TREND: 'Exposure trend',
+  EXPOSURE_LINKS: 'Exposure links',
+  SIM_SET_INGEST_YELT: 'Loss upload',
+  SIM_SET_INGEST_ELT: 'Loss upload',
+  SUBMISSION_INTAKE_CONFIRM: 'Submission',
+  CAT_RECIPE_BIND_LOCK: 'Recipe lock',
+  CLAIM_EDIT: 'Claim edit',
+  OPTIMIZER_SAVE: 'Portfolio save',
+  PORTFOLIO_ROLLUP: 'Rollup',
+  PORTFOLIO_COMPARE: 'Comparison',
+  BURN_COST: 'Burn',
+  SHAPE_TIV: 'Shape TIV',
+  DAG_EVAL: 'Structure evaluation',
+  EXPOSURE_LINEAGE: 'Exposure lineage',
+  EDM_GEO_ROLLUP: 'Exposure rollup',
+};
+
+function eventLabel(type: string): string {
+  return EVENT_LABELS[type] ?? type.replaceAll('_', ' ').toLowerCase().replace(/^\w/, (ch) => ch.toUpperCase());
+}
 
 function formatWhen(iso: string): string {
   const parsed = new Date(iso);
@@ -50,15 +57,6 @@ function formatWhen(iso: string): string {
   return `${clock} Bermuda`;
 }
 
-function changeText(value: unknown): string {
-  if (value == null) return '—';
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
-
 export function AuditTrail({
   programmeId,
   heading = 'Audit trail',
@@ -69,6 +67,8 @@ export function AuditTrail({
   const [group, setGroup] = useState<'business' | 'routine'>('business');
   const [eventType, setEventType] = useState('');
   const [name, setName] = useState('');
+  const [deal, setDeal] = useState('');
+  const [appliedDeal, setAppliedDeal] = useState('');
   const [layerId, setLayerId] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -78,11 +78,12 @@ export function AuditTrail({
   const [openId, setOpenId] = useState<string | null>(null);
 
   const query = useQuery({
-    queryKey: ['audit', group, programmeId ?? '', eventType, appliedName, layerId, dateFrom, dateTo, sort.column, sort.dir, offset],
+    queryKey: ['audit', group, programmeId ?? '', eventType, appliedName, appliedDeal, layerId, dateFrom, dateTo, sort.column, sort.dir, offset],
     queryFn: () =>
       api.searchAudit({
         group,
         programmeId: programmeId || undefined,
+        deal: appliedDeal || undefined,
         eventType: eventType || undefined,
         name: appliedName || undefined,
         layerId: layerId || undefined,
@@ -111,7 +112,7 @@ export function AuditTrail({
       <div className="card-title">
         <span>{heading}</span>
         <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
-          {programmeId ? programmeId : 'All deals'}
+          {programmeId ? 'This deal' : 'All deals'}
         </span>
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
@@ -142,13 +143,28 @@ export function AuditTrail({
             style={{ display: 'block', marginTop: 4 }}
           >
             <option value="">Any</option>
-            {EVENT_TYPES.map((type) => (
+            {Object.entries(EVENT_LABELS).map(([type, label]) => (
               <option key={type} value={type}>
-                {type}
+                {label}
               </option>
             ))}
           </select>
         </label>
+        {!programmeId && (
+          <label style={{ fontSize: 12 }}>
+            Deal
+            <input
+              aria-label="Deal"
+              value={deal}
+              onChange={(event) => setDeal(event.target.value)}
+              onBlur={() => resetAnd(() => setAppliedDeal(deal.trim()))}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') resetAnd(() => setAppliedDeal(deal.trim()));
+              }}
+              style={{ display: 'block', marginTop: 4 }}
+            />
+          </label>
+        )}
         <label style={{ fontSize: 12 }}>
           Name
           <input
@@ -198,7 +214,7 @@ export function AuditTrail({
         </p>
       )}
       <div className="table-wrap">
-        <table data-testid="audit-table">
+        <table data-testid="audit-table" style={{ minWidth: 880 }}>
           <thead>
             <tr>
               <SortableTh column="createdAt" sort={sort} onSort={(column) => resetAnd(() => setSort((current) => toggleSort(current, column)))}>
@@ -250,37 +266,60 @@ export function AuditTrail({
   );
 }
 
+function dealHref(programmeId: string): string {
+  return buildAppPath({ tab: 'cms', programmeId, subView: 'history' });
+}
+
+function layerHref(programmeId: string): string {
+  return buildAppPath({ tab: 'cms', programmeId, subView: 'layers' });
+}
+
 function AuditRow({ event, open, onToggle }: { event: AuditEvent; open: boolean; onToggle: () => void }) {
+  const dealName = event.programmeName || event.programmeId || '';
+  const layerName = event.layerLabel || event.layerId || '';
+  const changes = event.changes ?? [];
   return (
     <>
       <tr>
-        <td>{formatWhen(event.createdAt)}</td>
-        <td className="mono">{event.eventType}</td>
-        <td className="mono">{event.programmeId || '—'}</td>
-        <td className="mono">{event.layerId || '—'}</td>
+        <td style={{ whiteSpace: 'nowrap' }}>{formatWhen(event.createdAt)}</td>
+        <td>{eventLabel(event.eventType)}</td>
+        <td style={{ whiteSpace: 'normal' }}>
+          {event.programmeId && dealName ? (
+            <a href={dealHref(event.programmeId)}>{dealName}</a>
+          ) : (
+            '—'
+          )}
+        </td>
+        <td style={{ whiteSpace: 'normal' }}>
+          {event.programmeId && layerName ? (
+            <a href={layerHref(event.programmeId)}>{layerName}</a>
+          ) : (
+            '—'
+          )}
+        </td>
         <td>
           <div>{event.actorLabel}</div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{event.nameNote}</div>
         </td>
-        <td>
-          <button type="button" className="btn btn-ghost" onClick={onToggle} aria-expanded={open}>
-            {event.summary}
-          </button>
+        <td style={{ whiteSpace: 'normal', minWidth: 220 }}>
+          <div>{event.summary}</div>
+          {changes.length > 0 && (
+            <button type="button" className="btn btn-ghost" onClick={onToggle} aria-expanded={open} style={{ marginTop: 4 }}>
+              {open ? 'Hide changes' : 'Show changes'}
+            </button>
+          )}
         </td>
       </tr>
-      {open && (
+      {open && changes.length > 0 && (
         <tr>
           <td colSpan={6}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-              <div>
-                <div style={{ fontSize: 11, fontWeight: 600 }}>Before</div>
-                <pre className="mono" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{changeText(event.before)}</pre>
-              </div>
-              <div>
-                <div style={{ fontSize: 11, fontWeight: 600 }}>After</div>
-                <pre className="mono" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{changeText(event.after)}</pre>
-              </div>
-            </div>
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {changes.map((change) => (
+                <li key={`${change.label}-${change.before}-${change.after}`}>
+                  <strong>{change.label}:</strong> {change.before} → {change.after}
+                </li>
+              ))}
+            </ul>
           </td>
         </tr>
       )}
