@@ -2346,4 +2346,126 @@ describe('BurnAndClaims per-deal behaviour', () => {
       expect((screen.getByLabelText('End Year') as HTMLInputElement).value).toBe('2019');
     });
   });
+
+  it('shows an unknown recommended technical rate when there is no loss, not zero', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-empty',
+              programmeName: 'Empty',
+              currency: 'USD',
+              startYear: 2026,
+              endYear: 2026,
+              numYears: 1,
+              averageAnnualBurnM: 0,
+              exLargestBurnM: 0,
+              burningCostRatePct: 0,
+              modelledElM: null,
+              noLossData: true,
+              credibilityBlendedElM: null,
+              recommendedTechnicalRolPct: null,
+              yearlyRows: [],
+              eventRows: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-empty',
+            cedentName: 'Cedent',
+            programmeName: 'Empty',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    const rol = await screen.findByTestId('rec-technical-rol');
+    expect(rol.textContent).toBe('unknown');
+    expect(rol.textContent).not.toContain('0.00');
+    expect(screen.getByText('No loss file. This rate is unknown, not zero.')).toBeTruthy();
+    expect(screen.queryByTestId('technical-price-note')).toBeNull();
+  });
+
+  it('shows the technical build-up and incomplete note, and does not paint an unset rate green', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/burn-cost/evaluate')) {
+          return new Response(
+            JSON.stringify({
+              programmeId: 'prog-priced',
+              programmeName: 'Priced',
+              currency: 'USD',
+              startYear: 2026,
+              endYear: 2026,
+              numYears: 1,
+              averageAnnualBurnM: 0,
+              exLargestBurnM: 0,
+              burningCostRatePct: 0,
+              modelledElM: 10,
+              noLossData: false,
+              credibilityBlendedElM: 7,
+              recommendedTechnicalRolPct: 11.111,
+              recommendedTechnicalPremiumM: 11.1111,
+              recommendedTechnicalAssumptionsUnset: true,
+              recommendedTechnicalNote:
+                'Target return, fronting and tax, operating expense, and margin are not set. This is not a full technical price.',
+              recommendedTechnicalAssumptions: {
+                targetReturnOnCapital: 0,
+                brokeragePct: 0.1,
+                frontingAndTaxPct: 0,
+                operatingExpensePct: 0,
+                marginPct: 0,
+                brokerageSource: 'deal',
+                saved: false,
+              },
+              recommendedTechnicalComponents: {
+                expectedLoss: 7,
+                capitalCharge: 0,
+                lessExpectedRip: 0,
+                expensesAndMargin: 1.1111,
+              },
+              yearlyRows: [],
+              eventRows: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <BurnAndClaims
+          programme={{
+            programmeId: 'prog-priced',
+            cedentName: 'Cedent',
+            programmeName: 'Priced',
+            regionPerils: ['US-FL-WS'],
+            currency: 'USD',
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    const rol = await screen.findByTestId('rec-technical-rol');
+    expect(rol.textContent).toContain('11.11');
+    expect(rol.style.color).toBe('var(--text-muted)');
+    expect(screen.getByTestId('technical-price-note').textContent).toContain('not a full technical price');
+    expect(screen.getByTestId('technical-price-note').textContent).toContain('from this deal');
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
+  });
 });

@@ -29,6 +29,7 @@ from app.engine.burn_cost import (
     BurnCostResponse,
     evaluate_burning_cost,
     resolve_as_if_events,
+    technical_basis_from_layers,
 )
 from app.engine.experience_blend import peril_el_from_events
 from app.engine.pareto_burn import (
@@ -822,6 +823,9 @@ def create_extended_router(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         prior = load_as_if_burn_events(c.prior_contract_id) if c.prior_contract_id else []
+        from app.models.enums import is_outwards_hedge
+
+        technical_layers = technical_basis_from_layers(active_layers, hedge=is_outwards_hedge(c))
         try:
             result = evaluate_burning_cost(
                 req,
@@ -830,17 +834,27 @@ def create_extended_router(
                 modelled_el_override=mod_el,
                 resolved_events=resolved,
                 prior_events=prior,
+                technical_layers=technical_layers,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if resolved is not None:
             save_as_if_burn_events(req.programme_id, resolved)
         if missing_loss or any(layer.no_loss_data for layer in active_layers):
+            cleared = {
+                "recommended_technical_rol_pct": None,
+                "recommended_technical_premium_m": None,
+                "recommended_technical_components": None,
+                "recommended_technical_assumptions": None,
+                "recommended_technical_assumptions_unset": False,
+                "recommended_technical_note": None,
+            }
             result = result.model_copy(
                 update={
                     "no_loss_data": True,
                     "modelled_el_m": None if missing_loss else result.modelled_el_m,
                     "credibility_blended_el_m": None if missing_loss else result.credibility_blended_el_m,
+                    **(cleared if missing_loss else {}),
                 }
             )
         return result

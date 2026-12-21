@@ -115,6 +115,7 @@ def compute_technical_pricing(req: TechnicalPricingRequest) -> TechnicalPricingR
         rate_adequacy_pct=round(adequacy, 2) if adequacy is not None else None,
         components_m={
             "expectedLoss": round(req.expected_loss_m, 4),
+            "allocatedCapital": round(req.allocated_capital_m, 4),
             "capitalCharge": round(cap_charge, 4),
             "lessExpectedRip": round(-rip_credit, 4),
             "expensesAndMargin": round(tech_prem * expense_ratio, 4),

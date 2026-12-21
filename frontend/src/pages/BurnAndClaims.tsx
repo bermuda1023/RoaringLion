@@ -4,6 +4,7 @@ import { fetchJson, postJson, putJson } from '../api/client';
 import { EditableCell } from '../components/EditableCell';
 import { ParetoBlendPanel } from '../components/ParetoBlendPanel';
 import { SortableTh } from '../components/SortableTh';
+import { TechnicalPriceNotice } from '../components/TechnicalPriceNotice';
 import {
   intakeApi,
   type DocumentClaimExtractStatus,
@@ -3522,11 +3523,35 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               </div>
               <div className="kpi">
                 <div className="kpi-label">Rec Technical ROL</div>
-                <div className="kpi-val" style={{ color: 'var(--positive)' }}>
-                  {fmtPct(bc.recommendedTechnicalRolPct ?? 0, 2)}
+                <div
+                  className="kpi-val"
+                  data-testid="rec-technical-rol"
+                  style={{
+                    color:
+                      bc.recommendedTechnicalRolPct == null || bc.recommendedTechnicalAssumptionsUnset
+                        ? 'var(--text-muted)'
+                        : 'var(--text)',
+                  }}
+                >
+                  {bc.recommendedTechnicalRolPct == null ? 'unknown' : fmtPct(bc.recommendedTechnicalRolPct, 2)}
                 </div>
+                {bc.recommendedTechnicalRolPct == null && bc.noLossData ? (
+                  <div className="kpi-sub">No loss file. This rate is unknown, not zero.</div>
+                ) : null}
               </div>
             </div>
+            {bc.recommendedTechnicalRolPct != null &&
+            (bc.recommendedTechnicalAssumptions ||
+              bc.recommendedTechnicalComponents ||
+              bc.recommendedTechnicalAssumptionsUnset) ? (
+              <TechnicalPriceNotice
+                unset={Boolean(bc.recommendedTechnicalAssumptionsUnset)}
+                note={bc.recommendedTechnicalNote}
+                assumptions={bc.recommendedTechnicalAssumptions}
+                components={bc.recommendedTechnicalComponents}
+                money={(value) => fmtMoneyM(value, 2)}
+              />
+            ) : null}
             {Array.isArray(bc.yearlyRows) && bc.yearlyRows.some((yr: { eventsCount?: number }) => Number(yr.eventsCount) > 0) && (
               <div className="table-wrap table-scroll">
                 <table className="compact-table">

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Literal, Sequence
 
@@ -416,6 +417,11 @@ class BurnCostResponse(CamelModel):
     no_loss_data: bool = False
     credibility_blended_el_m: float | None = None
     recommended_technical_rol_pct: float | None = None
+    recommended_technical_premium_m: float | None = None
+    recommended_technical_components: dict[str, float] | None = None
+    recommended_technical_assumptions: dict[str, Any] | None = None
+    recommended_technical_assumptions_unset: bool = False
+    recommended_technical_note: str | None = None
     yearly_rows: list[YearlyBurnRow]
     event_rows: list[BurnEventRow] = Field(default_factory=list)
     has_prior_year_burn: bool = False
@@ -512,6 +518,149 @@ def _priced_statements(programme: ProgrammeDeal, statements: list[Any]) -> list[
     return [stmt for stmt in statements if stmt.layer_id in wired]
 
 
+@dataclass(frozen=True)
+class TechnicalLayerBasis:
+    """One layer's technical-price basis. The blended expected loss replaces its modelled loss."""
+
+    limit_m: float
+    brokerage_pct: float | None
+    allocated_capital_m: float = 0.0
+    expected_rip_m: float = 0.0
+    expected_rip_ratio: float | None = None
+    modelled_el_m: float = 0.0
+
+
+@dataclass(frozen=True)
+class RecommendedTechnicalPrice:
+    rol_pct: float
+    premium_m: float
+    components: dict[str, float]
+    assumptions: dict[str, Any] | None
+    unset: bool
+    note: str | None
+
+
+def technical_basis_from_layers(layers: Sequence[Any], *, hedge: bool) -> list[TechnicalLayerBasis]:
+    """Share, limit, and brokerage already used by each layer's technical price.
+
+    A hedge pays no brokerage, matching the technical price. A priced layer uses the
+    brokerage that price recorded. Capital and the reinstatement ratio come from that
+    same price, so swapping in the blended expected loss is the only change.
+    """
+    basis: list[TechnicalLayerBasis] = []
+    for layer in layers:
+        our_limit = getattr(layer, "our_limit", None)
+        if our_limit is None or float(our_limit) <= 0:
+            continue
+        comps = getattr(layer, "technical_components", None)
+        comps = comps if isinstance(comps, dict) else {}
+        assumptions = getattr(layer, "technical_assumptions", None)
+        assumptions = assumptions if isinstance(assumptions, dict) else {}
+        if hedge:
+            brokerage: float | None = 0.0
+        elif assumptions.get("brokeragePct") is not None:
+            brokerage = float(assumptions["brokeragePct"])
+        else:
+            stored = getattr(layer, "brokerage_pct", None)
+            brokerage = None if stored is None else float(stored)
+        premium = getattr(layer, "technical_price", None)
+        less = comps.get("lessExpectedRip")
+        if premium is not None and float(premium) > 1e-9 and less is not None:
+            ratio: float | None = max(0.0, -float(less) / float(premium))
+        else:
+            quoted = float(getattr(layer, "our_premium", 0.0) or 0.0)
+            rip = float(getattr(layer, "expected_rip", 0.0) or 0.0)
+            ratio = (rip / quoted) if quoted > 1e-9 else 0.0
+        expected = getattr(layer, "expected_loss", None)
+        capital = comps.get("allocatedCapital")
+        basis.append(
+            TechnicalLayerBasis(
+                limit_m=float(our_limit),
+                brokerage_pct=brokerage,
+                allocated_capital_m=max(0.0, float(capital or 0.0)),
+                expected_rip_m=max(0.0, float(getattr(layer, "expected_rip", 0.0) or 0.0)),
+                expected_rip_ratio=ratio,
+                modelled_el_m=0.0 if expected is None else max(0.0, float(expected)),
+            )
+        )
+    return basis
+
+
+def recommended_technical_from_blended(
+    blended_el_m: float,
+    layers: Sequence[TechnicalLayerBasis],
+) -> RecommendedTechnicalPrice | None:
+    """Price the blended expected loss with the technical-price function.
+
+    Each layer keeps its limit, capital, reinstatement ratio, and brokerage. The blended
+    loss is split in proportion to modelled expected loss, or by limit when that total
+    is zero. No usable limit leaves the rate unknown rather than zero.
+    """
+    usable = [layer for layer in layers if layer.limit_m > 1e-12]
+    if not usable or blended_el_m != blended_el_m:
+        return None
+    from app.services.fund_assumptions import price_for_deal
+
+    modelled = sum(max(0.0, layer.modelled_el_m) for layer in usable)
+    total_limit = sum(layer.limit_m for layer in usable)
+    priced = []
+    for layer in usable:
+        if modelled > 1e-12:
+            share = max(0.0, layer.modelled_el_m) / modelled
+        else:
+            share = layer.limit_m / total_limit
+        priced.append(
+            price_for_deal(
+                expected_loss_m=max(0.0, blended_el_m) * share,
+                allocated_capital_m=max(0.0, layer.allocated_capital_m),
+                limit_m=layer.limit_m,
+                expected_rip_m=max(0.0, layer.expected_rip_m),
+                expected_rip_ratio=layer.expected_rip_ratio,
+                quoted_rol_pct=None,
+                deal_brokerage=layer.brokerage_pct,
+            )
+        )
+    total_prem = sum(item.technical_premium_m for item in priced)
+    keys = ("expectedLoss", "allocatedCapital", "capitalCharge", "lessExpectedRip", "expensesAndMargin")
+    components = {
+        key: round(sum(float(item.components_m.get(key, 0.0)) for item in priced), 4) for key in keys
+    }
+    assumptions = None
+    first = priced[0].technical_assumptions
+    if first is not None:
+        assumptions = first.model_dump(by_alias=True)
+        brokerages = {
+            round(float(item.technical_assumptions.brokerage_pct), 8)
+            for item in priced
+            if item.technical_assumptions is not None
+        }
+        if len(brokerages) > 1:
+            if total_prem > 1e-12:
+                weighted = sum(
+                    float(item.technical_assumptions.brokerage_pct) * item.technical_premium_m
+                    for item in priced
+                    if item.technical_assumptions is not None
+                ) / total_prem
+            else:
+                weighted = sum(
+                    float(item.technical_assumptions.brokerage_pct) * layer.limit_m
+                    for item, layer in zip(priced, usable, strict=True)
+                    if item.technical_assumptions is not None
+                ) / total_limit
+            assumptions["brokeragePct"] = round(weighted, 6)
+            assumptions["brokerageSource"] = "deal"
+    unset = any(bool(item.assumptions_unset) for item in priced)
+    note = next((item.note for item in priced if item.note), None) if unset else None
+    return RecommendedTechnicalPrice(
+        rol_pct=(total_prem / total_limit) * 100.0 if total_limit > 0 else 0.0,
+        premium_m=total_prem,
+        components=components,
+        assumptions=assumptions,
+        unset=unset,
+        note=note,
+    )
+
+
 def evaluate_burning_cost(
     req: BurnCostRequest,
     programme: ProgrammeDeal,
@@ -520,6 +669,7 @@ def evaluate_burning_cost(
     *,
     resolved_events: list[StoredAsIfEvent] | None = None,
     prior_events: list[StoredAsIfEvent] | None = None,
+    technical_layers: Sequence[TechnicalLayerBasis] | None = None,
 ) -> BurnCostResponse:
     """Run this programme's own events year-by-year through current terms with trend/on-level/LDF.
 
@@ -701,18 +851,25 @@ def evaluate_burning_cost(
 
     mod_el = req.modelled_el if req.modelled_el is not None else modelled_el_override
     blended = None
-    rec_rol = None
+    recommended = None
     if mod_el is not None:
         w = max(0.0, min(1.0, req.credibility_weight_burn))
         blended = w * avg_burn + (1.0 - w) * mod_el
-        # Indicative technical ROL = blended EL * 1.45 risk/expense load / signed limit
-        rec_rol = ((blended * 1.45) / eff_limit_all) * 100.0 if eff_limit_all > 0 else None
+        # Same function as the technical price. The blended expected loss is the only substituted input.
+        if technical_layers:
+            recommended = recommended_technical_from_blended(blended, technical_layers)
 
+    output_payload: dict[str, Any] = {
+        "average_annual_burn_m": round(avg_burn, 4),
+        "burning_cost_rate_pct": round(bc_rate_avg, 3),
+    }
+    if recommended is not None and recommended.assumptions is not None:
+        output_payload["recommendedTechnicalAssumptions"] = recommended.assumptions
     manifest = lineage.record_manifest(
         run_type="BURN_COST",
         input_hashes={"graph": programme.graph.content_hash, "params": canonical_hash(req.model_dump())},
         parameters=req.model_dump(),
-        output_payload={"average_annual_burn_m": round(avg_burn, 4), "burning_cost_rate_pct": round(bc_rate_avg, 3)},
+        output_payload=output_payload,
         breadcrumb=[
             BreadcrumbStep(entity_type="PROGRAMME", entity_id=programme.programme_id, label=f"{programme.cedent_name} — {programme.programme_name}"),
             BreadcrumbStep(entity_type="DAG_GRAPH", entity_id=programme.graph.graph_id, label=programme.graph.name, version=f"v{programme.graph.version}", content_hash=programme.graph.content_hash),
@@ -731,7 +888,12 @@ def evaluate_burning_cost(
         burning_cost_rate_pct=round(bc_rate_avg, 3),
         modelled_el_m=round(mod_el, 4) if mod_el is not None else None,
         credibility_blended_el_m=round(blended, 4) if blended is not None else None,
-        recommended_technical_rol_pct=round(rec_rol, 3) if rec_rol is not None else None,
+        recommended_technical_rol_pct=round(recommended.rol_pct, 3) if recommended is not None else None,
+        recommended_technical_premium_m=round(recommended.premium_m, 4) if recommended is not None else None,
+        recommended_technical_components=recommended.components if recommended is not None else None,
+        recommended_technical_assumptions=recommended.assumptions if recommended is not None else None,
+        recommended_technical_assumptions_unset=bool(recommended.unset) if recommended is not None else False,
+        recommended_technical_note=recommended.note if recommended is not None else None,
         yearly_rows=yearly_rows,
         event_rows=event_rows,
         has_prior_year_burn=has_prior,

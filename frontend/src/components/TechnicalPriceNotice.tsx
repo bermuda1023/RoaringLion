@@ -15,6 +15,7 @@ export interface TechnicalAssumptionUse {
 
 export interface TechnicalComponents {
   expectedLoss?: number;
+  allocatedCapital?: number;
   capitalCharge?: number;
   lessExpectedRip?: number;
   expensesAndMargin?: number;
