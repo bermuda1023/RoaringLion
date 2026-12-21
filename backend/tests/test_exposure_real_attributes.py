@@ -1,0 +1,260 @@
+"""Property attributes come from the upload. A file without them stays not provided."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from fastapi.testclient import TestClient
+
+from app.db.database import get_session
+from app.db.models import ContractRecord
+from app.exposure.edm_ingest import ingest_ert_fast_parquet
+from app.main import app
+
+
+def test_seed_demo_book_flag_defaults_on(monkeypatch):
+    from app.exposure.stored_exposure import seed_demo_book_enabled
+
+    monkeypatch.delenv("ROARING_LION_SEED_DEMO_BOOK", raising=False)
+    assert seed_demo_book_enabled() is True
+    monkeypatch.setenv("ROARING_LION_SEED_DEMO_BOOK", "off")
+    assert seed_demo_book_enabled() is False
+
+
+client = TestClient(app)
+_CREATED: list[str] = []
+
+MIAMI = (25.76, -80.19)
+HOUSTON = (29.76, -95.37)
+
+
+def teardown_function():
+    while _CREATED:
+        pid = _CREATED.pop()
+        client.delete(f"/api/contracts/{pid}")
+
+
+def _create(name: str) -> str:
+    created = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": name,
+            "programmeName": "Attribute snapshot XOL",
+            "status": "QUOTED",
+            "direction": "ASSUMED",
+            "structure": "OCC_XL",
+            "limit": 25.0,
+            "attachment": 50.0,
+            "depositPremium": 4.0,
+            "regionPerils": ["US-FL-WS"],
+            "perils": ["WS"],
+        },
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["programmeId"]
+    _CREATED.append(pid)
+    return pid
+
+
+def _write(path: Path, rows: list[dict]) -> Path:
+    cols: dict[str, list] = {}
+    keys = list(rows[0].keys())
+    for key in keys:
+        cols[key] = [row.get(key) for row in rows]
+    pq.write_table(pa.table(cols), path)
+    return path
+
+
+def _base_row(**overrides) -> dict:
+    row = {
+        "LOCID": "1",
+        "LATITUDE": MIAMI[0],
+        "LONGITUDE": MIAMI[1],
+        "STATE": "FL",
+        "STATECODE": "FL",
+        "COUNTY": "Miami-Dade",
+        "COUNTYCODE": "086",
+        "PORTID": "port",
+        "PORTNUM": "1",
+        "PORTNAME": "port",
+        "WS_EXPLIM_NET": 2_000_000.0,
+        "WS_TOTAL_TIV": 2_000_000.0,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_upload_with_rms_attributes_filters_real_slices_only(tmp_path: Path):
+    pid = _create("Attribute Cedent")
+    _write(
+        tmp_path / "with.parquet",
+        [
+            _base_row(
+                LOCID="1",
+                YEARBUILT=1965,
+                NUMSTORIES=2,
+                CONSTRSCHEME="RMS",
+                CONSTRCODE=1,
+                OCCSCHEME="RMS",
+                OCCTYPE=1,
+                DISTCOAST=0.2,
+                WS_EXPLIM_NET=2_000_000.0,
+                WS_TOTAL_TIV=2_000_000.0,
+            ),
+            _base_row(
+                LOCID="2",
+                LATITUDE=MIAMI[0] + 0.01,
+                LONGITUDE=MIAMI[1] + 0.01,
+                YEARBUILT=2012,
+                NUMSTORIES=12,
+                CONSTRSCHEME="RMS",
+                CONSTRCODE=4,
+                OCCSCHEME="RMS",
+                OCCTYPE=2,
+                DISTCOAST=12,
+                WS_EXPLIM_NET=3_000_000.0,
+                WS_TOTAL_TIV=3_000_000.0,
+            ),
+            _base_row(
+                LOCID="3",
+                LATITUDE=MIAMI[0] + 0.02,
+                LONGITUDE=MIAMI[1] + 0.02,
+                YEARBUILT=1980,
+                NUMSTORIES=1,
+                CONSTRSCHEME="RMS",
+                CONSTRCODE=99,
+                OCCSCHEME="RMS",
+                OCCTYPE=1,
+                DISTCOAST=0.0,
+                WS_EXPLIM_NET=1_000_000.0,
+                WS_TOTAL_TIV=1_000_000.0,
+            ),
+        ],
+    )
+    ingest_ert_fast_parquet(
+        tmp_path / "with.parquet",
+        edm_name=f"EDM_{pid}",
+        programme_id=pid,
+        cedent_name="Attribute Cedent",
+    )
+    body = client.get(f"/api/exposure/programmes/{pid}").json()
+    assert body["demoData"] is False
+    assert body["locationCount"] == 3
+    assert body["locationCountProvided"] is True
+    assert body["totalTivM"] == 6.0
+    assert body["constructionMix"]["Wood"] == 2.0
+    assert body["constructionMix"]["Steel"] == 3.0
+    assert body["constructionMix"]["Unknown (RMS 99)"] == 1.0
+    assert body["yearBuiltMix"]["Pre-1970"] == 2.0
+    assert body["yearBuiltMix"]["2010+"] == 3.0
+    assert body["segmentTivM"]["Residential"] == 3.0
+    assert body["segmentTivM"]["Commercial"] == 3.0
+
+    wood = client.get(
+        "/api/exposure/portfolio",
+        params={"statuses": "ALL", "search": pid, "constructions": "Wood"},
+    ).json()
+    assert wood["programmeCount"] == 1
+    assert wood["totalTivM"] == 2.0
+    assert wood["attributeExclusion"]["excludedProgrammeCount"] == 0
+
+
+def test_upload_without_attributes_is_not_provided_and_a_filter_excludes_it(tmp_path: Path):
+    pid = _create("Plain Cedent")
+    _write(
+        tmp_path / "plain.parquet",
+        [
+            _base_row(
+                LOCID="h1",
+                LATITUDE=HOUSTON[0],
+                LONGITUDE=HOUSTON[1],
+                STATE="TX",
+                STATECODE="TX",
+                COUNTY="Harris",
+                COUNTYCODE="201",
+                WS_EXPLIM_NET=4_000_000.0,
+                WS_TOTAL_TIV=4_000_000.0,
+            )
+        ],
+    )
+    ingest_ert_fast_parquet(
+        tmp_path / "plain.parquet",
+        edm_name=f"EDM_{pid}",
+        programme_id=pid,
+        cedent_name="Plain Cedent",
+    )
+    body = client.get(f"/api/exposure/programmes/{pid}").json()
+    assert body["demoData"] is False
+    assert body["totalTivM"] == 4.0
+    assert body["locationCount"] == 1
+    assert body["constructionMix"] == {}
+    assert body["yearBuiltMix"] == {}
+    assert body["segmentTivM"] == {}
+
+    filtered = client.get(
+        "/api/exposure/portfolio",
+        params={"statuses": "ALL", "search": pid, "constructions": "Wood"},
+    ).json()
+    assert filtered["totalTivM"] == 0
+    assert filtered["attributeExclusion"]["excludedProgrammeCount"] == 1
+    assert filtered["attributeExclusion"]["excludedTivM"] == 4.0
+
+
+def test_mixed_book_labels_demo_and_keeps_real_attributes(tmp_path: Path):
+    real_id = _create("Mixed Real Cedent")
+    _write(
+        tmp_path / "real.parquet",
+        [
+            _base_row(
+                CONSTRSCHEME="RMS",
+                CONSTRCODE=1,
+                OCCSCHEME="RMS",
+                OCCTYPE=1,
+                YEARBUILT=2001,
+                NUMSTORIES=3,
+                WS_EXPLIM_NET=8_000_000.0,
+                WS_TOTAL_TIV=8_000_000.0,
+            )
+        ],
+    )
+    ingest_ert_fast_parquet(
+        tmp_path / "real.parquet",
+        edm_name=f"EDM_{real_id}",
+        programme_id=real_id,
+        cedent_name="Mixed Real Cedent",
+    )
+    book = client.get("/api/exposure/portfolio", params={"statuses": "ALL"}).json()
+    by_id = {row["programmeId"]: row for row in book["clients"]}
+    assert by_id["prog-syn-001"]["demoData"] is True
+    assert by_id[real_id]["demoData"] is False
+    assert book["demoTivM"] > 0
+    assert book["realTivM"] >= 8.0
+    assert book["demoProgrammeCount"] >= 1
+    wood = book["availableByConstructionM"]
+    assert wood.get("Wood", 0) >= 8.0
+
+    cleared = _create("Was Demo Cedent")
+    with get_session() as db:
+        rec = db.get(ContractRecord, cleared)
+        assert rec is not None
+        rec.seeded_demo = True
+        db.commit()
+    before = client.get(f"/api/exposure/programmes/{cleared}").json()
+    assert before["demoData"] is True
+    assert before["constructionMix"] == {}
+    _write(
+        tmp_path / "cleared.parquet",
+        [_base_row(WS_EXPLIM_NET=1_500_000.0, WS_TOTAL_TIV=1_500_000.0)],
+    )
+    ingest_ert_fast_parquet(
+        tmp_path / "cleared.parquet",
+        edm_name=f"EDM_{cleared}",
+        programme_id=cleared,
+        cedent_name="Was Demo Cedent",
+    )
+    after = client.get(f"/api/exposure/programmes/{cleared}").json()
+    assert after["demoData"] is False
+    assert after["totalTivM"] == 1.5
+    assert after["edmDatabaseName"]

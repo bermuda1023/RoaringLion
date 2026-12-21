@@ -57,6 +57,17 @@ from app.models.domain import BreadcrumbStep
 from app.services.lineage import LineageRegistry, canonical_hash
 
 
+def _alias(names: list[str], aliases: tuple[str, ...]) -> str | None:
+    lower = {n.lower(): n for n in names}
+    for alias in aliases:
+        if alias in names:
+            return alias
+        hit = lower.get(alias.lower())
+        if hit:
+            return hit
+    return None
+
+
 STORED_LOCATION_COLUMNS = [
     "LOCID",
     "LATITUDE",
@@ -168,7 +179,33 @@ def ingest_ert_fast_parquet(
         raise IngestError("Location Parquet must include LATITUDE and LONGITUDE.")
     if not cols["locid"]:
         raise IngestError("Location Parquet must include LOCID.")
+    from app.exposure.rms_attributes import (
+        COAST_ALIASES,
+        CONSTR_CODE_ALIASES,
+        CONSTR_SCHEME_ALIASES,
+        CONSTR_TEXT_ALIASES,
+        OCC_CODE_ALIASES,
+        OCC_SCHEME_ALIASES,
+        OCC_TEXT_ALIASES,
+        STORIES_ALIASES,
+        YEAR_ALIASES,
+        classify_attribute_row,
+        slice_key,
+        slices_to_wire,
+    )
+
     peril_cols = _peril_source_columns(names)
+    attr_cols = {
+        "year": _alias(names, YEAR_ALIASES),
+        "stories": _alias(names, STORIES_ALIASES),
+        "constr_scheme": _alias(names, CONSTR_SCHEME_ALIASES),
+        "constr_code": _alias(names, CONSTR_CODE_ALIASES),
+        "constr_text": _alias(names, CONSTR_TEXT_ALIASES),
+        "occ_scheme": _alias(names, OCC_SCHEME_ALIASES),
+        "occ_code": _alias(names, OCC_CODE_ALIASES),
+        "occ_text": _alias(names, OCC_TEXT_ALIASES),
+        "dist_coast": _alias(names, COAST_ALIASES),
+    }
     if not any(net or gross for net, gross in peril_cols.values()):
         raise IngestError(
             "Location Parquet must include ert_fast peril TIV columns "
@@ -191,8 +228,13 @@ def ingest_ert_fast_parquet(
     port_nums: dict[str, int] = {}
     port_tiv_max: dict[str, float] = defaultdict(float)
     peril_port_tiv: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    # portfolio -> peril -> geoid -> slice key -> [tiv_m, location_count]
+    slice_acc: dict[str, dict[str, dict[str, dict[tuple, list[float]]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(dict))
+    )
 
     needed = [c for c in cols.values() if c]
+    needed.extend(c for c in attr_cols.values() if c)
     for net, gross in peril_cols.values():
         if net:
             needed.append(net)
@@ -225,6 +267,10 @@ def ingest_ert_fast_parquet(
         for prefix, (_net_col, gross_col) in peril_cols.items():
             raw = batch.column(gross_col).to_pylist() if gross_col else [0.0] * n
             gross_values[prefix] = [dollars_to_millions(v) for v in raw]
+        attr_values = {
+            key: (batch.column(col).to_pylist() if col else [None] * n)
+            for key, col in attr_cols.items()
+        }
 
         buckets: dict[str, dict[str, list[Any]]] = {}
         for i in range(n):
@@ -282,6 +328,30 @@ def ingest_ert_fast_parquet(
                         st = state_acc[pid][prefix][usps]
                         st[0] += net_m
                         st[1] += 1
+            labels = classify_attribute_row(
+                year=attr_values["year"][i],
+                stories=attr_values["stories"][i],
+                constr_scheme=attr_values["constr_scheme"][i],
+                constr_code=attr_values["constr_code"][i],
+                constr_text=attr_values["constr_text"][i],
+                occ_scheme=attr_values["occ_scheme"][i],
+                occ_code=attr_values["occ_code"][i],
+                occ_text=attr_values["occ_text"][i],
+                dist_coast=attr_values["dist_coast"][i],
+            )
+            key = slice_key(labels)
+            if geoid and any(labels.values()):
+                for prefix in ERT_PERILS:
+                    net_m = float(peril_values[prefix][i])
+                    if not net_m:
+                        continue
+                    bucket = slice_acc[pid][prefix][geoid]
+                    cell = bucket.get(key)
+                    if cell is None:
+                        bucket[key] = [net_m, 1.0]
+                    else:
+                        cell[0] += net_m
+                        cell[1] += 1.0
             port_counts[pid] += 1
             if loc_max > port_tiv_max[pid]:
                 # Track max-across-perils at location grain, then sum below.
@@ -392,6 +462,9 @@ def ingest_ert_fast_parquet(
                             lat=lat,
                             lon=lon,
                             currency=currency or "USD",
+                            attribute_slices_json=json.dumps(
+                                slices_to_wire(slice_acc[pid][prefix].get(geoid, {}))
+                            ),
                         )
                     )
                     prev = county_max.get(geoid)
@@ -484,6 +557,11 @@ def ingest_ert_fast_parquet(
         catalog.content_hash = canonical_hash({"edm": edm, "hash": source_hash, "ports": portfolios_wire})
         catalog.updated_at = ingested_at
         db.commit()
+
+    if programme_id:
+        from app.exposure.stored_exposure import clear_seeded_demo
+
+        clear_seeded_demo(programme_id)
 
     payload = {
         "edmName": edm,

@@ -128,6 +128,9 @@ def build_hurricane_impact(
     contributions: dict[str, list[tuple[ContractFull, Any, dict[str, float]]]] = {}
     scope_tiv_m = 0.0
     matched_programmes = 0
+    attribute_excluded_programmes = 0
+    attribute_excluded_tiv_m = 0.0
+    occupancy_provided = False
     currency_source = scoped
     if req.scope == "portfolio":
         currency_source = [c for c in scoped if not is_outwards_hedge(c)]
@@ -149,20 +152,50 @@ def build_hurricane_impact(
         detail = build_client_exposure_detail(c, prior_contract=prior, linked_edm_override=edm_ov, linked_job_id=job_id)
 
         if req.scope == "portfolio":
-            attr_scale = _attribute_scale_factor(
-                c, occupancies=occ_set, constructions=const_set, year_built=yb_set, stories=st_set
+            from app.exposure.attribute_filter import AttributeFilters, matched_tiv_m, programme_attribute_result
+
+            attr_filters = AttributeFilters(
+                occupancies=occ_set,
+                constructions=const_set,
+                year_built=yb_set,
+                stories=st_set,
+                coastal_bands=coast_set,
             )
-            if attr_scale <= 0.0:
-                continue
             filtered_geos = [
                 g
                 for g in detail.geographies
                 if (not peril_set or g.peril in peril_set)
                 and geo_matches_region_set(g, region_set)
-                and (not coast_set or g.coastal_band.lower() in coast_set)
             ]
             if not filtered_geos:
                 continue
+            if attr_filters.enabled:
+                max_rows: dict[str, Any] = {}
+                for g in filtered_geos:
+                    prev = max_rows.get(g.geography_id)
+                    if prev is None or g.tiv_m > prev.tiv_m:
+                        max_rows[g.geography_id] = g
+                facts = programme_attribute_result(
+                    list(max_rows.values()),
+                    attr_filters,
+                    full_tiv_m=sum(g.tiv_m for g in max_rows.values()),
+                )
+                if facts.excluded:
+                    attribute_excluded_programmes += 1
+                    attribute_excluded_tiv_m += facts.full_tiv_m
+                    continue
+                kept = []
+                for g in filtered_geos:
+                    matched = matched_tiv_m(g, attr_filters)
+                    if matched <= 0:
+                        continue
+                    kept.append(g.model_copy(update={"tiv_m": matched}))
+                filtered_geos = kept
+                if not filtered_geos:
+                    continue
+            attr_scale = 1.0
+            if detail.segment_tiv_m:
+                occupancy_provided = True
             max_by_gid: dict[str, float] = {}
             for g in filtered_geos:
                 if g.tiv_m > max_by_gid.get(g.geography_id, 0.0):
@@ -192,6 +225,8 @@ def build_hurricane_impact(
         else:
             scope_tiv_m += detail.total_tiv_m
             matched_programmes += 1
+            if detail.segment_tiv_m:
+                occupancy_provided = True
             seg_w = segment_weights(detail.segment_tiv_m)
             for gid, ct in client_county_tiv(detail.geographies, detail.segment_tiv_m).items():
                 contributions.setdefault(gid, []).append((c, ct, seg_w))
@@ -248,6 +283,8 @@ def build_hurricane_impact(
         st["lossMeanM"] += mean
         st["peakWindKt"] = max(st["peakWindKt"], ci.max_wind_kt)
 
+    if not occupancy_provided:
+        notes.append("Occupancy was not provided. The PCS figure is not an occupancy-adjusted loss.")
     peak_kt = max((c.max_wind_kt for c in impact.counties), default=0)
     panel_band = (curve.fit or {}).get("panelBand") or {}
     return {
@@ -283,6 +320,11 @@ def build_hurricane_impact(
             "lossHighM": round(tot["high"], 3),
             "pcsLossM": round(tot["pcs"], 3),
             "customLossM": round(tot["custom"], 3),
+            "occupancyProvided": occupancy_provided,
+            "attributeExclusion": {
+                "excludedProgrammeCount": attribute_excluded_programmes,
+                "excludedTivM": round(attribute_excluded_tiv_m, 2),
+            },
         },
         "counties": counties_out,
         "byState": sorted(

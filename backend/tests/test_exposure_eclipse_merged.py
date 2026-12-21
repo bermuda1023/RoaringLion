@@ -54,7 +54,9 @@ def test_all_48_seeded_programmes_have_exposures_and_dossier_link():
         assert rec["cedentName"] == c["cedentName"]
         if is_seeded_demo_programme(pid):
             assert rec["totalTivM"] > 0
-            assert rec["locationCount"] > 0
+            assert rec["locationCount"] == 0
+            assert rec["locationCountProvided"] is False
+            assert rec["demoData"] is True
             assert rec["exposureEclipseProgrammeId"]
 
     # The legacy bridge lists every contract. It does not apply the active-deal screen.
@@ -308,12 +310,13 @@ def test_regression_preset_explicit_45_percent_and_coast_mix_and_25_scenarios():
         parsed = datetime.fromisoformat(st["occurrenceDatetime"].replace("Z", "+00:00"))
         assert parsed.year == 2027
 
-    # Low #7: distanceToCoastMix must use max-across-perils grain and equal totalTivM on multi-peril overlap
+    # A demo programme keeps its county TIV and does not invent a coastal mix.
     r_multi = client.get("/api/exposure/programmes/prog-syn-015")
     assert r_multi.status_code == 200
     detail = r_multi.json()
-    coast_sum = sum(detail["distanceToCoastMix"].values())
-    assert abs(coast_sum - detail["totalTivM"]) < 0.05
+    assert detail["totalTivM"] > 0
+    assert detail["demoData"] is True
+    assert detail["distanceToCoastMix"] == {}
 
 
 def test_regression_ilw_attaches_on_industry_index_units():
@@ -331,11 +334,26 @@ def test_regression_ilw_attaches_on_industry_index_units():
     )
     assert r_ilw.status_code == 200
     body = r_ilw.json()
-    assert body["groundUpLossM"] >= 40_000.0  # >= $40B industry loss
+    # Occupancy is not invented, so the preset uses its damage ratio on the industry index.
+    # That ratio stays under the $40B trigger. A supplied loss above the trigger still attaches.
+    assert any("Occupancy was not provided" in n for n in body["notes"])
+    assert 1_000.0 < body["groundUpLossM"] < 40_000.0
     lyr = body["scenarios"][0]["layers"][0]
-    assert lyr["lossToLayerM"] == 25.0
-    assert lyr["cededLossM"] == 25.0
-    assert lyr["exhausted"] is True
+    assert lyr["cededLossM"] == 0.0
+    r_above = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-ilw-fl-wind-27",
+            "mode": "DIRECT_LOSS",
+            "grossLossM": 50_000.0,
+            "includeSweep": False,
+        },
+    )
+    assert r_above.status_code == 200
+    above = r_above.json()["scenarios"][0]["layers"][0]
+    assert above["lossToLayerM"] == 25.0
+    assert above["cededLossM"] == 25.0
+    assert above["exhausted"] is True
 
     # Below-trigger loss ($20B = 20,000M) does not attach
     r_below = client.post(
@@ -429,10 +447,10 @@ def test_regression_ilw_attaches_on_industry_index_units():
         ilw_draft,
         LINEAGE,
     )
-    assert draft_res.ground_up_loss_m >= 40_000.0
+    assert any("Occupancy was not provided" in n for n in draft_res.notes)
+    assert 1_000.0 < draft_res.ground_up_loss_m < 40_000.0
     assert draft_res.scenarios[0].layers[0].layer_type == "ILW_OPTION"
-    assert draft_res.scenarios[0].layers[0].ceded_loss_m == 25.0
-    assert draft_res.scenarios[0].layers[0].exhausted is True
+    assert draft_res.scenarios[0].layers[0].ceded_loss_m == 0.0
 
     draft_below = push_exposure_through_layers(
         PushExposureRequest(

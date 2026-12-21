@@ -1856,8 +1856,18 @@ class ContractStore:
         return db.get(ContractRecord, programme_id, with_for_update=True)
 
     def ensure_seeded(self, default_sim_set_id: str) -> None:
+        from app.exposure.stored_exposure import backfill_seeded_demo_flags, seed_demo_book_enabled
+
         with get_session() as db:
             existing_ids = {r[0] for r in db.query(ContractRecord.programme_id).all()}
+            if not seed_demo_book_enabled():
+                # A customer install can start empty. An existing book is left as it is.
+                if existing_ids:
+                    _sync_issued_registry(db)
+                    db.commit()
+                    self.migrate_layer_bind_status()
+                    backfill_seeded_demo_flags()
+                return
             if existing_ids:
                 # Top up legacy 6-contract dev databases once without overriding user-modified books.
                 if existing_ids.issubset(_LEGACY_CORE_SEED_IDS) and db.get(DeskPreferenceRecord, "synthetic_book_topup_v1") is None:
@@ -1911,6 +1921,7 @@ class ContractStore:
                     db.commit()
                 _sync_issued_registry(db)
                 self.migrate_layer_bind_status()
+                backfill_seeded_demo_flags()
                 return
             for idx, prog in enumerate((
                 _build_farmers_programme(default_sim_set_id),
@@ -2235,6 +2246,7 @@ class ContractStore:
         with get_session() as db:
             _sync_issued_registry(db)
         self.migrate_layer_bind_status()
+        backfill_seeded_demo_flags()
 
     def migrate_layer_bind_status(self) -> None:
         """Write layer status onto existing graphs. Safe to run on every startup."""
