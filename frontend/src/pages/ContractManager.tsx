@@ -18,12 +18,13 @@ import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { ourShareTitle, programmeOurAmount } from '../utils/ourShare';
 import {
-  contactsForPlacingBroker,
+  contactsForBroker,
   getDirectory,
   upsertBrokerCompany,
   upsertBrokerContact,
   withCurrentName,
 } from '../settings/directory';
+import { programmeBrokerName } from '../utils/programmeBroker';
 
 export type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 
@@ -384,7 +385,6 @@ export function ContractManager({
   const [draftRetroEligible, setDraftRetroEligible] = useState(true);
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');
   const [draftStatus, setDraftStatus] = useState<string>('QUOTED');
-  const [draftSimSetId, setDraftSimSetId] = useState<string>('');
   const [draftBroker, setDraftBroker] = useState<string>('');
   const [draftUnderwriter, setDraftUnderwriter] = useState<string>('');
   const [newContactEmail, setNewContactEmail] = useState('');
@@ -424,12 +424,6 @@ export function ContractManager({
     queryKey: ['contracts'],
     queryFn: () => api.listContracts(),
     refetchOnMount: 'always',
-  });
-
-  const simSetsQ = useQuery({
-    queryKey: ['simSets'],
-    queryFn: () => api.listSimSets(),
-    staleTime: 30_000,
   });
 
   const directoryQ = useQuery({
@@ -492,7 +486,7 @@ export function ContractManager({
     const q = search.trim().toLowerCase();
     const rows = (contractsQ.data ?? []).filter((c) => {
       if (q && !LEDGER_COLUMNS.some((col) => String(col.get(c) ?? '').toLowerCase().includes(q)) &&
-        !`${c.broker} ${c.profile?.closingBroker ?? ''}`.toLowerCase().includes(q)) {
+        !programmeBrokerName(c).toLowerCase().includes(q)) {
         return false;
       }
       return LEDGER_COLUMNS.every((col) => {
@@ -535,8 +529,7 @@ export function ContractManager({
       );
       setDraftStructure(structure);
       setDraftStatus(String(dossierQ.data.contract.status || 'QUOTED'));
-      setDraftSimSetId(String(dossierQ.data.contract.simSetId || ''));
-      setDraftBroker(String(dossierQ.data.contract.broker || ''));
+      setDraftBroker(programmeBrokerName(dossierQ.data.contract));
       setDraftUnderwriter(String(dossierQ.data.contract.underwriter || ''));
       setNewContactEmail('');
       setNewContactPhone('');
@@ -744,7 +737,6 @@ export function ContractManager({
         ...(isHedge ? {} : { retroEligible: draftRetroEligible }),
         structure: draftStructure,
         status: draftStatus,
-        simSetId: draftSimSetId || undefined,
         broker: draftBroker || undefined,
         underwriter: draftUnderwriter || undefined,
         instrument: isIlw ? 'INDUSTRY_INDEX' : 'UNL',
@@ -757,12 +749,14 @@ export function ContractManager({
               uniqueCode: dossierQ.data?.contract.profile?.uniqueCode ?? draftProfile.uniqueCode,
               programCode: dossierQ.data?.contract.profile?.programCode ?? draftProfile.programCode,
               brokerGroup: draftBroker.trim() ? draftBroker.trim() : draftProfile.brokerGroup,
+              placingBroker: draftBroker.trim() || draftProfile.placingBroker,
+              closingBroker: draftBroker.trim() || draftProfile.closingBroker,
             }
           : draftProfile,
       });
     },
     onSuccess: () => {
-      setSavedMsg('Programme profile, direction & DAG loss source saved.');
+      setSavedMsg('Programme profile and direction saved.');
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
@@ -2025,35 +2019,28 @@ export function ContractManager({
                         ))}
                       </select>
                     </label>
-                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Simulation Set (Deal YELT)
-                      <select
-                        aria-label="Deal Simulation Set"
-                        value={draftSimSetId}
-                        onChange={(e) => setDraftSimSetId(e.target.value)}
-                        style={{ width: '100%', marginTop: 3 }}
-                      >
-                        {(simSetsQ.data ?? []).map((s) => (
-                          <option key={s.simSetId} value={s.simSetId}>
-                            {s.name} ({s.simSetId})
-                          </option>
-                        ))}
-                        {draftSimSetId && !(simSetsQ.data ?? []).some((s) => s.simSetId === draftSimSetId) && (
-                          <option value={draftSimSetId}>{draftSimSetId}</option>
+                    <div className="field-grid-pair" data-testid="programme-team-pair">
+                      <StrictNameSelect
+                        label="Lead Underwriter"
+                        value={draftUnderwriter}
+                        names={withCurrentName(
+                          (directoryQ.data?.underwriters ?? []).map((row) => row.name),
+                          draftUnderwriter,
                         )}
-                      </select>
-                    </label>
-                    <StrictNameSelect
-                      label="Lead Underwriter"
-                      value={draftUnderwriter}
-                      names={withCurrentName(
-                        (directoryQ.data?.underwriters ?? []).map((row) => row.name),
-                        draftUnderwriter,
-                      )}
-                      onChange={setDraftUnderwriter}
-                    />
+                        onChange={setDraftUnderwriter}
+                      />
+                      <StrictNameSelect
+                        label="Pricing Analyst"
+                        value={draftProfile.pricingAnalyst ?? ''}
+                        names={withCurrentName(
+                          (directoryQ.data?.pricingAnalysts ?? []).map((row) => row.name),
+                          draftProfile.pricingAnalyst ?? '',
+                        )}
+                        onChange={(pricingAnalyst) => setDraftProfile({ ...draftProfile, pricingAnalyst })}
+                      />
+                    </div>
                     <CreatableCombobox
-                      label="Placing Broker"
+                      label="Broker"
                       value={draftBroker}
                       options={withCurrentName(
                         (directoryQ.data?.brokerCompanies ?? []).map((row) => row.name),
@@ -2061,21 +2048,13 @@ export function ContractManager({
                       )}
                       onChange={(name) => {
                         setDraftBroker(name);
-                        setDraftProfile({ ...draftProfile, brokerGroup: name || draftProfile.brokerGroup });
+                        setDraftProfile({
+                          ...draftProfile,
+                          brokerGroup: name || draftProfile.brokerGroup,
+                          placingBroker: name,
+                          closingBroker: name,
+                        });
                       }}
-                      onCreate={async (name) => {
-                        await upsertBrokerCompany(name);
-                        void qc.invalidateQueries({ queryKey: ['directory-settings'] });
-                      }}
-                    />
-                    <CreatableCombobox
-                      label="Closing Broker"
-                      value={draftProfile.closingBroker ?? ''}
-                      options={withCurrentName(
-                        (directoryQ.data?.brokerCompanies ?? []).map((row) => row.name),
-                        draftProfile.closingBroker ?? '',
-                      )}
-                      onChange={(name) => setDraftProfile({ ...draftProfile, closingBroker: name })}
                       onCreate={async (name) => {
                         await upsertBrokerCompany(name);
                         void qc.invalidateQueries({ queryKey: ['directory-settings'] });
@@ -2085,7 +2064,7 @@ export function ContractManager({
                       label="Broker Contact"
                       value={draftProfile.brokerContact ?? ''}
                       options={withCurrentName(
-                        contactsForPlacingBroker(
+                        contactsForBroker(
                           directoryQ.data?.brokerContacts ?? [],
                           directoryQ.data?.brokerCompanies ?? [],
                           draftBroker,
@@ -2125,15 +2104,6 @@ export function ContractManager({
                         style={{ width: '100%', marginTop: 3 }}
                       />
                     </label>
-                    <StrictNameSelect
-                      label="Pricing Analyst"
-                      value={draftProfile.pricingAnalyst ?? ''}
-                      names={withCurrentName(
-                        (directoryQ.data?.pricingAnalysts ?? []).map((row) => row.name),
-                        draftProfile.pricingAnalyst ?? '',
-                      )}
-                      onChange={(pricingAnalyst) => setDraftProfile({ ...draftProfile, pricingAnalyst })}
-                    />
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       Claim Trigger
                       <select

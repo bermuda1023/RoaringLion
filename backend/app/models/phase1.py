@@ -71,6 +71,7 @@ class ProgrammeProfile(CamelModel):
     cedent_country: str = "USA"
     cedent_credit_rating: str = "AM Best A-"
     broker_group: str = ""
+    placing_broker: str | None = None
     closing_broker: str | None = None
     broker_contact: str | None = None
     mga_code: str | None = None

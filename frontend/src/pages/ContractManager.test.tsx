@@ -765,6 +765,13 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(screen.getByRole('combobox', { name: 'Credit Rating' }).tagName).toBe('SELECT');
     expect(screen.getByRole('combobox', { name: 'Lead Underwriter' }).tagName).toBe('SELECT');
     expect(screen.getByRole('combobox', { name: 'Pricing Analyst' }).tagName).toBe('SELECT');
+    expect(screen.getByRole('combobox', { name: 'Broker' })).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: 'Placing Broker' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Closing Broker' })).toBeNull();
+    expect(screen.queryByLabelText('Deal Simulation Set')).toBeNull();
+    const teamPair = screen.getByTestId('programme-team-pair');
+    expect(within(teamPair).getByRole('combobox', { name: 'Lead Underwriter' })).toBeTruthy();
+    expect(within(teamPair).getByRole('combobox', { name: 'Pricing Analyst' })).toBeTruthy();
 
     // Attempting to fire change events cannot mutate either identifier
     fireEvent.change(progIdInput, { target: { value: 'prog-hacked' } });
@@ -780,6 +787,60 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(putPayloads[0].programmeId).toBeUndefined();
     expect(putPayloads[0].profile.uniqueCode).toBe('RL-2027-001');
     expect(putPayloads[0].profile.programCode).toBe('PGM-001');
+    expect(putPayloads[0].broker).toBe('Broker A');
+    expect(putPayloads[0].simSetId).toBeUndefined();
+  });
+
+  it('shows one Broker field and coalesces a saved closing broker when broker is blank', async () => {
+    const legacy = {
+      ...contractFixture,
+      programmeId: 'prog-legacy-broker',
+      broker: '',
+      profile: {
+        ...contractFixture.profile,
+        placingBroker: '',
+        closingBroker: 'Howden Tiger',
+      },
+    };
+    const putPayloads: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.endsWith('/api/contracts') && method === 'GET') {
+          return new Response(JSON.stringify([legacy]), { status: 200 });
+        }
+        if (url.includes('/dossier')) {
+          return new Response(JSON.stringify({ ...dossierFixture, contract: legacy }), { status: 200 });
+        }
+        if (url.includes('/api/contracts/prog-legacy-broker') && method === 'PUT') {
+          putPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+          return new Response(JSON.stringify(legacy), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ContractManager onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
+    const broker = (await screen.findByRole('combobox', { name: 'Broker' })) as HTMLInputElement;
+    expect(broker.value).toBe('Howden Tiger');
+    expect(screen.queryByRole('combobox', { name: 'Placing Broker' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Closing Broker' })).toBeNull();
+    expect(screen.queryByText('Simulation Set (Deal YELT)')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Programme Profile' }));
+    await waitFor(() => expect(putPayloads.length).toBe(1));
+    expect(putPayloads[0].broker).toBe('Howden Tiger');
+    expect(putPayloads[0].simSetId).toBeUndefined();
+    expect((putPayloads[0].profile as { closingBroker?: string }).closingBroker).toBe('Howden Tiger');
   });
 
   it('places Estimated signed between Written and Signed and saves that field only', async () => {

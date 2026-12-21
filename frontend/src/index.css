@@ -3361,6 +3361,12 @@ a.retro-buy:focus-visible {
   grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
   gap: 8px;
 }
+.field-grid-pair {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
 .layer-summary-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
@@ -3460,6 +3466,7 @@ a.retro-buy:focus-visible {
   .portfolio-policy-grid,
   .layer-detail-grid,
   .field-grid,
+  .field-grid-pair,
   .layer-summary-grid,
   .compare-controls,
   .compare-plan,

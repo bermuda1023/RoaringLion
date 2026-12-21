@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CreatableCombobox } from './CreatableCombobox';
 import { CreditRatingSelect, StrictNameSelect } from './StrictNameSelect';
-import { contactsForPlacingBroker } from '../settings/directory';
+import { contactsForBroker } from '../settings/directory';
 
 afterEach(cleanup);
 
@@ -18,7 +18,7 @@ function BrokerField({
   const [value, setValue] = useState('Aon Re');
   return (
     <CreatableCombobox
-      label="Placing Broker"
+      label="Broker"
       value={value}
       options={options}
       onChange={setValue}
@@ -49,7 +49,7 @@ describe('directory controls', () => {
   it('saves a new broker company from the combobox and does not save an unchanged value', async () => {
     const onCreate = vi.fn(async () => undefined);
     render(<BrokerField onCreate={onCreate} />);
-    const input = screen.getByRole('combobox', { name: 'Placing Broker' });
+    const input = screen.getByRole('combobox', { name: 'Broker' });
     fireEvent.focus(input);
     fireEvent.blur(input);
     expect(onCreate).not.toHaveBeenCalled();
@@ -59,7 +59,7 @@ describe('directory controls', () => {
     expect(onCreate).toHaveBeenCalledWith('Harbour Re');
   });
 
-  it('prioritizes broker contacts for the placing broker and shows all when none match', () => {
+  it('prioritizes broker contacts for the programme broker and shows all when none match', () => {
     const companies = [
       { id: 'br-aon', name: 'Aon Re' },
       { id: 'br-guy', name: 'Guy Carpenter' },
@@ -68,8 +68,8 @@ describe('directory controls', () => {
       { id: 'ct-1', name: 'Ada', companyId: 'br-aon', email: null, phone: null },
       { id: 'ct-2', name: 'Ben', companyId: null, email: null, phone: null },
     ];
-    expect(contactsForPlacingBroker(contacts, companies, 'Aon Re').map((row) => row.name)).toEqual(['Ada']);
-    expect(contactsForPlacingBroker(contacts, companies, 'Guy Carpenter').map((row) => row.name)).toEqual(['Ada', 'Ben']);
-    expect(contactsForPlacingBroker(contacts, companies, '').map((row) => row.name)).toEqual(['Ada', 'Ben']);
+    expect(contactsForBroker(contacts, companies, 'Aon Re').map((row) => row.name)).toEqual(['Ada']);
+    expect(contactsForBroker(contacts, companies, 'Guy Carpenter').map((row) => row.name)).toEqual(['Ada', 'Ben']);
+    expect(contactsForBroker(contacts, companies, '').map((row) => row.name)).toEqual(['Ada', 'Ben']);
   });
 });

@@ -32,6 +32,7 @@ export interface ProgrammeProfile {
   cedentCountry: string;
   cedentCreditRating: string;
   brokerGroup: string;
+  placingBroker?: string | null;
   closingBroker?: string | null;
   brokerContact?: string | null;
   mgaCode?: string | null;

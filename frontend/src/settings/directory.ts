@@ -108,13 +108,13 @@ export function withCurrentName(names: readonly string[], current: string): stri
   return [value, ...names];
 }
 
-/** Matching contacts for the placing broker. Every contact when that company has none. */
-export function contactsForPlacingBroker(
+/** Matching contacts for the programme broker. Every contact when that company has none. */
+export function contactsForBroker(
   contacts: readonly BrokerContact[],
   companies: readonly DirectoryEntry[],
-  placingBroker: string,
+  broker: string,
 ): BrokerContact[] {
-  const company = companies.find((row) => row.name.toLowerCase() === placingBroker.trim().toLowerCase());
+  const company = companies.find((row) => row.name.toLowerCase() === broker.trim().toLowerCase());
   if (!company) return [...contacts];
   const matched = contacts.filter((row) => row.companyId === company.id);
   return matched.length > 0 ? matched : [...contacts];

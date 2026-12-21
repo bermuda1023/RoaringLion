@@ -794,8 +794,52 @@ def _resolved_retro_eligible(deal: Any) -> bool:
     return resolved_retro_eligible(deal)
 
 
+def _profile_payload(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else {}
+
+
+def _profile_from_payload(data: dict[str, Any]) -> ProgrammeProfile:
+    if not data:
+        return ProgrammeProfile()
+    return ProgrammeProfile(**data)
+
+
+def _first_broker_text(*values: Any) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def coalesce_programme_broker(broker: str | None, profile: dict[str, Any] | ProgrammeProfile | None) -> str:
+    """Prefer the saved broker, then a legacy placing or closing broker name."""
+    placing = ""
+    closing = ""
+    if isinstance(profile, dict):
+        placing = _first_broker_text(profile.get("placing_broker"), profile.get("placingBroker"))
+        closing = _first_broker_text(profile.get("closing_broker"), profile.get("closingBroker"))
+    elif profile is not None:
+        placing = _first_broker_text(getattr(profile, "placing_broker", None))
+        closing = _first_broker_text(getattr(profile, "closing_broker", None))
+    return _first_broker_text(broker) or placing or closing
+
+
+def _sync_profile_broker_fields(profile: ProgrammeProfile, broker: str) -> ProgrammeProfile:
+    saved = (broker or "").strip()
+    profile.broker_group = saved
+    profile.placing_broker = saved or None
+    profile.closing_broker = saved or None
+    return profile
+
+
 def _record_to_full(r: ContractRecord) -> ContractFull:
     direction = ContractDirection(r.direction)
+    profile_data = _profile_payload(r.profile_json)
+    profile = _profile_from_payload(profile_data)
+    broker = coalesce_programme_broker(r.broker, profile_data) or (r.broker or "")
     return ContractFull(
         programme_id=r.programme_id,
         chain_id=r.chain_id,
@@ -807,7 +851,7 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         office=r.office,
         underwriter=r.underwriter,
         secondary_underwriter=r.secondary_underwriter,
-        broker=r.broker,
+        broker=broker,
         fronting_carrier=r.fronting_carrier,
         collateral_cell=r.collateral_cell,
         status=ProgrammeStatus(r.status),
@@ -842,7 +886,7 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         uplift_set=_uplift_from_stored_json(r.uplift_set_json, r.programme_id),
         graph=_graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name),
         ilw_spec=json.loads(r.ilw_spec_json) if r.ilw_spec_json else None,
-        profile=ProgrammeProfile(**json.loads(r.profile_json)) if r.profile_json else ProgrammeProfile(),
+        profile=profile,
         version=r.version,
         content_hash=r.content_hash,
         updated_at=r.updated_at,
@@ -2249,6 +2293,7 @@ class ContractStore:
                 if payload.profile is not None
                 else ProgrammeProfile(cedent_group=payload.cedent_name)
             )
+            resolved_broker = (payload.broker or "").strip() or coalesce_programme_broker("", profile)
             requested_code = (profile.unique_code or "").strip()
             if requested_code:
                 code_active, code_registry = _is_unique_code_taken(db, requested_code)
@@ -2271,6 +2316,7 @@ class ContractStore:
                     "sim_set_id": sim_set_id,
                     "portfolio_snapshot_date": snapshot_date,
                     "profile": profile,
+                    "broker": resolved_broker or payload.broker,
                 }
             )
 
@@ -2729,7 +2775,7 @@ class ContractStore:
                     broker_prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
                 except Exception:
                     broker_prof = ProgrammeProfile()
-                broker_prof.broker_group = (rec.broker or "").strip()
+                _sync_profile_broker_fields(broker_prof, rec.broker or "")
                 rec.profile_json = broker_prof.model_dump_json()
 
             rec.version += 1

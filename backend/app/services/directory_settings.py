@@ -221,13 +221,14 @@ def bootstrap_directory_from_contracts(db) -> DirectorySettings:
     underwriters: dict[str, str] = {}
     analysts: dict[str, str] = {}
     companies: dict[str, str] = {}
-    # contact casefold -> (display name, placing-broker names seen on the same contract)
+    # contact casefold -> (display name, broker names seen on the same contract)
     contacts: dict[str, tuple[str, set[str]]] = {}
     rows = db.query(ContractRecord).order_by(ContractRecord.programme_id).all()
     for rec in rows:
         _remember(underwriters, rec.underwriter or "")
         _remember(companies, rec.broker or "")
         _remember(analysts, _profile_text(rec.profile_json, "pricing_analyst", "pricingAnalyst"))
+        _remember(companies, _profile_text(rec.profile_json, "placing_broker", "placingBroker"))
         _remember(companies, _profile_text(rec.profile_json, "closing_broker", "closingBroker"))
         contact = _profile_text(rec.profile_json, "broker_contact", "brokerContact")
         if not contact:

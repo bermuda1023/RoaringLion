@@ -52,6 +52,9 @@ def _names_on_contracts() -> tuple[set[str], set[str], set[str], set[str]]:
             analysts_name = _profile_text(rec.profile_json, "pricing_analyst", "pricingAnalyst")
             if analysts_name:
                 analysts.add(analysts_name)
+            placing = _profile_text(rec.profile_json, "placing_broker", "placingBroker")
+            if placing:
+                companies.add(placing)
             closing = _profile_text(rec.profile_json, "closing_broker", "closingBroker")
             if closing:
                 companies.add(closing)
