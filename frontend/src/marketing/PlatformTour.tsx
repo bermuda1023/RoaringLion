@@ -168,7 +168,7 @@ function nodeChrome(nodeType: string, selected: boolean, quiet: boolean): React.
   return {
     borderRadius: 8,
     padding: '8px 12px',
-    fontSize: 13,
+    fontSize: 15,
     fontWeight: selected ? 600 : 500,
     fontFamily: '"IBM Plex Sans", system-ui, sans-serif',
     color: 'var(--text)',
@@ -180,7 +180,7 @@ function nodeChrome(nodeType: string, selected: boolean, quiet: boolean): React.
     boxShadow: selected ? '0 0 0 4px rgba(23, 55, 98, 0.28)' : '0 8px 18px rgba(12, 35, 64, 0.08)',
     opacity: quiet ? 0.4 : 1,
     transition: 'opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1)',
-    width: 208,
+    width: 220,
     textAlign: 'left',
   };
 }

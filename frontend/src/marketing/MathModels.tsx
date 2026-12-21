@@ -9,9 +9,9 @@ const MODELS = [
     title: 'Choose the line on the efficient frontier',
     copy: 'The optimizer searches line size for profit, tail return, collateral return, or volatility. Tail caps are a Rockafellar-Uryasev linear programme. Return on TVaR is a fractional programme, solved by Dinkelbach. Sharpe is a Markowitz quadratic programme on the exact trial covariance, including stochastic reinstatement premium. Heavy years are pooled into an active set so the solve can run across 100,000 trials and more. When retro is bought, a mixed-integer programme keeps the tower contiguous.',
     formulas: [
-      'Rockafellar-Uryasev: α + (1/k) Σ zₛ ≤ budget, and zₛ ≥ max(Lₛ(w) − α, 0).',
-      'Dinkelbach: maximize profit(w) − λ · TVaR(w), then replace λ with that ratio.',
-      'Charnes-Cooper Sharpe: minimize wᵀΣw subject to expected profit at least μ.',
+      { name: 'Rockafellar-Uryasev', math: <>α + (1/k) Σ z<sub>s</sub> ≤ budget, and z<sub>s</sub> ≥ max(L<sub>s</sub>(w) − α, 0).</> },
+      { name: 'Dinkelbach', math: <>maximize profit(w) − λ · TVaR(w), then replace λ with that ratio.</> },
+      { name: 'Charnes-Cooper Sharpe', math: <>minimize wᵀΣw subject to expected profit at least μ.</> },
     ],
     notes: [
       'Kelley cuts restore a positive-semidefinite covariance. Σ includes stochastic reinstatement premium.',
@@ -26,9 +26,9 @@ const MODELS = [
     title: 'Split portfolio capital so the parts add up',
     copy: 'Portfolio TVaR is the mean of the heaviest years. Acerbi and Tasche split that mean across assumed programmes and outwards hedges. Trials strictly above the tied quantile count in full. Trials tied at the quantile share the remaining tail weight, so the split does not depend on sort order. The layer figures add exactly to portfolio TVaR. Identical layers receive the same capital. A hedge that pays in the tail takes a signed credit.',
     formulas: [
-      'CoTVaRᵢ = (1/k) [ Σ_{Lₜ > q} ℓᵢ,ₜ + f Σ_{Lₜ = q} ℓᵢ,ₜ ]',
-      'f = (k − count above q) / count tied at q.',
-      'Σᵢ CoTVaRᵢ = portfolio TVaR, including when the quantile is tied.',
+      { name: 'CoTVaR', math: <>CoTVaR<sub>i</sub> = (1/k) [ Σ<sub>L<sub>t</sub> &gt; q</sub> ℓ<sub>i,t</sub> + f Σ<sub>L<sub>t</sub> = q</sub> ℓ<sub>i,t</sub> ]</> },
+      { name: 'Tied weight', math: <>f = (k − count above q) / count tied at q.</> },
+      { name: 'Adding up', math: <>Σ<sub>i</sub> CoTVaR<sub>i</sub> = portfolio TVaR, including when the quantile is tied.</> },
     ],
     notes: [
       'A negative CoTVaR is capital relief from an outwards hedge, not a missing allocation.',
@@ -43,9 +43,9 @@ const MODELS = [
     title: 'Price every event through the treaty graph',
     copy: 'The Rust kernel prices each trial event by event, from 100,000 to 1,000,000 year-event loss tables. Occurrence and aggregate excess of loss apply paid reinstatements and stochastic reinstatement premium. An event below the franchise pays nothing. Surplus share cedes a proportional slice above retention. A drop-down tower keeps the retained corridor until the underlying limit is actually used. An industry-loss warranty erodes its limit in chronological order.',
     formulas: [
-      'Occurrence: min(max(X − A, 0), L), and zero when X is below the franchise. The year stops at (1 + n) L.',
-      'Surplus: θ = min(lines / (lines + 1), max(0, (V − R) / V)), then min(lines × R, θ × X) × placed share.',
-      'Reinstatement premium: (newly reinstated / L) × RIP rate × deposit × placed share.',
+      { name: 'Occurrence', math: <>min(max(X − A, 0), L), and zero when X is below the franchise. The year stops at (1 + n) L.</> },
+      { name: 'Surplus', math: <>θ = min(lines / (lines + 1), max(0, (V − R) / V)), then min(lines × R, θ × X) × placed share.</> },
+      { name: 'Reinstatement premium', math: <>(newly reinstated / L) × RIP rate × deposit × placed share.</> },
     ],
     notes: [
       'Drop-down attachment moves only by limit already eroded on earlier events in the same trial.',
@@ -60,10 +60,10 @@ const MODELS = [
     title: 'Fit the severity tail and solve the premium',
     copy: 'Burn and Claims fits left-truncated lognormal and Pareto peaks over a threshold on historical losses. Annual expected loss is a Poisson count capped by reinstatements. Credibility blends that experience with the modelled loss. Technical premium is solved in closed form so reinstatement premium stays proportional to the premium being priced, rather than subtracted as a fixed dollar.',
     formulas: [
-      'Pareto survival above the threshold: S(x) = (u / x)^α for x > u.',
-      'Left-truncated lognormal: restore parent μ and σ from E[Y | Y > u] and Var(Y | Y > u).',
-      'Capped Poisson: E[min(N × severity, cap)] with N ~ Poisson(λ).',
-      'Technical premium: P = (EL + capital charge) / ((1 − expense ratio) + RIP ratio).',
+      { name: 'Pareto survival', math: <>S(x) = (u / x)<sup>α</sup> for x &gt; u.</> },
+      { name: 'Left-truncated lognormal', math: <>restore parent μ and σ from E[Y | Y &gt; u] and Var(Y | Y &gt; u).</> },
+      { name: 'Capped Poisson', math: <>E[min(N × severity, cap)] with N ~ Poisson(λ).</> },
+      { name: 'Technical premium', math: <>P = (EL + capital charge) / ((1 − expense ratio) + RIP ratio).</> },
     ],
     notes: [
       'RIP ratio is expected reinstatement premium divided by the quoted premium, so the credit scales with P.',
@@ -78,9 +78,9 @@ const MODELS = [
     title: 'Place wind on the exposure from the track',
     copy: 'The map builds a Holland radial profile from Vmax, Rmax, and the Holland B shape. Translation adds a right-of-track boost anchored at Vmax. Outside Rmax the profile starts at that same peak and decays, so the field is continuous at the eyewall. Track segments interpolate intensity along the path. County aggregates sum insured value inside each wind-speed band.',
     formulas: [
-      'Holland: V(r) = Vmax √[(Rmax / r)^B exp(1 − (Rmax / r)^B)].',
-      'Right-of-track boost: ½ Vt cos(bearing − (heading + 90°)), added in full inside Rmax.',
-      'Outside Rmax: V = Vsym + boost × (Vsym / Vmax), so the profile meets the eyewall value.',
+      { name: 'Holland', math: <>V(r) = Vmax √[(Rmax / r)<sup>B</sup> exp(1 − (Rmax / r)<sup>B</sup>)].</> },
+      { name: 'Right-of-track boost', math: <>½ Vt cos(bearing − (heading + 90°)), added in full inside Rmax.</> },
+      { name: 'Outside Rmax', math: <>V = Vsym + boost × (Vsym / Vmax), so the profile meets the eyewall value.</> },
     ],
     notes: [
       'Along a segment, intensity and Rmax interpolate between the two track fixes.',
@@ -92,14 +92,21 @@ const MODELS = [
 function FrontierFigure() {
   return (
     <figure className="fig models-fig" aria-label="Efficient frontier of expected profit against tail risk, with the peak of the objective marked">
-      <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
-        <rect width="640" height="340" fill="#f4f8fb" />
-        <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#d5e2ec" strokeWidth="1" />
-        <path d="M56 28 V292 H604" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
-        <path d="M88 268 C 168 258, 236 214, 312 154 S 412 62, 468 58 S 548 118, 592 198" fill="none" stroke="#0c2340" strokeWidth="2.5" />
-        <path d="M88 276 C 176 270, 248 236, 324 186 S 424 108, 484 104 S 556 156, 592 214" fill="none" stroke="#c46b86" strokeWidth="2.2" strokeDasharray="6 5" />
-        <path d="M468 44 L472.2 56.2 L485 56.6 L474.6 64.4 L478.4 76.6 L468 69.4 L457.6 76.6 L461.4 64.4 L451 56.6 L463.8 56.2 Z" fill="#0c2340" />
-        <path d="M312 154 L328 170 L312 186 L296 170 Z" fill="none" stroke="#0c2340" strokeWidth="1.6" />
+      <div className="studio-chrome">
+        <span>Efficient frontier</span>
+        <span>Profit against tail</span>
+      </div>
+      <svg className="fig-svg" viewBox="0 0 640 360" aria-hidden="true">
+        <rect width="640" height="360" fill="#f4f8fb" />
+        <path d="M64 88 H604 M64 156 H604 M64 224 H604" fill="none" stroke="#d5e2ec" strokeWidth="1" />
+        <path d="M64 28 V292 H604" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
+        <path d="M96 268 C 176 258, 244 214, 320 154 S 420 62, 476 58 S 556 118, 600 198" fill="none" stroke="#0c2340" strokeWidth="2.6" />
+        <path d="M96 276 C 184 270, 256 236, 332 186 S 432 108, 492 104 S 564 156, 600 214" fill="none" stroke="#c46b86" strokeWidth="2.2" strokeDasharray="6 5" />
+        <path d="M476 44 L480.2 56.2 L493 56.6 L482.6 64.4 L486.4 76.6 L476 69.4 L465.6 76.6 L469.4 64.4 L459 56.6 L471.8 56.2 Z" fill="#0c2340" />
+        <path d="M320 154 L336 170 L320 186 L304 170 Z" fill="none" stroke="#0c2340" strokeWidth="1.6" />
+        <text x="64" y="322" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Lower tail</text>
+        <text x="604" y="322" textAnchor="end" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Higher tail</text>
+        <text x="64" y="346" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">The peak is the objective. The diamond is the signed line.</text>
       </svg>
       <div className="fig-meta">
         <span className="swatch swatch-agg">Profit against tail</span>
@@ -275,7 +282,10 @@ export function MathModels() {
           <p>{model.copy}</p>
           <ul className="models-formulas">
             {model.formulas.map((formula) => (
-              <li key={formula}>{formula}</li>
+              <li key={formula.name}>
+                <span className="formula-name">{formula.name}</span>
+                <span className="formula-math">{formula.math}</span>
+              </li>
             ))}
           </ul>
           <ul className="models-notes">

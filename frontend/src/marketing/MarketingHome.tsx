@@ -3,22 +3,50 @@ import { ExposureFigure } from './ExposureFigure';
 import { MathModels } from './MathModels';
 import { PlatformTour } from './PlatformTour';
 import { SyntheticDemo } from './SyntheticDemo';
+import { PERILS, formatMillions, formatPercent, quoteLayer, severityFactor } from './syntheticBook';
+import {
+  OPTIMIZER_MODEL,
+  bookResult,
+  evaluateLine,
+  peakLine,
+  portfolioCurve,
+} from './tourDecisions';
 import { usePrefersReducedMotion } from './useMedia';
 import './marketing.css';
 
 const PLATFORM = [
-  { href: '/structuring', name: 'Structuring Studio', text: 'Build occurrence and aggregate layers on a graph and read both views of risk.' },
-  { href: '/exposuremap', name: 'Exposure and Map', text: 'Stress a deal or the book against wind fields and aggregated exposure.' },
-  { href: '/burn', name: 'Burn and Claims', text: 'Fit experience to historical claims and blend it into the layer when you choose.' },
-  { href: '/contracts', name: 'Programs', text: 'Keep treaty, industry-loss warranty, and retro dossiers in one ledger.' },
-  { href: '/submissions', name: 'Submissions', text: 'Review a draft from a drop-in, an email, or a watched folder before it is written.' },
-  { href: '/portfolio', name: 'Portfolio Returns', text: 'Read occurrence and aggregate tails and the capital each deal adds.' },
-  { href: '/planning', name: 'Business Planning', text: 'Roll the book to a pro-forma date with rate change, line scaling, and layer edits.' },
-  { href: '/optimizer', name: 'Optimizer', text: 'Search line size for profit, tail return, collateral return, or volatility.' },
-  { href: '/retro', name: 'Retro and Scenarios', text: 'Price a hedge on the portfolio and compare gross to net.' },
-  { href: '/simulations', name: 'Simulation Sets', text: 'Hold the event-loss tables the structuring graph prices.' },
-  { href: '/models', name: 'Models and Operations', text: 'Run model jobs and keep exposure sync next to the contract.' },
-  { href: '/audit', name: 'Audit and Benchmarks', text: 'Trace each figure to the run that produced it.' },
+  {
+    title: 'Price the layer',
+    items: [
+      { href: '/structuring', name: 'Structuring Studio', text: 'Build occurrence and aggregate layers on a graph and read both views of risk.' },
+      { href: '/burn', name: 'Burn and Claims', text: 'Fit experience to historical claims and blend it into the layer when you choose.' },
+      { href: '/simulations', name: 'Simulation Sets', text: 'Hold the event-loss tables the structuring graph prices.' },
+    ],
+  },
+  {
+    title: 'Read the book',
+    items: [
+      { href: '/exposuremap', name: 'Exposure and Map', text: 'Stress a deal or the book against wind fields and aggregated exposure.' },
+      { href: '/portfolio', name: 'Portfolio Returns', text: 'Read occurrence and aggregate tails and the capital each deal adds.' },
+      { href: '/retro', name: 'Retro and Scenarios', text: 'Price a hedge on the portfolio and compare gross to net.' },
+    ],
+  },
+  {
+    title: 'Place and review',
+    items: [
+      { href: '/contracts', name: 'Programs', text: 'Keep treaty, industry-loss warranty, and retro dossiers in one ledger.' },
+      { href: '/submissions', name: 'Submissions', text: 'Review a draft from a drop-in, an email, or a watched folder before it is written.' },
+      { href: '/models', name: 'Models and Operations', text: 'Run model jobs and keep exposure sync next to the contract.' },
+    ],
+  },
+  {
+    title: 'Choose the year',
+    items: [
+      { href: '/optimizer', name: 'Optimizer', text: 'Search line size for profit, tail return, collateral return, or volatility.' },
+      { href: '/planning', name: 'Business Planning', text: 'Roll the book to a pro-forma date with rate change, line scaling, and layer edits.' },
+      { href: '/audit', name: 'Audit and Benchmarks', text: 'Trace each figure to the run that produced it.' },
+    ],
+  },
 ] as const;
 
 function KrakenMark() {
@@ -31,66 +59,156 @@ function KrakenMark() {
 }
 
 function StructuringFigure() {
+  const wind = PERILS[0];
+  const unadjusted = quoteLayer(wind, 40, 160, 'UNADJUSTED');
+  const adjusted = quoteLayer(wind, 40, 160, 'ADJUSTED');
   return (
-    <figure className="fig fig-graph" aria-label="Structuring graph from ground-up severity through occurrence and aggregate layers to the price">
-      <svg className="fig-wires" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-        <path d="M18 50 C 34 50, 34 18, 50 18" />
-        <path d="M18 50 L 50 50" />
-        <path d="M18 50 C 34 50, 34 82, 50 82" />
-        <path d="M50 18 C 66 18, 66 50, 82 50" />
-        <path d="M50 50 L 82 50" />
-        <path d="M50 82 C 66 82, 66 50, 82 50" />
-      </svg>
-      <p className="g-node g-source">Ground-up severity</p>
-      <p className="g-node g-filter">Severity loads</p>
-      <p className="g-node g-layer">Occurrence layer</p>
-      <p className="g-node g-layer g-aggregate">Aggregate layer</p>
-      <p className="g-node g-price">Pricing output</p>
+    <figure className="fig fig-studio" aria-label="Structuring graph from ground-up severity through occurrence and aggregate layers to the price">
+      <div className="studio-chrome">
+        <span>Structuring Studio</span>
+        <span>Occurrence and aggregate</span>
+      </div>
+      <div className="studio-canvas">
+        <div className="studio-node studio-source">
+          <strong>Ground-up severity</strong>
+          <span>Windstorm catalogue</span>
+        </div>
+        <div className="studio-node studio-filter">
+          <strong>Severity loads</strong>
+          <span>Factor {severityFactor('ADJUSTED').toFixed(3)}</span>
+        </div>
+        <div className="studio-node studio-occ">
+          <strong>Occurrence layer</strong>
+          <span>160 xs 40</span>
+        </div>
+        <div className="studio-node studio-agg">
+          <strong>Aggregate layer</strong>
+          <span>Same graph, second view</span>
+        </div>
+        <div className="studio-node studio-price">
+          <strong>Pricing output</strong>
+          <span>Rate on line {formatPercent(adjusted.rateOnLine)}</span>
+        </div>
+      </div>
+      <div className="studio-readout">
+        <div>
+          <span>Unadjusted expected loss</span>
+          <strong>{formatMillions(unadjusted.expectedLoss)} million</strong>
+        </div>
+        <div>
+          <span>Adjusted expected loss</span>
+          <strong>{formatMillions(adjusted.expectedLoss)} million</strong>
+        </div>
+        <div>
+          <span>Synthetic example</span>
+          <strong>Nothing is saved</strong>
+        </div>
+      </div>
     </figure>
   );
 }
 
+function curvePath(points: { x: number; y: number }[]): string {
+  return points.map((point, index) => `${index === 0 ? 'M' : 'L'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join(' ');
+}
+
 function PortfolioFigure() {
+  const curve = portfolioCurve();
+  const book = bookResult();
+  const width = 640;
+  const height = 340;
+  const left = 58;
+  const right = 612;
+  const top = 28;
+  const bottom = 268;
+  const maxLoss = Math.max(...curve.map((point) => point.aepB)) * 1.12;
+  const xAt = (period: number) => {
+    const start = Math.log(10);
+    const end = Math.log(500);
+    return left + ((Math.log(period) - start) / (end - start)) * (right - left);
+  };
+  const yAt = (loss: number) => bottom - (loss / maxLoss) * (bottom - top);
+  const aggregate = curve.map((point) => ({ x: xAt(point.returnPeriod), y: yAt(point.aepB) }));
+  const occurrence = curve.map((point) => ({ x: xAt(point.returnPeriod), y: yAt(point.oepB) }));
+  const hedged = curve.map((point) => ({ x: xAt(point.returnPeriod), y: yAt(point.aepA) }));
+  const area = `${curvePath(aggregate)} L${aggregate[aggregate.length - 1].x.toFixed(1)} ${bottom} L${aggregate[0].x.toFixed(1)} ${bottom} Z`;
+
   return (
     <figure className="fig fig-curves" aria-label="Occurrence, aggregate, and hedged exceedance curves">
-      <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
-        <rect x="0" y="0" width="640" height="340" fill="#f4f8fb" />
-        <rect x="468" y="36" width="132" height="248" fill="rgba(12, 35, 64, 0.05)" />
-        <path d="M56 96 H600 M56 156 H600 M56 216 H600 M56 276 H600" fill="none" stroke="#d5e2ec" strokeWidth="1" />
-        <path d="M56 36 V292 H600" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
-        <path d="M80 268 C 176 256, 292 220, 408 168 S 548 78, 584 52" fill="none" stroke="#0c2340" strokeWidth="2.6" />
-        <path d="M80 276 C 186 268, 304 232, 420 190 S 552 108, 584 82" fill="none" stroke="#c46b86" strokeWidth="2.4" />
-        <path d="M80 278 C 196 272, 322 248, 438 214 S 556 168, 584 156" fill="none" stroke="#3d9a86" strokeWidth="2.4" strokeDasharray="7 5" />
-        <text x="56" y="322" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Shorter return period</text>
-        <text x="600" y="322" textAnchor="end" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Longer return period</text>
+      <div className="studio-chrome">
+        <span>Portfolio Returns</span>
+        <span>Synthetic book</span>
+      </div>
+      <svg className="fig-svg" viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+        <rect width={width} height={height} fill="#f4f8fb" />
+        <rect x={xAt(100)} y={top} width={right - xAt(100)} height={bottom - top} fill="rgba(12, 35, 64, 0.05)" />
+        {[0.25, 0.5, 0.75, 1].map((tick) => (
+          <path key={tick} d={`M${left} ${yAt(maxLoss * tick)} H${right}`} fill="none" stroke="#d5e2ec" />
+        ))}
+        <path d={`M${left} ${top} V${bottom} H${right}`} fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
+        <path d={area} fill="rgba(12, 35, 64, 0.08)" />
+        <path d={curvePath(aggregate)} fill="none" stroke="#0c2340" strokeWidth="2.6" />
+        <path d={curvePath(occurrence)} fill="none" stroke="#c46b86" strokeWidth="2.4" />
+        <path d={curvePath(hedged)} fill="none" stroke="#3d9a86" strokeWidth="2.4" strokeDasharray="7 5" />
+        {curve.map((point) => (
+          <text key={point.returnPeriod} x={xAt(point.returnPeriod)} y="292" textAnchor="middle" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">
+            1-in-{point.returnPeriod}
+          </text>
+        ))}
+        <text x={left} y="322" fill="#3d5568" fontSize="14" fontFamily="IBM Plex Sans, system-ui, sans-serif">
+          1-in-250 tail {book.gross.tvar250} million without hedges, {book.net.tvar250} with hedges
+        </text>
       </svg>
       <div className="fig-meta">
         <span className="swatch swatch-agg">Aggregate</span>
         <span className="swatch swatch-occ">Occurrence</span>
-        <span className="swatch swatch-hedge">Hedged</span>
-        <span className="fig-axis">Loss against return period</span>
+        <span className="swatch swatch-hedge">Hedged aggregate</span>
+        <span className="fig-axis">Exceedance loss against return period</span>
       </div>
     </figure>
   );
 }
 
 function OptimizerFigure() {
+  const peak = peakLine('tail');
+  const signed = evaluateLine(OPTIMIZER_MODEL.signedLine);
+  const lines = [...new Set([20, 40, peak.line, 60, 80, 100])].sort((a, b) => a - b);
+  const scores = lines.map((line) => evaluateLine(line).perTail);
+  const low = Math.min(...scores);
+  const high = Math.max(...scores);
   return (
-    <figure className="fig fig-frontier" aria-label="Optimizer frontier marking the peak of the objective and the signed line">
-      <svg className="fig-svg" viewBox="0 0 640 320" aria-hidden="true">
-        <rect x="0" y="0" width="640" height="320" fill="#f4f8fb" />
-        <path d="M56 88 H600 M56 148 H600 M56 208 H600 M56 268 H600" fill="none" stroke="#d5e2ec" strokeWidth="1" />
-        <path d="M56 36 V276 H600" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
-        <path d="M84 252 C 150 246, 214 206, 292 148 S 396 64, 436 60 S 524 122, 588 204" fill="none" stroke="#0c2340" strokeWidth="2.6" />
-        <path d="M436 42 L440.4 54.6 L453.6 55 L443 62.8 L447 75.4 L436 67.8 L425 75.4 L429 62.8 L418.4 55 L431.6 54.6 Z" fill="#0c2340" />
-        <path d="M252 168 L270 186 L252 204 L234 186 Z" fill="none" stroke="#0c2340" strokeWidth="1.7" />
-        <text x="56" y="304" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Smaller line</text>
-        <text x="600" y="304" textAnchor="end" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Larger line</text>
-      </svg>
-      <div className="fig-meta">
-        <span className="swatch swatch-agg">Return against tail</span>
-        <span className="swatch swatch-peak">Peak of the objective</span>
-        <span className="swatch swatch-signed">Signed line</span>
+    <figure className="fig fig-line" aria-label="Line search for profit per 1-in-250 tail, with the recommended line and the signed line marked">
+      <div className="studio-chrome">
+        <span>Optimizer and planning</span>
+        <span>Synthetic line search</span>
+      </div>
+      <div className="line-board">
+        <div className="line-picks">
+          <div>
+            <span>Recommended line</span>
+            <strong>{peak.line} percent</strong>
+            <em>Peak of profit per 1-in-250 tail</em>
+          </div>
+          <div>
+            <span>Signed line</span>
+            <strong>{signed.line} percent</strong>
+            <em>Held while the search runs</em>
+          </div>
+        </div>
+        <ol className="line-ladder">
+          {lines.map((line) => {
+            const point = evaluateLine(line);
+            const width = `${18 + ((point.perTail - low) / Math.max(high - low, 0.0001)) * 82}%`;
+            return (
+              <li key={line} className={line === peak.line ? 'is-peak' : line === signed.line ? 'is-signed' : undefined}>
+                <span>{line}%</span>
+                <i style={{ width }} />
+                <b>{(point.perTail * 100).toFixed(1)}</b>
+              </li>
+            );
+          })}
+        </ol>
+        <p className="line-note">Return on the 1-in-250 tail, in percent, on the synthetic participation. The profit-against-tail frontier is drawn with the solvers.</p>
       </div>
       <div className="plan-strip">
         <span>Rate change</span>
@@ -358,16 +476,23 @@ export function MarketingHome() {
               <h2>Every part of the platform</h2>
               <p>Open a section directly. Bookmarks and the menu inside the platform use these same paths.</p>
             </div>
-            <ul className="platform-index">
-              {PLATFORM.map((item) => (
-                <li key={item.href}>
-                  <a href={item.href}>
-                    <h3>{item.name}</h3>
-                    <p>{item.text}</p>
-                  </a>
-                </li>
+            <div className="platform-groups">
+              {PLATFORM.map((group) => (
+                <section key={group.title} className="platform-group">
+                  <h3>{group.title}</h3>
+                  <ul className="platform-index">
+                    {group.items.map((item) => (
+                      <li key={item.href}>
+                        <a href={item.href}>
+                          <strong>{item.name}</strong>
+                          <p>{item.text}</p>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
               ))}
-            </ul>
+            </div>
           </div>
         </section>
 
@@ -375,7 +500,7 @@ export function MarketingHome() {
           <div className="close-inner">
             <div className="study-copy">
               <h2>Open the platform</h2>
-              <p>This page is the front door. The work starts in Programs.</p>
+              <p>This page is the front door. The work starts in Programs, then the layer, the book, and the line.</p>
             </div>
             <a className="kh-cta" href="/contracts">Open platform</a>
           </div>
