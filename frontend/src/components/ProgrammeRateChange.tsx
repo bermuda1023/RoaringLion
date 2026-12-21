@@ -307,11 +307,13 @@ export function ProgrammeRateChange({
   comparison,
   programmeId,
   profile,
+  expectedVersion,
   onSaved,
 }: {
   comparison: RateChangeComparison | null;
   programmeId?: string;
   profile?: ProgrammeProfile;
+  expectedVersion?: number;
   onSaved?: () => void;
 }) {
   const [viewName, setViewName] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
@@ -341,6 +343,7 @@ export function ProgrammeRateChange({
       }
       if (!enteredName.trim()) throw new Error('Enter the name to record with this choice');
       await api.updateContract(programmeId, {
+        expectedVersion,
         profile: {
           ...profile,
           rateChangeBasis: basis,

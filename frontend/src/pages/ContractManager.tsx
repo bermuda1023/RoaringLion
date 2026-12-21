@@ -2414,6 +2414,7 @@ export function ContractManager({
                   comparison={d.rateChange ?? null}
                   programmeId={d.contract.programmeId}
                   profile={d.contract.profile}
+                  expectedVersion={d.contract.version}
                   onSaved={() => {
                     qc.invalidateQueries({ queryKey: ['contractDossier', d.contract.programmeId] });
                   }}
