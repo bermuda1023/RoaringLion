@@ -58,8 +58,7 @@ from app.exposure.hurdat2 import (
     TrackPoint,
     fetch_hurdat2_catalog,
     affected_states_for_track,
-    category_for_wind,
-    landfall_phrase,
+    stress_event_title,
     max_wind_mph_at_point,
     region_perils_for_states,
 )
@@ -540,17 +539,7 @@ def run_portfolio_stress_test(
             if storm is None:
                 raise KeyError(f"Unknown HURDAT2 storm '{req.storm_id}'")
             track_pts = storm.track
-            title_cat = (
-                storm.landfall_category
-                if storm.landfall_status == "landfall"
-                else category_for_wind(storm.peak_wind_kt)
-            )
-            if storm.landfall_status == "landfall" and len(storm.landfalls) > 1:
-                event_title = event_title or (
-                    f"Hurricane {storm.name} ({storm.year}) · {landfall_phrase(storm.landfalls, status=storm.landfall_status)}"
-                )
-            else:
-                event_title = event_title or f"Hurricane {storm.name} ({storm.year}) · Cat {max(0, title_cat)}"
+            event_title = event_title or stress_event_title(storm)
             states = affected_states_for_track(
                 storm.track,
                 landfall_state=storm.landfall_state,

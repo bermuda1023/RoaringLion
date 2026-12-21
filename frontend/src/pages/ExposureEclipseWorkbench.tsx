@@ -2127,7 +2127,6 @@ export function ExposureEclipseWorkbench({
         stressMut.mutate({
           eventKind: 'HURRICANE',
           stormId: selectedStorm.stormId,
-          eventName: `Hurricane ${selectedStorm.name} (${selectedStorm.year})`,
         });
       }
     } else if (wildfireEnabled && wildfireQ.data) {

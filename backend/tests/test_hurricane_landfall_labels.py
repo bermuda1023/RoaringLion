@@ -5,12 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.exposure.hurdat2 import (
+    HurdatStorm,
     affected_states_for_track,
+    generate_parametric_wind_field,
     landfall_phrase,
     parse_hurdat2,
     preset_id_for_landfall,
     region_perils_for_states,
     state_for_point,
+    stress_event_title,
 )
 from app.exposure.state_geo import jurisdiction_for_landfall_record, state_containing
 
@@ -149,3 +152,60 @@ def test_marco_shallow_louisiana_clip_is_not_a_landfall():
     marco = _storms()["AL142020"]
     assert marco.landfall_status == "none"
     assert marco.landfall_state is None
+
+
+def test_stress_title_says_peak_or_unknown_and_does_not_store_that_as_a_landfall():
+    carol = _storms()["AL041953"]
+    assert carol.landfall_status == "none"
+    assert carol.landfall_category == -2
+    assert carol.landfalls == ()
+    assert preset_id_for_landfall(carol.landfall_state) == ""
+    assert stress_event_title(carol) == "Hurricane CAROL (1953) · Peak Cat 5, no US landfall"
+
+    paloma = HurdatStorm(
+        storm_id="AL172008",
+        name="PALOMA",
+        year=2008,
+        track=(),
+        landfall_category=-2,
+        landfall_state=None,
+        peak_wind_kt=125,
+        landfall_status="none",
+    )
+    assert stress_event_title(paloma) == "Hurricane PALOMA (2008) · Peak Cat 4, no US landfall"
+    assert paloma.landfall_category == -2
+
+    for storm_id, name, year in (
+        ("AL032015", "CLAUDETTE", 2015),
+        ("AL162007", "NOEL", 2007),
+        ("AL052001", "DEAN", 2001),
+        ("AL021992", "UNNAMED", 1992),
+        ("AL011987", "UNNAMED", 1987),
+    ):
+        storm = HurdatStorm(
+            storm_id=storm_id,
+            name=name,
+            year=year,
+            track=(),
+            landfall_category=-2,
+            landfall_state=None,
+            peak_wind_kt=90,
+            landfall_status="unknown",
+        )
+        title = stress_event_title(storm)
+        assert title == f"Hurricane {name} ({year}) · landfall unknown"
+        assert "Cat" not in title
+        assert storm.landfall_category == -2
+
+    offshore = generate_parametric_wind_field(
+        name="OFFSHORE CAT 4",
+        landfall_lat=28.0,
+        landfall_lon=-55.0,
+        heading_deg=300.0,
+        peak_wind_kt=130,
+    )
+    assert offshore["landfallStatus"] != "landfall"
+    assert offshore["landfallCategory"] == -2
+    assert offshore["peakWindKt"] >= 113
+    assert offshore["landfallState"] == ""
+    assert offshore["presetId"] == ""

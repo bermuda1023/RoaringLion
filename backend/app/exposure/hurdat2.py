@@ -268,6 +268,19 @@ def landfall_phrase(
     return f"{text} · also {extra}"
 
 
+def stress_event_title(storm: HurdatStorm) -> str:
+    """Portfolio-stress name. A peak category is never written as a landfall category."""
+    if storm.landfall_status == "unknown":
+        detail = "landfall unknown"
+    elif storm.landfall_status == "landfall" and len(storm.landfalls) > 1:
+        detail = landfall_phrase(storm.landfalls, status="landfall")
+    elif storm.landfall_status == "landfall":
+        detail = f"Cat {max(0, storm.landfall_category)}"
+    else:
+        detail = f"Peak Cat {max(0, category_for_wind(storm.peak_wind_kt))}, no US landfall"
+    return f"Hurricane {storm.name} ({storm.year}) · {detail}"
+
+
 def _landfall_summary(
     track: list[TrackPoint],
     year: int | None = None,
@@ -1205,8 +1218,6 @@ def generate_parametric_wind_field(
         sname = name or base_storm.name
         year = base_storm.year
         lf_cat, lf_state, lf_status, lf_all = _summary_fields(track, year, sid)
-        if lf_cat == -2:
-            lf_cat = category_for_wind(max(p.wind_kt for p in track))
         used_rmax = rmax_nm or willoughby_rmax_nm(max(p.wind_kt for p in track), track[len(track) // 2].lat)
     else:
         lat0 = landfall_lat if landfall_lat is not None else 25.76
@@ -1240,8 +1251,6 @@ def generate_parametric_wind_field(
         sname = (name or "SYNTHETIC STORM").strip().upper()
         year = 2027
         lf_cat, lf_state, lf_status, lf_all = _summary_fields(track, year, sid)
-        if lf_cat == -2:
-            lf_cat = category_for_wind(peak_wind_kt)
         used_rmax = rmax_nm or willoughby_rmax_nm(peak_wind_kt, lat0)
 
     swaths = build_track_wind_swaths(
@@ -1264,7 +1273,7 @@ def generate_parametric_wind_field(
         "year": year,
         "synthetic": base_storm is None,
         "landfallState": lf_state or "",
-        "landfallCategory": lf_cat if lf_status == "landfall" else max(0, category_for_wind(actual_peak)),
+        "landfallCategory": lf_cat if lf_status == "landfall" else -2,
         "landfallStatus": lf_status,
         "landfallLabel": landfall_phrase(lf_all, status=lf_status),
         "landfalls": [
