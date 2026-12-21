@@ -85,13 +85,13 @@ def layer_counts_in_bound_totals(deal_status: ProgrammeStatus | str, node_params
 
     A deal that is not Bound keeps its existing layer set. On a Bound deal, a
     Quoted, Declined, or otherwise unbound layer stays off the bound totals.
+    A missing status still counts until startup migration or a graph save writes
+    an explicit status. A layer added on a graph save is stored as Quoted.
     """
     deal = deal_status_of(deal_status)
     if deal not in BOUND_DEAL_STATUSES:
         return True
     stored = _status_value(node_params.get("status"))
-    # Graphs that have not been migrated yet have no layer status. Startup
-    # migration writes Bound or Quoted before totals are served.
     if stored is None:
         return True
     return stored in BOUND_LAYER_STATUSES
@@ -350,6 +350,28 @@ def preserve_layer_status(before: GraphSpec, after: GraphSpec) -> None:
     for node in layer_nodes(after):
         if not node.params.get("status") and node.node_id in previous:
             node.params = {**node.params, "status": previous[node.node_id]}
+
+
+def stamp_new_layer_status(before: GraphSpec, after: GraphSpec, deal_status: ProgrammeStatus | str) -> None:
+    """A layer added on a graph save gets an explicit status. A Bound deal does not bind it."""
+    previous = {n.node_id for n in layer_nodes(before)}
+    for node in layer_nodes(after):
+        if node.node_id in previous:
+            continue
+        if _status_value(node.params.get("status")) is None:
+            node.params = {**node.params, "status": default_new_layer_status(deal_status).value}
+
+
+def assert_graph_does_not_bind(before: GraphSpec, after: GraphSpec) -> None:
+    """A graph save cannot mark a layer Bound. Bind is the only way onto the bound book."""
+    previous = {n.node_id: _status_value(n.params.get("status")) for n in layer_nodes(before)}
+    for node in layer_nodes(after):
+        stored = _status_value(node.params.get("status"))
+        if stored in BOUND_LAYER_STATUSES and previous.get(node.node_id) not in BOUND_LAYER_STATUSES:
+            raise ValueError(
+                f"{layer_label(node)} cannot be set to {stored.value} from a graph save. "
+                "Use Bind and choose the layers to bind."
+            )
 
 
 def clear_bound_status_for_renewal(graph: GraphSpec) -> None:
