@@ -335,6 +335,9 @@ export function SubmissionsInbox({
             <p>Add a PDF, spreadsheet, or loss file. Each new file is its own arrival.</p>
             <SubmissionDropZone
               compact
+              onBusyChange={(busy) => {
+                if (busy) setActionMsg(null);
+              }}
               onDraftCreated={(draft) => {
                 setStatusFilter('PENDING_REVIEW');
                 setSourceFilter('ALL');

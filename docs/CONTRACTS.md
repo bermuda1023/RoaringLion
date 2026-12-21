@@ -41,9 +41,12 @@ Columnar sorted by `(trial_id, day_of_year, event_id)`:
 - `event_id`: `uint64` (event identifier within `event_catalog_id`)
 - `day_of_year`: `uint16` (1..365)
 - `region_peril_key`: `string` (dictionary/integer-encoded in kernel)
-- `loss_amount`: `float64`
+- `loss_amount`: `float64` stored in `$M` for cedent catalogues and `$B` for industry catalogues
 - `currency`: ISO 4217 (`USD`, `EUR`, `GBP`, `JPY`, ...)
 - `event_catalog_id`: `string` (single catalogue assumed in Phase 0, e.g. `SYNTH_CAT_V1`)
+- Uploaded YELT/ELT files must declare loss units (`USD`, `USD_M`, or `USD_B`) on the upload form, in the column name (`loss_m`, `mean_loss_m`), or in a `loss_unit` column. A size check may warn; amounts are never rescaled from magnitude.
+- A YELT may omit trials with no loss. Missing trial ids are years with zero loss. Sparse files must declare `num_trials` (form or `num_trials` column). A dense file whose trial ids are exactly `1..max` may use that max as the catalogue length.
+- Truncated CSV rows, unknown region-peril codes, undeclared units, and negative or non-finite losses are rejected. Unknown ELT codes are not priced as `US-FL-WS`.
 
 ## 4. Layer & DAG Node Types (`NodeType`)
 

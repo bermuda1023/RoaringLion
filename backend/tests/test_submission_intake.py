@@ -82,18 +82,18 @@ def _make_sample_xlsx() -> bytes:
 
 def _make_yelt_csv() -> bytes:
     lines = [
-        "trial_id,event_id,day_of_year,region_peril_key,loss_amount",
-        "1,1001,235,US-FL-WS,18.5",
-        "2,1002,260,US-FL-WS,42.0",
-        "5,1003,210,US-TX-WS,27.5",
-        "10,1004,280,US-FL-WS,65.0",
+        "trial_id,event_id,day_of_year,region_peril_key,loss_m,num_trials",
+        "1,1001,235,US-FL-WS,18.5,10",
+        "2,1002,260,US-FL-WS,42.0,10",
+        "5,1003,210,US-TX-WS,27.5,10",
+        "10,1004,280,US-FL-WS,65.0,10",
     ]
     return "\n".join(lines).encode("utf-8")
 
 
 def _make_elt_csv() -> bytes:
     lines = [
-        "event_id,annual_rate,mean_loss,sd_indep,region_peril_key",
+        "event_id,annual_rate,mean_loss_m,sd_indep,region_peril_key",
         "5001,0.02,35.0,8.0,US-FL-WS",
         "5002,0.01,60.0,15.0,US-TX-WS",
     ]
@@ -536,7 +536,7 @@ def test_poll_email_inbox_uses_body_peek_verified_tls_and_handles_transient_erro
         filename="huge_slip.pdf",
     )
     msg_mixed.add_attachment(
-        b"trial_id,event_id,day_of_year,loss_amount\n1,1001,240,25.0\n",
+        b"trial_id,event_id,day_of_year,region_peril_key,loss_m\n1,1001,240,US-FL-WS,25.0\n",
         maintype="text",
         subtype="csv",
         filename="valid_sibling.csv",
@@ -714,7 +714,7 @@ def test_imap_poll_defers_in_limit_attachments_across_polls_without_marking_seen
     msg.set_content("All three files are within the per-file size limit.")
     for i in range(1, 4):
         msg.add_attachment(
-            f"trial_id,event_id,day_of_year,loss_amount\n1,{2000 + i},240,{10 * i}.0\n".encode("utf-8"),
+            f"trial_id,event_id,day_of_year,region_peril_key,loss_m\n1,{2000 + i},240,US-FL-WS,{10 * i}.0\n".encode("utf-8"),
             maintype="text",
             subtype="csv",
             filename=f"part_{i}.csv",
@@ -794,7 +794,7 @@ def test_imap_second_poll_of_fully_ingested_unseen_message_creates_no_body_draft
     msg["Subject"] = "Already ingested submission"
     msg.set_content("Cover email body text")
     msg.add_attachment(
-        b"trial_id,event_id,day_of_year,loss_amount\n1,3001,240,15.0\n",
+        b"trial_id,event_id,day_of_year,region_peril_key,loss_m\n1,3001,240,US-FL-WS,15.0\n",
         maintype="text",
         subtype="csv",
         filename="already_stored.csv",
@@ -802,7 +802,7 @@ def test_imap_second_poll_of_fully_ingested_unseen_message_creates_no_body_draft
     raw_msg = msg.as_bytes()
 
     # First ingest via webhook so the attachment is already in watched_ingestions
-    yelt_b64 = base64.b64encode(b"trial_id,event_id,day_of_year,loss_amount\n1,3001,240,15.0\n").decode("ascii")
+    yelt_b64 = base64.b64encode(b"trial_id,event_id,day_of_year,region_peril_key,loss_m\n1,3001,240,US-FL-WS,15.0\n").decode("ascii")
     w = client.post(
         "/api/intake/email/ingest",
         json={
@@ -1067,7 +1067,7 @@ def test_yelt_trial_id_above_1m_is_rejected_without_storing_sim_set():
     before_sims = {s["simSetId"] for s in client.get("/api/sim-sets").json()}
 
     # 1. Tiny CSV with trial_id = 5,000,000
-    bad_csv = b"trial_id,event_id,day_of_year,region_peril_key,loss_amount\n5000000,1001,240,US-FL-WS,10.0\n"
+    bad_csv = b"trial_id,event_id,day_of_year,region_peril_key,loss_m\n5000000,1001,240,US-FL-WS,10.0\n"
     r_csv = client.post("/api/intake/drop-in", files={"file": ("oom_trials.csv", bad_csv, "text/csv")})
     assert r_csv.status_code == 422
     assert "1,000,000" in r_csv.json()["detail"]
@@ -1078,7 +1078,7 @@ def test_yelt_trial_id_above_1m_is_rejected_without_storing_sim_set():
         "event_id": pa.array([101, 102], type=pa.uint64()),
         "day_of_year": pa.array([210, 240], type=pa.uint16()),
         "region_peril_key": pa.array(["US-FL-WS", "US-FL-WS"]),
-        "loss_amount": pa.array([10.0, 20.0], type=pa.float64()),
+        "loss_m": pa.array([10.0, 20.0], type=pa.float64()),
     })
     buf = io.BytesIO()
     pq.write_table(tbl, buf)
@@ -1666,7 +1666,7 @@ def test_imap_quarantines_poison_yelt_while_ingesting_valid_sibling_pdf(monkeypa
     msg["Subject"] = "Poison YELT + Valid PDF"
     msg.set_content("Attached YELT and slip")
     msg.add_attachment(
-        b"trial_id,event_id,day_of_year,loss_amount\n5000000,1001,240,10.0\n",
+        b"trial_id,event_id,day_of_year,region_peril_key,loss_m\n5000000,1001,240,US-FL-WS,10.0\n",
         maintype="text",
         subtype="csv",
         filename="poison_yelt.csv",
@@ -1800,7 +1800,8 @@ def test_parquet_yelt_reads_actual_trial_count():
         "event_id": pa.array([101, 102, 103], type=pa.uint64()),
         "day_of_year": pa.array([210, 240, 265], type=pa.uint16()),
         "region_peril_key": pa.array(["US-FL-WS", "US-FL-WS", "US-TX-WS"]),
-        "loss_amount": pa.array([100.0, 150.0, 250.0], type=pa.float64()),
+        "loss_m": pa.array([100.0, 150.0, 250.0], type=pa.float64()),
+        "num_trials": pa.array([50_000, 50_000, 50_000], type=pa.int32()),
     })
     buf = io.BytesIO()
     pq.write_table(tbl, buf)
@@ -1956,7 +1957,7 @@ def test_confirm_edited_premium_wins_over_stale_rol():
 def test_confirm_blocks_missing_region_perils_without_silent_substitution():
     """Bugbot #5: Confirm must block (422) and name missing region/peril keys instead of silently substituting."""
     # Ingest a US-FL-WS-only YELT sim set
-    fl_only_csv = b"trial_id,event_id,day_of_year,region_peril_key,loss_amount\n1,1001,240,US-FL-WS,20.0\n2,1002,250,US-FL-WS,35.0\n"
+    fl_only_csv = b"trial_id,event_id,day_of_year,region_peril_key,loss_m\n1,1001,240,US-FL-WS,20.0\n2,1002,250,US-FL-WS,35.0\n"
     yelt_draft = client.post("/api/intake/drop-in", files={"file": ("fl_only.csv", fl_only_csv, "text/csv")}).json()
     fl_sim_id = yelt_draft["simSetId"]
     client.post(f"/api/intake/drafts/{yelt_draft['draftId']}/discard")

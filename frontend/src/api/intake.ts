@@ -300,11 +300,18 @@ export const intakeApi = {
 
   getDraft: (draftId: string) => fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}`),
 
-  uploadDropIn: async (file: File, programmeId?: string | null, attach?: boolean): Promise<SubmissionDraftOut> => {
+  uploadDropIn: async (
+    file: File,
+    programmeId?: string | null,
+    attach?: boolean,
+    loss?: { lossUnit?: string; numTrials?: number },
+  ): Promise<SubmissionDraftOut> => {
     const fd = new FormData();
     fd.append('file', file);
     if (programmeId) fd.append('programme_id', programmeId);
     if (attach) fd.append('attach', 'true');
+    if (loss?.lossUnit) fd.append('loss_unit', loss.lossUnit);
+    if (loss?.numTrials && Number.isFinite(loss.numTrials)) fd.append('num_trials', String(loss.numTrials));
     const res = await fetch(apiUrl('/api/intake/drop-in'), {
       method: 'POST',
       body: fd,

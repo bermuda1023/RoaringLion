@@ -25,6 +25,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.engine.sim_generator import REGION_PERILS
+from app.services.loss_catalogue import (
+    CatalogueError,
+    declared_trial_count_from_rows,
+    declared_unit_from_rows,
+    parse_csv_rows,
+    require_known_region_peril,
+    unit_from_header,
+)
 from app.models.intake import (
     ExtractedClaimRow,
     IntakeExtractedData,
@@ -69,11 +77,16 @@ IMAGE_INTAKE_EXTS = {
 
 _TRIAL_COLS = {"trial_id", "trial", "sim_year", "simulation_year", "year_id"}
 _EVENT_COLS = {"event_id", "eventid", "event", "evt_id"}
-_LOSS_COLS = {"loss_amount", "loss", "gross_loss", "ground_up_loss", "gu_loss", "amount"}
+_LOSS_COLS = {
+    "loss_amount", "loss", "gross_loss", "ground_up_loss", "gu_loss", "amount",
+    "loss_m", "loss_amount_m", "loss_usd_m", "loss_millions",
+    "loss_usd", "loss_amount_usd", "loss_dollars",
+    "loss_b", "loss_bn", "loss_amount_b", "industry_loss_b",
+}
 _DAY_COLS = {"day_of_year", "day", "doy", "event_day"}
 _RP_COLS = {"region_peril_key", "region_peril", "regionperil", "peril_region", "zone_peril"}
 _RATE_COLS = {"annual_rate", "rate", "frequency", "freq", "annual_frequency"}
-_MEAN_COLS = {"mean_loss", "mean", "expected_loss", "avg_loss", "loss_mean"}
+_MEAN_COLS = {"mean_loss", "mean", "expected_loss", "avg_loss", "loss_mean", "mean_loss_m", "mean_loss_usd", "mean_loss_b"}
 _SD_INDEP_COLS = {"sd_indep", "sdi", "std_indep", "sd_independent"}
 _SD_CORR_COLS = {"sd_corr", "sdc", "std_corr", "sd_correlated"}
 _MAX_LOSS_COLS = {"max_loss", "exp_value", "exposure", "max_payout"}
@@ -119,9 +132,11 @@ class DetectedYeltSpec:
     loss_col: str
     day_col: str | None
     region_peril_col: str | None
-    default_region_peril: str = "US-FL-WS"
-    num_trials: int = 10_000
+    default_region_peril: str = ""
+    num_trials: int | None = None
     currency: str = "USD"
+    loss_unit: str | None = None
+    dense_trials: bool = False
 
 
 @dataclass
@@ -129,6 +144,7 @@ class DetectedEltSpec:
     rows: list[EltRowInput]
     currency: str = "USD"
     num_trials: int = 10_000
+    loss_unit: str | None = None
 
 
 @dataclass
@@ -185,7 +201,7 @@ def _detect_parquet_yelt(raw_bytes: bytes) -> DetectedYeltSpec:
             del tbl
             pa.default_memory_pool().release_unused()
 
-    default_rp = "US-FL-WS"
+    default_rp = ""
     if rp_col and rp_col in names and pf.metadata.num_rows > 0:
         first_batch = next(pf.iter_batches(batch_size=1, columns=[rp_col]), None)
         if first_batch is not None and first_batch.num_rows > 0:
@@ -198,7 +214,25 @@ def _detect_parquet_yelt(raw_bytes: bytes) -> DetectedYeltSpec:
         raise ValueError(
             f"YELT Parquet trial_id ({max_trial:,}) exceeds the maximum allowed num_trials ({MAX_YELT_TRIALS:,})."
         )
-    num_trials = max_trial if max_trial >= MIN_YELT_TRIALS else 10_000
+    declared_trials = None
+    count_col = _find_col(col_map, {"num_trials", "n_trials", "trial_count", "simulation_years", "n_years"})
+    if count_col and count_col in names and pf.metadata.num_rows > 0:
+        tbl = pf.read(columns=[count_col])
+        values = {int(v) for v in tbl[count_col].to_pylist() if v is not None}
+        del tbl
+        pa.default_memory_pool().release_unused()
+        if len(values) != 1:
+            raise ValueError("Parquet num_trials column must contain one catalogue length.")
+        declared_trials = values.pop()
+    unit_col = _find_col(col_map, {"loss_unit", "loss_units"})
+    declared_unit = unit_from_header(loss_col)
+    if unit_col and unit_col in names and pf.metadata.num_rows > 0:
+        tbl = pf.read(columns=[unit_col])
+        units = {str(v) for v in tbl[unit_col].to_pylist() if v is not None}
+        del tbl
+        if len(units) != 1:
+            raise ValueError("Parquet loss_unit column must contain one unit.")
+        declared_unit = declared_unit or units.pop()
     return DetectedYeltSpec(
         trial_col=trial_col,
         event_col=event_col,
@@ -206,7 +240,8 @@ def _detect_parquet_yelt(raw_bytes: bytes) -> DetectedYeltSpec:
         day_col=day_col,
         region_peril_col=rp_col,
         default_region_peril=default_rp,
-        num_trials=num_trials,
+        num_trials=declared_trials,
+        loss_unit=declared_unit,
     )
 
 
@@ -230,42 +265,19 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
     day_col = _find_col(col_map, _DAY_COLS)
     rp_col = _find_col(col_map, _RP_COLS)
 
-    # YELT: has trial_id + event_id + loss_amount
+    # YELT: has trial_id + event_id + loss column
     if trial_col and event_col and loss_col:
-        # Estimate num_trials by streaming just the trial column without loading full file into polars yet
-        max_trial = 0
-        default_rp = "US-FL-WS"
-        truncated = False
-        text_stream = io.StringIO(raw_bytes.decode("utf-8-sig", errors="replace"))
-        dict_reader = csv.DictReader(text_stream)
-        for idx, row in enumerate(dict_reader):
-            if idx >= 200_000:
-                truncated = True
-                break
-            try:
-                t_val = int(float(row.get(trial_col) or 0))
-                if t_val > MAX_YELT_TRIALS:
-                    raise ValueError(
-                        f"YELT CSV trial_id ({t_val:,}) exceeds the maximum allowed num_trials ({MAX_YELT_TRIALS:,})."
-                    )
-                if t_val > max_trial:
-                    max_trial = t_val
-            except (TypeError, ValueError) as exc:
-                if "exceeds the maximum allowed num_trials" in str(exc):
-                    raise
-                pass
-            if idx == 0 and rp_col and row.get(rp_col):
-                default_rp = str(row[rp_col]).strip()
-        num_trials = max(max_trial, 100) if max_trial >= MIN_YELT_TRIALS else 10_000
-        if truncated:
+        header_rows, rows = parse_csv_rows(raw_bytes)
+        if len(rows) > 200_000:
             raise ValueError(
                 "This CSV has more than 200,000 rows. The trial count is not taken from a partial read. "
                 "Upload a parquet catalogue or a shorter file."
             )
-        if not (MIN_YELT_TRIALS <= num_trials <= MAX_YELT_TRIALS):
-            raise ValueError(
-                f"YELT CSV num_trials ({num_trials:,}) must be between {MIN_YELT_TRIALS} and {MAX_YELT_TRIALS:,}."
-            )
+        default_rp = ""
+        if rp_col and rows[0].get(rp_col):
+            default_rp = str(rows[0][rp_col]).strip()
+        declared_trials = declared_trial_count_from_rows(rows, header_rows)
+        declared_unit = declared_unit_from_rows(rows, header_rows) or unit_from_header(loss_col)
         return (
             IntakeFileKind.YELT,
             DetectedYeltSpec(
@@ -275,7 +287,8 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
                 day_col=day_col,
                 region_peril_col=rp_col,
                 default_region_peril=default_rp,
-                num_trials=num_trials,
+                num_trials=declared_trials,
+                loss_unit=declared_unit,
             ),
             None,
         )
@@ -290,19 +303,28 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
         rows: list[EltRowInput] = []
         elt_num_trials = 10_000
         cumulative_rate = 0.0
-        text_stream = io.StringIO(raw_bytes.decode("utf-8-sig", errors="replace"))
-        dict_reader = csv.DictReader(text_stream)
-        for idx, row in enumerate(dict_reader):
-            if idx >= MAX_ELT_ROWS:
-                break
+        header_rows, parsed_rows = parse_csv_rows(raw_bytes)
+        if len(parsed_rows) > MAX_ELT_ROWS:
+            raise ValueError(
+                f"This ELT has more than {MAX_ELT_ROWS:,} rows. Split the catalogue and upload again."
+            )
+        for idx, row in enumerate(parsed_rows):
             try:
                 ev_id = int(float(row[event_col]))
                 rate = float(row[rate_col])
                 mean = float(row[val_col])
-            except (TypeError, ValueError, KeyError):
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ValueError(
+                    f"ELT row {idx + 2} has a blank or non-numeric event_id, annual_rate, or mean loss. "
+                    "Fix the row and upload the full catalogue again."
+                ) from exc
+            if rate <= 0:
                 continue
-            if rate <= 0 or mean < 0:
-                continue
+            if mean < 0:
+                raise ValueError(
+                    f"ELT row {idx + 2} has a negative mean_loss ({mean}). "
+                    "Use zero or positive losses and upload again."
+                )
             if not (rate == rate) or rate > MAX_ELT_ANNUAL_RATE:
                 raise ValueError(
                     f"ELT annual_rate ({rate}) exceeds the maximum allowed rate ({MAX_ELT_ANNUAL_RATE:g} events/year)."
@@ -315,7 +337,13 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
             sdi = _safe_float(row.get(sd_i_col), 0.0) if sd_i_col else 0.0
             sdc = _safe_float(row.get(sd_c_col), 0.0) if sd_c_col else 0.0
             mx = _safe_float(row.get(max_col), None) if max_col else None
-            rp = str(row.get(rp_col) or "US-FL-WS").strip() if rp_col else "US-FL-WS"
+            if not rp_col:
+                raise ValueError(
+                    "The ELT has no region-peril column. Add region_peril_key such as US-FL-WS. "
+                    "Rows are not mapped to US-FL-WS by default."
+                )
+            rp = str(row.get(rp_col) or "").strip()
+            require_known_region_peril(rp, row_label=f"ELT row {idx + 2}")
             day = int(_safe_float(row.get(day_col), 240.0) or 240) if day_col else 240
             rows.append(
                 EltRowInput(
@@ -325,12 +353,20 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
                     sd_indep=sdi or 0.0,
                     sd_corr=sdc or 0.0,
                     max_loss=mx,
-                    region_peril_key=rp or "US-FL-WS",
+                    region_peril_key=rp,
                     day_of_year=max(1, min(365, day)),
                 )
             )
         if rows:
-            return IntakeFileKind.ELT, None, DetectedEltSpec(rows=rows, num_trials=10_000)
+            header_unit = unit_from_header(val_col)
+            column_unit = declared_unit_from_rows(parsed_rows, header_rows)
+            if header_unit and column_unit and header_unit != column_unit:
+                raise ValueError(
+                    f"Loss unit declarations disagree ({header_unit}, {column_unit}). "
+                    "Use one unit on the column name and any loss_unit column."
+                )
+            elt_unit = column_unit or header_unit
+            return IntakeFileKind.ELT, None, DetectedEltSpec(rows=rows, num_trials=10_000, loss_unit=elt_unit)
 
     return None, None, None
 

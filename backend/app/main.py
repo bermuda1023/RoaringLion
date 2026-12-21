@@ -196,25 +196,26 @@ async def ingest_yelt_upload(
     file: UploadFile = File(...),
     name: str = Form(...),
     event_catalog_id: str = Form("SYNTH_CAT_V1"),
-    num_trials: int = Form(10_000),
+    num_trials: int | None = Form(None),
     currency: str = Form("USD"),
     trial_col: str = Form("trial_id"),
     event_col: str = Form("event_id"),
     loss_col: str = Form("loss_amount"),
     day_col: str | None = Form(None),
     region_peril_col: str | None = Form(None),
-    default_region_peril: str = Form("US-FL-WS"),
+    default_region_peril: str = Form(""),
     is_industry_catalog: bool = Form(False),
     region: str | None = Form(None),
     peril: str | None = Form(None),
     vendor: str | None = Form(None),
+    loss_unit: str | None = Form(None),
 ) -> SimSetDetail:
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file upload")
     if len(raw) > 200_000_000:
         raise HTTPException(status_code=413, detail="Upload exceeds 200 MB limit")
-    if not 1 <= num_trials <= 1_000_000:
+    if num_trials is not None and not 1 <= num_trials <= 1_000_000:
         raise HTTPException(status_code=422, detail="numTrials must be between 1 and 1,000,000")
     def _ingest_yelt() -> SimSetDetail:
         return SIM_STORE.ingest_yelt_bytes(
@@ -235,9 +236,13 @@ async def ingest_yelt_upload(
             region=region,
             peril=peril,
             vendor=vendor,
+            loss_unit=loss_unit,
         )
 
-    detail = await asyncio.to_thread(run_exclusive, _ingest_yelt)
+    try:
+        detail = await asyncio.to_thread(run_exclusive, _ingest_yelt)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
     return detail
 
@@ -246,7 +251,10 @@ async def ingest_yelt_upload(
 def ingest_elt(req: EltIngestRequest) -> SimSetDetail:
     if not req.rows:
         raise HTTPException(status_code=422, detail="ELT must contain at least one event row")
-    detail = SIM_STORE.ingest_elt(req, LINEAGE)
+    try:
+        detail = SIM_STORE.ingest_elt(req, LINEAGE)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
     return detail
 

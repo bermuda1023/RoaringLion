@@ -75,7 +75,13 @@ def simulate_elt_to_yelt(
         if row.max_loss is not None and row.max_loss > 0.0:
             sev = np.minimum(sev, row.max_loss)
 
-        rp_id = RP_TO_ID.get(row.region_peril_key, 0)
+        key = (row.region_peril_key or "").strip()
+        if key not in RP_TO_ID:
+            raise ValueError(
+                f"Unknown ELT region-peril code '{row.region_peril_key}'. "
+                "Use a platform code such as US-FL-WS. Unknown codes are not priced as Florida wind."
+            )
+        rp_id = RP_TO_ID[key]
         day = int(max(1, min(365, row.day_of_year)))
 
         t_parts.append(t_arr)

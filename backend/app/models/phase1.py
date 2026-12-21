@@ -462,7 +462,7 @@ class EltRowInput(CamelModel):
     sd_indep: float = 0.0
     sd_corr: float = 0.0
     max_loss: float | None = None
-    region_peril_key: str = "US-FL-WS"
+    region_peril_key: str = ""
     day_of_year: int = 240
 
 
@@ -477,6 +477,7 @@ class EltIngestRequest(CamelModel):
     region: str | None = None
     peril: str | None = None
     vendor: str | None = None
+    loss_unit: str | None = None
     rows: list[EltRowInput]
 
 
@@ -498,6 +499,7 @@ class SimSetDetail(SimSetSummary):
     is_industry_catalog: bool = False
     expected_annual_loss: float | None = None
     loss_files: list[LossFileRecord] = []
+    warnings: list[str] = []
     manifest: RunManifest | None = None
 
 

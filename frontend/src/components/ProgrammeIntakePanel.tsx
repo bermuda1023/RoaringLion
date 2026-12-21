@@ -131,7 +131,10 @@ export function ProgrammeIntakePanel({
         attachToProgramme
         programmeId={programmeId}
         programmeLabel={programmeLabel}
-        onBusyChange={setUploading}
+        onBusyChange={(busy) => {
+          setUploading(busy);
+          if (busy) setBanner(null);
+        }}
         onDraftCreated={(draft) => {
           setBanner(`Attached ${draft.sourceFilename}.`);
           setActionError(null);

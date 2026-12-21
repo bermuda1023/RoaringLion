@@ -99,6 +99,7 @@ from app.services.intake_parsers import (
     _line_is_portfolio_summary,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.loss_catalogue import resolve_loss_unit
 from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
 from app.services.sim_sets import SimSetStore
 
@@ -1667,6 +1668,8 @@ class SubmissionIntakeService:
         attach_to_programme: bool = False,
         refresh_notes: bool = True,
         gate_held: bool = False,
+        num_trials: int | None = None,
+        loss_unit: str | None = None,
     ) -> SubmissionDraftOut:
         """Process one submission file through the unified pipeline and save a PENDING_REVIEW draft.
 
@@ -1694,6 +1697,8 @@ class SubmissionIntakeService:
                 explicit_programme_id=explicit_programme_id,
                 attach_to_programme=attach_to_programme,
                 refresh_notes=refresh_notes,
+                num_trials=num_trials,
+                loss_unit=loss_unit,
             )
         with ingest_lock:
             return self._ingest_file_holding_gate(
@@ -1713,6 +1718,8 @@ class SubmissionIntakeService:
                 explicit_programme_id=explicit_programme_id,
                 attach_to_programme=attach_to_programme,
                 refresh_notes=refresh_notes,
+                num_trials=num_trials,
+                loss_unit=loss_unit,
             )
 
     def _ingest_file_holding_gate(
@@ -1734,6 +1741,8 @@ class SubmissionIntakeService:
         explicit_programme_id: str | None = None,
         attach_to_programme: bool = False,
         refresh_notes: bool = True,
+        num_trials: int | None = None,
+        loss_unit: str | None = None,
     ) -> SubmissionDraftOut:
         """Ingest one file. Caller holds the one-at-a-time slot.
 
@@ -1812,6 +1821,7 @@ class SubmissionIntakeService:
         draft_id = f"sub-{uuid.uuid4().hex[:10]}"
 
         sim_set_id = attach_sim_set_id
+        created_sim_id: str | None = None
         loss_files: list[LossFileRecord] = []
         extracted = parsed.extracted
         overall_conf = parsed.overall_confidence
@@ -1819,16 +1829,17 @@ class SubmissionIntakeService:
         # YELT / ELT modelling files skip any LLM and go directly through existing SimSetStore ingest
         if parsed.file_kind == IntakeFileKind.YELT and parsed.yelt_spec is not None:
             spec = parsed.yelt_spec
-            if not (MIN_YELT_TRIALS <= spec.num_trials <= MAX_YELT_TRIALS):
+            declared_trials = num_trials if num_trials not in (None, 0) else spec.num_trials
+            if declared_trials is not None and not (MIN_YELT_TRIALS <= declared_trials <= MAX_YELT_TRIALS):
                 raise ValueError(
-                    f"YELT num_trials ({spec.num_trials:,}) must be between {MIN_YELT_TRIALS} and {MAX_YELT_TRIALS:,}."
+                    f"YELT num_trials ({declared_trials:,}) must be between {MIN_YELT_TRIALS} and {MAX_YELT_TRIALS:,}."
                 )
             sim_detail = self.sim_store.ingest_yelt_bytes(
                 raw_bytes=raw_bytes,
                 filename=filename,
                 name=f"Submission YELT — {Path(filename).stem}",
                 event_catalog_id="SUBMISSION_YELT",
-                num_trials=spec.num_trials,
+                num_trials=declared_trials,
                 currency=spec.currency,
                 trial_col=spec.trial_col,
                 event_col=spec.event_col,
@@ -1838,8 +1849,10 @@ class SubmissionIntakeService:
                 default_region_peril=spec.default_region_peril,
                 is_industry_catalog=False,
                 lineage=self.lineage,
+                loss_unit=loss_unit or spec.loss_unit,
             )
             sim_set_id = sim_detail.sim_set_id
+            created_sim_id = sim_set_id
             loss_files = list(sim_detail.loss_files)
             extracted = IntakeExtractedData(
                 cedent_name="",
@@ -1848,12 +1861,21 @@ class SubmissionIntakeService:
                 region_perils=list(sim_detail.region_perils),
                 perils=[p.value for p in _valid_peril_codes([], sim_detail.region_perils)],
                 field_confidence={"lossSource": 0.99, "regionPerils": 0.98},
+                warnings=list(sim_detail.warnings or []),
                 raw_excerpt=f"Ingested YELT '{filename}' ({sim_detail.total_events} events, {sim_detail.num_trials} trials, AAL {sim_detail.expected_annual_loss})",
             )
             overall_conf = 0.98
 
         elif parsed.file_kind == IntakeFileKind.ELT and parsed.elt_spec is not None:
             spec = parsed.elt_spec
+            # The drop-in trial field is the YELT catalogue length. It is not the ELT simulation length.
+            resolved_unit = None
+            if loss_unit or spec.loss_unit:
+                resolved_unit = resolve_loss_unit(
+                    declared=loss_unit,
+                    header_unit=spec.loss_unit,
+                    column_unit=None,
+                )
             sim_detail = self.sim_store.ingest_elt(
                 EltIngestRequest(
                     name=f"Submission ELT — {Path(filename).stem}",
@@ -1861,10 +1883,12 @@ class SubmissionIntakeService:
                     num_trials=spec.num_trials,
                     currency=spec.currency,
                     rows=spec.rows,
+                    loss_unit=resolved_unit,
                 ),
                 self.lineage,
             )
             sim_set_id = sim_detail.sim_set_id
+            created_sim_id = sim_set_id
             loss_files = list(sim_detail.loss_files)
             extracted = IntakeExtractedData(
                 cedent_name="",
@@ -1873,118 +1897,135 @@ class SubmissionIntakeService:
                 region_perils=list(sim_detail.region_perils),
                 perils=[p.value for p in _valid_peril_codes([], sim_detail.region_perils)],
                 field_confidence={"lossSource": 0.97, "regionPerils": 0.96},
+                warnings=list(sim_detail.warnings or []),
                 raw_excerpt=f"Ingested ELT '{filename}' ({len(spec.rows)} ELT events -> {sim_detail.total_events} simulated events, AAL {sim_detail.expected_annual_loss})",
             )
             overall_conf = 0.96
 
         # Resolve target programme. Callers that already decided (email message, watched folder)
         # pass match_status so a second pass cannot route one file onto a different programme.
-        caller_target = target_programme_id
-        matched_contract: ContractFull | None = None
-        stored_candidates = list(match_candidates or [])
-        if match_status is None:
-            if caller_target:
-                match_status = IntakeMatchStatus.EXPLICIT.value
+        try:
+            caller_target = target_programme_id
+            matched_contract: ContractFull | None = None
+            stored_candidates = list(match_candidates or [])
+            if match_status is None:
+                if caller_target:
+                    match_status = IntakeMatchStatus.EXPLICIT.value
+                    stored_candidates = []
+                elif skip_auto_match:
+                    match_status = IntakeMatchStatus.UNMATCHED.value
+                    stored_candidates = []
+                elif door in (IntakeDoor.EMAIL, IntakeDoor.DROP_IN):
+                    decision = self.decide_programme_match(
+                        hint_subject,
+                        filename,
+                        extracted.cedent_name,
+                        extracted.programme_name,
+                    )
+                    match_status = decision.status
+                    stored_candidates = decision.candidates if decision.status == IntakeMatchStatus.AMBIGUOUS.value else []
+                    if decision.status == IntakeMatchStatus.MATCHED.value and decision.programme_id:
+                        target_programme_id = decision.programme_id
+                else:
+                    match_status = IntakeMatchStatus.UNMATCHED.value
+                    stored_candidates = []
+            elif match_status != IntakeMatchStatus.AMBIGUOUS.value:
                 stored_candidates = []
-            elif skip_auto_match:
-                match_status = IntakeMatchStatus.UNMATCHED.value
-                stored_candidates = []
-            elif door in (IntakeDoor.EMAIL, IntakeDoor.DROP_IN):
-                decision = self.decide_programme_match(
-                    hint_subject,
-                    filename,
-                    extracted.cedent_name,
-                    extracted.programme_name,
+
+            if target_programme_id:
+                matched_contract = self.contract_store.get_contract(target_programme_id)
+
+            if matched_contract and not extracted.cedent_name:
+                extracted.cedent_name = matched_contract.cedent_name
+            if matched_contract and (parsed.file_kind in (IntakeFileKind.YELT, IntakeFileKind.ELT)):
+                extracted.programme_name = matched_contract.programme_name
+                extracted.inception_date = matched_contract.inception_date
+                extracted.expiry_date = matched_contract.expiry_date
+                extracted.treaty_year = matched_contract.treaty_year
+                extracted.renewal_period = matched_contract.renewal_period
+            elif not extracted.cedent_name:
+                extracted.cedent_name = f"{Path(filename).stem.replace('_', ' ').title()} Cedent (Draft)"
+
+            # A slip with no loss file does not inherit the house catalogue.
+            # A matched programme keeps the loss file already stored on it.
+            if not sim_set_id:
+                sim_set_id = (matched_contract.sim_set_id if matched_contract else "") or ""
+            if not loss_files:
+                _, loss_files = self._sim_set_metadata(sim_set_id)
+
+            available_rps = {lf.region_peril for lf in loss_files}
+            missing_rps = [rp for rp in extracted.region_perils if available_rps and rp not in available_rps]
+            if missing_rps:
+                extracted.warnings.append(
+                    f"Region/peril key(s) {', '.join(missing_rps)} are not in loss source '{sim_set_id}' "
+                    f"(available: {', '.join(sorted(available_rps))})."
                 )
-                match_status = decision.status
-                stored_candidates = decision.candidates if decision.status == IntakeMatchStatus.AMBIGUOUS.value else []
-                if decision.status == IntakeMatchStatus.MATCHED.value and decision.programme_id:
-                    target_programme_id = decision.programme_id
-            else:
-                match_status = IntakeMatchStatus.UNMATCHED.value
-                stored_candidates = []
-        elif match_status != IntakeMatchStatus.AMBIGUOUS.value:
-            stored_candidates = []
 
-        if target_programme_id:
-            matched_contract = self.contract_store.get_contract(target_programme_id)
-
-        if matched_contract and not extracted.cedent_name:
-            extracted.cedent_name = matched_contract.cedent_name
-        if matched_contract and (parsed.file_kind in (IntakeFileKind.YELT, IntakeFileKind.ELT)):
-            extracted.programme_name = matched_contract.programme_name
-            extracted.inception_date = matched_contract.inception_date
-            extracted.expiry_date = matched_contract.expiry_date
-            extracted.treaty_year = matched_contract.treaty_year
-            extracted.renewal_period = matched_contract.renewal_period
-        elif not extracted.cedent_name:
-            extracted.cedent_name = f"{Path(filename).stem.replace('_', ' ').title()} Cedent (Draft)"
-
-        # A slip with no loss file does not inherit the house catalogue.
-        # A matched programme keeps the loss file already stored on it.
-        if not sim_set_id:
-            sim_set_id = (matched_contract.sim_set_id if matched_contract else "") or ""
-        if not loss_files:
-            _, loss_files = self._sim_set_metadata(sim_set_id)
-
-        available_rps = {lf.region_peril for lf in loss_files}
-        missing_rps = [rp for rp in extracted.region_perils if available_rps and rp not in available_rps]
-        if missing_rps:
-            extracted.warnings.append(
-                f"Region/peril key(s) {', '.join(missing_rps)} are not in loss source '{sim_set_id}' "
-                f"(available: {', '.join(sorted(available_rps))})."
+            graph = self.sketch_draft_graph(
+                draft_id=draft_id,
+                extracted=extracted,
+                sim_set_id=sim_set_id,
+                loss_files=loss_files,
+                target_programme_id=target_programme_id,
             )
 
-        graph = self.sketch_draft_graph(
-            draft_id=draft_id,
-            extracted=extracted,
-            sim_set_id=sim_set_id,
-            loss_files=loss_files,
-            target_programme_id=target_programme_id,
-        )
-
-        resolved_group = group_id or f"grp-drop-{draft_id}"
-        rec = SubmissionDraftRecord(
-            draft_id=draft_id,
-            door=door.value,
-            status=IntakeDraftStatus.PENDING_REVIEW.value,
-            target_programme_id=target_programme_id,
-            confirmed_programme_id=None,
-            source_filename=filename,
-            source_file_type=parsed.file_kind.value,
-            source_ref=source_ref or filename,
-            source_hash=source_hash,
-            group_id=resolved_group,
-            group_label=(group_label or filename)[:300],
-            match_status=match_status or "",
-            match_candidates_json=json.dumps([item.model_dump() for item in stored_candidates]),
-            sim_set_id=sim_set_id,
-            overall_confidence=overall_conf,
-            extracted_json=extracted.model_dump_json(),
-            graph_json=graph.model_dump_json(),
-        )
-        with get_session() as db:
-            try:
-                db.add(rec)
-                if dedup_key:
-                    db.add(
-                        WatchedIngestionRecord(
-                            door=door.value,
-                            programme_id=target_programme_id,
-                            external_key=dedup_key,
-                            draft_id=draft_id,
+            resolved_group = group_id or f"grp-drop-{draft_id}"
+            rec = SubmissionDraftRecord(
+                draft_id=draft_id,
+                door=door.value,
+                status=IntakeDraftStatus.PENDING_REVIEW.value,
+                target_programme_id=target_programme_id,
+                confirmed_programme_id=None,
+                source_filename=filename,
+                source_file_type=parsed.file_kind.value,
+                source_ref=source_ref or filename,
+                source_hash=source_hash,
+                group_id=resolved_group,
+                group_label=(group_label or filename)[:300],
+                match_status=match_status or "",
+                match_candidates_json=json.dumps([item.model_dump() for item in stored_candidates]),
+                sim_set_id=sim_set_id,
+                overall_confidence=overall_conf,
+                extracted_json=extracted.model_dump_json(),
+                graph_json=graph.model_dump_json(),
+            )
+        except Exception:
+            if created_sim_id:
+                self.sim_store.discard_sim_set(created_sim_id)
+            raise
+        try:
+            with get_session() as db:
+                try:
+                    db.add(rec)
+                    if dedup_key:
+                        db.add(
+                            WatchedIngestionRecord(
+                                door=door.value,
+                                programme_id=target_programme_id,
+                                external_key=dedup_key,
+                                draft_id=draft_id,
+                            )
                         )
-                    )
-                db.commit()
-                db.refresh(rec)
-            except IntegrityError:
-                db.rollback()
-                if dedup_key:
-                    existing = self._get_draft_by_dedup_key(dedup_key)
-                    if existing is not None:
-                        sized = self._apply_group_sizes([existing])[0]
-                        return _present(self._mark_reused(sized))
-                raise
+                    db.commit()
+                    db.refresh(rec)
+                except IntegrityError:
+                    db.rollback()
+                    if created_sim_id:
+                        self.sim_store.discard_sim_set(created_sim_id)
+                        created_sim_id = None
+                    if dedup_key:
+                        existing = self._get_draft_by_dedup_key(dedup_key)
+                        if existing is not None:
+                            sized = self._apply_group_sizes([existing])[0]
+                            return _present(self._mark_reused(sized))
+                    raise
+                except Exception:
+                    db.rollback()
+                    raise
+        except Exception:
+            if created_sim_id:
+                self.sim_store.discard_sim_set(created_sim_id)
+            raise
 
         # Persist raw document bytes for non-YELT/ELT submissions so downstream hooks
         # (e.g. per-client claims extraction) can re-parse the original Excel/PDF/text file.

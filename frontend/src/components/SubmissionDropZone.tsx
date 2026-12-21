@@ -24,6 +24,8 @@ export function SubmissionDropZone({
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lossUnit, setLossUnit] = useState('');
+  const [numTrials, setNumTrials] = useState('');
 
   const handleFiles = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
@@ -32,7 +34,10 @@ export function SubmissionDropZone({
     onBusyChange?.(true);
     try {
       for (const file of Array.from(files)) {
-        const draft = await intakeApi.uploadDropIn(file, programmeId, attachToProgramme);
+        const draft = await intakeApi.uploadDropIn(file, programmeId, attachToProgramme, {
+          lossUnit: lossUnit || undefined,
+          numTrials: numTrials.trim() === '' ? undefined : Number(numTrials),
+        });
         onDraftCreated(draft);
       }
     } catch (err) {
@@ -102,6 +107,40 @@ export function SubmissionDropZone({
             </>
           )}
         </div>
+      </div>
+      <div
+        style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <label style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Loss unit
+          <select
+            aria-label="Loss unit"
+            value={lossUnit}
+            onChange={(e) => setLossUnit(e.target.value)}
+            style={{ marginLeft: 6 }}
+          >
+            <option value="">Declare or use file header</option>
+            <option value="USD_M">Millions ($M)</option>
+            <option value="USD">Dollars</option>
+            <option value="USD_B">Billions ($B)</option>
+          </select>
+        </label>
+        <label style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          YELT trials
+          <input
+            aria-label="YELT trial count"
+            type="number"
+            min={1}
+            value={numTrials}
+            placeholder="Required if sparse"
+            onChange={(e) => setNumTrials(e.target.value)}
+            style={{ width: 120, marginLeft: 6 }}
+          />
+        </label>
+        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          YELT and ELT uploads need a declared unit. Sparse YELTs also need the catalogue trial count. Amounts are never rescaled from size.
+        </span>
       </div>
       {error && (
         <div

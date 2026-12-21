@@ -93,6 +93,8 @@ def create_intake_router(
         programme_id: str | None = Form(default=None),
         attach_sim_set_id: str | None = Form(default=None),
         attach: bool = Form(default=False),
+        num_trials: int | None = Form(default=None),
+        loss_unit: str | None = Form(default=None),
     ) -> SubmissionDraftOut:
         # Take the single ingest slot before reading the body, so a second upload
         # waits without a second copy of the file in memory. The wait is in a
@@ -115,6 +117,8 @@ def create_intake_router(
                         attach_to_programme=bool(attach and programme_id),
                         refresh_notes=False,
                         gate_held=True,
+                        num_trials=num_trials,
+                        loss_unit=loss_unit,
                     )
                 )
             except KeyError as exc:

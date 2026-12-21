@@ -91,6 +91,7 @@ def test_elt_upload_records_one_file_per_declared_region_and_peril():
         json={
             "name": "RMS Florida",
             "numTrials": 20,
+            "lossUnit": "USD_M",
             "region": "US-FL",
             "peril": "WS",
             "vendor": "RMS",
@@ -109,6 +110,7 @@ def test_elt_upload_records_one_file_per_declared_region_and_peril():
         json={
             "name": "Undeclared",
             "numTrials": 20,
+            "lossUnit": "USD_M",
             "rows": [
                 {"eventId": 1, "annualRate": 0.1, "meanLoss": 10.0, "regionPerilKey": "US-FL-WS"},
                 {"eventId": 2, "annualRate": 0.1, "meanLoss": 8.0, "regionPerilKey": "US-TX-WS"},

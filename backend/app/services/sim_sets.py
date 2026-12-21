@@ -21,6 +21,20 @@ from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, generat
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
 from app.models.phase1 import EltIngestRequest, LossFileRecord, SimSetDetail
+from app.services.loss_catalogue import (
+    CatalogueError,
+    check_elt_rows,
+    check_yelt_arrays,
+    convert_elt_row_units,
+    declared_trial_count_from_rows,
+    declared_unit_from_rows,
+    find_named_col,
+    parse_csv_rows,
+    unit_from_header,
+    LOSS_COL_ALIASES,
+    TRIAL_COUNT_COLS,
+    UNIT_COLS,
+)
 from app.services.loss_files import files_from_keys, files_from_stored, loss_file
 from app.services.lineage import LineageRegistry, canonical_hash
 
@@ -209,6 +223,26 @@ class SimSetStore:
         self.remember_yelt(table)
         return rec
 
+    def discard_sim_set(self, sim_set_id: str) -> None:
+        """Remove a sim set that failed after persist so a rejected upload leaves nothing behind."""
+        sid = (sim_set_id or "").strip()
+        if not sid:
+            return
+        self._cache.pop(sid, None)
+        path = _sim_dir() / f"{sid}.parquet"
+        with get_session() as db:
+            rec = db.get(SimSetRecord, sid)
+            stored = Path(rec.parquet_path) if rec and rec.parquet_path else path
+            if rec:
+                db.delete(rec)
+                db.commit()
+        for candidate in {path, stored}:
+            try:
+                if candidate.exists():
+                    candidate.unlink()
+            except OSError:
+                pass
+
     def get_yelt(self, sim_set_id: str) -> YeltTable:
         cached = self._cache.get(sim_set_id)
         if cached is not None:
@@ -260,6 +294,7 @@ class SimSetStore:
                         parquet_path=r.parquet_path,
                         is_industry_catalog=r.is_industry_catalog,
                         expected_annual_loss=aal,
+                        warnings=[],
                     )
                 )
             return out
@@ -271,7 +306,7 @@ class SimSetStore:
         filename: str,
         name: str,
         event_catalog_id: str,
-        num_trials: int,
+        num_trials: int | None,
         currency: str,
         trial_col: str,
         event_col: str,
@@ -284,24 +319,75 @@ class SimSetStore:
         region: str | None = None,
         peril: str | None = None,
         vendor: str | None = None,
+        loss_unit: str | None = None,
     ) -> SimSetDetail:
         import polars as pl
 
-        if not (1 <= int(num_trials) <= 1_000_000):
-            raise ValueError(f"num_trials ({num_trials}) must be between 1 and 1,000,000.")
+        header_unit = None
+        column_unit = None
+        file_trials = None
+        csv_rows: list[dict[str, str]] | None = None
+        header: list[str] = []
 
         if filename.lower().endswith(".parquet"):
             df = pl.read_parquet(io.BytesIO(raw_bytes))
+            header = list(df.columns)
         else:
-            df = pl.read_csv(io.BytesIO(raw_bytes))
+            header, csv_rows = parse_csv_rows(raw_bytes)
+            df = pl.DataFrame(csv_rows)
+            file_trials = declared_trial_count_from_rows(csv_rows, header)
+            column_unit = declared_unit_from_rows(csv_rows, header)
 
-        trial_ids = df[trial_col].cast(pl.UInt32).to_numpy()
-        event_ids = df[event_col].cast(pl.UInt64).to_numpy()
-        losses = df[loss_col].cast(pl.Float64).to_numpy()
-        if trial_ids.size and (int(trial_ids.min()) < 1 or int(trial_ids.max()) > int(num_trials)):
-            raise ValueError(
-                f"trial_id values must be between 1 and num_trials ({int(num_trials):,})."
+        if trial_col not in df.columns:
+            found = find_named_col(header, {"trial_id", "trial", "sim_year", "simulation_year", "year_id"})
+            if found:
+                trial_col = found
+        if event_col not in df.columns:
+            found = find_named_col(header, {"event_id", "eventid", "event", "evt_id"})
+            if found:
+                event_col = found
+        if loss_col not in df.columns:
+            found = find_named_col(header, LOSS_COL_ALIASES)
+            if found:
+                loss_col = found
+        if trial_col not in df.columns or event_col not in df.columns or loss_col not in df.columns:
+            raise CatalogueError(
+                "The file is missing trial_id, event_id, or a loss column. "
+                "Name the columns on the upload form, or use trial_id, event_id, day_of_year, region_peril_key, and loss_m."
             )
+        header_unit = unit_from_header(loss_col)
+
+        if filename.lower().endswith(".parquet"):
+            count_col = find_named_col(header, TRIAL_COUNT_COLS)
+            if count_col:
+                vals = {int(v) for v in df[count_col].to_list() if v is not None}
+                if len(vals) != 1:
+                    raise CatalogueError("Parquet num_trials column must contain one catalogue length.")
+                file_trials = vals.pop()
+            unit_col = find_named_col(header, UNIT_COLS)
+            if unit_col:
+                units = {str(v) for v in df[unit_col].to_list() if v is not None}
+                if len(units) != 1:
+                    raise CatalogueError("Parquet loss_unit column must contain one unit.")
+                column_unit = units.pop()
+
+        declared_trials = num_trials if num_trials not in (None, 0) else file_trials
+        if num_trials not in (None, 0) and file_trials is not None and int(num_trials) != int(file_trials):
+            raise CatalogueError(
+                f"Declared trial count {int(num_trials):,} does not match the file num_trials column ({int(file_trials):,}). "
+                "Use one catalogue length."
+            )
+
+        try:
+            trial_ids = df[trial_col].cast(pl.Int64).to_numpy()
+            event_ids = df[event_col].cast(pl.UInt64).to_numpy()
+            raw_losses = df[loss_col].cast(pl.Float64).to_numpy()
+        except Exception as exc:
+            raise CatalogueError(
+                "trial_id, event_id, or loss values could not be read as numbers. "
+                "Fix blank or text cells and upload the full catalogue again."
+            ) from exc
+
         day_name = day_col if day_col and day_col in df.columns else None
         if day_name is None:
             for candidate in ("day_of_year", "day", "doy"):
@@ -309,28 +395,59 @@ class SimSetStore:
                     day_name = candidate
                     break
         if day_name is None:
-            raise ValueError("A day_of_year column is required (1–365). A missing day is not filled in.")
-        days = df[day_name].cast(pl.UInt16).to_numpy()
-        if days.size and (int(days.min()) < 1 or int(days.max()) > 365):
-            raise ValueError("day_of_year must be between 1 and 365.")
+            raise CatalogueError("A day_of_year column is required (1–365). A missing day is not filled in.")
+        days = df[day_name].cast(pl.Int64).to_numpy()
 
         declared_region = (region or "").strip()
         declared_peril = (peril or "").strip()
         declared = bool(declared_region and declared_peril)
-        if declared and not (region_peril_col and region_peril_col in df.columns):
+        rp_name = region_peril_col if region_peril_col and region_peril_col in df.columns else None
+        if rp_name is None:
+            rp_name = find_named_col(header, {"region_peril_key", "region_peril", "regionperil", "peril_region", "zone_peril"})
+        rp_strs: list[str] | None = None
+        if rp_name:
+            rp_strs = [str(s).strip() if s is not None else "" for s in df[rp_name].to_list()]
+        elif declared:
             default_region_peril = f"{declared_region}-{declared_peril}"
-        if region_peril_col and region_peril_col in df.columns and not declared:
-            rp_strs = [str(s) for s in df[region_peril_col].cast(pl.Utf8).to_list()]
-            unknown = sorted({s for s in rp_strs if s not in RP_TO_ID})
-            if unknown:
-                raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown[:8])}.")
+        elif default_region_peril and default_region_peril in RP_TO_ID and default_region_peril != "US-FL-WS":
+            pass
+        else:
+            # A missing region-peril column is not filled in as Florida wind.
+            if not declared:
+                raise CatalogueError(
+                    "The YELT has no region-peril column. Add region_peril_key, or declare the region and peril on the upload. "
+                    "Rows are not mapped to US-FL-WS by default."
+                )
+
+        check = check_yelt_arrays(
+            trial_ids=[int(t) for t in trial_ids],
+            losses=[float(v) for v in raw_losses],
+            days=[int(d) for d in days],
+            region_perils=rp_strs,
+            declared_trials=int(declared_trials) if declared_trials not in (None, 0) else None,
+            declared_unit=loss_unit,
+            header_unit=header_unit,
+            column_unit=column_unit,
+            industry=is_industry_catalog,
+        )
+        num_trials = check.num_trials
+        losses = np.asarray(check.losses_stored, dtype=np.float64)
+
+        if rp_strs is not None:
             rp_ids = np.array([RP_TO_ID[s] for s in rp_strs], dtype=np.int32)
             file_keys = [s for s in rp_strs if s]
         else:
             if default_region_peril not in RP_TO_ID:
-                raise ValueError(f"Unknown region-peril code '{default_region_peril}'.")
+                raise CatalogueError(
+                    f"Unknown region-peril code '{default_region_peril}'. Use a platform code such as US-FL-WS."
+                )
             rp_ids = np.full(len(losses), RP_TO_ID[default_region_peril], dtype=np.int32)
             file_keys = [default_region_peril]
+
+        if declared and rp_strs is not None:
+            declared_key = f"{declared_region}-{declared_peril}"
+            if declared_key not in RP_TO_ID:
+                raise CatalogueError(f"Unknown declared region-peril '{declared_key}'.")
 
         order = np.lexsort((event_ids, days, trial_ids))
         trial_ids = np.ascontiguousarray(trial_ids[order], dtype=np.uint32)
@@ -364,18 +481,21 @@ class SimSetStore:
             uploaded = [loss_file(sim_set_id=sim_id, name=name, region=declared_region, peril=declared_peril, vendor=vendor)]
         else:
             uploaded = files_from_keys(file_keys, sim_set_id=sim_id, name=name, vendor=vendor)
-        with get_session() as db:
-            rec = self._persist(db, table, SimSetFormat.YELT, is_industry=is_industry_catalog, loss_files=uploaded, vendor=vendor)
-            db.commit()
-
-        aal = round(float(losses.sum()) / max(num_trials, 1), 4)
-        manifest = lineage.record_manifest(
-            run_type="SIM_SET_INGEST_YELT",
-            input_hashes={"upload": chash},
-            parameters={"filename": filename, "num_trials": num_trials, "event_catalog_id": event_catalog_id},
-            output_payload={"sim_set_id": sim_id, "aal": aal, "total_events": int(len(losses))},
-            breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=chash)],
-        )
+        try:
+            with get_session() as db:
+                rec = self._persist(db, table, SimSetFormat.YELT, is_industry=is_industry_catalog, loss_files=uploaded, vendor=vendor)
+                db.commit()
+            aal = round(float(losses.sum()) / max(num_trials, 1), 4)
+            manifest = lineage.record_manifest(
+                run_type="SIM_SET_INGEST_YELT",
+                input_hashes={"upload": chash},
+                parameters={"filename": filename, "num_trials": num_trials, "event_catalog_id": event_catalog_id, "loss_unit": check.loss_unit},
+                output_payload={"sim_set_id": sim_id, "aal": aal, "total_events": int(len(losses)), "warnings": check.warnings},
+                breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=chash)],
+            )
+        except Exception:
+            self.discard_sim_set(sim_id)
+            raise
         return SimSetDetail(
             sim_set_id=rec.sim_set_id,
             name=rec.name,
@@ -390,45 +510,62 @@ class SimSetStore:
             parquet_path=rec.parquet_path,
             is_industry_catalog=rec.is_industry_catalog,
             expected_annual_loss=aal,
+            warnings=check.warnings,
             manifest=manifest,
         )
 
     def ingest_elt(self, req: EltIngestRequest, lineage: LineageRegistry) -> SimSetDetail:
+        declared_region = (req.region or "").strip()
+        declared_peril = (req.peril or "").strip()
+        declared_key = f"{declared_region}-{declared_peril}" if declared_region and declared_peril else None
+        unit, warnings = check_elt_rows(
+            req.rows,
+            declared_unit=req.loss_unit,
+            header_unit=None,
+            industry=req.is_industry_catalog,
+            declared_region_peril=declared_key,
+        )
+        converted = [row.model_copy() for row in req.rows]
+        for row in converted:
+            convert_elt_row_units(row, unit, industry=req.is_industry_catalog)
+            if declared_key and not (row.region_peril_key or "").strip():
+                row.region_peril_key = declared_key
         sim_id = f"{'ind' if req.is_industry_catalog else 'sim'}-elt-{uuid.uuid4().hex[:8]}"
         table, theoretical_aal = simulate_elt_to_yelt(
             sim_set_id=sim_id,
             name=req.name,
             event_catalog_id=req.event_catalog_id,
-            rows=req.rows,
+            rows=converted,
             num_trials=req.num_trials,
             currency=req.currency,
             seed=req.seed,
         )
-        declared_region = (req.region or "").strip()
-        declared_peril = (req.peril or "").strip()
         if declared_region and declared_peril:
             uploaded = [loss_file(
                 sim_set_id=sim_id, name=req.name, region=declared_region, peril=declared_peril, vendor=req.vendor,
             )]
         else:
             uploaded = files_from_keys(
-                [row.region_peril_key for row in req.rows],
+                [row.region_peril_key for row in converted],
                 sim_set_id=sim_id,
                 name=req.name,
                 vendor=req.vendor,
             )
-        with get_session() as db:
-            rec = self._persist(db, table, SimSetFormat.ELT, is_industry=req.is_industry_catalog, loss_files=uploaded, vendor=req.vendor)
-            db.commit()
-
-        sim_aal = round(float(table.losses.sum()) / max(req.num_trials, 1), 4)
-        manifest = lineage.record_manifest(
-            run_type="SIM_SET_INGEST_ELT",
-            input_hashes={"elt_rows": canonical_hash([r.model_dump() for r in req.rows])},
-            parameters={"num_trials": req.num_trials, "seed": req.seed, "event_catalog_id": req.event_catalog_id},
-            output_payload={"sim_set_id": sim_id, "simulated_aal": sim_aal, "theoretical_aal": round(theoretical_aal, 4)},
-            breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=req.name, content_hash=table.content_hash)],
-        )
+        try:
+            with get_session() as db:
+                rec = self._persist(db, table, SimSetFormat.ELT, is_industry=req.is_industry_catalog, loss_files=uploaded, vendor=req.vendor)
+                db.commit()
+            sim_aal = round(float(table.losses.sum()) / max(req.num_trials, 1), 4)
+            manifest = lineage.record_manifest(
+                run_type="SIM_SET_INGEST_ELT",
+                input_hashes={"elt_rows": canonical_hash([r.model_dump() for r in req.rows])},
+                parameters={"num_trials": req.num_trials, "seed": req.seed, "event_catalog_id": req.event_catalog_id, "loss_unit": unit},
+                output_payload={"sim_set_id": sim_id, "simulated_aal": sim_aal, "theoretical_aal": round(theoretical_aal, 4), "warnings": warnings},
+                breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=req.name, content_hash=table.content_hash)],
+            )
+        except Exception:
+            self.discard_sim_set(sim_id)
+            raise
         return SimSetDetail(
             sim_set_id=rec.sim_set_id,
             name=rec.name,
@@ -443,6 +580,7 @@ class SimSetStore:
             parquet_path=rec.parquet_path,
             is_industry_catalog=rec.is_industry_catalog,
             expected_annual_loss=sim_aal,
+            warnings=warnings,
             manifest=manifest,
         )
 

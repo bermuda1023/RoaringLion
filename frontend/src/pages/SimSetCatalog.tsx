@@ -14,7 +14,9 @@ export function SimSetCatalog() {
   const [lossCol, setLossCol] = useState('');
   const [rpCol, setRpCol] = useState('');
   const [numTrials, setNumTrials] = useState<number | ''>('');
+  const [lossUnit, setLossUnit] = useState('');
   const [file, setFile] = useState<File | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [sort, setSort] = useState<TableSort | null>(null);
   const onSort = (column: string) => setSort((current) => toggleSort(current, column));
   const simSets = sortBy(simSetsQ.data ?? [], sort, (s, column) => {
@@ -43,6 +45,7 @@ export function SimSetCatalog() {
   });
 
   const uploadMut = useMutation({
+    onMutate: () => setWarnings([]),
     mutationFn: () => {
       if (!file) throw new Error('Select a CSV or Parquet file first');
       const fd = new FormData();
@@ -53,12 +56,17 @@ export function SimSetCatalog() {
       fd.append('event_col', eventCol);
       fd.append('loss_col', lossCol);
       fd.append('region_peril_col', rpCol);
+      fd.append('loss_unit', lossUnit);
       return api.ingestYeltFile(fd);
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['simSets'] }),
+    onSuccess: (detail) => {
+      setWarnings(detail.warnings ?? []);
+      qc.invalidateQueries({ queryKey: ['simSets'] });
+    },
   });
 
   const sampleEltMut = useMutation({
+    onMutate: () => setWarnings([]),
     mutationFn: () =>
       api.ingestElt({
         name: 'Sample Vendor ELT -> 50k YELT',
@@ -66,13 +74,17 @@ export function SimSetCatalog() {
         numTrials: 50000,
         currency: 'USD',
         seed: 2027,
+        lossUnit: 'USD_M',
         rows: [
           { eventId: 9001, annualRate: 0.12, meanLoss: 45, sdIndep: 12, sdCorr: 6, regionPerilKey: 'US-FL-WS', dayOfYear: 250 },
           { eventId: 9002, annualRate: 0.06, meanLoss: 110, sdIndep: 25, sdCorr: 15, regionPerilKey: 'US-CA-EQ', dayOfYear: 180 },
           { eventId: 9003, annualRate: 0.25, meanLoss: 22, sdIndep: 6, sdCorr: 3, regionPerilKey: 'EU-DE-WS', dayOfYear: 30 },
         ],
       }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['simSets'] }),
+    onSuccess: (detail) => {
+      setWarnings(detail.warnings ?? []);
+      qc.invalidateQueries({ queryKey: ['simSets'] });
+    },
   });
 
   return (
@@ -130,12 +142,16 @@ export function SimSetCatalog() {
         <div className="card-title">
           <span>Upload Event Loss Table</span>
         </div>
+        <p style={{ margin: '0 0 8px', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Declare the catalogue trial count and whether losses are dollars, millions, or billions.
+          A YELT may omit years with no loss. Amounts are never rescaled from their size.
+        </p>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <input type="file" aria-label="Event loss table file" accept=".csv,.parquet" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
           <input aria-label="Simulation set name" value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="Simulation Set Name" style={{ width: 180 }} />
           <input aria-label="Trial column" value={trialCol} autoComplete="off" onChange={(e) => setTrialCol(e.target.value)} placeholder="e.g. trial_id" style={{ width: 110 }} />
           <input aria-label="Event column" value={eventCol} autoComplete="off" onChange={(e) => setEventCol(e.target.value)} placeholder="e.g. event_id" style={{ width: 110 }} />
-          <input aria-label="Loss column" value={lossCol} autoComplete="off" onChange={(e) => setLossCol(e.target.value)} placeholder="e.g. loss_amount" style={{ width: 130 }} />
+          <input aria-label="Loss column" value={lossCol} autoComplete="off" onChange={(e) => setLossCol(e.target.value)} placeholder="e.g. loss_m" style={{ width: 130 }} />
           <input aria-label="Region peril column" value={rpCol} autoComplete="off" onChange={(e) => setRpCol(e.target.value)} placeholder="e.g. region_peril_key" style={{ width: 160 }} />
           <input
             type="number"
@@ -145,6 +161,12 @@ export function SimSetCatalog() {
             onChange={(e) => setNumTrials(e.target.value.trim() === '' ? '' : Number(e.target.value))}
             style={{ width: 85 }}
           />
+          <select aria-label="Loss unit" value={lossUnit} onChange={(e) => setLossUnit(e.target.value)}>
+            <option value="">Loss unit</option>
+            <option value="USD_M">Millions ($M)</option>
+            <option value="USD">Dollars</option>
+            <option value="USD_B">Billions ($B)</option>
+          </select>
           <button
             className="btn"
             disabled={
@@ -157,13 +179,29 @@ export function SimSetCatalog() {
               !rpCol.trim() ||
               numTrials === '' ||
               !Number.isFinite(numTrials) ||
-              numTrials <= 0
+              numTrials <= 0 ||
+              !lossUnit
             }
             onClick={() => uploadMut.mutate()}
           >
             {uploadMut.isPending ? 'Ingesting...' : 'Ingest to Parquet'}
           </button>
         </div>
+        {uploadMut.isError && (
+          <div role="alert" style={{ marginTop: 8, color: 'var(--negative)', fontSize: 'var(--fs-sm)' }}>
+            {uploadMut.error instanceof Error ? uploadMut.error.message : 'Upload failed.'}
+          </div>
+        )}
+        {sampleEltMut.isError && (
+          <div role="alert" style={{ marginTop: 8, color: 'var(--negative)', fontSize: 'var(--fs-sm)' }}>
+            {sampleEltMut.error instanceof Error ? sampleEltMut.error.message : 'ELT simulation failed.'}
+          </div>
+        )}
+        {warnings.length > 0 && (
+          <div role="status" style={{ marginTop: 8, color: 'var(--text-muted)', fontSize: 'var(--fs-sm)' }}>
+            {warnings.join(' ')}
+          </div>
+        )}
       </div>
     </>
   );

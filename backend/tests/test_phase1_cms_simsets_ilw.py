@@ -52,6 +52,7 @@ def test_yelt_csv_upload_and_column_mapper():
             "loss_col": "usd_loss",
             "day_col": "day",
             "region_peril_col": "zone_peril",
+            "loss_unit": "USD_M",
         },
     )
     assert resp.status_code == 200

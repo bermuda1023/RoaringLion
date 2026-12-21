@@ -128,6 +128,7 @@ export interface SimSetDetail {
   parquetPath: string;
   isIndustryCatalog: boolean;
   expectedAnnualLoss?: number | null;
+  warnings?: string[];
   manifest?: RunManifest | null;
 }
 
