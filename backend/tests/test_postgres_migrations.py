@@ -98,9 +98,9 @@ def _alembic_version(engine) -> str:
 def _assert_0002_and_0003_applied(engine) -> None:
     names = set(inspect(engine).get_table_names())
     cols = {col["name"] for col in inspect(engine).get_columns("lineage_manifests")}
-    assert _alembic_version(engine) == "0003"
+    assert _alembic_version(engine) == "0004"
     assert "fund_assumption_changes" in names
-    assert {"category", "before_json"} <= cols
+    assert {"category", "before_json", "actor_address", "system_job"} <= cols
 
 
 def test_metadata_registers_all_49_tables():
@@ -285,7 +285,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
     with stamped.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     stamped.dispose()
-    assert version == "0003"
+    assert version == "0004"
     upgrade_again = _run_alembic(POSTGRES_URL)
     assert upgrade_again.returncode == 0, upgrade_again.stdout + upgrade_again.stderr
 
@@ -390,7 +390,7 @@ def test_alembic_upgrade_stamps_schema_created_by_init_engine():
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     names = set(inspect(engine).get_table_names())
     engine.dispose()
-    assert version == "0003"
+    assert version == "0004"
     import_all_models()
     assert set(Base.metadata.tables) <= names
 

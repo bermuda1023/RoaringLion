@@ -4,6 +4,8 @@ export interface FundAssumptionChange {
   changeId: string;
   changedAt: string;
   enteredName: string;
+  actorAddress?: string | null;
+  actorLabel?: string;
   nameUnverified: boolean;
   nameNote: string;
   collateralYieldPct: number;
@@ -47,7 +49,7 @@ export function saveFundAssumptions(body: {
   frontingAndTaxPct: number;
   operatingExpensePct: number;
   marginPct: number;
-  enteredName: string;
+  enteredName?: string;
 }): Promise<FundAssumptions> {
   return putJson<FundAssumptions>('/api/settings/fund-assumptions', body);
 }

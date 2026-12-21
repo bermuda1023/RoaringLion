@@ -71,8 +71,6 @@ def _inject_expected_version(method: str, url: str, kwargs: dict) -> tuple[str, 
             payload = {}
         if isinstance(payload, dict):
             filled = dict(payload)
-            if "actorName" not in filled:
-                filled["actorName"] = "Test binder"
             if "expectedVersion" not in filled and programme_id:
                 version = _current_version(programme_id)
                 if version is not None:

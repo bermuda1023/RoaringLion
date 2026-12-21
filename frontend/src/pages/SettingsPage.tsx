@@ -92,7 +92,6 @@ function FundAssumptionsPanel() {
   const [frontingPct, setFrontingPct] = useState('0');
   const [opexPct, setOpexPct] = useState('0');
   const [marginPct, setMarginPct] = useState('0');
-  const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -124,10 +123,8 @@ function FundAssumptionsPanel() {
         frontingAndTaxPct: fractionFromPercent(frontingPct),
         operatingExpensePct: fractionFromPercent(opexPct),
         marginPct: fractionFromPercent(marginPct),
-        enteredName: name.trim(),
       });
       qc.setQueryData(['fund-assumptions'], saved);
-      setName('');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -193,11 +190,7 @@ function FundAssumptionsPanel() {
           <input aria-label="Technical margin percent" value={marginPct} onChange={(e) => setMarginPct(e.target.value)} />
         </label>
         <div>Net yield {net.toFixed(2)}% of fund capital.</div>
-        <label>
-          Your name
-          <input aria-label="Name for this change" value={name} onChange={(e) => setName(e.target.value)} />
-        </label>
-        <button type="button" className="btn" disabled={busy || !name.trim()} onClick={() => void save()}>
+        <button type="button" className="btn" disabled={busy} onClick={() => void save()}>
           Save fund assumptions
         </button>
         {error ? <div className="error-banner">{error}</div> : null}
@@ -208,7 +201,8 @@ function FundAssumptionsPanel() {
       <ul>
         {(data?.history ?? []).map((row) => (
           <li key={row.changeId}>
-            {row.changedAt} · {row.enteredName} (unverified) · yield {(row.collateralYieldPct * 100).toFixed(2)}% · fee{' '}
+            {row.changedAt} · {row.actorLabel || (row.enteredName ? `${row.enteredName} (unverified)` : 'not recorded')}
+            {row.actorAddress ? ` · IP ${row.actorAddress}` : ''} · yield {(row.collateralYieldPct * 100).toFixed(2)}% · fee{' '}
             {(row.managementFeePct * 100).toFixed(2)}% · performance {(row.performanceFeePct * 100).toFixed(2)}% above{' '}
             {(row.performanceHurdlePct * 100).toFixed(2)}%
             {row.targetReturnOnCapital == null

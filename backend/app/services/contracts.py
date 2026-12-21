@@ -58,7 +58,6 @@ from app.models.phase1 import (
 )
 from app.services.contract_version import StaleContractVersion, assert_expected_version
 from app.services.layer_bind import (
-    ACTOR_REQUIRED,
     BOUND_DEAL_STATUSES,
     CREATE_BOUND_REFUSED,
     STATUS_CHANGE_DOES_NOT_BIND,

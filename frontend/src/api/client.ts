@@ -16,6 +16,7 @@ import type {
 } from '../types/contracts';
 import type { DealAnalyticsResponse } from '../types/dealAnalytics';
 import type { BusinessPlanSummary } from '../types/businessPlanning';
+import { actorNameHeaders } from '../audit/rememberedName';
 
 export interface AuditEvent {
   eventId: string;
@@ -27,6 +28,8 @@ export interface AuditEvent {
   layerLabel?: string | null;
   createdAt: string;
   actorName?: string | null;
+  actorAddress?: string | null;
+  systemJob?: string | null;
   actorLabel: string;
   nameUnverified: boolean;
   nameNote: string;
@@ -273,7 +276,7 @@ function isRetryableNetworkRequest(url: string, init?: RequestInit): boolean {
 }
 
 export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
+  const headers = actorNameHeaders(init?.headers);
   if (init?.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -350,7 +353,7 @@ export const api = {
     fetchJson<RelatedProgramme[]>(`/api/programmes/${encodeURIComponent(programmeId)}/related`),
   listPricingBindings: () => fetchJson<PricingBinding[]>('/api/pricing-bindings'),
   ingestYeltFile: async (formData: FormData): Promise<SimSetDetail> => {
-    const res = await fetch(apiUrl('/api/sim-sets/ingest/yelt'), { method: 'POST', body: formData });
+    const res = await fetch(apiUrl('/api/sim-sets/ingest/yelt'), { method: 'POST', headers: actorNameHeaders(), body: formData });
     if (!res.ok) throw new Error(readableError(res.status, await res.text()));
     return res.json() as Promise<SimSetDetail>;
   },
@@ -388,7 +391,7 @@ export const api = {
     >(`/api/programmes/${id}/bind-preview`),
   bindProgramme: (
     id: string,
-    payload: { layerIds: string[]; actorName: string; expectedVersion?: number },
+    payload: { layerIds: string[]; actorName?: string; expectedVersion?: number },
   ) =>
     fetchJson<{ contract: ContractFull; bindManifestId: string }>(`/api/programmes/${id}/bind`, {
       method: 'POST',

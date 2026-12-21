@@ -26,6 +26,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import and_, exists, literal, select
+
+from app.services.actor_identity import as_system
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import load_only
 
@@ -281,6 +283,7 @@ class ProgramWatchService:
         finally:
             self._runner.unlock()
 
+    @as_system("Programme watch")
     def _tick_once(self) -> ProgramWatchTickResult:
         self._excerpt_events_this_tick = 0
         result = ProgramWatchTickResult()

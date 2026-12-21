@@ -166,9 +166,9 @@ export function AuditTrail({
           </label>
         )}
         <label style={{ fontSize: 12 }}>
-          Name
+          Name or address
           <input
-            aria-label="Name"
+            aria-label="Name or address"
             value={name}
             onChange={(event) => setName(event.target.value)}
             onBlur={() => resetAnd(() => setAppliedName(name.trim()))}
@@ -230,7 +230,12 @@ export function AuditTrail({
                 Layer
               </SortableTh>
               <SortableTh column="name" sort={sort} onSort={(column) => resetAnd(() => setSort((current) => toggleSort(current, column)))}>
-                Name
+                <span>
+                  Name
+                  <span style={{ display: 'block', fontWeight: 400, fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'normal' }}>
+                    An address is not a name. People in the same office can share one address.
+                  </span>
+                </span>
               </SortableTh>
               <SortableTh column="summary" sort={sort} onSort={(column) => resetAnd(() => setSort((current) => toggleSort(current, column)))}>
                 What changed
@@ -298,8 +303,13 @@ function AuditRow({ event, open, onToggle }: { event: AuditEvent; open: boolean;
           )}
         </td>
         <td>
-          <div>{event.actorLabel}</div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{event.nameNote}</div>
+          <div>
+            {event.systemJob ? 'System' : event.actorName || (event.actorAddress ? `IP ${event.actorAddress}` : event.actorLabel)}
+            {event.actorName && event.actorAddress ? ` · IP ${event.actorAddress}` : ''}
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            {event.systemJob ? event.systemJob : event.nameNote}
+          </div>
         </td>
         <td style={{ whiteSpace: 'normal', minWidth: 220 }}>
           <div>{event.summary}</div>

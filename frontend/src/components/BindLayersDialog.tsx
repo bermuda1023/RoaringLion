@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
-import { rememberAuditName, rememberedAuditName } from '../audit/rememberedName';
 
 export interface BindLayerPreview {
   nodeId: string;
@@ -30,7 +29,6 @@ export function BindLayersDialog({
 }) {
   const [rows, setRows] = useState<BindLayerPreview[] | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [actorName, setActorName] = useState(rememberedAuditName);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -80,20 +78,14 @@ export function BindLayersDialog({
 
   const submit = async () => {
     setError(null);
-    if (!actorName.trim()) {
-      setError('Enter the name of the person binding these layers.');
-      return;
-    }
     if (chosen.length === 0) {
       setError('Choose at least one layer to bind.');
       return;
     }
     setPending(true);
     try {
-      rememberAuditName(actorName);
       await api.bindProgramme(programmeId, {
         layerIds: chosen,
-        actorName: actorName.trim(),
         expectedVersion,
       });
       onBound();
@@ -117,8 +109,8 @@ export function BindLayersDialog({
         <h3 style={{ marginTop: 0 }}>Bind layers — {title}</h3>
         <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
           Choose the layers to bind. Selected layers bind together or not at all. A layer can be bound only when it is
-          Authorized or Firm Order and a Pricing Output on this deal prices that same layer. The name is stored as entered
-          and is not verified.
+          Authorized or Firm Order and a Pricing Output on this deal prices that same layer. The person is the address
+          this browser connected from. A name set in the sidebar is optional and unverified.
         </p>
         {rows == null && !error && <p>Loading layers…</p>}
         {rows && (
@@ -152,15 +144,6 @@ export function BindLayersDialog({
             ))}
           </ul>
         )}
-        <label style={{ display: 'block', fontSize: 12, marginBottom: 12 }}>
-          Bound by
-          <input
-            aria-label="Bound by"
-            value={actorName}
-            onChange={(e) => setActorName(e.target.value)}
-            style={{ width: '100%', marginTop: 3 }}
-          />
-        </label>
         {missingLoss.length > 0 && (
           <p role="status" style={{ color: 'var(--warning)', fontSize: 13 }}>
             {missingLoss.length === 1

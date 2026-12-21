@@ -1,3 +1,4 @@
+import { actorNameHeaders } from '../audit/rememberedName';
 import { apiUrl, fetchJson, postJson, type ContractFull, type LossFileRecord } from './client';
 import type { GraphSpec, RunManifest } from '../types/contracts';
 
@@ -263,7 +264,7 @@ export interface PcsMatchResponse {
 async function putJson<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(apiUrl(path), {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: actorNameHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
   });
   if (!res.ok) {
@@ -314,6 +315,7 @@ export const intakeApi = {
     if (loss?.numTrials && Number.isFinite(loss.numTrials)) fd.append('num_trials', String(loss.numTrials));
     const res = await fetch(apiUrl('/api/intake/drop-in'), {
       method: 'POST',
+      headers: actorNameHeaders(),
       body: fd,
     });
     if (!res.ok) {
@@ -340,7 +342,7 @@ export const intakeApi = {
         : patch;
     return fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: actorNameHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
   },
@@ -382,6 +384,7 @@ export const intakeApi = {
     if (programmeId) fd.append('programme_id', programmeId);
     const res = await fetch(apiUrl('/api/intake/claims/extract'), {
       method: 'POST',
+      headers: actorNameHeaders(),
       body: fd,
     });
     if (!res.ok) {

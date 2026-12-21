@@ -15,7 +15,6 @@ import {
   type PcsEventRecord,
   type YearlyExposureFactor,
 } from '../api/intake';
-import { rememberAuditName, rememberedAuditName } from '../audit/rememberedName';
 import { fmtMoneyM, fmtPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
@@ -554,7 +553,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const [trendRefYear, setTrendRefYear] = useState<number | null>(null);
 
   const [claimNo, setClaimNo] = useState('');
-  const [auditName, setAuditName] = useState(rememberedAuditName);
   const [claimEvent, setClaimEvent] = useState('');
   const [claimLoss, setClaimLoss] = useState<number | ''>('');
   const [claimDate, setClaimDate] = useState('2027-09-05');
@@ -994,7 +992,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       postJson('/api/claims', {
         claimNo,
         programmeId: programme.programmeId,
-        enteredName: auditName.trim() || undefined,
         eventName: claimEvent,
         occurrenceDatetime: `${(claimDate || '2027-09-05').slice(0, 10)}T12:00:00Z`,
         regionPerilKey: claimRp || defaultRp,
@@ -1519,11 +1516,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   });
 
   const deleteClaimMut = useMutation({
-    mutationFn: (claim: { claimId: string; claimNo: string }) => {
-      const name = auditName.trim();
-      const query = name ? `?enteredName=${encodeURIComponent(name)}` : '';
-      return fetchJson<any>(`/api/claims/${encodeURIComponent(claim.claimId)}${query}`, { method: 'DELETE' });
-    },
+    mutationFn: (claim: { claimId: string; claimNo: string }) =>
+      fetchJson<any>(`/api/claims/${encodeURIComponent(claim.claimId)}`, { method: 'DELETE' }),
     onSuccess: (_saved, claim) => {
       const current = qc.getQueryData<any[]>(['claims', programme.programmeId]) ?? claimsQ.data ?? [];
       const next = current.filter((row) => row.claimId !== claim.claimId);
@@ -1550,7 +1544,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         status: claimStatus(args.row.status),
         currency: args.row.currency || programme.currency || 'USD',
         note: args.note,
-        enteredName: auditName.trim() || undefined,
       };
       if (args.claimId) return putJson<any>(`/api/claims/${encodeURIComponent(args.claimId)}`, payload);
       return postJson<any>('/api/claims', payload);
@@ -1626,7 +1619,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
 
   const saveClaimEdit = (claimId: string) => {
     if (!claimDraft) return;
-    rememberAuditName(auditName);
     const loss = Number(claimDraft.groundUpLoss);
     if (!claimDraft.claimNo.trim() || !claimDraft.eventName.trim() || !Number.isFinite(loss) || loss < 0) return;
     const year = claimYear(claimDraft.occurrenceDate);
@@ -1641,7 +1633,6 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         groundUpLoss: loss,
         status: claimStatus(claimDraft.status),
         note: claimDraft.note.trim(),
-        enteredName: auditName.trim() || undefined,
       },
     });
   };
@@ -3693,24 +3684,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
             onChange={(e) => setClaimLoss(e.target.value.trim() === '' ? '' : Number(e.target.value))}
             style={{ width: 90 }}
           />
-          <input
-            aria-label="Your name for this claim"
-            value={auditName}
-            placeholder="Your name, unverified"
-            onChange={(event) => {
-              setAuditName(event.target.value);
-              rememberAuditName(event.target.value);
-            }}
-            style={{ width: 160 }}
-          />
           <button
             type="button"
             className="btn btn-ghost"
             disabled={!claimNo.trim() || !claimEvent.trim() || !claimLossReady || addClaimMut.isPending}
-            onClick={() => {
-              rememberAuditName(auditName);
-              addClaimMut.mutate();
-            }}
+            onClick={() => addClaimMut.mutate()}
           >
             + Log Claim Advice
           </button>

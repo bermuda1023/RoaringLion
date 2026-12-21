@@ -1,6 +1,7 @@
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type ProgrammeProfile } from '../api/client';
+import { rememberedAuditName } from '../audit/rememberedName';
 import { fmtMoneyM, fmtPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { chartTheme } from './chartTheme';
@@ -323,7 +324,6 @@ export function ProgrammeRateChange({
   const [basis, setBasis] = useState(savedBasis);
   const [customPct, setCustomPct] = useState(comparison?.views.ADJUSTED?.headlinePct != null && savedBasis === 'custom' ? String(comparison.views.ADJUSTED.headlinePct) : '');
   const [note, setNote] = useState(comparison?.customNote || '');
-  const [enteredName, setEnteredName] = useState('');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -341,7 +341,6 @@ export function ProgrammeRateChange({
       if (basis === 'custom' && !Number.isFinite(number)) {
         throw new Error('Enter the custom rate change');
       }
-      if (!enteredName.trim()) throw new Error('Enter the name to record with this choice');
       await api.updateContract(programmeId, {
         expectedVersion,
         profile: {
@@ -349,10 +348,9 @@ export function ProgrammeRateChange({
           rateChangeBasis: basis,
           rateChangeCustomPct: basis === 'custom' ? number : null,
           rateChangeNote: note.trim(),
-          rateChangeEnteredName: enteredName.trim(),
+          rateChangeEnteredName: rememberedAuditName().trim(),
         },
       });
-      setEnteredName('');
       onSaved?.();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
@@ -436,11 +434,7 @@ export function ProgrammeRateChange({
             Note
             <input aria-label="Rate change note" value={note} onChange={(e) => setNote(e.target.value)} />
           </label>
-          <label>
-            Your name
-            <input aria-label="Name for this rate change choice" value={enteredName} onChange={(e) => setEnteredName(e.target.value)} />
-          </label>
-          <button type="button" className="btn" disabled={saving || !enteredName.trim()} onClick={() => void saveChoice()}>
+          <button type="button" className="btn" disabled={saving} onClick={() => void saveChoice()}>
             Save headline
           </button>
           {saveError ? <div className="error-banner">{saveError}</div> : null}

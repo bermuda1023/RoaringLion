@@ -33,6 +33,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_data_dir, get_session
+from app.services.actor_identity import as_system
 from app.db.models import ContractNoteRecord, SubmissionDraftRecord, WatchedIngestionRecord
 from app.models.domain import BreadcrumbStep, GraphEdgeSpec, GraphNodeSpec, GraphSpec
 from app.models.enums import NodeType, PerilCode, ProgrammeStatus
@@ -2433,6 +2434,7 @@ class SubmissionIntakeService:
             raw_attachments=raw_attachments,
         )
 
+    @as_system("Email intake")
     def poll_email_inbox(
         self,
         max_messages: int = 20,
@@ -2737,6 +2739,7 @@ class SubmissionIntakeService:
             )
         return FolderDoorStatus(root_dir=str(root), exists=root.is_dir(), watched_programmes=watched)
 
+    @as_system("Folder intake")
     def scan_watched_folders(self, programme_id: str | None = None) -> FolderScanResult:
         """Scan configured programme watched folders and create drafts for new files."""
         root = get_submissions_folder_root()

@@ -56,6 +56,15 @@ from app.models.phase1 import (
     StaleManifestInfo,
     YeltFromNodeRequest,
 )
+from app.services.actor_identity import (
+    ActorIdentity,
+    ActorNameError,
+    NAME_HEADER,
+    client_address,
+    reset_request_identity,
+    set_request_identity,
+    validate_actor_name,
+)
 from app.services.business_planning import BusinessPlanStore, build_business_plan_portfolios
 from app.services.contract_version import StaleContractVersion
 from app.services.contracts import (
@@ -112,6 +121,31 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def bind_actor_identity(request: Request, call_next):
+    """Record who is calling. The address comes from the connection, not the page."""
+    method = request.method.upper()
+    raw_name = request.headers.get(NAME_HEADER)
+    name = None
+    if method in {"POST", "PUT", "PATCH", "DELETE"} and raw_name and raw_name.strip():
+        try:
+            name = validate_actor_name(raw_name)
+        except ActorNameError as exc:
+            response = JSONResponse(status_code=422, content={"detail": str(exc)})
+            response.headers["Access-Control-Allow-Origin"] = "*"
+            return response
+    peer = request.client.host if request.client else None
+    address = client_address(
+        peer=peer,
+        forwarded_for=request.headers.get("x-forwarded-for"),
+        connecting_ip=request.headers.get("cf-connecting-ip") or request.headers.get("true-client-ip"),
+    )
+    token = set_request_identity(ActorIdentity(name=name, address=address))
+    try:
+        return await call_next(request)
+    finally:
+        reset_request_identity(token)
 
 
 @app.exception_handler(FundAssumptionsReadError)

@@ -1,3 +1,4 @@
+import { actorNameHeaders } from '../audit/rememberedName';
 import { apiUrl, readableError } from './client';
 
 export type WatchSourceKind = 'EMAIL' | 'FOLDER';
@@ -150,10 +151,10 @@ async function requestJson(path: string, init?: RequestInit): Promise<{ status: 
   try {
     res = await fetch(apiUrl(path), {
       ...init,
-      headers: {
+      headers: actorNameHeaders({
         ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...Object.fromEntries(new Headers(init?.headers).entries()),
-      },
+      }),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'The server could not be reached.';

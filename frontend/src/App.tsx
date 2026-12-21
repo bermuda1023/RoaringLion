@@ -7,6 +7,7 @@ import type { SourceDestination } from './ai/sourceLinks';
 import { NavIcon } from './components/NavIcon';
 import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
 import { AuditTrail } from './components/AuditTrail';
+import { ActorNameControl } from './audit/ActorNameControl';
 import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
@@ -449,7 +450,10 @@ export function App() {
   if (tab === 'exposure') {
     const exposureSubView: 'deal' | 'portfolio' = subView === 'portfolio' ? 'portfolio' : 'deal';
     return (
-      <div className="exposure-frame">
+      <div className="exposure-frame" style={{ position: 'relative' }}>
+      <div style={{ position: 'absolute', top: 8, right: 12, zIndex: 30 }}>
+        <ActorNameControl />
+      </div>
       <ExposureEclipseWorkbench
         embedded
         programmes={programmesQ.data ?? []}
@@ -523,6 +527,7 @@ export function App() {
               </span>
             )}
           </div>
+          <ActorNameControl />
           <div className="nav-label sidebar-credit">Built by Anfossi Capital</div>
         </div>
       </aside>
@@ -550,6 +555,7 @@ export function App() {
             <p className="page-subtitle">{page.subtitle}</p>
           </div>
           <div className="page-meta">
+            <ActorNameControl />
             <span className="meta-chip">
               Programmes <strong>{programmesQ.data?.length ?? '—'}</strong>
             </span>

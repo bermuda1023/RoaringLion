@@ -1,4 +1,5 @@
 import { apiUrl } from './client';
+import { actorNameHeaders } from '../audit/rememberedName';
 
 /**
  * Database-backed desk preference API (`/api/preferences/{prefKey}`).
@@ -19,7 +20,7 @@ export async function persistPreference(prefKey: string, value: unknown): Promis
   try {
     await fetch(apiUrl(`/api/preferences/${encodeURIComponent(prefKey)}`), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: actorNameHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ value }),
     });
   } catch {
@@ -31,6 +32,7 @@ export async function clearPreference(prefKey: string): Promise<void> {
   try {
     await fetch(apiUrl(`/api/preferences/${encodeURIComponent(prefKey)}`), {
       method: 'DELETE',
+      headers: actorNameHeaders(),
     });
   } catch {
     // Non-fatal if backend is temporarily unreachable

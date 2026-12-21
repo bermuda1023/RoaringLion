@@ -162,7 +162,7 @@ describe('Settings page', () => {
     fireEvent.change(screen.getByLabelText('Fronting and tax percent'), { target: { value: '3' } });
     fireEvent.change(screen.getByLabelText('Operating expense percent'), { target: { value: '2' } });
     fireEvent.change(screen.getByLabelText('Technical margin percent'), { target: { value: '3' } });
-    fireEvent.change(screen.getByLabelText('Name for this change'), { target: { value: 'James' } });
+    window.localStorage.setItem('kraken.auditName', 'James');
     fireEvent.click(screen.getByRole('button', { name: 'Save fund assumptions' }));
     await waitFor(() => expect(puts.length).toBe(1));
     expect(puts[0]).toMatchObject({
@@ -171,8 +171,8 @@ describe('Settings page', () => {
       frontingAndTaxPct: 0.03,
       operatingExpensePct: 0.02,
       marginPct: 0.03,
-      enteredName: 'James',
     });
+    expect(puts[0]).not.toHaveProperty('enteredName');
     expect(await screen.findByText(/target 14.00%/)).toBeTruthy();
   });
 });

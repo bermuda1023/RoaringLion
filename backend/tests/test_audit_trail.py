@@ -589,11 +589,11 @@ def test_alembic_adds_audit_columns_on_sqlite_and_an_existing_database(tmp_path)
             )
         command.upgrade(cfg, "head")
         names = {col["name"] for col in inspect(engine).get_columns("lineage_manifests")}
-        assert {"category", "programme_id", "actor_name", "before_json", "after_json"} <= names
+        assert {"category", "programme_id", "actor_name", "before_json", "after_json", "actor_address"} <= names
         with engine.connect() as conn:
             stored = conn.execute(
                 text(
-                    "SELECT category, programme_id, actor_name, actor FROM lineage_manifests "
+                    "SELECT category, programme_id, actor_name, actor, actor_address FROM lineage_manifests "
                     "WHERE manifest_id = 'old-bind'"
                 )
             ).one()
@@ -601,6 +601,7 @@ def test_alembic_adds_audit_columns_on_sqlite_and_an_existing_database(tmp_path)
         assert stored.programme_id == "old-deal"
         assert stored.actor_name == "Pat Binder"
         assert stored.actor == "underwriter"
+        assert stored.actor_address is None
         engine.dispose()
     finally:
         if previous is None:

@@ -15,7 +15,6 @@ import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../ut
 import { displayedProgrammeRarc, NO_LOSS_FILE_NOTE } from '../utils/layerRollup';
 import '../styles/kraken-workflows.css';
 import { AuditTrail } from '../components/AuditTrail';
-import { rememberAuditName, rememberedAuditName } from '../audit/rememberedName';
 import { BindLayersDialog } from '../components/BindLayersDialog';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -396,7 +395,6 @@ export function ContractManager({
   const [draftStructure, setDraftStructure] = useState<string>('OCC_XL');
   const [draftStatus, setDraftStatus] = useState<string>('QUOTED');
   const [draftBroker, setDraftBroker] = useState<string>('');
-  const [auditName, setAuditName] = useState(rememberedAuditName);
   const [draftUnderwriter, setDraftUnderwriter] = useState<string>('');
   const [newContactEmail, setNewContactEmail] = useState('');
   const [newContactPhone, setNewContactPhone] = useState('');
@@ -731,7 +729,6 @@ export function ContractManager({
   const saveProfileMut = useMutation({
     mutationFn: () => {
       if (!activeId) return Promise.resolve(null);
-      rememberAuditName(auditName);
       const isIlw = draftStructure === 'ILW';
       const isHedge = draftDirection === 'EXTERNAL_RETRO' || draftDirection === 'INTERNAL_CEDED';
       return api.updateContract(activeId, {
@@ -748,7 +745,6 @@ export function ContractManager({
         inceptionDate: draftInceptionDate || null,
         expiryDate: draftExpiryDate || null,
         portfolioSnapshotDate: !isIlw && isHedge ? draftSnapshotDate || draftInceptionDate || '2027-01-01' : null,
-        auditName: auditName.trim() || undefined,
         profile: draftProfile
           ? {
               ...draftProfile,
@@ -2211,16 +2207,6 @@ export function ContractManager({
                       Rate Change &amp; Prior Year Comparison
                     </span>
                     <span style={{ display: 'flex', alignItems: 'end', gap: 8 }}>
-                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Your name
-                        <input
-                          aria-label="Your name for this change"
-                          value={auditName}
-                          onChange={(event) => setAuditName(event.target.value)}
-                          placeholder="Optional, unverified"
-                          style={{ display: 'block', marginTop: 3, width: 160 }}
-                        />
-                      </label>
                       <button
                         className="btn"
                         onClick={() => saveProfileMut.mutate()}
