@@ -57,8 +57,10 @@ MODAL_FUNCTION_NAME = "run_optimizer_job"
 # A worker that omits this, or sends an older number, predates objective-matched frontier axes,
 # SPD Kelley-cut Sharpe QP, exact 1/k RU tail weights, corridor-preserving drop-down,
 # event-level OEP netting, tied-quantile Euler Co-TVaR, collateral-credit parity,
-# and stochastic RIP in the Sharpe covariance.
-SOLVER_ENGINE_REV = 4
+# and stochastic RIP in the Sharpe covariance. Rev 5 keeps a Pricing Output link
+# inside the requested book, so a bound UNL snapshot no longer picks up an expired
+# prior-year layer.
+SOLVER_ENGINE_REV = 5
 # After a stale worker is seen, skip it for this long so the next run does not pay for
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0
