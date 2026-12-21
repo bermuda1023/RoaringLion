@@ -1255,17 +1255,16 @@ def create_live_weather_router(
             for g in req.geometries:
                 geoms.append(g)
                 labels.append(f"Shape {len(geoms)}")
-        status_set = (
-            {s.strip().upper() for s in req.statuses if s.strip() and s.strip().upper() != "ALL"}
-            if req.statuses
-            else None
-        )
+        from app.exposure.status_scope import resolve_exposure_statuses
+
+        # Omitted and All are the active book. A named expired, declined, or NTU status stays in.
+        status_set, _scope = resolve_exposure_statuses(req.statuses)
         try:
             return count_tiv_in_shapes(
                 geoms,
                 contract_store.list_contracts(),
                 labels=labels,
-                statuses=status_set or None,
+                statuses=status_set,
                 linked_edm_by_prog=_edm_map(),
                 max_area_deg2=req.max_area_deg2,
                 peril=req.peril,

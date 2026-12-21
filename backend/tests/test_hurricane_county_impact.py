@@ -346,24 +346,73 @@ def test_portfolio_geography_detail_differs_across_geographies_and_includes_all_
     assert dade["industryTivM"] is not None and dade["industryTivM"] < fl["industryTivM"]
 
 
+_RETIRED = {"EXPIRED", "DECLINED", "NTU"}
+_MIAMI_SHAPE = {
+    "type": "Polygon",
+    "coordinates": [[
+        [-80.8, 25.4],
+        [-80.2, 25.4],
+        [-80.2, 25.9],
+        [-80.8, 25.9],
+        [-80.8, 25.4],
+    ]],
+}
+
+
 def test_map_hurricane_and_stress_share_one_all_book_tiv():
+    """All, and a request that sends no status, are the active book on every exposure screen.
+
+    The status chips still count expired, declined, and NTU deals so those statuses can be
+    selected. The TIV-by-status histogram is the book on the map.
+    """
     client = TestClient(app)
     port = client.get("/api/exposure/portfolio", params={"statuses": "ALL"}).json()
+    plain = client.get("/api/exposure/portfolio").json()
+    assert plain["statusScope"] == port["statusScope"] == "active"
+    assert plain["totalTivM"] == port["totalTivM"]
+    assert plain["programmeCount"] == port["programmeCount"]
+    assert plain["byStatusM"] == port["byStatusM"]
+    assert abs(sum(port["byStatusM"].values()) - port["totalTivM"]) < 0.05
+    assert not _RETIRED.intersection(port["byStatusM"])
+    assert _RETIRED <= set(port["statusCounts"])
+    assert all(c["status"] not in _RETIRED for c in port["clients"])
+    assert abs(sum(f["tivM"] for f in port["mapFeatures"]) - port["totalTivM"]) < 0.05
+
     impact = client.post(
         "/api/exposure/hurricanes/impact",
         json={"stormId": "AL041992", "scope": "portfolio", "statuses": ["ALL"]},
+    ).json()
+    impact_plain = client.post(
+        "/api/exposure/hurricanes/impact",
+        json={"stormId": "AL041992", "scope": "portfolio"},
     ).json()
     stress = client.post(
         "/api/exposure/portfolio/stress-test",
         json={"statuses": ["ALL"], "eventKind": "HURRICANE", "stormId": "AL041992"},
     ).json()
+    stress_plain = client.post(
+        "/api/exposure/portfolio/stress-test",
+        json={"eventKind": "HURRICANE", "stormId": "AL041992"},
+    ).json()
     assert abs(port["totalTivM"] - impact["summary"]["scopeTivM"]) < 0.05
+    assert abs(port["totalTivM"] - impact_plain["summary"]["scopeTivM"]) < 0.05
     assert abs(port["totalTivM"] - stress["summary"]["totalBookTivM"]) < 0.05
+    assert abs(port["totalTivM"] - stress_plain["summary"]["totalBookTivM"]) < 0.05
+    active_ids = {c["programmeId"] for c in port["clients"]}
+    impact_ids = {p["programmeId"] for county in impact["counties"] for p in county["byProgramme"]}
+    assert impact_ids <= active_ids
+    assumed = {p["programmeId"] for p in stress["programmes"] if p["direction"] == "ASSUMED"}
+    assert assumed == active_ids
+    assert all(p["status"] not in _RETIRED for p in stress["programmes"])
+    assert any(p["direction"] == "EXTERNAL_RETRO" for p in stress["programmes"])
+
     miami = next(f for f in port["mapFeatures"] if f["geographyId"] == "US-FL-12086")
     drill = client.get("/api/exposure/portfolio/geography/US-FL-12086", params={"statuses": "ALL"}).json()
+    drill_plain = client.get("/api/exposure/portfolio/geography/US-FL-12086").json()
     impact_miami = next(c for c in impact["counties"] if c["geographyId"] == "US-FL-12086")
     stress_miami = next(c for c in stress["byCounty"] if c["geographyId"] == "US-FL-12086")
     assert abs(miami["tivM"] - drill["totalTivM"]) < 0.02
+    assert abs(drill["totalTivM"] - drill_plain["totalTivM"]) < 0.02
     assert abs(miami["tivM"] - impact_miami["tivM"]) < 0.02
     assert abs(miami["tivM"] - stress_miami["exposedTivM"]) < 0.02
     # All is the active book on every screen. Miami-Dade has six of those deals.
@@ -374,6 +423,41 @@ def test_map_hurricane_and_stress_share_one_all_book_tiv():
         == stress_miami["programmeCount"]
         == 6
     )
+    assert len(impact_miami["byProgramme"]) == impact_miami["programmeCount"]
+    assert not active_ids.isdisjoint(p["programmeId"] for p in impact_miami["byProgramme"])
+
+    retired = client.get("/api/exposure/portfolio", params={"statuses": "EXPIRED,DECLINED,NTU"}).json()
+    assert retired["totalTivM"] > 0
+    assert all(c["status"] in _RETIRED for c in retired["clients"])
+    expired_impact = client.post(
+        "/api/exposure/hurricanes/impact",
+        json={"stormId": "AL041992", "scope": "portfolio", "statuses": ["EXPIRED"]},
+    ).json()
+    expired_miami = next(c for c in expired_impact["counties"] if c["geographyId"] == "US-FL-12086")
+    assert any(p["programmeId"] == "prog-farmers-us-26" for p in expired_miami["byProgramme"])
+    assert all(p["programmeId"] not in active_ids for p in expired_miami["byProgramme"])
+
+    shape_body = {"geometry": _MIAMI_SHAPE}
+    drawn = client.post("/api/exposure/drawn-shape-tiv", json={**shape_body, "statuses": ["ALL"]}).json()
+    drawn_plain = client.post("/api/exposure/drawn-shape-tiv", json=shape_body).json()
+    drawn_expired = client.post(
+        "/api/exposure/drawn-shape-tiv", json={**shape_body, "statuses": ["EXPIRED"]}
+    ).json()
+    assert drawn["totalTivM"] == drawn_plain["totalTivM"]
+    assert "prog-farmers-us-26" not in {p["programmeId"] for p in drawn["byProgramme"]}
+    assert "prog-farmers-us-26" in {p["programmeId"] for p in drawn_expired["byProgramme"]}
+
+    wf = {"centerLat": 34.05, "centerLon": -118.25, "radiusMiles": 250}
+    wildfire = client.post("/api/exposure/wildfire/radius-clause", json={**wf, "statuses": ["ALL"]}).json()
+    wildfire_plain = client.post("/api/exposure/wildfire/radius-clause", json=wf).json()
+    wildfire_expired = client.post(
+        "/api/exposure/wildfire/radius-clause", json={**wf, "statuses": ["EXPIRED"]}
+    ).json()
+    assert wildfire["summary"]["totalCircleTivM"] == wildfire_plain["summary"]["totalCircleTivM"]
+    assert wildfire["summary"]["totalCircleTivM"] > 0
+    circle_ids = {p["programmeId"] for p in wildfire["byProgramme"]}
+    assert circle_ids <= active_ids
+    assert not circle_ids.intersection(p["programmeId"] for p in wildfire_expired["byProgramme"])
 
 
 

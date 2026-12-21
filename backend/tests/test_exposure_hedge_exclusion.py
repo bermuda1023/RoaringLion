@@ -80,6 +80,33 @@ def _miami_poly() -> dict:
     }
 
 
+def test_shape_and_watch_exposure_leave_retired_deals_out_of_all(tmp_path: Path):
+    quoted = _create_programme(name="Active Shape Mutual", direction="ASSUMED", is_hedge=False)
+    retired = _create_programme(name="Retired Shape Mutual", direction="ASSUMED", is_hedge=False)
+    updated = client.put(f"/api/contracts/{retired}", json={"status": "EXPIRED"})
+    assert updated.status_code == 200, updated.text
+    for pid, name in ((quoted, "Active Shape Mutual"), (retired, "Retired Shape Mutual")):
+        ingest_ert_fast_parquet(
+            _write_miami_parquet(tmp_path / f"{pid}.parquet", 5_000_000.0),
+            edm_name=f"EDM_{pid}_SHAPE",
+            programme_id=pid,
+            cedent_name=name,
+        )
+    poly = _miami_poly()
+    for endpoint in ("/api/exposure/shape-tiv", "/api/live/watches-warnings/exposure"):
+        for extra in ({}, {"statuses": ["ALL"]}):
+            res = client.post(endpoint, json={"geometries": [poly], "peril": "WS", **extra})
+            assert res.status_code == 200, res.text
+            ids = {row["programmeId"] for row in res.json()["byProgramme"]}
+            assert quoted in ids
+            assert retired not in ids
+        named = client.post(endpoint, json={"geometries": [poly], "peril": "WS", "statuses": ["EXPIRED"]})
+        assert named.status_code == 200, named.text
+        named_ids = {row["programmeId"] for row in named.json()["byProgramme"]}
+        assert retired in named_ids
+        assert quoted not in named_ids
+
+
 def test_outwards_hedge_is_excluded_from_shape_tiv_and_drawn_shape_footprint(tmp_path: Path):
     inwards_id = _create_programme(name="Inwards Florida Mutual", direction="ASSUMED", is_hedge=False)
     hedge_id = _create_programme(name="RoaringLion UNL Retro", direction="EXTERNAL_RETRO", is_hedge=True)
