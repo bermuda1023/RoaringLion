@@ -31,6 +31,7 @@ from app.engine.pricing_link import (
     compute_pricing_economics,
     deployed_capital_m,
     extract_rollup_layers,
+    link_catalog_for_programmes,
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable
@@ -1177,6 +1178,7 @@ def evaluate_portfolio_rollup(
     portfolio_currency = next(iter(currencies), yelt.currency)
     long_progs = [p for p in active_progs if not is_hedge_direction(p.direction)]
     hedge_progs = [p for p in active_progs if is_hedge_direction(p.direction)]
+    link_catalog = link_catalog_for_programmes(active_progs, all_programmes)
 
     layer_rows_meta: list[dict[str, Any]] = []
     layer_ann_list: list[np.ndarray] = []
@@ -1269,7 +1271,7 @@ def evaluate_portfolio_rollup(
                 [prog],
                 {prog.programme_id: ann_map},
                 {prog.programme_id: rip_map},
-                all_programmes=all_programmes,
+                all_programmes=link_catalog,
                 include_1x=False,
                 consume_maps=True,
             )
@@ -1376,7 +1378,7 @@ def evaluate_portfolio_rollup(
             deferred_progs,
             ann_by_prog,
             rip_by_prog,
-            all_programmes=all_programmes,
+            all_programmes=link_catalog,
             include_1x=False,
             consume_maps=True,
         )

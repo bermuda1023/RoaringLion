@@ -160,7 +160,7 @@ def test_bound_pricing_output_is_not_offered_or_saved_again():
     assert templates.status_code == 200, templates.text
     prior_cards = [item for item in templates.json() if item["templateId"].startswith(f"cms-prior-{owner['programmeId']}-")]
     assert prior_cards
-    assert all(item["pricingBound"] is True and item["pricingOutput"] is None for item in prior_cards)
+    assert all(item.get("pricingBound") is not True and item.get("pricingOutput") for item in prior_cards)
 
     bindings = client.get("/api/pricing-bindings")
     assert bindings.status_code == 200, bindings.text
@@ -209,18 +209,14 @@ def test_bound_pricing_output_is_not_offered_or_saved_again():
     prior_template = next(
         item for item in templates.json() if item["templateId"].startswith(f"cms-prior-{owner['programmeId']}-")
     )
-    # A caller that still sends the pricing output is refused, not given an unlinked copy.
-    prior_template["pricingOutput"] = {
-        "nodeType": "PRICING_OUTPUT",
-        "label": "Pricing",
-        "offset": {"x": 320, "y": 0},
-        "params": {"contractId": owner["programmeId"], "layerNodeId": owner_layer["nodeId"]},
-    }
     from app.services.graph_templates import GraphTemplate
 
-    with pytest.raises(ValueError, match="already bound"):
-        apply_cms_layer_suggestion(
-            GraphSpec.model_validate(renewal["graph"]),
-            GraphTemplate.model_validate(prior_template),
-            claimed_elsewhere={(owner["programmeId"], owner_layer["nodeId"])},
-        )
+    placed = apply_cms_layer_suggestion(
+        GraphSpec.model_validate(renewal["graph"]),
+        GraphTemplate.model_validate(prior_template),
+        claimed_elsewhere={(owner["programmeId"], owner_layer["nodeId"])},
+    )
+    px = next(n for n in placed.graph.nodes if n.node_id == placed.pricing_node_id)
+    assert px.params.get("contractId") in (None, "")
+    assert px.params.get("unlinked") is True
+    assert px.params.get("contractId") != owner["programmeId"]

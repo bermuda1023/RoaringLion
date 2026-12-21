@@ -94,6 +94,9 @@ def test_pricing_output_links_another_contract():
     assert client.put(f"/api/programmes/{priced['programmeId']}/graph", json=priced_graph).status_code == 200
 
     assert client.put(f"/api/programmes/{pid}/graph", json=graph).status_code == 200
+    host_layers = client.get(f"/api/contracts/{pid}/layers")
+    assert host_layers.status_code == 200, host_layers.text
+    assert {row["nodeId"] for row in host_layers.json()} == {layer_id}
 
     metrics = _adj(pid)
     pricing = metrics["price-1"]["pricing"]

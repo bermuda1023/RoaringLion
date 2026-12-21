@@ -125,12 +125,63 @@ def _written_share(node: Any) -> float | None:
     return written
 
 
+def _is_layer_kind(kind: str) -> bool:
+    return kind in _LAYER_LIMIT_KEYS or kind in ("SURPLUS_SHARE", "CASCADING_TOWER")
+
+
+def _foreign_feeder_ids(deal: Any) -> set[str]:
+    """Layer nodes that only price another programme's CMS layer.
+
+    A layer that a Pricing Output on this same deal still prices stays in the total.
+    """
+    programme_id = str(getattr(deal, "programme_id", "") or "").strip()
+    graph = getattr(deal, "graph", None)
+    if not programme_id or graph is None:
+        return set()
+    nodes = list(getattr(graph, "nodes", None) or [])
+    edges = list(getattr(graph, "edges", None) or [])
+    by_id = {str(getattr(n, "node_id", "") or ""): n for n in nodes}
+    foreign: set[str] = set()
+    own_priced: set[str] = set()
+    for node in nodes:
+        if _node_type(node) != "PRICING_OUTPUT":
+            continue
+        params = _params(node)
+        cid = str(params.get("contractId") or "").strip()
+        lid = str(params.get("layerNodeId") or params.get("layerId") or "").strip()
+        px_id = str(getattr(node, "node_id", "") or "")
+        if cid == programme_id and lid:
+            own_priced.add(lid)
+        elif not cid and params.get("unlinked") is not True:
+            for edge in edges:
+                if str(getattr(edge, "target", "") or "") != px_id:
+                    continue
+                src = by_id.get(str(getattr(edge, "source", "") or ""))
+                if src is not None and _is_layer_kind(_node_type(src)):
+                    own_priced.add(str(getattr(src, "node_id", "") or ""))
+        if not cid or cid == programme_id:
+            continue
+        for edge in edges:
+            if str(getattr(edge, "target", "") or "") != px_id:
+                continue
+            src = by_id.get(str(getattr(edge, "source", "") or ""))
+            if src is None:
+                continue
+            if _is_layer_kind(_node_type(src)):
+                foreign.add(str(getattr(src, "node_id", "") or ""))
+    return foreign - own_priced
+
+
 def _layer_nodes(deal: Any) -> list[Any]:
     graph = getattr(deal, "graph", None)
     nodes = getattr(graph, "nodes", None) or []
+    skip = _foreign_feeder_ids(deal)
     kept = []
     for node in nodes:
         kind = _node_type(node)
+        nid = str(getattr(node, "node_id", "") or "")
+        if nid in skip:
+            continue
         if kind in _LAYER_LIMIT_KEYS or kind in ("SURPLUS_SHARE", "CASCADING_TOWER"):
             kept.append(node)
     return kept

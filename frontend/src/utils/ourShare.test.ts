@@ -82,6 +82,55 @@ describe('programmeOurAmount', () => {
     expect(total.ourLimit).toBe(40);
   });
 
+  it('ignores a canvas layer that prices another programme', () => {
+    const total = programmeOurAmount({
+      programmeId: 'prog-2027',
+      status: 'BOUND',
+      signedLine: 0.5,
+      writtenLine: 1,
+      limit: 35,
+      depositPremium: 7.8,
+      graph: {
+        nodes: [
+          { nodeId: 'lyr-own', nodeType: 'OCC_XL', params: { occLimit: 35, depositPremium: 7.8, placedShare: 0.5 } },
+          { nodeId: 'lyr-foreign', nodeType: 'OCC_XL', params: { occLimit: 50, depositPremium: 13.5, placedShare: 1 } },
+          { nodeId: 'px-own', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-2027', layerNodeId: 'lyr-own' } },
+          { nodeId: 'px-foreign', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-2026', layerNodeId: 'lyr-2026' } },
+        ],
+        edges: [
+          { source: 'lyr-own', target: 'px-own' },
+          { source: 'lyr-foreign', target: 'px-foreign' },
+        ],
+      },
+    });
+    expect(total.ourLimit).toBe(17.5);
+    expect(total.ourPremium).toBe(3.9);
+  });
+
+  it('keeps an own layer that also prices another programme', () => {
+    const total = programmeOurAmount({
+      programmeId: 'prog-host',
+      status: 'BOUND',
+      signedLine: 1,
+      writtenLine: 1,
+      limit: 40,
+      depositPremium: 8,
+      graph: {
+        nodes: [
+          { nodeId: 'lyr-own', nodeType: 'OCC_XL', params: { occLimit: 40, depositPremium: 8, placedShare: 1 } },
+          { nodeId: 'px-own', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-host', layerNodeId: 'lyr-own' } },
+          { nodeId: 'px-foreign', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-inwards', layerNodeId: 'lyr-inwards' } },
+        ],
+        edges: [
+          { source: 'lyr-own', target: 'px-own' },
+          { source: 'lyr-own', target: 'px-foreign' },
+        ],
+      },
+    });
+    expect(total.ourLimit).toBe(40);
+    expect(total.ourPremium).toBe(8);
+  });
+
   it('scales a programme that has no layers', () => {
     const total = programmeOurAmount({
       status: 'BOUND',

@@ -16,7 +16,7 @@ import '../styles/kraken-workflows.css';
 import { bindBlockMessage } from '../utils/pricingBind';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
-import { ourShareTitle, programmeOurAmount } from '../utils/ourShare';
+import { ourShareTitle, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
 import {
   contactsForBroker,
   getDirectory,
@@ -36,8 +36,7 @@ interface LedgerColumn {
   get: (c: ContractFull) => string | number | null | undefined;
 }
 
-const LAYER_NODE_TYPES = ['OCC_XL', 'AGG_XL', 'QUOTA_SHARE', 'AGG_QUOTA_SHARE', 'SURPLUS_SHARE', 'CASCADING_TOWER', 'ILW_OPTION'];
-const layerCount = (c: ContractFull) => c.graph?.nodes.filter((n) => LAYER_NODE_TYPES.includes(n.nodeType)).length ?? 0;
+const layerCount = (c: ContractFull) => programmeLayerCount(c);
 const BOUND_DEAL_STATUSES = new Set(['BOUND', 'BOUND_FOR_OPS']);
 /** Percent shown in the new-deal form. Existing contracts keep the brokerage already saved. */
 const NEW_DEAL_BROKERAGE_PCT = 10;

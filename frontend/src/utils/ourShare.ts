@@ -22,18 +22,25 @@ export interface ShareAmount {
 }
 
 export interface ShareDeal {
+  programmeId?: string | null;
   status?: string | null;
   signedLine?: number | null;
   estimatedSignedLine?: number | null;
   writtenLine?: number | null;
   limit?: number | null;
   depositPremium?: number | null;
-  graph?: { nodes?: ShareNode[] | null } | null;
+  graph?: { nodes?: ShareNode[] | null; edges?: ShareEdge[] | null } | null;
 }
 
 interface ShareNode {
+  nodeId?: string | null;
   nodeType?: string | null;
   params?: Record<string, unknown> | null;
+}
+
+interface ShareEdge {
+  source?: string | null;
+  target?: string | null;
 }
 
 const LAYER_LIMIT_KEYS: Record<string, string> = {
@@ -112,10 +119,52 @@ function writtenShare(node: ShareNode | null): number | null {
   return opt(params.writtenLine) ?? opt(params.authorizedLine);
 }
 
+function isLayerKind(kind: string): boolean {
+  return kind in LAYER_LIMIT_KEYS || kind === 'SURPLUS_SHARE' || kind === 'CASCADING_TOWER';
+}
+
+function foreignFeederIds(deal: ShareDeal): Set<string> {
+  const programmeId = String(deal.programmeId ?? '').trim();
+  const nodes = deal.graph?.nodes ?? [];
+  const edges = deal.graph?.edges ?? [];
+  const foreign = new Set<string>();
+  const ownPriced = new Set<string>();
+  if (!programmeId) return foreign;
+  const byId = new Map(nodes.map((node) => [String(node.nodeId ?? ''), node]));
+  for (const node of nodes) {
+    if ((node.nodeType ?? '') !== 'PRICING_OUTPUT') continue;
+    const params = paramsOf(node);
+    const cid = String(params.contractId ?? '').trim();
+    const lid = String(params.layerNodeId ?? params.layerId ?? '').trim();
+    const pxId = String(node.nodeId ?? '');
+    if (cid === programmeId && lid) ownPriced.add(lid);
+    else if (!cid && params.unlinked !== true) {
+      for (const edge of edges) {
+        if (String(edge.target ?? '') !== pxId) continue;
+        const src = byId.get(String(edge.source ?? ''));
+        if (src && isLayerKind(src.nodeType ?? '')) ownPriced.add(String(src.nodeId ?? ''));
+      }
+    }
+    if (!cid || cid === programmeId) continue;
+    for (const edge of edges) {
+      if (String(edge.target ?? '') !== pxId) continue;
+      const src = byId.get(String(edge.source ?? ''));
+      if (src && isLayerKind(src.nodeType ?? '')) foreign.add(String(src.nodeId ?? ''));
+    }
+  }
+  for (const id of ownPriced) foreign.delete(id);
+  return foreign;
+}
+
+export function programmeLayerCount(deal: ShareDeal): number {
+  return layerNodes(deal).length;
+}
+
 function layerNodes(deal: ShareDeal): ShareNode[] {
+  const skip = foreignFeederIds(deal);
   return (deal.graph?.nodes ?? []).filter((node) => {
-    const kind = node.nodeType ?? '';
-    return kind in LAYER_LIMIT_KEYS || kind === 'SURPLUS_SHARE' || kind === 'CASCADING_TOWER';
+    if (skip.has(String(node.nodeId ?? ''))) return false;
+    return isLayerKind(node.nodeType ?? '');
   });
 }
 

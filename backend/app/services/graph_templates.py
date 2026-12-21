@@ -500,9 +500,10 @@ def build_graph_templates(
 ) -> list[GraphTemplate]:
     """Blank-canvas node types, plus one CMS suggestion per contracted layer.
 
-    A pricing output that is already bound is not offered again on a prior-year copy.
+    A prior-year copy stays available even when last year's CMS layer is already bound,
+    because placing it creates an unlinked modelling layer rather than a second bind.
     """
-    bound = bound_slots or set()
+    _ = bound_slots
     templates: list[GraphTemplate] = []
     if contract is not None:
         layers = contract_layers(contract)
@@ -546,8 +547,8 @@ def build_graph_templates(
                     category_for_code=lambda code, year=prior.treaty_year: f"Prior UY ({year}) · {code}",
                     placement="NEW_COPY",
                 ):
-                    if suggestion.layer_node_id and (prior.programme_id, suggestion.layer_node_id) in bound:
-                        suggestion = suggestion.model_copy(update={"pricing_output": None, "pricing_bound": True})
+                    # A prior-year copy is an unlinked modelling layer on this canvas.
+                    # Last year's CMS bind does not block placing that copy.
                     templates.append(suggestion)
     templates.extend(_blank_templates())
     return templates
@@ -570,8 +571,9 @@ def apply_cms_layer_suggestion(
       takes the 1:1 CMS link when that `(contractId, layerNodeId)` slot is free.
     - If another programme already holds the link, placement is refused. A bound
       pricing output is not created again for another layer.
-    - Prior-year suggestions (`NEW_COPY`) mint a new layer id so they cannot
-      collide with this programme's nodes. A second click selects the copy.
+    - Prior-year suggestions (`NEW_COPY`) mint a new layer id and an unlinked
+      Pricing Output. They do not bind last year's CMS layer. A second click
+      selects the copy.
     """
     pricing = template.pricing_output
     suggested_type, _, _ = cms_saved_layer(template.node_type, dict(template.params), template.label)
@@ -714,7 +716,14 @@ def apply_cms_layer_suggestion(
         fed = fed_by(existing_copy.node_id)
         if fed is not None:
             return finish(existing_copy.node_id, fed.node_id)
-        created = add_pricing(existing_copy.node_id, existing_copy.position, contracted_layer_id or existing_copy.node_id)
+        prior_year = str(template.template_id or "").startswith("cms-prior-")
+        created = add_pricing(
+            existing_copy.node_id,
+            existing_copy.position,
+            None if prior_year else (contracted_layer_id or existing_copy.node_id),
+        )
+        if prior_year:
+            created.params = {**created.params, "unlinked": True}
         return finish(existing_copy.node_id, created.node_id)
 
     layer_pos = _layer_anchor(g, None, offset)
@@ -722,7 +731,16 @@ def apply_cms_layer_suggestion(
     params[SUGGESTED_FROM_PARAM] = template.template_id
     params["layerCode"] = _assign_layer_code(g, str(params.get("layerCode") or template.layer_code or ""))
     copy = add_layer(_fresh_id(g, "", factory, "lyr"), params, layer_pos)
-    created = add_pricing(copy.node_id, copy.position, contracted_layer_id or copy.node_id)
+    # Prior-year copies are modelling layers on this canvas. Binding them to last
+    # year's CMS layer would pull an expired programme into this year's book.
+    prior_year = str(template.template_id or "").startswith("cms-prior-")
+    created = add_pricing(
+        copy.node_id,
+        copy.position,
+        None if prior_year else (contracted_layer_id or copy.node_id),
+    )
+    if prior_year:
+        created.params = {**created.params, "unlinked": True}
     return finish(copy.node_id, created.node_id)
 
 

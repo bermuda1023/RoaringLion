@@ -37,7 +37,7 @@ from app.engine.allocation import (
     compute_gross_net_retro_allocation,
 )
 from app.engine.deal_analytics import build_deal_analytics, tail_basis_view
-from app.engine.pricing_link import PricingLink, extract_rollup_layers
+from app.engine.pricing_link import PricingLink, extract_rollup_layers, link_catalog_for_programmes
 from app.engine.pricing_periods_fx import compare_model_versions
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import (
@@ -370,7 +370,12 @@ def bound_gross_loss_vector(
         ann_by_prog[prog.programme_id] = vecs["annual"][view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][view.value]
     total = np.zeros(yelt.num_trials, dtype=np.float64)
-    for entry in extract_rollup_layers(bound, ann_by_prog, rip_by_prog, all_programmes=all_deals):
+    for entry in extract_rollup_layers(
+        bound,
+        ann_by_prog,
+        rip_by_prog,
+        all_programmes=link_catalog_for_programmes(bound, all_deals),
+    ):
         total += entry.loss_vec
     return total
 

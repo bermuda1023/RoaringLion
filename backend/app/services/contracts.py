@@ -1094,8 +1094,40 @@ def graph_layers(
                 if nodes_by_id[feeder_id].node_type in _LAYER_TYPES:
                     link_by_layer[feeder_id] = (px.node_id, px.label, feeder_id, feeder_label)
 
+    # A canvas layer that only prices another programme stays off this list.
+    # Keep a layer that a Pricing Output on this same deal still prices.
+    foreign_feeders: set[str] = set()
+    own_priced: set[str] = set()
+    if programme_id:
+        nodes_by_id = {n.node_id: n for n in graph.nodes}
+        for px in graph.nodes:
+            if px.node_type != NodeType.PRICING_OUTPUT:
+                continue
+            cid = str(px.params.get("contractId") or "").strip()
+            lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+            if cid == programme_id and lid:
+                own_priced.add(lid)
+            elif not cid and not px.params.get("unlinked"):
+                for edge in graph.edges:
+                    if edge.target != px.node_id:
+                        continue
+                    src = nodes_by_id.get(edge.source)
+                    if src is not None and src.node_type in _LAYER_TYPES:
+                        own_priced.add(src.node_id)
+            if not cid or cid == programme_id:
+                continue
+            for edge in graph.edges:
+                if edge.target != px.node_id:
+                    continue
+                src = nodes_by_id.get(edge.source)
+                if src is not None and src.node_type in _LAYER_TYPES:
+                    foreign_feeders.add(src.node_id)
+        foreign_feeders -= own_priced
+
     for node in graph.nodes:
         if node.node_type not in _LAYER_TYPES:
+            continue
+        if node.node_id in foreign_feeders:
             continue
         p = node.params
         limit_key, attach_key = _LAYER_TYPES[node.node_type]
@@ -1326,7 +1358,8 @@ def _remap_cloned_graph_layer_ids(
             p = dict(node.params)
             old_lid = str(p.get("layerNodeId") or p.get("layerId") or "").strip()
             new_lid = id_map.get(old_lid, old_lid)
-            if src_programme_id and p.get("contractId") == src_programme_id:
+            cid = str(p.get("contractId") or "").strip()
+            if src_programme_id and cid == src_programme_id:
                 p["contractId"] = new_programme_id
             if new_lid:
                 p["layerNodeId"] = new_lid
@@ -3261,6 +3294,24 @@ class ContractStore:
                 old_unique_code=src_prof.unique_code,
                 new_unique_code=new_prof.unique_code,
             )
+            prior_ids: set[str] = set()
+            cursor = src.prior_contract_id
+            while cursor and cursor not in prior_ids:
+                prior_ids.add(cursor)
+                ancestor = db.get(ContractRecord, cursor)
+                cursor = ancestor.prior_contract_id if ancestor else None
+            if prior_ids:
+                for node in src_graph.nodes:
+                    if node.node_type != NodeType.PRICING_OUTPUT:
+                        continue
+                    cid = str(node.params.get("contractId") or "").strip()
+                    if cid and cid in prior_ids:
+                        node.params = {
+                            k: v
+                            for k, v in node.params.items()
+                            if k not in ("contractId", "layerNodeId", "layerId", "linkedLabel")
+                        }
+                        node.params["unlinked"] = True
             ensure_layer_codes(src_graph, strict=False)
             for node in src_graph.nodes:
                 if node.node_type in _LAYER_TYPES and req.rarc_total_pct is not None:
@@ -3454,6 +3505,7 @@ class ContractStore:
                 graph = _graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name)
                 ours_by_id[r.programme_id] = programme_our_amount(
                     SimpleNamespace(
+                        programme_id=r.programme_id,
                         status=r.status,
                         signed_line=r.signed_line,
                         estimated_signed_line=getattr(r, "estimated_signed_line", None),

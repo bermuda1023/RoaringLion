@@ -937,7 +937,7 @@ def compute_unl_portfolio_events(
             need_events=True,
         )
         ev_map = vecs["events"][view.value]
-        contrib = _rolled_up_programme_events(prog, ev_map, catalog)
+        contrib = _rolled_up_programme_events(prog, ev_map, {d.programme_id: d for d in deals})
         if contrib is not None:
             if contrib.shape != total.shape and house_index is None and total.size > 0:
                 house_index = _build_house_event_index(yelt)

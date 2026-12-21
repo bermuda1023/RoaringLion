@@ -301,7 +301,13 @@ export function applyCmsLayerSuggestion(
   if (existingCopy) {
     const fed = fedBy(existingCopy.nodeId);
     if (fed) return finish(existingCopy.nodeId, fed.nodeId);
-    const created = addPricing(existingCopy.nodeId, existingCopy.position, contractedLayerId || existingCopy.nodeId);
+    const priorYear = String(template.templateId || '').startsWith('cms-prior-');
+    const created = addPricing(
+      existingCopy.nodeId,
+      existingCopy.position,
+      priorYear ? null : (contractedLayerId || existingCopy.nodeId),
+    );
+    if (priorYear) created.params = { ...created.params, unlinked: true };
     return finish(existingCopy.nodeId, created.nodeId);
   }
 
@@ -309,6 +315,8 @@ export function applyCmsLayerSuggestion(
   const params: Record<string, unknown> = { ...template.params, [SUGGESTED_FROM_PARAM]: template.templateId };
   params.layerCode = assignLayerCode(nodes, String(params.layerCode ?? template.layerCode ?? ''));
   const copy = addLayer(freshId(used, '', factory, 'lyr'), params, layerPos);
-  const created = addPricing(copy.nodeId, copy.position, contractedLayerId || copy.nodeId);
+  const priorYear = String(template.templateId || '').startsWith('cms-prior-');
+  const created = addPricing(copy.nodeId, copy.position, priorYear ? null : (contractedLayerId || copy.nodeId));
+  if (priorYear) created.params = { ...created.params, unlinked: true };
   return finish(copy.nodeId, created.nodeId);
 }

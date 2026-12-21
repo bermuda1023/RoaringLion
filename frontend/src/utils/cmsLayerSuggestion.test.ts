@@ -223,13 +223,14 @@ describe('CMS layer suggestions', () => {
     ]);
     const placed = applyCmsLayerSuggestion(host, tpl, { idFactory: factory('h') });
     expect(placed.layerNodeId).not.toBe('lyr-1');
-    expect(placed.linked).toBe(true);
+    expect(placed.linked).toBe(false);
     const layer = placed.graph.nodes.find((n) => n.nodeId === placed.layerNodeId)!;
     const px = placed.graph.nodes.find((n) => n.nodeId === placed.pricingNodeId)!;
     expect(layer.params.suggestedFrom).toBe(tpl.templateId);
     expect(String(layer.params.layerCode).toLowerCase()).not.toBe('l1');
-    expect(px.params.contractId).toBe('old');
-    expect(px.params.layerNodeId).toBe('lyr-1');
+    expect(px.params.contractId).toBeUndefined();
+    expect(px.params.unlinked).toBe(true);
+    expect(px.params.layerNodeId).toBeUndefined();
     expect(inBlankCanvas(layer.position)).toBe(false);
     expect(inBlankCanvas(px.position)).toBe(false);
     expect(px.position).toEqual({ x: layer.position.x + 320, y: layer.position.y });

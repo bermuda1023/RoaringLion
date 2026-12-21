@@ -490,6 +490,24 @@ ROLLUP_TERM_TYPES = (
 )
 
 
+def link_catalog_for_programmes(
+    programmes: list[Any],
+    all_programmes: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Contracts a Pricing Output may resolve for this rollup.
+
+    The requested programme set is the scope. A link cannot bring in a contract
+    that was not asked for. `all_programmes` may still carry the wider book for
+    UNL snapshots; only ids already in `programmes` are kept here.
+    """
+    allowed = {p.programme_id: p for p in programmes}
+    if all_programmes:
+        for pid, deal in all_programmes.items():
+            if pid in allowed:
+                allowed[pid] = allowed[pid]
+    return allowed
+
+
 def extract_rollup_layers(
     programmes: list[Any],
     ann_by_prog: dict[str, dict[str, np.ndarray]],

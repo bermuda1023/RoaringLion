@@ -226,12 +226,13 @@ def test_prior_year_suggestion_copies_a_layer_with_one_pricing_output():
     placed = apply_cms_layer_suggestion(graph, tpl, id_factory=_ids("prior"))
     assert placed.changed is True
     assert placed.layer_node_id != tpl.layer_node_id
-    assert placed.linked is True
+    assert placed.linked is False
     layer = next(n for n in placed.graph.nodes if n.node_id == placed.layer_node_id)
     px = next(n for n in placed.graph.nodes if n.node_id == placed.pricing_node_id)
     assert layer.params.get("suggestedFrom") == tpl.template_id
-    assert px.params["contractId"] == "prog-farmers-us-26"
-    assert px.params["layerNodeId"] == tpl.layer_node_id
+    assert px.params.get("contractId") in (None, "")
+    assert px.params.get("unlinked") is True
+    assert px.params.get("layerNodeId") in (None, "")
     assert not in_blank_canvas(layer.position)
     assert not in_blank_canvas(px.position)
     assert px.position["x"] == layer.position["x"] + 320
@@ -242,11 +243,11 @@ def test_prior_year_suggestion_copies_a_layer_with_one_pricing_output():
     second = apply_cms_layer_suggestion(placed.graph, tpl, id_factory=_ids("prior2"))
     assert second.changed is False
     assert second.pricing_node_id == placed.pricing_node_id
-    linked = [
+    copies = [
         n for n in second.graph.nodes
-        if n.node_type == NodeType.PRICING_OUTPUT and n.params.get("layerNodeId") == tpl.layer_node_id
+        if n.params.get("suggestedFrom") == tpl.template_id
     ]
-    assert len(linked) == 1
+    assert len(copies) == 1
 
 
 def test_pricing_output_leaves_the_blank_box_when_the_offset_would_land_inside_it():

@@ -25,6 +25,7 @@ from app.engine.pricing_link import (
     cascade_participation,
     deployed_capital_m,
     extract_rollup_layers,
+    link_catalog_for_programmes,
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import RP_TO_ID, YeltTable
@@ -597,6 +598,26 @@ def _num_or_none(raw) -> float | None:
     return float(raw)
 
 
+def _analytics_link_programmes(subject: ProgrammeDeal, programmes: list[ProgrammeDeal]) -> list[ProgrammeDeal]:
+    """Keep the subject and every deal that is not declined, NTU or expired.
+
+    A bound or planned subject must not pick up an expired prior-year layer through
+    a Pricing Output link. An expired subject still prices its own layers.
+    """
+    kept: list[ProgrammeDeal] = []
+    seen: set[str] = set()
+    for prog in programmes:
+        if prog.programme_id in seen:
+            continue
+        if prog.programme_id != subject.programme_id and _status(prog) in _DEAD:
+            continue
+        kept.append(prog)
+        seen.add(prog.programme_id)
+    if subject.programme_id not in seen:
+        kept.append(subject)
+    return kept
+
+
 def _pricing_claims(programmes: list[ProgrammeDeal]) -> dict[tuple[str, str], str]:
     """Map (target programme, layer) to the programme whose pricing output owns it."""
     catalog = {prog.programme_id: prog for prog in programmes}
@@ -643,11 +664,15 @@ def _owned_entries(entries, prog: ProgrammeDeal, claims: dict[tuple[str, str], s
 
 
 def _rollup_for(prog, ann, rip, all_programmes, claims, *, exclude_source: str | None):
+    catalog = link_catalog_for_programmes(
+        _analytics_link_programmes(prog, list((all_programmes or {}).values()) or [prog]),
+        all_programmes,
+    )
     entries = extract_rollup_layers(
         [prog],
         {prog.programme_id: ann},
         {prog.programme_id: rip},
-        all_programmes=all_programmes,
+        all_programmes=catalog,
         include_1x=True,
         include_placed=True,
         include_rip_vecs=False,
@@ -1001,7 +1026,7 @@ def build_deal_analytics(
             "weights total 100%. The loss curve and tails stay on the adjusted model. Rate change stays on the model."
         )
     subject_hedge = is_hedge_direction(subject.direction)
-    claims = _pricing_claims(list(all_programmes.values()) or [subject, *book])
+    claims = _pricing_claims(_analytics_link_programmes(subject, list(all_programmes.values()) or [subject, *book]))
     subject_nodes = {node.node_id: node for node in subject.graph.nodes}
 
     _, subject_vecs = _eval_both(

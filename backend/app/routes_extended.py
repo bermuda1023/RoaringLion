@@ -795,10 +795,16 @@ def create_extended_router(
             views=[ViewOfRisk.ADJUSTED],
             return_vectors=False,
         )
-        mod_el = sum(
-            m.el for m in dag_res.views["ADJUSTED"]
-            if m.node_type.value in ("OCC_XL", "AGG_XL", "QUOTA_SHARE", "AGG_QUOTA_SHARE", "SURPLUS_SHARE", "CASCADING_TOWER")
+        adj_nodes = dag_res.views["ADJUSTED"]
+        current_layers = contract_layers(c, all_contracts=contract_store.list_contracts())
+        enriched_layers = enrich_layers_with_loss_ratio(
+            [layer.model_copy() for layer in current_layers],
+            adj_nodes,
+            c.programme_id,
         )
+        linked_layers = [layer for layer in enriched_layers if layer.linked_pricing_node_id]
+        active_layers = linked_layers if linked_layers else enriched_layers
+        mod_el = sum(layer.expected_loss or 0.0 for layer in active_layers)
         resolved = None
         if req.events is not None:
             try:

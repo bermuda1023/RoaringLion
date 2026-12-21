@@ -12,7 +12,7 @@ import numpy as np
 import roaring_lion_engine as rle
 
 from app.engine.ilw import evaluate_ilw_trial_payouts
-from app.engine.pricing_link import extract_rollup_layers
+from app.engine.pricing_link import extract_rollup_layers, link_catalog_for_programmes
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag
 from app.models.common import CamelModel
@@ -171,7 +171,12 @@ def compute_gross_net_retro_allocation(
         from app.engine.experience_blend import load_fit_map
 
         fits_by_programme = load_fit_map(p.programme_id for p in programmes)
-    for entry in extract_rollup_layers(programmes, ann_by_prog, rip_by_prog, all_programmes=all_programmes):
+    for entry in extract_rollup_layers(
+        programmes,
+        ann_by_prog,
+        rip_by_prog,
+        all_programmes=link_catalog_for_programmes(programmes, all_programmes),
+    ):
         sign = -1.0 if entry.is_hedge else 1.0
         loss = np.asarray(entry.loss_vec, dtype=np.float64)
         rip = np.asarray(entry.rip_vec, dtype=np.float64)

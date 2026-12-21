@@ -198,6 +198,85 @@ def test_surplus_share_limit_is_retention_times_lines_when_no_limit_is_named():
     assert layer.our_limit == 25
 
 
+def test_programme_our_share_ignores_a_layer_that_prices_another_programme():
+    own = SimpleNamespace(
+        node_id="lyr-own",
+        node_type="OCC_XL",
+        params={"occLimit": 35, "depositPremium": 7.8, "placedShare": 0.5},
+    )
+    foreign = SimpleNamespace(
+        node_id="lyr-foreign",
+        node_type="OCC_XL",
+        params={"occLimit": 50, "depositPremium": 13.5, "placedShare": 1.0},
+    )
+    px_own = SimpleNamespace(
+        node_id="px-own",
+        node_type="PRICING_OUTPUT",
+        params={"contractId": "prog-2027", "layerNodeId": "lyr-own"},
+    )
+    px_foreign = SimpleNamespace(
+        node_id="px-foreign",
+        node_type="PRICING_OUTPUT",
+        params={"contractId": "prog-2026", "layerNodeId": "lyr-2026"},
+    )
+    deal = SimpleNamespace(
+        programme_id="prog-2027",
+        status=ProgrammeStatus.BOUND,
+        signed_line=0.5,
+        estimated_signed_line=None,
+        written_line=1.0,
+        limit=35.0,
+        deposit_premium=7.8,
+        graph=SimpleNamespace(
+            nodes=[own, foreign, px_own, px_foreign],
+            edges=[
+                SimpleNamespace(source="lyr-own", target="px-own"),
+                SimpleNamespace(source="lyr-foreign", target="px-foreign"),
+            ],
+        ),
+    )
+    total = programme_our_amount(deal)
+    assert total.our_limit == 17.5
+    assert total.our_premium == 3.9
+
+
+def test_programme_our_share_keeps_an_own_layer_that_also_prices_another_programme():
+    own = SimpleNamespace(
+        node_id="lyr-own",
+        node_type="OCC_XL",
+        params={"occLimit": 40, "depositPremium": 8.0, "placedShare": 1.0},
+    )
+    px_own = SimpleNamespace(
+        node_id="px-own",
+        node_type="PRICING_OUTPUT",
+        params={"contractId": "prog-host", "layerNodeId": "lyr-own"},
+    )
+    px_foreign = SimpleNamespace(
+        node_id="px-foreign",
+        node_type="PRICING_OUTPUT",
+        params={"contractId": "prog-inwards", "layerNodeId": "lyr-inwards"},
+    )
+    deal = SimpleNamespace(
+        programme_id="prog-host",
+        status=ProgrammeStatus.BOUND,
+        signed_line=1.0,
+        estimated_signed_line=None,
+        written_line=1.0,
+        limit=40.0,
+        deposit_premium=8.0,
+        graph=SimpleNamespace(
+            nodes=[own, px_own, px_foreign],
+            edges=[
+                SimpleNamespace(source="lyr-own", target="px-own"),
+                SimpleNamespace(source="lyr-own", target="px-foreign"),
+            ],
+        ),
+    )
+    total = programme_our_amount(deal)
+    assert total.our_limit == 40.0
+    assert total.our_premium == 8.0
+
+
 def test_surplus_share_keeps_an_explicit_limit():
     deal = _deal(
         "BOUND",
