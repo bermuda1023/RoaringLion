@@ -45,9 +45,9 @@ jobs:
           python -m venv .venv
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install maturin
+          .venv/bin/python -m pip install "maturin>=1.7,<2.0"
           .venv/bin/python -m pip install -e "./backend[dev]"
-          .venv/bin/maturin develop --manifest-path engine/pyproject.toml
+          .venv/bin/maturin develop --locked --manifest-path engine/Cargo.toml
       - name: pytest
         working-directory: backend
         env:
@@ -89,9 +89,9 @@ jobs:
           python -m venv .venv
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install maturin
+          .venv/bin/python -m pip install "maturin>=1.7,<2.0"
           .venv/bin/python -m pip install -e "./backend[dev]"
-          .venv/bin/maturin develop --manifest-path engine/pyproject.toml
+          .venv/bin/maturin develop --locked --manifest-path engine/Cargo.toml
       - name: pytest
         working-directory: backend
         env:
