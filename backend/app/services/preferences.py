@@ -15,6 +15,7 @@ from app.services.secret_redaction import (
     looks_masked,
     mask_secret,
     redact_preference,
+    redact_secrets,
     restore_stored_secrets,
     stored_secret_values,
     strip_secret_values,
@@ -101,6 +102,16 @@ def save_preference(pref_key: str, value: Any) -> PreferenceOut:
             db.add(row)
         else:
             row.value_json = serialized
+        from app.services.audit_trail import record_settings_change
+        from app.services.fund_assumptions import FUND_ASSUMPTIONS_PREF_KEY
+
+        if clean != FUND_ASSUMPTIONS_PREF_KEY:
+            record_settings_change(
+                db,
+                summary=f"Setting {clean} saved",
+                before=redact_secrets(stored) if stored is not None else None,
+                after=redact_secrets(to_store),
+            )
         db.commit()
         db.refresh(row)
         return PreferenceOut(pref_key=row.pref_key, value=_public_value(row.pref_key, to_store), updated_at=row.updated_at)

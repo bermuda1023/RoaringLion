@@ -13,7 +13,7 @@ export type TabKey =
   | 'benchmarks'
   | 'aisettings';
 
-export type DossierSubTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
+export type DossierSubTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake' | 'history';
 export type ExposureSubView = 'deal' | 'portfolio';
 export type PortfolioSubView = 'live' | 'compare' | 'variance';
 export type OptimizerSubView = 'config' | 'results' | 'portfolio' | 'method';
@@ -119,7 +119,7 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
 
 const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops']);
 
-const DOSSIER_SUB_TABS = new Set<string>(['profile', 'layers', 'notes', 'pricing', 'burnclaims', 'exposure', 'intake']);
+const DOSSIER_SUB_TABS = new Set<string>(['profile', 'layers', 'notes', 'pricing', 'burnclaims', 'exposure', 'intake', 'history']);
 const EXPOSURE_SUB_VIEWS = new Set<string>(['deal', 'portfolio']);
 const PORTFOLIO_SUB_VIEWS = new Set<string>(['live', 'compare', 'variance']);
 const OPTIMIZER_SUB_VIEWS = new Set<string>(['config', 'results', 'portfolio', 'method']);

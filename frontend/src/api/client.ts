@@ -17,6 +17,45 @@ import type {
 import type { DealAnalyticsResponse } from '../types/dealAnalytics';
 import type { BusinessPlanSummary } from '../types/businessPlanning';
 
+export interface AuditEvent {
+  eventId: string;
+  group: 'business' | 'routine';
+  eventType: string;
+  programmeId?: string | null;
+  layerId?: string | null;
+  createdAt: string;
+  actorName?: string | null;
+  actorLabel: string;
+  nameUnverified: boolean;
+  nameNote: string;
+  summary: string;
+  before?: unknown;
+  after?: unknown;
+  source: string;
+}
+
+export interface AuditPage {
+  items: AuditEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+  group: 'business' | 'routine';
+}
+
+export interface AuditQuery {
+  group: 'business' | 'routine';
+  programmeId?: string | null;
+  layerId?: string;
+  eventType?: string;
+  name?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sort?: string;
+  direction?: 'asc' | 'desc';
+  limit?: number;
+  offset?: number;
+}
+
 export interface ProgrammeProfile {
   uniqueCode: string;
   programCode: string;
@@ -407,6 +446,21 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listManifests: () => fetchJson<RunManifest[]>('/api/lineage/manifests'),
+  searchAudit: (query: AuditQuery) => {
+    const params = new URLSearchParams();
+    params.set('group', query.group);
+    if (query.programmeId) params.set('programmeId', query.programmeId);
+    if (query.layerId) params.set('layerId', query.layerId);
+    if (query.eventType) params.set('eventType', query.eventType);
+    if (query.name) params.set('name', query.name);
+    if (query.dateFrom) params.set('dateFrom', query.dateFrom);
+    if (query.dateTo) params.set('dateTo', query.dateTo);
+    if (query.sort) params.set('sort', query.sort);
+    if (query.direction) params.set('direction', query.direction);
+    params.set('limit', String(query.limit ?? 50));
+    params.set('offset', String(query.offset ?? 0));
+    return fetchJson<AuditPage>(`/api/audit/events?${params.toString()}`);
+  },
   checkStaleness: () => fetchJson<StaleManifestInfo[]>('/api/lineage/staleness'),
   getBenchmarks: () => fetchJson<Record<string, unknown>>('/api/benchmarks'),
 };

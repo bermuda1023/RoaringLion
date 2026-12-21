@@ -1283,6 +1283,58 @@ def list_manifests() -> list[RunManifest]:
     return LINEAGE.list_manifests()
 
 
+@app.api_route("/api/lineage/manifests/{manifest_id}", methods=["PUT", "PATCH", "DELETE"])
+def manifest_immutable(manifest_id: str) -> None:
+    del manifest_id
+    raise HTTPException(status_code=405, detail="Business audit records cannot be edited or deleted")
+
+
+@app.get("/api/audit/events")
+def list_audit_events(
+    group: str = Query(default="business"),
+    programme_id: str | None = Query(default=None, alias="programmeId"),
+    layer_id: str | None = Query(default=None, alias="layerId"),
+    event_type: str | None = Query(default=None, alias="eventType"),
+    name: str | None = None,
+    date_from: str | None = Query(default=None, alias="dateFrom"),
+    date_to: str | None = Query(default=None, alias="dateTo"),
+    sort: str = Query(default="createdAt"),
+    direction: str = Query(default="desc"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    from app.services.audit_trail import search_audit
+
+    if group not in ("business", "routine"):
+        raise HTTPException(status_code=422, detail="group must be business or routine")
+    if direction not in ("asc", "desc"):
+        raise HTTPException(status_code=422, detail="direction must be asc or desc")
+    try:
+        page = search_audit(
+            group=group,
+            programme_id=programme_id,
+            layer_id=layer_id,
+            event_type=event_type,
+            name=name,
+            date_from=date_from,
+            date_to=date_to,
+            sort=sort,
+            direction=direction,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return page.model_dump(by_alias=True)
+
+
+@app.api_route("/api/audit/events", methods=["POST", "PUT", "PATCH", "DELETE"])
+@app.api_route("/api/audit/events/{event_id}", methods=["POST", "PUT", "PATCH", "DELETE"])
+def audit_events_immutable(event_id: str | None = None) -> None:
+    del event_id
+    raise HTTPException(status_code=405, detail="Business audit records cannot be edited or deleted")
+
+
 @app.get("/api/lineage/manifests/{manifest_id}", response_model=RunManifest)
 def get_manifest(manifest_id: str) -> RunManifest:
     m = LINEAGE.get_manifest(manifest_id)

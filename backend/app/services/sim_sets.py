@@ -482,17 +482,19 @@ class SimSetStore:
         else:
             uploaded = files_from_keys(file_keys, sim_set_id=sim_id, name=name, vendor=vendor)
         try:
+            aal = round(float(losses.sum()) / max(num_trials, 1), 4)
             with get_session() as db:
                 rec = self._persist(db, table, SimSetFormat.YELT, is_industry=is_industry_catalog, loss_files=uploaded, vendor=vendor)
+                manifest = lineage.record_manifest(
+                    session=db,
+                    run_type="SIM_SET_INGEST_YELT",
+                    summary=f"Loss data uploaded: {filename}",
+                    input_hashes={"upload": chash},
+                    parameters={"filename": filename, "num_trials": num_trials, "event_catalog_id": event_catalog_id, "loss_unit": check.loss_unit},
+                    output_payload={"sim_set_id": sim_id, "aal": aal, "total_events": int(len(losses)), "warnings": check.warnings},
+                    breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=chash)],
+                )
                 db.commit()
-            aal = round(float(losses.sum()) / max(num_trials, 1), 4)
-            manifest = lineage.record_manifest(
-                run_type="SIM_SET_INGEST_YELT",
-                input_hashes={"upload": chash},
-                parameters={"filename": filename, "num_trials": num_trials, "event_catalog_id": event_catalog_id, "loss_unit": check.loss_unit},
-                output_payload={"sim_set_id": sim_id, "aal": aal, "total_events": int(len(losses)), "warnings": check.warnings},
-                breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=chash)],
-            )
         except Exception:
             self.discard_sim_set(sim_id)
             raise
@@ -552,17 +554,19 @@ class SimSetStore:
                 vendor=req.vendor,
             )
         try:
+            sim_aal = round(float(table.losses.sum()) / max(req.num_trials, 1), 4)
             with get_session() as db:
                 rec = self._persist(db, table, SimSetFormat.ELT, is_industry=req.is_industry_catalog, loss_files=uploaded, vendor=req.vendor)
+                manifest = lineage.record_manifest(
+                    session=db,
+                    run_type="SIM_SET_INGEST_ELT",
+                    summary=f"Loss data uploaded: {req.name}",
+                    input_hashes={"elt_rows": canonical_hash([r.model_dump() for r in req.rows])},
+                    parameters={"num_trials": req.num_trials, "seed": req.seed, "event_catalog_id": req.event_catalog_id, "loss_unit": unit},
+                    output_payload={"sim_set_id": sim_id, "simulated_aal": sim_aal, "theoretical_aal": round(theoretical_aal, 4), "warnings": warnings},
+                    breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=req.name, content_hash=table.content_hash)],
+                )
                 db.commit()
-            sim_aal = round(float(table.losses.sum()) / max(req.num_trials, 1), 4)
-            manifest = lineage.record_manifest(
-                run_type="SIM_SET_INGEST_ELT",
-                input_hashes={"elt_rows": canonical_hash([r.model_dump() for r in req.rows])},
-                parameters={"num_trials": req.num_trials, "seed": req.seed, "event_catalog_id": req.event_catalog_id, "loss_unit": unit},
-                output_payload={"sim_set_id": sim_id, "simulated_aal": sim_aal, "theoretical_aal": round(theoretical_aal, 4), "warnings": warnings},
-                breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=req.name, content_hash=table.content_hash)],
-            )
         except Exception:
             self.discard_sim_set(sim_id)
             raise

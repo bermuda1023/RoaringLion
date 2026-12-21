@@ -2587,6 +2587,9 @@ class ContractStore:
                 allow_existing_owner=False,
             )
             try:
+                from app.services.audit_trail import note_contract_created
+
+                note_contract_created(db, rec, persist=lineage.persist and record_lineage)
                 if commit:
                     db.commit()
                 else:
@@ -2712,6 +2715,9 @@ class ContractStore:
                     except Exception:
                         pass
 
+            from app.services.audit_trail import note_contract_deleted
+
+            note_contract_deleted(db, rec)
             db.delete(rec)
             db.commit()
             return retired
@@ -2737,6 +2743,10 @@ class ContractStore:
             rec = self._locked_contract(db, programme_id)
             if not rec:
                 return None
+            from app.services.audit_trail import commercial_snapshot, note_contract_updated
+
+            before_row = commercial_snapshot(rec)
+            before_profile = json.loads(rec.profile_json) if rec.profile_json else {}
             assert_expected_version(
                 programme_id,
                 rec.version,
@@ -2974,6 +2984,7 @@ class ContractStore:
             })
             rec.updated_at = datetime.now(timezone.utc)
             try:
+                note_contract_updated(db, rec, before_row, before_profile if isinstance(before_profile, dict) else {})
                 db.commit()
             except IntegrityError as exc:
                 db.rollback()
@@ -3010,8 +3021,12 @@ class ContractStore:
             cur_idx = order.get((prof.workflow_stage or "").upper(), -1)
             if only_if_earlier and cur_idx >= order[tgt]:
                 return
+            previous_stage = prof.workflow_stage or ""
             prof.workflow_stage = tgt
             rec.profile_json = prof.model_dump_json()
+            from app.services.audit_trail import note_workflow
+
+            note_workflow(db, programme_id, previous_stage, tgt)
             db.commit()
 
     def uplift_source_pairs(self, programme_id: str) -> set[str]:
@@ -3072,6 +3087,7 @@ class ContractStore:
                     f"Not on that source: {', '.join(missing)}. Available: {available}."
                 )
             uplift = UpliftSet(**json.loads(rec.uplift_set_json))
+            before_rules = [rule.model_dump() for rule in uplift.rules]
             uplift.version += 1
             uplift.rules = rules
             uplift.content_hash = canonical_hash([r.model_dump() for r in rules])
@@ -3079,6 +3095,9 @@ class ContractStore:
             rec.version += 1
             rec.content_hash = canonical_hash({"programme_id": rec.programme_id, "version": rec.version, "uplift": uplift.content_hash})
             rec.updated_at = datetime.now(timezone.utc)
+            from app.services.audit_trail import note_uplifts
+
+            note_uplifts(db, programme_id, before_rules, [rule.model_dump() for rule in rules])
             db.commit()
             db.refresh(rec)
             return _record_to_full(rec)
@@ -3206,6 +3225,7 @@ class ContractStore:
                 required=require_version,
             )
             old_graph = GraphSpec(**json.loads(rec.graph_json))
+            before_graph = old_graph.model_copy(deep=True)
             graph = edit(old_graph.model_copy(deep=True), rec)
             preserve_layer_status(old_graph, graph)
             stamp_new_layer_status(old_graph, graph, rec.status)
@@ -3226,6 +3246,9 @@ class ContractStore:
             rec.version += 1
             rec.content_hash = canonical_hash({"programme_id": rec.programme_id, "version": rec.version, "graph": graph.content_hash})
             rec.updated_at = datetime.now(timezone.utc)
+            from app.services.audit_trail import note_layers
+
+            note_layers(db, programme_id, before_graph, graph)
             db.commit()
             db.refresh(rec)
             return _record_to_full(rec)
@@ -3310,6 +3333,10 @@ class ContractStore:
             rec.version += 1
             rec.content_hash = canonical_hash({"programme_id": rec.programme_id, "version": rec.version, "graph": graph.content_hash})
             rec.updated_at = datetime.now(timezone.utc)
+            from app.services.audit_trail import note_graph, note_layers
+
+            note_graph(db, programme_id, old_graph, graph)
+            note_layers(db, programme_id, old_graph, graph)
             db.commit()
             db.refresh(rec)
             return _record_to_full(rec)
@@ -3343,60 +3370,81 @@ class ContractStore:
         if not actor:
             raise ValueError(ACTOR_REQUIRED)
 
-        with self._write_lock:
-            with get_session() as db:
-                rec = self._locked_contract(db, programme_id)
-                if not rec:
-                    return None
-                assert_expected_version(
-                    programme_id,
-                    rec.version,
-                    expected_version,
-                    required=require_version,
+        def apply(db):
+            rec = self._locked_contract(db, programme_id)
+            if not rec:
+                return None
+            assert_expected_version(
+                programme_id,
+                rec.version,
+                expected_version,
+                required=require_version,
+            )
+            previous_status = rec.status
+            graph = GraphSpec(**json.loads(rec.graph_json))
+            chosen_layers = assert_selected_layers_can_bind(programme_id, graph, rec.status, layer_ids)
+            missing = [
+                n.node_id
+                for n in chosen_layers
+                if layer_no_loss_data(
+                    graph,
+                    n.node_id,
+                    sim_set_id=rec.sim_set_id,
+                    programme_id=programme_id,
+                    contracts=self.list_contracts(),
                 )
-                previous_status = rec.status
-                previous_graph_json = rec.graph_json
-                previous_version = rec.version
-                previous_hash = rec.content_hash
-                graph = GraphSpec(**json.loads(rec.graph_json))
-                chosen = assert_selected_layers_can_bind(programme_id, graph, rec.status, layer_ids)
-                missing_loss = [
-                    n.node_id
-                    for n in chosen
-                    if layer_no_loss_data(
-                        graph,
-                        n.node_id,
-                        sim_set_id=rec.sim_set_id,
-                        programme_id=programme_id,
-                        contracts=self.list_contracts(),
-                    )
-                ]
-                stamp_layer_status(graph, {n.node_id for n in chosen}, ProgrammeStatus.BOUND)
-                graph.version = graph.version + 1
-                graph.content_hash = canonical_hash({
-                    "nodes": [n.model_dump() for n in graph.nodes],
-                    "edges": [e.model_dump() for e in graph.edges],
-                })
-                rec.graph_json = graph.model_dump_json()
-                rec.status = ProgrammeStatus.BOUND.value
-                _roll_up_layers(rec, graph)
-                rec.version += 1
-                rec.content_hash = canonical_hash({
-                    "programme_id": rec.programme_id,
-                    "version": rec.version,
-                    "status": "BOUND",
-                    "layers": [n.node_id for n in chosen],
-                })
-                rec.updated_at = datetime.now(timezone.utc)
-                db.commit()
-                db.refresh(rec)
-                full = _record_to_full(rec)
+            ]
+            stamp_layer_status(graph, {n.node_id for n in chosen_layers}, ProgrammeStatus.BOUND)
+            graph.version = graph.version + 1
+            graph.content_hash = canonical_hash({
+                "nodes": [n.model_dump() for n in graph.nodes],
+                "edges": [e.model_dump() for e in graph.edges],
+            })
+            rec.graph_json = graph.model_dump_json()
+            rec.status = ProgrammeStatus.BOUND.value
+            _roll_up_layers(rec, graph)
+            rec.version += 1
+            rec.content_hash = canonical_hash({
+                "programme_id": rec.programme_id,
+                "version": rec.version,
+                "status": "BOUND",
+                "layers": [n.node_id for n in chosen_layers],
+            })
+            rec.updated_at = datetime.now(timezone.utc)
+            return _record_to_full(rec), chosen_layers, missing, previous_status
 
+        with self._write_lock:
+            # Build the bound deal in memory, then release the write before the recipe
+            # lock so that lock can use its own connection. A failed lock leaves no row.
+            with get_session() as db:
+                prepared = apply(db)
+                if prepared is None:
+                    return None
+                full, chosen, missing_loss, previous_status = prepared
+                db.rollback()
             try:
                 if not is_hedge_direction(full.direction):
                     lock_programme_recipe_at_bind(full, self.list_contracts(), lineage)
+            except Exception:
+                raise
+            with get_session() as db:
+                prepared = apply(db)
+                if prepared is None:
+                    return None
+                full, chosen, missing_loss, previous_status = prepared
                 manifest = lineage.record_manifest(
+                    session=db,
                     run_type="DEAL_BIND",
+                    actor_name=actor,
+                    programme_id=programme_id,
+                    layer_ids=[n.node_id for n in chosen],
+                    summary="Layers bound",
+                    before={"status": previous_status},
+                    after={
+                        "status": "BOUND",
+                        "version": full.version,
+                        "layer_ids": [n.node_id for n in chosen],
+                    },
                     input_hashes={
                         "contract": full.content_hash,
                         "graph": full.graph.content_hash,
@@ -3439,18 +3487,17 @@ class ContractStore:
                         ),
                     ],
                 )
-            except Exception:
-                with get_session() as db:
-                    rec = self._locked_contract(db, programme_id)
-                    if rec:
-                        rec.status = previous_status
-                        rec.graph_json = previous_graph_json
-                        rec.version = previous_version
-                        rec.content_hash = previous_hash
-                        rec.updated_at = datetime.now(timezone.utc)
-                        db.commit()
-                raise
-        lineage.add_link(full.programme_id, manifest.manifest_id, LinkType.BOUND_AS)
+                from app.db.models import LineageLinkRecord
+
+                db.add(
+                    LineageLinkRecord(
+                        source_id=programme_id,
+                        target_id=manifest.manifest_id,
+                        link_type=LinkType.BOUND_AS.value,
+                        created_at=manifest.created_at,
+                    )
+                )
+                db.commit()
         return full, manifest.manifest_id
 
     def promote_ilw(self, req: IlwPriceRequest, lineage: LineageRegistry) -> ContractFull:
@@ -3827,6 +3874,9 @@ class ContractStore:
                 content_hash=canonical_hash({"id": new_id, "prior": src.programme_id, "year": next_year}),
             )
             db.add(rec)
+            from app.services.audit_trail import note_renewal
+
+            note_renewal(db, rec, programme_id)
             _register_issued_identifier(
                 db, id_kind="PROGRAMME_ID", identifier=new_id, programme_id=new_id, allow_existing_owner=False
             )

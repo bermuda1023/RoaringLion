@@ -225,6 +225,7 @@ def init_engine(db_url: str | None = None):
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_group_id ON submission_drafts (group_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_source_hash ON submission_drafts (source_hash)"))
     ensure_fund_assumption_pricing_columns(_engine)
+    ensure_lineage_audit_columns(_engine)
     ensure_claim_source_columns(_engine)
     ensure_exposure_source_columns(_engine)
     ensure_layer_peril_fit_columns(_engine)
@@ -309,6 +310,47 @@ def ensure_fund_assumption_pricing_columns(engine) -> None:
     with engine.begin() as conn:
         for name in alters:
             conn.execute(text(f"ALTER TABLE fund_assumption_changes ADD COLUMN {name} FLOAT"))
+
+
+def ensure_lineage_audit_columns(engine) -> None:
+    """Add audit search columns to an existing lineage table. Safe to run twice.
+
+    Fills the new columns from the event that was already stored. It does not
+    change the original actor, parameters, or breadcrumb.
+    """
+    insp = inspect(engine)
+    if "lineage_manifests" not in insp.get_table_names():
+        return
+    cols = {c["name"] for c in insp.get_columns("lineage_manifests")}
+    alters = {
+        "category": "ALTER TABLE lineage_manifests ADD COLUMN category VARCHAR(20)",
+        "programme_id": "ALTER TABLE lineage_manifests ADD COLUMN programme_id VARCHAR(80)",
+        "layer_id": "ALTER TABLE lineage_manifests ADD COLUMN layer_id VARCHAR(80)",
+        "layers_json": "ALTER TABLE lineage_manifests ADD COLUMN layers_json TEXT",
+        "actor_name": "ALTER TABLE lineage_manifests ADD COLUMN actor_name VARCHAR(120)",
+        "summary": "ALTER TABLE lineage_manifests ADD COLUMN summary TEXT",
+        "before_json": "ALTER TABLE lineage_manifests ADD COLUMN before_json TEXT",
+        "after_json": "ALTER TABLE lineage_manifests ADD COLUMN after_json TEXT",
+    }
+    missing = [sql for name, sql in alters.items() if name not in cols]
+    if missing:
+        with engine.begin() as conn:
+            for stmt in missing:
+                conn.execute(text(stmt))
+    indexes = {
+        "ix_lineage_manifests_created_at": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_created_at ON lineage_manifests (created_at)",
+        "ix_lineage_manifests_category_created": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_category_created ON lineage_manifests (category, created_at)",
+        "ix_lineage_manifests_programme_created": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_programme_created ON lineage_manifests (programme_id, created_at)",
+        "ix_lineage_manifests_layer_id": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_layer_id ON lineage_manifests (layer_id)",
+        "ix_lineage_manifests_actor_name": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_actor_name ON lineage_manifests (actor_name)",
+        "ix_lineage_manifests_run_output": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_run_output ON lineage_manifests (run_type, output_hash)",
+    }
+    with engine.begin() as conn:
+        for stmt in indexes.values():
+            conn.execute(text(stmt))
+    from app.services.audit_trail import backfill_lineage_indexes
+
+    backfill_lineage_indexes(engine)
 
 
 def ensure_claim_source_columns(engine) -> None:

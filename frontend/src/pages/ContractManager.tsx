@@ -13,6 +13,7 @@ import { ProgrammeRateChange, type RateChangeComparison } from '../components/Pr
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import '../styles/kraken-workflows.css';
+import { AuditTrail } from '../components/AuditTrail';
 import { BindLayersDialog } from '../components/BindLayersDialog';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -26,7 +27,7 @@ import {
 } from '../settings/directory';
 import { programmeBrokerName, programmeBrokerSearchText } from '../utils/programmeBroker';
 
-export type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
+export type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake' | 'history';
 
 interface LedgerColumn {
   key: string;
@@ -1622,6 +1623,13 @@ export function ContractManager({
                 Files
               </button>
               <button
+                className={`tab ${dossierTab === 'history' ? 'active' : ''}`}
+                data-testid="dossier-history-tab"
+                onClick={() => setDossierTab('history')}
+              >
+                History
+              </button>
+              <button
                 type="button"
                 className="btn btn-ghost"
                 data-testid="delete-programme-open-btn"
@@ -2545,6 +2553,10 @@ export function ContractManager({
           )}
 
           {/* Pricing & Modeling tab merged into Layers & Lines */}
+
+          {dossierTab === 'history' && (
+            <AuditTrail programmeId={d.contract.programmeId} heading="Deal history" />
+          )}
 
           {/* ── Sub-tab 4: ExposureEclipse & Audit Linkage ── */}
           {dossierTab === 'exposure' && (

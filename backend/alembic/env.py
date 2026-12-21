@@ -65,13 +65,20 @@ def run_migrations_online() -> None:
         expected = set(target_metadata.tables)
         current = MigrationContext.configure(probe).get_current_revision()
         probe.rollback()
-    # create_all / init_engine may already have built the 48 tables.
-    # Stamp the baseline instead of CREATE TABLE, which would fail.
+    # create_all / init_engine may already have built the tables.
+    # Stamp head only when the audit columns are already there. An older
+    # database that has the baseline tables but not those columns is stamped
+    # at 0001 so upgrade applies 0002 instead of skipping it.
     if current is None and expected and expected <= existing:
+        script = ScriptDirectory.from_config(config)
+        audit_ready = False
+        if "lineage_manifests" in existing:
+            audit_cols = {col["name"] for col in inspect(connectable).get_columns("lineage_manifests")}
+            audit_ready = "category" in audit_cols and "before_json" in audit_cols
         with connectable.begin() as connection:
-            script = ScriptDirectory.from_config(config)
-            MigrationContext.configure(connection).stamp(script, "head")
-        return
+            MigrationContext.configure(connection).stamp(script, "head" if audit_ready else "0001")
+        if audit_ready:
+            return
     with connectable.connect() as connection:
         context.configure(
             connection=connection,

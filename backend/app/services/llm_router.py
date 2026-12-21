@@ -606,6 +606,8 @@ def get_ai_settings() -> AiSettingsOut:
 
 def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
     raw = _load_raw_ai_settings()
+    _public_ai_keys = ("provider", "model", "base_url", "automation_mode")
+    before_public = {key: raw.get(key) for key in _public_ai_keys}
     stored_key = str(raw.get("api_key") or "").strip()
     before = _destination_fingerprint(raw)
     incoming_key = _real_api_key(req.api_key)
@@ -649,6 +651,14 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
             db.add(rec)
         rec.value_json = json.dumps(raw)
         rec.updated_at = datetime.now(timezone.utc)
+        from app.services.audit_trail import record_settings_change
+
+        record_settings_change(
+            db,
+            summary="AI settings saved",
+            before=before_public,
+            after={key: raw.get(key) for key in _public_ai_keys},
+        )
         db.commit()
     return get_ai_settings()
 

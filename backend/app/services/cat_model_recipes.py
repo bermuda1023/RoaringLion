@@ -432,6 +432,8 @@ def lock_programme_recipe_at_bind(
     )
     manifest = lineage.record_manifest(
         run_type="CAT_RECIPE_BIND_LOCK",
+        programme_id=c.programme_id,
+        summary=f"Model recipe locked at bind for {c.programme_name}",
         input_hashes={
             "recipe": cur.content_hash,
             "sim_set": c.sim_set_id,

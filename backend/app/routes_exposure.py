@@ -689,7 +689,7 @@ def create_exposure_router(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         return result
 
-    def _lineage_with_manifest(programme_id: str) -> dict:
+    def _lineage_with_manifest(programme_id: str, *, changed: bool) -> dict:
         from app.exposure.edm_lineage import resolve_programme_lineage
         from app.models.domain import BreadcrumbStep
         from app.services.lineage import LineageRegistry
@@ -699,22 +699,29 @@ def create_exposure_router(
             str(link.get("snapshotId") or link.get("edmName") or "link"): str(link.get("contentHash") or "")
             for link in payload["links"]
         }
-        recorded = LineageRegistry(persist=True).record_manifest(
-            run_type="EXPOSURE_LINEAGE",
+        breadcrumb = [
+            BreadcrumbStep(
+                entity_type=str(step.get("entityType") or "programme"),
+                entity_id=str(step.get("entityId") or programme_id),
+                label=str(step.get("label") or "Programme"),
+                content_hash=str(step.get("contentHash") or "") or None,
+            )
+            for step in payload["breadcrumb"]
+        ] or [BreadcrumbStep(entity_type="programme", entity_id=programme_id, label="Programme")]
+        registry = LineageRegistry(persist=True)
+        kwargs = dict(
+            run_type="EXPOSURE_LINKS" if changed else "EXPOSURE_LINEAGE",
             input_hashes=hashes or {"programmeId": programme_id},
-            parameters={"mapping": payload["mapping"]},
+            parameters={"mapping": payload["mapping"], "programme_id": programme_id},
             output_payload={"mapping": payload["mapping"], "linkCount": len(payload["links"])},
-            breadcrumb=[
-                BreadcrumbStep(
-                    entity_type=str(step.get("entityType") or "programme"),
-                    entity_id=str(step.get("entityId") or programme_id),
-                    label=str(step.get("label") or "Programme"),
-                    content_hash=str(step.get("contentHash") or "") or None,
-                )
-                for step in payload["breadcrumb"]
-            ]
-            or [BreadcrumbStep(entity_type="programme", entity_id=programme_id, label="Programme")],
+            breadcrumb=breadcrumb,
+            programme_id=programme_id,
+            summary="Exposure links saved" if changed else "Exposure lineage read",
         )
+        # A repeat page view reuses the manifest for these inputs. A save always records the change.
+        recorded = None if changed else registry.find_equivalent(**{k: kwargs[k] for k in ("run_type", "input_hashes", "parameters", "output_payload")})
+        if recorded is None:
+            recorded = registry.record_manifest(**kwargs)
         payload["manifestId"] = recorded.manifest_id
         payload["breadcrumb"] = [step.model_dump(by_alias=True) for step in recorded.breadcrumb]
         return payload
@@ -725,7 +732,7 @@ def create_exposure_router(
         c = contract_store.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
-        return _lineage_with_manifest(programme_id)
+        return _lineage_with_manifest(programme_id, changed=False)
 
     @router.put("/api/programmes/{programme_id}/exposure-lineage")
     def put_programme_exposure_lineage(programme_id: str, payload: dict) -> dict:
@@ -741,7 +748,7 @@ def create_exposure_router(
             save_lineage_links(programme_id, links)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return _lineage_with_manifest(programme_id)
+        return _lineage_with_manifest(programme_id, changed=True)
 
     @router.get("/api/exposure/edm/{edm_name}/rollups")
     def get_edm_rollups(
@@ -764,11 +771,24 @@ def create_exposure_router(
         with get_session() as db:
             snaps = db.query(ExposureSnapshotRecord).filter(ExposureSnapshotRecord.edm_name == edm_name).all()
             hashes = {s.snapshot_id: s.content_hash or "" for s in snaps}
-        recorded = LineageRegistry(persist=True).record_manifest(
+        registry = LineageRegistry(persist=True)
+        rollup_kwargs = dict(
             run_type="EDM_GEO_ROLLUP",
             input_hashes=hashes or {"edmName": edm_name},
-            parameters={"grain": grain, "peril": peril, "currency": currency},
-            output_payload={"rowCount": len(rows)},
+            parameters={"grain": grain, "peril": peril, "currency": currency, "programme_id": programme_id},
+            output_payload={"rowCount": len(rows), "edmName": edm_name, "grain": grain, "peril": peril},
+            programme_id=programme_id,
+            summary="Exposure rollup",
+        )
+        recorded = registry.find_equivalent(
+            run_type=rollup_kwargs["run_type"],
+            input_hashes=rollup_kwargs["input_hashes"],
+            parameters=rollup_kwargs["parameters"],
+            output_payload=rollup_kwargs["output_payload"],
+        )
+        if recorded is None:
+            recorded = registry.record_manifest(
+            **rollup_kwargs,
             breadcrumb=[
                 BreadcrumbStep(
                     entity_type="edm",

@@ -117,6 +117,14 @@ class SimSetRecord(Base):
 
 class LineageManifestRecord(Base):
     __tablename__ = "lineage_manifests"
+    __table_args__ = (
+        Index("ix_lineage_manifests_created_at", "created_at"),
+        Index("ix_lineage_manifests_category_created", "category", "created_at"),
+        Index("ix_lineage_manifests_programme_created", "programme_id", "created_at"),
+        Index("ix_lineage_manifests_layer_id", "layer_id"),
+        Index("ix_lineage_manifests_actor_name", "actor_name"),
+        Index("ix_lineage_manifests_run_output", "run_type", "output_hash"),
+    )
 
     manifest_id: Mapped[str] = mapped_column(String(80), primary_key=True)
     run_type: Mapped[str] = mapped_column(String(50), index=True)
@@ -127,6 +135,15 @@ class LineageManifestRecord(Base):
     parameters_json: Mapped[str] = mapped_column(Text, default="{}")
     output_hash: Mapped[str] = mapped_column(String(32))
     breadcrumb_json: Mapped[str] = mapped_column(Text, default="[]")
+    # Null on a row written before audit groups existed. Read-time classification uses run_type.
+    category: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    programme_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    layer_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    layers_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    before_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    after_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class LineageLinkRecord(Base):

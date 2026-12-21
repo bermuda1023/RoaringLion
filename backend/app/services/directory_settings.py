@@ -289,11 +289,20 @@ def _load_saved(db) -> DirectorySettings | None:
 def _write(db, doc: DirectorySettings) -> None:
     payload = doc.model_dump_json(by_alias=True)
     rec = db.get(DeskPreferenceRecord, DIRECTORY_PREF_KEY)
+    before = json.loads(rec.value_json) if rec is not None and rec.value_json else None
     if rec is None:
         rec = DeskPreferenceRecord(pref_key=DIRECTORY_PREF_KEY, value_json=payload)
         db.add(rec)
     else:
         rec.value_json = payload
+    from app.services.audit_trail import record_settings_change
+
+    record_settings_change(
+        db,
+        summary="Directory saved",
+        before=before,
+        after=json.loads(payload),
+    )
     db.commit()
 
 

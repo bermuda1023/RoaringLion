@@ -76,6 +76,14 @@ def load_burn_year_window(programme_id: str) -> BurnYearWindowDocument:
 def save_burn_year_window(req: BurnYearWindowSaveRequest) -> BurnYearWindowDocument:
     with get_session() as db:
         row = db.get(BurnYearWindowRecord, req.programme_id)
+        before = None
+        if row is not None:
+            before = {
+                "start_year": row.start_year,
+                "end_year": row.end_year,
+                "annual_severity_trend": row.annual_severity_trend,
+                "credibility_weight_burn": row.credibility_weight_burn,
+            }
         if row is None:
             row = BurnYearWindowRecord(
                 programme_id=req.programme_id,
@@ -90,6 +98,21 @@ def save_burn_year_window(req: BurnYearWindowSaveRequest) -> BurnYearWindowDocum
             row.end_year = req.end_year
             row.annual_severity_trend = req.annual_severity_trend
             row.credibility_weight_burn = req.credibility_weight_burn
+        from app.services.audit_trail import record_settings_change
+
+        record_settings_change(
+            db,
+            summary="Burn year window saved",
+            programme_id=req.programme_id,
+            before=before,
+            after={
+                "start_year": req.start_year,
+                "end_year": req.end_year,
+                "annual_severity_trend": req.annual_severity_trend,
+                "credibility_weight_burn": req.credibility_weight_burn,
+            },
+            run_type="EXPOSURE_TREND",
+        )
         db.commit()
         db.refresh(row)
         saved = _document(req.programme_id, row)

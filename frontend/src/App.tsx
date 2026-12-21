@@ -6,7 +6,7 @@ import { AskKrakenWidget } from './components/AskKrakenWidget';
 import type { SourceDestination } from './ai/sourceLinks';
 import { NavIcon } from './components/NavIcon';
 import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
-import { SortableTh } from './components/SortableTh';
+import { AuditTrail } from './components/AuditTrail';
 import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
@@ -23,7 +23,6 @@ import { SubmissionsInbox } from './pages/SubmissionsInbox';
 import type { HealthStatus, ViewOfRisk } from './types/contracts';
 import { openProgrammeId } from './utils/browserSelection';
 import { fmtOptimizerCompute } from './utils/format';
-import { sortBy, toggleSort, type TableSort } from './utils/tableSort';
 import { useContentOverflowsY } from './utils/sidebarOverflow';
 import {
   buildAppPath,
@@ -135,8 +134,6 @@ export function App() {
     initialParsed.route.tab === 'cms' ? initialParsed.route.programmeId : null,
   );
   const [subView, setSubViewState] = useState<string | null>(initialParsed.route.subView);
-  const [manifestSort, setManifestSort] = useState<TableSort | null>(null);
-  const onManifestSort = (column: string) => setManifestSort((current) => toggleSort(current, column));
 
   const aiSettingsReturn = useRef<NavState | null>(null);
   const navRef = useRef<NavState & { pushedInCurrentTick: boolean }>({
@@ -391,10 +388,6 @@ export function App() {
   }, [tab, titleProg]);
 
   const benchmarksQ = useQuery({ queryKey: ['benchmarks'], queryFn: api.getBenchmarks, enabled: tab === 'benchmarks' });
-  const manifestsQ = useQuery({ queryKey: ['manifests', tab], queryFn: api.listManifests, enabled: tab === 'benchmarks' });
-  const stalenessQ = useQuery({ queryKey: ['staleness', tab], queryFn: api.checkStaleness, enabled: tab === 'benchmarks' });
-
-  const staleMap = Object.fromEntries((stalenessQ.data ?? []).map((s) => [s.manifestId, s]));
 
   const page = PAGE_INFO[tab];
   const navGroup = NAV_GROUPS.find((g) => g.items.some((item) => item.key === tab))?.label ?? 'Platform';
@@ -743,6 +736,7 @@ export function App() {
 
         {tab === 'benchmarks' && (
           <>
+            <AuditTrail heading="Audit trail" />
             <div className="card">
               <div className="card-title">
                 <span>Performance benchmarks</span>
@@ -750,62 +744,6 @@ export function App() {
               <pre className="panel mono" style={{ margin: 0, overflowX: 'auto', color: 'var(--accent-soft)' }}>
                 {JSON.stringify(benchmarksQ.data ?? {}, null, 2)}
               </pre>
-            </div>
-            <div className="card">
-              <div className="card-title">
-                <span>Run history & freshness ({manifestsQ.data?.length ?? 0})</span>
-              </div>
-              <div className="table-wrap"><table>
-                <thead>
-                  <tr>
-                    <SortableTh column="id" sort={manifestSort} onSort={onManifestSort}>Manifest ID</SortableTh>
-                    <SortableTh column="run" sort={manifestSort} onSort={onManifestSort}>Run Type</SortableTh>
-                    <SortableTh column="fresh" sort={manifestSort} onSort={onManifestSort}>Freshness</SortableTh>
-                    <SortableTh column="hash" sort={manifestSort} onSort={onManifestSort}>Output Hash</SortableTh>
-                    <SortableTh column="chain" sort={manifestSort} onSort={onManifestSort}>Breadcrumb Chain</SortableTh>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sortBy(manifestsQ.data ?? [], manifestSort, (m, column) => {
-                    const st = staleMap[m.manifestId];
-                    switch (column) {
-                      case 'id':
-                        return m.manifestId;
-                      case 'run':
-                        return m.runType;
-                      case 'fresh':
-                        return st?.isStale ? 'Stale' : 'Fresh';
-                      case 'hash':
-                        return `#${m.outputHash}`;
-                      case 'chain':
-                        return m.breadcrumb.map((b) => `${b.entityType}:${b.entityId}`).join(' › ');
-                      default:
-                        return null;
-                    }
-                  }).map((m) => {
-                    const st = staleMap[m.manifestId];
-                    return (
-                      <tr key={m.manifestId}>
-                        <td style={{ fontFamily: 'var(--mono)', color: 'var(--teal)' }}>{m.manifestId}</td>
-                        <td>{m.runType}</td>
-                        <td>
-                          {st?.isStale ? (
-                            <span className="fail" title={st.staleReasons.join('; ')}>
-                              Stale
-                            </span>
-                          ) : (
-                            <span className="pass">Fresh</span>
-                          )}
-                        </td>
-                        <td style={{ fontFamily: 'var(--mono)' }}>#{m.outputHash}</td>
-                        <td className="wrap" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {m.breadcrumb.map((b) => `${b.entityType}:${b.entityId}`).join(' › ')}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table></div>
             </div>
           </>
         )}

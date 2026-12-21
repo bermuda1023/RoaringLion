@@ -143,6 +143,10 @@ def save_exposure_trend(req: ExposureTrendSaveRequest) -> ExposureTrendDocument:
             .filter(YearlyExposureFactorRecord.programme_id == programme_id)
             .all()
         )
+        before_years = [
+            {"year": row.year, "custom_factor": row.custom_factor, "premium_m": row.premium_m, "tiv_m": row.tiv_m}
+            for row in stored
+        ]
         by_year = {row.year: row for row in stored}
         setting = db.get(ExposureTrendSettingRecord, programme_id)
         if req.mode == "replace":
@@ -177,6 +181,20 @@ def save_exposure_trend(req: ExposureTrendSaveRequest) -> ExposureTrendDocument:
         else:
             setting.basis = basis
             setting.reference_year = reference
+        from app.services.audit_trail import record_settings_change
+
+        record_settings_change(
+            db,
+            summary="Exposure trend saved",
+            programme_id=programme_id,
+            before={"years": before_years},
+            after={
+                "basis": basis,
+                "reference_year": reference,
+                "years": [item.model_dump() for item in incoming],
+            },
+            run_type="EXPOSURE_TREND",
+        )
         db.commit()
     return load_exposure_trend(programme_id)
 

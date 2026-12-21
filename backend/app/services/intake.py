@@ -3083,11 +3083,11 @@ class SubmissionIntakeService:
             rec.graph_json = contract.graph.model_dump_json()
             rec.decided_at = _utcnow()
             rec.updated_at = _utcnow()
-            db.commit()
-            db.refresh(rec)
-
             manifest = self.lineage.record_manifest(
+                session=db,
                 run_type="SUBMISSION_INTAKE_CONFIRM",
+                programme_id=contract.programme_id,
+                summary=f"Submission confirmed from {rec.source_filename}",
                 input_hashes={"source": rec.source_hash, "draft": rec.draft_id},
                 parameters={
                     "door": rec.door,
@@ -3105,6 +3105,8 @@ class SubmissionIntakeService:
                     BreadcrumbStep(entity_type="CONTRACT", entity_id=contract.programme_id, label=contract.programme_name, content_hash=contract.content_hash),
                 ],
             )
+            db.commit()
+            db.refresh(rec)
 
             if self.on_cms_mutated:
                 self.on_cms_mutated()

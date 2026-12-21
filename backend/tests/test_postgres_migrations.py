@@ -255,7 +255,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
     with stamped.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     stamped.dispose()
-    assert version == "0001"
+    assert version == "0002"
     upgrade_again = _run_alembic(POSTGRES_URL)
     assert upgrade_again.returncode == 0, upgrade_again.stdout + upgrade_again.stderr
 
@@ -333,7 +333,7 @@ def test_alembic_upgrade_stamps_schema_created_by_init_engine():
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     names = set(inspect(engine).get_table_names())
     engine.dispose()
-    assert version == "0001"
+    assert version == "0002"
     import_all_models()
     assert set(Base.metadata.tables) <= names
 
