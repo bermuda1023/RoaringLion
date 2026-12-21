@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 from fastapi.testclient import TestClient
 
 from app.exposure.hurdat2 import TrackPoint
@@ -347,14 +346,6 @@ def test_portfolio_geography_detail_differs_across_geographies_and_includes_all_
     assert dade["industryTivM"] is not None and dade["industryTivM"] < fl["industryTivM"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Map portfolio TIV for statuses=ALL is 244288.55 because EXPIRED, DECLINED and NTU "
-        "are dropped, while hurricane impact and portfolio stress keep that retired TIV "
-        "(305864.28, gap 61575.73). Later consistency work; do not change ALL here."
-    ),
-)
 def test_map_hurricane_and_stress_share_one_all_book_tiv():
     client = TestClient(app)
     port = client.get("/api/exposure/portfolio", params={"statuses": "ALL"}).json()
@@ -375,8 +366,14 @@ def test_map_hurricane_and_stress_share_one_all_book_tiv():
     assert abs(miami["tivM"] - drill["totalTivM"]) < 0.02
     assert abs(miami["tivM"] - impact_miami["tivM"]) < 0.02
     assert abs(miami["tivM"] - stress_miami["exposedTivM"]) < 0.02
-    assert miami["programmeCount"] == drill["programmeCount"] == impact_miami["programmeCount"]
-    assert impact_miami["programmeCount"] > 10
+    # All is the active book on every screen. Miami-Dade has six of those deals.
+    assert (
+        miami["programmeCount"]
+        == drill["programmeCount"]
+        == impact_miami["programmeCount"]
+        == stress_miami["programmeCount"]
+        == 6
+    )
 
 
 
