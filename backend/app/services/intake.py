@@ -1555,8 +1555,16 @@ class SubmissionIntakeService:
         source_hash: str,
         door: IntakeDoor,
         target_programme_id: str | None,
+        group_id: str | None,
     ) -> str | None:
-        """Pending draft of these same bytes whose fields were never read."""
+        """Pending draft of these same bytes whose fields were never read.
+
+        An email retry stays inside that email's group, so two messages with the
+        same attachment keep two drafts. A drop-in has no group until the draft
+        exists (`grp-drop-...`), and a second drop of the same unread file must
+        finish that draft rather than open another one. A drop-in does not take
+        over an email draft.
+        """
         if not source_hash:
             return None
         with get_session() as db:
@@ -1571,6 +1579,12 @@ class SubmissionIntakeService:
                 .all()
             )
             for rec in rows:
+                stored_group = rec.group_id or None
+                if group_id is not None:
+                    if stored_group != group_id:
+                        continue
+                elif stored_group and not stored_group.startswith("grp-drop-"):
+                    continue
                 if (rec.target_programme_id or None) != (target_programme_id or None):
                     continue
                 try:
@@ -1806,6 +1820,7 @@ class SubmissionIntakeService:
             source_hash=source_hash,
             door=door,
             target_programme_id=explicit_programme_id if explicit_programme_id is not None else target_programme_id,
+            group_id=group_id,
         )
         if pending_id is not None:
             return _present(
