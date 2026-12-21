@@ -92,7 +92,7 @@ describe('sticky ledger headers', () => {
     const burnHead = getComputedStyle(document.querySelector('.burn-head')!);
     const plainHead = getComputedStyle(document.querySelector('.plain-head')!);
     const layerCell = getComputedStyle(document.querySelector('.layer-cell')!);
-    const layerLine = getComputedStyle(document.querySelector('.layer-th-line')!);
+    const layerLine = getComputedStyle(document.querySelector('.layer-th-label')!);
     const dossier = getComputedStyle(document.querySelector('.dossier-expand-cell')!);
 
     expect(outerHead.position).toBe('sticky');

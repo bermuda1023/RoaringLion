@@ -37,15 +37,19 @@ def test_frontier_explorer_exposes_return_risk_ratios_and_is_monotone_without_di
     frontier = body["frontier"]
     assert len(frontier) == 12
 
+    # A zero tail or standard deviation is a ratio of 0, the same rule as the optimizer.
+    def _ratio(profit: float, denominator: float) -> float:
+        return (profit / denominator) if denominator > 1e-6 else 0.0
+
     # Check Return / Risk ratio fields on initial portfolio and every frontier point
     for snap in [body["initialPortfolio"], *(p["metrics"] for p in frontier)]:
         assert snap["stdDevM"] > 0
         assert abs(snap["returnToTvar250"] - snap["riskRewardRatio"]) < 1e-4
-        assert abs(snap["returnToTvar100"] - (snap["expectedProfitM"] / snap["tvar100M"])) < 1e-3
-        assert abs(snap["returnToTvar250"] - (snap["expectedProfitM"] / snap["tvar250M"])) < 1e-3
-        assert abs(snap["returnToTvar500"] - (snap["expectedProfitM"] / snap["tvar500M"])) < 1e-3
-        assert abs(snap["returnToTvar1000"] - (snap["expectedProfitM"] / snap["tvar1000M"])) < 1e-3
-        assert abs(snap["returnToStdDev"] - (snap["expectedProfitM"] / snap["stdDevM"])) < 2e-3
+        assert abs(snap["returnToTvar100"] - _ratio(snap["expectedProfitM"], snap["tvar100M"])) < 1e-3
+        assert abs(snap["returnToTvar250"] - _ratio(snap["expectedProfitM"], snap["tvar250M"])) < 1e-3
+        assert abs(snap["returnToTvar500"] - _ratio(snap["expectedProfitM"], snap["tvar500M"])) < 1e-3
+        assert abs(snap["returnToTvar1000"] - _ratio(snap["expectedProfitM"], snap["tvar1000M"])) < 1e-3
+        assert abs(snap["returnToStdDev"] - _ratio(snap["expectedProfitM"], snap["stdDevM"])) < 2e-3
 
     # Balanced tail scenario selection eliminates non-monotonic TVaR-250 dips:
     # sorted by actual TVaR-250, expected return must be monotonically non-decreasing.

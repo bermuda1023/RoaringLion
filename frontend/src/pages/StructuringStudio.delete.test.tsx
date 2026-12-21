@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProgrammeDeal } from '../types/contracts';
@@ -398,17 +398,22 @@ describe('StructuringStudio node delete', () => {
       </QueryClientProvider>,
     );
 
-    await waitFor(() => expect(screen.getByText('Client draft layer')).toBeTruthy());
+    const canvasOf = () => {
+      const canvas = document.querySelector('.studio-canvas');
+      expect(canvas).toBeTruthy();
+      return within(canvas as HTMLElement);
+    };
+    await waitFor(() => expect(canvasOf().getByText('Client draft layer')).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'Save & Re-Price DAG' }));
 
-    await waitFor(() => expect(screen.getByText('Server Agg XL')).toBeTruthy());
-    expect(screen.queryByText('Client draft layer')).toBeNull();
+    await waitFor(() => expect(canvasOf().getByText('Server Agg XL')).toBeTruthy());
+    expect(canvasOf().queryByText('Client draft layer')).toBeNull();
     expect(screen.getAllByText('L4').length).toBeGreaterThan(0);
 
     const cached = qc.getQueryData<ProgrammeDeal[]>(['programmes']);
     expect(cached?.[0].graph).toEqual(serverGraph);
 
-    fireEvent.click(screen.getByText('Server Agg XL'));
+    fireEvent.click(canvasOf().getByText('Server Agg XL'));
     expect(screen.getByPlaceholderText('e.g. L1')).toHaveProperty('value', 'L4');
     expect(screen.getByPlaceholderText('e.g. 95')).toHaveProperty('value', '10');
     expect(screen.getByPlaceholderText('e.g. 35')).toHaveProperty('value', '50');
@@ -447,7 +452,7 @@ describe('StructuringStudio workbench chrome', () => {
 
     const canvas = document.querySelector('.studio-canvas');
     expect(canvas).toBeTruthy();
-    fireEvent.click(screen.getByText('Annual Agg XL'));
+    fireEvent.click(within(canvas as HTMLElement).getByText('Annual Agg XL'));
     const inspector = screen.getByTestId('node-inspector');
     expect(inspector.className).toContain('studio-panel');
     expect(root.contains(canvas)).toBe(true);

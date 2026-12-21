@@ -63,6 +63,7 @@ def test_phase2_cycle_rejection_and_extended_nodes_and_bind():
             "depositPremium": 14.0,
             "rol": 0.20,
             "collateralRequired": 70.0,
+            "simSetId": "sim-synth-cat-v1-100k",
             "regionPerils": ["US-FL-WS", "US-TX-WS"],
             "perils": ["WS"],
         },

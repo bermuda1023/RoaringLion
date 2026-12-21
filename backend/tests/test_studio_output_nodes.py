@@ -146,7 +146,8 @@ def test_many_priced_layers_only_linked_pricing_outputs_roll_up():
         json={
             "cedentName": "Selective Rollup Re",
             "programmeName": "Selective Tower",
-            "status": "BOUND",
+            # Quoted, not Bound: a Bound layer cannot lose the Pricing Output that prices it.
+            "status": "QUOTED",
             "direction": "ASSUMED",
             "limit": 80.0,
             "attachment": 50.0,
@@ -235,6 +236,19 @@ def test_many_priced_layers_only_linked_pricing_outputs_roll_up():
     prog_opt_keys = [l["layerKey"] for l in opt_layers if l["programmeId"] == pid]
     assert prog_opt_keys == [f"{pid}::{l1_id}"]
 
+    # Gross-net allocation is the bound book. L1 is Firm Order, then bound.
+    # L2 stays unlinked, so it cannot be bound and stays out of the allocation.
+    firm = client.put(
+        f"/api/contracts/{pid}/layers",
+        json={"layers": [{"nodeId": l1_id, "status": "FIRM_ORDER"}]},
+    )
+    assert firm.status_code == 200, firm.text
+    bound = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [l1_id], "actorName": "Selective Rollup"},
+    )
+    assert bound.status_code == 200, bound.text
+
     # 5. Gross-net retro allocation ONLY includes L1 for this programme
     alloc_res = client.post(
         "/api/allocation/gross-net",
@@ -251,7 +265,8 @@ def test_remapped_feeder_drives_rollup_losses_with_cms_layer_terms():
         json={
             "cedentName": "Feeder Swap Re",
             "programmeName": "Feeder Swap XL",
-            "status": "BOUND",
+            # Quoted, not Bound: a Bound layer cannot be repointed off its Pricing Output.
+            "status": "QUOTED",
             "direction": "ASSUMED",
             "limit": 50.0,
             "attachment": 80.0,

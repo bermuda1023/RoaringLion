@@ -51,8 +51,9 @@ def _sample_contract(
         sim_set_id="synth-cat-v1-100k",
         region_perils=region_perils,
         perils=perils,
-        uplift_set=UpliftSet(name="Default"),
+        uplift_set=UpliftSet(uplift_set_id=f"upl-{programme_id}", name="Default"),
         graph=GraphSpec(
+            graph_id=f"grp-{programme_id}",
             name="Simple XL",
             nodes=[
                 GraphNodeSpec(node_id="src", node_type=NodeType.LOSS_SOURCE, label="GU"),
@@ -169,7 +170,14 @@ def test_wildfire_radius_clause_and_drawn_shape_stress():
             [-119.2, 33.5], [-117.2, 33.5], [-117.2, 34.7], [-119.2, 34.7], [-119.2, 33.5]
         ]],
     }
-    preview = compute_drawn_shape_tiv(geometry=shape, contracts=[wf_deal, cs_deal], peril="WF")
+    # A programme with no stored exposure stays empty. The seeded California
+    # wildfire deal is the one that actually has Los Angeles TIV inside this box.
+    from app.main import CONTRACT_STORE
+
+    seeded_wf = CONTRACT_STORE.get_contract("prog-syn-014")
+    seeded_cs = CONTRACT_STORE.get_contract("prog-syn-011")
+    assert seeded_wf is not None and seeded_cs is not None
+    preview = compute_drawn_shape_tiv(geometry=shape, contracts=[seeded_wf, seeded_cs], peril="WF")
     assert preview["peril"] == "WF"
     assert preview["countiesTouched"] >= 1
 
@@ -182,7 +190,7 @@ def test_wildfire_radius_clause_and_drawn_shape_stress():
             event_peril="WF",
             damage_ratio=0.35,
         ),
-        [wf_deal, cs_deal],
+        [seeded_wf, seeded_cs],
     )
     assert stress["eventKind"] == "SHAPE"
     assert stress["eventPeril"] == "WF"

@@ -325,6 +325,9 @@ def test_charnes_cooper_matches_closed_form_kkt_and_respects_all_constraints(mon
         max_tvar_250_m=85.0,
         max_el_capital_ratio=0.10,
         tvar_caps=[TvarCapConstraint(return_period=1000.0, max_tvar_m=85.0)],
+        # A missing yield is 0%. This 8% expected-RoC case was solved when the
+        # missing yield was 3%, so the scenario states that yield itself.
+        collateral_yield_pct=3.0,
         roc_constraints=[RocConstraint(metric="EXPECTED", min_roc_pct=8.0)],
         layer_bounds=[
             LayerParticipationBound(layer_key="base", min_share=1.0, max_share=1.0, locked=True),

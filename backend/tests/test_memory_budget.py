@@ -16,7 +16,12 @@ client = TestClient(app)
 
 r_port = client.get("/api/exposure/portfolio", params={"statuses": "ALL"})
 assert r_port.status_code == 200
-assert r_port.json()["programmeCount"] >= 48
+_port = r_port.json()
+assert _port["statusScope"] == "active"
+assert _port["programmeCount"] > 0
+assert _port["programmeCount"] == sum(
+    count for status, count in _port["statusCounts"].items() if status not in {"EXPIRED", "DECLINED", "NTU"}
+)
 
 r_ind = client.get("/api/exposure/industry", params={"segment": "BUNDLED"})
 assert r_ind.status_code == 200

@@ -26,18 +26,29 @@ def test_all_48_seeded_programmes_have_exposures_and_dossier_link():
     contracts = r_contracts.json()
     assert len(contracts) >= 48
 
+    # /api/exposure/clients omits the status query, and that means active deals
+    # only. Expired, declined, and NTU stay on /api/contracts and off this list.
+    from app.exposure.status_scope import resolve_exposure_statuses
+
+    active, scope = resolve_exposure_statuses(None)
+    assert scope == "active"
+    active_contracts = [c for c in contracts if c["status"] in active]
+    assert active_contracts
+    assert len(active_contracts) < len(contracts)
+
     r_clients = client.get("/api/exposure/clients")
     assert r_clients.status_code == 200
     ee_clients = r_clients.json()
-    # All is the active book. Expired, declined, and NTU stay out unless named.
-    active = [c for c in contracts if c["status"] not in {"EXPIRED", "DECLINED", "NTU"}]
-    assert len(ee_clients) == len(active)
+    assert len(ee_clients) == len(active_contracts)
 
     from app.exposure.stored_exposure import is_seeded_demo_programme
 
     by_prog = {c["programmeId"]: c for c in ee_clients}
-    for c in active:
+    for c in contracts:
         pid = c["programmeId"]
+        if c["status"] not in active:
+            assert pid not in by_prog, f"Inactive programme {pid} is on the active exposure list"
+            continue
         assert pid in by_prog, f"Missing Exposure Eclipse record for {pid}"
         rec = by_prog[pid]
         assert rec["cedentName"] == c["cedentName"]
@@ -46,7 +57,7 @@ def test_all_48_seeded_programmes_have_exposures_and_dossier_link():
             assert rec["locationCount"] > 0
             assert rec["exposureEclipseProgrammeId"]
 
-    # Legacy bridge endpoint also exposes all programmes
+    # The legacy bridge lists every contract. It does not apply the active-deal screen.
     r_legacy = client.get("/api/integrations/exposure-eclipse/programmes")
     assert r_legacy.status_code == 200
     assert len(r_legacy.json()) == len(contracts)
@@ -350,7 +361,7 @@ def test_regression_ilw_attaches_on_industry_index_units():
     # Regression: mixed stack (OCC_XL + ILW_OPTION) must evaluate XL on client TIV and ILW on industry TIV
     from app.exposure.engine import PushExposureRequest, push_exposure_through_layers
     from app.main import CONTRACT_STORE, LINEAGE
-    from app.models.domain import GraphNodeSpec
+    from app.models.domain import GraphEdgeSpec, GraphNodeSpec
     from app.models.enums import NodeType
 
     farmers = CONTRACT_STORE.get_contract("prog-farmers-us-27")
@@ -379,6 +390,9 @@ def test_regression_ilw_attaches_on_industry_index_units():
             params={"contractId": mixed.programme_id, "layerNodeId": "lyr-ilw-mixed"},
             position={"x": 760, "y": 400},
         )
+    )
+    mixed.graph.edges.append(
+        GraphEdgeSpec(edge_id="e-ilw-mixed", source="lyr-ilw-mixed", target="px-ilw-mixed")
     )
     mixed_res = push_exposure_through_layers(
         PushExposureRequest(
@@ -450,7 +464,26 @@ def test_embedded_exposure_eclipse_overlays_industry_and_portfolio_slice_and_dic
     active_count = sum(
         count for status, count in all_port["statusCounts"].items() if status not in {"EXPIRED", "DECLINED", "NTU"}
     )
-    assert all_port["programmeCount"] == active_count
+    # statusCounts is every non-hedge deal. programmeCount is deals that still
+    # have geography after that filter (catalog.build_portfolio_exposure_rollup).
+    # A deal with no locations stays in the counts and off the map. The seeded
+    # book has locations, so every seeded active non-hedge deal is on the map.
+    from app.exposure.stored_exposure import is_seeded_demo_programme
+    from app.models.enums import is_hedge_direction
+
+    seeded_on_map = {c["programmeId"] for c in all_port["clients"] if is_seeded_demo_programme(c["programmeId"])}
+    seeded_active = {
+        c["programmeId"]
+        for c in client.get("/api/contracts").json()
+        if is_seeded_demo_programme(c["programmeId"])
+        and c["status"] not in {"EXPIRED", "DECLINED", "NTU"}
+        and not c.get("isHedge")
+        and not is_hedge_direction(c.get("direction"))
+    }
+    assert seeded_on_map
+    assert seeded_on_map == seeded_active
+    assert all_port["programmeCount"] == len(all_port["clients"])
+    assert all_port["programmeCount"] <= active_count
 
     r_sliced = client.get(
         "/api/exposure/portfolio",
