@@ -154,10 +154,10 @@ def create_exposure_router(
         stories: str | None = Query(default=None, description="Comma-separated story bands"),
         coastal_bands: str | None = Query(default=None, alias="coastalBands", description="Comma-separated distance-to-coast bands"),
     ) -> dict:
+        from app.exposure.status_scope import ACTIVE_SCOPE_LABEL, resolve_exposure_statuses
+
         contracts = contract_store.list_contracts()
-        status_set: set[str] | None = None
-        if statuses and statuses.strip().upper() != "ALL":
-            status_set = {s.strip().upper() for s in statuses.split(",") if s.strip()}
+        status_set, status_scope = resolve_exposure_statuses(statuses)
         peril_set = {p.strip().upper() for p in perils.split(",") if p.strip()} if perils else None
         region_set = {r.strip().upper() for r in regions.split(",") if r.strip()} if regions else None
         office_set = {o.strip().upper() for o in offices.split(",") if o.strip()} if offices else None
@@ -167,7 +167,7 @@ def create_exposure_router(
         yb_set = {x.strip() for x in year_built.split(",") if x.strip()} if year_built else None
         st_set = {x.strip() for x in stories.split(",") if x.strip()} if stories else None
         coast_set = {x.strip() for x in coastal_bands.split(",") if x.strip()} if coastal_bands else None
-        return build_portfolio_exposure_rollup(
+        rollup = build_portfolio_exposure_rollup(
             contracts,
             statuses=status_set,
             peril=peril,
@@ -185,6 +185,13 @@ def create_exposure_router(
             coastal_bands=coast_set,
             linked_edm_by_prog=_edm_map(),
         )
+        rollup["statusScope"] = status_scope
+        rollup["statusScopeLabel"] = (
+            ACTIVE_SCOPE_LABEL
+            if status_scope == "active"
+            else "Selected statuses, including expired, declined, or NTU when those are selected."
+        )
+        return rollup
 
     @router.get("/api/exposure/portfolio/geography/{geography_id}")
     def get_portfolio_geography_detail(
@@ -201,10 +208,10 @@ def create_exposure_router(
         stories: str | None = Query(default=None),
         coastal_bands: str | None = Query(default=None, alias="coastalBands"),
     ) -> dict:
+        from app.exposure.status_scope import resolve_exposure_statuses
+
         contracts = contract_store.list_contracts()
-        status_set: set[str] | None = None
-        if statuses and statuses.strip().upper() != "ALL":
-            status_set = {s.strip().upper() for s in statuses.split(",") if s.strip()}
+        status_set, _status_scope = resolve_exposure_statuses(statuses)
         peril_set = {p.strip().upper() for p in perils.split(",") if p.strip()} if perils else None
         region_set = {r.strip().upper() for r in regions.split(",") if r.strip()} if regions else None
         office_set = {o.strip().upper() for o in offices.split(",") if o.strip()} if offices else None
@@ -444,11 +451,12 @@ def create_exposure_router(
         linked = _edm_map()
         search_l = (search or "").strip().lower()
         peril_u = (peril or "").strip().upper()
-        status_u = (status or "").strip().upper()
+        from app.exposure.status_scope import resolve_exposure_statuses
 
+        status_set, _status_scope = resolve_exposure_statuses(status)
         out: list[ExposureClientSummary] = []
         for c in contracts:
-            if status_u and status_u != "ALL" and c.status.value != status_u:
+            if c.status.value not in status_set:
                 continue
             from app.exposure.edm_schema import expand_peril_filter
 

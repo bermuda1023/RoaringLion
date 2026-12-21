@@ -146,11 +146,9 @@ def _filter_contracts(
     contracts: list[ContractFull],
     req: PortfolioStressTestRequest,
 ) -> list[ContractFull]:
-    status_set = (
-        {s.strip().upper() for s in req.statuses if s.strip() and s.strip().upper() != "ALL"}
-        if req.statuses
-        else None
-    )
+    from app.exposure.status_scope import resolve_exposure_statuses
+
+    status_set, _scope = resolve_exposure_statuses(req.statuses)
     peril_set = {p.strip().upper() for p in req.perils if p.strip()} if req.perils else None
     region_set = {r.strip().upper() for r in req.regions if r.strip()} if req.regions else None
     office_set = {o.strip().upper() for o in req.offices if o.strip()} if req.offices else None
@@ -346,11 +344,9 @@ def compute_drawn_shape_tiv(
         raise ValueError("shape geometry has no coordinates")
     county_fracs, states = _shape_county_overlap_map(geometry)
     peril_norm = peril.strip().upper() if peril and peril.strip() and peril.strip().upper() != "ALL" else None
-    status_set = (
-        {s.strip().upper() for s in statuses if s.strip() and s.strip().upper() != "ALL"}
-        if statuses
-        else None
-    )
+    from app.exposure.status_scope import resolve_exposure_statuses
+
+    status_set, _scope = resolve_exposure_statuses(statuses)
     linked_map = linked_edm_by_prog or {}
     by_id = {c.programme_id: c for c in contracts}
 

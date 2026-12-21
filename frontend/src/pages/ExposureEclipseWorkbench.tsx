@@ -2571,7 +2571,7 @@ export function ExposureEclipseWorkbench({
                 <div className="ee-card">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                     <span className="ee-section-label" style={{ margin: 0 }}>
-                      Status ({portStatuses.length ? portStatuses.length : 'All'})
+                      Status ({portStatuses.length ? portStatuses.length : 'All active'})
                     </span>
                     <div style={{ display: 'flex', gap: 4 }}>
                       <button
@@ -2587,8 +2587,9 @@ export function ExposureEclipseWorkbench({
                         className="ee-btn-ghost"
                         style={{ fontSize: 10.5, padding: '1px 5px', border: 'none', cursor: 'pointer' }}
                         onClick={() => setPortStatuses([])}
+                        title="Active deals only. Expired, declined, and NTU stay out unless you select those statuses."
                       >
-                        All
+                        All active
                       </button>
                     </div>
                   </div>

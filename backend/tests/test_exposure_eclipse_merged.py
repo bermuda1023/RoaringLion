@@ -433,7 +433,12 @@ def test_embedded_exposure_eclipse_overlays_industry_and_portfolio_slice_and_dic
     assert len(all_port["availableRegions"]) >= 4
     assert len(all_port["availableOffices"]) >= 2
     assert len(all_port["availableCedents"]) >= 10
-    assert sum(all_port["statusCounts"].values()) == all_port["programmeCount"]
+    assert all_port["statusScope"] == "active"
+    assert all(c["status"] not in {"EXPIRED", "DECLINED", "NTU"} for c in all_port["clients"])
+    active_count = sum(
+        count for status, count in all_port["statusCounts"].items() if status not in {"EXPIRED", "DECLINED", "NTU"}
+    )
+    assert all_port["programmeCount"] == active_count
 
     r_sliced = client.get(
         "/api/exposure/portfolio",

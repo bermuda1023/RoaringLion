@@ -323,7 +323,15 @@ def test_portfolio_stress_test_and_backtest_slice_and_dice():
     assert r.status_code == 200
     body = r.json()
     summary = body["summary"]
-    assert summary["programmesEvaluated"] >= 48
+    assert summary["programmesEvaluated"] >= 39
+    assert all(p["status"] not in {"EXPIRED", "DECLINED", "NTU"} for p in body["programmes"])
+    expired = client.post(
+        "/api/exposure/portfolio/stress-test",
+        json={"statuses": ["EXPIRED"], "eventKind": "HURRICANE", "stormId": "AL092022"},
+    )
+    assert expired.status_code == 200
+    assert expired.json()["summary"]["programmesEvaluated"] >= 1
+    assert all(p["status"] == "EXPIRED" for p in expired.json()["programmes"])
     assert summary["totalGroundUpLossM"] > 0
     assert summary["programmesNoOverlap"] > 0
     assert summary["netBookLossM"] == round(max(0.0, summary["grossCededLossM"] - summary["retroRecoveryM"]), 2)

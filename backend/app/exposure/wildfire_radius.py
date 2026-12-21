@@ -231,11 +231,9 @@ def evaluate_wildfire_radius_clause(
     target_geoids = set(target_counties.keys())
     c_meta = county_geo()
 
-    status_set = (
-        {s.strip().upper() for s in req.statuses if s.strip() and s.strip().upper() != "ALL"}
-        if req.statuses
-        else None
-    )
+    from app.exposure.status_scope import resolve_exposure_statuses
+
+    status_set, _scope = resolve_exposure_statuses(req.statuses)
     office_set = {o.strip().upper() for o in req.offices if o.strip()} if req.offices else None
     cedent_set = {c.strip().lower() for c in req.cedents if c.strip()} if req.cedents else None
     search_l = (req.search or "").strip().lower()
