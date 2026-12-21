@@ -183,8 +183,16 @@ def _layer_nodes(deal: Any) -> list[Any]:
         if nid in skip:
             continue
         if kind in _LAYER_LIMIT_KEYS or kind in ("SURPLUS_SHARE", "CASCADING_TOWER"):
+            if not _counts_in_bound_totals(deal, node):
+                continue
             kept.append(node)
     return kept
+
+
+def _counts_in_bound_totals(deal: Any, node: Any) -> bool:
+    from app.services.layer_bind import layer_counts_in_bound_totals
+
+    return layer_counts_in_bound_totals(_status(deal), _params(node))
 
 
 def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, str]:

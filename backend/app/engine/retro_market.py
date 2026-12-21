@@ -34,7 +34,9 @@ RETRO_QUOTE_STEP_M = 5.0
 # already eroded underneath. Rev 4 prices Cat XL on the active book's perils, releases
 # quota-share collateral, and accepts proportional and ILW package layers. Rev 5
 # prices the bound book without following a link into an expired prior-year layer.
-RETRO_ENGINE_REV = 5
+# Rev 6 counts only Bound layers on a Bound deal, so a priced layer left unbound
+# stays out of the retro book and the UNL snapshot.
+RETRO_ENGINE_REV = 6
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(

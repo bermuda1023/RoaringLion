@@ -66,7 +66,9 @@ def _put_graph(pid: str, graph: dict) -> dict:
 
 
 def _bind(pid: str) -> None:
-    res = client.put(f"/api/contracts/{pid}", json={"status": "BOUND"})
+    firm = client.put(f"/api/contracts/{pid}", json={"status": "FIRM_ORDER"})
+    assert firm.status_code == 200, firm.text
+    res = client.post(f"/api/programmes/{pid}/bind", json={})
     assert res.status_code == 200, res.text
 
 
@@ -238,7 +240,6 @@ def test_bound_rollup_keeps_a_retro_graph_that_prices_an_inwards_layer():
     inwards_layer = _layer_id(inwards)
     _bind(inwards["programmeId"])
     inwards = next(c for c in client.get("/api/contracts").json() if c["programmeId"] == inwards["programmeId"])
-    _unlink_own_pricing(inwards)
 
     retro = _create(
         "RetroCover",
@@ -279,12 +280,15 @@ def test_bound_rollup_keeps_a_retro_graph_that_prices_an_inwards_layer():
         "sign": 1,
         "weight": 1.0,
     })
-    _put_graph(retro["programmeId"], graph)
+    refused = client.put(f"/api/programmes/{retro['programmeId']}/graph", json=graph)
+    assert refused.status_code == 422, refused.text
+    assert "already linked" in refused.json()["detail"]
 
     retro_layers = client.get(f"/api/contracts/{retro['programmeId']}/layers").json()
     assert {row["nodeId"] for row in retro_layers} == {_layer_id(retro)}
     inwards_layers = client.get(f"/api/contracts/{inwards['programmeId']}/layers").json()
     assert {row["nodeId"] for row in inwards_layers} == {inwards_layer}
+    assert inwards_layers[0]["status"] == "BOUND"
 
     bound = client.get("/api/portfolio/rollup?view=ADJUSTED&totalCapital=500")
     assert bound.status_code == 200, bound.text
@@ -304,7 +308,7 @@ def test_bound_rollup_keeps_a_retro_graph_that_prices_an_inwards_layer():
         if n["nodeType"] == "PRICING_OUTPUT"
         and str((n.get("params") or {}).get("contractId") or "") == inwards["programmeId"]
     ]
-    assert kept
+    assert kept == []
 
 
 def test_renewal_does_not_keep_a_prior_year_cms_link():
@@ -328,6 +332,9 @@ def test_renewal_does_not_keep_a_prior_year_cms_link():
 
     prior_now = next(c for c in client.get("/api/contracts").json() if c["programmeId"] == prior["programmeId"])
     prior_layer = _layer_id(prior_now)
+    unbound = client.put(f"/api/contracts/{prior['programmeId']}", json={"status": "QUOTED"})
+    assert unbound.status_code == 200, unbound.text
+    prior_now = next(c for c in client.get("/api/contracts").json() if c["programmeId"] == prior["programmeId"])
     _unlink_own_pricing(prior_now)
     host = next(c for c in client.get("/api/contracts").json() if c["programmeId"] == body["programmeId"])
     _link_host_to_foreign(
