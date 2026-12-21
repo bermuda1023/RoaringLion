@@ -24,7 +24,7 @@ import {
   upsertBrokerContact,
   withCurrentName,
 } from '../settings/directory';
-import { programmeBrokerName } from '../utils/programmeBroker';
+import { programmeBrokerName, programmeBrokerSearchText } from '../utils/programmeBroker';
 
 export type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake';
 
@@ -486,7 +486,7 @@ export function ContractManager({
     const q = search.trim().toLowerCase();
     const rows = (contractsQ.data ?? []).filter((c) => {
       if (q && !LEDGER_COLUMNS.some((col) => String(col.get(c) ?? '').toLowerCase().includes(q)) &&
-        !programmeBrokerName(c).toLowerCase().includes(q)) {
+        !programmeBrokerSearchText(c).toLowerCase().includes(q)) {
         return false;
       }
       return LEDGER_COLUMNS.every((col) => {
@@ -749,8 +749,6 @@ export function ContractManager({
               uniqueCode: dossierQ.data?.contract.profile?.uniqueCode ?? draftProfile.uniqueCode,
               programCode: dossierQ.data?.contract.profile?.programCode ?? draftProfile.programCode,
               brokerGroup: draftBroker.trim() ? draftBroker.trim() : draftProfile.brokerGroup,
-              placingBroker: draftBroker.trim() || draftProfile.placingBroker,
-              closingBroker: draftBroker.trim() || draftProfile.closingBroker,
             }
           : draftProfile,
       });
@@ -2051,8 +2049,6 @@ export function ContractManager({
                         setDraftProfile({
                           ...draftProfile,
                           brokerGroup: name || draftProfile.brokerGroup,
-                          placingBroker: name,
-                          closingBroker: name,
                         });
                       }}
                       onCreate={async (name) => {

@@ -238,7 +238,9 @@ def bootstrap_directory_from_contracts(db) -> DirectorySettings:
         if current is None:
             contacts[key] = (contact, set())
             current = contacts[key]
-        broker = (rec.broker or "").strip()
+        broker = (rec.broker or "").strip() or _profile_text(
+            rec.profile_json, "placing_broker", "placingBroker", "closing_broker", "closingBroker"
+        )
         if broker:
             current[1].add(broker)
 

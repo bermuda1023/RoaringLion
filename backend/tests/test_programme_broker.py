@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.db.database import get_session
@@ -106,8 +107,8 @@ def test_saving_broker_writes_one_name_and_leaves_simulation_set_intact():
         body = saved.json()
         assert body["broker"] == "Gallagher Re"
         assert body["profile"]["brokerGroup"] == "Gallagher Re"
-        assert body["profile"]["placingBroker"] == "Gallagher Re"
-        assert body["profile"]["closingBroker"] == "Gallagher Re"
+        assert body["profile"]["placingBroker"] == "Howden Tiger"
+        assert body["profile"]["closingBroker"] == "Howden Tiger"
         assert body["profile"]["pricingAnalyst"] == "Priya Pricing"
         assert body["simSetId"] == "sim-synth-cat-v1-100k"
         with get_session() as db:
@@ -115,5 +116,82 @@ def test_saving_broker_writes_one_name_and_leaves_simulation_set_intact():
             assert rec is not None
             assert rec.broker == "Gallagher Re"
             assert rec.sim_set_id == "sim-synth-cat-v1-100k"
+        stored = json.loads(rec.profile_json)
+        assert stored["closing_broker"] == "Howden Tiger"
     finally:
+        _purge(programme_id)
+
+
+def test_optimizer_search_finds_a_legacy_closing_broker_when_stored_broker_is_blank():
+    created = _create(
+        broker="",
+        status="QUOTED",
+        profile={"closingBroker": "Howden Review House"},
+    )
+    programme_id = created["programmeId"]
+    try:
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            assert rec is not None
+            rec.broker = ""
+            db.commit()
+        response = client.get(
+            "/api/optimizer/candidates",
+            params={
+                "view": "ADJUSTED",
+                "mode": "FORWARD_PLANNING",
+                "search": "Howden Review House",
+                "limit": 100,
+            },
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert programme_id in body["programmeIds"]
+        assert body["matchedProgrammes"] >= 1
+    finally:
+        _purge(programme_id)
+
+
+def test_renewal_stores_the_coalesced_broker():
+    created = _create(broker="Broker A", profile={"placingBroker": "Guy Carpenter"})
+    programme_id = created["programmeId"]
+    renewed_id = None
+    try:
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            assert rec is not None
+            rec.broker = ""
+            db.commit()
+        renewed = client.post(f"/api/contracts/{programme_id}/renew", json={})
+        assert renewed.status_code == 200, renewed.text
+        body = renewed.json()
+        renewed_id = body["programmeId"]
+        assert body["broker"] == "Guy Carpenter"
+        with get_session() as db:
+            rec = db.get(ContractRecord, renewed_id)
+            assert rec is not None
+            assert rec.broker == "Guy Carpenter"
+    finally:
+        if renewed_id:
+            _purge(renewed_id)
+        _purge(programme_id)
+
+
+def test_unreadable_profile_json_does_not_return_a_blank_profile():
+    created = _create(broker="Broker A")
+    programme_id = created["programmeId"]
+    try:
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            assert rec is not None
+            rec.profile_json = "{not-json"
+            db.commit()
+        with pytest.raises(json.JSONDecodeError):
+            client.get(f"/api/contracts/{programme_id}/dossier")
+    finally:
+        with get_session() as db:
+            rec = db.get(ContractRecord, programme_id)
+            if rec is not None and not (rec.profile_json or "").strip().startswith("{"):
+                rec.profile_json = "{}"
+                db.commit()
         _purge(programme_id)

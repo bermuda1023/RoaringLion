@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
@@ -828,11 +828,27 @@ def coalesce_programme_broker(broker: str | None, profile: dict[str, Any] | Prog
 
 
 def _sync_profile_broker_fields(profile: ProgrammeProfile, broker: str) -> ProgrammeProfile:
+    """Keep the single saved broker on broker_group. Fill empty legacy aliases only."""
     saved = (broker or "").strip()
     profile.broker_group = saved
-    profile.placing_broker = saved or None
-    profile.closing_broker = saved or None
+    if not _first_broker_text(profile.placing_broker):
+        profile.placing_broker = saved or None
+    if not _first_broker_text(profile.closing_broker):
+        profile.closing_broker = saved or None
     return profile
+
+
+def _contract_matches_search(contract: ContractFull, term: str) -> bool:
+    needle = term.lower()
+    haystacks = [
+        contract.cedent_name,
+        contract.programme_name,
+        contract.broker,
+        contract.programme_id,
+        getattr(contract.profile, "placing_broker", None),
+        getattr(contract.profile, "closing_broker", None),
+    ]
+    return any(needle in str(value or "").lower() for value in haystacks)
 
 
 def _record_to_full(r: ContractRecord) -> ContractFull:
@@ -1980,14 +1996,7 @@ class ContractStore:
             recs = q.order_by(ContractRecord.updated_at.desc()).all()
             out = [_record_to_full(r) for r in recs]
             if search:
-                s = search.lower()
-                out = [
-                    c for c in out
-                    if s in c.cedent_name.lower()
-                    or s in c.programme_name.lower()
-                    or s in c.broker.lower()
-                    or s in c.programme_id.lower()
-                ]
+                out = [c for c in out if _contract_matches_search(c, search)]
             return out
 
     def query_contracts(
@@ -2019,21 +2028,21 @@ class ContractStore:
             if excluded:
                 q = q.filter(ContractRecord.structure.notin_(excluded))
             term = (search or "").strip()
-            if term:
-                pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-                q = q.filter(
-                    or_(
-                        ContractRecord.cedent_name.ilike(pattern, escape="\\"),
-                        ContractRecord.programme_name.ilike(pattern, escape="\\"),
-                        ContractRecord.broker.ilike(pattern, escape="\\"),
-                        ContractRecord.programme_id.ilike(pattern, escape="\\"),
-                    )
-                )
-            total = q.count()
             if order_by == "NAME":
                 q = q.order_by(ContractRecord.cedent_name, ContractRecord.programme_name, ContractRecord.programme_id)
             else:
                 q = q.order_by(ContractRecord.updated_at.desc(), ContractRecord.programme_id)
+            if term:
+                # Search after coalescing so a blank stored broker still matches placing/closing names.
+                # `_` and `%` stay literal, matching the previous escaped ILIKE behaviour.
+                rows = [c for c in (_record_to_full(r) for r in q.all()) if _contract_matches_search(c, term)]
+                total = len(rows)
+                if offset:
+                    rows = rows[offset:]
+                if limit is not None:
+                    rows = rows[:limit]
+                return rows, total
+            total = q.count()
             if offset:
                 q = q.offset(offset)
             if limit is not None:
@@ -3290,7 +3299,7 @@ class ContractStore:
                 office=src.office,
                 underwriter=src.underwriter,
                 secondary_underwriter=src.secondary_underwriter,
-                broker=src.broker,
+                broker=coalesce_programme_broker(src.broker, src_prof) or (src.broker or ""),
                 fronting_carrier=src.fronting_carrier,
                 collateral_cell=f"Cell-{next_period}",
                 status=ProgrammeStatus.QUOTED.value,
