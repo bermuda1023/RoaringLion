@@ -97,6 +97,7 @@ def _link_host_to_foreign(host: dict, foreign_id: str, foreign_layer: str, *, fe
             "occAttachment": 80.0,
             "depositPremium": feeder_premium,
             "placedShare": 1.0,
+            "reinstatements": 1.0,
         },
         "position": {"x": 600, "y": 220},
     })
@@ -263,6 +264,7 @@ def test_bound_rollup_keeps_a_retro_graph_that_prices_an_inwards_layer():
             "occAttachment": 60.0,
             "depositPremium": 8.0,
             "placedShare": 1.0,
+            "reinstatements": 1.0,
         },
         "position": {"x": 600, "y": 220},
     })

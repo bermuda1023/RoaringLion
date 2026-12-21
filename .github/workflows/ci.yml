@@ -5,12 +5,13 @@ on:
     branches: [main]
   pull_request:
 
-# A new push cancels the run it replaces. The new commit contains that push,
-# and its own run is the one that has to finish. Jobs stay short so a push is
-# not stuck behind a half-hour suite.
+# A check that has already started runs to the end. A newer push cancels only
+# the runs still waiting, so the latest commit is the one that starts next
+# and it is not cut off by the push after it. Jobs stay short so that wait
+# is the shard time, not a half-hour suite.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   rust:
