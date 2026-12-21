@@ -65,9 +65,11 @@ class FundAssumptionRates(CamelModel):
 class FundAssumptionChange(CamelModel):
     change_id: str
     changed_at: str
-    entered_name: str
-    name_unverified: bool = True
-    name_note: str = "Name entered, unverified. There is no login."
+    entered_name: str = ""
+    actor_address: str | None = None
+    actor_label: str = "not recorded"
+    name_unverified: bool = False
+    name_note: str = "No name was entered."
     collateral_yield_pct: float
     management_fee_pct: float
     performance_fee_pct: float
@@ -87,7 +89,7 @@ class FundAssumptionsOut(FundAssumptionRates):
 
 
 class FundAssumptionsSave(FundAssumptionRates):
-    entered_name: str = Field(min_length=1, max_length=120)
+    entered_name: str = ""
 
 
 def _iso(moment: datetime) -> str:
@@ -166,23 +168,7 @@ def load_fund_assumptions() -> FundAssumptionsOut:
                 .order_by(FundAssumptionChangeRecord.changed_at.desc(), FundAssumptionChangeRecord.change_id.desc())
                 .all()
             )
-            history = [
-                FundAssumptionChange(
-                    change_id=row.change_id,
-                    changed_at=_iso(row.changed_at),
-                    entered_name=row.entered_name,
-                    collateral_yield_pct=row.collateral_yield_pct,
-                    management_fee_pct=row.management_fee_pct,
-                    performance_fee_pct=row.performance_fee_pct,
-                    performance_hurdle_pct=row.performance_hurdle_pct,
-                    target_return_on_capital=row.target_return_on_capital,
-                    brokerage_pct=row.brokerage_pct,
-                    fronting_and_tax_pct=row.fronting_and_tax_pct,
-                    operating_expense_pct=row.operating_expense_pct,
-                    margin_pct=row.margin_pct,
-                )
-                for row in history_rows
-            ]
+            history = [_fund_change_out(row) for row in history_rows]
             if rec is None or not (rec.value_json or "").strip():
                 rates = _zero_rates()
                 source: Literal["default", "saved"] = "default"
@@ -203,10 +189,42 @@ def load_fund_assumptions() -> FundAssumptionsOut:
     )
 
 
+def _fund_change_out(row: FundAssumptionChangeRecord) -> FundAssumptionChange:
+    from app.services.audit_trail import actor_display
+
+    name, label, unverified, note = actor_display(row.entered_name, None, None, address=row.actor_address)
+    return FundAssumptionChange(
+        change_id=row.change_id,
+        changed_at=_iso(row.changed_at),
+        entered_name=name or "",
+        actor_address=row.actor_address,
+        actor_label=label,
+        name_unverified=unverified,
+        name_note=note,
+        collateral_yield_pct=row.collateral_yield_pct,
+        management_fee_pct=row.management_fee_pct,
+        performance_fee_pct=row.performance_fee_pct,
+        performance_hurdle_pct=row.performance_hurdle_pct,
+        target_return_on_capital=row.target_return_on_capital,
+        brokerage_pct=row.brokerage_pct,
+        fronting_and_tax_pct=row.fronting_and_tax_pct,
+        operating_expense_pct=row.operating_expense_pct,
+        margin_pct=row.margin_pct,
+    )
+
+
 def save_fund_assumptions(body: FundAssumptionsSave) -> FundAssumptionsOut:
-    name = body.entered_name.strip()
-    if not name:
-        raise ValueError("Enter the name to record with this change")
+    from app.services.actor_identity import ActorNameError, current_identity, validate_actor_name
+
+    try:
+        name = validate_actor_name(body.entered_name)
+    except ActorNameError as exc:
+        raise ValueError(str(exc)) from exc
+    ident = current_identity()
+    if name is None and ident is not None and not ident.system_job:
+        name = ident.name
+    address = None if ident is None or ident.system_job else ident.address
+    name = name or ""
     current = load_fund_assumptions()
     explicit = set(body.model_fields_set)
     pricing_explicit = all(snake in explicit for snake, _camel in _PRICING_FIELDS)
@@ -238,6 +256,7 @@ def save_fund_assumptions(body: FundAssumptionsSave) -> FundAssumptionsOut:
                     change_id="fac-" + uuid.uuid4().hex[:12],
                     changed_at=now,
                     entered_name=name[:120],
+                    actor_address=address,
                     collateral_yield_pct=rates.collateral_yield_pct,
                     management_fee_pct=rates.management_fee_pct,
                     performance_fee_pct=rates.performance_fee_pct,

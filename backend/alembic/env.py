@@ -65,19 +65,23 @@ def run_migrations_online() -> None:
         expected = set(target_metadata.tables)
         current = MigrationContext.configure(probe).get_current_revision()
         audit_cols: set[str] = set()
+        fund_cols: set[str] = set()
         if "lineage_manifests" in existing:
             audit_cols = {col["name"] for col in inspect(probe).get_columns("lineage_manifests")}
+        if "fund_assumption_changes" in existing:
+            fund_cols = {col["name"] for col in inspect(probe).get_columns("fund_assumption_changes")}
         probe.rollback()
     # create_all / init_engine leaves no alembic_version. Stamp head only when
-    # that schema already has the audit columns and the fund-assumption table.
-    # An older startup database has the baseline tables without those pieces.
-    # Stamp it at 0001 so upgrade applies 0002 and 0003 instead of running
-    # 0001 again and failing on tables that already exist.
+    # that schema already has the audit columns, the caller-address columns, and
+    # the fund-assumption table. An older startup database has the baseline
+    # tables without those pieces. Stamp it at 0001 so upgrade applies 0002,
+    # 0003, and 0004 instead of running 0001 again and failing on tables that
+    # already exist.
     baseline = "contracts" in existing and "lineage_manifests" in existing
     if current is None and baseline:
         script = ScriptDirectory.from_config(config)
-        audit_ready = "category" in audit_cols and "before_json" in audit_cols
-        fund_ready = "fund_assumption_changes" in existing
+        audit_ready = {"category", "before_json", "actor_address", "system_job"} <= audit_cols
+        fund_ready = "fund_assumption_changes" in existing and "actor_address" in fund_cols
         complete = bool(expected) and expected <= existing and audit_ready and fund_ready
         with connectable.begin() as connection:
             MigrationContext.configure(connection).stamp(script, "head" if complete else "0001")

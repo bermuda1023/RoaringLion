@@ -145,6 +145,21 @@ class LineageRegistry:
                     break
         if _placeholder_actor(entered):
             entered = ""
+        resolved_category = category or ("business" if is_business_run_type(run_type) else "routine")
+        from app.services.actor_identity import current_identity, validate_actor_name
+
+        ident = current_identity()
+        stored_address = None
+        stored_job = None
+        if resolved_category == "business" and ident is not None and ident.system_job:
+            stored_job = ident.system_job
+            entered = ""
+        elif resolved_category == "business" and ident is not None:
+            stored_address = ident.address
+            if not entered and ident.name:
+                entered = ident.name
+        if entered:
+            entered = validate_actor_name(entered) or ""
         if entered and not stored_actor:
             stored_actor = entered[:80]
         manifest_id = f"man-{run_type.lower()}-{uuid.uuid4().hex[:10]}"
@@ -161,7 +176,6 @@ class LineageRegistry:
             breadcrumb=breadcrumb,
         )
         self._mem_manifests[manifest_id] = manifest
-        resolved_category = category or ("business" if is_business_run_type(run_type) else "routine")
         resolved_programme = (programme_id or "").strip() or _param_text(parameters, "programme_id", "programmeId")
         resolved_layer = (layer_id or "").strip() or _param_text(parameters, "layer_id", "layerId")
         layers = [str(item) for item in (layer_ids or []) if str(item).strip()]
@@ -186,6 +200,8 @@ class LineageRegistry:
             layer_id=resolved_layer or None,
             layers_json=json.dumps(layers) if layers else None,
             actor_name=entered[:120] or None,
+            actor_address=stored_address,
+            system_job=stored_job,
             summary=(summary or "")[:500] or None,
             before_json=_capped_json(before),
             after_json=_capped_json(after),

@@ -302,6 +302,7 @@ def ensure_fund_assumption_pricing_columns(engine) -> None:
             "fronting_and_tax_pct",
             "operating_expense_pct",
             "margin_pct",
+            "actor_address",
         )
         if name not in cols
     ]
@@ -309,7 +310,8 @@ def ensure_fund_assumption_pricing_columns(engine) -> None:
         return
     with engine.begin() as conn:
         for name in alters:
-            conn.execute(text(f"ALTER TABLE fund_assumption_changes ADD COLUMN {name} FLOAT"))
+            kind = "VARCHAR(64)" if name == "actor_address" else "FLOAT"
+            conn.execute(text(f"ALTER TABLE fund_assumption_changes ADD COLUMN {name} {kind}"))
 
 
 def ensure_lineage_audit_columns(engine) -> None:
@@ -328,6 +330,8 @@ def ensure_lineage_audit_columns(engine) -> None:
         "layer_id": "ALTER TABLE lineage_manifests ADD COLUMN layer_id VARCHAR(80)",
         "layers_json": "ALTER TABLE lineage_manifests ADD COLUMN layers_json TEXT",
         "actor_name": "ALTER TABLE lineage_manifests ADD COLUMN actor_name VARCHAR(120)",
+        "actor_address": "ALTER TABLE lineage_manifests ADD COLUMN actor_address VARCHAR(64)",
+        "system_job": "ALTER TABLE lineage_manifests ADD COLUMN system_job VARCHAR(80)",
         "summary": "ALTER TABLE lineage_manifests ADD COLUMN summary TEXT",
         "before_json": "ALTER TABLE lineage_manifests ADD COLUMN before_json TEXT",
         "after_json": "ALTER TABLE lineage_manifests ADD COLUMN after_json TEXT",
@@ -343,6 +347,7 @@ def ensure_lineage_audit_columns(engine) -> None:
         "ix_lineage_manifests_programme_created": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_programme_created ON lineage_manifests (programme_id, created_at)",
         "ix_lineage_manifests_layer_id": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_layer_id ON lineage_manifests (layer_id)",
         "ix_lineage_manifests_actor_name": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_actor_name ON lineage_manifests (actor_name)",
+        "ix_lineage_manifests_actor_address": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_actor_address ON lineage_manifests (actor_address)",
         "ix_lineage_manifests_run_output": "CREATE INDEX IF NOT EXISTS ix_lineage_manifests_run_output ON lineage_manifests (run_type, output_hash)",
     }
     with engine.begin() as conn:

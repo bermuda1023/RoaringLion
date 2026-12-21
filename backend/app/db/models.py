@@ -123,6 +123,7 @@ class LineageManifestRecord(Base):
         Index("ix_lineage_manifests_programme_created", "programme_id", "created_at"),
         Index("ix_lineage_manifests_layer_id", "layer_id"),
         Index("ix_lineage_manifests_actor_name", "actor_name"),
+        Index("ix_lineage_manifests_actor_address", "actor_address"),
         Index("ix_lineage_manifests_run_output", "run_type", "output_hash"),
     )
 
@@ -141,6 +142,9 @@ class LineageManifestRecord(Base):
     layer_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     layers_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     actor_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    # Null on a row written before addresses were stored, and on routine runs.
+    actor_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    system_job: Mapped[str | None] = mapped_column(String(80), nullable=True)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     before_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     after_json: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -234,7 +238,8 @@ class BusinessPlanRecord(Base):
 class FundAssumptionChangeRecord(Base):
     """One saved change to the fund yield and fee assumptions.
 
-    The name is typed by the person saving. There is no login, so the name is unverified.
+    A typed name is optional and unverified. The address is the caller's IP, when the
+    server could read one. Older rows have neither an address nor a job name.
     """
 
     __tablename__ = "fund_assumption_changes"
@@ -242,6 +247,7 @@ class FundAssumptionChangeRecord(Base):
     change_id: Mapped[str] = mapped_column(String(40), primary_key=True)
     changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     entered_name: Mapped[str] = mapped_column(String(120))
+    actor_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     collateral_yield_pct: Mapped[float] = mapped_column(Float, default=0.0)
     management_fee_pct: Mapped[float] = mapped_column(Float, default=0.0)
     performance_fee_pct: Mapped[float] = mapped_column(Float, default=0.0)

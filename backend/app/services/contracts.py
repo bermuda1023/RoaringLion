@@ -3520,9 +3520,16 @@ class ContractStore:
         from app.models.domain import BreadcrumbStep
         from app.services.cat_model_recipes import lock_programme_recipe_at_bind
 
-        actor = (actor_name or "").strip()
-        if not actor:
-            raise ValueError(ACTOR_REQUIRED)
+        from app.services.actor_identity import ActorNameError, current_identity, validate_actor_name
+
+        try:
+            actor = validate_actor_name(actor_name)
+        except ActorNameError as exc:
+            raise ValueError(str(exc)) from exc
+        if actor is None:
+            ident = current_identity()
+            actor = ident.name if ident is not None and not ident.system_job else None
+        actor = actor or ""
 
         def layer_row(node, deal_status: str) -> dict:
             status = layer_status(node.params, deal_status)

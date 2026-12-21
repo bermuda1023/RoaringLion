@@ -131,6 +131,8 @@ class AuditEventOut(CamelModel):
     layer_label: str | None = None
     created_at: str
     actor_name: str | None = None
+    actor_address: str | None = None
+    system_job: str | None = None
     actor_label: str
     name_unverified: bool = False
     name_note: str
@@ -197,12 +199,23 @@ def _loads(raw: str | None) -> Any:
         return None
 
 
-def actor_display(actor_name: str | None, actor: str | None, parameters: Any) -> tuple[str | None, str, bool, str]:
+def actor_display(
+    actor_name: str | None,
+    actor: str | None,
+    parameters: Any,
+    *,
+    address: str | None = None,
+    system_job: str | None = None,
+) -> tuple[str | None, str, bool, str]:
     """Return the stored name, the label to show, whether it is unverified, and the note.
 
-    A blank name and the old fixed actor text are 'not recorded'. A typed name is unverified
-    because there is no login.
+    An address is never a name. A typed name is unverified because there is no login.
+    A blank name and the old fixed actor text are 'not recorded' when there is no address.
+    Older rows have no address and stay as they were.
     """
+    job = (system_job or "").strip()
+    if job:
+        return None, "System", False, job
     name = (actor_name or "").strip()
     if not name and isinstance(parameters, dict):
         for key in ("actor_name", "actorName", "entered_name", "enteredName"):
@@ -212,8 +225,11 @@ def actor_display(actor_name: str | None, actor: str | None, parameters: Any) ->
                 break
     if _placeholder_actor(name):
         name = ""
+    address_text = (address or "").strip()
     if name:
         return name, name, True, "Name entered, unverified. There is no login."
+    if address_text:
+        return None, f"IP {address_text}", False, "This is an address, not a name."
     if actor and not _placeholder_actor(actor):
         return actor.strip(), actor.strip(), True, "Name entered, unverified. There is no login."
     return None, "not recorded", False, "No name was entered."
@@ -826,7 +842,14 @@ def _lineage_filters(query: AuditQuery):
         filters.append(LineageManifestRecord.run_type == query.event_type.strip())
     if query.name:
         needle = query.name.strip().lower()
-        filters.append(func.lower(LineageManifestRecord.actor_name).contains(needle))
+        address_needle = needle[3:].strip() if needle.startswith("ip ") else needle
+        filters.append(
+            or_(
+                func.lower(LineageManifestRecord.actor_name).contains(needle),
+                func.lower(LineageManifestRecord.actor_address).contains(address_needle),
+                func.lower(LineageManifestRecord.system_job).contains(needle),
+            )
+        )
     start = _parse_day(query.date_from, end=False)
     end = _parse_day(query.date_to, end=True)
     if start is not None:
@@ -848,7 +871,14 @@ def _include_fund(query: AuditQuery) -> bool:
 def _fund_filters(query: AuditQuery):
     filters = []
     if query.name:
-        filters.append(func.lower(FundAssumptionChangeRecord.entered_name).contains(query.name.strip().lower()))
+        needle = query.name.strip().lower()
+        address_needle = needle[3:].strip() if needle.startswith("ip ") else needle
+        filters.append(
+            or_(
+                func.lower(FundAssumptionChangeRecord.entered_name).contains(needle),
+                func.lower(FundAssumptionChangeRecord.actor_address).contains(address_needle),
+            )
+        )
     start = _parse_day(query.date_from, end=False)
     end = _parse_day(query.date_to, end=True)
     if start is not None:
@@ -920,7 +950,13 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                 if rec is None:
                     continue
                 parameters = _loads(rec.parameters_json)
-                name, label, unverified, note = actor_display(rec.actor_name, rec.actor, parameters)
+                name, label, unverified, note = actor_display(
+                    rec.actor_name,
+                    rec.actor,
+                    parameters,
+                    address=rec.actor_address,
+                    system_job=rec.system_job,
+                )
                 group: AuditGroup = "business" if (rec.category == "business" or is_business_run_type(rec.run_type)) else "routine"
                 before = _loads(rec.before_json)
                 after = _loads(rec.after_json)
@@ -935,6 +971,8 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                         layer_label=_stored_layer_label(before, after, rec.layer_id),
                         created_at=_iso(rec.created_at),
                         actor_name=name,
+                        actor_address=rec.actor_address,
+                        system_job=rec.system_job,
                         actor_label=label,
                         name_unverified=unverified,
                         name_note=note,
@@ -956,7 +994,12 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                 .limit(1)
                 .one_or_none()
             )
-            name, label, unverified, note = actor_display(fund.entered_name, None, None)
+            name, label, unverified, note = actor_display(
+                fund.entered_name,
+                None,
+                None,
+                address=fund.actor_address,
+            )
             fund_before = _fund_rates(previous)
             fund_after = _fund_rates(fund)
             items.append(
@@ -966,6 +1009,7 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                     event_type="SETTINGS_CHANGE",
                     created_at=_iso(fund.changed_at),
                     actor_name=name,
+                    actor_address=fund.actor_address,
                     actor_label=label,
                     name_unverified=unverified,
                     name_note=note,
