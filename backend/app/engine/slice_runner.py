@@ -303,6 +303,49 @@ def region_peril_reaches_layer(
     return not saw_layer
 
 
+def _priced_placed_share(node: Any, params: dict | None = None, programme: Any = None) -> float:
+    """Share the kernel prices.
+
+    A share stored on the layer is that share, including zero and a 100%
+    restatement. A quote with no placed line uses its estimated line. A layer
+    with no share of its own uses the programme signed line when one is stored.
+    Nothing is replaced with 100%. When no share is stored anywhere, pricing stops.
+    """
+    source = params if params is not None else (getattr(node, "params", None) or {})
+    stored = source.get("placedShare") if isinstance(source, dict) else None
+    blank = stored is None or (isinstance(stored, str) and not str(stored).strip())
+    if programme is not None:
+        from types import SimpleNamespace
+
+        from app.services.our_share import layer_share
+
+        subject = node if params is None else SimpleNamespace(params=source, node_type="OCC_XL")
+        share, basis, _label = layer_share(programme, subject)
+        stored_num = None if blank else float(stored)
+        if basis == "ESTIMATED_SIGNED" and share is not None and (blank or stored_num <= 1e-12):
+            return float(share)
+        if blank and share is not None:
+            return float(share)
+    from app.services.layer_terms import placed_share_or_error, priced_placed_share
+
+    if params is not None:
+        return placed_share_or_error(params, where=str(getattr(node, "label", "") or "layer"))
+    return priced_placed_share(node)
+
+
+def _priced_reinstatements(node: Any, params: dict | None = None) -> float | None:
+    from app.services.layer_terms import reinstatements_or_error
+
+    source = params if params is not None else (node.params or {})
+    return reinstatements_or_error(source, where=str(getattr(node, "label", "") or "layer"))
+
+
+def _priced_cession(node: Any) -> float:
+    from app.services.layer_terms import cession_or_error
+
+    return cession_or_error(node.params or {}, where=str(getattr(node, "label", "") or "layer"))
+
+
 def _validate_node_params(node: Any) -> None:
     _check_finite_numbers(node.params, f"Node {node.node_id} params")
     t = node.node_type
@@ -693,10 +736,10 @@ def evaluate_programme_dag(
                         "occ_limit": float(node.params["occLimit"]),
                         "occ_attachment": float(node.params["occAttachment"]),
                         "occ_franchise": _opt_float(node.params.get("occFranchise"), 0.0),
-                        "reinstatements": _opt_nullable_float(node, "reinstatements"),
+                        "reinstatements": _priced_reinstatements(node),
                         "rip_rate": _opt_float(node.params.get("ripRate"), 0.0),
                         "deposit_premium": _opt_float(node.params.get("depositPremium"), 0.0),
-                        "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                        "placed_share": _priced_placed_share(node, programme=programme),
                     })
                     ev_out, ann, mx, rip = rle.eval_occ_xl_yelt(
                         yelt.trial_ids,
@@ -710,7 +753,7 @@ def evaluate_programme_dag(
                         "agg_attachment": float(node.params["aggAttachment"]),
                         "per_event_franchise": _opt_float(node.params.get("perEventFranchise"), 0.0),
                         "per_event_cap": _opt_nullable_float(node, "perEventCap"),
-                        "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                        "placed_share": _priced_placed_share(node, programme=programme),
                     })
                     ev_out, ann, mx = rle.eval_agg_xl_yelt(
                         yelt.trial_ids,
@@ -720,10 +763,10 @@ def evaluate_programme_dag(
                     )
                 elif node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
                     p_json = json.dumps({
-                        "cession_share": _opt_float(node.params.get("cessionShare"), 0.25),
+                        "cession_share": _priced_cession(node),
                         "event_cap": _opt_nullable_float(node, "eventCap"),
                         "agg_cap": _opt_nullable_float(node, "aggCap"),
-                        "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                        "placed_share": _priced_placed_share(node, programme=programme),
                     })
                     ev_out, ann, mx = rle.eval_quota_share_yelt(
                         yelt.trial_ids,
@@ -735,7 +778,7 @@ def evaluate_programme_dag(
                     p_json = json.dumps({
                         "retention_line": _opt_float(node.params.get("retentionLine"), 25.0),
                         "num_lines": _opt_float(node.params.get("numLines"), 4.0),
-                        "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                        "placed_share": _priced_placed_share(node, programme=programme),
                         "subject_sum_insured": _surplus_sum_insured(node.params),
                     })
                     ev_out, ann, mx = rle.eval_surplus_share_yelt(
@@ -747,7 +790,7 @@ def evaluate_programme_dag(
                 elif node.node_type == NodeType.ILW_OPTION:
                     trig = _opt_float(node.params.get("trigger"), 40.0)
                     lim = _opt_float(node.params.get("limit"), 25.0)
-                    placed = _opt_float(node.params.get("placedShare"), 1.0)
+                    placed = _priced_placed_share(node, programme=programme)
                     raw_exh = _opt_nullable_float(node, "exhaustion")
                     exh = raw_exh if (raw_exh is not None and raw_exh > trig) else trig
                     trig_type = str(node.params.get("triggerType") or "BINARY").upper()
@@ -812,14 +855,10 @@ def evaluate_programme_dag(
                             "occ_limit": float(l["occLimit"]),
                             "occ_attachment": float(l["occAttachment"]),
                             "occ_franchise": _opt_float(l.get("occFranchise"), 0.0),
-                            "reinstatements": (
-                                0.0
-                                if "reinstatements" not in l
-                                else (None if _is_blank_param(l.get("reinstatements")) else float(l["reinstatements"]))
-                            ),
+                            "reinstatements": _priced_reinstatements(node, l),
                             "rip_rate": _opt_float(l.get("ripRate"), 0.0),
                             "deposit_premium": _opt_float(l.get("depositPremium"), 0.0),
-                            "placed_share": _opt_float(l.get("placedShare"), 1.0),
+                            "placed_share": _priced_placed_share(node, params=l, programme=programme),
                         }
                         for l in raw_layers
                     ])
@@ -875,7 +914,11 @@ def evaluate_programme_dag(
             if compute_metrics and ep is not None:
                 max_occ_val = float(np.max(mx)) if len(mx) else 0.0
                 exp_rip = float(np.mean(rip))
-                placed_share = _opt_float(node.params.get("placedShare"), 1.0)
+                placed_share = (
+                    _priced_placed_share(node, programme=programme)
+                    if node.node_type in LAYER_NODE_TYPES
+                    else _opt_float(node.params.get("placedShare"), 1.0)
+                )
                 prem = _opt_float(node.params.get("depositPremium"), 0.0) * placed_share
                 raw_lim = next(
                     (node.params.get(k) for k in ("occLimit", "aggLimit", "limit") if not _is_blank_param(node.params.get(k))),
@@ -899,6 +942,7 @@ def evaluate_programme_dag(
                         tvar_250,
                         view=view.value,
                         modelling_programme_id=programme.programme_id,
+                        programme=programme,
                     )
                     rol = pricing.rol
                     elr = pricing.loss_ratio
@@ -1466,6 +1510,18 @@ def evaluate_portfolio_rollup(
     rip_by_prog.clear()
     ev_by_prog.clear()
 
+    blank_pool = list((all_programmes or {}).values()) or list(programmes)
+    blank_loss = {
+        p.programme_id
+        for p in blank_pool
+        if not str(getattr(p, "sim_set_id", "") or "").strip()
+    }
+    for entry in entries:
+        if entry is None:
+            continue
+        source = getattr(entry, "source_programme_id", "") or entry.programme_id
+        entry.no_loss_data = entry.programme_id in blank_loss or source in blank_loss
+
     m_layers = len(entries)
     layer_matrix = np.empty((m_layers, yelt.num_trials), dtype=np.float64)
     expected_hedge_recovery = 0.0
@@ -1515,6 +1571,7 @@ def evaluate_portfolio_rollup(
             "signed_premium": sign * entry.premium,
             "signed_line": entry.signed_line,
             "raw_el": model_el,
+            "no_loss_data": bool(getattr(entry, "no_loss_data", False)),
             "blend_delta": blend_delta,
             "brokerage_cash": brokerage_cash,
             "sa_tvar_250_pos": sa_tvar_250_pos,
@@ -1575,6 +1632,14 @@ def evaluate_portfolio_rollup(
             m_roc = (exp_profit_l / co_tvar) * 100.0 if co_tvar < -1e-9 else 0.0
         else:
             m_roc = (exp_profit_l / co_tvar) * 100.0 if co_tvar > 0 else 0.0
+        # A return past six digits is a tiny Co-TVaR under a real premium. Show n/m.
+        if abs(m_roc) >= 100_000:
+            shown_roc = None
+            roc_note = "n/m"
+        else:
+            shown_roc = round(m_roc, 2)
+            roc_note = None
+        unknown_loss = bool(meta.get("no_loss_data"))
         alloc_rows.append(
             LayerAllocationRow(
                 programme_id=meta["programme_id"],
@@ -1586,12 +1651,14 @@ def evaluate_portfolio_rollup(
                 limit=round(meta["limit"], 4),
                 premium=round(meta["signed_premium"], 4),
                 signed_line=round(meta["signed_line"], 4),
-                el=round(el_signed, 4),
+                el=None if unknown_loss else round(el_signed, 4),
+                no_loss_data=unknown_loss,
                 expected_rip=round(exp_rip_l, 4),
                 standalone_tvar_250=round(sa_tvar_signed, 4),
                 euler_cotvar_250=round(co_tvar, 4),
                 diversification_credit_pct=round(div_credit, 2),
-                marginal_roc_pct=round(m_roc, 2),
+                marginal_roc_pct=shown_roc,
+                marginal_roc_note=roc_note,
             )
         )
 
@@ -1660,6 +1727,8 @@ def evaluate_portfolio_rollup(
         num_trials=yelt.num_trials,
         compute_ms=compute_ms,
         include_hedges=include_hedges,
+        deployed_capital_basis="Hedges included" if include_hedges else "Long only",
+        loss_data_incomplete=any(row.no_loss_data for row in alloc_rows),
         hedge_count=hedge_count,
         total_capital=round(total_capital, 4),
         deployed_collateral=round(deployed_collateral, 4),
@@ -2138,7 +2207,7 @@ def _finite_limit_snapshot(
 
 def _quota_share_limit_states(node: Any, subject: np.ndarray) -> list[tuple[LayerStateSnapshot, LayerStateSnapshot]]:
     """Erode the 100% aggregate cap, the same unit the quota-share kernel uses."""
-    cession = _opt_float(node.params.get("cessionShare"), 0.25)
+    cession = _priced_cession(node)
     event_cap = _opt_nullable_float(node, "eventCap")
     agg_cap = _opt_nullable_float(node, "aggCap")
     states: list[tuple[LayerStateSnapshot, LayerStateSnapshot]] = []
@@ -2493,10 +2562,10 @@ def evaluate_deterministic_run(
                     "occ_limit": float(node.params["occLimit"]),
                     "occ_attachment": float(node.params["occAttachment"]),
                     "occ_franchise": _opt_float(node.params.get("occFranchise"), 0.0),
-                    "reinstatements": _opt_nullable_float(node, "reinstatements"),
+                    "reinstatements": _priced_reinstatements(node),
                     "rip_rate": _opt_float(node.params.get("ripRate"), 0.0),
                     "deposit_premium": _opt_float(node.params.get("depositPremium"), 0.0),
-                    "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                    "placed_share": _priced_placed_share(node, programme=programme),
                 })
                 raw_steps = json.loads(rle.trace_occ_xl(subject.tolist(), p_json))
             elif node.node_type == NodeType.AGG_XL:
@@ -2505,7 +2574,7 @@ def evaluate_deterministic_run(
                     "agg_attachment": float(node.params["aggAttachment"]),
                     "per_event_franchise": _opt_float(node.params.get("perEventFranchise"), 0.0),
                     "per_event_cap": _opt_nullable_float(node, "perEventCap"),
-                    "placed_share": _opt_float(node.params.get("placedShare"), 1.0),
+                    "placed_share": _priced_placed_share(node, programme=programme),
                 })
                 raw_steps = json.loads(rle.trace_agg_xl(subject.tolist(), p_json))
             else:
@@ -2528,12 +2597,15 @@ def evaluate_deterministic_run(
                 # A cascading tower keeps its caps on the sub-layers, not on the node.
                 limit_states = _burn_limit_states(node, subject)
                 raw_steps = []
+                placed = _priced_placed_share(node, programme=programme)
                 for i in range(n):
                     ceded = float(ceded_vec[i])
+                    # ceded is the placed amount. loss_to_layer is that amount before the line.
+                    pre_share = ceded / placed if abs(placed) > 1e-12 else 0.0
                     before_state, after_state = limit_states[i]
                     raw_steps.append({
                         "subject_loss": float(subject[i]),
-                        "loss_to_layer": ceded,
+                        "loss_to_layer": pre_share,
                         "ceded_loss": ceded,
                         "rip_due": float(rip_each[i]),
                         "state_before": before_state,

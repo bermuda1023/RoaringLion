@@ -63,8 +63,19 @@ def _create(name: str, **extra) -> dict:
 
 
 def _bind(pid: str) -> None:
-    res = client.put(f"/api/contracts/{pid}", json={"status": "BOUND"})
-    assert res.status_code == 200, res.text
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert layers, "a deal needs a layer before it can be bound"
+    for row in layers:
+        moved = client.put(
+            f"/api/contracts/{pid}/layers",
+            json={"layers": [{"nodeId": row["nodeId"], "status": "FIRM_ORDER"}]},
+        )
+        assert moved.status_code == 200, moved.text
+    bound = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [row["nodeId"] for row in layers], "actorName": "Desk"},
+    )
+    assert bound.status_code == 200, bound.text
 
 
 def _graph(pid: str) -> dict:
@@ -175,11 +186,21 @@ def _screen_figures(pid: str, *, bound: bool, no_loss: bool) -> dict[str, dict[s
     if optimizer.status_code == 200:
         opt_rows = [row for row in optimizer.json() if row.get("programmeId") == pid]
         if opt_rows:
+            def _weighted(key: str) -> float | None:
+                total = 0.0
+                for row in opt_rows:
+                    value = row.get(key)
+                    share = row.get("currentShare")
+                    if value is None or share is None:
+                        return None
+                    total += float(value) * float(share)
+                return round(total, 6)
+
             figures["optimizer"] = {
-                "ourLimit": round(sum(float(row["limit1xM"]) * float(row["currentShare"]) for row in opt_rows), 6),
-                "ourPremiumGross": round(sum(float(row["premium1xM"]) * float(row["currentShare"]) for row in opt_rows), 6),
-                "modelledEl": round(sum(float(row["el1xM"]) * float(row["currentShare"]) for row in opt_rows), 6),
-                "deployedCapital": round(sum(float(row.get("capital1xM") or 0.0) * float(row["currentShare"]) for row in opt_rows), 6),
+                "ourLimit": _weighted("limit1xM"),
+                "ourPremiumGross": _weighted("premium1xM"),
+                "modelledEl": _weighted("el1xM"),
+                "deployedCapital": _weighted("capital1xM"),
             }
     if bound:
         rollup = client.get("/api/portfolio/rollup", params={"view": "ADJUSTED", "totalCapital": 160})
@@ -216,10 +237,6 @@ def _disagreements(label: str, figures: dict[str, dict]) -> list[str]:
     return found
 
 
-@pytest.mark.xfail(
-    reason="Screens still disagree. Product fixes wait for the layer-status commit and James's figure choices.",
-    strict=False,
-)
 def test_screens_agree_on_quoted_surplus_quota_hedge_and_no_loss_deals():
     quoted = _create(
         "QuotedOcc",

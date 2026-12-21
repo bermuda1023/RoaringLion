@@ -17,6 +17,18 @@ from app.models.enums import NodeType, is_hedge_direction
 from app.models.phase1 import ContractFull, ContractLayer
 from app.services.contracts import contract_layers
 from app.services.lineage import canonical_hash
+from app.services.our_share import layer_share
+
+
+def _participation_line(contract: ContractFull, layer: ContractLayer) -> float:
+    """The line the price uses. A quote with no placed share uses its estimated line."""
+    node = next((item for item in contract.graph.nodes if item.node_id == layer.node_id), None)
+    if node is None:
+        return layer.signed_line
+    share, basis, _label = layer_share(contract, node)
+    if basis == "ESTIMATED_SIGNED" and share is not None and layer.signed_line <= 1e-12:
+        return float(share)
+    return layer.signed_line
 
 
 def _link_from_layer(source: str, contract: ContractFull, layer: ContractLayer, *, rolls_up: bool = False) -> PricingLink:
@@ -34,7 +46,7 @@ def _link_from_layer(source: str, contract: ContractFull, layer: ContractLayer, 
         attachment=layer.attachment,
         premium=layer.deposit_premium,
         written_line=layer.written_line,
-        signed_line=layer.signed_line,
+        signed_line=_participation_line(contract, layer),
         brokerage_pct=layer.brokerage_pct,
         rolls_up=rolls_up,
     )

@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db.database import get_session
 from app.db.models import ContractNoteRecord, ContractRecord, DeskPreferenceRecord, IssuedProgrammeIdRecord, SimSetRecord
 from app.engine.pricing_link import deployed_capital_m
-from app.services.our_share import programme_our_amount
+from app.services.our_share import layer_hundred, layer_our_amount, programme_our_amount
 from app.models.domain import (
     GraphEdgeSpec,
     GraphNodeSpec,
@@ -1034,6 +1034,11 @@ def enrich_layers_with_loss_ratio(
             pricing_by_layer[lid] = p
     node_by_id = {m.node_id: m for m in adjusted_nodes}
     for l in layers:
+        if l.no_loss_data:
+            l.expected_loss = None
+            l.expected_profit = None
+            l.loss_ratio = None
+            continue
         p = pricing_by_layer.get(l.node_id)
         if p is not None:
             l.expected_loss = round(float(p.expected_loss), 6)
@@ -1096,6 +1101,7 @@ def graph_layers(
     deal_status: ProgrammeStatus | str | None = None,
     sim_set_id: str | None = None,
     contracts: list | None = None,
+    estimated_signed_line: float | None = None,
 ) -> list[ContractLayer]:
     """Financial-terms nodes of a programme graph presented as contract layers (limits at 100%).
     Each layer carries its own price, lines, brokerage and RARC; contract values are defaults."""
@@ -1164,6 +1170,15 @@ def graph_layers(
                     foreign_feeders.add(src.node_id)
         foreign_feeders -= own_priced
 
+    deal_view = SimpleNamespace(
+        status=deal_status or ProgrammeStatus.QUOTED,
+        signed_line=default_signed,
+        written_line=default_written,
+        estimated_signed_line=estimated_signed_line,
+        programme_id=programme_id or "",
+        graph=graph,
+    )
+
     for node in graph.nodes:
         if node.node_type not in _LAYER_TYPES:
             continue
@@ -1201,8 +1216,15 @@ def graph_layers(
         brokerage_val = _opt_float(p.get("brokeragePct"))
         brokerage = default_brokerage if brokerage_val is None else brokerage_val
         rarc_pct = _opt_float(p.get("rarcPct"))
+        hundred_limit, hundred_premium = layer_hundred(node)
+        if hundred_limit is not None:
+            limit = hundred_limit
+        if node.node_type != NodeType.CASCADING_TOWER and hundred_premium is not None:
+            premium = hundred_premium
+        amount = layer_our_amount(deal_view, node)
         rol = premium / limit if limit else None
-        our_premium = premium * signed
+        our_premium = amount.our_premium if amount.our_premium is not None else premium * signed
+        our_limit = amount.our_limit if amount.our_limit is not None else (round(limit * signed, 6) if limit else None)
         link_info = link_by_layer.get(node.node_id)
         out.append(
             ContractLayer(
@@ -1221,7 +1243,7 @@ def graph_layers(
                 written_line=written,
                 estimated_signed_line=est_signed,
                 signed_line=signed,
-                our_limit=round(limit * signed, 6) if limit else None,
+                our_limit=round(our_limit, 6) if our_limit is not None else None,
                 our_premium=round(our_premium, 6),
                 brokerage_pct=brokerage,
                 our_net_premium=round(our_premium * (1 - brokerage), 6),
@@ -1282,6 +1304,7 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
         deal_status=c.status,
         sim_set_id=c.sim_set_id,
         contracts=all_contracts,
+        estimated_signed_line=c.estimated_signed_line,
     )
 
 
@@ -2921,7 +2944,17 @@ class ContractStore:
                             "trigger": float(att_val),
                             "triggerType": "BINARY",
                             "depositPremium": float(ln.params.get("depositPremium", rec.deposit_premium) or 0.0),
-                            "placedShare": float(ln.params.get("placedShare", rec.signed_line) or 1.0),
+                            **(
+                                {}
+                                if ln.params.get("placedShare") in (None, "") and rec.signed_line in (None, "")
+                                else {
+                                    "placedShare": float(
+                                        ln.params.get("placedShare")
+                                        if ln.params.get("placedShare") not in (None, "")
+                                        else rec.signed_line
+                                    )
+                                }
+                            ),
                             "writtenLine": float(ln.params.get("writtenLine", rec.written_line) or 1.0),
                         }
                         graph_changed = True

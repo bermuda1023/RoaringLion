@@ -103,7 +103,7 @@ def test_inuring_aggregate_matches_the_stochastic_subject():
         node_id="occ",
         node_type=NodeType.OCC_XL,
         label="Occ",
-        params={"occLimit": 50.0, "occAttachment": 80.0, "placedShare": 1.0, "depositPremium": 0.0},
+        params={"occLimit": 50.0, "occAttachment": 80.0, "placedShare": 1.0, "depositPremium": 0.0, "reinstatements": 1},
     )
     agg = GraphNodeSpec(
         node_id="agg",
@@ -172,7 +172,7 @@ def test_leap_year_day_matches_the_catalogue_window():
         node_id="occ",
         node_type=NodeType.OCC_XL,
         label="Occ",
-        params={"occLimit": 100.0, "occAttachment": 0.0, "placedShare": 1.0},
+        params={"occLimit": 100.0, "occAttachment": 0.0, "placedShare": 1.0, "reinstatements": 1},
     )
     deal = _deal(
         _graph(

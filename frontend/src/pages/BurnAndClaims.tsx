@@ -3509,7 +3509,10 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               </div>
               <div className="kpi">
                 <div className="kpi-label">Modelled EL (Adj)</div>
-                <div className="kpi-val">{fmtMoneyM(bc.modelledElM ?? 0, 2)}</div>
+                <div className="kpi-val">{bc.modelledElM == null ? 'unknown' : fmtMoneyM(bc.modelledElM, 2)}</div>
+                {bc.noLossData ? (
+                  <div className="kpi-sub">No loss file. Expected loss is unknown, not zero.</div>
+                ) : null}
               </div>
               <div className="kpi">
                 <div className="kpi-label">Credibility Blended EL</div>

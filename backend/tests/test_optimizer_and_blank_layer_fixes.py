@@ -361,7 +361,13 @@ def test_cascading_ilw_and_date_window_blank_params_evaluate_cleanly():
                     "params": {
                         "layerCode": "L1",
                         "layers": [
-                            {"occLimit": 30.0, "occAttachment": 60.0, "depositPremium": "", "placedShare": ""},
+                            {
+                                "occLimit": 30.0,
+                                "occAttachment": 60.0,
+                                "depositPremium": "",
+                                "placedShare": 1.0,
+                                "reinstatements": 1,
+                            },
                         ],
                     },
                     "position": {"x": 460, "y": 60},

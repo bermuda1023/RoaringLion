@@ -42,6 +42,7 @@ from app.models.domain import BreadcrumbStep, GraphNodeSpec, ProgrammeDeal, RunM
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ProgrammeStatus, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.our_share import layer_share
 from app.engine.constraint_scope import layer_in_scope, scope_is_whole_book, scope_phrase, tail_statistic
 from app.services.loss_files import split_region_peril
 from app.services.portfolio_snapshot import (
@@ -488,8 +489,9 @@ class OptimizerLayerCatalogItem(CamelModel):
     limit_1x_m: float
     premium_1x_m: float
     capital_1x_m: float = 0.0
-    el_1x_m: float
-    expected_profit_1x_m: float
+    el_1x_m: float | None = None
+    no_loss_data: bool = False
+    expected_profit_1x_m: float | None = None
     rol_pct: float
     layer_structure: str = "OCCURRENCE"
     attachment_1x_m: float | None = None
@@ -936,6 +938,17 @@ class FrontierExplorerResponse(CamelModel):
 _UNPLACED_SHARE = 1e-9
 
 
+def _tail_count(n: int, return_period: float) -> int:
+    """How many worst years make this return period.
+
+    Half away from zero, matching the Rust kernel. Python round is half to even,
+    so a count that lands on .5 was one year short of the kernel.
+    """
+    raw = (1.0 / float(return_period)) * float(n)
+    rounded = math.floor(raw + 0.5) if raw >= 0.0 else math.ceil(raw - 0.5)
+    return max(1, min(int(n), int(rounded)))
+
+
 def _restate_placed_book(
     entries: list[Any],
     n_trials: int,
@@ -1271,9 +1284,33 @@ def _build_vectors(
         deferred_rip.clear()
         deferred_occ.clear()
 
+    blank_loss = {
+        p.programme_id
+        for p in active_progs
+        if not str(getattr(p, "sim_set_id", "") or "").strip()
+    }
+    programmes_by_id = {p.programme_id: p for p in active_progs}
+    nodes_by_prog = {p.programme_id: {n.node_id: n for n in p.graph.nodes} for p in active_progs}
     for entry in rollup_entries:
-        if (entry.programme_id, entry.layer_id) in unplaced_layers:
-            # Restated at 100% above; the line actually held is still 0.
+        entry.no_loss_data = entry.programme_id in blank_loss
+        if (entry.programme_id, entry.layer_id) not in unplaced_layers:
+            continue
+        # The loss was restated at 100% because the placed share is 0. A quoted
+        # deal can still have an estimated line. That line is the participation.
+        # A deal with no share at all stays at 0, not 100%.
+        prog = programmes_by_id.get(entry.programme_id)
+        node = nodes_by_prog.get(entry.programme_id, {}).get(entry.layer_id)
+        share = None
+        if prog is not None and node is not None:
+            share, _, _ = layer_share(prog, node)
+        if share is not None and share > _UNPLACED_SHARE:
+            entry.signed_line = float(share)
+            entry.limit = float(entry.limit_1x) * float(share)
+            entry.premium = float(entry.prem_1x) * float(share)
+            entry.expected_rip = float(entry.expected_rip_1x) * float(share)
+            if len(entry.loss_vec_1x):
+                entry.loss_vec = np.asarray(entry.loss_vec_1x, dtype=np.float64) * float(share)
+        else:
             entry.signed_line = 0.0
             entry.limit = 0.0
             entry.premium = 0.0
@@ -1322,6 +1359,7 @@ def _build_vectors(
                 "net_income_1x": net_inc_1x,
                 "capital_1x": cap_1x,
                 "el_1x": el_1x,
+                "no_loss_data": bool(getattr(entry, "no_loss_data", False)),
                 "profit_1x": prof_1x,
                 "rol_pct": rol_pct,
                 "adequacy_multiple": adequacy_mult,
@@ -1448,6 +1486,7 @@ def _build_vectors(
                 "net_income_1x": net_inc_1x,
                 "capital_1x": cap_1x,
                 "el_1x": el_1x,
+                "no_loss_data": p.programme_id in blank_loss,
                 "profit_1x": prof_1x,
                 "rol_pct": rol_pct,
                 "adequacy_multiple": adequacy_mult,
@@ -1588,6 +1627,7 @@ def list_optimizable_layers(
         sa_roc = it.get("standalone_roc_pct")
         if sa_roc is None:
             sa_roc = (float(it["profit_1x"]) / cap_1x) * 100.0 if cap_1x > 1e-9 else 0.0
+        unknown_loss = bool(it.get("no_loss_data"))
         out.append(
             OptimizerLayerCatalogItem(
                 layer_key=it["layer_key"],
@@ -1603,8 +1643,9 @@ def list_optimizable_layers(
                 limit_1x_m=round(display_lim, 4),
                 premium_1x_m=round(it["prem_1x"], 4),
                 capital_1x_m=round(cap_1x, 4),
-                el_1x_m=round(it["el_1x"], 4),
-                expected_profit_1x_m=round(it["profit_1x"], 4),
+                el_1x_m=None if unknown_loss else round(it["el_1x"], 4),
+                no_loss_data=unknown_loss,
+                expected_profit_1x_m=None if unknown_loss else round(it["profit_1x"], 4),
                 rol_pct=round(rol_pct, 2),
                 layer_structure=str(it.get("layer_structure") or "OCCURRENCE"),
                 attachment_1x_m=round(float(att), 4) if att is not None else None,
@@ -1681,7 +1722,7 @@ def _tail_indices(port_loss: np.ndarray, return_period: float, metric: str) -> n
     n = int(port_loss.shape[0])
     if n == 0:
         return np.zeros(0, dtype=np.int64)
-    k = max(1, min(n, int(round((1.0 / float(return_period)) * n))))
+    k = _tail_count(n, float(return_period))
     if k >= n:
         chosen = np.arange(n, dtype=np.int64)
     else:
@@ -2512,7 +2553,7 @@ def _eval_var_tvar_at_rps(port_loss: np.ndarray, return_periods: list[float]) ->
     out: dict[float, tuple[float, float]] = {}
     for rp in return_periods:
         rp_f = float(rp)
-        k = max(1, min(n, int(round((1.0 / rp_f) * n))))
+        k = _tail_count(n, rp_f)
         var_val = float(sorted_desc[k - 1])
         tvar_val = float(np.mean(sorted_desc[:k]))
         out[rp_f] = (var_val, tvar_val)
@@ -2524,7 +2565,7 @@ def _tvar_subgradient(mat: np.ndarray, port_loss: np.ndarray, return_period: flo
     m, n = mat.shape
     if n == 0 or m == 0:
         return np.zeros(m, dtype=np.float64)
-    k = max(1, min(n, int(round((1.0 / float(return_period)) * n))))
+    k = _tail_count(n, float(return_period))
     if k >= n:
         tail_idx = np.arange(n, dtype=np.int64)
     else:
@@ -2546,7 +2587,7 @@ def _var_local_gradient(
     m, n = mat.shape
     if n == 0 or m == 0:
         return np.zeros(m, dtype=np.float64)
-    k = max(1, min(n, int(round((1.0 / float(return_period)) * n))))
+    k = _tail_count(n, float(return_period))
     half = max(15, min(150, int(round(0.0015 * n))))
     lo = max(0, (k - 1) - half)
     hi = min(n, (k - 1) + half + 1)
@@ -2927,7 +2968,7 @@ def _whole_book_aep_tvar_cap(req: OptimizerRequest, return_period: float) -> flo
 
 def _tvar_tail_weight(n_trials: int, rp: float) -> float:
     """Exact Rockafellar–Uryasev 1/k weight matching Rust compute_euler_cotvar."""
-    k = max(1, min(int(n_trials), int(round((1.0 / float(rp)) * int(n_trials)))))
+    k = _tail_count(int(n_trials), float(rp))
     return 1.0 / float(k)
 
 

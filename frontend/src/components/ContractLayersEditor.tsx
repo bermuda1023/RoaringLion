@@ -1318,7 +1318,7 @@ export function ContractLayersEditor({
                         ...(newLayer.layerType === 'OCC_XL'
                           ? { occLimit: lim, occAttachment: att, reinstatements: parseNum(newLayer.reinstatements), ripRate: 1 }
                           : { aggLimit: lim, aggAttachment: att }),
-                        placedShare: sg == null ? 1 : sg / 100,
+                        ...(sg == null ? {} : { placedShare: sg / 100 }),
                       })
                     : null;
                 const brokerage = parseNum(newLayer.brokeragePct);

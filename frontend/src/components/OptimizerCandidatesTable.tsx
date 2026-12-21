@@ -347,7 +347,12 @@ export function OptimizerCandidatesTable({
                   </td>
                   <td className="num">{glanceMoney(l.limit1xM, l.limit1xM >= 10 ? 0 : 1)}</td>
                   <td className="num">{glanceMoney(l.attachment1xM, (l.attachment1xM ?? 0) >= 10 ? 0 : 1)}</td>
-                  <td className="num">{glanceMoney(l.el1xM, Math.abs(l.el1xM) >= 10 ? 1 : 2)}</td>
+                  <td
+                    className="num"
+                    title={l.noLossData || l.el1xM == null ? 'No loss file. Expected loss is unknown, not zero.' : undefined}
+                  >
+                    {l.noLossData || l.el1xM == null ? 'unknown' : glanceMoney(l.el1xM, Math.abs(l.el1xM) >= 10 ? 1 : 2)}
+                  </td>
                   <td className="num">{glanceMoney(cap1x, cap1x >= 10 ? 0 : 1)}</td>
                   <td className="num">{fmtRatioPct(l.currentShare, 0)}</td>
                   <td className="num">

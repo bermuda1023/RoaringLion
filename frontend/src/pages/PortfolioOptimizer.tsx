@@ -983,7 +983,10 @@ export function PortfolioOptimizer({
     mutationFn: async (opts?: { suggestRetroOverride?: boolean }) => {
       const sig = currentConstraintSig;
       const useRetro = opts?.suggestRetroOverride ?? suggestRetro;
-      const curves = useRetro ? await fetchRetroCurves() : undefined;
+      const loaded = useRetro ? await fetchRetroCurves() : undefined;
+      // A saved curve from an older book or engine is kept on the chart and marked
+      // out of date. The solve uses the current market, not that saved curve.
+      const curves = loaded?.outOfDate ? DEFAULT_RETRO_CURVES : loaded;
       if (curves) setRetroCurves(curves);
       await waitForInForceCatalog();
       const payload = buildPayload({
@@ -1712,10 +1715,10 @@ export function PortfolioOptimizer({
                   <div
                     className={`capital-readonly-box${currentCapitalExceeded ? ' exceeded' : ''}`}
                     data-testid="optimizer-deployed-capital-readonly"
-                    title="Auto-calculated read-only: Σ max(0, (Limit − Deposit Premium) × Line) for assumed layers + Σ Hedge Premium × Line for hedge positions. Solver enforces Deployed Capital ≤ Fund Capital."
+                    title="Trust collateral for this optimizer book, hedges included. Assumed: max(0, limit − premium) × line. Hedge: premium × line. This is not the bound portfolio's deployed capital."
                   >
                     <div className="capital-readonly-label">
-                      Trust collateral
+                      Trust collateral, hedges included
                       <span className={`capital-util-pill${currentCapitalExceeded ? ' exceeded' : ''}`}>
                         {fmtPct(capitalUtilPct, 1)} of fund
                       </span>
@@ -1729,7 +1732,9 @@ export function PortfolioOptimizer({
                       </span>
                     </div>
                     <div className="capital-readonly-formula">
-                      Assumed trust: max(0, limit − premium) × line. Hedge: premium × line. Capped by Fund Capital.
+                      {typeof candidates?.universeDeployedCapitalM === 'number' || (data && !resultIsStale)
+                        ? 'Optimizer book, hedges included. Assumed: max(0, limit − premium) × line. Hedge: premium × line. Not the bound portfolio.'
+                        : 'Listed layers only. This is not the full optimizer book.'}
                     </div>
                     <div className="constraint-row-baseline" style={{ marginTop: 6 }}>
                       <ConstraintBaselineChip ev={baselineEvals.fund_capital} />

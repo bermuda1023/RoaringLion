@@ -172,6 +172,12 @@ def bind_block_reason(
             f"{name} is {status.value}. {MOVE_TO_BINDABLE} "
             "Only Authorized or Firm Order layers can be bound."
         )
+    from app.services.layer_terms import MissingLayerTerm, require_priced_terms
+
+    try:
+        require_priced_terms(node)
+    except MissingLayerTerm as exc:
+        return str(exc)
     px = own_deal_pricing_output(programme_id, graph, node.node_id)
     if px is None:
         foreign = _foreign_pricing_note(programme_id, graph, node.node_id)

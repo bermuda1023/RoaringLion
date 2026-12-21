@@ -806,24 +806,15 @@ def create_extended_router(
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
         prog = contract_to_programme_deal(c)
-        yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
-        dag_res, _ = dispatch_programme_dag(
-            prog,
-            yelt,
-            LineageRegistry(persist=False),
-            views=[ViewOfRisk.ADJUSTED],
-            return_vectors=False,
-        )
-        adj_nodes = dag_res.views["ADJUSTED"]
-        current_layers = contract_layers(c, all_contracts=contract_store.list_contracts())
-        enriched_layers = enrich_layers_with_loss_ratio(
-            [layer.model_copy() for layer in current_layers],
-            adj_nodes,
-            c.programme_id,
-        )
+        # The same layer expected loss as the layers screen, including industry
+        # losses and pricing links. A thinner pass priced hedges differently.
+        from app.main import _layers_with_loss_ratio
+
+        enriched_layers = _layers_with_loss_ratio(c, include_all_links=True)
         linked_layers = [layer for layer in enriched_layers if layer.linked_pricing_node_id]
         active_layers = linked_layers if linked_layers else enriched_layers
-        mod_el = sum(layer.expected_loss or 0.0 for layer in active_layers)
+        missing_loss = bool(active_layers) and all(layer.expected_loss is None for layer in active_layers)
+        mod_el = None if missing_loss else sum(layer.expected_loss or 0.0 for layer in active_layers)
         resolved = None
         if req.events is not None:
             try:
@@ -844,6 +835,14 @@ def create_extended_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if resolved is not None:
             save_as_if_burn_events(req.programme_id, resolved)
+        if missing_loss or any(layer.no_loss_data for layer in active_layers):
+            result = result.model_copy(
+                update={
+                    "no_loss_data": True,
+                    "modelled_el_m": None if missing_loss else result.modelled_el_m,
+                    "credibility_blended_el_m": None if missing_loss else result.credibility_blended_el_m,
+                }
+            )
         return result
 
     @router.get("/api/pcs/events")
@@ -1768,8 +1767,14 @@ def create_extended_router(
         )
         linked_layers = [l for l in enriched_layers if l.linked_pricing_node_id]
         active_layers = linked_layers if linked_layers else enriched_layers
-        prog_expected_loss = round(sum(l.expected_loss or 0.0 for l in active_layers), 6)
-        prog_expected_profit = round(sum(l.expected_profit or 0.0 for l in active_layers), 6)
+        if active_layers and all(l.expected_loss is None for l in active_layers):
+            prog_expected_loss = None
+        else:
+            prog_expected_loss = round(sum(l.expected_loss or 0.0 for l in active_layers), 6)
+        if active_layers and all(l.expected_profit is None for l in active_layers):
+            prog_expected_profit = None
+        else:
+            prog_expected_profit = round(sum(l.expected_profit or 0.0 for l in active_layers), 6)
         prog_technical_price = round(sum(l.technical_price or 0.0 for l in active_layers), 4)
         prog_our_premium = sum(l.our_premium for l in active_layers)
         prog_price_unset = any(l.technical_price is not None and l.technical_assumptions_unset for l in active_layers)
@@ -1780,7 +1785,7 @@ def create_extended_router(
         )
         prog_margin_pct = (
             round((prog_expected_profit / prog_our_premium) * 100.0, 2)
-            if prog_our_premium > 1e-6
+            if prog_expected_profit is not None and prog_our_premium > 1e-6
             else None
         )
 

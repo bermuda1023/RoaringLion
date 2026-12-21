@@ -709,9 +709,13 @@ export function BusinessPlanning({
             </div>
             <div className="kpi">
               <div className="kpi-label">Expected Loss</div>
-              <div className="kpi-val">{fmtMoneyM(proforma.expectedLoss, 2)}</div>
+              <div className="kpi-val">
+                {proforma.expectedLossIncomplete ? 'unknown' : fmtMoneyM(proforma.expectedLoss, 2)}
+              </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                Was {fmtMoneyM(baseline.expectedLoss, 2)} ({fmtMoneyM(delta.deltaExpectedLossM, 2, { signed: true })})
+                {proforma.expectedLossIncomplete
+                  ? 'A deal in this view has no loss file. Expected loss is unknown, not zero.'
+                  : `Was ${fmtMoneyM(baseline.expectedLoss, 2)} (${fmtMoneyM(delta.deltaExpectedLossM, 2, { signed: true })})`}
               </div>
             </div>
             <div className="kpi">
@@ -842,6 +846,9 @@ export function BusinessPlanning({
               </button>
             </div>
 
+            <p style={{ color: 'var(--text-muted)', fontSize: 12.5, marginTop: 8 }}>
+              Forward market assumption for the next year. This is not the rate-change headline on a deal.
+            </p>
             {spec.cohortRules.length === 0 ? (
               <p style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>
                 No bulk market rules yet. Renewing deals roll forward at flat (0%) rate change and 1.0× line share unless
@@ -857,7 +864,7 @@ export function BusinessPlanning({
                       <SortableTh column="region" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Region</SortableTh>
                       <SortableTh column="peril" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Peril</SortableTh>
                       <SortableTh column="direction" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))}>Direction</SortableTh>
-                      <SortableTh column="rate" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Market Rate Δ (%)</SortableTh>
+                      <SortableTh column="rate" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num" title="Forward market assumption for the next year. Not the deal's rate-change headline.">Forward market Δ (%)</SortableTh>
                       <SortableTh column="exp" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Exposure / TIV Δ (%)</SortableTh>
                       <SortableTh column="line" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Our Line Scale (×)</SortableTh>
                       <SortableTh column="attach" sort={cohortSort} onSort={(column) => setCohortSort((current) => toggleSort(current, column))} className="num">Attach Shift (%)</SortableTh>

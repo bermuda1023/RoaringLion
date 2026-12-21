@@ -22,6 +22,7 @@ from app.db.database import get_session
 from app.db.models import OptimizerPortfolioResultRecord
 from app.models.common import CamelModel
 from app.services.fund_assumptions import load_fund_assumptions, result_is_out_of_date
+from app.services.result_context import context_is_out_of_date, stamp_result_context
 
 _log = logging.getLogger(__name__)
 
@@ -83,7 +84,8 @@ def _freshness(payload_json: str) -> tuple[bool, dict | None]:
     except json.JSONDecodeError:
         return True, None
     recorded = point.get("fundAssumptions") if isinstance(point, dict) else None
-    return result_is_out_of_date(recorded, current), recorded if isinstance(recorded, dict) else None
+    stale = result_is_out_of_date(recorded, current) or context_is_out_of_date(point if isinstance(point, dict) else None)
+    return stale, recorded if isinstance(recorded, dict) else None
 
 
 def _summary(rec: OptimizerPortfolioResultRecord, *, out_of_date: bool = False, fund_assumptions: dict | None = None) -> StoredPortfolioSummary:
@@ -207,6 +209,7 @@ def store_explored_portfolio(req: Any, result: Any) -> StoredPortfolioSummary | 
     recorded = getattr(result, "fund_assumptions", None)
     if isinstance(recorded, dict):
         document["fundAssumptions"] = recorded
+    stamp_result_context(document)
     objective = str(getattr(req, "objective", "") or "")
     return store_point(objective=objective, point=document)
 
