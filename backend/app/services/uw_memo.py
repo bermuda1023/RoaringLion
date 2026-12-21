@@ -180,6 +180,25 @@ def _call_llm_for_memo(context_blob: str) -> tuple[UwMemoSections | None, str]:
     return None, "DATA_SYNTHESIS"
 
 
+def _rate_change_phrase(ctx: dict[str, Any]) -> str:
+    """The deal headline, then stored RARC when it is a different figure."""
+    label = str(ctx.get("headlineLabel") or "Power curve (log EL% vs log ROL%)").strip()
+    unavailable = ctx.get("headlineUnavailable")
+    raw = ctx.get("headlinePct")
+    if unavailable:
+        headline = f"{label} cannot be calculated"
+    elif raw is None:
+        headline = "Rate change not available"
+    else:
+        headline = f"{float(raw):+.1f}% {label}"
+    stored = ctx.get("storedRarcPct")
+    if stored is None:
+        stored = ctx.get("rarcPct")
+    if stored is None:
+        return headline
+    return f"{headline}. Stored RARC {float(stored):+.1f}%"
+
+
 def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
     cedent = ctx.get("cedentName", "Cedent")
     prog = ctx.get("programmeName", "Programme")
@@ -188,8 +207,7 @@ def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
     limit_m = float(ctx.get("limitM") or 0.0)
     dep_m = float(ctx.get("depositPremiumM") or 0.0)
     rol_pct = float(ctx.get("rolPct") or 0.0)
-    rarc_raw = ctx.get("rarcPct")
-    rarc_phrase = "RARC not available" if rarc_raw is None else f"{float(rarc_raw):+.1f}% RARC"
+    rarc_phrase = _rate_change_phrase(ctx)
     written_pct = float(ctx.get("writtenLinePct") or 0.0)
     signed_pct = float(ctx.get("signedLinePct") or 0.0)
     est_signed_pct = ctx.get("estimatedSignedLinePct")

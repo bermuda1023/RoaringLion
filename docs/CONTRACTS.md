@@ -157,8 +157,10 @@ Sending `events` replaces that programme's saved burn. Omitting `events` keeps t
 Each view lists four methods:
 
 - `curve-interpolation` — programme curve. Last year's layers are joined in EL% and ROL%. This year's EL% is read on that curve. The premium at that ROL is what last year would have charged. Rate change is this year's premium divided by that premium, minus one. An EL% past either end of a curve with two or more points is shown and left out of the programme rate. One prior point holds that point's ROL and says so.
-- `power-curve` — a straight line in log EL% and log ROL% through last year's positive points, when two distinct points exist.
-- `matched-el` — this year's ROL divided by the ROL of the prior layer with the closest EL%, minus one. The EL gap is on the row.
-- `same-attachment` — premium on line where the attachment matches. Expected loss is not used, so both views match.
+- `power-curve` — a straight line in log EL% and log ROL% through last year's positive points of the same exposure basis, when two distinct points exist. Occurrence layers are not fitted with aggregate, proportional, or industry-index layers. One prior layer of that kind is not enough, and the headline then says the power curve cannot be calculated. No other method is substituted.
+- `matched-el` — this year's ROL divided by the ROL of the prior layer of the same exposure basis whose EL% is closest, minus one. The EL gap is on the row.
+- `same-attachment` — premium on line where the attachment and the exposure basis match. An occurrence layer is not paired with an aggregate layer at the same attachment. Expected loss is not used, so both views match.
+
+The headline on the deal is `views.ADJUSTED.headlinePct`, using the saved basis (`profile.rateChangeBasis`, default `power-curve`). The label names the method. Stored RARC (`profile.rarcTotalPct`, the entered layer rollup) and an underwriting note are separate figures. They stay visible under those names and are not the headline. A deal with no prior year has no rate change. Planning's forward market change is not this headline.
 
 The programme figure is the sum of included premiums divided by the sum of the theoretical premiums, minus one. Amounts are 100% deposit premium.

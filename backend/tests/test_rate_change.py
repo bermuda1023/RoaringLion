@@ -111,6 +111,61 @@ def test_power_curve_follows_a_square_root_fit():
     assert len(view.power_curve) > 2
 
 
+def test_power_curve_does_not_mix_occurrence_with_aggregate():
+    """35 xs 95 occurrence against last year's occurrence 50 xs 80 and aggregate 35 xs 95.
+
+    Pooling those prior layers fits a line and extrapolates to about -20%. That is not
+    the same exposure basis in both years, so it is not the headline.
+    """
+    current = _layer(
+        "occ-35-95",
+        el_pct=6.4609,
+        rol_pct=22.2857,
+        limit=35.0,
+        attachment=95.0,
+        label="35 xs 95 occurrence",
+    ).model_copy(update={"exposure_basis": "OCC_XL"})
+    prior_occ = _layer(
+        "occ-50-80",
+        el_pct=3.6692,
+        rol_pct=27.0,
+        limit=50.0,
+        attachment=80.0,
+        label="50 xs 80 occurrence",
+    ).model_copy(update={"exposure_basis": "OCC_XL"})
+    prior_agg = _layer(
+        "agg-35-95",
+        el_pct=0.9254,
+        rol_pct=25.0,
+        limit=35.0,
+        attachment=95.0,
+        label="35 xs 95 aggregate",
+    ).model_copy(update={"exposure_basis": "AGG_XL"})
+
+    pooled = compare_rate_change(
+        [current.model_copy(update={"exposure_basis": ""})],
+        [
+            prior_occ.model_copy(update={"exposure_basis": ""}),
+            prior_agg.model_copy(update={"exposure_basis": ""}),
+        ],
+        view="ADJUSTED",
+    )
+    pooled_rate = _method(pooled, "power-curve").programme_rate_change_pct
+    assert pooled_rate is not None
+    assert abs(pooled_rate - (-20.03)) < 0.15
+
+    split = compare_rate_change([current], [prior_occ, prior_agg], view="ADJUSTED")
+    power = _method(split, "power-curve")
+    assert power.programme_rate_change_pct is None
+    assert power.layers[0].in_headline is False
+    assert "cannot be calculated" in (power.layers[0].note or "")
+    marked, headline, _label, unavailable = apply_rate_change_basis(split, "power-curve")
+    assert marked.headline_pct is None
+    assert headline is None
+    assert unavailable is not None and "cannot be calculated" in unavailable
+    assert _method(split, "same-attachment").programme_rate_change_pct is None
+
+
 def test_power_curve_needs_two_distinct_positive_points():
     view = compare_rate_change(
         [_layer("c1", el_pct=10.0, rol_pct=12.0)],

@@ -164,8 +164,8 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   { key: 'rol', label: 'ROL', title: 'Rate on line, percent', kind: 'num', get: (c) => c.rol * 100 },
   {
     key: 'rarc',
-    label: 'RARC',
-    title: 'Risk-adjusted rate change. Not available when the deal has no prior year and no layer rate change was entered. An entered 0% stays 0%.',
+    label: 'Stored RARC',
+    title: 'Stored RARC, the entered layer rollup. This is not the rate-change headline. The headline is on the deal: the power curve, unless a method was saved.',
     kind: 'num',
     get: (c) => displayedProgrammeRarc(c),
   },
@@ -872,6 +872,18 @@ export function ContractManager({
       : termAdjNodes.reduce((s, n) => s + Number(n.el ?? 0), 0);
   const programmeLossRatio: number | null = noLossData ? null : (d?.pricingLink.programmeLossRatio ?? null);
   const programmeRarc = d?.contract ? displayedProgrammeRarc(d.contract) : null;
+  const hasPriorYear = Boolean(d?.contract?.priorContractId);
+  const headlineView = d?.rateChange?.views?.ADJUSTED;
+  const headlineLabel = d?.rateChange?.headlineLabel || 'Power curve (log EL% vs log ROL%)';
+  const headlinePct = hasPriorYear && headlineView?.headlinePct != null ? headlineView.headlinePct : null;
+  const headlineDetail = !hasPriorYear
+    ? 'No prior year'
+    : d?.rateChange?.unavailableReason
+      || (headlinePct != null
+        ? headlineLabel
+        : headlineView?.headlineUnavailable
+          || `${headlineLabel} cannot be calculated. No other method was substituted.`);
+  const rateNotes = (d?.notes ?? []).filter((note) => /rate change/i.test(note.body ?? ''));
 
   return (
     <>
@@ -1785,17 +1797,20 @@ export function ContractManager({
                 {noLossData ? 'unknown' : programmeLossRatio != null ? fmtRatioPct(programmeLossRatio, 1) : '—'}
               </div>
             </div>
-            <div className="kpi" title="Risk-Adjusted Rate Change vs. prior underwriting year, accounting for exposure growth, inflation, and layer structure changes. A new deal with no prior year has no rate change.">
-              <div className="kpi-label">Risk-Adj Rate Change (RARC)</div>
+            <div className="kpi" title={headlineDetail}>
+              <div className="kpi-label">Rate change</div>
               <div
                 className="kpi-val"
                 data-testid="programme-header-rarc"
-                style={{ color: programmeRarc == null ? 'var(--text-muted)' : programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)' }}
+                style={{ color: headlinePct == null ? 'var(--text-muted)' : headlinePct >= 0 ? 'var(--positive)' : 'var(--negative)' }}
               >
-                {programmeRarc == null ? 'not available' : fmtPct(programmeRarc, 2, { signed: true })}
+                {headlinePct == null ? 'not available' : fmtPct(headlinePct, 2, { signed: true })}
               </div>
-              {programmeRarc == null && (
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>No prior year</div>
+              <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{headlineDetail}</div>
+              {programmeRarc != null && (
+                <div data-testid="programme-stored-rarc" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                  Stored RARC {fmtPct(programmeRarc, 2, { signed: true })}
+                </div>
               )}
             </div>
             <div
@@ -2236,7 +2251,7 @@ export function ContractManager({
                   )}
                   <div style={{ marginBottom: 12 }}>
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      Risk-Adjusted Rate Change (RARC) — Programme Rollup
+                      Rate change — {hasPriorYear ? headlineLabel : 'no prior year'}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginTop: 4, flexWrap: 'wrap' }}>
                       <span
@@ -2245,21 +2260,12 @@ export function ContractManager({
                           fontSize: 18,
                           fontWeight: 700,
                           fontVariantNumeric: 'tabular-nums',
-                          color: programmeRarc == null ? 'var(--text-muted)' : programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
+                          color: headlinePct == null ? 'var(--text-muted)' : headlinePct >= 0 ? 'var(--positive)' : 'var(--negative)',
                         }}
                       >
-                        {programmeRarc == null ? 'not available' : fmtPct(programmeRarc, 2, { signed: true })}
+                        {headlinePct == null ? 'not available' : fmtPct(headlinePct, 2, { signed: true })}
                       </span>
-                      <span
-                        style={{
-                          fontSize: 12,
-                          color: programmeRarc == null ? 'var(--text-muted)' : programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
-                        }}
-                      >
-                        {programmeRarc == null
-                          ? 'No prior year to compare'
-                          : `${programmeRarc >= 0 ? 'Rate increase' : 'Rate decrease'} vs prior year`}
-                      </span>
+                      <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{headlineDetail}</span>
                       <button
                         type="button"
                         className="btn btn-ghost"
@@ -2269,11 +2275,16 @@ export function ContractManager({
                         Edit per layer →
                       </button>
                     </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 3 }}>
+                    <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 3 }} data-testid="programme-stored-rarc-note">
                       {programmeRarc == null
-                        ? 'No prior year and no layer rate change was entered, so this is not 0%.'
-                        : 'Computed automatically as the line-size-weighted average (limit × signed line) of layer RARCs. An entered 0% is a flat change.'}
+                        ? 'Stored RARC is not entered. An entered 0% stays 0%. It is not the headline.'
+                        : `Stored RARC ${fmtPct(programmeRarc, 2, { signed: true })}. This is the entered layer rollup, not the headline.`}
                     </div>
+                    {rateNotes.map((note) => (
+                      <div key={note.noteId} data-testid="underwriting-rate-note" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>
+                        Underwriting note: {note.body}
+                      </div>
+                    ))}
                   </div>
 
                   <div className="table-wrap"><table>
@@ -2445,7 +2456,8 @@ export function ContractManager({
                       <SortableTh column="rol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Rate on line">ROL</SortableTh>
                       <SortableTh column="drol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year ROL change, points">Δ ROL</SortableTh>
                       <SortableTh column="sign" sort={renewalSort} onSort={onRenewalSort} className="num" title="Signed line">Sign</SortableTh>
-                      <SortableTh column="rarc" sort={renewalSort} onSort={onRenewalSort} className="num" title="Risk-adjusted rate change">RARC</SortableTh>
+                      <SortableTh column="headline" sort={renewalSort} onSort={onRenewalSort} className="num" title="Rate-change headline for this year. The power curve, unless a method was saved.">Rate change</SortableTh>
+                      <SortableTh column="rarc" sort={renewalSort} onSort={onRenewalSort} className="num" title="Stored RARC, the entered layer rollup. Not the headline.">Stored RARC</SortableTh>
                     </tr>
                   </thead>
                   <tbody>
@@ -2473,6 +2485,8 @@ export function ContractManager({
                           return row.signedLine;
                         case 'rarc':
                           return row.rarcTotalPct;
+                        case 'headline':
+                          return row.programmeId === d.contract.programmeId ? headlinePct : null;
                         default:
                           return null;
                       }
@@ -2499,7 +2513,17 @@ export function ContractManager({
                           {fmtPts(row.yoyRolDeltaPts, 2)}
                         </td>
                         <td className="num">{fmtRatioPct(row.signedLine, 1)}</td>
-                        <td className="num" style={{ color: row.rarcTotalPct == null ? 'var(--text-muted)' : row.rarcTotalPct >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
+                        <td
+                          className="num"
+                          data-testid={row.isCurrent ? 'chain-headline-rate' : undefined}
+                          title={row.programmeId === d.contract.programmeId ? headlineDetail : row.priorContractId ? 'Open this year for its rate-change headline' : 'No prior year'}
+                          style={{ color: row.programmeId === d.contract.programmeId && headlinePct != null ? (headlinePct >= 0 ? 'var(--positive)' : 'var(--negative)') : 'var(--text-muted)', fontWeight: 600 }}
+                        >
+                          {row.programmeId === d.contract.programmeId && headlinePct != null
+                            ? fmtPct(headlinePct, 1, { signed: true })
+                            : 'not available'}
+                        </td>
+                        <td className="num" style={{ color: row.rarcTotalPct == null ? 'var(--text-muted)' : row.rarcTotalPct >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
                           {row.rarcTotalPct == null ? 'not available' : fmtPct(row.rarcTotalPct, 1, { signed: true })}
                         </td>
                       </tr>

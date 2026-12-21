@@ -335,7 +335,8 @@ def test_missing_loss_file_and_missing_prior_year_are_not_zero():
             "layers": [{"expectedLoss": None, "noLossData": True, "ourPremium": 2, "limit": 20, "attachment": 20}],
         }
     )
-    assert "RARC not available" in memo.executive_summary
+    assert "Rate change not available" in memo.executive_summary
+    assert "RARC not available" not in memo.executive_summary
     assert "+0.0% RARC" not in memo.executive_summary
     assert "unknown" in memo.executive_summary
     assert "$0.00M" not in memo.executive_summary
@@ -359,3 +360,134 @@ def test_missing_loss_file_and_missing_prior_year_are_not_zero():
     assert flat_dossier["pricingLink"]["programmeExpectedLoss"] is None
     assert flat_dossier["pricingLink"]["noLossData"] is True
     assert client.get(f"/api/contracts/{fid}/chain").json()[0]["rarcTotalPct"] == 0
+
+
+def test_rate_change_headline_is_the_power_curve_and_stored_rarc_stays_separate():
+    """Every screen that states the deal rate change uses the headline.
+
+    The default headline is the power curve, labelled with that method. A saved
+    choice replaces it and is still labelled. Stored RARC is a different figure.
+    Mixing an occurrence layer with an aggregate layer is not a power curve:
+    the fit that produced about -20% on 35 xs 95 is not the headline.
+    Planning's forward market change is not this figure.
+    """
+    from pathlib import Path
+
+    from app.services.rate_change import (
+        RateChangeLayer,
+        apply_rate_change_basis,
+        compare_rate_change,
+    )
+    from app.services.uw_memo import _deterministic_synthesis
+
+    planning = Path(__file__).resolve().parents[2].joinpath("frontend/src/pages/BusinessPlanning.tsx").read_text()
+    assert "This is not the rate-change headline on a deal." in planning
+    assert "Forward market Δ (%)" in planning
+
+    current = RateChangeLayer(
+        layer_id="occ-35-95",
+        label="35 xs 95 occurrence",
+        limit_m=35.0,
+        attachment_m=95.0,
+        premium_m=7.8,
+        rol_pct=22.2857,
+        el_m=2.261315,
+        el_pct=6.4609,
+        el_basis="PRICING_OUTPUT",
+        exposure_basis="OCC_XL",
+    )
+    prior = [
+        RateChangeLayer(
+            layer_id="occ-50-80",
+            label="50 xs 80 occurrence",
+            limit_m=50.0,
+            attachment_m=80.0,
+            premium_m=13.5,
+            rol_pct=27.0,
+            el_m=1.8346,
+            el_pct=3.6692,
+            exposure_basis="OCC_XL",
+        ),
+        RateChangeLayer(
+            layer_id="agg-35-95",
+            label="35 xs 95 aggregate",
+            limit_m=35.0,
+            attachment_m=95.0,
+            premium_m=8.75,
+            rol_pct=25.0,
+            el_m=0.32389,
+            el_pct=0.9254,
+            exposure_basis="AGG_XL",
+        ),
+    ]
+    pooled = compare_rate_change(
+        [current.model_copy(update={"exposure_basis": ""})],
+        [layer.model_copy(update={"exposure_basis": ""}) for layer in prior],
+        view="ADJUSTED",
+    )
+    pooled_rate = next(m for m in pooled.methods if m.method_id == "power-curve").programme_rate_change_pct
+    assert pooled_rate is not None and abs(pooled_rate - (-20.03)) < 0.15
+    split = compare_rate_change([current], prior, view="ADJUSTED")
+    _marked, headline, label, unavailable = apply_rate_change_basis(split, "power-curve")
+    assert headline is None
+    assert "Power curve" in label
+    assert unavailable is not None and "cannot be calculated" in unavailable
+    assert "No other method was substituted." in unavailable
+    custom, custom_pct, custom_label, custom_unavailable = apply_rate_change_basis(split, "custom", custom_pct=6.1)
+    assert custom_pct == 6.1
+    assert custom_label == "Manual rate change"
+    assert custom_unavailable is None
+    assert custom.headline_pct == 6.1
+    assert next(m for m in custom.methods if m.method_id == "power-curve").programme_rate_change_pct is None
+
+    dossier = client.get("/api/contracts/prog-syn-001/dossier").json()
+    change = dossier["rateChange"]
+    assert change["basis"] == "power-curve"
+    assert "Power curve" in change["headlineLabel"]
+    adjusted = change["views"]["ADJUSTED"]
+    power = next(m for m in adjusted["methods"] if m["methodId"] == "power-curve")
+    assert adjusted["headlinePct"] == power["programmeRateChangePct"]
+    assert adjusted["headlinePct"] is not None
+    assert change["storedRarcPct"] is not None
+    assert adjusted["headlineUnavailable"] is None
+    sheet = client.get("/api/exports/programme-tearsheet/prog-syn-001")
+    assert sheet.status_code == 200, sheet.text
+    assert f"Power curve (log EL% vs log ROL%) {adjusted['headlinePct']:+.2f}%." in sheet.text
+    assert f"Stored RARC {change['storedRarcPct']:+.2f}%." in sheet.text
+    bare = client.get("/api/exports/programme-tearsheet/{pid}".format(pid=_create("NoPriorSheet", simSetId="")["programmeId"]))
+    assert "Rate change not available. No prior year." in bare.text
+    assert "0.00%" not in bare.text.split("Rate change:")[1].split("</p>")[0]
+    memo = _deterministic_synthesis(
+        {
+            "cedentName": "Bayshore",
+            "programmeName": "Cat XL",
+            "underwritingYear": 2027,
+            "status": "BOUND",
+            "limitM": 115,
+            "depositPremiumM": 22,
+            "rolPct": 17,
+            "headlinePct": adjusted["headlinePct"],
+            "headlineLabel": change["headlineLabel"],
+            "headlineUnavailable": None,
+            "storedRarcPct": change["storedRarcPct"],
+            "layers": [],
+            "prior": {"underwritingYear": 2026, "programmeName": "Prior", "limitM": 100, "depositPremiumM": 20},
+        }
+    )
+    assert f"{adjusted['headlinePct']:+.1f}% {change['headlineLabel']}" in memo.executive_summary
+    assert f"Stored RARC {change['storedRarcPct']:+.1f}%" in memo.exposure_tiv_movement
+    blocked = _deterministic_synthesis(
+        {
+            "cedentName": "Farmers",
+            "programmeName": "US Wind",
+            "underwritingYear": 2027,
+            "headlineUnavailable": unavailable,
+            "headlineLabel": label,
+            "storedRarcPct": 4.5,
+            "layers": [],
+            "prior": {"underwritingYear": 2026, "programmeName": "Prior", "limitM": 85, "depositPremiumM": 22},
+        }
+    )
+    assert "cannot be calculated" in blocked.executive_summary
+    assert "Stored RARC +4.5%" in blocked.executive_summary
+    assert "-20" not in blocked.executive_summary

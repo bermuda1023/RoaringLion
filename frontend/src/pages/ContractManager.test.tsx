@@ -157,9 +157,11 @@ describe('ContractManager CMS cleanups', () => {
     expect(screen.getByText('22.7% / 11.0%')).toBeTruthy();
     expect(screen.queryByText(/Tech ROL/i)).toBeNull();
 
-    // Programme Profile displays RARC as read-only rollup (not an input)
+    // No prior year: the headline is not available. Stored RARC stays a named figure.
     const rarcReadonly = screen.getByTestId('programme-rarc-readonly');
-    expect(rarcReadonly.textContent).toBe('+6.10%');
+    expect(rarcReadonly.textContent).toBe('not available');
+    expect(screen.getByTestId('programme-stored-rarc').textContent).toContain('+6.10%');
+    expect(screen.getByTestId('programme-stored-rarc-note').textContent).toContain('Stored RARC');
     expect(screen.queryByLabelText(/Risk-Adjusted Rate Change \(RARC\) %/i)).toBeNull();
     expect(screen.queryByTestId('programme-rate-change')).toBeNull();
 
@@ -232,9 +234,13 @@ describe('ContractManager CMS cleanups', () => {
         priorProgrammeName: 'US Wind 2026',
         priorTreatyYear: 2026,
         currency: 'USD',
+        basis: 'curve-interpolation',
+        headlineLabel: 'Programme curve (EL% vs ROL%)',
+        storedRarcPct: 6.1,
         views: {
           ADJUSTED: {
             view: 'ADJUSTED',
+            headlinePct: 4.5,
             priorLayers: [],
             currentLayers: [],
             priorCurve: [{ elPct: 10, rolPct: 20 }, { elPct: 30, rolPct: 40 }],
@@ -258,6 +264,7 @@ describe('ContractManager CMS cleanups', () => {
           },
           UNADJUSTED: {
             view: 'UNADJUSTED',
+            headlinePct: 3.1,
             priorLayers: [],
             currentLayers: [],
             priorCurve: [{ elPct: 8, rolPct: 18 }, { elPct: 24, rolPct: 36 }],
@@ -299,6 +306,9 @@ describe('ContractManager CMS cleanups', () => {
     );
     fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
     expect(await screen.findByTestId('programme-rate-change')).toBeTruthy();
+    expect(screen.getByTestId('programme-header-rarc').textContent).toBe('+4.50%');
+    expect(screen.getByTestId('programme-rarc-readonly').textContent).toBe('+4.50%');
+    expect(screen.getByTestId('programme-stored-rarc').textContent).toContain('+6.10%');
     expect(screen.getByTestId('rate-change-adjusted-rate').textContent).toBe('+4.50%');
     expect(screen.getByTestId('rate-change-unadjusted-rate').textContent).toBe('+3.10%');
     expect(screen.getByTestId('rate-method-curve-interpolation').textContent).toContain('Programme curve (EL% vs ROL%)');
@@ -1100,7 +1110,7 @@ describe('ContractManager missing loss and rate change', () => {
     expect(screen.queryByText('+0.00%')).toBeNull();
     expect(screen.queryByText(/Rate increase/)).toBeNull();
     fireEvent.click(screen.getByText('More columns'));
-    fireEvent.click(screen.getByRole('checkbox', { name: 'RARC' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Stored RARC' }));
     expect(screen.getAllByText('not available').length).toBeGreaterThan(1);
   });
 
@@ -1142,7 +1152,8 @@ describe('ContractManager missing loss and rate change', () => {
     renderDeal(flat, dossier);
     fireEvent.click((await screen.findByText('Flat Mutual')).closest('tr')!);
     expect((await screen.findByTestId('programme-header-el')).textContent).toBe('$0.00m');
-    expect(screen.getByTestId('programme-header-rarc').textContent).toBe('0.00%');
+    expect(screen.getByTestId('programme-header-rarc').textContent).toBe('not available');
+    expect(screen.getByTestId('programme-stored-rarc').textContent).toContain('0.00%');
     expect(screen.queryByText('No loss file. Expected loss is unknown, not zero.')).toBeNull();
   });
 });
@@ -1182,7 +1193,7 @@ describe('ContractManager Files tab', () => {
     expect(await screen.findByTestId('programme-files-section')).toBeTruthy();
     expect(screen.queryByTestId('programme-summary-metrics')).toBeNull();
     expect(screen.queryByText('ROL / Loss Ratio')).toBeNull();
-    expect(screen.queryByText('Risk-Adj Rate Change (RARC)')).toBeNull();
+    expect(screen.queryByText('Rate change')).toBeNull();
     expect(screen.queryByText('Modelled EL (Adj)')).toBeNull();
     expect(screen.queryByText('Signed / Written')).toBeNull();
     expect(screen.queryByText(/Create a new programme/i)).toBeNull();

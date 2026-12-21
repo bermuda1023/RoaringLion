@@ -252,7 +252,12 @@ from app.services.contracts import (
 )
 from app.services.rate_change import build_programme_rate_change
 from app.services.node_outputs import resolve_pricing_links
-from app.services.exports import build_portfolio_csv, build_portfolio_tearsheet_html, build_programme_tearsheet_html
+from app.services.exports import (
+    build_portfolio_csv,
+    build_portfolio_tearsheet_html,
+    build_programme_tearsheet_html,
+    programme_rate_change_line,
+)
 from app.services.fund_assumptions import (
     FundAssumptionsOut,
     FundAssumptionsSave,
@@ -1722,7 +1727,44 @@ def create_extended_router(
             exclude_programme_id=c.programme_id,
             return_vectors=False,
         )
-        return HTMLResponse(content=build_programme_tearsheet_html(prog, dag_eval))
+        prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
+        rate_change = None
+        if prior_c is not None:
+            prior_prog = contract_to_programme_deal(prior_c)
+            prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
+            prior_eval, _ = dispatch_programme_dag(
+                prior_prog,
+                sim_store.programme_yelt(prior_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials),
+                lineage,
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                pricing_links=prior_links,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=prior_c.programme_id),
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=sim_store.get_yelt(base_sim_id),
+                exclude_programme_id=prior_c.programme_id,
+                return_vectors=False,
+            )
+            rate_change = build_programme_rate_change(
+                c,
+                prior_c,
+                contract_layers(c, all_contracts=contract_store.list_contracts()),
+                contract_layers(prior_c, all_contracts=contract_store.list_contracts()),
+                dag_eval.views,
+                prior_eval.views,
+            )
+        adjusted = None if rate_change is None else rate_change.views.get("ADJUSTED")
+        rate_line = programme_rate_change_line(
+            has_prior=prior_c is not None,
+            headline_label=None if rate_change is None else rate_change.headline_label,
+            headline_pct=None if adjusted is None else adjusted.headline_pct,
+            headline_unavailable=None if adjusted is None else adjusted.headline_unavailable,
+            stored_rarc_pct=displayed_programme_rarc(
+                c.graph,
+                prior_contract_id=c.prior_contract_id,
+                stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None),
+            ),
+        )
+        return HTMLResponse(content=build_programme_tearsheet_html(prog, dag_eval, rate_line=rate_line))
 
     # ── CMS Programme Profile, Underwriting Notes & 360° Linkage Dossier ──
 
@@ -2000,6 +2042,7 @@ def create_extended_router(
 
         # Gather pricing & EP summary from DAG evaluation (enriching layer EL & Loss Ratios)
         ep_summary: dict[str, float] = {}
+        dag_views = None
         try:
             from app.services.contracts import enrich_layers_with_loss_ratio
 
@@ -2019,6 +2062,7 @@ def create_extended_router(
                 exclude_programme_id=c.programme_id,
                 return_vectors=False,
             )
+            dag_views = dag_eval.views
             adj_nodes = dag_eval.views.get(ViewOfRisk.ADJUSTED) or []
             layers = enrich_layers_with_loss_ratio(layers, adj_nodes, c.programme_id)
             layer_node_ids = {l.node_id for l in layers}
@@ -2032,6 +2076,41 @@ def create_extended_router(
         except Exception:
             pass
 
+        rate_change = None
+        if prior_c is not None and dag_views is not None:
+            try:
+                prior_prog = contract_to_programme_deal(prior_c)
+                prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
+                prior_eval, _ = dispatch_programme_dag(
+                    prior_prog,
+                    sim_store.programme_yelt(prior_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials),
+                    LineageRegistry(persist=False),
+                    industry_yelt=sim_store.get_yelt(ind_sim_id),
+                    pricing_links=prior_links,
+                    portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=prior_c.programme_id),
+                    need_events=False,
+                    unl_snapshot_loader=_load_book_deals,
+                    unl_yelt=sim_store.get_yelt(base_sim_id),
+                    exclude_programme_id=prior_c.programme_id,
+                    return_vectors=False,
+                )
+                rate_change = build_programme_rate_change(
+                    c,
+                    prior_c,
+                    layers,
+                    contract_layers(prior_c, all_contracts=all_contracts),
+                    dag_views,
+                    prior_eval.views,
+                )
+            except Exception:
+                rate_change = None
+        adjusted_rate = None if rate_change is None else rate_change.views.get("ADJUSTED")
+        stored_rarc = displayed_programme_rarc(
+            c.graph,
+            prior_contract_id=c.prior_contract_id,
+            stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None) if hasattr(c, "profile") else None,
+        )
+
         ctx = {
             "programmeId": c.programme_id,
             "cedentName": c.cedent_name,
@@ -2041,11 +2120,11 @@ def create_extended_router(
             "limitM": c.limit,
             "depositPremiumM": c.deposit_premium,
             "rolPct": round((c.rol or 0.0) * 100.0, 2),
-            "rarcPct": displayed_programme_rarc(
-                c.graph,
-                prior_contract_id=c.prior_contract_id,
-                stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None) if hasattr(c, "profile") else None,
-            ),
+            "headlinePct": None if adjusted_rate is None else adjusted_rate.headline_pct,
+            "headlineLabel": None if rate_change is None else rate_change.headline_label,
+            "headlineUnavailable": None if adjusted_rate is None else adjusted_rate.headline_unavailable,
+            "storedRarcPct": stored_rarc,
+            "rarcPct": stored_rarc,
             "noLossData": bool(layers) and all(l.no_loss_data for l in layers),
             "writtenLinePct": round((c.written_line or 0.0) * 100.0, 2),
             "estimatedSignedLinePct": round(c.estimated_signed_line * 100.0, 2) if c.estimated_signed_line is not None else None,

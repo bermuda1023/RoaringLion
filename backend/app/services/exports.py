@@ -217,7 +217,35 @@ def _money_or_unknown(amount: float, missing: bool, digits: int) -> str:
     return f"${amount:.{digits}f}m"
 
 
-def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalResponse) -> str:
+def programme_rate_change_line(
+    *,
+    has_prior: bool,
+    headline_label: str | None,
+    headline_pct: float | None,
+    headline_unavailable: str | None,
+    stored_rarc_pct: float | None,
+) -> str:
+    """The deal headline, with stored RARC named beside it."""
+    label = headline_label or "Power curve (log EL% vs log ROL%)"
+    if not has_prior:
+        line = "Rate change not available. No prior year."
+    elif headline_unavailable:
+        line = headline_unavailable
+    elif headline_pct is None:
+        line = f"{label} cannot be calculated. No other method was substituted."
+    else:
+        line = f"{label} {headline_pct:+.2f}%."
+    if stored_rarc_pct is not None:
+        line = f"{line} Stored RARC {stored_rarc_pct:+.2f}%."
+    return line
+
+
+def build_programme_tearsheet_html(
+    programme: ProgrammeDeal,
+    dag_eval: DagEvalResponse,
+    *,
+    rate_line: str | None = None,
+) -> str:
     """Render an underwriting committee deal tear-sheet comparing Unadjusted vs Adjusted DAG stats."""
     esc = html.escape
     missing_loss = _programme_nodes_missing_loss(programme)
@@ -270,6 +298,7 @@ def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalRe
   <div class="meta">{esc(programme.cedent_name)} — {esc(programme.programme_name)} ({esc(programme.renewal_period)}) · Direction: <b>{'Hedge (Ceded)' if programme.is_hedge else 'Long (Assumed)'}</b> · Status: <b>{esc(programme.status.value)}</b> · UW: {esc(programme.underwriter)} · Broker: {esc(programme.broker)}</div></div>
   <div class="meta">Graph v{dag_eval.graph_version} · Manifest: <code>{esc(dag_eval.manifest.manifest_id)}</code></div>
 </div>
+{f"<p class='meta'><b>Rate change:</b> {esc(rate_line)}</p>" if rate_line else ""}
 <table><thead><tr><th>Node</th><th>Type</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th><th class="num">Technical price</th><th class="num">Adequacy</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
 {loss_note}
 <p class="meta">A technical price marked “not a full technical price” has no saved target return, fronting and tax, operating expense, or margin. Those rates are set in Settings. A brokerage stored on the deal is still used.</p>

@@ -15,6 +15,7 @@ from pydantic import Field
 from app.models.common import CamelModel
 from app.models.domain import NodeViewMetrics
 from app.models.phase1 import ContractFull, ContractLayer
+from app.services.layer_bind import layer_counts_in_bound_totals
 
 _VIEWS = ("UNADJUSTED", "ADJUSTED")
 _EL_EPS = 1e-9
@@ -32,6 +33,7 @@ class RateChangeLayer(CamelModel):
     el_m: float | None = None
     el_pct: float | None = None
     el_basis: str | None = None
+    exposure_basis: str = ""
 
 
 class CurvePointOut(CamelModel):
@@ -164,6 +166,45 @@ def _change_pct(actual: float, theoretical: float) -> float | None:
     return (actual / theoretical - 1.0) * 100.0
 
 
+def _layers_in_the_deal(deal: ContractFull, layers: list[ContractLayer]) -> list[ContractLayer]:
+    """Use the layers that count in the deal total.
+
+    On a bound deal that is the bound layers. A quoted layer left on the graph
+    does not move the headline. An expired prior year keeps its layers.
+    """
+    return [
+        layer
+        for layer in layers
+        if layer_counts_in_bound_totals(deal.status, {"status": layer.status})
+    ]
+
+
+def _basis(layer: RateChangeLayer) -> str:
+    return layer.exposure_basis or ""
+
+
+def _same_basis(layer: RateChangeLayer, prior: list[RateChangeLayer]) -> list[RateChangeLayer]:
+    kind = _basis(layer)
+    return [item for item in prior if _basis(item) == kind]
+
+
+_BASIS_NAMES = {
+    "OCC_XL": "occurrence",
+    "AGG_XL": "aggregate",
+    "CASCADING_TOWER": "occurrence tower",
+    "QUOTA_SHARE": "quota share",
+    "AGG_QUOTA_SHARE": "aggregate quota share",
+    "SURPLUS_SHARE": "surplus",
+    "ILW_OPTION": "industry index",
+}
+
+
+def _basis_name(kind: str) -> str:
+    if not kind:
+        return "this kind"
+    return _BASIS_NAMES.get(kind, kind.replace("_", " ").lower())
+
+
 def layer_rate_points(layers: Iterable[ContractLayer], nodes: Iterable[NodeViewMetrics]) -> list[RateChangeLayer]:
     """Commercial terms from the contract layer. EL only when this view already has it."""
     node_list = list(nodes)
@@ -190,6 +231,7 @@ def layer_rate_points(layers: Iterable[ContractLayer], nodes: Iterable[NodeViewM
                 el_m=_money(el_m),
                 el_pct=_pct(el_pct),
                 el_basis=basis,
+                exposure_basis=str(layer.node_type or ""),
             )
         )
     return points
@@ -232,14 +274,24 @@ def _layer_el_100(
 
 
 def compare_rate_change(current: list[RateChangeLayer], prior: list[RateChangeLayer], *, view: str) -> RateChangeViewOut:
-    knots = _curve_knots(prior)
-    curve_note = _curve_note(prior, knots)
+    current_kinds = {_basis(layer) for layer in current}
+    if len(current_kinds) == 1:
+        chart_prior = _same_basis(current[0], prior) if current else prior
+    else:
+        chart_prior = prior
+    knots = _curve_knots(chart_prior)
+    curve_note = _curve_note(chart_prior, knots)
+    if current and any(_basis(layer) != _basis(current[0]) for layer in prior):
+        curve_note = (
+            curve_note
+            + " Prior layers of a different kind are not on this curve. Occurrence is not compared with aggregate, proportional, or industry-index layers."
+        )
     prior_curve = _draw_curve(knots, [layer.el_pct for layer in current])
     power = _fit_power(knots)
     power_line = _draw_power(power, knots, current) if power is not None else []
     methods = [
-        _curve_method(current, knots),
-        _power_method(current, power, knots),
+        _curve_method(current, prior),
+        _power_method(current, prior),
         _matched_el_method(current, prior),
         _same_attachment_method(current, prior),
     ]
@@ -282,6 +334,8 @@ def build_programme_rate_change(
                 f"Cannot compare {current.currency} with {prior.currency} without a conversion."
             ),
         )
+    current_layers = _layers_in_the_deal(current, current_layers)
+    prior_layers = _layers_in_the_deal(prior, prior_layers)
     profile = current.profile
     basis = (getattr(profile, "rate_change_basis", None) or "power-curve").strip() or "power-curve"
     if basis not in RATE_CHANGE_BASES:
@@ -313,6 +367,12 @@ def build_programme_rate_change(
                 f"The {headline_label} headline is {float(adjusted.headline_pct):.2f}%. "
                 "They are different figures, and the stored RARC was left unchanged."
             )
+    elif stored_rarc is not None and adjusted is not None and adjusted.headline_unavailable:
+        rarc_note = (
+            f"Stored RARC is {float(stored_rarc):.2f}%. "
+            f"{adjusted.headline_unavailable} "
+            "The stored RARC was left unchanged."
+        )
     return ProgrammeRateChange(
         prior_programme_id=prior.programme_id,
         prior_programme_name=prior.programme_name,
@@ -514,35 +574,37 @@ def _skip_without_el(layer: RateChangeLayer) -> MethodLayerRow | None:
     return None
 
 
-def _curve_method(current: list[RateChangeLayer], knots: list[tuple[float, float]]) -> RateMethodOut:
+def _curve_method(current: list[RateChangeLayer], prior: list[RateChangeLayer]) -> RateMethodOut:
     rows: list[MethodLayerRow] = []
-    if not knots:
-        for layer in current:
-            rows.append(_row(layer, theoretical_rol=None, in_headline=False, note="Last year has no curve to read."))
-        note = "Needs at least one prior layer with a modelled expected loss, a limit, and a rate on line."
-    else:
-        for layer in current:
-            skipped = _skip_without_el(layer)
-            if skipped is not None:
-                rows.append(skipped)
-                continue
-            theoretical, where = _interpolate(knots, layer.el_pct or 0.0)
-            if where in ("below", "above"):
-                rows.append(
-                    _row(
-                        layer,
-                        theoretical_rol=theoretical,
-                        in_headline=False,
-                        note="Outside last year's EL range. The curve is held flat past its ends, and this layer is left out of the programme rate.",
-                    )
+    for layer in current:
+        knots = _curve_knots(_same_basis(layer, prior))
+        if not knots:
+            rows.append(_row(layer, theoretical_rol=None, in_headline=False, note="Last year has no curve of this exposure basis to read."))
+            continue
+        skipped = _skip_without_el(layer)
+        if skipped is not None:
+            rows.append(skipped)
+            continue
+        theoretical, where = _interpolate(knots, layer.el_pct or 0.0)
+        if where in ("below", "above"):
+            rows.append(
+                _row(
+                    layer,
+                    theoretical_rol=theoretical,
+                    in_headline=False,
+                    note="Outside last year's EL range. The curve is held flat past its ends, and this layer is left out of the programme rate.",
                 )
-                continue
-            flat = "Last year is a single EL point, so this uses that layer's ROL." if where == "flat-point" else None
-            rows.append(_row(layer, theoretical_rol=theoretical, in_headline=True, note=flat))
+            )
+            continue
+        flat = "Last year is a single EL point, so this uses that layer's ROL." if where == "flat-point" else None
+        rows.append(_row(layer, theoretical_rol=theoretical, in_headline=True, note=flat))
+    if not rows or all("no curve of this exposure basis" in (row.note or "") for row in rows):
+        note = "Needs at least one prior layer of the same exposure basis with a modelled expected loss, a limit, and a rate on line."
+    else:
         inside = sum(1 for row in rows if row.in_headline)
         priced = sum(1 for row in rows if row.el_pct is not None)
         note = (
-            "Read this year's EL% on last year's EL%–ROL% curve. "
+            "Read this year's EL% on last year's EL%–ROL% curve of the same exposure basis. "
             "The premium on that curve is what last year would have charged for this year's loss. "
             "Rate change is this year's premium divided by that premium, minus one. "
             f"{inside} of {priced} layers with a modelled loss sit on the curve and form the programme rate."
@@ -558,42 +620,56 @@ def _curve_method(current: list[RateChangeLayer], knots: list[tuple[float, float
     )
 
 
-def _power_method(
-    current: list[RateChangeLayer],
-    power: tuple[float, float] | None,
-    knots: list[tuple[float, float]],
-) -> RateMethodOut:
+def _power_method(current: list[RateChangeLayer], prior: list[RateChangeLayer]) -> RateMethodOut:
     rows: list[MethodLayerRow] = []
-    if power is None:
-        for layer in current:
-            rows.append(_row(layer, theoretical_rol=None, in_headline=False, note="No power curve was fitted."))
-        note = "Needs two prior layers with a positive EL% and a positive ROL%, at different EL%."
-    else:
-        intercept, slope = power
-        lo = min(el for el, rol in knots if el > _EL_EPS and rol > _EL_EPS)
-        hi = max(el for el, rol in knots if el > _EL_EPS and rol > _EL_EPS)
-        for layer in current:
-            skipped = _skip_without_el(layer)
-            if skipped is not None:
-                rows.append(skipped)
-                continue
-            el_pct = layer.el_pct or 0.0
-            if el_pct <= _EL_EPS:
-                rows.append(_row(layer, theoretical_rol=None, in_headline=False, note="EL% is zero, so a log curve has nothing to read."))
-                continue
-            theoretical = math.exp(intercept + slope * math.log(el_pct))
-            outside = el_pct < lo - 1e-6 or el_pct > hi + 1e-6
+    fitted = False
+    for layer in current:
+        knots = _curve_knots(_same_basis(layer, prior))
+        power = _fit_power(knots)
+        if power is None:
+            kind = _basis_name(_basis(layer))
             rows.append(
                 _row(
                     layer,
-                    theoretical_rol=theoretical,
-                    in_headline=True,
-                    note="This EL% sits outside the prior layers the line was fitted to." if outside else None,
+                    theoretical_rol=None,
+                    in_headline=False,
+                    note=(
+                        f"Power curve cannot be calculated for this {kind} layer. "
+                        "It needs two prior layers of the same kind with a positive EL% and a positive ROL%, at different EL%."
+                    ),
                 )
             )
+            continue
+        skipped = _skip_without_el(layer)
+        if skipped is not None:
+            rows.append(skipped)
+            continue
+        el_pct = layer.el_pct or 0.0
+        if el_pct <= _EL_EPS:
+            rows.append(_row(layer, theoretical_rol=None, in_headline=False, note="EL% is zero, so a log curve has nothing to read."))
+            continue
+        intercept, slope = power
+        usable = [(el, rol) for el, rol in knots if el > _EL_EPS and rol > _EL_EPS]
+        lo = min(el for el, _ in usable)
+        hi = max(el for el, _ in usable)
+        theoretical = math.exp(intercept + slope * math.log(el_pct))
+        outside = el_pct < lo - 1e-6 or el_pct > hi + 1e-6
+        rows.append(
+            _row(
+                layer,
+                theoretical_rol=theoretical,
+                in_headline=True,
+                note="This EL% sits outside the prior layers the line was fitted to." if outside else None,
+            )
+        )
+        fitted = True
+    if not fitted:
+        note = "Needs two prior layers of the same exposure basis with a positive EL% and a positive ROL%, at different EL%."
+    else:
         note = (
-            "A straight line fitted through last year's layers in log EL% and log ROL%. "
-            "This year's EL% is read on that line. The line is a fit, not the price last year charged between its layers."
+            "A straight line fitted through last year's layers of the same exposure basis, in log EL% and log ROL%. "
+            "Occurrence is not fitted with aggregate. This year's EL% is read on that line. "
+            "The line is a fit, not the price last year charged between its layers."
         )
     return _method(
         "power-curve",
@@ -607,7 +683,11 @@ def _power_method(
 
 
 def _closest_prior(layer: RateChangeLayer, prior: list[RateChangeLayer]) -> RateChangeLayer | None:
-    candidates = [item for item in prior if item.el_pct is not None and item.rol_pct is not None and item.limit_m]
+    candidates = [
+        item
+        for item in _same_basis(layer, prior)
+        if item.el_pct is not None and item.rol_pct is not None and item.limit_m
+    ]
     if not candidates or layer.el_pct is None:
         return None
 
@@ -665,7 +745,7 @@ def _same_attachment(layer: RateChangeLayer, prior: list[RateChangeLayer]) -> Ra
         return None
     matches = [
         item
-        for item in prior
+        for item in _same_basis(layer, prior)
         if item.attachment_m is not None
         and abs(item.attachment_m - layer.attachment_m) <= _ATTACH_EPS
         and item.rol_pct is not None
@@ -713,7 +793,7 @@ def _same_attachment_method(current: list[RateChangeLayer], prior: list[RateChan
         uses_expected_loss=False,
         independent_of_uplift=True,
         note=(
-            "Layers are paired only when the attachment is the same. "
+            "Layers are paired only when the attachment and the exposure basis are the same. An occurrence layer is not paired with an aggregate layer. "
             "Rate change is this year's premium on line divided by last year's, minus one. "
             "Expected loss is not used, so the house uplift does not move this figure."
         ),
