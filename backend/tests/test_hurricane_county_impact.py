@@ -88,7 +88,18 @@ def test_hurricane_impact_endpoint_for_deal_and_book_with_zero_overlap():
     r_book = client.post("/api/exposure/hurricanes/impact", json={"stormId": "AL092022", "scope": "portfolio", "statuses": ["ALL"]})
     assert r_book.status_code == 200
     book = r_book.json()
-    assert book["programmeCount"] >= 48
+    assert book["programmeCount"] >= 40
+    hedge_ids = {
+        c["programmeId"]
+        for c in client.get("/api/contracts").json()
+        if c.get("isHedge") or c.get("direction") in {"EXTERNAL_RETRO", "INTERNAL_CEDED"}
+    }
+    book_prog_ids = {
+        p["programmeId"]
+        for county in book["counties"]
+        for p in county.get("byProgramme", [])
+    }
+    assert hedge_ids.isdisjoint(book_prog_ids)
     assert book["summary"]["tivInFieldM"] > s["tivInFieldM"]
     assert any(c["programmeCount"] > 1 and c["byProgramme"] for c in book["counties"])
 

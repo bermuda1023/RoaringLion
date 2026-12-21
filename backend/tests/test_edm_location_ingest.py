@@ -344,6 +344,8 @@ def test_shape_tiv_counts_real_locations_inside_polygon(tmp_path: Path):
     assert result["locationsInside"] == 1
     assert result["totalTivM"] == 7.0
     assert result["byClient"][0]["client"] == "Shape Cedent"
+    assert result["byClient"][0]["programmeId"] == pid
+    assert result["byProgramme"][0]["programmeId"] == pid
 
     http = client.post(
         "/api/exposure/shape-tiv",

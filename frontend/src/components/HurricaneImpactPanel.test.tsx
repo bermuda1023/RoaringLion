@@ -154,4 +154,27 @@ describe('HurricaneImpactPanel county expansion', () => {
     expect(clientsText).toContain('$10.0m');
     expect(clientsText).toContain('$5.0m');
   });
+
+  it('opens a programme from the county client list', () => {
+    const onOpenProgramme = vi.fn();
+    render(
+      <HurricaneImpactPanel
+        data={impact('AL092022')}
+        rows={[lee]}
+        totals={{ mean: 7.8, low: 4, high: 12 }}
+        damageModel="custom"
+        onDamageModel={() => {}}
+        assumptions={DEFAULT_SSHWS}
+        onAssumptions={() => {}}
+        onCountyExposure={() => {}}
+        onExport={() => {}}
+        isLoading={false}
+        error={null}
+        selectedCountyGeoid="12071"
+        onOpenProgramme={onOpenProgramme}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('ee-impact-programme-prog-fl'));
+    expect(onOpenProgramme).toHaveBeenCalledWith('prog-fl');
+  });
 });

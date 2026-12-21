@@ -25,6 +25,7 @@ from app.exposure.hurricane_impact import (
 )
 from app.exposure.portfolio_stress import CustomStormInput, PortfolioStressTestRequest, _filter_contracts
 from app.models.common import CamelModel
+from app.models.enums import is_outwards_hedge
 from app.models.phase1 import ContractFull
 
 TIV_BASIS_NOTE = (
@@ -127,7 +128,10 @@ def build_hurricane_impact(
     contributions: dict[str, list[tuple[ContractFull, Any, dict[str, float]]]] = {}
     scope_tiv_m = 0.0
     matched_programmes = 0
-    currency = scoped[0].currency if scoped else "USD"
+    currency_source = scoped
+    if req.scope == "portfolio":
+        currency_source = [c for c in scoped if not is_outwards_hedge(c)]
+    currency = currency_source[0].currency if currency_source else "USD"
 
     peril_set = {p.strip().upper() for p in req.perils if p.strip()} if (req.scope == "portfolio" and req.perils) else None
     region_set = {r.strip().upper() for r in req.regions if r.strip()} if (req.scope == "portfolio" and req.regions) else None
@@ -138,6 +142,8 @@ def build_hurricane_impact(
     coast_set = {x.strip().lower() for x in req.coastal_bands if x.strip()} if (req.scope == "portfolio" and req.coastal_bands) else None
 
     for c in scoped:
+        if req.scope == "portfolio" and is_outwards_hedge(c):
+            continue
         prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
         edm_ov, job_id = linked.get(c.programme_id, (None, None))
         detail = build_client_exposure_detail(c, prior_contract=prior, linked_edm_override=edm_ov, linked_job_id=job_id)

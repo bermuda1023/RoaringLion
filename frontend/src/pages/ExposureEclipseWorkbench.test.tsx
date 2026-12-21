@@ -1715,3 +1715,83 @@ describe('Exposure bottom panel resize', () => {
     expect(sessionStorage.getItem('exposure-drawer-height')).toBeNull();
   });
 });
+
+describe('Exposure Eclipse custom shape footprint programme links', () => {
+  it('opens a programme from the Custom Shape Footprint list', async () => {
+    const opened: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/api/exposure/presets')) return json([]);
+      if (url.includes('/api/exposure/portfolio')) {
+        return json({
+          currency: 'USD',
+          programmeCount: 1,
+          cedentCount: 1,
+          totalTivM: 1000,
+          totalLocations: 10,
+          byRegionPerilM: {},
+          byPerilM: {},
+          bySegmentM: {},
+          mapFeatures: [],
+          clients: [],
+        });
+      }
+      if (url.includes('/api/exposure/drawn-shape-tiv')) {
+        return json({
+          currency: 'USD',
+          peril: 'WS',
+          totalTivM: 7,
+          programmesImpacted: 1,
+          countiesTouched: 1,
+          statesTouched: ['FL'],
+          locationSource: 'edm_parquet',
+          byClient: [{ cedentName: 'Florida Mutual', tivM: 7, programmeCount: 1, programmeId: 'prog-fl' }],
+          byProgramme: [{ programmeId: 'prog-fl', programmeName: 'FL Wind XL', cedentName: 'Florida Mutual', tivM: 7 }],
+        });
+      }
+      if (url.includes('/api/exposure/programmes/prog-fl')) {
+        return json({
+          programmeId: 'prog-fl', exposureEclipseProgrammeId: 'ee-prog-fl', cedentId: 'c', cedentName: 'Florida Mutual',
+          programmeName: 'FL Wind XL', treatyYear: 2027, office: 'BDA', status: 'BOUND', structure: 'OCC_XL', currency: 'USD',
+          serverName: 's', edmDatabaseName: 'e', ertStatus: 'ERT_READY', totalTivM: 1000, priorTivM: null, yoyTivChangePct: null,
+          locationCount: 10, limitM: 50, attachmentM: 5, signedLine: 1, regionPerils: ['US-FL-WS'], perils: ['WS'],
+          granularTivM: { 'US-FL-WS': 1000 }, segmentTivM: { RESIDENTIAL: 1000 }, linkedEdmDatabaseName: null,
+          linkedViaCatModelJob: null, geographies: [], constructionMix: {}, distanceToCoastMix: {},
+          layers: [{ layerId: 'l1', layerCode: 'L1', layerType: 'OCC_XL', name: '1st FL XL', attachmentM: 5, limitM: 50, signedLine: 1 }],
+        });
+      }
+      return json({});
+    });
+
+    const progs = [{ programmeId: 'prog-fl', cedentName: 'Florida Mutual', programmeName: 'FL Wind XL', treatyYear: 2027, status: 'BOUND' }] as unknown as ProgrammeDeal[];
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ExposureEclipseWorkbench
+          embedded
+          initialSubView="portfolio"
+          programmes={progs}
+          selectedProgId="prog-fl"
+          onSelectProgramme={(id) => opened.push(id)}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByTestId('ee-draw-shape-btn'));
+    const fileInput = document.querySelector('input[type="file"][accept=".geojson,.json"]') as HTMLInputElement;
+    const geojson = JSON.stringify({
+      type: 'Polygon',
+      coordinates: [[[-80.4, 25.55], [-80.0, 25.55], [-80.0, 25.95], [-80.4, 25.95], [-80.4, 25.55]]],
+    });
+    const file = new File([geojson], 'miami.geojson', { type: 'application/geo+json' });
+    Object.defineProperty(file, 'text', { value: async () => geojson });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    const programmeLink = await screen.findByTestId('ee-drawn-shape-programme-prog-fl');
+    expect(programmeLink.textContent).toContain('Florida Mutual');
+    fireEvent.click(programmeLink);
+    expect(opened).toEqual(['prog-fl']);
+  });
+});

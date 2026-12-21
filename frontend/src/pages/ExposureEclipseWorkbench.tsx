@@ -299,6 +299,13 @@ const EVENT_REGION_OPTIONS: { code: string; label: string }[] = [
   { code: 'AU-QLD', label: 'AU-QLD · Australia QLD' },
 ];
 
+interface DrawnShapeTivProgrammeRow {
+  programmeId: string;
+  programmeName: string;
+  cedentName: string;
+  tivM: number;
+}
+
 interface DrawnShapeTivResponse {
   currency: string;
   peril: string | null;
@@ -307,7 +314,8 @@ interface DrawnShapeTivResponse {
   countiesTouched: number;
   statesTouched: string[];
   locationSource: string;
-  byClient: { cedentName: string; tivM: number; programmeCount: number }[];
+  byClient: { cedentName: string; tivM: number; programmeCount: number; programmeId?: string; programmeIds?: string[] }[];
+  byProgramme?: DrawnShapeTivProgrammeRow[];
 }
 
 interface WildfireRadiusClauseResponse {
@@ -342,6 +350,14 @@ interface WildfireRadiusClauseResponse {
     burningFireLocations: number;
     circleLocations: number;
     programmeCount: number;
+    matchedFires: string[];
+  }[];
+  byProgramme?: {
+    programmeId: string;
+    cedentName: string;
+    programmeName: string;
+    burningFireTivM: number;
+    circleTivM: number;
     matchedFires: string[];
   }[];
   notes: string[];
@@ -3513,12 +3529,55 @@ export function ExposureEclipseWorkbench({
                       </div>
                     ) : null}
 
-                    {drawnShapeTivQ.data && (drawnShapeTivQ.data.byClient ?? []).length > 0 && (
-                      <div style={{ maxHeight: 110, overflowY: 'auto', fontSize: 11 }}>
-                        {(drawnShapeTivQ.data.byClient ?? []).slice(0, 8).map((cl) => (
-                          <div key={cl.cedentName} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', borderBottom: '1px solid rgba(148,163,184,0.15)' }}>
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 210 }}>{cl.cedentName}</span>
-                            <strong style={{ color: '#5eead4' }}>{fmtMoneyM(cl.tivM, 1)}</strong>
+                    {drawnShapeTivQ.data && ((drawnShapeTivQ.data.byProgramme ?? []).length > 0 || (drawnShapeTivQ.data.byClient ?? []).length > 0) && (
+                      <div style={{ maxHeight: 110, overflowY: 'auto', fontSize: 11 }} data-testid="ee-drawn-shape-programmes">
+                        {((drawnShapeTivQ.data.byProgramme ?? []).length > 0
+                          ? (drawnShapeTivQ.data.byProgramme ?? []).map((row) => ({
+                              key: row.programmeId,
+                              programmeId: row.programmeId,
+                              label: row.cedentName,
+                              tivM: row.tivM,
+                            }))
+                          : (drawnShapeTivQ.data.byClient ?? []).map((cl) => ({
+                              key: cl.programmeId ?? cl.cedentName,
+                              programmeId: cl.programmeId ?? (cl.programmeIds?.length === 1 ? cl.programmeIds[0] : undefined),
+                              label: cl.cedentName,
+                              tivM: cl.tivM,
+                            }))
+                        )
+                          .slice(0, 8)
+                          .map((row) => (
+                          <div key={row.key} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', borderBottom: '1px solid rgba(148,163,184,0.15)' }}>
+                            {row.programmeId ? (
+                              <button
+                                type="button"
+                                data-testid={`ee-drawn-shape-programme-${row.programmeId}`}
+                                onClick={() => {
+                                  onSelectProgramme(row.programmeId!);
+                                  setSubView('deal');
+                                  setDrawerTab('layers');
+                                }}
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  maxWidth: 210,
+                                  background: 'none',
+                                  border: 'none',
+                                  padding: 0,
+                                  color: '#c4b5fd',
+                                  cursor: 'pointer',
+                                  textAlign: 'left',
+                                  textDecoration: 'underline',
+                                  fontSize: 11,
+                                }}
+                              >
+                                {row.label}
+                              </button>
+                            ) : (
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 210 }}>{row.label}</span>
+                            )}
+                            <strong style={{ color: '#5eead4' }}>{fmtMoneyM(row.tivM, 1)}</strong>
                           </div>
                         ))}
                       </div>
@@ -3712,16 +3771,33 @@ export function ExposureEclipseWorkbench({
                         </div>
                       </div>
 
-                      {wfRadiusQ.data.byClient.length > 0 ? (
-                        <div style={{ maxHeight: 150, overflowY: 'auto', fontSize: 11 }}>
+                      {(wfRadiusQ.data.byProgramme ?? []).length > 0 || wfRadiusQ.data.byClient.length > 0 ? (
+                        <div style={{ maxHeight: 150, overflowY: 'auto', fontSize: 11 }} data-testid="ee-wf-radius-programmes">
                           <div style={{ display: 'grid', gridTemplateColumns: '1fr auto auto', gap: 8, fontSize: 10, color: '#94a3b8', paddingBottom: 3, borderBottom: '1px solid rgba(148,163,184,0.25)' }}>
-                            <span>Client</span>
+                            <span>Programme</span>
                             <span>Burning TIV</span>
                             <span>Circle TIV</span>
                           </div>
-                          {wfRadiusQ.data.byClient.map((cl) => (
+                          {((wfRadiusQ.data.byProgramme ?? []).length > 0
+                            ? (wfRadiusQ.data.byProgramme ?? []).map((p) => ({
+                                key: p.programmeId,
+                                programmeId: p.programmeId,
+                                label: p.cedentName,
+                                burningFireTivM: p.burningFireTivM,
+                                circleTivM: p.circleTivM,
+                                matchedFires: p.matchedFires,
+                              }))
+                            : wfRadiusQ.data.byClient.map((cl) => ({
+                                key: cl.cedentName,
+                                programmeId: undefined as string | undefined,
+                                label: cl.cedentName,
+                                burningFireTivM: cl.burningFireTivM,
+                                circleTivM: cl.circleTivM,
+                                matchedFires: cl.matchedFires,
+                              }))
+                          ).map((row) => (
                             <div
-                              key={cl.cedentName}
+                              key={row.key}
                               style={{
                                 display: 'grid',
                                 gridTemplateColumns: '1fr auto auto',
@@ -3729,11 +3805,38 @@ export function ExposureEclipseWorkbench({
                                 padding: '3px 0',
                                 borderBottom: '1px solid rgba(148,163,184,0.12)',
                               }}
-                              title={cl.matchedFires.length ? `Fires: ${cl.matchedFires.join(', ')}` : 'Inside radius circle'}
+                              title={row.matchedFires.length ? `Fires: ${row.matchedFires.join(', ')}` : 'Inside radius circle'}
                             >
-                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cl.cedentName}</span>
-                              <strong style={{ color: '#fb923c' }}>{fmtMoneyM(cl.burningFireTivM, 1)}</strong>
-                              <span style={{ color: '#cbd5e1' }}>{fmtMoneyM(cl.circleTivM, 1)}</span>
+                              {row.programmeId ? (
+                                <button
+                                  type="button"
+                                  data-testid={`ee-wf-radius-programme-${row.programmeId}`}
+                                  onClick={() => {
+                                    onSelectProgramme(row.programmeId!);
+                                    setSubView('deal');
+                                    setDrawerTab('layers');
+                                  }}
+                                  style={{
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    background: 'none',
+                                    border: 'none',
+                                    padding: 0,
+                                    color: '#c4b5fd',
+                                    cursor: 'pointer',
+                                    textAlign: 'left',
+                                    textDecoration: 'underline',
+                                    fontSize: 11,
+                                  }}
+                                >
+                                  {row.label}
+                                </button>
+                              ) : (
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{row.label}</span>
+                              )}
+                              <strong style={{ color: '#fb923c' }}>{fmtMoneyM(row.burningFireTivM, 1)}</strong>
+                              <span style={{ color: '#cbd5e1' }}>{fmtMoneyM(row.circleTivM, 1)}</span>
                             </div>
                           ))}
                         </div>
@@ -5294,7 +5397,28 @@ export function ExposureEclipseWorkbench({
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
-                          <strong style={{ color: 'var(--ee-ink-900)' }}>{p.cedentName}</strong>
+                          <button
+                            type="button"
+                            data-testid={`ee-geo-programme-${p.programmeId}`}
+                            onClick={() => {
+                              onSelectProgramme(p.programmeId);
+                              setSubView('deal');
+                              setDrawerTab('layers');
+                            }}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              padding: 0,
+                              color: 'var(--ee-ink-900)',
+                              cursor: 'pointer',
+                              textAlign: 'left',
+                              textDecoration: 'underline',
+                              fontWeight: 700,
+                              fontSize: 11,
+                            }}
+                          >
+                            {p.cedentName}
+                          </button>
                           <strong style={{ color: 'var(--ee-brand-700)' }}>{fmtMoneyM(p.tivM, 0)}</strong>
                         </div>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--ee-ink-500)', marginTop: 1 }}>

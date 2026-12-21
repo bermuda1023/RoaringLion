@@ -513,7 +513,30 @@ function CountyImpactRow({
                     }}
                   >
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, color: 'var(--ee-ink-900)' }}>{p.cedentName}</div>
+                      {onOpenProgramme ? (
+                        <button
+                          type="button"
+                          data-testid={`ee-impact-programme-${p.programmeId}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenProgramme(p.programmeId);
+                          }}
+                          style={{
+                            fontWeight: 600,
+                            color: 'var(--ee-brand-700)',
+                            background: 'none',
+                            border: 'none',
+                            padding: 0,
+                            cursor: 'pointer',
+                            textAlign: 'left',
+                            textDecoration: 'underline',
+                          }}
+                        >
+                          {p.cedentName}
+                        </button>
+                      ) : (
+                        <div style={{ fontWeight: 600, color: 'var(--ee-ink-900)' }}>{p.cedentName}</div>
+                      )}
                       <div style={{ fontSize: 9.5, color: 'var(--ee-ink-500)' }}>{p.programmeName}</div>
                     </div>
                     <div style={{ textAlign: 'right', flexShrink: 0, display: 'flex', alignItems: 'center', gap: 6 }}>

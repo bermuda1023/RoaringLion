@@ -35,6 +35,7 @@ from app.exposure.shape_tiv import (
     point_in_geometry,
 )
 from app.models.common import CamelModel
+from app.models.enums import is_outwards_hedge
 from app.models.phase1 import ContractFull
 
 EARTH_RADIUS_MILES = 3958.7613
@@ -208,6 +209,7 @@ def evaluate_wildfire_radius_clause(
     contracts: list[ContractFull],
     *,
     linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
+    include_hedges: bool = False,
 ) -> dict[str, Any]:
     """Aggregate Wildfire TIV within `radius_miles` of `(center_lat, center_lon)` by client and programme.
 
@@ -240,9 +242,12 @@ def evaluate_wildfire_radius_clause(
     linked_map = linked_edm_by_prog or {}
     by_id = {c.programme_id: c for c in contracts}
 
-    scan_cols = ["LOCID", "LATITUDE", "LONGITUDE", "GEOID", "COUNTYCODE"] + [
-        net_tiv_column(canonical_peril(p)) for p in ("WF", "FR")
-    ] + [f"{canonical_peril(p)}_TOTAL_TIV" for p in ("WF", "FR")]
+    scan_cols = ["LOCID", "LATITUDE", "LONGITUDE", "GEOID", "COUNTYCODE"]
+    for p in ("WF", "FR"):
+        prefix = canonical_peril(p)
+        for col in (net_tiv_column(prefix), f"{prefix}_TOTAL_TIV"):
+            if col not in scan_cols:
+                scan_cols.append(col)
 
     by_client: dict[str, dict[str, Any]] = {}
     by_programme: list[dict[str, Any]] = []
@@ -285,6 +290,8 @@ def evaluate_wildfire_radius_clause(
             and search_l not in c.programme_name.lower()
             and search_l not in c.programme_id.lower()
         ):
+            continue
+        if not include_hedges and is_outwards_hedge(c):
             continue
         if c.structure.value == "ILW" or "industry" in c.cedent_name.lower():
             continue

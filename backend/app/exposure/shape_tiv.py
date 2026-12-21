@@ -33,6 +33,7 @@ from app.exposure.edm_lineage import parquet_paths_for_programme
 from app.exposure.edm_schema import ERT_PERILS, canonical_peril, net_tiv_column
 from app.exposure.edm_store import column_as_pylist, iter_parquet_batches, numeric_or_zero
 from app.exposure.hurricane_impact import CountyMeta, county_geo
+from app.models.enums import is_outwards_hedge
 from app.models.phase1 import ContractFull
 
 # Strict area cap for constrained-shape location queries (matches NWM inundation).
@@ -49,6 +50,8 @@ class ShapeLocation:
     tiv_m: float
     client: str
     geoid: str
+    programme_id: str = ""
+    programme_name: str = ""
 
 
 def _ring_area_deg2(ring: list) -> float:
@@ -194,6 +197,8 @@ def _iter_locations_for_counties(
     for c in contracts:
         if statuses and c.status.value not in statuses:
             continue
+        if is_outwards_hedge(c):
+            continue
         if c.structure.value == "ILW" or "industry" in c.cedent_name.lower():
             continue
         snapshots = parquet_paths_for_programme(c.programme_id, peril=peril)
@@ -231,6 +236,8 @@ def _iter_locations_for_counties(
                             tiv_m=tiv_m,
                             client=client_name,
                             geoid=geoid,
+                            programme_id=c.programme_id,
+                            programme_name=c.programme_name,
                         ),
                         scanned_any,
                         currencies,
@@ -340,6 +347,7 @@ def count_tiv_in_shapes(
             "currency": "USD",
             "synthetic": False,
             "byClient": [],
+            "byProgramme": [],
             "perPolygon": [],
             "notes": ["No valid Polygon/MultiPolygon geometries supplied."],
             "manifestId": recorded.manifest_id,
@@ -381,9 +389,10 @@ def count_tiv_in_shapes(
     union_tiv = 0.0
     union_count = 0
     by_client: dict[str, list] = {}
+    by_programme: dict[str, dict[str, Any]] = {}
     per_poly_tiv = [0.0] * len(valid)
     per_poly_count = [0] * len(valid)
-    seen_union: set[tuple[str, str, float, float]] = set()
+    seen_union: set[tuple[str, str, str, float, float]] = set()
 
     if target_counties:
         for loc, scanned_any, currencies in _iter_locations_for_counties(
@@ -408,14 +417,29 @@ def count_tiv_in_shapes(
                     per_poly_count[idx] += 1
                     hit_any = True
             if hit_any:
-                key = (loc.client, loc.geoid, loc.lat, loc.lon)
+                key = (loc.programme_id, loc.client, loc.geoid, loc.lat, loc.lon)
                 if key not in seen_union:
                     seen_union.add(key)
                     union_tiv += loc.tiv_m
                     union_count += 1
-                    slot = by_client.setdefault(loc.client, [0.0, 0])
+                    slot = by_client.setdefault(loc.client, [0.0, 0, set()])
                     slot[0] += loc.tiv_m
                     slot[1] += 1
+                    if loc.programme_id:
+                        slot[2].add(loc.programme_id)
+                    if loc.programme_id:
+                        prog = by_programme.setdefault(
+                            loc.programme_id,
+                            {
+                                "programmeId": loc.programme_id,
+                                "programmeName": loc.programme_name,
+                                "cedentName": loc.client,
+                                "tivM": 0.0,
+                                "locations": 0,
+                            },
+                        )
+                        prog["tivM"] += loc.tiv_m
+                        prog["locations"] += 1
 
     if not scanned_any:
         notes.append(
@@ -431,6 +455,7 @@ def count_tiv_in_shapes(
         union_tiv = 0.0
         union_count = 0
         by_client = {}
+        by_programme = {}
         per_poly_tiv = [0.0] * len(valid)
         per_poly_count = [0] * len(valid)
 
@@ -448,9 +473,29 @@ def count_tiv_in_shapes(
             }
         )
 
-    by_client_list = [
-        {"client": name, "tivM": round(vals[0], 2), "locations": vals[1], "currency": currency}
-        for name, vals in sorted(by_client.items(), key=lambda kv: -kv[1][0])
+    by_client_list = []
+    for name, vals in sorted(by_client.items(), key=lambda kv: -kv[1][0]):
+        programme_ids = sorted(vals[2]) if len(vals) > 2 else []
+        row = {
+            "client": name,
+            "tivM": round(vals[0], 2),
+            "locations": vals[1],
+            "currency": currency,
+            "programmeIds": programme_ids,
+        }
+        if len(programme_ids) == 1:
+            row["programmeId"] = programme_ids[0]
+        by_client_list.append(row)
+    by_programme_list = [
+        {
+            "programmeId": row["programmeId"],
+            "programmeName": row["programmeName"],
+            "cedentName": row["cedentName"],
+            "tivM": round(row["tivM"], 2),
+            "locations": row["locations"],
+            "currency": currency,
+        }
+        for row in sorted(by_programme.values(), key=lambda r: (-r["tivM"], r["cedentName"], r["programmeId"]))
     ]
 
     from app.models.domain import BreadcrumbStep
@@ -526,6 +571,7 @@ def count_tiv_in_shapes(
         "synthetic": False,
         "peril": peril.strip().upper() if peril else None,
         "byClient": by_client_list,
+        "byProgramme": by_programme_list,
         "perPolygon": per_poly_out,
         "notes": notes,
         "locationSource": "edm_parquet" if scanned_any else "none",

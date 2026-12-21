@@ -294,7 +294,8 @@ export interface ShapeTivResponse {
   maxAreaDeg2: number;
   currency: string;
   synthetic: boolean;
-  byClient: { client: string; tivM: number; locations: number }[];
+  byClient: { client: string; tivM: number; locations: number; programmeId?: string; programmeIds?: string[] }[];
+  byProgramme?: { programmeId: string; programmeName: string; cedentName: string; tivM: number; locations: number }[];
   perPolygon: { index: number; label: string; areaDeg2: number; totalTivM: number; locationsInside: number }[];
   notes: string[];
 }

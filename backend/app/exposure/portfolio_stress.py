@@ -68,7 +68,7 @@ from app.exposure.layer_calc import (
     run_scenario,
 )
 from app.models.common import CamelModel
-from app.models.enums import is_hedge_direction
+from app.models.enums import is_outwards_hedge
 from app.models.phase1 import ContractFull
 
 
@@ -354,6 +354,7 @@ def compute_drawn_shape_tiv(
     by_id = {c.programme_id: c for c in contracts}
 
     by_client: dict[str, dict[str, Any]] = {}
+    by_programme: list[dict[str, Any]] = []
     total_tiv = 0.0
     used_parquet = False
     programmes_hit = 0
@@ -361,6 +362,8 @@ def compute_drawn_shape_tiv(
 
     for c in contracts:
         if status_set and c.status.value not in status_set:
+            continue
+        if is_outwards_hedge(c):
             continue
         if c.structure.value == "ILW" or "industry" in c.cedent_name.lower():
             continue
@@ -381,14 +384,34 @@ def compute_drawn_shape_tiv(
         currencies.add(detail.currency or c.currency or "USD")
         programmes_hit += 1
         total_tiv += prog_tiv
-        slot = by_client.setdefault(c.cedent_name, {"cedentName": c.cedent_name, "tivM": 0.0, "programmeCount": 0})
+        slot = by_client.setdefault(
+            c.cedent_name,
+            {"cedentName": c.cedent_name, "tivM": 0.0, "programmeCount": 0, "programmeIds": []},
+        )
         slot["tivM"] += prog_tiv
         slot["programmeCount"] += 1
+        slot["programmeIds"].append(c.programme_id)
+        by_programme.append(
+            {
+                "programmeId": c.programme_id,
+                "programmeName": c.programme_name,
+                "cedentName": c.cedent_name,
+                "tivM": round(prog_tiv, 2),
+            }
+        )
 
-    client_list = [
-        {"cedentName": s["cedentName"], "tivM": round(s["tivM"], 2), "programmeCount": s["programmeCount"]}
-        for s in sorted(by_client.values(), key=lambda x: (-x["tivM"], x["cedentName"]))
-    ]
+    client_list = []
+    for s in sorted(by_client.values(), key=lambda x: (-x["tivM"], x["cedentName"])):
+        row = {
+            "cedentName": s["cedentName"],
+            "tivM": round(s["tivM"], 2),
+            "programmeCount": s["programmeCount"],
+            "programmeIds": list(s["programmeIds"]),
+        }
+        if len(s["programmeIds"]) == 1:
+            row["programmeId"] = s["programmeIds"][0]
+        client_list.append(row)
+    by_programme.sort(key=lambda x: (-x["tivM"], x["cedentName"], x["programmeId"]))
     return {
         "currency": next(iter(currencies), "USD") if len(currencies) <= 1 else sorted(currencies)[0],
         "peril": peril_norm,
@@ -398,6 +421,7 @@ def compute_drawn_shape_tiv(
         "statesTouched": states,
         "locationSource": "edm_parquet" if used_parquet else "county_rollup",
         "byClient": client_list,
+        "byProgramme": by_programme,
     }
 
 
@@ -460,6 +484,7 @@ def run_portfolio_stress_test(
             ),
             contracts,
             linked_edm_by_prog=linked_map,
+            include_hedges=True,
         )
         for prow in wf_res["byProgramme"]:
             tiv_val = float(prow["circleTivM"] if req.radius_use_circle_tiv else prow["burningFireTivM"])
@@ -661,7 +686,9 @@ def run_portfolio_stress_test(
             or (not layer_terms and (c.structure.value == "ILW" or c.instrument.value == "INDUSTRY_INDEX"))
         )
         scoped_prog_tiv_m = sum(g.tiv_m for g in unique_geos) * attr_scale
-        total_book_tiv_m += scoped_prog_tiv_m
+        is_hedge = is_outwards_hedge(c)
+        if not is_hedge:
+            total_book_tiv_m += scoped_prog_tiv_m
 
         # Per-geography exposure & ground-up loss strictly respecting geographic overlap
         geo_losses: list[tuple[ExposureGeoRow, float, float, float]] = []  # (geo, peak_wind_mph, exp_tiv_m, gu_loss_m)
@@ -806,13 +833,12 @@ def run_portfolio_stress_test(
         layers_exhausted_total += l_exhausted
         layers_filtered_out_total += l_filtered
 
-        is_hedge = is_hedge_direction(c.direction)
-        total_exposed_tiv_m += prog_exp_tiv
-        total_gu_loss_m += prog_gu
-        if is_hedge:
-            retro_recovery_m += ceded_m
-        else:
+        if not is_hedge:
+            total_exposed_tiv_m += prog_exp_tiv
+            total_gu_loss_m += prog_gu
             gross_ceded_loss_m += ceded_m
+        else:
+            retro_recovery_m += ceded_m
 
         # Attribute programme's ceded loss back to contributing counties/states proportionally to county GU loss
         top_county_name: str | None = None
@@ -840,11 +866,12 @@ def run_portfolio_stress_test(
                     },
                 )
                 c_slot["peakWindMph"] = max(c_slot["peakWindMph"], w_mph)
-                c_slot["exposedTivM"] += exp_tiv
-                c_slot["groundUpLossM"] += gu_g
+                if not is_hedge:
+                    c_slot["exposedTivM"] += exp_tiv
+                    c_slot["groundUpLossM"] += gu_g
+                    c_slot["programmeCount"] += 1
+                    c_slot["cedents"].add(c.cedent_name)
                 c_slot["attributedCededLossM"] += attr_ceded
-                c_slot["programmeCount"] += 1
-                c_slot["cedents"].add(c.cedent_name)
 
                 st_code = _state_code_for_geo(g)
                 s_slot = state_accum.setdefault(
@@ -861,11 +888,12 @@ def run_portfolio_stress_test(
                     },
                 )
                 s_slot["peakWindMph"] = max(s_slot["peakWindMph"], w_mph)
-                s_slot["exposedTivM"] += exp_tiv
-                s_slot["groundUpLossM"] += gu_g
+                if not is_hedge:
+                    s_slot["exposedTivM"] += exp_tiv
+                    s_slot["groundUpLossM"] += gu_g
+                    s_slot["counties"].add(g.geography_id)
+                    s_slot["programmes"].add(c.programme_id)
                 s_slot["attributedCededLossM"] += attr_ceded
-                s_slot["counties"].add(g.geography_id)
-                s_slot["programmes"].add(c.programme_id)
 
         # Slice-and-dice dimension accumulators
         def _accum_dim(store: dict[str, dict[str, Any]], key: str) -> None:
@@ -885,12 +913,12 @@ def run_portfolio_stress_test(
             slot["programmeCount"] += 1
             if ceded_m > 0:
                 slot["impactedCount"] += 1
-            slot["exposedTivM"] += prog_exp_tiv
-            slot["groundUpLossM"] += prog_gu
-            if is_hedge:
-                slot["retroRecoveryM"] += ceded_m
-            else:
+            if not is_hedge:
+                slot["exposedTivM"] += prog_exp_tiv
+                slot["groundUpLossM"] += prog_gu
                 slot["grossCededLossM"] += ceded_m
+            else:
+                slot["retroRecoveryM"] += ceded_m
             slot["netBookLossM"] = max(0.0, slot["grossCededLossM"] - slot["retroRecoveryM"])
 
         _accum_dim(office_accum, c.office.upper())

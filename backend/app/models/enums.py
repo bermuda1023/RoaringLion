@@ -73,6 +73,13 @@ def is_hedge_direction(direction: ContractDirection | str | None) -> bool:
     return val in (ContractDirection.EXTERNAL_RETRO.value, ContractDirection.INTERNAL_CEDED.value)
 
 
+def is_outwards_hedge(contract: object) -> bool:
+    """True for outwards retro / ceded hedges. Their TIV duplicates the inwards book."""
+    if bool(getattr(contract, "is_hedge", False)):
+        return True
+    return is_hedge_direction(getattr(contract, "direction", None))
+
+
 class StructureType(str, Enum):
     OCC_XL = "OCC_XL"
     AGG_XL = "AGG_XL"

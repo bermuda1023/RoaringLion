@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.models.common import CamelModel
-from app.models.enums import is_hedge_direction
+from app.models.enums import is_outwards_hedge
 from app.models.phase1 import ContractFull
 
 
@@ -1012,6 +1012,8 @@ def build_portfolio_exposure_rollup(
     avail_offices: set[str] = set()
     avail_cedents: set[str] = set()
     for c in contracts:
+        if is_outwards_hedge(c):
+            continue
         st = c.status.value
         status_counts[st] = status_counts.get(st, 0) + 1
         for p in c.perils:
@@ -1043,7 +1045,7 @@ def build_portfolio_exposure_rollup(
 
     for c in contracts:
         # Exclude outbound retro hedges from primary client TIV rollup, and exclude retired/dead contracts unless explicitly requested
-        if is_hedge_direction(c.direction):
+        if is_outwards_hedge(c):
             continue
         if statuses:
             if c.status.value not in statuses:
