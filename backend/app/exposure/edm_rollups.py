@@ -133,15 +133,24 @@ def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
         state = slot["state"]
         peril = slot["peril"]
         gid = slot["geographyId"]
+        if state:
+            country = "US"
+            region = f"US-{state}"
+        elif "-" in gid:
+            region = gid.rsplit("-", 1)[0]
+            country = region.split("-")[0]
+        else:
+            region = gid or "US"
+            country = ""
         out.append(
             ExposureGeoRow(
                 geography_id=gid,
                 name=slot["name"] or gid,
-                country="US",
-                region=f"US-{state}" if state else "US",
+                country=country,
+                region=region,
                 lat=float(slot["lat"] or 0.0),
                 lon=float(slot["lon"] or 0.0),
-                region_peril=f"US-{state}-{peril}" if state else peril,
+                region_peril=f"{region}-{peril}" if region else peril,
                 peril=peril,
                 tiv_m=round(float(slot["tivM"]), 4),
                 building_m=0.0,

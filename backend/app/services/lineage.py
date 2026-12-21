@@ -43,6 +43,7 @@ BUSINESS_RUN_TYPES = frozenset(
         "SETTINGS_CHANGE",
         "EXPOSURE_TREND",
         "EXPOSURE_LINKS",
+        "EDM_LOCATION_INGEST",
         "CLAIM_EDIT",
         "OPTIMIZER_SAVE",
     }

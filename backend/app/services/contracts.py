@@ -1922,6 +1922,9 @@ class ContractStore:
                 _sync_issued_registry(db)
                 self.migrate_layer_bind_status()
                 backfill_seeded_demo_flags()
+                from app.exposure.demo_locations import seed_demo_locations
+
+                seed_demo_locations()
                 return
             for idx, prog in enumerate((
                 _build_farmers_programme(default_sim_set_id),
@@ -2247,6 +2250,10 @@ class ContractStore:
             _sync_issued_registry(db)
         self.migrate_layer_bind_status()
         backfill_seeded_demo_flags()
+        if seed_demo_book_enabled():
+            from app.exposure.demo_locations import seed_demo_locations
+
+            seed_demo_locations()
 
     def migrate_layer_bind_status(self) -> None:
         """Write layer status onto existing graphs. Safe to run on every startup."""

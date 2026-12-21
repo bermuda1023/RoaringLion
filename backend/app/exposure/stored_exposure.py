@@ -57,7 +57,7 @@ def is_seeded_demo_programme(programme_id: str) -> bool:
     The flag is stored on the row. A cedent name never decides this.
     """
     pid = (programme_id or "").strip()
-    if not pid or programme_has_real_upload(pid):
+    if not pid:
         return False
     with get_session() as db:
         rec = db.get(ContractRecord, pid)

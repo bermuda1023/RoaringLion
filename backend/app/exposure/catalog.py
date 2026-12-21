@@ -689,6 +689,8 @@ def _empty_or_uploaded_exposure_detail(
         AttributeFilters(),
         full_tiv_m=total_tiv_m,
     )
+    from app.exposure.stored_exposure import is_seeded_demo_programme
+
     layer_terms = layers_from_contract(contract)
     layers_wire = [
         {
@@ -727,7 +729,7 @@ def _empty_or_uploaded_exposure_detail(
         yoy_tiv_change_pct=yoy_pct,
         location_count=location_count,
         location_count_provided=location_count > 0,
-        demo_data=False,
+        demo_data=is_seeded_demo_programme(contract.programme_id),
         attribute_coverage=uploaded_facts.provided_tiv_m,
         limit_m=round(float(contract.limit or 0.0), 4),
         attachment_m=round(float(contract.attachment or 0.0), 4),
@@ -756,20 +758,25 @@ def build_client_exposure_detail(
 ) -> ExposureClientDetail:
     """Exposure profile for one programme.
 
-    Startup demo programmes keep their catalog profiles. Every other programme is
-    empty unless an exposure database was stored for that programme id.
+    County rows, attributes, and location counts come from an ingested location
+    file. A programme with no file is empty. Demo and real deals use this same
+    path. The demo label is the stored flag, not a guess from the name.
     """
-    from app.exposure.stored_exposure import is_seeded_demo_programme, programme_has_real_upload
+    return _empty_or_uploaded_exposure_detail(
+        contract,
+        prior_contract=prior_contract,
+        linked_job_id=linked_job_id,
+    )
 
-    if programme_has_real_upload(contract.programme_id) or not is_seeded_demo_programme(contract.programme_id):
-        return _empty_or_uploaded_exposure_detail(
-            contract,
-            prior_contract=prior_contract,
-            linked_job_id=linked_job_id,
-        )
 
+def seed_county_targets(contract: ContractFull) -> list[ExposureGeoRow]:
+    """County insured values written once into the demo location file.
+
+    The dollars are the book the map already showed, including the anchor
+    spread across counties. Nothing in the request path calls this, and it
+    does not invent year, construction, occupancy, or storeys.
+    """
     from app.exposure.hurricane_impact import county_geo
-    from app.exposure.layer_calc import layers_from_contract
     from app.exposure.overlays import STATE_CENTROIDS, county_industry_tiv_m, industry_rows_by_state
 
     rps = _effective_region_perils(contract)
@@ -910,105 +917,7 @@ def build_client_exposure_detail(
     for rp in rps:
         granular_tiv_m[rp] = round(sum(r.tiv_m for r in geo_rows if r.region_peril == rp), 2)
 
-    total_tiv_m = round(sum(r.tiv_m for r in max_row_by_geo.values()), 2)
-    location_count = int(sum(r.location_count for r in max_row_by_geo.values()))
-
-    # Demo county values stay. Attributes, location counts, and coastal bands are not invented.
-    for row in geo_rows:
-        row.location_count = 0
-        row.location_count_provided = False
-        row.coastal_band = ""
-        row.building_m = 0.0
-        row.contents_m = 0.0
-        row.bi_m = 0.0
-    for row in max_row_by_geo.values():
-        row.location_count = 0
-        row.location_count_provided = False
-        row.coastal_band = ""
-        row.building_m = 0.0
-        row.contents_m = 0.0
-        row.bi_m = 0.0
-    location_count = 0
-
-    prior_tiv_m: float | None = None
-    yoy_pct: float | None = None
-    if prior_contract is not None:
-        prior_detail = build_client_exposure_detail(prior_contract)
-        prior_tiv_m = prior_detail.total_tiv_m
-        if prior_tiv_m > 0:
-            yoy_pct = round(((total_tiv_m - prior_tiv_m) / prior_tiv_m) * 100.0, 2)
-
-    cedent_slug = _stable_slug(contract.cedent_name)
-    edm_peril = rps[0].split("-")[-1] if rps else "MULTI"
-    canonical_edm_overrides = {
-        "prog-farmers-us-27": "EDM_FARMERS_2027_Q1",
-        "prog-farmers-us-26": "EDM_FARMERS_2026_Q1",
-        "prog-pacific-eq-27": "EDM_PACIFIC_EQ_2027",
-    }
-    is_canonical_fixture = contract.programme_id in canonical_edm_overrides
-    default_edm = canonical_edm_overrides.get(
-        contract.programme_id,
-        f"Re_{contract.office.upper()}_{str(contract.treaty_year)[-2:]}"
-        f"_{cedent_slug.replace('-', '_').upper()[:18]}_{edm_peril}_EDM_01",
-    )
-    resolved_edm = default_edm if is_canonical_fixture else (linked_edm_override or default_edm)
-    ee_prog_id = contract.exposure_eclipse_programme_id or canonical_ee_programme_id(contract.programme_id)
-
-    layer_terms = layers_from_contract(contract)
-    layers_wire = [
-        {
-            "layerId": l.layer_id,
-            "layerCode": l.layer_code,
-            "layerType": l.layer_type,
-            "name": l.name,
-            "attachmentM": l.deductible,
-            "limitM": l.limit,
-            "signedLine": l.share,
-            "cessionShare": l.cession_share,
-            "isIlw": l.is_ilw,
-        }
-        for l in layer_terms
-    ]
-
-    return ExposureClientDetail(
-        programme_id=contract.programme_id,
-        exposure_eclipse_programme_id=ee_prog_id,
-        cedent_id=f"ced-{cedent_slug}",
-        cedent_name=contract.cedent_name,
-        chain_id=contract.chain_id or f"chain-{contract.programme_id}",
-        programme_name=contract.programme_name,
-        treaty_year=contract.treaty_year,
-        office=contract.office,
-        status=contract.status.value,
-        direction=contract.direction.value,
-        structure=contract.structure.value,
-        currency=contract.currency,
-        server_name="",
-        edm_database_name="",
-        ert_status="",
-        exposure_data_cutoff_date="",
-        total_tiv_m=total_tiv_m,
-        prior_tiv_m=prior_tiv_m,
-        yoy_tiv_change_pct=yoy_pct,
-        location_count=0,
-        location_count_provided=False,
-        demo_data=True,
-        limit_m=round(float(contract.limit or 0.0), 4),
-        attachment_m=round(float(contract.attachment or 0.0), 4),
-        signed_line=round(float(contract.signed_line or 0.0), 6),
-        region_perils=rps,
-        perils=[p.value for p in contract.perils],
-        granular_tiv_m=granular_tiv_m,
-        segment_tiv_m={},
-        linked_edm_database_name=None,
-        linked_via_cat_model_job=linked_job_id,
-        geographies=geo_rows,
-        construction_mix={},
-        year_built_mix={},
-        stories_mix={},
-        distance_to_coast_mix={},
-        layers=layers_wire,
-    )
+    return geo_rows
 
 
 def build_portfolio_exposure_rollup(

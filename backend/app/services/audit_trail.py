@@ -101,6 +101,7 @@ _RUN_SUMMARY = {
     "SETTINGS_CHANGE": "Settings saved",
     "EXPOSURE_TREND": "Exposure trend saved",
     "EXPOSURE_LINKS": "Exposure links saved",
+    "EDM_LOCATION_INGEST": "Exposure locations uploaded",
     "CLAIM_EDIT": "Claim edited",
     "OPTIMIZER_SAVE": "Portfolio saved",
     "PORTFOLIO_ROLLUP": "Portfolio rollup",
