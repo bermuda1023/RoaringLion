@@ -578,6 +578,18 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
         if stored_after or (_secret_in_use(raw) and _custom_destination(*after)):
             raise ValueError("Enter the API key again when the provider destination changes.")
 
+    if incoming_key == "":
+        # A cleared key must not leave a caller-chosen URL for the next saved key.
+        provider_after = str(raw.get("provider") or "").upper()
+        url_after = str(raw.get("base_url") or "").strip()
+        if provider_after == "MODAL":
+            env_url = normalize_modal_base_url(modal_env_base_url())
+            saved_url = normalize_modal_base_url(url_after)
+            if saved_url and saved_url != env_url:
+                raw["base_url"] = ""
+        elif _custom_destination(provider_after, url_after):
+            raw["base_url"] = ""
+
     with get_session() as db:
         rec = db.get(DeskPreferenceRecord, AI_SETTINGS_PREF_KEY)
         if rec is None:
@@ -637,9 +649,16 @@ def consume_provider_error() -> str:
 
 def sanitize_provider_detail(text: str, secret: str = "") -> str:
     """Short provider text safe to show on a file or a note. API keys are removed."""
+    from app.services.secret_redaction import scrub_text
+
     cleaned = " ".join(str(text or "").split())
     if secret:
         cleaned = cleaned.replace(secret, "[redacted]")
+        if "." in secret:
+            for part in secret.split("."):
+                if part:
+                    cleaned = cleaned.replace(part, "[redacted]")
+    cleaned = scrub_text(cleaned)
     cleaned = _SECRET_RE.sub("[redacted]", cleaned)
     return cleaned[:180]
 

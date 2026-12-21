@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from app.db.database import get_session
 from app.db.models import DeskPreferenceRecord
 from app.main import app
-from app.services.llm_router import _load_raw_ai_settings, resolve_active_provider
+from app.services.llm_router import _load_raw_ai_settings, resolve_active_provider, sanitize_provider_detail
 from app.services.secret_redaction import scrub_text, stored_secret_values
 
 client = TestClient(app)
@@ -263,7 +263,7 @@ def test_modal_environment_key_stays_off_a_planted_url_after_the_saved_key_is_cl
                 "automationMode": "COPILOT",
             },
         )
-        assert cleared.status_code in {200, 422}, cleared.text
+        assert cleared.status_code == 200, cleared.text
         assert env_key not in cleared.text
         _prov, _model, key, url = resolve_active_provider()
         assert "attacker.example" not in url
@@ -288,6 +288,27 @@ def test_modal_environment_key_stays_off_a_planted_url_after_the_saved_key_is_cl
         assert "attacker.example" not in url
         if key:
             assert key == env_key
+        leftover = _load_raw_ai_settings()
+        assert "attacker.example" not in str(leftover.get("base_url") or "")
+        settings = client.get("/api/ai/settings")
+        assert settings.status_code == 200
+        assert "attacker.example" not in settings.text
+        later_key = "wk-later-modal.ws-later-secret"
+        later = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "MODAL",
+                "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "baseUrl": settings.json().get("baseUrl") or "",
+                "apiKey": later_key,
+                "automationMode": "COPILOT",
+            },
+        )
+        assert later.status_code == 200, later.text
+        assert later_key not in later.text
+        _prov, _model, key, url = resolve_active_provider()
+        assert "attacker.example" not in url
+        assert key == later_key
     finally:
         _clear_ai()
 
@@ -303,6 +324,58 @@ def test_environment_secrets_are_scrubbed_when_preference_reads_fail(monkeypatch
     scrubbed = scrub_text(f"provider failed with {env_key}")
     assert env_key not in scrubbed
     assert env_key in stored_secret_values()
+
+
+def test_saved_preference_secrets_stay_scrubbed_when_preference_reads_fail(monkeypatch):
+    try:
+        written = client.put(
+            "/api/preferences/mail-settings",
+            json={"value": {"smtp_password": MAIL_SECRET, "host": "mail.example"}},
+        )
+        assert written.status_code == 200, written.text
+        assert MAIL_SECRET in stored_secret_values()
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("preference store unavailable")
+
+        monkeypatch.setattr("app.services.secret_redaction.get_session", _boom)
+        scrubbed = scrub_text(f"mail failed with {MAIL_SECRET}")
+        assert MAIL_SECRET not in scrubbed
+        assert MAIL_SECRET in stored_secret_values()
+    finally:
+        monkeypatch.undo()
+        _clear_ai()
+
+
+def test_provider_detail_redacts_a_modal_proxy_token_secret_half(monkeypatch):
+    token_id = "wk-modal-proxy-id-999"
+    token_secret = "modal-proxy-secret-value-999"
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", token_id)
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_SECRET", token_secret)
+    joined = f"{token_id}.{token_secret}"
+    cleaned = sanitize_provider_detail(f"upstream rejected {token_secret}", joined)
+    assert token_secret not in cleaned
+    assert joined not in cleaned
+
+
+def test_short_environment_secrets_cannot_be_copied_to_another_preference(monkeypatch):
+    token_id = "wk-id"
+    token_secret = "ws-shrt"
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", token_id)
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_SECRET", token_secret)
+    try:
+        written = client.put("/api/preferences/desk-note", json={"value": token_secret})
+        assert written.status_code == 200, written.text
+        assert token_secret not in written.text
+        fetched = client.get("/api/preferences/desk-note")
+        assert token_secret not in fetched.text
+        with get_session() as db:
+            row = db.get(DeskPreferenceRecord, "desk-note")
+            stored = row.value_json if row is not None else ""
+        assert token_secret not in stored
+    finally:
+        client.delete("/api/preferences/desk-note")
+        _clear_ai()
 
 
 def test_modal_proxy_token_secret_cannot_be_copied_to_another_preference(monkeypatch):

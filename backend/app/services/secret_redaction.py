@@ -37,6 +37,7 @@ _ENV_SECRET_NAMES = (
     "ROARING_LION_MODAL_PROXY_TOKEN_ID",
     "ROARING_LION_MODAL_PROXY_TOKEN_SECRET",
 )
+_CACHED_PREFERENCE_SECRETS: list[str] = []
 _SAFE_SECRET_FIELDS = frozenset(
     {
         "hasapikey",
@@ -163,7 +164,7 @@ def collect_secret_values(value: Any, field_name: str = "") -> list[str]:
     found: list[str] = []
     if field_name and is_secret_field(field_name) and isinstance(value, str):
         text = value.strip()
-        if len(text) >= 8 and not looks_masked(text):
+        if text and not looks_masked(text):
             found.append(text)
         return found
     if isinstance(value, dict):
@@ -175,7 +176,7 @@ def collect_secret_values(value: Any, field_name: str = "") -> list[str]:
     elif isinstance(value, str) and not looks_masked(value):
         for match in _SECRET_VALUE_RE.findall(value):
             text = match.strip()
-            if len(text) >= 8:
+            if text:
                 found.append(text)
     return found
 
@@ -201,7 +202,7 @@ def _environment_secret_values() -> list[str]:
     values: list[str] = []
     for name in _ENV_SECRET_NAMES:
         text = (os.environ.get(name) or "").strip()
-        if len(text) >= 8:
+        if text:
             values.append(text)
     token_id = (
         os.environ.get("ROARING_LION_MODAL_PROXY_TOKEN_ID") or os.environ.get("MODAL_PROXY_TOKEN_ID") or ""
@@ -213,13 +214,13 @@ def _environment_secret_values() -> list[str]:
     ).strip()
     if token_id and token_secret:
         joined = f"{token_id}.{token_secret}"
-        if len(joined) >= 8:
-            values.append(joined)
+        values.append(joined)
     return values
 
 
 def stored_secret_values() -> list[str]:
     """Secret strings currently saved in desk preferences. Callers must not log them."""
+    global _CACHED_PREFERENCE_SECRETS
     values: list[str] = []
     try:
         with get_session() as db:
@@ -230,8 +231,9 @@ def stored_secret_values() -> list[str]:
                 except Exception:
                     continue
                 values.extend(collect_secret_values(parsed, row.pref_key))
+        _CACHED_PREFERENCE_SECRETS = list(values)
     except Exception:
-        values = []
+        values = list(_CACHED_PREFERENCE_SECRETS)
     values.extend(_environment_secret_values())
     # Longest first so a key is replaced before any substring of it.
     unique = sorted(set(values), key=len, reverse=True)
