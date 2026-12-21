@@ -710,10 +710,10 @@ export function BusinessPlanning({
             <div className="kpi">
               <div className="kpi-label">Expected Loss</div>
               <div className="kpi-val">
-                {proforma.expectedLossIncomplete ? 'unknown' : fmtMoneyM(proforma.expectedLoss, 2)}
+                {proforma.lossDataIncomplete ? 'unknown' : fmtMoneyM(proforma.expectedLoss, 2)}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                {proforma.expectedLossIncomplete
+                {proforma.lossDataIncomplete
                   ? 'A deal in this view has no loss file. Expected loss is unknown, not zero.'
                   : `Was ${fmtMoneyM(baseline.expectedLoss, 2)} (${fmtMoneyM(delta.deltaExpectedLossM, 2, { signed: true })})`}
               </div>
