@@ -65,8 +65,8 @@ def test_request_defaults_are_zero_not_the_old_loads():
     assert req.fronting_and_tax_pct == 0
     assert req.operating_expense_pct == 0
     assert req.margin_pct == 0
-    assert SOLVER_ENGINE_REV == 7
-    assert RETRO_ENGINE_REV == 7
+    assert SOLVER_ENGINE_REV == 8
+    assert RETRO_ENGINE_REV == 8
 
 
 def test_unsaved_settings_price_expected_loss_without_a_full_price_signal(isolated_db):
