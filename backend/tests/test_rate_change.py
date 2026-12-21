@@ -7,6 +7,7 @@ from app.models.enums import NodeType, ViewOfRisk
 from app.models.phase1 import ContractLayer
 from app.services.rate_change import (
     RateChangeLayer,
+    apply_rate_change_basis,
     compare_rate_change,
     layer_rate_points,
 )
@@ -72,7 +73,10 @@ def test_curve_reads_this_years_el_on_last_years_line():
     assert missing.el_pct is None
     assert missing.theoretical_premium_m is None
     assert missing.in_headline is False
-    assert curve.primary is True
+    power = _method(view, "power-curve")
+    assert power.primary is True
+    assert curve.primary is False
+    assert view.headline_pct == power.programme_rate_change_pct
 
 
 def test_single_prior_point_holds_rol_flat_and_says_so():
@@ -323,6 +327,26 @@ def test_layer_points_restate_a_placed_share_and_keep_a_real_zero():
     assert points["quiet"].el_pct == 0.0
 
 
+def test_a_method_that_cannot_be_calculated_is_not_replaced():
+    view = compare_rate_change(
+        [_layer("c1", el_pct=None, rol_pct=10.0)],
+        [_layer("p1", el_pct=10.0, rol_pct=20.0)],
+        view="ADJUSTED",
+    )
+    marked, headline, _label, unavailable = apply_rate_change_basis(view, "power-curve")
+    assert headline is None
+    assert unavailable is not None
+    assert "cannot be calculated" in unavailable
+    assert next(method.primary for method in marked.methods if method.method_id == "power-curve") is True
+    custom, custom_headline, custom_label, custom_unavailable = apply_rate_change_basis(
+        view, "custom", custom_pct=6.1
+    )
+    assert custom_headline == 6.1
+    assert custom_label == "Manual rate change"
+    assert custom_unavailable is None
+    assert all(method.primary is False for method in custom.methods)
+
+
 def test_dossier_hides_rate_change_without_a_prior_and_shows_methods_with_one():
     from fastapi.testclient import TestClient
 
@@ -344,7 +368,10 @@ def test_dossier_hides_rate_change_without_a_prior_and_shows_methods_with_one():
     assert set(change["views"]) == {"ADJUSTED", "UNADJUSTED"}
     for view_name, view in change["views"].items():
         labels = [method["label"] for method in view["methods"]]
+        assert change["basis"] == "power-curve"
         assert labels[0] == "Programme curve (EL% vs ROL%)"
+        power = next(method for method in view["methods"] if method["methodId"] == "power-curve")
+        assert power["primary"] is True
         assert "Power curve (log EL% vs log ROL%)" in labels
         assert "ROL ratio at the nearest EL%" in labels
         assert "Premium on line at the same attachment" in labels

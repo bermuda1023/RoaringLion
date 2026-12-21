@@ -146,10 +146,24 @@ def test_renewal_starts_layers_unbound():
         json={"layerIds": [working["nodeId"]], "actorName": "Alex Binder"},
     )
     assert bound.status_code == 200, bound.text
+    source = client.get(f"/api/contracts/{pid}/dossier").json()["contract"]
+    source["profile"]["rateChangeBasis"] = "custom"
+    source["profile"]["rateChangeCustomPct"] = 4.2
+    source["profile"]["rateChangeNote"] = "manual for this year"
+    source["profile"]["rateChangeEnteredName"] = "Desk"
+    saved = client.put(
+        f"/api/contracts/{pid}",
+        json={"profile": source["profile"], "expectedVersion": source["version"]},
+    )
+    assert saved.status_code == 200, saved.text
     renewed = client.post(f"/api/contracts/{pid}/renew", json={"treatyYear": 2028})
     assert renewed.status_code == 200, renewed.text
     body = renewed.json()
     assert body["status"] != "BOUND"
+    assert body["profile"]["rateChangeBasis"] == "power-curve"
+    assert body["profile"]["rateChangeCustomPct"] is None
+    assert body["profile"]["rateChangeNote"] == ""
+    assert body["profile"]["rateChangeEnteredName"] == ""
     renewed_layers = client.get(f"/api/contracts/{body['programmeId']}/layers").json()
     assert renewed_layers
     assert all(row["status"] != "BOUND" for row in renewed_layers)

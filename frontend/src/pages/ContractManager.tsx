@@ -2409,7 +2409,16 @@ export function ContractManager({
                 </table></div>
               </div>
 
-              {d.contract.priorContractId ? <ProgrammeRateChange comparison={d.rateChange ?? null} /> : null}
+              {d.contract.priorContractId ? (
+                <ProgrammeRateChange
+                  comparison={d.rateChange ?? null}
+                  programmeId={d.contract.programmeId}
+                  profile={d.contract.profile}
+                  onSaved={() => {
+                    qc.invalidateQueries({ queryKey: ['contractDossier', d.contract.programmeId] });
+                  }}
+                />
+              ) : null}
             </>
           )}
 

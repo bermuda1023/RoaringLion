@@ -1,5 +1,6 @@
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { api, type ProgrammeProfile } from '../api/client';
 import { fmtMoneyM, fmtPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { chartTheme } from './chartTheme';
@@ -56,6 +57,8 @@ export interface RateChangeView {
   powerCurve: RateCurvePoint[];
   curveNote: string;
   methods: RateMethod[];
+  headlinePct?: number | null;
+  headlineUnavailable?: string | null;
 }
 
 export interface RateChangeComparison {
@@ -64,6 +67,13 @@ export interface RateChangeComparison {
   priorTreatyYear?: number | null;
   currency?: string;
   unavailableReason?: string | null;
+  basis?: string;
+  headlineLabel?: string;
+  customNote?: string | null;
+  enteredName?: string | null;
+  nameUnverified?: boolean;
+  storedRarcPct?: number | null;
+  rarcNote?: string | null;
   views: Partial<Record<'ADJUSTED' | 'UNADJUSTED', RateChangeView>>;
 }
 
@@ -293,10 +303,60 @@ function useVisibleFrame(active: boolean) {
   return { ref, width };
 }
 
-export function ProgrammeRateChange({ comparison }: { comparison: RateChangeComparison | null }) {
+export function ProgrammeRateChange({
+  comparison,
+  programmeId,
+  profile,
+  onSaved,
+}: {
+  comparison: RateChangeComparison | null;
+  programmeId?: string;
+  profile?: ProgrammeProfile;
+  onSaved?: () => void;
+}) {
   const [viewName, setViewName] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
-  const [methodId, setMethodId] = useState(PRIMARY_METHOD);
+  const savedBasis = comparison?.basis || PRIMARY_METHOD;
+  const [methodId, setMethodId] = useState(savedBasis === 'custom' ? 'power-curve' : savedBasis);
+  const [basis, setBasis] = useState(savedBasis);
+  const [customPct, setCustomPct] = useState(comparison?.views.ADJUSTED?.headlinePct != null && savedBasis === 'custom' ? String(comparison.views.ADJUSTED.headlinePct) : '');
+  const [note, setNote] = useState(comparison?.customNote || '');
+  const [enteredName, setEnteredName] = useState('');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!comparison?.basis) return;
+    setBasis(comparison.basis);
+    setMethodId(comparison.basis === 'custom' ? 'power-curve' : comparison.basis);
+    setNote(comparison.customNote || '');
+  }, [comparison?.basis, comparison?.customNote]);
+  const saveChoice = async () => {
+    if (!programmeId || !profile) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const number = basis === 'custom' ? Number(customPct) : null;
+      if (basis === 'custom' && !Number.isFinite(number)) {
+        throw new Error('Enter the custom rate change');
+      }
+      if (!enteredName.trim()) throw new Error('Enter the name to record with this choice');
+      await api.updateContract(programmeId, {
+        profile: {
+          ...profile,
+          rateChangeBasis: basis,
+          rateChangeCustomPct: basis === 'custom' ? number : null,
+          rateChangeNote: note.trim(),
+          rateChangeEnteredName: enteredName.trim(),
+        },
+      });
+      setEnteredName('');
+      onSaved?.();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
   const frame = useVisibleFrame(comparison != null);
   const adjusted = comparison?.views.ADJUSTED;
   const unadjusted = comparison?.views.UNADJUSTED;
@@ -335,12 +395,54 @@ export function ProgrammeRateChange({ comparison }: { comparison: RateChangeComp
         <div>
           <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>Rate change vs prior year</div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-            {priorLabel || comparison.priorProgrammeId}. This is a comparison only. It does not change layer RARC, premium,
-            brokerage, or modelled loss.
+            {priorLabel || comparison.priorProgrammeId}. Headline: {comparison.headlineLabel || 'Power curve'}
+            {comparison.basis === 'custom' ? ' (manual)' : ''}
+            {adjusted?.headlinePct != null ? ` ${fmtPct(adjusted.headlinePct, 2, { signed: true })}` : ''}.
+            {comparison.enteredName ? ` Chosen by ${comparison.enteredName} (unverified).` : ''}
+            {comparison.customNote ? ` ${comparison.customNote}` : ''} Calculated methods stay visible. Saving a choice does not change stored RARC, premium, brokerage, or modelled loss.
           </div>
         </div>
       </div>
 
+      {comparison.rarcNote ? (
+        <div style={{ fontSize: 12, marginBottom: 8 }} data-testid="rate-change-rarc-note">{comparison.rarcNote}</div>
+      ) : null}
+      {(adjusted?.headlineUnavailable || unadjusted?.headlineUnavailable) && (
+        <div style={{ fontSize: 12, marginBottom: 8 }} data-testid="rate-change-unavailable">
+          {adjusted?.headlineUnavailable || unadjusted?.headlineUnavailable}
+        </div>
+      )}
+      {programmeId && profile ? (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'end', marginBottom: 10 }} data-testid="rate-change-choice">
+          <label>
+            Headline basis
+            <select aria-label="Rate change headline basis" value={basis} onChange={(e) => setBasis(e.target.value)}>
+              <option value="power-curve">Power curve</option>
+              <option value="matched-el">Matched EL</option>
+              <option value="same-attachment">Same attachment</option>
+              <option value="custom">Custom number</option>
+            </select>
+          </label>
+          {basis === 'custom' ? (
+            <label>
+              Custom %
+              <input aria-label="Custom rate change percent" value={customPct} onChange={(e) => setCustomPct(e.target.value)} />
+            </label>
+          ) : null}
+          <label>
+            Note
+            <input aria-label="Rate change note" value={note} onChange={(e) => setNote(e.target.value)} />
+          </label>
+          <label>
+            Your name
+            <input aria-label="Name for this rate change choice" value={enteredName} onChange={(e) => setEnteredName(e.target.value)} />
+          </label>
+          <button type="button" className="btn" disabled={saving || !enteredName.trim()} onClick={() => void saveChoice()}>
+            Save headline
+          </button>
+          {saveError ? <div className="error-banner">{saveError}</div> : null}
+        </div>
+      ) : null}
       {comparison.unavailableReason ? (
         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{comparison.unavailableReason}</div>
       ) : (

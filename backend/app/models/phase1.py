@@ -98,6 +98,12 @@ class ProgrammeProfile(CamelModel):
     rarc_layer_pct: float = 0.0
     rarc_price_pct: float = 0.0
     rarc_total_pct: float = 0.0
+    # The deal's rate-change headline. Power curve unless this deal chooses another basis.
+    # A renewal starts on the power curve again. Stored RARC above is a separate figure.
+    rate_change_basis: str = "power-curve"
+    rate_change_custom_pct: float | None = None
+    rate_change_note: str = ""
+    rate_change_entered_name: str = ""
     prior_year_limit_m: float | None = None
     prior_year_premium_m: float | None = None
     prior_year_rol_pct: float | None = None

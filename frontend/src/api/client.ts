@@ -53,6 +53,10 @@ export interface ProgrammeProfile {
   rarcLayerPct: number;
   rarcPricePct: number;
   rarcTotalPct: number;
+  rateChangeBasis?: string;
+  rateChangeCustomPct?: number | null;
+  rateChangeNote?: string;
+  rateChangeEnteredName?: string;
   priorYearLimitM?: number | null;
   priorYearPremiumM?: number | null;
   priorYearRolPct?: number | null;

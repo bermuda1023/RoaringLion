@@ -78,6 +78,8 @@ class RateChangeViewOut(CamelModel):
     power_curve: list[CurvePointOut] = Field(default_factory=list)
     curve_note: str
     methods: list[RateMethodOut]
+    headline_pct: float | None = None
+    headline_unavailable: str | None = None
 
 
 class ProgrammeRateChange(CamelModel):
@@ -86,7 +88,52 @@ class ProgrammeRateChange(CamelModel):
     prior_treaty_year: int | None = None
     currency: str = "USD"
     unavailable_reason: str | None = None
+    basis: str = "power-curve"
+    headline_label: str = "Power curve (log EL% vs log ROL%)"
+    custom_note: str | None = None
+    entered_name: str | None = None
+    name_unverified: bool = True
+    stored_rarc_pct: float | None = None
+    rarc_note: str | None = None
     views: dict[str, RateChangeViewOut] = Field(default_factory=dict)
+
+
+RATE_CHANGE_BASES = ("power-curve", "matched-el", "same-attachment", "custom")
+
+
+def apply_rate_change_basis(
+    view: RateChangeViewOut,
+    basis: str,
+    *,
+    custom_pct: float | None = None,
+) -> tuple[RateChangeViewOut, float | None, str, str | None]:
+    """Mark the chosen method. Never substitute another method when it cannot be calculated."""
+    chosen_id = basis if basis in RATE_CHANGE_BASES else "power-curve"
+    methods = [
+        method.model_copy(update={"primary": chosen_id != "custom" and method.method_id == chosen_id})
+        for method in view.methods
+    ]
+    chosen = next((method for method in methods if method.method_id == chosen_id), None)
+    if chosen_id == "custom":
+        label = "Manual rate change"
+        if custom_pct is None:
+            headline = None
+            unavailable = "A custom rate change needs a number. No calculated method was substituted."
+        else:
+            headline = round(float(custom_pct), 4)
+            unavailable = None
+    elif chosen is None or chosen.programme_rate_change_pct is None:
+        label = chosen.label if chosen is not None else "Power curve (log EL% vs log ROL%)"
+        headline = None
+        unavailable = f"{label} cannot be calculated. No other method was substituted."
+    else:
+        label = chosen.label
+        headline = chosen.programme_rate_change_pct
+        unavailable = None
+    marked = view.model_copy(
+        update={"methods": methods, "headline_pct": headline, "headline_unavailable": unavailable}
+    )
+    return marked, headline, label, unavailable
 
 
 def _finite(value: float | None) -> float | None:
@@ -196,7 +243,7 @@ def compare_rate_change(current: list[RateChangeLayer], prior: list[RateChangeLa
         _matched_el_method(current, prior),
         _same_attachment_method(current, prior),
     ]
-    return RateChangeViewOut(
+    view_out = RateChangeViewOut(
         view=view,
         prior_layers=prior,
         current_layers=current,
@@ -205,6 +252,8 @@ def compare_rate_change(current: list[RateChangeLayer], prior: list[RateChangeLa
         curve_note=curve_note,
         methods=methods,
     )
+    marked, _headline, _label, _unavailable = apply_rate_change_basis(view_out, "power-curve")
+    return marked
 
 
 def build_programme_rate_change(
@@ -233,18 +282,48 @@ def build_programme_rate_change(
                 f"Cannot compare {current.currency} with {prior.currency} without a conversion."
             ),
         )
+    profile = current.profile
+    basis = (getattr(profile, "rate_change_basis", None) or "power-curve").strip() or "power-curve"
+    if basis not in RATE_CHANGE_BASES:
+        basis = "power-curve"
+    custom_pct = getattr(profile, "rate_change_custom_pct", None)
+    note = (getattr(profile, "rate_change_note", "") or "").strip()
+    entered = (getattr(profile, "rate_change_entered_name", "") or "").strip()
     views: dict[str, RateChangeViewOut] = {}
+    headline_label = "Power curve (log EL% vs log ROL%)"
     for view in _VIEWS:
-        views[view] = compare_rate_change(
+        compared = compare_rate_change(
             layer_rate_points(current_layers, current_views.get(view, [])),
             layer_rate_points(prior_layers, prior_views.get(view, [])),
             view=view,
         )
+        marked, _headline, label, _unavailable = apply_rate_change_basis(
+            compared, basis, custom_pct=custom_pct
+        )
+        views[view] = marked
+        if view == "ADJUSTED":
+            headline_label = label
+    stored_rarc = getattr(profile, "rarc_total_pct", None)
+    adjusted = views.get("ADJUSTED")
+    rarc_note = None
+    if stored_rarc is not None and adjusted is not None and adjusted.headline_pct is not None:
+        if abs(float(stored_rarc) - float(adjusted.headline_pct)) > 0.05:
+            rarc_note = (
+                f"Stored RARC is {float(stored_rarc):.2f}%. "
+                f"The {headline_label} headline is {float(adjusted.headline_pct):.2f}%. "
+                "They are different figures, and the stored RARC was left unchanged."
+            )
     return ProgrammeRateChange(
         prior_programme_id=prior.programme_id,
         prior_programme_name=prior.programme_name,
         prior_treaty_year=prior.treaty_year,
         currency=current.currency or prior.currency,
+        basis=basis,
+        headline_label=headline_label,
+        custom_note=note or None,
+        entered_name=entered or None,
+        stored_rarc_pct=None if stored_rarc is None else float(stored_rarc),
+        rarc_note=rarc_note,
         views=views,
     )
 
@@ -471,7 +550,7 @@ def _curve_method(current: list[RateChangeLayer], knots: list[tuple[float, float
     return _method(
         "curve-interpolation",
         "Programme curve (EL% vs ROL%)",
-        primary=True,
+        primary=False,
         uses_expected_loss=True,
         independent_of_uplift=False,
         note=note,
@@ -519,7 +598,7 @@ def _power_method(
     return _method(
         "power-curve",
         "Power curve (log EL% vs log ROL%)",
-        primary=False,
+        primary=True,
         uses_expected_loss=True,
         independent_of_uplift=False,
         note=note,

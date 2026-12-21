@@ -3700,6 +3700,10 @@ class ContractStore:
                     "prior_year_rol_pct": round(src.rol * 100.0, 2),
                     "prior_year_signed_line": src.signed_line,
                     "rarc_total_pct": req.rarc_total_pct if req.rarc_total_pct is not None else src_prof.rarc_total_pct,
+                    "rate_change_basis": "power-curve",
+                    "rate_change_custom_pct": None,
+                    "rate_change_note": "",
+                    "rate_change_entered_name": "",
                 }
             )
 
