@@ -69,6 +69,7 @@ from app.services.layer_bind import (
     bind_block_reason,
     clear_bound_status_for_renewal,
     default_new_layer_status,
+    layer_counts_in_bound_totals,
     layer_nodes,
     layer_status,
     migrate_bound_deal_layers,
@@ -1610,6 +1611,7 @@ def apply_layer_updates(
 
 
 def _active_rollup_layers(rec: ContractRecord, graph: GraphSpec) -> list[ContractLayer]:
+    nodes_by_id = {n.node_id: n for n in graph.nodes}
     all_layers = [
         l for l in graph_layers(
             graph,
@@ -1620,7 +1622,10 @@ def _active_rollup_layers(rec: ContractRecord, graph: GraphSpec) -> list[Contrac
             deal_status=rec.status,
             sim_set_id=rec.sim_set_id,
         )
-        if l.limit
+        if l.limit and layer_counts_in_bound_totals(
+            rec.status,
+            nodes_by_id[l.node_id].params if l.node_id in nodes_by_id else {},
+        )
     ]
     linked_ids = {
         str(n.params.get("layerNodeId") or n.params.get("layerId") or "").strip()
@@ -2085,6 +2090,7 @@ class ContractStore:
                 graph = GraphSpec(**json.loads(rec.graph_json))
                 if migrate_bound_deal_layers(rec.programme_id, graph, rec.status):
                     rec.graph_json = graph.model_dump_json()
+                    _roll_up_layers(rec, graph)
                     changed_any = True
             if changed_any:
                 db.commit()
@@ -3362,6 +3368,7 @@ class ContractStore:
                 })
                 rec.graph_json = graph.model_dump_json()
                 rec.status = ProgrammeStatus.BOUND.value
+                _roll_up_layers(rec, graph)
                 rec.version += 1
                 rec.content_hash = canonical_hash({
                     "programme_id": rec.programme_id,

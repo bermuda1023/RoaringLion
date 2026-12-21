@@ -80,6 +80,23 @@ def is_bound_layer_status(status: ProgrammeStatus | str) -> bool:
     return deal_status_of(status) in BOUND_LAYER_STATUSES
 
 
+def layer_counts_in_bound_totals(deal_status: ProgrammeStatus | str, node_params: dict) -> bool:
+    """Bound lists and totals count a layer only when that layer itself is Bound.
+
+    A deal that is not Bound keeps its existing layer set. On a Bound deal, a
+    Quoted, Declined, or otherwise unbound layer stays off the bound totals.
+    """
+    deal = deal_status_of(deal_status)
+    if deal not in BOUND_DEAL_STATUSES:
+        return True
+    stored = _status_value(node_params.get("status"))
+    # Graphs that have not been migrated yet have no layer status. Startup
+    # migration writes Bound or Quoted before totals are served.
+    if stored is None:
+        return True
+    return stored in BOUND_LAYER_STATUSES
+
+
 def layer_nodes(graph: GraphSpec) -> list:
     return [n for n in graph.nodes if n.node_type in LAYER_TYPES]
 

@@ -9,6 +9,7 @@ import numpy as np
 
 from app.models.domain import PricingEconomics
 from app.models.enums import ContractDirection, NodeType, is_hedge_direction
+from app.services.layer_bind import layer_counts_in_bound_totals, layer_status
 
 LAYER_NODE_TYPES = (
     NodeType.OCC_XL,
@@ -566,6 +567,8 @@ def extract_rollup_layers(
             target_layer = next((n for n in target_layers if n.node_id == wanted_lid), None)
             if target_layer is None:
                 continue
+            if not layer_counts_in_bound_totals(target_prog.status, target_layer.params):
+                continue
             target_key = (target_prog.programme_id, target_layer.node_id)
             if target_key in claimed_targets:
                 continue
@@ -662,7 +665,7 @@ def extract_rollup_layers(
                     programme_id=target_prog.programme_id,
                     cedent_name=target_prog.cedent_name,
                     programme_name=target_prog.programme_name,
-                    status=getattr(target_prog.status, "value", str(target_prog.status)),
+                    status=layer_status(target_layer.params, target_prog.status).value,
                     region_perils=list(target_prog.region_perils),
                     layer_id=target_layer.node_id,
                     layer_code=str(target_layer.params.get("layerCode") or "").strip(),
@@ -703,6 +706,8 @@ def extract_rollup_layers(
             if node.node_type not in ROLLUP_TERM_TYPES:
                 continue
             if (prog.programme_id, node.node_id) in claimed_targets:
+                continue
+            if not layer_counts_in_bound_totals(prog.status, node.params):
                 continue
             if node.node_type == NodeType.CASCADING_TOWER:
                 kernel_share, prem_1x, _, _, _ = cascade_participation(node, 1.0)
@@ -757,7 +762,7 @@ def extract_rollup_layers(
                     programme_id=prog.programme_id,
                     cedent_name=prog.cedent_name,
                     programme_name=prog.programme_name,
-                    status=getattr(prog.status, "value", str(prog.status)),
+                    status=layer_status(node.params, prog.status).value,
                     region_perils=list(prog.region_perils),
                     layer_id=node.node_id,
                     layer_code=str(node.params.get("layerCode") or "").strip(),

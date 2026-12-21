@@ -178,9 +178,9 @@ def _book_row(**overrides) -> dict:
     return row
 
 
-def test_engine_revisions_are_five():
-    assert SOLVER_ENGINE_REV == 5
-    assert RETRO_ENGINE_REV == 5
+def test_engine_revisions_are_six():
+    assert SOLVER_ENGINE_REV == 6
+    assert RETRO_ENGINE_REV == 6
 
 
 def test_m04_package_layer_accepts_proportional_and_ilw(monkeypatch):

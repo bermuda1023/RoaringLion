@@ -676,8 +676,12 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
     def _kept(node_id: str) -> bool:
         return wired is None or node_id in wired
 
+    from app.services.layer_bind import layer_counts_in_bound_totals
+
     for idx, node in enumerate(contract.graph.nodes):
         if not _kept(node.node_id):
+            continue
+        if not layer_counts_in_bound_totals(contract.status, node.params or {}):
             continue
         p = node.params or {}
         code = str(p.get("layerCode") or f"L{idx + 1}")

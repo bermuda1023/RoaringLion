@@ -30,6 +30,7 @@ from app.models.enums import (
     ViewOfRisk,
     is_hedge_direction,
 )
+from app.services.layer_bind import layer_counts_in_bound_totals
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_files import files_from_keys
 from app.services.our_share import layer_our_amount, programme_our_amount
@@ -265,7 +266,12 @@ def select_unl_snapshot_contracts(
 
 
 def _layer_nodes(deal: Any) -> list[Any]:
-    return [n for n in deal.graph.nodes if n.node_type in LAYER_NODE_TYPES]
+    status = getattr(deal, "status", "")
+    return [
+        n
+        for n in deal.graph.nodes
+        if n.node_type in LAYER_NODE_TYPES and layer_counts_in_bound_totals(status, n.params or {})
+    ]
 
 
 def programme_in_rollup_scope(deal: Any, scope: PortfolioScope) -> bool:
@@ -823,6 +829,8 @@ def _rolled_up_programme_events(
             target_layer = next((n for n in target_layers if n.node_id == wanted_lid), None)
             if target_layer is None:
                 continue
+            if not layer_counts_in_bound_totals(target_prog.status, target_layer.params or {}):
+                continue
             key = (target_prog.programme_id, target_layer.node_id)
             if key in claimed:
                 continue
@@ -844,6 +852,8 @@ def _rolled_up_programme_events(
     else:
         for node in prog.graph.nodes:
             if node.node_type not in ROLLUP_TERM_TYPES:
+                continue
+            if not layer_counts_in_bound_totals(prog.status, node.params or {}):
                 continue
             contrib = ev_map[node.node_id]
             total = contrib.copy() if total is None else (total + contrib)
