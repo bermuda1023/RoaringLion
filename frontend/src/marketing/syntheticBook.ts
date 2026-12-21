@@ -80,7 +80,8 @@ export interface LayerQuote {
   attachment: number;
   limit: number;
   expectedLoss: number;
-  rateOnLine: number;
+  /** Expected layer loss divided by limit. This is loss on line, not premium over limit. */
+  lossOnLine: number;
   lossAt100: number;
   lossAt250: number;
   groundUpAt100: number;
@@ -104,7 +105,7 @@ export function quoteLayer(
     attachment,
     limit,
     expectedLoss,
-    rateOnLine: limit > 0 ? expectedLoss / limit : 0,
+    lossOnLine: limit > 0 ? expectedLoss / limit : 0,
     lossAt100: layerPayment(groundUpAt100, attachment, limit),
     lossAt250: layerPayment(groundUpAt250, attachment, limit),
     groundUpAt100,
@@ -151,5 +152,5 @@ export function layerReadout(quote: LayerQuote): string {
     quote.lossAt250 >= quote.limit - 0.05
       ? 'At 1-in-250 the layer is exhausted.'
       : `At 1-in-250 the layer pays ${formatMillions(quote.lossAt250)} million.`;
-  return `${quote.peril.label} on this window expects ${formatMillions(quote.expectedLoss)} million dollars on the largest event in a year, a technical rate on line of ${formatPercent(quote.rateOnLine)}. ${at100} ${at250}`;
+  return `${quote.peril.label} on this window expects ${formatMillions(quote.expectedLoss)} million dollars on the largest event in a year, a loss on line of ${formatPercent(quote.lossOnLine)}. ${at100} ${at250}`;
 }

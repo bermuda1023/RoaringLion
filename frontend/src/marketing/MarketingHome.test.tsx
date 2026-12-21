@@ -89,6 +89,8 @@ describe('MarketingHome', () => {
       });
     }
     expect(screen.getByRole('link', { name: 'Open Structuring Studio' }).getAttribute('href')).toBe('/structuring');
+    expect(screen.getByRole('figure', { name: /Structuring graph from ground-up severity/ }).textContent).toContain('Loss on line');
+    expect(document.body.textContent).not.toMatch(/rate on line 2\.6/i);
     expect(screen.getByRole('heading', { level: 2, name: 'Place the storm on the exposure' })).toBeTruthy();
     const mapFigure = screen.getByRole('figure', { name: /Hurricane wind field making landfall on Florida counties/ });
     expect(mapFigure.textContent).toContain('Wind field');

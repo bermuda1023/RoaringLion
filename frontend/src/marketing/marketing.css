@@ -304,7 +304,7 @@ html.kraken-marketing {
   padding: 0;
   overflow: hidden;
   color: #f7fafc;
-  background: #061018 url('/media/kraken-hero-poster.jpg') center / cover no-repeat;
+  background: #061018 url('/media/kraken-hero-poster.jpg') center 92% / cover no-repeat;
 }
 
 .hero-film-media {
@@ -317,9 +317,11 @@ html.kraken-marketing {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: center center;
+  object-position: center 92%;
   display: block;
-  background: #061018 url('/media/kraken-hero-poster.jpg') center / cover no-repeat;
+  transform: scale(1.62);
+  transform-origin: center 92%;
+  background: #061018 url('/media/kraken-hero-poster.jpg') center 92% / cover no-repeat;
 }
 
 .hero-film-top,
@@ -332,20 +334,22 @@ html.kraken-marketing {
 
 .hero-film-top {
   top: 0;
-  height: 9.5rem;
-  background: linear-gradient(to bottom, rgba(4, 10, 18, 0.72), rgba(4, 10, 18, 0));
+  height: 10.5rem;
+  background: linear-gradient(to bottom, rgba(4, 10, 18, 0.98) 0%, rgba(4, 10, 18, 0.94) 58%, rgba(4, 10, 18, 0.35) 82%, rgba(4, 10, 18, 0) 100%);
 }
 
 .hero-film-shade {
-  bottom: 0;
-  height: 58%;
-  background: linear-gradient(
-    to top,
-    rgba(4, 10, 18, 0.94) 0%,
-    rgba(4, 10, 18, 0.72) 38%,
-    rgba(4, 10, 18, 0.18) 72%,
-    rgba(4, 10, 18, 0) 100%
-  );
+  inset: 0;
+  height: auto;
+  background:
+    linear-gradient(to right, rgba(4, 10, 18, 0.92) 0%, rgba(4, 10, 18, 0.62) 36%, rgba(4, 10, 18, 0.28) 62%, rgba(4, 10, 18, 0.42) 100%),
+    linear-gradient(
+      to top,
+      rgba(4, 10, 18, 0.97) 0%,
+      rgba(4, 10, 18, 0.78) 34%,
+      rgba(4, 10, 18, 0.42) 62%,
+      rgba(4, 10, 18, 0.22) 100%
+    );
 }
 
 .hero-film .hero-copy {
@@ -996,6 +1000,16 @@ html.kraken-marketing {
     padding: 0;
   }
 
+  .hero-video {
+    transform: scale(1.78);
+    object-position: center 96%;
+    transform-origin: center 96%;
+  }
+
+  .hero-film-top {
+    height: 12.5rem;
+  }
+
   .hero-film .hero-copy {
     max-width: 22rem;
     padding: 0 5vw calc(1.5rem + env(safe-area-inset-bottom));
@@ -1295,6 +1309,67 @@ html.kraken-marketing {
   font-size: 13px;
 }
 
+.tour-graph .react-flow__handle {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tour-graph-compact {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.85rem 0.8rem 1rem;
+  background:
+    radial-gradient(circle, rgba(12, 35, 64, 0.16) 0.9px, transparent 1px) 0 0 / 18px 18px,
+    #f6f9fc;
+}
+
+.tour-graph-compact article {
+  padding: 0.7rem 0.8rem;
+  background: #f7fafc;
+  border: 1px solid #c5d4e0;
+  border-left: 4px solid #6e9cd4;
+  color: #0c2340;
+}
+
+.tour-graph-compact article.is-uplift { border-left-color: #90939b; }
+.tour-graph-compact article.is-occ { border-left-color: #d4899e; }
+.tour-graph-compact article.is-quote { border-left-color: #5bb49f; }
+
+.tour-graph-compact strong,
+.tour-graph-compact span {
+  display: block;
+}
+
+.tour-graph-compact span {
+  color: #3d5568;
+  font-size: var(--kh-sm);
+}
+
+.tour-graph-compact .tour-branch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.55rem;
+}
+
+.tour-graph-compact .tour-wires {
+  display: block;
+  width: 100%;
+  height: 2.1rem;
+}
+
+.tour-graph-compact .tour-wires path {
+  fill: none;
+  stroke: #7f97aa;
+  stroke-width: 1.6;
+}
+
+.tour-graph-compact .tour-wires text {
+  fill: #0c2340;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
+}
+
 .tour-lens {
   position: relative;
   height: 22rem;
@@ -1360,7 +1435,8 @@ html.kraken-marketing {
   }
 
   .tour-graph {
-    height: 16.5rem;
+    height: auto;
+    min-height: 0;
   }
 }
 
@@ -1726,18 +1802,15 @@ html.kraken-marketing {
   background: #f4f8fb;
 }
 
-.studio-canvas {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.05fr);
-  grid-template-rows: auto auto auto;
-  gap: 0.7rem 1.5rem;
-  align-items: stretch;
-  min-height: 18.5rem;
-  padding: 1.15rem 1rem 1.25rem;
-  background-color: #eef4f8;
-  background-image: radial-gradient(rgba(12, 35, 64, 0.16) 0.85px, transparent 0.95px);
-  background-size: 18px 18px;
+.studio-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #eef4f8;
+}
+
+.fig-studio .studio-svg-narrow {
+  display: none;
 }
 
 .studio-node {
@@ -1926,6 +1999,14 @@ html.kraken-marketing {
 .kraken-home .g-filter { border-left-color: #90939b; }
 .kraken-home .g-layer { border-left-color: #d4899e; }
 .kraken-home .g-price { border-left-color: #5bb49f; }
+
+.fig-caption {
+  margin: 0;
+  padding: 0.75rem 1.1rem 0;
+  color: #3d5568;
+  font-size: var(--kh-sm);
+  font-weight: 500;
+}
 
 .fig-meta {
   display: flex;
@@ -2223,25 +2304,12 @@ html.kraken-marketing {
 }
 
 @media (max-width: 720px) {
-  .studio-canvas {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: none;
-    gap: 0.65rem;
-    min-height: 0;
-    padding: 0.9rem;
+  .fig-studio .studio-svg-wide {
+    display: none;
   }
 
-  .studio-node,
-  .studio-source,
-  .studio-filter,
-  .studio-occ,
-  .studio-agg,
-  .studio-price {
-    position: static;
-    grid-column: 1;
-    grid-row: auto;
-    width: auto;
+  .fig-studio .studio-svg-narrow {
+    display: block;
   }
 
   .studio-readout,

@@ -6,7 +6,6 @@ import { SyntheticDemo } from './SyntheticDemo';
 import { PERILS, formatMillions, formatPercent, quoteLayer, severityFactor } from './syntheticBook';
 import {
   OPTIMIZER_MODEL,
-  bookResult,
   evaluateLine,
   peakLine,
   portfolioCurve,
@@ -62,34 +61,69 @@ function StructuringFigure() {
   const wind = PERILS[0];
   const unadjusted = quoteLayer(wind, 40, 160, 'UNADJUSTED');
   const adjusted = quoteLayer(wind, 40, 160, 'ADJUSTED');
+  const node = (x: number, y: number, w: number, title: string, detail: string, accent: string, compact = false) => (
+    <g key={`${title}-${x}-${y}`}>
+      <rect x={x} y={y} width={w} height="58" fill="#f7fafc" stroke="#c5d4e0" />
+      <rect x={x} y={y} width="4" height="58" fill={accent} />
+      <text x={x + (compact ? 10 : 14)} y={y + 24} fill="#0c2340" fontSize={compact ? 13 : 15} fontWeight="700" fontFamily="IBM Plex Sans, system-ui, sans-serif">
+        {title}
+      </text>
+      <text x={x + (compact ? 10 : 14)} y={y + 44} fill="#3d5568" fontSize={compact ? 13 : 14} fontWeight="500" fontFamily="IBM Plex Sans, system-ui, sans-serif">
+        {detail}
+      </text>
+    </g>
+  );
+
   return (
     <figure className="fig fig-studio" aria-label="Structuring graph from ground-up severity through occurrence and aggregate layers to the price">
       <div className="studio-chrome">
         <span>Structuring Studio</span>
         <span>Occurrence and aggregate</span>
       </div>
-      <div className="studio-canvas">
-        <div className="studio-node studio-source">
-          <strong>Ground-up severity</strong>
-          <span>Windstorm catalogue</span>
-        </div>
-        <div className="studio-node studio-filter">
-          <strong>Severity loads</strong>
-          <span>Factor {severityFactor('ADJUSTED').toFixed(3)}</span>
-        </div>
-        <div className="studio-node studio-occ">
-          <strong>Occurrence layer</strong>
-          <span>160 xs 40</span>
-        </div>
-        <div className="studio-node studio-agg">
-          <strong>Aggregate layer</strong>
-          <span>Same graph, second view</span>
-        </div>
-        <div className="studio-node studio-price">
-          <strong>Pricing output</strong>
-          <span>Rate on line {formatPercent(adjusted.rateOnLine)}</span>
-        </div>
-      </div>
+      <svg className="fig-svg studio-svg studio-svg-wide" viewBox="0 0 720 292" role="img" aria-label="Ground-up severity connects to severity loads, the occurrence layer, and the aggregate layer, and those three connect to the pricing output">
+        <defs>
+          <pattern id="studio-dots" width="18" height="18" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="0.9" fill="rgba(12, 35, 64, 0.16)" />
+          </pattern>
+        </defs>
+        <rect width="720" height="292" fill="#eef4f8" />
+        <rect width="720" height="292" fill="url(#studio-dots)" />
+        <g fill="none" stroke="#7f97aa" strokeWidth="1.6">
+          <path d="M196 146 C 228 146, 228 47, 258 47" />
+          <path d="M196 146 H258" />
+          <path d="M196 146 C 228 146, 228 245, 258 245" />
+          <path d="M448 47 C 480 47, 480 146, 512 146" />
+          <path d="M448 146 H512" />
+          <path d="M448 245 C 480 245, 480 146, 512 146" />
+        </g>
+        {node(24, 117, 172, 'Ground-up severity', 'Windstorm catalogue', '#6e9cd4')}
+        {node(258, 18, 190, 'Severity loads', `Factor ${severityFactor('ADJUSTED').toFixed(3)}`, '#90939b')}
+        {node(258, 117, 190, 'Occurrence layer', '160 xs 40', '#d4899e')}
+        {node(258, 216, 190, 'Aggregate layer', 'Same graph, second view', '#d4899e')}
+        {node(512, 117, 184, 'Pricing output', `Loss on line ${formatPercent(adjusted.lossOnLine)}`, '#5bb49f')}
+      </svg>
+      <svg className="fig-svg studio-svg studio-svg-narrow" viewBox="0 0 360 430" role="img" aria-label="Ground-up severity connects to severity loads, the occurrence layer, and the aggregate layer, and those three connect to the pricing output">
+        <defs>
+          <pattern id="studio-dots-narrow" width="18" height="18" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="0.9" fill="rgba(12, 35, 64, 0.16)" />
+          </pattern>
+        </defs>
+        <rect width="360" height="430" fill="#eef4f8" />
+        <rect width="360" height="430" fill="url(#studio-dots-narrow)" />
+        <g fill="none" stroke="#7f97aa" strokeWidth="1.6">
+          <path d="M180 76 V98 H62 V118" />
+          <path d="M180 76 V118" />
+          <path d="M180 76 V98 H298 V118" />
+          <path d="M62 176 V198 H180 V220" />
+          <path d="M180 176 V220" />
+          <path d="M298 176 V198 H180 V220" />
+        </g>
+        {node(30, 18, 300, 'Ground-up severity', 'Windstorm catalogue', '#6e9cd4')}
+        {node(8, 118, 108, 'Severity loads', `Factor ${severityFactor('ADJUSTED').toFixed(3)}`, '#90939b', true)}
+        {node(126, 118, 108, 'Occurrence', '160 xs 40', '#d4899e', true)}
+        {node(244, 118, 108, 'Aggregate', 'Second view', '#d4899e', true)}
+        {node(30, 220, 300, 'Pricing output', `Loss on line ${formatPercent(adjusted.lossOnLine)}`, '#5bb49f')}
+      </svg>
       <div className="studio-readout">
         <div>
           <span>Unadjusted expected loss</span>
@@ -114,7 +148,6 @@ function curvePath(points: { x: number; y: number }[]): string {
 
 function PortfolioFigure() {
   const curve = portfolioCurve();
-  const book = bookResult();
   const width = 640;
   const height = 340;
   const left = 58;
@@ -143,7 +176,12 @@ function PortfolioFigure() {
         <rect width={width} height={height} fill="#f4f8fb" />
         <rect x={xAt(100)} y={top} width={right - xAt(100)} height={bottom - top} fill="rgba(12, 35, 64, 0.05)" />
         {[0.25, 0.5, 0.75, 1].map((tick) => (
-          <path key={tick} d={`M${left} ${yAt(maxLoss * tick)} H${right}`} fill="none" stroke="#d5e2ec" />
+          <g key={tick}>
+            <path d={`M${left} ${yAt(maxLoss * tick)} H${right}`} fill="none" stroke="#d5e2ec" />
+            <text x={left - 8} y={yAt(maxLoss * tick) + 4} textAnchor="end" fill="#3d5568" fontSize="12" fontFamily="IBM Plex Sans, system-ui, sans-serif">
+              {formatMillions(maxLoss * tick)}
+            </text>
+          </g>
         ))}
         <path d={`M${left} ${top} V${bottom} H${right}`} fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
         <path d={area} fill="rgba(12, 35, 64, 0.08)" />
@@ -155,10 +193,10 @@ function PortfolioFigure() {
             1-in-{point.returnPeriod}
           </text>
         ))}
-        <text x={left} y="322" fill="#3d5568" fontSize="14" fontFamily="IBM Plex Sans, system-ui, sans-serif">
-          1-in-250 tail {book.gross.tvar250} million without hedges, {book.net.tvar250} with hedges
-        </text>
       </svg>
+      <p className="fig-caption">
+        1-in-250 aggregate exceedance {(curve.find((point) => point.returnPeriod === 250)?.aepB ?? 0).toFixed(1)} million, {(curve.find((point) => point.returnPeriod === 250)?.aepA ?? 0).toFixed(1)} with hedges. Axis labels are loss in millions.
+      </p>
       <div className="fig-meta">
         <span className="swatch swatch-agg">Aggregate</span>
         <span className="swatch swatch-occ">Occurrence</span>
@@ -173,9 +211,7 @@ function OptimizerFigure() {
   const peak = peakLine('tail');
   const signed = evaluateLine(OPTIMIZER_MODEL.signedLine);
   const lines = [...new Set([20, 40, peak.line, 60, 80, 100])].sort((a, b) => a - b);
-  const scores = lines.map((line) => evaluateLine(line).perTail);
-  const low = Math.min(...scores);
-  const high = Math.max(...scores);
+  const high = Math.max(...lines.map((line) => evaluateLine(line).perTail));
   return (
     <figure className="fig fig-line" aria-label="Line search for profit per 1-in-250 tail, with the recommended line and the signed line marked">
       <div className="studio-chrome">
@@ -198,7 +234,7 @@ function OptimizerFigure() {
         <ol className="line-ladder">
           {lines.map((line) => {
             const point = evaluateLine(line);
-            const width = `${18 + ((point.perTail - low) / Math.max(high - low, 0.0001)) * 82}%`;
+            const width = `${Math.max(8, (point.perTail / high) * 100)}%`;
             return (
               <li key={line} className={line === peak.line ? 'is-peak' : line === signed.line ? 'is-signed' : undefined}>
                 <span>{line}%</span>

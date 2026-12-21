@@ -11,7 +11,7 @@ const MODELS = [
     formulas: [
       { name: 'Rockafellar-Uryasev', math: <>α + (1/k) Σ z<sub>s</sub> ≤ budget, and z<sub>s</sub> ≥ max(L<sub>s</sub>(w) − α, 0).</> },
       { name: 'Dinkelbach', math: <>maximize profit(w) − λ · TVaR(w), then replace λ with that ratio.</> },
-      { name: 'Charnes-Cooper Sharpe', math: <>minimize wᵀΣw subject to expected profit at least μ.</> },
+      { name: 'Sharpe', math: <>maximize profit(w) / √(wᵀΣw). The frontier minimizes wᵀΣw subject to expected profit at least μ.</> },
     ],
     notes: [
       'Kelley cuts restore a positive-semidefinite covariance. Σ includes stochastic reinstatement premium.',
@@ -41,9 +41,9 @@ const MODELS = [
     href: '/structuring',
     link: 'Open Structuring Studio',
     title: 'Price every event through the treaty graph',
-    copy: 'The Rust kernel prices each trial event by event, from 100,000 to 1,000,000 year-event loss tables. Occurrence and aggregate excess of loss apply paid reinstatements and stochastic reinstatement premium. An event below the franchise pays nothing. Surplus share cedes a proportional slice above retention. A drop-down tower keeps the retained corridor until the underlying limit is actually used. An industry-loss warranty erodes its limit in chronological order.',
+    copy: 'The Rust kernel prices each trial event by event, on year-event loss tables of up to 1,000,000 trials. Occurrence and aggregate excess of loss apply paid reinstatements and stochastic reinstatement premium. An event below the franchise pays nothing. Surplus share cedes a proportional slice above retention. A drop-down tower keeps the retained corridor until the underlying limit is actually used. An industry-loss warranty erodes its limit in chronological order.',
     formulas: [
-      { name: 'Occurrence', math: <>min(max(X − A, 0), L), and zero when X is below the franchise. The year stops at (1 + n) L.</> },
+      { name: 'Occurrence', math: <>min(max(X − A, 0), L) × placed share, and zero when X is below the franchise. The year stops at (1 + n) L.</> },
       { name: 'Surplus', math: <>θ = min(lines / (lines + 1), max(0, (V − R) / V)), then min(lines × R, θ × X) × placed share.</> },
       { name: 'Reinstatement premium', math: <>(newly reinstated / L) × RIP rate × deposit × placed share.</> },
     ],
@@ -76,10 +76,10 @@ const MODELS = [
     href: '/exposuremap',
     link: 'Open the map',
     title: 'Place wind on the exposure from the track',
-    copy: 'The map builds a Holland radial profile from Vmax, Rmax, and the Holland B shape. Translation adds a right-of-track boost anchored at Vmax. Outside Rmax the profile starts at that same peak and decays, so the field is continuous at the eyewall. Track segments interpolate intensity along the path. County aggregates sum insured value inside each wind-speed band.',
+    copy: 'The map holds wind at the eyewall value inside Rmax, then decays a Holland profile from that peak using Vmax, Rmax, and the Holland B shape. Translation adds a right-of-track term anchored at Vmax, so the peak stays Vmax. Outside Rmax the profile starts at that same peak and decays, so the field is continuous at the eyewall. Track segments interpolate intensity along the path. County aggregates sum insured value inside each wind-speed band.',
     formulas: [
       { name: 'Holland', math: <>V(r) = Vmax √[(Rmax / r)<sup>B</sup> exp(1 − (Rmax / r)<sup>B</sup>)].</> },
-      { name: 'Right-of-track boost', math: <>½ Vt cos(bearing − (heading + 90°)), added in full inside Rmax.</> },
+      { name: 'Right-of-track boost', math: <>½ Vt [cos(bearing − (heading + 90°)) − 1], zero at the right-front eyewall so the peak stays Vmax.</> },
       { name: 'Outside Rmax', math: <>V = Vsym + boost × (Vsym / Vmax), so the profile meets the eyewall value.</> },
     ],
     notes: [
@@ -199,15 +199,15 @@ function SeverityFigure() {
 
 function WindFigure() {
   return (
-    <figure className="fig models-fig" aria-label="Holland radial wind profile peaking at Rmax, with a stronger right-of-track curve">
+    <figure className="fig models-fig" aria-label="Wind held at the eyewall through Rmax, then decaying, with a stronger right-of-track curve">
       <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
         <rect width="640" height="340" fill="#f4f8fb" />
         <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#d5e2ec" strokeWidth="1" />
         <path d="M56 28 V292 H604" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
         <path d="M248 40 V292" fill="none" stroke="#8aa0b3" strokeWidth="1.2" strokeDasharray="4 3.5" />
-        <path d="M72 248 C 120 236, 168 168, 248 72 C 292 118, 360 176, 448 214 S 560 248, 592 258" fill="none" stroke="#0c2340" strokeWidth="2.4" />
-        <path d="M72 256 C 124 246, 176 188, 248 96 C 300 138, 372 196, 456 228 S 564 258, 592 266" fill="none" stroke="#c46b86" strokeWidth="2.2" />
-        <circle cx="248" cy="72" r="5" fill="#0c2340" />
+        <path d="M72 78 H248 C 292 118, 360 176, 448 214 S 560 248, 592 258" fill="none" stroke="#0c2340" strokeWidth="2.4" />
+        <path d="M72 102 H248 C 300 138, 372 196, 456 228 S 564 258, 592 266" fill="none" stroke="#c46b86" strokeWidth="2.2" />
+        <circle cx="248" cy="78" r="5" fill="#0c2340" />
       </svg>
       <div className="fig-meta">
         <span className="swatch swatch-agg">Right of track</span>

@@ -1,10 +1,11 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { Background, Position, ReactFlow, ReactFlowProvider, useReactFlow, type Edge, type Node } from '@xyflow/react';
+import { Background, Handle, Position, ReactFlow, ReactFlowProvider, useReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { ParetoFrontierChart, type FrontierExplorerPoint, type PortfolioMetricsSnapshot } from '../components/OptimizerCharts';
 import { PortfolioCompareEpChart } from '../components/PortfolioEpChart';
 import { nodeAccent } from '../utils/nodeAccent';
 import { PERILS, formatMillions, formatPercent, quoteLayer, severityFactor } from './syntheticBook';
+import { useMediaQuery } from './useMedia';
 import {
   OPTIMIZER_AIMS,
   OPTIMIZER_MODEL,
@@ -178,7 +179,7 @@ function nodeChrome(nodeType: string, selected: boolean, quiet: boolean): React.
     borderBottom: `2px solid ${edge}`,
     borderLeft: `4px solid ${accent}`,
     boxShadow: selected ? '0 0 0 4px rgba(23, 55, 98, 0.28)' : '0 8px 18px rgba(12, 35, 64, 0.08)',
-    opacity: quiet ? 0.4 : 1,
+    opacity: quiet ? 0.88 : 1,
     transition: 'opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1)',
     width: 220,
     textAlign: 'left',
@@ -211,7 +212,7 @@ function StructuringStage({
     <Bench
       section="Structuring"
       title="Structuring Studio"
-      decision={`Quote Northwater Wind occurrence XL on the ${named} catalogue. Expected loss ${money(quote.expectedLoss)}, rate on line ${formatPercent(quote.rateOnLine)}.`}
+      decision={`Quote Northwater Wind occurrence XL on the ${named} catalogue. Expected loss ${money(quote.expectedLoss)}, loss on line ${formatPercent(quote.lossOnLine)}.`}
     >
       <div className="bench-controls" role="group" aria-label="View of risk">
         {(['UNADJUSTED', 'ADJUSTED'] as const).map((option) => (
@@ -222,9 +223,7 @@ function StructuringStage({
       </div>
       <p className="graph-step" aria-live="polite">{GRAPH_STEP[focus]}</p>
       <div className="tour-graph">
-        <ReactFlowProvider>
-          <StructuringCanvas view={view} reduced={reduced} focus={focus} />
-        </ReactFlowProvider>
+        <StructuringCanvas view={view} reduced={reduced} focus={focus} />
       </div>
       <p className="bench-note">
         Adjusted multiplies ground-up loss by growth 1.08, insurance-to-value 1.05, and loss-adjustment expense 1.04.
@@ -243,6 +242,20 @@ const GRAPH_STEP: Record<(typeof GRAPH_STOPS)[number], string> = {
   quote: 'Following the pricing output',
 };
 
+function TourNode({ data }: NodeProps) {
+  return (
+    <>
+      <Handle type="target" id="left" position={Position.Left} />
+      <Handle type="target" id="top" position={Position.Top} />
+      <Handle type="source" id="right" position={Position.Right} />
+      <Handle type="source" id="bottom" position={Position.Bottom} />
+      {data.label as ReactNode}
+    </>
+  );
+}
+
+const TOUR_NODE_TYPES = { tour: TourNode };
+
 function StructuringCanvas({
   view,
   reduced,
@@ -252,38 +265,69 @@ function StructuringCanvas({
   reduced: boolean;
   focus: string;
 }) {
+  const compact = useMediaQuery('(max-width: 720px)');
   const unadjusted = quoteLayer(WIND, 40, 160, 'UNADJUSTED');
   const adjusted = quoteLayer(WIND, 40, 160, 'ADJUSTED');
   const quiet = (id: string) => !reduced && focus !== id;
   const figure = (unadj: string, adj: string) => (
     <div style={{ marginTop: 4, fontWeight: 400 }}>
-      <span style={{ fontWeight: view === 'UNADJUSTED' ? 700 : 500 }}>Unadj {unadj}</span>
-      <span> · </span>
-      <span style={{ fontWeight: view === 'ADJUSTED' ? 700 : 500 }}>Adj {adj}</span>
+      <div style={{ fontWeight: view === 'UNADJUSTED' ? 700 : 500 }}>Unadj {unadj}</div>
+      <div style={{ fontWeight: view === 'ADJUSTED' ? 700 : 500 }}>Adj {adj}</div>
     </div>
   );
+  if (compact) {
+    return (
+      <div className="tour-graph-compact" aria-label="Structuring graph for a synthetic occurrence layer">
+        <article>
+          <strong>Northwater Wind</strong>
+          <span>Ground-up severity</span>
+        </article>
+        <svg className="tour-wires" viewBox="0 0 320 36" aria-hidden="true">
+          <path d="M160 0 V12 H80 V36" />
+          <path d="M160 0 V12 H240 V36" />
+          <text x="80" y="28" textAnchor="middle">adjusted</text>
+          <text x="240" y="28" textAnchor="middle">unadjusted</text>
+        </svg>
+        <div className="tour-branch">
+          <article className="is-uplift">
+            <strong>Growth, ITV, LAE</strong>
+            <span>Unadj 1.000 · Adj {severityFactor('ADJUSTED').toFixed(3)}</span>
+          </article>
+          <article className="is-occ">
+            <strong>Occurrence XL 160 xs 40</strong>
+            <span>Unadj {money(unadjusted.expectedLoss)} · Adj {money(adjusted.expectedLoss)}</span>
+          </article>
+        </div>
+        <svg className="tour-wires" viewBox="0 0 320 28" aria-hidden="true">
+          <path d="M80 0 V14 H240 V0" />
+          <path d="M240 14 V28" />
+        </svg>
+        <article className="is-quote">
+          <strong>Pricing output</strong>
+          <span>Loss on line · Unadj {formatPercent(unadjusted.lossOnLine)} · Adj {formatPercent(adjusted.lossOnLine)}</span>
+        </article>
+      </div>
+    );
+  }
   const nodes: Node[] = [
     {
       id: 'src',
-      type: 'input',
-      sourcePosition: Position.Right,
-      position: { x: 16, y: 118 },
+      type: 'tour',
+      position: { x: 8, y: 128 },
       style: nodeChrome('LOSS_SOURCE', focus === 'src', quiet('src')),
       data: { label: <div><div>Northwater Wind</div><div style={{ marginTop: 4, fontWeight: 400 }}>Ground-up severity</div></div> },
     },
     {
       id: 'uplift',
-      sourcePosition: Position.Right,
-      targetPosition: Position.Left,
-      position: { x: 290, y: 28 },
+      type: 'tour',
+      position: { x: 292, y: 8 },
       style: nodeChrome('UPLIFT', focus === 'uplift', quiet('uplift')),
       data: { label: <div><div>Growth, ITV, LAE</div>{figure('1.000', severityFactor('ADJUSTED').toFixed(3))}</div> },
     },
     {
       id: 'occ',
-      sourcePosition: Position.Right,
-      targetPosition: Position.Left,
-      position: { x: 290, y: 196 },
+      type: 'tour',
+      position: { x: 292, y: 214 },
       style: nodeChrome('OCC_XL', focus === 'occ', quiet('occ')),
       data: {
         label: (
@@ -296,47 +340,52 @@ function StructuringCanvas({
     },
     {
       id: 'quote',
-      type: 'output',
-      targetPosition: Position.Left,
-      position: { x: 580, y: 118 },
-      style: nodeChrome('PRICING_OUTPUT', focus === 'quote', quiet('quote')),
+      type: 'tour',
+      position: { x: 572, y: 128 },
+      style: { ...nodeChrome('PRICING_OUTPUT', focus === 'quote', quiet('quote')), width: 248 },
       data: {
         label: (
           <div>
             <div>Pricing output</div>
-            {figure(formatPercent(unadjusted.rateOnLine), formatPercent(adjusted.rateOnLine))}
+            <div style={{ marginTop: 4, fontWeight: 400 }}>Loss on line</div>
+            {figure(formatPercent(unadjusted.lossOnLine), formatPercent(adjusted.lossOnLine))}
           </div>
         ),
       },
     },
   ];
+  const labelStyle = { fill: '#0c2340', fontSize: 12, fontWeight: 600 };
+  const labelBgStyle = { fill: '#f6f9fc', fillOpacity: 0.96 };
   const edges: Edge[] = [
-    { id: 'e1', source: 'src', target: 'uplift', label: 'adjusted', style: { stroke: view === 'ADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'ADJUSTED' ? 2.5 : 1.5 } },
-    { id: 'e2', source: 'uplift', target: 'occ', style: { stroke: view === 'ADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'ADJUSTED' ? 2.5 : 1.5 } },
-    { id: 'e3', source: 'src', target: 'occ', label: 'unadjusted', style: { stroke: view === 'UNADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'UNADJUSTED' ? 2.5 : 1.5 } },
-    { id: 'e4', source: 'occ', target: 'quote', style: { stroke: 'var(--accent)', strokeWidth: 2.5 } },
+    { id: 'e1', type: 'smoothstep', source: 'src', target: 'uplift', sourceHandle: 'right', targetHandle: 'left', label: 'adjusted', labelStyle, labelBgStyle, labelBgPadding: [6, 8], style: { stroke: view === 'ADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'ADJUSTED' ? 2.5 : 1.5 } },
+    { id: 'e2', type: 'smoothstep', source: 'uplift', target: 'occ', sourceHandle: 'bottom', targetHandle: 'top', style: { stroke: view === 'ADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'ADJUSTED' ? 2.5 : 1.5 } },
+    { id: 'e3', type: 'smoothstep', source: 'src', target: 'occ', sourceHandle: 'right', targetHandle: 'left', label: 'unadjusted', labelStyle, labelBgStyle, labelBgPadding: [6, 8], style: { stroke: view === 'UNADJUSTED' ? 'var(--accent)' : 'var(--text-muted)', strokeWidth: view === 'UNADJUSTED' ? 2.5 : 1.5 } },
+    { id: 'e4', type: 'smoothstep', source: 'occ', target: 'quote', sourceHandle: 'right', targetHandle: 'left', style: { stroke: 'var(--accent)', strokeWidth: 2.5 } },
   ];
   return (
-    <ReactFlow
-      nodes={nodes}
-      edges={edges}
-      fitView
-      fitViewOptions={{ padding: 0.22, minZoom: 0.15, maxZoom: 1.25 }}
-      minZoom={0.15}
-      maxZoom={1.25}
-      nodesDraggable={false}
-      nodesConnectable={false}
-      elementsSelectable={false}
-      panOnDrag={false}
-      zoomOnScroll={false}
-      zoomOnPinch={false}
-      zoomOnDoubleClick={false}
-      proOptions={{ hideAttribution: true }}
-      aria-label="Structuring graph for a synthetic occurrence layer"
-    >
-      <Background color="#c5d4e0" gap={22} />
-      <GraphGuide reduced={reduced} />
-    </ReactFlow>
+    <ReactFlowProvider>
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={TOUR_NODE_TYPES}
+        fitView
+        fitViewOptions={{ padding: 0.18, minZoom: 0.15, maxZoom: 1.25 }}
+        minZoom={0.15}
+        maxZoom={1.25}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        elementsSelectable={false}
+        panOnDrag={false}
+        zoomOnScroll={false}
+        zoomOnPinch={false}
+        zoomOnDoubleClick={false}
+        proOptions={{ hideAttribution: true }}
+        aria-label="Structuring graph for a synthetic occurrence layer"
+      >
+        <Background color="#c5d4e0" gap={22} />
+        <GraphGuide reduced={reduced} />
+      </ReactFlow>
+    </ReactFlowProvider>
   );
 }
 

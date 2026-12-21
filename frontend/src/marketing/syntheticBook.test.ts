@@ -60,6 +60,9 @@ describe('syntheticBook', () => {
     const quake = quoteLayer(PERILS[1], DEFAULT_ATTACHMENT, DEFAULT_LIMIT, 'UNADJUSTED');
     const adjusted = quoteLayer(wind, DEFAULT_ATTACHMENT, DEFAULT_LIMIT, 'ADJUSTED');
     expect(adjusted.expectedLoss).toBeGreaterThan(windQuote.expectedLoss);
+    expect(windQuote.lossOnLine).toBeCloseTo(windQuote.expectedLoss / DEFAULT_LIMIT, 10);
+    expect(layerReadout(windQuote)).toContain('loss on line');
+    expect(layerReadout(windQuote)).not.toContain('rate on line');
     expect(layerReadout(windQuote)).not.toBe(layerReadout(quake));
     expect(layerReadout(windQuote)).not.toMatch(/[—–]/);
     expect(storyHedgeRecovery(70)).toBe(0);
