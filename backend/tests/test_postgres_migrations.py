@@ -59,19 +59,48 @@ def _reset_postgres() -> None:
     engine.dispose()
 
 
-def _run_alembic(url: str) -> subprocess.CompletedProcess[str]:
+def _run_alembic(url: str, revision: str = "head") -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(BACKEND_ROOT)
     env["ROARING_LION_DB_URL"] = url
     env.pop("DATABASE_URL", None)
     return subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", revision],
         cwd=str(BACKEND_ROOT),
         env=env,
         check=False,
         capture_output=True,
         text=True,
     )
+
+
+def _postgres_or_skip() -> None:
+    """Skip locally when Postgres is down. Fail when the suite itself is on Postgres.
+
+    CI's Postgres job is the only place 0002 and 0003 are applied to a real server.
+    A missing migration database there must not turn into a skip.
+    """
+    if _postgres_available():
+        return
+    if os.getenv("DATABASE_URL", "").startswith("postgres"):
+        pytest.fail(
+            f"PostgreSQL migration database is not reachable at {POSTGRES_URL}. "
+            "Create it before pytest so revisions 0002 and 0003 actually run."
+        )
+    pytest.skip("live PostgreSQL is not available")
+
+
+def _alembic_version(engine) -> str:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+
+
+def _assert_0002_and_0003_applied(engine) -> None:
+    names = set(inspect(engine).get_table_names())
+    cols = {col["name"] for col in inspect(engine).get_columns("lineage_manifests")}
+    assert _alembic_version(engine) == "0003"
+    assert "fund_assumption_changes" in names
+    assert {"category", "before_json"} <= cols
 
 
 def test_metadata_registers_all_49_tables():
@@ -238,8 +267,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
     with pytest.raises(ValueError, match="PostgreSQL"):
         migrate.normalize_postgres_url(sqlite_url)
 
-    if not _postgres_available():
-        pytest.skip("live PostgreSQL is not available")
+    _postgres_or_skip()
 
     dry = migrate.migrate(sqlite_url, POSTGRES_URL, dry_run=True)
     assert dry["dry_run"] is True
@@ -275,12 +303,14 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
     dst.dispose()
 
 
-@pytest.mark.skipif(not _postgres_available(), reason="live PostgreSQL is not available")
 def test_alembic_upgrade_head_on_fresh_postgres():
+    """Empty database: upgrade head applies 0001, then 0002, then 0003."""
+    _postgres_or_skip()
     _reset_postgres()
     result = _run_alembic(POSTGRES_URL)
     assert result.returncode == 0, result.stdout + result.stderr
     engine = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
+    _assert_0002_and_0003_applied(engine)
     names = set(inspect(engine).get_table_names())
     with engine.connect() as conn:
         ignored_default = conn.execute(
@@ -310,8 +340,33 @@ def test_alembic_upgrade_head_on_fresh_postgres():
     assert ignored is False
 
 
-@pytest.mark.skipif(not _postgres_available(), reason="live PostgreSQL is not available")
+def test_alembic_upgrade_applies_0002_and_0003_on_older_startup_schema():
+    """A database built by startup code from before 0002 has no alembic stamp.
+
+    It has the baseline tables, no audit columns, and no fund-assumption table.
+    upgrade head must apply 0002 and 0003 instead of running 0001 again.
+    """
+    _postgres_or_skip()
+    _reset_postgres()
+    created = _run_alembic(POSTGRES_URL, "0001")
+    assert created.returncode == 0, created.stdout + created.stderr
+    engine = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
+    cols = {col["name"] for col in inspect(engine).get_columns("lineage_manifests")}
+    assert "category" not in cols and "before_json" not in cols
+    assert "fund_assumption_changes" not in inspect(engine).get_table_names()
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE alembic_version"))
+    engine.dispose()
+
+    upgraded = _run_alembic(POSTGRES_URL)
+    assert upgraded.returncode == 0, upgraded.stdout + upgraded.stderr
+    engine = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
+    _assert_0002_and_0003_applied(engine)
+    engine.dispose()
+
+
 def test_alembic_upgrade_stamps_schema_created_by_init_engine():
+    _postgres_or_skip()
     _reset_postgres()
     import app.db.database as db_mod
 
@@ -340,8 +395,8 @@ def test_alembic_upgrade_stamps_schema_created_by_init_engine():
     assert set(Base.metadata.tables) <= names
 
 
-@pytest.mark.skipif(not _postgres_available(), reason="live PostgreSQL is not available")
 def test_init_engine_creates_schema_on_postgres():
+    _postgres_or_skip()
     _reset_postgres()
     import app.db.database as db_mod
 
@@ -373,8 +428,8 @@ def test_init_engine_creates_schema_on_postgres():
         db_mod._engine, db_mod._SessionLocal = prev_engine, prev_session
 
 
-@pytest.mark.skipif(not _postgres_available(), reason="live PostgreSQL is not available")
 def test_legacy_postgres_adds_ignored_for_notes_with_false_default():
+    _postgres_or_skip()
     _reset_postgres()
     raw = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
     with raw.begin() as conn:

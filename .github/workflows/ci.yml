@@ -5,9 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# A new push cancels the run it replaces. The new commit contains that push,
+# and its own run is the one that has to finish. Jobs stay short so a push is
+# not stuck behind a half-hour suite.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   rust:
@@ -25,9 +28,13 @@ jobs:
         run: cargo test --locked
 
   backend-sqlite:
-    name: Backend (SQLite)
+    name: Backend (SQLite, ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [retro, return-risk, book-a, book-b]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,12 +59,37 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: .
-        run: python -m pytest -q
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mapfile -t files < <(python - <<'PY'
+          import os
+          import pathlib
+          shard = os.environ["SHARD"]
+          files = sorted(pathlib.Path("tests").rglob("test_*.py"))
+          solo = {
+              "retro": "test_retro_market.py",
+              "return-risk": "test_optimizer_return_risk.py",
+          }
+          if shard in solo:
+              chosen = [path for path in files if path.name == solo[shard]]
+          else:
+              rest = [path for path in files if path.name not in solo.values()]
+              chosen = rest[0::2] if shard == "book-a" else rest[1::2]
+          if not chosen:
+              raise SystemExit(f"shard {shard} has no tests")
+          print("\n".join(str(path) for path in chosen))
+          PY
+          )
+          python -m pytest -q "${files[@]}"
 
   backend-postgres:
-    name: Backend (Postgres)
+    name: Backend (Postgres, ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [retro, return-risk, book-a, book-b]
     services:
       postgres:
         image: postgres:16
@@ -92,12 +124,48 @@ jobs:
           .venv/bin/python -m pip install "maturin>=1.7,<2.0"
           .venv/bin/python -m pip install -e "./backend[dev]"
           .venv/bin/maturin develop --locked --manifest-path engine/Cargo.toml
+      - name: Create migration database
+        run: |
+          python - <<'PY'
+          import psycopg
+          conn = psycopg.connect(
+              "postgresql://roaringlion:roaringlion_dev@localhost:5432/roaringlion",
+              autocommit=True,
+          )
+          exists = conn.execute(
+              "SELECT 1 FROM pg_database WHERE datname = 'roaringlion_migrate'"
+          ).fetchone()
+          if not exists:
+              conn.execute("CREATE DATABASE roaringlion_migrate")
+          PY
       - name: pytest
         working-directory: backend
         env:
           PYTHONPATH: .
+          SHARD: ${{ matrix.shard }}
           DATABASE_URL: postgresql+psycopg://roaringlion:roaringlion_dev@localhost:5432/roaringlion
-        run: python -m pytest -q
+          ROARING_LION_TEST_POSTGRES_URL: postgresql+psycopg://roaringlion:roaringlion_dev@localhost:5432/roaringlion_migrate
+        run: |
+          mapfile -t files < <(python - <<'PY'
+          import os
+          import pathlib
+          shard = os.environ["SHARD"]
+          files = sorted(pathlib.Path("tests").rglob("test_*.py"))
+          solo = {
+              "retro": "test_retro_market.py",
+              "return-risk": "test_optimizer_return_risk.py",
+          }
+          if shard in solo:
+              chosen = [path for path in files if path.name == solo[shard]]
+          else:
+              rest = [path for path in files if path.name not in solo.values()]
+              chosen = rest[0::2] if shard == "book-a" else rest[1::2]
+          if not chosen:
+              raise SystemExit(f"shard {shard} has no tests")
+          print("\n".join(str(path) for path in chosen))
+          PY
+          )
+          python -m pytest -q "${files[@]}"
 
   frontend:
     name: Frontend

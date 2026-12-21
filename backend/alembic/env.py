@@ -1,4 +1,4 @@
-"""Alembic environment: all 48 ORM tables, same URL rules as app.db.database."""
+"""Alembic environment: all 49 ORM tables, same URL rules as app.db.database."""
 
 from __future__ import annotations
 
@@ -64,20 +64,24 @@ def run_migrations_online() -> None:
         existing = set(inspect(probe).get_table_names())
         expected = set(target_metadata.tables)
         current = MigrationContext.configure(probe).get_current_revision()
-        probe.rollback()
-    # create_all / init_engine may already have built the tables.
-    # Stamp head only when the audit columns are already there. An older
-    # database that has the baseline tables but not those columns is stamped
-    # at 0001 so upgrade applies 0002 instead of skipping it.
-    if current is None and expected and expected <= existing:
-        script = ScriptDirectory.from_config(config)
-        audit_ready = False
+        audit_cols: set[str] = set()
         if "lineage_manifests" in existing:
-            audit_cols = {col["name"] for col in inspect(connectable).get_columns("lineage_manifests")}
-            audit_ready = "category" in audit_cols and "before_json" in audit_cols
+            audit_cols = {col["name"] for col in inspect(probe).get_columns("lineage_manifests")}
+        probe.rollback()
+    # create_all / init_engine leaves no alembic_version. Stamp head only when
+    # that schema already has the audit columns and the fund-assumption table.
+    # An older startup database has the baseline tables without those pieces.
+    # Stamp it at 0001 so upgrade applies 0002 and 0003 instead of running
+    # 0001 again and failing on tables that already exist.
+    baseline = "contracts" in existing and "lineage_manifests" in existing
+    if current is None and baseline:
+        script = ScriptDirectory.from_config(config)
+        audit_ready = "category" in audit_cols and "before_json" in audit_cols
+        fund_ready = "fund_assumption_changes" in existing
+        complete = bool(expected) and expected <= existing and audit_ready and fund_ready
         with connectable.begin() as connection:
-            MigrationContext.configure(connection).stamp(script, "head" if audit_ready else "0001")
-        if audit_ready:
+            MigrationContext.configure(connection).stamp(script, "head" if complete else "0001")
+        if complete:
             return
     with connectable.connect() as connection:
         context.configure(
