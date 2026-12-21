@@ -195,6 +195,8 @@ def _rate_change_phrase(ctx: dict[str, Any]) -> str:
     if stored is None:
         stored = ctx.get("rarcPct")
     if stored is None:
+        if ctx.get("prior"):
+            return f"{headline}. Stored RARC is not entered"
         return headline
     return f"{headline}. Stored RARC {float(stored):+.1f}%"
 

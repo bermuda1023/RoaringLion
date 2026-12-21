@@ -357,7 +357,15 @@ def build_programme_rate_change(
         views[view] = marked
         if view == "ADJUSTED":
             headline_label = label
-    stored_rarc = getattr(profile, "rarc_total_pct", None)
+    from app.services.contracts import displayed_programme_rarc
+
+    stored_rarc = displayed_programme_rarc(
+        current.graph,
+        deal_status=current.status,
+        written_line=current.written_line if current.written_line is not None else 1.0,
+        signed_line=current.signed_line if current.signed_line is not None else 0.0,
+        programme_id=current.programme_id,
+    )
     adjusted = views.get("ADJUSTED")
     rarc_note = None
     if stored_rarc is not None and adjusted is not None and adjusted.headline_pct is not None:
@@ -372,6 +380,13 @@ def build_programme_rate_change(
             f"Stored RARC is {float(stored_rarc):.2f}%. "
             f"{adjusted.headline_unavailable} "
             "The stored RARC was left unchanged."
+        )
+    elif stored_rarc is None and adjusted is not None and adjusted.headline_unavailable:
+        rarc_note = f"Stored RARC is not entered. {adjusted.headline_unavailable}"
+    elif stored_rarc is None and adjusted is not None and adjusted.headline_pct is not None:
+        rarc_note = (
+            f"Stored RARC is not entered. "
+            f"The {headline_label} headline is {float(adjusted.headline_pct):.2f}%."
         )
     return ProgrammeRateChange(
         prior_programme_id=prior.programme_id,

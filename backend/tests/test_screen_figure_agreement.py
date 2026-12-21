@@ -432,6 +432,13 @@ def test_rate_change_headline_is_the_power_curve_and_stored_rarc_stays_separate(
     assert headline is None
     assert "Power curve" in label
     assert unavailable is not None and "cannot be calculated" in unavailable
+    matched = next(m for m in split.methods if m.method_id == "matched-el")
+    assert matched.programme_rate_change_pct is not None
+    assert abs(matched.programme_rate_change_pct - (-17.4603)) < 0.02
+    matched_row = matched.layers[0]
+    assert matched_row.matched_label is not None and "50 xs 80" in matched_row.matched_label
+    assert matched_row.rate_change_pct is not None
+    assert abs(matched_row.rate_change_pct - (-17.4603)) < 0.02
     assert "No other method was substituted." in unavailable
     custom, custom_pct, custom_label, custom_unavailable = apply_rate_change_basis(split, "custom", custom_pct=6.1)
     assert custom_pct == 6.1
@@ -491,3 +498,50 @@ def test_rate_change_headline_is_the_power_curve_and_stored_rarc_stays_separate(
     assert "cannot be calculated" in blocked.executive_summary
     assert "Stored RARC +4.5%" in blocked.executive_summary
     assert "-20" not in blocked.executive_summary
+
+
+def test_stored_rarc_follows_the_layers_in_the_deal_total():
+    """A typed rate on a layer that is not in the deal total is not the stored figure.
+
+    On a Bound deal only Bound layers count, the same rule as limit and premium.
+    The typed rate stays on the leftover layer. An open deal counts that layer.
+    """
+    deal = _create("LeftoverRarc", limit=35.0, attachment=95.0, depositPremium=7.8, signedLine=0.5)
+    pid = deal["programmeId"]
+    _bind(pid)
+    before = client.get(f"/api/contracts/{pid}/layers").json()
+    assert before
+    assert all(row["rarcPct"] is None for row in before)
+    graph = _graph(pid)
+    graph["nodes"].append(
+        {
+            "nodeId": "lyr-leftover-50-80",
+            "nodeType": "OCC_XL",
+            "label": "50 xs 80",
+            "params": {
+                "layerCode": "L2",
+                "occLimit": 50.0,
+                "occAttachment": 80.0,
+                "depositPremium": 13.5,
+                "placedShare": 1.0,
+                "reinstatements": 1,
+                "rarcPct": 4.5,
+                "status": "QUOTED",
+            },
+        }
+    )
+    _put_graph(pid, graph)
+    saved = next(node for node in _graph(pid)["nodes"] if node["nodeId"] == "lyr-leftover-50-80")
+    assert saved["params"]["rarcPct"] == 4.5
+    assert saved["params"]["status"] == "QUOTED"
+    dossier = client.get(f"/api/contracts/{pid}/dossier").json()
+    assert dossier["displayedRarcPct"] is None
+    assert client.get(f"/api/contracts/{pid}/chain").json()[0]["rarcTotalPct"] is None
+    sheet = client.get(f"/api/exports/programme-tearsheet/{pid}")
+    assert "Stored RARC +4.50%" not in sheet.text
+    opened = client.put(f"/api/contracts/{pid}", json={"status": "QUOTED"})
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["graph"]["nodes"]
+    still = next(node for node in opened.json()["graph"]["nodes"] if node["nodeId"] == "lyr-leftover-50-80")
+    assert still["params"]["rarcPct"] == 4.5
+    assert client.get(f"/api/contracts/{pid}/dossier").json()["displayedRarcPct"] == 4.5

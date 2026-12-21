@@ -1100,27 +1100,33 @@ def compute_weighted_rarc(layers: list[ContractLayer]) -> float | None:
 def displayed_programme_rarc(
     graph: GraphSpec,
     *,
-    prior_contract_id: str | None,
-    stored_rarc_pct: float | None,
+    deal_status: ProgrammeStatus | str,
+    written_line: float = 1.0,
+    signed_line: float = 1.0,
+    programme_id: str | None = None,
 ) -> float | None:
-    """Rate change to show on a deal.
+    """Entered RARC on the layers that count in the deal total.
 
-    A layer rate that was entered, including 0%, is that rate. A linked prior
-    year keeps the stored change, including a flat 0%. A new deal with neither
-    has no rate change, and the stored default of 0 is not one.
+    The same layers as limit and premium: bound layers once the deal is Bound
+    or Bound-for-ops, and open layers otherwise. A typed 0% stays 0%. A layer
+    that does not count keeps its own typed rate and does not supply this
+    figure. When none of the counting layers has a typed rate, the figure is
+    not entered, and a stored profile default of 0 is not one.
     """
-    entered = False
-    for node in graph.nodes:
-        if node.node_type not in _LAYER_TYPES:
-            continue
-        if _opt_float(node.params.get("rarcPct")) is not None:
-            entered = True
-            break
-    if not entered and not (prior_contract_id or "").strip():
-        return None
-    if stored_rarc_pct is None:
-        return None
-    return float(stored_rarc_pct)
+    nodes_by_id = {node.node_id: node for node in graph.nodes}
+    layers = [
+        layer
+        for layer in graph_layers(
+            graph,
+            written_line if written_line is not None else 1.0,
+            signed_line if signed_line is not None else 0.0,
+            programme_id=programme_id,
+            deal_status=deal_status,
+        )
+        if layer.node_id in nodes_by_id
+        and layer_counts_in_bound_totals(deal_status, nodes_by_id[layer.node_id].params)
+    ]
+    return compute_weighted_rarc(layers)
 
 
 def enrich_layers_with_loss_ratio(
@@ -4223,8 +4229,10 @@ class ContractStore:
                         signed_line=r.signed_line,
                         rarc_total_pct=displayed_programme_rarc(
                             chain_graph,
-                            prior_contract_id=r.prior_contract_id,
-                            stored_rarc_pct=prof.rarc_total_pct,
+                            deal_status=r.status,
+                            written_line=r.written_line if r.written_line is not None else 1.0,
+                            signed_line=r.signed_line if r.signed_line is not None else 0.0,
+                            programme_id=r.programme_id,
                         ),
                         yoy_limit_delta_m=yoy_lim,
                         yoy_rol_delta_pts=yoy_rol,

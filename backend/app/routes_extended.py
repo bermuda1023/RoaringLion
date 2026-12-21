@@ -1760,8 +1760,10 @@ def create_extended_router(
             headline_unavailable=None if adjusted is None else adjusted.headline_unavailable,
             stored_rarc_pct=displayed_programme_rarc(
                 c.graph,
-                prior_contract_id=c.prior_contract_id,
-                stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None),
+                deal_status=c.status,
+                written_line=c.written_line if c.written_line is not None else 1.0,
+                signed_line=c.signed_line if c.signed_line is not None else 0.0,
+                programme_id=c.programme_id,
             ),
         )
         return HTMLResponse(content=build_programme_tearsheet_html(prog, dag_eval, rate_line=rate_line))
@@ -1938,8 +1940,10 @@ def create_extended_router(
             "notes": [n.model_dump(by_alias=True) for n in contract_store.list_notes(programme_id, scope="cedent")],
             "displayedRarcPct": displayed_programme_rarc(
                 c.graph,
-                prior_contract_id=c.prior_contract_id,
-                stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None),
+                deal_status=c.status,
+                written_line=c.written_line if c.written_line is not None else 1.0,
+                signed_line=c.signed_line if c.signed_line is not None else 0.0,
+                programme_id=c.programme_id,
             ),
             "pricingLink": {
                 "graphId": dag_eval.graph_id,
@@ -2107,8 +2111,10 @@ def create_extended_router(
         adjusted_rate = None if rate_change is None else rate_change.views.get("ADJUSTED")
         stored_rarc = displayed_programme_rarc(
             c.graph,
-            prior_contract_id=c.prior_contract_id,
-            stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None) if hasattr(c, "profile") else None,
+            deal_status=c.status,
+            written_line=c.written_line if c.written_line is not None else 1.0,
+            signed_line=c.signed_line if c.signed_line is not None else 0.0,
+            programme_id=c.programme_id,
         )
 
         ctx = {

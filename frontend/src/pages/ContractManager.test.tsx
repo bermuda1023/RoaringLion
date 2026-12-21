@@ -1111,7 +1111,9 @@ describe('ContractManager missing loss and rate change', () => {
     expect(screen.queryByText(/Rate increase/)).toBeNull();
     fireEvent.click(screen.getByText('More columns'));
     fireEvent.click(screen.getByRole('checkbox', { name: 'Stored RARC' }));
-    expect(screen.getAllByText('not available').length).toBeGreaterThan(1);
+    expect(screen.getByTestId('programme-header-rarc').textContent).toBe('not available');
+    expect(screen.getByTestId('programme-stored-rarc').textContent).toBe('Stored RARC not entered');
+    expect(screen.getAllByText('not entered').length).toBeGreaterThan(0);
   });
 
   it('keeps a modelled zero and an entered flat rate change as zero', async () => {

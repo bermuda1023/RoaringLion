@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeLayerLossRatio, computeTotalLossRatio, computeWeightedRarc } from './layerRollup';
+import { computeLayerLossRatio, computeTotalLossRatio, computeWeightedRarc, displayedProgrammeRarc } from './layerRollup';
 
 describe('computeWeightedRarc', () => {
   it('weights layer RARC by signed line size (limit * signedLine)', () => {
@@ -36,6 +36,37 @@ describe('computeWeightedRarc', () => {
         { limit: 50, signedLine: 0.5, writtenLine: 0.5, rarcPct: 2 },
       ]),
     ).toBe(-2);
+  });
+});
+
+describe('displayedProgrammeRarc', () => {
+  it('uses a typed rate only on the layers in the deal total', () => {
+    const leftover = {
+      programmeId: 'prog-farmers-us-27',
+      status: 'BOUND',
+      signedLine: 0.5,
+      writtenLine: 1,
+      graph: {
+        nodes: [
+          { nodeId: 'bound', nodeType: 'OCC_XL', params: { occLimit: 35, placedShare: 0.5, status: 'BOUND' } },
+          { nodeId: 'open', nodeType: 'OCC_XL', params: { occLimit: 50, placedShare: 1, rarcPct: 4.5, status: 'QUOTED' } },
+        ],
+        edges: [],
+      },
+    };
+    expect(displayedProgrammeRarc(leftover)).toBeNull();
+    expect(leftover.graph.nodes[1].params.rarcPct).toBe(4.5);
+
+    expect(displayedProgrammeRarc({ ...leftover, status: 'QUOTED' })).toBe(4.5);
+    expect(
+      displayedProgrammeRarc({
+        ...leftover,
+        graph: {
+          ...leftover.graph,
+          nodes: [{ nodeId: 'bound', nodeType: 'OCC_XL', params: { occLimit: 35, placedShare: 0.5, status: 'BOUND', rarcPct: 0 } }],
+        },
+      }),
+    ).toBe(0);
   });
 });
 

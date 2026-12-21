@@ -237,6 +237,8 @@ def programme_rate_change_line(
         line = f"{label} {headline_pct:+.2f}%."
     if stored_rarc_pct is not None:
         line = f"{line} Stored RARC {stored_rarc_pct:+.2f}%."
+    elif has_prior:
+        line = f"{line} Stored RARC is not entered."
     return line
 
 

@@ -34,7 +34,7 @@ export interface ShareDeal {
   graph?: { nodes?: ShareNode[] | null; edges?: ShareEdge[] | null } | null;
 }
 
-interface ShareNode {
+export interface ShareNode {
   nodeId?: string | null;
   nodeType?: string | null;
   params?: Record<string, unknown> | null;
@@ -263,6 +263,11 @@ function layerCountsInDealTotal(dealStatus: string, node: ShareNode): boolean {
 function countingLayerNodes(deal: ShareDeal): ShareNode[] {
   const dealStatus = String(deal.status ?? '').toUpperCase();
   return layerNodes(deal).filter((node) => layerCountsInDealTotal(dealStatus, node));
+}
+
+/** Layers in the deal total: bound layers once the deal is Bound, open layers otherwise. */
+export function layersCountedInDealTotal(deal: ShareDeal): ShareNode[] {
+  return countingLayerNodes(deal);
 }
 
 export function layersLeftOutOfDealTotal(deal: ShareDeal): LeftOutLayer[] {

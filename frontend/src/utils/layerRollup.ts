@@ -4,7 +4,7 @@
  * `compute_programme_loss_ratio` in `backend/app/services/contracts.py`.
  */
 
-import { LAYER_NODE_TYPES } from './nodeLabels';
+import { layersCountedInDealTotal, type ShareDeal, type ShareNode } from './ourShare';
 
 export const NO_LOSS_FILE_NOTE = 'No loss file. Expected loss is unknown, not zero.';
 
@@ -39,28 +39,74 @@ export function canvasLossIsUnknown(
   return true;
 }
 
-interface RarcContract {
-  priorContractId?: string | null;
-  profile?: { rarcTotalPct?: number | null } | null;
-  graph?: {
-    nodes?: Array<{ nodeType?: string; params?: { rarcPct?: unknown } }>;
-  } | null;
+function optNum(value: unknown): number | null {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
 }
 
-/** Entered layer rate change, or the stored change against a prior year.
- * A new deal with neither is not a 0% change. An entered 0% stays 0. */
-export function displayedProgrammeRarc(contract: RarcContract | null | undefined): number | null {
+function countingLayerLimit(node: ShareNode): number | null {
+  const kind = node.nodeType ?? '';
+  const params = node.params ?? {};
+  if (kind === 'CASCADING_TOWER') {
+    const subs = Array.isArray(params.layers) ? (params.layers as Record<string, unknown>[]) : [];
+    if (!subs.length) return optNum(params.occLimit ?? params.limit);
+    const present = subs.map((sub) => optNum(sub?.occLimit)).filter((n): n is number => n != null);
+    if (!present.length) return optNum(params.occLimit ?? params.limit);
+    return present.reduce((sum, n) => sum + n, 0);
+  }
+  const key =
+    kind === 'AGG_XL' ? 'aggLimit'
+    : kind === 'ILW_OPTION' ? 'limit'
+    : kind === 'QUOTA_SHARE' || kind === 'AGG_QUOTA_SHARE' ? 'aggCap'
+    : 'occLimit';
+  let limit = optNum(params[key]);
+  if (limit == null && (kind === 'QUOTA_SHARE' || kind === 'AGG_QUOTA_SHARE')) limit = optNum(params.eventCap);
+  if (kind === 'SURPLUS_SHARE') {
+    limit = optNum(params.occLimit) ?? optNum(params.limit);
+    if (limit == null) {
+      const retention = optNum(params.retentionLine);
+      const lines = optNum(params.numLines);
+      if (retention != null && lines != null) limit = retention * lines;
+    }
+  }
+  return limit;
+}
+
+function countingLayerSigned(node: ShareNode, dealSigned: number | null | undefined): number {
+  const params = node.params ?? {};
+  if ((node.nodeType ?? '') === 'CASCADING_TOWER') {
+    const subs = Array.isArray(params.layers) ? (params.layers as Record<string, unknown>[]) : [];
+    const sub = subs.length ? optNum(subs[0]?.placedShare) : null;
+    if (sub != null) return sub;
+  }
+  const placed = optNum(params.placedShare);
+  if (placed != null) return placed;
+  return dealSigned ?? 0;
+}
+
+function countingLayerWritten(node: ShareNode, dealWritten: number | null | undefined, signed: number): number {
+  const params = node.params ?? {};
+  const written = optNum(params.writtenLine) ?? optNum(params.authorizedLine);
+  if (written != null) return written;
+  return Math.max(dealWritten ?? 0, signed);
+}
+
+/** Entered RARC on the layers in the deal total.
+ * Bound layers once the deal is Bound; open layers otherwise.
+ * A typed 0% stays 0%. A layer that does not count does not supply the figure. */
+export function displayedProgrammeRarc(contract: ShareDeal | null | undefined): number | null {
   if (!contract) return null;
-  const entered = (contract.graph?.nodes ?? []).some((node) => {
-    if (!LAYER_NODE_TYPES.includes(String(node.nodeType))) return false;
-    const raw = node.params?.rarcPct;
-    if (raw == null || String(raw).trim() === '') return false;
-    return Number.isFinite(Number(raw));
+  const layers = layersCountedInDealTotal(contract).map((node) => {
+    const signed = countingLayerSigned(node, contract.signedLine);
+    return {
+      limit: countingLayerLimit(node),
+      signedLine: signed,
+      writtenLine: countingLayerWritten(node, contract.writtenLine, signed),
+      rarcPct: optNum(node.params?.rarcPct),
+    };
   });
-  if (!entered && !(contract.priorContractId || '').trim()) return null;
-  const stored = contract.profile?.rarcTotalPct;
-  if (stored == null || !Number.isFinite(Number(stored))) return null;
-  return Number(stored);
+  return computeWeightedRarc(layers);
 }
 
 export interface LayerRarcWeightInput {

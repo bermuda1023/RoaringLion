@@ -164,7 +164,7 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   {
     key: 'rarc',
     label: 'Stored RARC',
-    title: 'Stored RARC, the entered layer rollup. This is not the rate-change headline. The headline is on the deal: the power curve, unless a method was saved.',
+    title: 'Stored RARC, the entered rollup of the layers in the deal total. Bound layers once the deal is Bound; open layers otherwise. A leftover layer keeps its own typed rate and is not included. This is not the rate-change headline.',
     kind: 'num',
     get: (c) => displayedProgrammeRarc(c),
   },
@@ -1561,7 +1561,7 @@ export function ContractManager({
                               className="num"
                               style={{ color: rarc == null ? 'var(--text-muted)' : rarc >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}
                             >
-                              {rarc == null ? 'not available' : fmtPct(rarc, 1, { signed: true })}
+                              {rarc == null ? 'not entered' : fmtPct(rarc, 1, { signed: true })}
                             </td>
                           );
                         default:
@@ -1803,11 +1803,9 @@ export function ContractManager({
                 {headlinePct == null ? 'not available' : fmtPct(headlinePct, 2, { signed: true })}
               </div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{headlineDetail}</div>
-              {programmeRarc != null && (
-                <div data-testid="programme-stored-rarc" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                  Stored RARC {fmtPct(programmeRarc, 2, { signed: true })}
-                </div>
-              )}
+              <div data-testid="programme-stored-rarc" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                {programmeRarc == null ? 'Stored RARC not entered' : `Stored RARC ${fmtPct(programmeRarc, 2, { signed: true })}`}
+              </div>
             </div>
             <div
               className="kpi"
@@ -2510,7 +2508,7 @@ export function ContractManager({
                             : 'not available'}
                         </td>
                         <td className="num" style={{ color: row.rarcTotalPct == null ? 'var(--text-muted)' : row.rarcTotalPct >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
-                          {row.rarcTotalPct == null ? 'not available' : fmtPct(row.rarcTotalPct, 1, { signed: true })}
+                          {row.rarcTotalPct == null ? 'not entered' : fmtPct(row.rarcTotalPct, 1, { signed: true })}
                         </td>
                       </tr>
                     ))}
