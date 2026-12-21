@@ -74,6 +74,7 @@ from app.services.calc_dispatch import (
 from app.services.heavy_eval import heavy_eval
 from app.services.intake_gate import run_exclusive
 from app.services.lineage import LineageRegistry
+from app.services.secret_redaction import scrub_response_body, scrub_text
 from app.services.node_outputs import node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
 from app.services.portfolio_snapshot import (
     candidates_for_scope,
@@ -122,10 +123,31 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
         if origin
         else {"Access-Control-Allow-Origin": "*"}
     )
+    detail = scrub_text(f"Internal server error: {type(exc).__name__}: {exc}")
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal server error: {type(exc).__name__}: {exc}"},
+        content={"detail": detail},
         headers=headers,
+    )
+
+
+@app.middleware("http")
+async def _redact_secrets_middleware(request: Request, call_next):
+    """Strip stored secrets from every response body, including later routes."""
+    response = await call_next(request)
+    body = b""
+    async for chunk in response.body_iterator:
+        body += chunk
+    content_type = response.headers.get("content-type", "")
+    redacted = scrub_response_body(body, content_type)
+    headers = dict(response.headers)
+    headers.pop("content-length", None)
+    return Response(
+        content=redacted,
+        status_code=response.status_code,
+        headers=headers,
+        media_type=response.media_type,
+        background=response.background,
     )
 
 # Initialize persistent SQLite/Postgres store + Parquet simulation-set catalog

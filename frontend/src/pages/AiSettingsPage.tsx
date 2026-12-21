@@ -58,8 +58,16 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
     });
   }, [settings]);
 
+  const destinationChanged =
+    Boolean(settings) &&
+    (provider !== settings?.provider || baseUrl.trim() !== (settings?.baseUrl ?? '').trim());
+
   const onSaveProvider = async () => {
     if (!settings) return;
+    if (settings.hasApiKey && destinationChanged && apiKey.trim() === '') {
+      setError('Enter the API key again when the provider or endpoint changes.');
+      return;
+    }
     setBusy('provider');
     setError(null);
     try {
@@ -154,7 +162,7 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
       <p className="ask-muted">
         Each section is Off, or it refreshes when a new submission file arrives for that programme. The draft stays as it is until then, including across page loads. The instruction is the skill-style text for that section. The executive summary may use the submission and the public web. Another section uses the web only when its instruction says so.
       </p>
-      <p className="ask-muted">Provider choices stay separate from section modes. A blank API key keeps the saved key.</p>
+      <p className="ask-muted">Provider choices stay separate from section modes. A blank API key keeps the saved key. Changing the provider or endpoint requires the key again.</p>
       {settingsQ.isError ? <div className="error-banner">{String((settingsQ.error as Error).message)}</div> : null}
       {error ? <div className="error-banner">{error}</div> : null}
       {settings ? (
@@ -248,11 +256,13 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
                 type="password"
                 value={apiKey}
                 placeholder={
-                  settings.hasApiKey
-                    ? 'Leave blank to keep the saved key'
-                    : provider === 'MODAL'
-                      ? 'wk-id.ws-secret'
-                      : 'Paste provider API key'
+                  settings.hasApiKey && destinationChanged
+                    ? 'Enter the key again for the new destination'
+                    : settings.hasApiKey
+                      ? 'Leave blank to keep the saved key'
+                      : provider === 'MODAL'
+                        ? 'wk-id.ws-secret'
+                        : 'Paste provider API key'
                 }
                 onChange={(event) => setApiKey(event.target.value)}
               />

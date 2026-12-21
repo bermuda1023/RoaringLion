@@ -120,9 +120,22 @@ describe('AI settings page', () => {
   });
 
   it('selects xAI Grok, edits the model, and keeps a blank key', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    let current = { ...SETTINGS };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
-      if (url.includes('/api/ai/settings')) return json(SETTINGS);
+      if (url.includes('/api/ai/settings') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        current = {
+          ...current,
+          provider: String(body.provider),
+          model: String(body.model),
+          baseUrl: String(body.baseUrl ?? ''),
+          hasApiKey: body.apiKey ? true : current.hasApiKey,
+          activeResolvedProvider: String(body.provider),
+        };
+        return json(current);
+      }
+      if (url.includes('/api/ai/settings')) return json(current);
       return json({});
     });
 
@@ -143,6 +156,9 @@ describe('AI settings page', () => {
     expect(saved.model).toBe('grok-4-fast');
     expect(saved.apiKey).toBe('xai-user-pasted-key');
     expect(saved).not.toHaveProperty('sectionModes');
+    await waitFor(() =>
+      expect((screen.getByRole('combobox', { name: 'Provider' }) as HTMLSelectElement).value).toBe('GROK'),
+    );
 
     fireEvent.change(screen.getByLabelText(/API key/), { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
@@ -228,6 +244,24 @@ describe('AI settings page', () => {
     expect((screen.getByLabelText('Suggested model') as HTMLSelectElement).value).toBe(
       'deepseek-ai/DeepSeek-V4.1-Flash-1017',
     );
+  });
+
+  it('asks for the key again when the provider destination changes', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings')) return json(SETTINGS);
+      return json({});
+    });
+
+    renderPage();
+    const provider = await screen.findByRole('combobox', { name: 'Provider' });
+    fireEvent.change(provider, { target: { value: 'OPENAI_COMPATIBLE' } });
+    fireEvent.change(screen.getByLabelText('Endpoint base URL'), {
+      target: { value: 'https://llm.example/v1' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    expect(await screen.findByText('Enter the API key again when the provider or endpoint changes.')).toBeTruthy();
+    expect(puts(fetchSpy)).toHaveLength(0);
   });
 
   it('clears a saved key and leaves a blank save as keep', async () => {

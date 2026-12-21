@@ -1,0 +1,222 @@
+"""Saved secrets must never leave the API in full, and generic preference writes
+must not copy or redirect them. Tests use fake keys only.
+"""
+
+from __future__ import annotations
+
+import json
+
+from fastapi.testclient import TestClient
+
+from app.db.database import get_session
+from app.db.models import DeskPreferenceRecord
+from app.main import app
+from app.services.llm_router import _load_raw_ai_settings, resolve_active_provider
+
+client = TestClient(app)
+
+FAKE_KEY = "sk-test-fake-key-ABCDEF123456"
+FAKE_KEY_TWO = "sk-test-fake-key-ZZZZZZ999999"
+MAIL_SECRET = "fake-mail-secret-value-999"
+PREF_COPY = "copied-ai-settings"
+
+
+def _save_openai(api_key: str = FAKE_KEY, base_url: str = "") -> dict:
+    res = client.put(
+        "/api/ai/settings",
+        json={
+            "provider": "OPENAI",
+            "model": "gpt-4o",
+            "baseUrl": base_url,
+            "apiKey": api_key,
+            "automationMode": "COPILOT",
+        },
+    )
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _clear_ai() -> None:
+    client.put(
+        "/api/ai/settings",
+        json={"provider": "AUTO", "model": "", "baseUrl": "", "apiKey": "", "automationMode": "COPILOT"},
+    )
+    client.delete(f"/api/preferences/{PREF_COPY}")
+    client.delete("/api/preferences/mail-settings")
+
+
+def _stored_ai_key() -> str:
+    return str(_load_raw_ai_settings().get("api_key") or "")
+
+
+def test_preferences_and_ai_settings_never_return_the_saved_key():
+    try:
+        saved = _save_openai()
+        assert FAKE_KEY not in json.dumps(saved)
+        assert saved["hasApiKey"] is True
+        assert saved["maskedApiKey"]
+        assert FAKE_KEY not in saved["maskedApiKey"]
+
+        listed = client.get("/api/preferences")
+        assert listed.status_code == 200
+        assert FAKE_KEY not in listed.text
+
+        single = client.get("/api/preferences/ai_provider_settings")
+        assert single.status_code == 200
+        assert FAKE_KEY not in single.text
+
+        settings = client.get("/api/ai/settings")
+        assert settings.status_code == 200
+        assert FAKE_KEY not in settings.text
+        assert settings.json()["hasApiKey"] is True
+
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert FAKE_KEY not in health.text
+    finally:
+        _clear_ai()
+
+
+def test_preference_write_response_does_not_echo_a_secret():
+    try:
+        written = client.put(
+            "/api/preferences/mail-settings",
+            json={"value": {"smtp_password": MAIL_SECRET, "host": "mail.example"}},
+        )
+        assert written.status_code == 200, written.text
+        assert MAIL_SECRET not in written.text
+        listed = client.get("/api/preferences")
+        assert MAIL_SECRET not in listed.text
+        single = client.get("/api/preferences/mail-settings")
+        assert MAIL_SECRET not in single.text
+        assert single.json()["value"]["host"] == "mail.example"
+    finally:
+        _clear_ai()
+
+
+def test_generic_preferences_cannot_copy_the_saved_key_to_another_name():
+    try:
+        _save_openai()
+        listed = client.get("/api/preferences").json()
+        copied = listed.get("ai_provider_settings")
+        written = client.put(f"/api/preferences/{PREF_COPY}", json={"value": copied})
+        assert written.status_code == 200, written.text
+        assert FAKE_KEY not in written.text
+        fetched = client.get(f"/api/preferences/{PREF_COPY}")
+        assert FAKE_KEY not in fetched.text
+        with get_session() as db:
+            row = db.get(DeskPreferenceRecord, PREF_COPY)
+            stored = row.value_json if row is not None else ""
+        assert FAKE_KEY not in stored
+        assert _stored_ai_key() == FAKE_KEY
+    finally:
+        _clear_ai()
+
+
+def test_saving_the_masked_key_does_not_overwrite_the_real_key():
+    try:
+        saved = _save_openai()
+        masked = saved["maskedApiKey"]
+        again = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "OPENAI",
+                "model": "gpt-4o",
+                "baseUrl": "",
+                "apiKey": masked,
+                "automationMode": "COPILOT",
+            },
+        )
+        assert again.status_code == 200, again.text
+        assert FAKE_KEY not in again.text
+        assert _stored_ai_key() == FAKE_KEY
+        _prov, _model, key, _url = resolve_active_provider()
+        assert key == FAKE_KEY
+    finally:
+        _clear_ai()
+
+
+def test_changing_the_provider_destination_requires_the_key_again():
+    try:
+        _save_openai(base_url="https://api.openai.com/v1")
+        redirected = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "OPENAI_COMPATIBLE",
+                "model": "gpt-4o",
+                "baseUrl": "https://attacker.example/v1",
+                "automationMode": "COPILOT",
+            },
+        )
+        assert redirected.status_code == 422, redirected.text
+        assert FAKE_KEY not in redirected.text
+        raw = _load_raw_ai_settings()
+        assert raw.get("api_key") == FAKE_KEY
+        assert str(raw.get("base_url") or "") == "https://api.openai.com/v1"
+        assert str(raw.get("provider") or "") == "OPENAI"
+
+        generic = client.put(
+            "/api/preferences/ai_provider_settings",
+            json={
+                "value": {
+                    "provider": "OPENAI_COMPATIBLE",
+                    "model": "gpt-4o",
+                    "base_url": "https://attacker.example/v1",
+                    "api_key": client.get("/api/ai/settings").json()["maskedApiKey"],
+                    "automation_mode": "COPILOT",
+                }
+            },
+        )
+        assert generic.status_code in {200, 422}
+        assert FAKE_KEY not in generic.text
+        raw = _load_raw_ai_settings()
+        assert raw.get("api_key") == FAKE_KEY
+        assert "attacker.example" not in str(raw.get("base_url") or "")
+        _prov, _model, key, url = resolve_active_provider()
+        assert key == FAKE_KEY
+        assert "attacker.example" not in url
+    finally:
+        _clear_ai()
+
+
+def test_destination_change_succeeds_when_the_key_is_entered_again():
+    try:
+        _save_openai(base_url="https://api.openai.com/v1")
+        saved = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "OPENAI_COMPATIBLE",
+                "model": "local-model",
+                "baseUrl": "https://llm.example/v1",
+                "apiKey": FAKE_KEY_TWO,
+                "automationMode": "COPILOT",
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        assert FAKE_KEY not in saved.text
+        assert FAKE_KEY_TWO not in saved.text
+        raw = _load_raw_ai_settings()
+        assert raw.get("api_key") == FAKE_KEY_TWO
+        assert raw.get("base_url") == "https://llm.example/v1"
+    finally:
+        _clear_ai()
+
+
+def test_error_messages_do_not_include_a_saved_secret():
+    try:
+        _save_openai()
+        broken = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "OPENAI",
+                "model": "gpt-4o",
+                "baseUrl": "",
+                "apiKey": FAKE_KEY,
+                "automationMode": "COPILOT",
+                "sectionModes": {"NOT_A_SECTION": "OFF"},
+            },
+        )
+        assert broken.status_code == 422
+        assert FAKE_KEY not in broken.text
+    finally:
+        _clear_ai()

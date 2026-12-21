@@ -9,6 +9,7 @@ from typing import Any
 from app.db.database import get_session
 from app.db.models import DeskPreferenceRecord
 from app.models.common import CamelModel
+from app.services.secret_redaction import redact_secrets, restore_stored_secrets
 
 
 class PreferenceWrite(CamelModel):
@@ -21,15 +22,23 @@ class PreferenceOut(CamelModel):
     updated_at: datetime | None = None
 
 
+def _decode(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _public_value(value: Any) -> Any:
+    return redact_secrets(value)
+
+
 def list_preferences() -> dict[str, Any]:
     with get_session() as db:
         rows = db.query(DeskPreferenceRecord).all()
         out: dict[str, Any] = {}
         for row in rows:
-            try:
-                out[row.pref_key] = json.loads(row.value_json)
-            except Exception:
-                out[row.pref_key] = None
+            out[row.pref_key] = _public_value(_decode(row.value_json))
         return out
 
 
@@ -41,18 +50,34 @@ def get_preference(pref_key: str) -> PreferenceOut | None:
         row = db.get(DeskPreferenceRecord, clean)
         if row is None:
             return None
-        try:
-            val = json.loads(row.value_json)
-        except Exception:
-            val = None
-        return PreferenceOut(pref_key=row.pref_key, value=val, updated_at=row.updated_at)
+        return PreferenceOut(
+            pref_key=row.pref_key,
+            value=_public_value(_decode(row.value_json)),
+            updated_at=row.updated_at,
+        )
+
+
+def _stored_value(pref_key: str) -> Any:
+    with get_session() as db:
+        row = db.get(DeskPreferenceRecord, pref_key)
+        if row is None:
+            return None
+        return _decode(row.value_json)
 
 
 def save_preference(pref_key: str, value: Any) -> PreferenceOut:
     clean = pref_key.strip()
     if not clean:
         raise ValueError("Preference key is required")
-    serialized = json.dumps(value)
+    from app.services.llm_router import AI_SETTINGS_PREF_KEY, save_ai_settings_preference
+
+    if clean == AI_SETTINGS_PREF_KEY:
+        saved = save_ai_settings_preference(value)
+        return PreferenceOut(pref_key=clean, value=_public_value(saved), updated_at=None)
+
+    stored = _stored_value(clean)
+    to_store = restore_stored_secrets(value, stored)
+    serialized = json.dumps(to_store)
     with get_session() as db:
         row = db.get(DeskPreferenceRecord, clean)
         if row is None:
@@ -62,7 +87,7 @@ def save_preference(pref_key: str, value: Any) -> PreferenceOut:
             row.value_json = serialized
         db.commit()
         db.refresh(row)
-        return PreferenceOut(pref_key=row.pref_key, value=value, updated_at=row.updated_at)
+        return PreferenceOut(pref_key=row.pref_key, value=_public_value(to_store), updated_at=row.updated_at)
 
 
 def delete_preference(pref_key: str) -> bool:

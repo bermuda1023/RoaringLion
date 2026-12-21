@@ -33,6 +33,7 @@ from app.services.business_planning import BusinessPlanStore
 from app.services.cat_model_recipes import get_or_init_programme_recipe
 from app.services.contracts import ContractStore, contract_layers
 from app.services.lineage import LineageRegistry
+from app.services.secret_redaction import looks_masked, mask_secret
 
 AiProviderType = Literal["AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "MODAL", "OPENAI_COMPATIBLE"]
 AutomationMode = Literal["COPILOT", "AUTO_PIPELINE"]
@@ -186,12 +187,28 @@ class AiAgentRunResponse(CamelModel):
 
 
 def _mask_key(key: str) -> str:
-    k = (key or "").strip()
-    if not k:
+    return mask_secret(key)
+
+
+def _destination_fingerprint(raw: dict[str, Any]) -> tuple[str, str]:
+    """Provider and outbound URL a saved key would be sent to."""
+    probe = dict(raw)
+    if not str(probe.get("api_key") or "").strip():
+        probe["api_key"] = "sk-destination-probe"
+    provider, _model, _key, url = resolve_active_provider(probe)
+    return provider, (url or "").rstrip("/")
+
+
+def _real_api_key(value: str | None) -> str | None:
+    """None means keep the stored key. Empty string clears it. A mask also keeps it."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
         return ""
-    if len(k) <= 8:
-        return "••••"
-    return f"{k[:4]}…{k[-4:]}"
+    if looks_masked(text):
+        return None
+    return text
 
 
 def _load_raw_ai_settings() -> dict[str, Any]:
@@ -491,16 +508,25 @@ def get_ai_settings() -> AiSettingsOut:
 
 def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
     raw = _load_raw_ai_settings()
+    stored_key = str(raw.get("api_key") or "").strip()
+    before = _destination_fingerprint(raw)
+    incoming_key = _real_api_key(req.api_key)
     raw["provider"] = req.provider
     raw["model"] = req.model.strip()
     raw["base_url"] = req.base_url.strip()
     raw["automation_mode"] = req.automation_mode
-    if req.api_key is not None:
-        raw["api_key"] = req.api_key.strip()
+    if incoming_key is not None:
+        raw["api_key"] = incoming_key
     if req.section_modes is not None:
         raw["section_modes"] = _replace_section_modes(req.section_modes)
     if req.section_instructions is not None:
         raw["section_instructions"] = _replace_section_instructions(req.section_instructions)
+
+    after = _destination_fingerprint(raw)
+    destination_changed = before != after
+    keeping_saved_key = incoming_key is None and bool(stored_key)
+    if destination_changed and keeping_saved_key:
+        raise ValueError("Enter the API key again when the provider destination changes.")
 
     with get_session() as db:
         rec = db.get(DeskPreferenceRecord, AI_SETTINGS_PREF_KEY)
@@ -511,6 +537,45 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
         rec.updated_at = datetime.now(timezone.utc)
         db.commit()
     return get_ai_settings()
+
+
+def save_ai_settings_preference(value: Any) -> dict[str, Any]:
+    """Write AI settings from the generic preferences API without echoing the key."""
+    if not isinstance(value, dict):
+        raise ValueError("AI provider settings must be an object")
+    raw = _load_raw_ai_settings()
+
+    def _field(*names: str, default: Any = "") -> Any:
+        for name in names:
+            if name in value:
+                return value[name]
+        return default
+
+    provider = str(_field("provider", default=raw.get("provider") or "AUTO") or "AUTO").upper()
+    if provider not in _KNOWN_PROVIDERS:
+        raise ValueError(f"Unknown provider: {provider}")
+    api_key_in = _field("api_key", "apiKey", default=None)
+    if api_key_in is not None:
+        api_key_in = str(api_key_in)
+    req = AiSettingsUpdateRequest(
+        provider=provider,  # type: ignore[arg-type]
+        model=str(_field("model", default=raw.get("model") or "") or ""),
+        base_url=str(_field("base_url", "baseUrl", default=raw.get("base_url") or "") or ""),
+        api_key=api_key_in,
+        automation_mode=(
+            "AUTO_PIPELINE"
+            if str(_field("automation_mode", "automationMode", default=raw.get("automation_mode") or "COPILOT")).upper()
+            == "AUTO_PIPELINE"
+            else "COPILOT"
+        ),
+        section_modes=_field("section_modes", "sectionModes", default=None),
+        section_instructions=_field("section_instructions", "sectionInstructions", default=None),
+    )
+    save_ai_settings(req)
+    saved = _load_raw_ai_settings()
+    from app.services.secret_redaction import redact_secrets
+
+    return redact_secrets(saved)
 
 
 def consume_provider_error() -> str:
