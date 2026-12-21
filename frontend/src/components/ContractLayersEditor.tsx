@@ -1016,7 +1016,9 @@ export function ContractLayersEditor({
                         <td key={colId} className="layer-name-cell" title={fullLabel || layer.label}>
                           {cell(layer, 'label', { title: fullLabel || layer.label })}
                           <select
+                            className="layer-status-select"
                             aria-label={`Status for ${layer.layerCode || layer.label}`}
+                            title={layer.status || 'QUOTED'}
                             value={layer.status || 'QUOTED'}
                             disabled={layer.status === 'BOUND' || layer.status === 'BOUND_FOR_OPS'}
                             onChange={(e) => {

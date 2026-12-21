@@ -622,6 +622,16 @@ export function StructuringStudio({
             <button className="btn" onClick={() => persistGraph(draftRef.current)} disabled={graphSavePending > 0}>
               {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
             </button>
+            {(graphSaveError || upliftMut.error) && (
+              <div
+                className="error-banner"
+                role="alert"
+                ref={(node) => node?.scrollIntoView({ block: 'nearest' })}
+                style={{ flexBasis: '100%', margin: '4px 0 0' }}
+              >
+                {String(graphSaveError?.message ?? (upliftMut.error as Error).message)}
+              </div>
+            )}
             <button
               className="btn btn-ghost"
               onClick={() => setBindOpen(true)}
@@ -650,14 +660,9 @@ export function StructuringStudio({
           </div>
         </div>
 
-        {(graphSaveError || upliftMut.error || dagEvalQ.error) && (
-          <div className="error-banner">
-            {String(
-              graphSaveError?.message ??
-                (upliftMut.error as Error | null)?.message ??
-                (dagEvalQ.error as Error | null)?.message ??
-                'Request failed',
-            )}
+        {dagEvalQ.error && (
+          <div className="error-banner" role="alert">
+            {String((dagEvalQ.error as Error).message)}
           </div>
         )}
         {connectNotice && <div className="warning-banner">{connectNotice}</div>}
@@ -1157,6 +1162,23 @@ export function StructuringStudio({
                             ? 'No pricing output attached — attach a Pricing Output node for premium, lines & brokerage'
                             : fmtMoneyM(premium.amount, 2)}
                       </div>
+                      <label style={{ display: 'block', marginTop: 8 }}>
+                        Layer status
+                        <select
+                          className="layer-status-select"
+                          aria-label={`Status for ${String(selectedNode.params.layerCode || selectedNode.label || 'layer')}`}
+                          title={String(selectedNode.params.status || 'QUOTED')}
+                          value={String(selectedNode.params.status || 'QUOTED')}
+                          disabled={selectedNode.params.status === 'BOUND' || selectedNode.params.status === 'BOUND_FOR_OPS'}
+                          onChange={(e) => updateSelectedNodeParam('status', e.target.value)}
+                        >
+                          {['SUBMISSION', 'INDICATIVE', 'QUOTED', 'AUTHORIZED', 'FIRM_ORDER', 'DECLINED', 'NTU', 'EXPIRED', 'PLANNED', 'BOUND', 'BOUND_FOR_OPS'].map((st) => (
+                            <option key={st} value={st} disabled={st === 'BOUND' || st === 'BOUND_FOR_OPS'}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                     </div>
                   );
                 })()}
@@ -1171,7 +1193,7 @@ export function StructuringStudio({
                       !hiddenScopeParam(k) &&
                       !(selectedNode.nodeType === 'INDUSTRY_INDEX_SOURCE' && k === 'simSetId') &&
                       !(selectedNode.nodeType === 'PORTFOLIO_ROLLUP' && k === 'simSetId') &&
-                      !(LAYER_NODE_TYPES.includes(selectedNode.nodeType) && CMS_LAYER_PRICE_KEYS.has(k)) &&
+                      !(LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (CMS_LAYER_PRICE_KEYS.has(k) || k === 'status')) &&
                       (typeof v === 'number' || typeof v === 'string'),
                   )
                   .map(([k, v]) => {

@@ -900,10 +900,10 @@ export function ContractManager({
           </div>
         )}
 
-        {(createMut.error || saveEstimatedMut.error || saveProfileMut.error || addNoteMut.error || linkPriorMut.error || renewMut.error) && (
-          <div className="error-banner">
+        {(createMut.error || saveEstimatedMut.error || addNoteMut.error || linkPriorMut.error) && (
+          <div className="error-banner" role="alert">
             {String(
-              ((createMut.error ?? saveEstimatedMut.error ?? saveProfileMut.error ?? addNoteMut.error ?? linkPriorMut.error ?? renewMut.error) as Error)
+              ((createMut.error ?? saveEstimatedMut.error ?? addNoteMut.error ?? linkPriorMut.error) as Error)
                 .message,
             )}
           </div>
@@ -2159,6 +2159,11 @@ export function ContractManager({
                       {saveProfileMut.isPending ? 'Saving…' : 'Save Programme Profile'}
                     </button>
                   </div>
+                  {saveProfileMut.error && (
+                    <div className="error-banner" role="alert" ref={(node) => node?.scrollIntoView({ block: 'nearest' })} style={{ marginTop: 8 }}>
+                      {String((saveProfileMut.error as Error).message)}
+                    </div>
+                  )}
                   <div style={{ marginBottom: 12 }}>
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       Risk-Adjusted Rate Change (RARC) — Programme Rollup
@@ -2346,6 +2351,11 @@ export function ContractManager({
                     >
                       {renewMut.isPending ? 'Renewing…' : `Renew → ${d.contract.treatyYear + 1}`}
                     </button>
+                    {renewMut.error && (
+                      <div className="error-banner" role="alert" ref={(node) => node?.scrollIntoView({ block: 'nearest' })} style={{ marginTop: 8 }}>
+                        {String((renewMut.error as Error).message)}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="table-wrap"><table className="dense-table">

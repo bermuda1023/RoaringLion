@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 
 export interface BindLayerPreview {
@@ -31,6 +32,7 @@ export function BindLayersDialog({
   const [actorName, setActorName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -50,6 +52,21 @@ export function BindLayersDialog({
       cancelled = true;
     };
   }, [programmeId]);
+
+  useEffect(() => {
+    const node = dialogRef.current;
+    if (!node) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    node.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      previouslyFocused?.focus();
+    };
+  }, [onClose]);
 
   const chosen = useMemo(
     () => (rows ?? []).filter((row) => selected[row.nodeId]).map((row) => row.nodeId),
@@ -85,9 +102,16 @@ export function BindLayersDialog({
     }
   };
 
-  return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`Bind layers on ${title}`}>
-      <div className="modal-card" style={{ maxWidth: 640 }}>
+  return createPortal(
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <div
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Bind layers on ${title}`}
+        tabIndex={-1}
+      >
         <h3 style={{ marginTop: 0 }}>Bind layers — {title}</h3>
         <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
           Choose the layers to bind. Selected layers bind together or not at all. A layer can be bound only when it is
@@ -156,6 +180,7 @@ export function BindLayersDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
