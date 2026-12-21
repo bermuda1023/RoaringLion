@@ -411,9 +411,15 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
     # must not take over Auto-detect or another provider's saved settings.
     # No key or no Model API URL means the provider is not configured.
     if pref_prov == "MODAL":
-        modal_key = stored_key or modal_env_api_key()
         saved_url = str(cfg.get("base_url") or "").strip()
-        modal_url = normalize_modal_base_url(saved_url or modal_env_base_url() or pref_url)
+        if stored_key:
+            modal_key = stored_key
+            modal_url = normalize_modal_base_url(saved_url or modal_env_base_url() or pref_url)
+        else:
+            # Environment credentials stay on the process Modal URL. A settings
+            # URL alone must not receive the environment key.
+            modal_key = modal_env_api_key()
+            modal_url = normalize_modal_base_url(modal_env_base_url())
         # A generic ROARING_LION_AI_MODEL must not replace a blank Modal model.
         # The documented default is used unless this provider was chosen in the
         # environment and that variable names a model.

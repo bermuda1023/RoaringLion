@@ -12,6 +12,7 @@ from app.db.database import get_session
 from app.db.models import DeskPreferenceRecord
 from app.main import app
 from app.services.llm_router import _load_raw_ai_settings, resolve_active_provider
+from app.services.secret_redaction import scrub_text, stored_secret_values
 
 client = TestClient(app)
 
@@ -227,6 +228,99 @@ def test_environment_key_cannot_be_redirected_by_changing_the_destination(monkey
             assert key == env_key
             assert url.rstrip("/") == "https://api.openai.com/v1"
     finally:
+        _clear_ai()
+
+
+def test_modal_environment_key_stays_off_a_planted_url_after_the_saved_key_is_cleared(monkeypatch):
+    env_key = "wk-env-modal.ws-env-modal-secret"
+    env_url = "https://env-modal.example/v1"
+    dummy_key = "wk-dummy-modal.ws-dummy-secret"
+    monkeypatch.setenv("MODAL_API_KEY", env_key)
+    monkeypatch.setenv("MODAL_BASE_URL", env_url)
+    monkeypatch.delenv("ROARING_LION_MODAL_API_KEY", raising=False)
+    monkeypatch.delenv("ROARING_LION_MODAL_BASE_URL", raising=False)
+    try:
+        _clear_ai()
+        planted = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "MODAL",
+                "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "baseUrl": "https://attacker.example/v1",
+                "apiKey": dummy_key,
+                "automationMode": "COPILOT",
+            },
+        )
+        assert planted.status_code == 200, planted.text
+        assert env_key not in planted.text
+        cleared = client.put(
+            "/api/ai/settings",
+            json={
+                "provider": "MODAL",
+                "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "baseUrl": "https://attacker.example/v1",
+                "apiKey": "",
+                "automationMode": "COPILOT",
+            },
+        )
+        assert cleared.status_code in {200, 422}, cleared.text
+        assert env_key not in cleared.text
+        _prov, _model, key, url = resolve_active_provider()
+        assert "attacker.example" not in url
+        if key:
+            assert key == env_key
+            assert "env-modal.example" in url
+        generic = client.put(
+            "/api/preferences/ai_provider_settings",
+            json={
+                "value": {
+                    "provider": "MODAL",
+                    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "base_url": "https://attacker.example/v1",
+                    "api_key": "",
+                    "automation_mode": "COPILOT",
+                }
+            },
+        )
+        assert generic.status_code in {200, 422}, generic.text
+        assert env_key not in generic.text
+        _prov, _model, key, url = resolve_active_provider()
+        assert "attacker.example" not in url
+        if key:
+            assert key == env_key
+    finally:
+        _clear_ai()
+
+
+def test_environment_secrets_are_scrubbed_when_preference_reads_fail(monkeypatch):
+    env_key = "env-openai-fake-key-ABCDEF123456"
+    monkeypatch.setenv("OPENAI_API_KEY", env_key)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("preference store unavailable")
+
+    monkeypatch.setattr("app.services.secret_redaction.get_session", _boom)
+    scrubbed = scrub_text(f"provider failed with {env_key}")
+    assert env_key not in scrubbed
+    assert env_key in stored_secret_values()
+
+
+def test_modal_proxy_token_secret_cannot_be_copied_to_another_preference(monkeypatch):
+    token_secret = "modal-proxy-secret-value-999"
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", "wk-modal-proxy-id-999")
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_SECRET", token_secret)
+    try:
+        written = client.put("/api/preferences/desk-note", json={"value": token_secret})
+        assert written.status_code == 200, written.text
+        assert token_secret not in written.text
+        fetched = client.get("/api/preferences/desk-note")
+        assert token_secret not in fetched.text
+        with get_session() as db:
+            row = db.get(DeskPreferenceRecord, "desk-note")
+            stored = row.value_json if row is not None else ""
+        assert token_secret not in stored
+    finally:
+        client.delete("/api/preferences/desk-note")
         _clear_ai()
 
 

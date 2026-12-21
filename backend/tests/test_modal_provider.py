@@ -76,6 +76,7 @@ def test_saved_modal_key_and_url_do_not_use_another_providers_model(monkeypatch)
 def test_blank_modal_model_uses_the_documented_default_not_a_generic_env_model(monkeypatch):
     monkeypatch.setenv("ROARING_LION_AI_MODEL", "grok-4")
     monkeypatch.setenv("MODAL_API_KEY", "wk-from-env.ws-from-env")
+    monkeypatch.setenv("MODAL_BASE_URL", ENDPOINT)
     provider, model, key, url = resolve_active_provider(
         {"provider": "MODAL", "model": "", "api_key": "", "base_url": f"{ENDPOINT}/v1"}
     )

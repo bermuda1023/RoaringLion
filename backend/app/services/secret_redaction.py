@@ -32,6 +32,10 @@ _ENV_SECRET_NAMES = (
     "ROARING_LION_XAI_API_KEY",
     "MODAL_API_KEY",
     "ROARING_LION_MODAL_API_KEY",
+    "MODAL_PROXY_TOKEN_ID",
+    "MODAL_PROXY_TOKEN_SECRET",
+    "ROARING_LION_MODAL_PROXY_TOKEN_ID",
+    "ROARING_LION_MODAL_PROXY_TOKEN_SECRET",
 )
 _SAFE_SECRET_FIELDS = frozenset(
     {
@@ -193,6 +197,27 @@ def strip_secret_values(value: Any, secrets: list[str]) -> Any:
     return value
 
 
+def _environment_secret_values() -> list[str]:
+    values: list[str] = []
+    for name in _ENV_SECRET_NAMES:
+        text = (os.environ.get(name) or "").strip()
+        if len(text) >= 8:
+            values.append(text)
+    token_id = (
+        os.environ.get("ROARING_LION_MODAL_PROXY_TOKEN_ID") or os.environ.get("MODAL_PROXY_TOKEN_ID") or ""
+    ).strip()
+    token_secret = (
+        os.environ.get("ROARING_LION_MODAL_PROXY_TOKEN_SECRET")
+        or os.environ.get("MODAL_PROXY_TOKEN_SECRET")
+        or ""
+    ).strip()
+    if token_id and token_secret:
+        joined = f"{token_id}.{token_secret}"
+        if len(joined) >= 8:
+            values.append(joined)
+    return values
+
+
 def stored_secret_values() -> list[str]:
     """Secret strings currently saved in desk preferences. Callers must not log them."""
     values: list[str] = []
@@ -206,11 +231,8 @@ def stored_secret_values() -> list[str]:
                     continue
                 values.extend(collect_secret_values(parsed, row.pref_key))
     except Exception:
-        return []
-    for name in _ENV_SECRET_NAMES:
-        text = (os.environ.get(name) or "").strip()
-        if len(text) >= 8:
-            values.append(text)
+        values = []
+    values.extend(_environment_secret_values())
     # Longest first so a key is replaced before any substring of it.
     unique = sorted(set(values), key=len, reverse=True)
     return unique
