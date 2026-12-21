@@ -34,7 +34,12 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     w.writerow(["Hedge Premium ($M)", rollup.hedge_premium])
     w.writerow(["Net Premium ($M)", rollup.net_premium])
     w.writerow(["Expected RIP ($M)", rollup.expected_rip])
-    w.writerow(["Expected Loss ($M)", rollup.expected_loss])
+    w.writerow(["Expected Loss ($M)", "unknown" if rollup.loss_data_incomplete and rollup.expected_loss == 0 else rollup.expected_loss])
+    if rollup.loss_data_incomplete:
+        w.writerow([
+            "Expected Loss note",
+            "A deal in this book has no loss file. Its expected loss is unknown, not zero.",
+        ])
     w.writerow(["Expected Hedge Recovery ($M)", rollup.expected_hedge_recovery])
     w.writerow(["Expected Profit ($M)", rollup.expected_profit])
     w.writerow(["Mean ROC (%)", rollup.mean_roc_pct])
@@ -84,7 +89,7 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
             r.limit,
             r.premium,
             r.signed_line,
-            r.el,
+            "unknown" if r.no_loss_data or r.el is None else r.el,
             r.expected_rip,
             r.standalone_tvar_250,
             r.euler_cotvar_250,
@@ -109,11 +114,16 @@ def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
         f"<td class='num'><b>${pt.aep:.2f}m</b></td><td class='num'><b>${pt.aep_tvar:.2f}m</b></td></tr>"
         for pt in rollup.ep_curve
     )
+    def _alloc_el(amount: float | None, missing: bool) -> str:
+        if missing or amount is None:
+            return "unknown"
+        return f"${amount:.2f}m"
+
     alloc_rows = "".join(
         f"<tr><td>{esc(r.cedent_name)}</td><td>{esc(r.layer_name)}</td>"
         f"<td>{'Hedge' if r.is_hedge else 'Long'}</td>"
         f"<td class='num'>${r.limit:.1f}m</td><td class='num'>${r.premium:.2f}m</td>"
-        f"<td class='num'>${r.el:.2f}m</td><td class='num'>${r.standalone_tvar_250:.2f}m</td>"
+        f"<td class='num'>{_alloc_el(r.el, r.no_loss_data)}</td><td class='num'>${r.standalone_tvar_250:.2f}m</td>"
         f"<td class='num'><b>${r.euler_cotvar_250:.2f}m</b></td>"
         f"<td class='num'>{r.diversification_credit_pct:.1f}%</td>"
         f"<td class='num'>{r.marginal_roc_pct:.1f}%</td></tr>"
@@ -167,18 +177,60 @@ def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
 </body></html>"""
 
 
+def _programme_nodes_missing_loss(programme: ProgrammeDeal) -> set[str]:
+    """Layer and pricing nodes whose loss file is missing, so a priced 0 is not a modelled zero."""
+    from app.models.enums import NodeType
+    from app.services.layer_loss_data import layer_no_loss_data
+
+    layer_types = {
+        NodeType.OCC_XL,
+        NodeType.AGG_XL,
+        NodeType.QUOTA_SHARE,
+        NodeType.AGG_QUOTA_SHARE,
+        NodeType.SURPLUS_SHARE,
+        NodeType.ILW_OPTION,
+        NodeType.CASCADING_TOWER,
+    }
+    missing: set[str] = set()
+    for node in programme.graph.nodes:
+        if node.node_type not in layer_types:
+            continue
+        if layer_no_loss_data(
+            programme.graph,
+            node.node_id,
+            sim_set_id=programme.sim_set_id or "",
+            programme_id=programme.programme_id,
+        ):
+            missing.add(node.node_id)
+    for node in programme.graph.nodes:
+        if node.node_type != NodeType.PRICING_OUTPUT:
+            continue
+        layer_id = str(node.params.get("layerNodeId") or node.params.get("layerId") or "")
+        if layer_id in missing:
+            missing.add(node.node_id)
+    return missing
+
+
+def _money_or_unknown(amount: float, missing: bool, digits: int) -> str:
+    if missing:
+        return "unknown"
+    return f"${amount:.{digits}f}m"
+
+
 def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalResponse) -> str:
     """Render an underwriting committee deal tear-sheet comparing Unadjusted vs Adjusted DAG stats."""
     esc = html.escape
+    missing_loss = _programme_nodes_missing_loss(programme)
     unadj = {m.node_id: m for m in dag_eval.views.get("UNADJUSTED", [])}
     adj = dag_eval.views.get("ADJUSTED", [])
     rows = []
     for a in adj:
         u = unadj.get(a.node_id)
+        missing = a.node_id in missing_loss
         u_el = u.el if u else 0.0
-        delta = ((a.el - u_el) / u_el * 100.0) if u_el > 1e-6 else 0.0
+        delta = "—" if missing else (f"{((a.el - u_el) / u_el * 100.0):+.1f}%" if u_el > 1e-6 else f"{0.0:+.1f}%")
         tvar250 = next((pt.tvar for pt in a.ep_points if abs(pt.return_period - 250.0) < 1e-6), 0.0)
-        elr_str = f"{a.elr * 100.0:.1f}%" if a.elr is not None else "—"
+        elr_str = "unknown" if missing else (f"{a.elr * 100.0:.1f}%" if a.elr is not None else "—")
         pricing = a.pricing
         if pricing is not None and pricing.technical_price is not None:
             note = " (not a full technical price)" if pricing.technical_assumptions_unset else ""
@@ -188,11 +240,16 @@ def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalRe
             tech_cells = "<td class='num'>—</td><td class='num'>—</td>"
         rows.append(
             f"<tr><td>{esc(a.node_label)}</td><td>{esc(a.node_type.value)}</td>"
-            f"<td class='num'>${u_el:.3f}m</td><td class='num'><b>${a.el:.3f}m</b></td>"
-            f"<td class='num'>{delta:+.1f}%</td><td class='num'>${a.sd:.3f}m</td>"
+            f"<td class='num'>{_money_or_unknown(u_el, missing, 3)}</td><td class='num'><b>{_money_or_unknown(a.el, missing, 3)}</b></td>"
+            f"<td class='num'>{delta}</td><td class='num'>${a.sd:.3f}m</td>"
             f"<td class='num'>${a.expected_rip:.3f}m</td><td class='num'>${tvar250:.2f}m</td>"
             f"<td class='num'>{elr_str}</td>{tech_cells}</tr>"
         )
+    loss_note = (
+        "<p class='meta'>A layer with no loss file shows expected loss as unknown. That is not a modelled zero. A loss file whose losses never reach the layer stays at zero.</p>"
+        if missing_loss
+        else ""
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/>
 <title>RoaringLion Deal Paper — {esc(programme.cedent_name)}</title>
@@ -214,5 +271,6 @@ def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalRe
   <div class="meta">Graph v{dag_eval.graph_version} · Manifest: <code>{esc(dag_eval.manifest.manifest_id)}</code></div>
 </div>
 <table><thead><tr><th>Node</th><th>Type</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th><th class="num">Technical price</th><th class="num">Adequacy</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
+{loss_note}
 <p class="meta">A technical price marked “not a full technical price” has no saved target return, fronting and tax, operating expense, or margin. Those rates are set in Settings. A brokerage stored on the deal is still used.</p>
 </body></html>"""

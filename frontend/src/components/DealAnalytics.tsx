@@ -470,8 +470,13 @@ export function DealAnalytics({
           <div className="grid-kpi">
             <div className="kpi">
               <div className="kpi-label">Expected profit</div>
-              <div className="kpi-val">{fmtMoneyM(shown.primary.pack.expectedProfit, 2)}</div>
-              <div className="kpi-sub">EL {fmtMoneyM(shown.primary.pack.expectedLoss, 2)} · premium {fmtMoneyM(shown.primary.pack.premium, 2)}</div>
+              <div className="kpi-val">{data.noLossData ? 'unknown' : fmtMoneyM(shown.primary.pack.expectedProfit, 2)}</div>
+              <div className="kpi-sub">
+                EL {data.noLossData ? 'unknown' : fmtMoneyM(shown.primary.pack.expectedLoss, 2)} · premium {fmtMoneyM(shown.primary.pack.premium, 2)}
+              </div>
+              {data.noLossData && (
+                <div className="kpi-sub">No loss file. Expected loss is unknown, not zero.</div>
+              )}
             </div>
             <div className="kpi" data-testid="deal-marginal-profit">
               <div className="kpi-label">Portfolio profit, with minus without</div>
@@ -490,11 +495,11 @@ export function DealAnalytics({
                 {accretionWord(shown.book.covers.length, share === 'full' ? shown.book.accretiveFull : shown.book.accretiveLine)}
               </div>
               <div className="kpi-sub">
-                Profit {fmtMoneyM(share === 'line' ? shown.active.programmeLine.expectedProfit : shown.active.programmeFull.expectedProfit, 2)}
+                Profit {data.noLossData ? 'unknown' : fmtMoneyM(share === 'line' ? shown.active.programmeLine.expectedProfit : shown.active.programmeFull.expectedProfit, 2)}
                 {' · '}
                 retro cost {fmtMoneyM(share === 'full' ? shown.book.outwardsCostFull : shown.book.outwardsCostLine, 2)}
                 {' · '}
-                added EL {fmtMoneyM(share === 'full' ? shown.book.addedElFull : shown.book.addedElLine, 2)}
+                added EL {data.noLossData ? 'unknown' : fmtMoneyM(share === 'full' ? shown.book.addedElFull : shown.book.addedElLine, 2)}
               </div>
             </div>
             <div className="kpi">

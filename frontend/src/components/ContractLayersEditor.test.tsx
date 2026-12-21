@@ -102,6 +102,8 @@ describe('ContractLayersEditor', () => {
       </QueryClientProvider>,
     );
     expect(await screen.findByText(/No loss data — expected loss is unknown, not zero/)).toBeTruthy();
+    expect(screen.getAllByText('unknown').length).toBeGreaterThan(0);
+    expect(screen.queryByText('$0.00m')).toBeNull();
     expect(screen.getByLabelText('Status for L1')).toBeTruthy();
   });
 

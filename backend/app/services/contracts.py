@@ -1098,6 +1098,32 @@ def compute_weighted_rarc(layers: list[ContractLayer]) -> float | None:
     return None
 
 
+def displayed_programme_rarc(
+    graph: GraphSpec,
+    *,
+    prior_contract_id: str | None,
+    stored_rarc_pct: float | None,
+) -> float | None:
+    """Rate change to show on a deal.
+
+    A layer rate that was entered, including 0%, is that rate. A linked prior
+    year keeps the stored change, including a flat 0%. A new deal with neither
+    has no rate change, and the stored default of 0 is not one.
+    """
+    entered = False
+    for node in graph.nodes:
+        if node.node_type not in _LAYER_TYPES:
+            continue
+        if _opt_float(node.params.get("rarcPct")) is not None:
+            entered = True
+            break
+    if not entered and not (prior_contract_id or "").strip():
+        return None
+    if stored_rarc_pct is None:
+        return None
+    return float(stored_rarc_pct)
+
+
 def enrich_layers_with_loss_ratio(
     layers: list[ContractLayer],
     adjusted_nodes: list,
@@ -4161,6 +4187,7 @@ class ContractStore:
                 yoy_rol = round((r.rol - prior_rec.rol) * 100.0, 2) if prior_rec else None
                 yoy_prem = round(r.deposit_premium - prior_rec.deposit_premium, 2) if prior_rec else None
                 ours = ours_by_id[r.programme_id]
+                chain_graph = _graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name)
                 prior_ours = ours_by_id.get(prior_rec.programme_id) if prior_rec else None
                 yoy_our_lim = (
                     round(ours.our_limit - prior_ours.our_limit, 2)
@@ -4188,7 +4215,11 @@ class ContractStore:
                         deposit_premium=r.deposit_premium,
                         rol_pct=round(r.rol * 100.0, 2),
                         signed_line=r.signed_line,
-                        rarc_total_pct=prof.rarc_total_pct,
+                        rarc_total_pct=displayed_programme_rarc(
+                            chain_graph,
+                            prior_contract_id=r.prior_contract_id,
+                            stored_rarc_pct=prof.rarc_total_pct,
+                        ),
                         yoy_limit_delta_m=yoy_lim,
                         yoy_rol_delta_pts=yoy_rol,
                         yoy_premium_delta_m=yoy_prem,

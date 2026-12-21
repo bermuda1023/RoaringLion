@@ -1006,6 +1006,147 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
   });
 });
 
+describe('ContractManager missing loss and rate change', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  function renderDeal(contract: object, dossier: object) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/api/contracts')) return { ok: true, json: async () => [contract] };
+        if (url.includes('/dossier')) return { ok: true, json: async () => dossier };
+        if (url.includes('/layers')) return { ok: true, json: async () => [] };
+        return { ok: true, json: async () => [] };
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} />
+      </QueryClientProvider>,
+    );
+  }
+
+  it('says unknown and not available for a new deal with no loss file and no prior year', async () => {
+    const bare = {
+      ...contractFixture,
+      programmeId: 'prog-harbour',
+      priorContractId: null,
+      cedentName: 'Harbour Mutual',
+      programmeName: 'Atlantic Tower',
+      simSetId: '',
+      rol: 0.2,
+      signedLine: 0.5,
+      writtenLine: 0.5,
+      graph: {
+        ...contractFixture.graph,
+        nodes: [
+          {
+            nodeId: 'lyr-h',
+            nodeType: 'OCC_XL',
+            label: 'L1',
+            params: { occLimit: 20, depositPremium: 4, placedShare: 0.5 },
+            position: { x: 0, y: 0 },
+          },
+        ],
+      },
+      profile: { ...contractFixture.profile, uniqueCode: 'RL-2027-706D0F', rarcTotalPct: 0, newOrRenewal: 'NEW' },
+    };
+    const dossier = {
+      ...dossierFixture,
+      contract: bare,
+      renewalChain: [
+        {
+          programmeId: 'prog-harbour',
+          uniqueCode: 'RL-2027-706D0F',
+          programmeName: 'Atlantic Tower',
+          treatyYear: 2027,
+          renewalPeriod: 'J27',
+          status: 'BOUND',
+          priorContractId: null,
+          limit: 20,
+          attachment: 20,
+          depositPremium: 4,
+          rolPct: 20,
+          signedLine: 0.5,
+          rarcTotalPct: null,
+          ourLimit: 10,
+          ourPremium: 2,
+          isCurrent: true,
+        },
+      ],
+      pricingLink: {
+        ...dossierFixture.pricingLink,
+        programmeLossRatio: null,
+        programmeExpectedLoss: null,
+        noLossData: true,
+        lossDataIncomplete: false,
+        adjustedNodes: [
+          { nodeId: 'lyr-h', nodeLabel: 'L1', nodeType: 'OCC_XL', el: 0, expectedRip: 0, elr: 0, epPoints: [] },
+        ],
+      },
+    };
+    renderDeal(bare, dossier);
+    fireEvent.click((await screen.findByText('Harbour Mutual')).closest('tr')!);
+    expect((await screen.findByTestId('programme-header-el')).textContent).toBe('unknown');
+    expect(screen.getByText('No loss file. Expected loss is unknown, not zero.')).toBeTruthy();
+    expect(screen.getByTestId('programme-header-rarc').textContent).toBe('not available');
+    expect(screen.getByTestId('programme-rarc-readonly').textContent).toBe('not available');
+    expect(screen.getByText('20.0% / unknown')).toBeTruthy();
+    expect(screen.queryByText('$0.00m')).toBeNull();
+    expect(screen.queryByText('+0.00%')).toBeNull();
+    expect(screen.queryByText(/Rate increase/)).toBeNull();
+    fireEvent.click(screen.getByText('More columns'));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'RARC' }));
+    expect(screen.getAllByText('not available').length).toBeGreaterThan(1);
+  });
+
+  it('keeps a modelled zero and an entered flat rate change as zero', async () => {
+    const flat = {
+      ...contractFixture,
+      programmeId: 'prog-flat',
+      priorContractId: null,
+      cedentName: 'Flat Mutual',
+      programmeName: 'Flat Tower',
+      graph: {
+        ...contractFixture.graph,
+        nodes: [
+          {
+            nodeId: 'lyr-f',
+            nodeType: 'OCC_XL',
+            label: 'L1',
+            params: { occLimit: 20, depositPremium: 4, placedShare: 1, rarcPct: 0 },
+            position: { x: 0, y: 0 },
+          },
+        ],
+      },
+      profile: { ...contractFixture.profile, uniqueCode: 'RL-2027-FLAT', rarcTotalPct: 0 },
+    };
+    const dossier = {
+      ...dossierFixture,
+      contract: flat,
+      pricingLink: {
+        ...dossierFixture.pricingLink,
+        programmeLossRatio: 0,
+        programmeExpectedLoss: 0,
+        noLossData: false,
+        lossDataIncomplete: false,
+        adjustedNodes: [
+          { nodeId: 'lyr-f', nodeLabel: 'L1', nodeType: 'OCC_XL', el: 0, expectedRip: 0, elr: 0, epPoints: [] },
+        ],
+      },
+    };
+    renderDeal(flat, dossier);
+    fireEvent.click((await screen.findByText('Flat Mutual')).closest('tr')!);
+    expect((await screen.findByTestId('programme-header-el')).textContent).toBe('$0.00m');
+    expect(screen.getByTestId('programme-header-rarc').textContent).toBe('0.00%');
+    expect(screen.queryByText('No loss file. Expected loss is unknown, not zero.')).toBeNull();
+  });
+});
+
 describe('ContractManager Files tab', () => {
   afterEach(() => {
     cleanup();

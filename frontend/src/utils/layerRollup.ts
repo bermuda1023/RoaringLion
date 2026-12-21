@@ -1,7 +1,67 @@
 /**
  * Layer-to-programme rollup calculations shared by CMS UI components.
- * Mirrors backend `compute_weighted_rarc` and `compute_programme_loss_ratio` in `backend/app/services/contracts.py`.
+ * Mirrors backend `compute_weighted_rarc`, `displayed_programme_rarc`, and
+ * `compute_programme_loss_ratio` in `backend/app/services/contracts.py`.
  */
+
+import { LAYER_NODE_TYPES } from './nodeLabels';
+
+export const NO_LOSS_FILE_NOTE = 'No loss file. Expected loss is unknown, not zero.';
+
+/** A blank programme loss file makes a priced zero unknown, unless this node is fed by the industry catalogue or another deal's book. */
+export function canvasLossIsUnknown(
+  graph: { nodes: Array<{ nodeId: string; nodeType: string }>; edges: Array<{ source: string; target: string }> },
+  nodeId: string,
+  nodeType: string,
+  simSetId: string | null | undefined,
+): boolean {
+  if (nodeType === 'INDUSTRY_INDEX_SOURCE' || nodeType === 'PORTFOLIO_ROLLUP') return false;
+  if ((simSetId || '').trim()) return false;
+  const incoming = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const list = incoming.get(edge.target) ?? [];
+    list.push(edge.source);
+    incoming.set(edge.target, list);
+  }
+  const byId = new Map(graph.nodes.map((node) => [node.nodeId, node.nodeType]));
+  const seen = new Set<string>();
+  const stack = [...(incoming.get(nodeId) ?? [])];
+  while (stack.length) {
+    const id = stack.pop() as string;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const kind = byId.get(id);
+    if (!kind) continue;
+    if (kind === 'INDUSTRY_INDEX_SOURCE' || kind === 'PORTFOLIO_ROLLUP') return false;
+    if (kind === 'LOSS_SOURCE') continue;
+    stack.push(...(incoming.get(id) ?? []));
+  }
+  return true;
+}
+
+interface RarcContract {
+  priorContractId?: string | null;
+  profile?: { rarcTotalPct?: number | null } | null;
+  graph?: {
+    nodes?: Array<{ nodeType?: string; params?: { rarcPct?: unknown } }>;
+  } | null;
+}
+
+/** Entered layer rate change, or the stored change against a prior year.
+ * A new deal with neither is not a 0% change. An entered 0% stays 0. */
+export function displayedProgrammeRarc(contract: RarcContract | null | undefined): number | null {
+  if (!contract) return null;
+  const entered = (contract.graph?.nodes ?? []).some((node) => {
+    if (!LAYER_NODE_TYPES.includes(String(node.nodeType))) return false;
+    const raw = node.params?.rarcPct;
+    if (raw == null || String(raw).trim() === '') return false;
+    return Number.isFinite(Number(raw));
+  });
+  if (!entered && !(contract.priorContractId || '').trim()) return null;
+  const stored = contract.profile?.rarcTotalPct;
+  if (stored == null || !Number.isFinite(Number(stored))) return null;
+  return Number(stored);
+}
 
 export interface LayerRarcWeightInput {
   limit: number | null;

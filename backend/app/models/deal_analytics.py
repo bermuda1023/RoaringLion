@@ -153,6 +153,9 @@ class DealAnalyticsResponse(CamelModel):
     solver_basis: str = "AEP"
     solver_note: str
     limitations: list[str]
+    # True when every layer is missing its loss file. The packs below still
+    # carry the empty-table zero; the screen must say unknown, not that zero.
+    no_loss_data: bool = False
     views: dict[str, ViewAnalytics]
 
 

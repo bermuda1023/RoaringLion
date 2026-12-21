@@ -188,7 +188,8 @@ def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
     limit_m = float(ctx.get("limitM") or 0.0)
     dep_m = float(ctx.get("depositPremiumM") or 0.0)
     rol_pct = float(ctx.get("rolPct") or 0.0)
-    rarc_pct = float(ctx.get("rarcPct") or 0.0)
+    rarc_raw = ctx.get("rarcPct")
+    rarc_phrase = "RARC not available" if rarc_raw is None else f"{float(rarc_raw):+.1f}% RARC"
     written_pct = float(ctx.get("writtenLinePct") or 0.0)
     signed_pct = float(ctx.get("signedLinePct") or 0.0)
     est_signed_pct = ctx.get("estimatedSignedLinePct")
@@ -198,15 +199,28 @@ def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
     ep_summary: dict[str, Any] = ctx.get("epSummary") or {}
     docs: list[str] = ctx.get("documentExcerpts") or []
 
-    total_el = sum(float(l.get("expectedLoss") or 0.0) for l in layers)
+    loss_unknown = bool(ctx.get("noLossData")) or (
+        bool(layers)
+        and any(l.get("noLossData") for l in layers)
+        and all(l.get("expectedLoss") is None for l in layers)
+    )
+    total_el = None if loss_unknown else sum(float(l.get("expectedLoss") or 0.0) for l in layers)
     total_our_prem = sum(float(l.get("ourPremium") or 0.0) for l in layers)
     denom_prem = total_our_prem if total_our_prem > 1e-6 else (dep_m * (signed_pct / 100.0) if signed_pct > 0 else dep_m)
-    lr_pct = (total_el / denom_prem * 100.0) if denom_prem > 1e-6 and total_el > 0 else None
+    lr_pct = (
+        (total_el / denom_prem * 100.0)
+        if total_el is not None and denom_prem > 1e-6 and total_el > 0
+        else None
+    )
 
     exec_lines = [
-        f"{cedent} — {prog} ({uy}, {status}) places ${limit_m:.1f}M total limit across {len(layers)} layer(s) for ${dep_m:.2f}M 100% deposit premium ({rol_pct:.2f}% avg ROL, {rarc_pct:+.1f}% RARC).",
+        f"{cedent} — {prog} ({uy}, {status}) places ${limit_m:.1f}M total limit across {len(layers)} layer(s) for ${dep_m:.2f}M 100% deposit premium ({rol_pct:.2f}% avg ROL, {rarc_phrase}).",
     ]
-    if lr_pct is not None:
+    if loss_unknown:
+        exec_lines.append(
+            "Modelled expected loss is unknown. There is no loss file, so this is not zero."
+        )
+    elif lr_pct is not None and total_el is not None:
         exec_lines.append(
             f"Adjusted modelled expected loss is ${total_el:.2f}M (portfolio ELR {lr_pct:.1f}%)."
         )
@@ -226,7 +240,7 @@ def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
         exp_txt = (
             f"Renewal vs. {prior.get('underwritingYear', 'prior year')} ({prior.get('programmeName', '')}): "
             f"programme limit moved {lim_chg:+.1f}% (${p_lim:.1f}M -> ${limit_m:.1f}M) and deposit premium moved "
-            f"{dep_chg:+.1f}% (${p_dep:.2f}M -> ${dep_m:.2f}M) with headline RARC of {rarc_pct:+.1f}%. "
+            f"{dep_chg:+.1f}% (${p_dep:.2f}M -> ${dep_m:.2f}M) with headline {rarc_phrase}. "
             f"Primary perils covered: {', '.join(ctx.get('regionPerils') or ['Multi-peril'])}."
         )
     else:
@@ -289,7 +303,7 @@ def _deterministic_synthesis(ctx: dict[str, Any]) -> UwMemoSections:
     # Recommendation & Line Sizing
     if lr_pct is not None and lr_pct < 50.0:
         rec = (
-            f"Favorable modelled margin ({lr_pct:.1f}% ELR, {rarc_pct:+.1f}% RARC). "
+            f"Favorable modelled margin ({lr_pct:.1f}% ELR, {rarc_phrase}). "
             f"Recommend maintaining or selectively expanding target line (current written {written_pct:.1f}% / signed {signed_pct:.1f}%) subject to portfolio 1-in-250 TVaR headroom."
         )
     else:

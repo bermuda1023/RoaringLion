@@ -245,6 +245,7 @@ from app.services.claims import (
 from app.services.contracts import (
     ContractStore,
     compute_programme_loss_ratio,
+    displayed_programme_rarc,
     enrich_layers_with_loss_ratio,
     contract_layers,
     contract_to_programme_deal,
@@ -1781,6 +1782,8 @@ def create_extended_router(
         )
         linked_layers = [l for l in enriched_layers if l.linked_pricing_node_id]
         active_layers = linked_layers if linked_layers else enriched_layers
+        no_loss_data = bool(active_layers) and all(l.no_loss_data for l in active_layers)
+        loss_data_incomplete = any(l.no_loss_data for l in active_layers) and not no_loss_data
         if active_layers and all(l.expected_loss is None for l in active_layers):
             prog_expected_loss = None
         else:
@@ -1891,12 +1894,19 @@ def create_extended_router(
             "relatedProgrammes": related,
             "renewalChain": [r.model_dump(by_alias=True) for r in contract_store.get_renewal_chain(programme_id)],
             "notes": [n.model_dump(by_alias=True) for n in contract_store.list_notes(programme_id, scope="cedent")],
+            "displayedRarcPct": displayed_programme_rarc(
+                c.graph,
+                prior_contract_id=c.prior_contract_id,
+                stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None),
+            ),
             "pricingLink": {
                 "graphId": dag_eval.graph_id,
                 "graphVersion": dag_eval.graph_version,
                 "computeMs": dag_eval.compute_ms,
                 "programmeLossRatio": programme_loss_ratio,
                 "programmeExpectedLoss": prog_expected_loss,
+                "noLossData": no_loss_data,
+                "lossDataIncomplete": loss_data_incomplete,
                 "programmeExpectedProfit": prog_expected_profit,
                 "programmeTechnicalPrice": prog_technical_price,
                 "programmeAdequacyPct": prog_adequacy_pct,
@@ -2031,7 +2041,12 @@ def create_extended_router(
             "limitM": c.limit,
             "depositPremiumM": c.deposit_premium,
             "rolPct": round((c.rol or 0.0) * 100.0, 2),
-            "rarcPct": float(getattr(c.profile, "rarc_total_pct", 0.0) or 0.0) if hasattr(c, "profile") else 0.0,
+            "rarcPct": displayed_programme_rarc(
+                c.graph,
+                prior_contract_id=c.prior_contract_id,
+                stored_rarc_pct=getattr(c.profile, "rarc_total_pct", None) if hasattr(c, "profile") else None,
+            ),
+            "noLossData": bool(layers) and all(l.no_loss_data for l in layers),
             "writtenLinePct": round((c.written_line or 0.0) * 100.0, 2),
             "estimatedSignedLinePct": round(c.estimated_signed_line * 100.0, 2) if c.estimated_signed_line is not None else None,
             "signedLinePct": round((c.signed_line or 0.0) * 100.0, 2),

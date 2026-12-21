@@ -5,6 +5,7 @@ import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
 import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ProgrammeDeal, ViewOfRisk } from '../types/contracts';
 import { fmtInt, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { canvasLossIsUnknown } from '../utils/layerRollup';
 import { mixSaveInvalidationKeys, percentsFromFractions } from '../utils/experienceBlend';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
@@ -505,13 +506,19 @@ export function PricingOutputPanel({
     .find((item): item is GraphNodeSpec => Boolean(item));
   const isHedge = Boolean(adjusted?.pricing?.isHedge ?? unadjusted?.pricing?.isHedge);
   const pricing = adjusted?.pricing ?? unadjusted?.pricing;
+  const linkedProgramme = allProgrammes?.find((item) => item.programmeId === contractId);
+  const lossUnknown = linkedProgramme
+    ? canvasLossIsUnknown(graph, node.nodeId, node.nodeType, linkedProgramme.simSetId)
+    : false;
 
   const fact = (metrics: NodeViewMetrics | undefined, label: string) => (
     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
       {label}
-      <div style={{ color: 'var(--text)' }}>
+      <div style={{ color: 'var(--text)' }} title={lossUnknown ? 'No loss file. Expected loss is unknown, not zero.' : undefined}>
         {metrics
-          ? `${isHedge ? 'Exp Rec' : 'EL'} ${fmtMoneyM(metrics.el, 2)} · ${isHedge ? 'Rec/Cost' : 'ELR'} ${fmtRatioPct(metrics.elr, 1)}`
+          ? lossUnknown
+            ? `${isHedge ? 'Exp Rec' : 'EL'} unknown · ${isHedge ? 'Rec/Cost' : 'ELR'} unknown`
+            : `${isHedge ? 'Exp Rec' : 'EL'} ${fmtMoneyM(metrics.el, 2)} · ${isHedge ? 'Rec/Cost' : 'ELR'} ${fmtRatioPct(metrics.elr, 1)}`
           : 'Not evaluated'}
       </div>
     </div>

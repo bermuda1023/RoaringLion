@@ -29,6 +29,7 @@ import { BindLayersDialog } from '../components/BindLayersDialog';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
+import { canvasLossIsUnknown } from '../utils/layerRollup';
 import { layersLeftOutOfDealTotal, ourShareTitle, programmeOurAmount } from '../utils/ourShare';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
@@ -390,9 +391,11 @@ export function StructuringStudio({
             </div>
             {u && a && (
               <div style={{ fontSize: 10, opacity: 0.9, marginTop: 3, fontWeight: 400 }}>
-                {n.nodeType === 'INDUSTRY_INDEX_SOURCE'
-                  ? `Unadj: ${fmtMoneyB(u.el)} | Adj: ${fmtMoneyB(a.el)}`
-                  : `Unadj: ${fmtMoneyM(u.el)} | Adj: ${fmtMoneyM(a.el)}`}
+                {canvasLossIsUnknown(draftGraph, n.nodeId, n.nodeType, selectedProg.simSetId)
+                  ? 'Unadj: unknown | Adj: unknown'
+                  : n.nodeType === 'INDUSTRY_INDEX_SOURCE'
+                    ? `Unadj: ${fmtMoneyB(u.el)} | Adj: ${fmtMoneyB(a.el)}`
+                    : `Unadj: ${fmtMoneyM(u.el)} | Adj: ${fmtMoneyM(a.el)}`}
               </div>
             )}
           </div>

@@ -285,7 +285,7 @@ class RenewalChainRow(CamelModel):
     deposit_premium: float
     rol_pct: float
     signed_line: float
-    rarc_total_pct: float
+    rarc_total_pct: float | None = None
     yoy_limit_delta_m: float | None = None
     yoy_rol_delta_pts: float | None = None
     yoy_premium_delta_m: float | None = None

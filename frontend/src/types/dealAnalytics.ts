@@ -126,6 +126,8 @@ export interface DealAnalyticsResponse {
   solverBasis: string;
   solverNote: string;
   limitations: string[];
+  /** Every layer is missing its loss file. Pack numbers from the empty table are not a modelled zero. */
+  noLossData?: boolean;
   views: Record<string, ViewAnalytics>;
 }
 

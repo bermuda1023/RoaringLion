@@ -288,3 +288,74 @@ def test_screens_agree_on_quoted_surplus_quota_hedge_and_no_loss_deals():
 
     if report:
         pytest.fail("Screen disagreements:\n" + "\n".join(report))
+
+
+def test_missing_loss_file_and_missing_prior_year_are_not_zero():
+    """A new deal with no loss file and no prior year must not report either as zero.
+
+    A loss file that prices to zero stays zero. An entered 0% rate change stays 0%.
+    """
+    from app.services.uw_memo import _deterministic_synthesis
+
+    bare = _create("HeaderGap", simSetId="", signedLine=0.5, limit=20.0, depositPremium=4.0)
+    pid = bare["programmeId"]
+    dossier = client.get(f"/api/contracts/{pid}/dossier").json()
+    link = dossier["pricingLink"]
+    assert link["programmeExpectedLoss"] is None
+    assert link["programmeLossRatio"] is None
+    assert link["noLossData"] is True
+    assert link["lossDataIncomplete"] is False
+    assert dossier["displayedRarcPct"] is None
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert layers
+    assert all(row["expectedLoss"] is None for row in layers)
+    assert all(row["noLossData"] is True for row in layers)
+    chain = client.get(f"/api/contracts/{pid}/chain").json()
+    assert chain[0]["rarcTotalPct"] is None
+    sheet = client.get(f"/api/exports/programme-tearsheet/{pid}")
+    assert sheet.status_code == 200, sheet.text
+    assert "unknown" in sheet.text
+    assert "not a modelled zero" in sheet.text
+    analytics = client.get(f"/api/programmes/{pid}/deal-analytics")
+    assert analytics.status_code == 200, analytics.text
+    assert analytics.json()["noLossData"] is True
+    memo = _deterministic_synthesis(
+        {
+            "cedentName": "Harbour Mutual",
+            "programmeName": "Atlantic Tower",
+            "underwritingYear": 2027,
+            "status": "BOUND",
+            "limitM": 20,
+            "depositPremiumM": 4,
+            "rolPct": 20,
+            "rarcPct": None,
+            "noLossData": True,
+            "writtenLinePct": 50,
+            "signedLinePct": 50,
+            "layers": [{"expectedLoss": None, "noLossData": True, "ourPremium": 2, "limit": 20, "attachment": 20}],
+        }
+    )
+    assert "RARC not available" in memo.executive_summary
+    assert "+0.0% RARC" not in memo.executive_summary
+    assert "unknown" in memo.executive_summary
+    assert "$0.00M" not in memo.executive_summary
+
+    priced = _create("HeaderPriced", signedLine=0.5, limit=20.0, depositPremium=4.0)
+    priced_link = client.get(f"/api/contracts/{priced['programmeId']}/dossier").json()["pricingLink"]
+    assert priced_link["noLossData"] is False
+    assert priced_link["programmeExpectedLoss"] is not None
+    assert client.get(f"/api/programmes/{priced['programmeId']}/deal-analytics").json()["noLossData"] is False
+
+    flat = _create("HeaderFlat", simSetId="", signedLine=0.5, limit=20.0, depositPremium=4.0)
+    fid = flat["programmeId"]
+    flat_layers = client.get(f"/api/contracts/{fid}/layers").json()
+    saved = client.put(
+        f"/api/contracts/{fid}/layers",
+        json={"layers": [{"nodeId": row["nodeId"], "rarcPct": 0} for row in flat_layers]},
+    )
+    assert saved.status_code == 200, saved.text
+    flat_dossier = client.get(f"/api/contracts/{fid}/dossier").json()
+    assert flat_dossier["displayedRarcPct"] == 0
+    assert flat_dossier["pricingLink"]["programmeExpectedLoss"] is None
+    assert flat_dossier["pricingLink"]["noLossData"] is True
+    assert client.get(f"/api/contracts/{fid}/chain").json()[0]["rarcTotalPct"] == 0

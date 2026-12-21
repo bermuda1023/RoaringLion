@@ -690,8 +690,10 @@ export function ContractLayersEditor({
     );
   };
 
-  const totalEl = rollupLayers.reduce((s, { live: l }) => s + (l.expectedLoss ?? 0), 0);
-  const hasAnyEl = rollupLayers.some(({ live: l }) => l.expectedLoss != null);
+  const pricedElLayers = rollupLayers.filter(({ layer, live }) => !layer.noLossData && live.expectedLoss != null);
+  const hasAnyEl = pricedElLayers.length > 0;
+  const totalEl = pricedElLayers.reduce((s, { live }) => s + (live.expectedLoss ?? 0), 0);
+  const missingLoss = rollupLayers.some(({ layer }) => layer.noLossData);
   const totalTechPrice = rollupLayers.reduce((s, { layer }) => s + (layer.technicalPrice ?? 0), 0);
   const totalAdequacy =
     totalTechPrice > 1e-6 && totals.ourPremium > 0 ? (totals.ourPremium / totalTechPrice) * 100 : null;
@@ -1143,7 +1145,7 @@ export function ContractLayersEditor({
                       const b = blendByLayer.get(layer.nodeId);
                       const hasBlend = b != null && (b.histBurnWeight > 1e-4 || b.paretoWeight > 1e-4);
                       let blendedLr: number | null = null;
-                      if (hasBlend && l.premium > 1e-6) {
+                      if (hasBlend && l.premium > 1e-6 && !layer.noLossData && l.expectedLoss != null) {
                         const blendedEl =
                           b.catModelWeight * (l.expectedLoss ?? 0) +
                           b.histBurnWeight * (b.histBurnElM ?? 0) +
@@ -1157,7 +1159,7 @@ export function ContractLayersEditor({
                           title="Loss ratio: adjusted expected loss divided by deposit premium plus expected reinstatement premium"
                           style={{ color: l.lossRatio == null ? 'var(--text-faint)' : 'var(--text)', fontWeight: 600 }}
                         >
-                          <div>{l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</div>
+                          <div>{layer.noLossData ? 'unknown' : l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</div>
                           {blendedLr != null && (
                             <div
                               style={{ fontSize: 10, color: 'var(--accent)', fontWeight: 500 }}
@@ -1171,9 +1173,9 @@ export function ContractLayersEditor({
                     }
                     case 'el':
                       return (
-                        <td key={colId} className="num ours" title={linkTitle}>
-                          <span style={{ color: l.expectedLoss == null ? 'var(--text-faint)' : 'var(--accent)', fontWeight: 600 }}>
-                            {l.expectedLoss == null ? '—' : fmtMoneyM(l.expectedLoss, 2)}
+                        <td key={colId} className="num ours" title={layer.noLossData ? 'No loss file. Expected loss is unknown, not zero.' : linkTitle}>
+                          <span style={{ color: layer.noLossData || l.expectedLoss == null ? 'var(--text-faint)' : 'var(--accent)', fontWeight: 600 }}>
+                            {layer.noLossData ? 'unknown' : l.expectedLoss == null ? '—' : fmtMoneyM(l.expectedLoss, 2)}
                           </span>
                           <span
                             style={{ color: technicalAdequacyColor(layer.rateAdequacyPct, Boolean(layer.technicalAssumptionsUnset)) }}
@@ -1252,12 +1254,12 @@ export function ContractLayersEditor({
                             </div>
                             <div>
                               <span>Loss ratio</span>
-                              <b>{l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</b>
+                              <b>{layer.noLossData ? 'unknown' : l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</b>
                             </div>
                             <div>
                               <span>Modelled EL (Adj)</span>
-                              <b style={{ color: 'var(--accent)' }}>
-                                {l.expectedLoss == null ? '—' : fmtMoneyM(l.expectedLoss, 3)}
+                              <b style={{ color: layer.noLossData || l.expectedLoss == null ? 'var(--text-faint)' : 'var(--accent)' }}>
+                                {layer.noLossData ? 'unknown' : l.expectedLoss == null ? '—' : fmtMoneyM(l.expectedLoss, 3)}
                               </b>
                             </div>
                             <div>
@@ -1519,9 +1521,13 @@ export function ContractLayersEditor({
                       );
                     case 'el':
                       return (
-                        <td key={colId} className="num ours" title="Total adjusted expected loss and rate adequacy from the linked pricing">
+                        <td
+                          key={colId}
+                          className="num ours"
+                          title={missingLoss ? 'No loss file. Expected loss is unknown, not zero.' : 'Total adjusted expected loss and rate adequacy from the linked pricing'}
+                        >
                           <span style={{ color: hasAnyEl ? 'var(--accent)' : 'var(--text-faint)', fontWeight: 600 }}>
-                            {hasAnyEl ? fmtMoneyM(totalEl, 2) : '—'}
+                            {!hasAnyEl && missingLoss ? 'unknown' : hasAnyEl ? fmtMoneyM(totalEl, 2) : '—'}
                           </span>
                           <span style={{ color: technicalAdequacyColor(totalAdequacy, technicalUnset) }}>
                             {totalAdequacy == null ? '—' : `${totalAdequacy.toFixed(0)}%`}

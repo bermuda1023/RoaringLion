@@ -12,6 +12,7 @@ import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { ProgrammeRateChange, type RateChangeComparison } from '../components/ProgrammeRateChange';
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
+import { displayedProgrammeRarc, NO_LOSS_FILE_NOTE } from '../utils/layerRollup';
 import '../styles/kraken-workflows.css';
 import { AuditTrail } from '../components/AuditTrail';
 import { rememberAuditName, rememberedAuditName } from '../audit/rememberedName';
@@ -161,7 +162,13 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
     get: (c) => programmeOurAmount(c).ourPremium,
   },
   { key: 'rol', label: 'ROL', title: 'Rate on line, percent', kind: 'num', get: (c) => c.rol * 100 },
-  { key: 'rarc', label: 'RARC', title: 'Risk-adjusted rate change', kind: 'num', get: (c) => c.profile?.rarcTotalPct ?? 0 },
+  {
+    key: 'rarc',
+    label: 'RARC',
+    title: 'Risk-adjusted rate change. Not available when the deal has no prior year and no layer rate change was entered. An entered 0% stays 0%.',
+    kind: 'num',
+    get: (c) => displayedProgrammeRarc(c),
+  },
 ];
 
 /** Identifiers stay on so a filtered book can still be named. */
@@ -220,7 +227,7 @@ interface RenewalChainRow {
   depositPremium: number;
   rolPct: number;
   signedLine: number;
-  rarcTotalPct: number;
+  rarcTotalPct: number | null;
   yoyLimitDeltaM?: number | null;
   yoyRolDeltaPts?: number | null;
   yoyPremiumDeltaM?: number | null;
@@ -259,6 +266,8 @@ interface ContractDossier {
     computeMs: number;
     programmeLossRatio?: number | null;
     programmeExpectedLoss?: number | null;
+    noLossData?: boolean;
+    lossDataIncomplete?: boolean;
     programmeExpectedProfit?: number | null;
     programmeTechnicalPrice?: number | null;
     programmeAdequacyPct?: number | null;
@@ -853,12 +862,16 @@ export function ContractManager({
     ['OCC_XL', 'AGG_XL', 'QUOTA_SHARE', 'AGG_QUOTA_SHARE', 'SURPLUS_SHARE', 'CASCADING_TOWER', 'ILW_OPTION'].includes(n.nodeType),
   );
   const unadjById = Object.fromEntries((d?.pricingLink.unadjustedNodes ?? []).map((n) => [n.nodeId, n]));
-  const totalAdjEl =
-    d?.pricingLink.programmeExpectedLoss != null
-      ? Number(d.pricingLink.programmeExpectedLoss)
+  const noLossData = d?.pricingLink.noLossData === true;
+  const lossDataIncomplete = d?.pricingLink.lossDataIncomplete === true;
+  const statedEl = d?.pricingLink.programmeExpectedLoss;
+  const totalAdjEl: number | null = noLossData
+    ? null
+    : statedEl != null
+      ? Number(statedEl)
       : termAdjNodes.reduce((s, n) => s + Number(n.el ?? 0), 0);
-  const programmeLossRatio: number | null = d?.pricingLink.programmeLossRatio ?? null;
-  const programmeRarc = Number(d?.contract.profile?.rarcTotalPct ?? 0);
+  const programmeLossRatio: number | null = noLossData ? null : (d?.pricingLink.programmeLossRatio ?? null);
+  const programmeRarc = d?.contract ? displayedProgrammeRarc(d.contract) : null;
 
   return (
     <>
@@ -1346,7 +1359,7 @@ export function ContractManager({
               )}
               {visibleContracts.map((c) => {
                 const isSelected = c.programmeId === activeId;
-                const rarc = c.profile?.rarcTotalPct ?? 0;
+                const rarc = displayedProgrammeRarc(c);
                 const ours = programmeOurAmount(c);
                 const hedge = isHedgeContract(c);
                 const typeLbl = contractTypeLabel(c);
@@ -1533,8 +1546,14 @@ export function ContractManager({
                           return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtRatioPct(c.rol, 2)}</td>;
                         case 'rarc':
                           return (
-                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" style={{ color: rarc >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
-                              {fmtPct(rarc, 1, { signed: true })}
+                            <td
+                              key={col.key}
+                              data-col={col.key}
+                              data-label={col.label}
+                              className="num"
+                              style={{ color: rarc == null ? 'var(--text-muted)' : rarc >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}
+                            >
+                              {rarc == null ? 'not available' : fmtPct(rarc, 1, { signed: true })}
                             </td>
                           );
                         default:
@@ -1763,20 +1782,33 @@ export function ContractManager({
               <div className="kpi-val">
                 {fmtRatioPct(d.contract.rol, 1)}
                 {' / '}
-                {programmeLossRatio != null ? fmtRatioPct(programmeLossRatio, 1) : '—'}
+                {noLossData ? 'unknown' : programmeLossRatio != null ? fmtRatioPct(programmeLossRatio, 1) : '—'}
               </div>
             </div>
-            <div className="kpi" title="Risk-Adjusted Rate Change vs. prior underwriting year, accounting for exposure growth, inflation, and layer structure changes.">
+            <div className="kpi" title="Risk-Adjusted Rate Change vs. prior underwriting year, accounting for exposure growth, inflation, and layer structure changes. A new deal with no prior year has no rate change.">
               <div className="kpi-label">Risk-Adj Rate Change (RARC)</div>
-              <div className="kpi-val" style={{ color: programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
-                {fmtPct(programmeRarc, 2, { signed: true })}
+              <div
+                className="kpi-val"
+                data-testid="programme-header-rarc"
+                style={{ color: programmeRarc == null ? 'var(--text-muted)' : programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)' }}
+              >
+                {programmeRarc == null ? 'not available' : fmtPct(programmeRarc, 2, { signed: true })}
               </div>
+              {programmeRarc == null && (
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>No prior year</div>
+              )}
             </div>
-            <div className="kpi" title="Adjusted View Expected Annual Loss (AAL) on our signed/placed share across all priced layers.">
+            <div
+              className="kpi"
+              title={noLossData || lossDataIncomplete ? NO_LOSS_FILE_NOTE : 'Adjusted View Expected Annual Loss (AAL) on our signed/placed share across all priced layers.'}
+            >
               <div className="kpi-label">Modelled EL (Adj)</div>
-              <div className="kpi-val" style={{ color: 'var(--accent)' }}>
-                {fmtMoneyM(totalAdjEl, 2)}
+              <div className="kpi-val" data-testid="programme-header-el" style={{ color: totalAdjEl == null ? 'var(--text-muted)' : 'var(--accent)' }}>
+                {totalAdjEl == null ? 'unknown' : fmtMoneyM(totalAdjEl, 2)}
               </div>
+              {(noLossData || lossDataIncomplete) && (
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{NO_LOSS_FILE_NOTE}</div>
+              )}
             </div>
             <div className="kpi" title="Our final Signed Line (%) vs. initial Written / Authorised Line (%) on this treaty.">
               <div className="kpi-label">Signed / Written</div>
@@ -2213,18 +2245,20 @@ export function ContractManager({
                           fontSize: 18,
                           fontWeight: 700,
                           fontVariantNumeric: 'tabular-nums',
-                          color: programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
+                          color: programmeRarc == null ? 'var(--text-muted)' : programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
                         }}
                       >
-                        {fmtPct(programmeRarc, 2, { signed: true })}
+                        {programmeRarc == null ? 'not available' : fmtPct(programmeRarc, 2, { signed: true })}
                       </span>
                       <span
                         style={{
                           fontSize: 12,
-                          color: programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
+                          color: programmeRarc == null ? 'var(--text-muted)' : programmeRarc >= 0 ? 'var(--positive)' : 'var(--negative)',
                         }}
                       >
-                        {programmeRarc >= 0 ? 'Rate increase' : 'Rate decrease'} vs prior year
+                        {programmeRarc == null
+                          ? 'No prior year to compare'
+                          : `${programmeRarc >= 0 ? 'Rate increase' : 'Rate decrease'} vs prior year`}
                       </span>
                       <button
                         type="button"
@@ -2236,7 +2270,9 @@ export function ContractManager({
                       </button>
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 3 }}>
-                      Computed automatically as the line-size-weighted average (limit × signed line) of layer RARCs.
+                      {programmeRarc == null
+                        ? 'No prior year and no layer rate change was entered, so this is not 0%.'
+                        : 'Computed automatically as the line-size-weighted average (limit × signed line) of layer RARCs. An entered 0% is a flat change.'}
                     </div>
                   </div>
 
@@ -2463,8 +2499,8 @@ export function ContractManager({
                           {fmtPts(row.yoyRolDeltaPts, 2)}
                         </td>
                         <td className="num">{fmtRatioPct(row.signedLine, 1)}</td>
-                        <td className="num" style={{ color: row.rarcTotalPct >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
-                          {fmtPct(row.rarcTotalPct, 1, { signed: true })}
+                        <td className="num" style={{ color: row.rarcTotalPct == null ? 'var(--text-muted)' : row.rarcTotalPct >= 0 ? 'var(--positive)' : 'var(--negative)', fontWeight: 600 }}>
+                          {row.rarcTotalPct == null ? 'not available' : fmtPct(row.rarcTotalPct, 1, { signed: true })}
                         </td>
                       </tr>
                     ))}

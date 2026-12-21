@@ -36,7 +36,7 @@ from app.models.domain import (
     RunManifest,
     UpliftRule,
 )
-from app.models.enums import ContractDirection, ProgrammeStatus, StructureType, ViewOfRisk, is_hedge_direction
+from app.models.enums import ContractDirection, NodeType, ProgrammeStatus, StructureType, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import (
     ContractCreate,
     ContractFull,
@@ -77,6 +77,7 @@ from app.services.calc_dispatch import (
 )
 from app.services.heavy_eval import heavy_eval
 from app.services.intake_gate import run_exclusive
+from app.services.layer_loss_data import layer_no_loss_data
 from app.services.lineage import LineageRegistry
 from app.services.secret_redaction import scrub_response_body, scrub_text
 from app.services.node_outputs import node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
@@ -545,7 +546,7 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
         ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
         custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
         try:
-            return dispatch_deal_analytics(
+            result = dispatch_deal_analytics(
                 subject=all_deals[programme_id],
                 book=list(all_deals.values()),
                 yelt=yelt,
@@ -559,6 +560,27 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        layer_types = {
+            NodeType.OCC_XL,
+            NodeType.AGG_XL,
+            NodeType.QUOTA_SHARE,
+            NodeType.AGG_QUOTA_SHARE,
+            NodeType.SURPLUS_SHARE,
+            NodeType.ILW_OPTION,
+            NodeType.CASCADING_TOWER,
+        }
+        layer_ids = [node.node_id for node in c.graph.nodes if node.node_type in layer_types]
+        result.no_loss_data = bool(layer_ids) and all(
+            layer_no_loss_data(
+                c.graph,
+                node_id,
+                sim_set_id=c.sim_set_id or "",
+                programme_id=c.programme_id,
+                contracts=all_contracts,
+            )
+            for node_id in layer_ids
+        )
+        return result
 
 
 @app.post("/api/optimizer/tail-view", response_model=TailBasisView)
