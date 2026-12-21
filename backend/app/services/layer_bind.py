@@ -80,21 +80,33 @@ def is_bound_layer_status(status: ProgrammeStatus | str) -> bool:
     return deal_status_of(status) in BOUND_LAYER_STATUSES
 
 
-def layer_counts_in_bound_totals(deal_status: ProgrammeStatus | str, node_params: dict) -> bool:
-    """Bound lists and totals count a layer only when that layer itself is Bound.
+_CLOSED_LAYER_STATUSES = frozenset({
+    ProgrammeStatus.DECLINED,
+    ProgrammeStatus.NTU,
+    ProgrammeStatus.EXPIRED,
+})
 
-    A deal that is not Bound keeps its existing layer set. On a Bound deal, a
-    Quoted, Declined, or otherwise unbound layer stays off the bound totals.
-    A missing status still counts until startup migration or a graph save writes
-    an explicit status. A layer added on a graph save is stored as Quoted.
+
+def layer_counts_in_bound_totals(deal_status: ProgrammeStatus | str, node_params: dict) -> bool:
+    """Deal limit and premium count open layers, and only Bound layers once the deal is Bound.
+
+    Declined, NTU, and Expired layers stay out of a deal that is still open.
+    A deal that is itself Declined, NTU, or Expired keeps its layers. On a
+    Bound or Bound-for-ops deal, a layer with a stored status counts only
+    when that status is Bound.
+    A missing status still counts: startup migration and a graph save write an
+    explicit status, and a layer added on a bound deal is stored as Quoted.
+    Before any layer is bound, every other layer counts.
     """
-    deal = deal_status_of(deal_status)
-    if deal not in BOUND_DEAL_STATUSES:
-        return True
     stored = _status_value(node_params.get("status"))
-    if stored is None:
-        return True
-    return stored in BOUND_LAYER_STATUSES
+    deal = deal_status_of(deal_status)
+    if deal in BOUND_DEAL_STATUSES:
+        if stored is None:
+            return True
+        return stored in BOUND_LAYER_STATUSES
+    if deal not in _CLOSED_LAYER_STATUSES and stored in _CLOSED_LAYER_STATUSES:
+        return False
+    return True
 
 
 def layer_nodes(graph: GraphSpec) -> list:

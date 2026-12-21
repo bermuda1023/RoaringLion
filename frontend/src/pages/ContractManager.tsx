@@ -16,7 +16,7 @@ import '../styles/kraken-workflows.css';
 import { BindLayersDialog } from '../components/BindLayersDialog';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
-import { ourShareTitle, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
+import { layersLeftOutOfDealTotal, ourShareTitle, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
 import {
   contactsForBroker,
   getDirectory,
@@ -832,6 +832,7 @@ export function ContractManager({
 
   const d = dossierQ.data;
   const dossierOurs = d?.contract ? programmeOurAmount(d.contract) : null;
+  const dossierLeftOut = d?.contract ? layersLeftOutOfDealTotal(d.contract) : [];
   const visibleNotes =
     d?.notes.filter((n) => (noteScope === 'cedent' ? true : n.programmeId === activeId)) ?? [];
   const visibleNoteKey = visibleNotes.map((n) => n.noteId).join('\0');
@@ -1728,6 +1729,7 @@ export function ContractManager({
 
           {/* Executive Programme KPI Ribbon. The Files tab stays on the files themselves. */}
           {dossierTab !== 'intake' && (
+          <>
           <div className="grid-kpi" data-testid="programme-summary-metrics">
             <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'limit') : undefined}>
               <div className="kpi-label">Our Limit</div>
@@ -1770,12 +1772,25 @@ export function ContractManager({
               </div>
             </div>
           </div>
+          {dossierLeftOut.length > 0 && (
+            <p data-testid="layers-outside-deal-total" style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--text-muted)' }}>
+              {String(d.contract.status).toUpperCase() === 'BOUND' || String(d.contract.status).toUpperCase() === 'BOUND_FOR_OPS'
+                ? 'Not in the bound total'
+                : 'Not in the deal total'}
+              {': '}
+              {dossierLeftOut
+                .map((row) => `${row.label} · ${row.statusLabel} · 100% ${fmtMoneyM(row.limit100, 2)} / ${fmtMoneyM(row.premium100, 2)}`)
+                .join('; ')}
+            </p>
+          )}
+          </>
           )}
 
           {(dossierTab === 'layers' || dossierTab === 'pricing') && (
             <ContractLayersEditor
               programmeId={d.contract.programmeId}
               currency={d.contract.currency}
+              dealStatus={d.contract.status}
               onOpenStudio={() => onSelectProgramme(d.contract.programmeId)}
               onSaved={() => {
                 qc.invalidateQueries({ queryKey: ['contracts'] });

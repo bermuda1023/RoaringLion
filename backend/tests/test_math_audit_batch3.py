@@ -263,7 +263,7 @@ def test_m17_hedge_is_signed_and_relief_is_not_clamped():
                 node_id="xl",
                 node_type=NodeType.OCC_XL,
                 label="XL",
-                params={"occLimit": 10.0, "occAttachment": 50.0, "placedShare": 1.0, "depositPremium": 10.0},
+                params={"occLimit": 10.0, "occAttachment": 50.0, "placedShare": 1.0, "depositPremium": 10.0, "status": "BOUND"},
             ),
         ],
         [_edge("src", "xl")],
@@ -276,7 +276,7 @@ def test_m17_hedge_is_signed_and_relief_is_not_clamped():
                 node_id="ilw",
                 node_type=NodeType.ILW_OPTION,
                 label="ILW",
-                params={"trigger": 0.0, "limit": 20.0, "placedShare": 1.0, "depositPremium": 5.0, "triggerType": "BINARY"},
+                params={"trigger": 0.0, "limit": 20.0, "placedShare": 1.0, "depositPremium": 5.0, "triggerType": "BINARY", "status": "BOUND"},
             ),
             GraphNodeSpec(node_id="book", node_type=NodeType.PORTFOLIO_ROLLUP, label="Book", params={}),
         ],
@@ -450,13 +450,13 @@ def _contract_with_layers(*, priced: bool) -> ContractFull:
             node_id="qs",
             node_type=NodeType.QUOTA_SHARE,
             label="QS",
-            params={"cessionShare": 0.5, "eventCap": 20.0, "placedShare": 1.0},
+            params={"cessionShare": 0.5, "eventCap": 20.0, "placedShare": 1.0, "status": "BOUND"},
         ),
         GraphNodeSpec(
             node_id="occ",
             node_type=NodeType.OCC_XL,
             label="XL",
-            params={"occLimit": 10.0, "occAttachment": 10.0, "placedShare": 1.0, "occFranchise": 30.0},
+            params={"occLimit": 10.0, "occAttachment": 10.0, "placedShare": 1.0, "occFranchise": 30.0, "status": "BOUND"},
         ),
     ]
     edges = [_edge("src", "qs"), _edge("src", "occ")]

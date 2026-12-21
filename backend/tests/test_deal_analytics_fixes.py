@@ -89,6 +89,7 @@ def _occ(node_id: str, *, premium: float, placed: float, attachment: float = 0.0
             "depositPremium": premium,
             "placedShare": placed,
             "writtenLine": written,
+            "status": "BOUND",
         },
     )
 
@@ -105,6 +106,7 @@ def _agg(node_id: str, *, premium: float, placed: float) -> GraphNodeSpec:
             "depositPremium": premium,
             "placedShare": placed,
             "writtenLine": placed,
+            "status": "BOUND",
         },
     )
 

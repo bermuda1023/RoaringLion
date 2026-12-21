@@ -29,6 +29,7 @@ import { BindLayersDialog } from '../components/BindLayersDialog';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
+import { layersLeftOutOfDealTotal, ourShareTitle, programmeOurAmount } from '../utils/ourShare';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
@@ -91,6 +92,32 @@ function nodeStyle(nodeType: string, selected: boolean): React.CSSProperties {
     minWidth: 185,
     textAlign: 'left',
   };
+}
+
+function DealTotalFigures({ programme }: { programme: ProgrammeDeal }) {
+  const ours = programmeOurAmount(programme);
+  const leftOut = layersLeftOutOfDealTotal(programme);
+  const bound = programme.status === 'BOUND' || programme.status === 'BOUND_FOR_OPS';
+  return (
+    <div data-testid="studio-deal-totals" style={{ margin: '0 0 10px', fontSize: 12, color: 'var(--text-muted)' }}>
+      <span title={ourShareTitle(ours, 'limit')}>
+        {bound ? 'Bound total' : 'Deal total'} {fmtMoneyM(ours.limit100, 2)} limit
+        {' · '}
+        {fmtMoneyM(ours.premium100, 2)} premium
+        {' · our share '}
+        {fmtMoneyM(ours.ourLimit, 1)} / {fmtMoneyM(ours.ourPremium, 2)}
+      </span>
+      {leftOut.length > 0 && (
+        <div data-testid="layers-outside-deal-total">
+          {bound ? 'Not in the bound total' : 'Not in the deal total'}
+          {': '}
+          {leftOut
+            .map((row) => `${row.label} · ${row.statusLabel} · 100% ${fmtMoneyM(row.limit100, 2)} / ${fmtMoneyM(row.premium100, 2)}`)
+            .join('; ')}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function StructuringStudio({
@@ -634,6 +661,7 @@ export function StructuringStudio({
           </div>
         )}
         {connectNotice && <div className="warning-banner">{connectNotice}</div>}
+        <DealTotalFigures programme={selectedProg} />
 
         <div className={`studio-layout${selectedNode || selectedEdge ? ' has-inspector' : ''}`}>
           {(selectedNode || selectedEdge) && (

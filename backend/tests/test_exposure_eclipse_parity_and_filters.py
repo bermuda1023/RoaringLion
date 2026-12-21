@@ -174,19 +174,19 @@ def _build_multi_filter_contract() -> ContractFull:
             node_id="lyr-fl",
             node_type=NodeType.OCC_XL,
             label="FL Hurricane XL",
-            params={"layerCode": "L1", "occLimit": 50.0, "occAttachment": 60.0, "placedShare": 1.0},
+            params={"layerCode": "L1", "occLimit": 50.0, "occAttachment": 60.0, "placedShare": 1.0, "status": "BOUND"},
         ),
         GraphNodeSpec(
             node_id="lyr-ca",
             node_type=NodeType.OCC_XL,
             label="CA Earthquake XL",
-            params={"layerCode": "L2", "occLimit": 50.0, "occAttachment": 60.0, "placedShare": 1.0},
+            params={"layerCode": "L2", "occLimit": 50.0, "occAttachment": 60.0, "placedShare": 1.0, "status": "BOUND"},
         ),
         GraphNodeSpec(
             node_id="lyr-all-ws",
             node_type=NodeType.OCC_XL,
             label="All-Wind Excess XL",
-            params={"layerCode": "L3", "occLimit": 40.0, "occAttachment": 100.0, "placedShare": 0.5},
+            params={"layerCode": "L3", "occLimit": 40.0, "occAttachment": 100.0, "placedShare": 0.5, "status": "BOUND"},
         ),
     ]
     edges = [

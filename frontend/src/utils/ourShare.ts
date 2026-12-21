@@ -1,9 +1,11 @@
 /**
  * Our limit and our premium, on one share.
  *
- * Mirrors backend/app/services/our_share.py. Bound, planned, declined, NTU, and
- * expired deals use the signed line (a planned book's target is already on the
- * placed share). A stored zero stays zero. Other statuses use an estimated
+ * Mirrors backend/app/services/our_share.py. A Bound deal counts only layers
+ * whose own status is Bound. Before that, the deal counts every open layer and
+ * leaves out Declined, NTU, and Expired layers. Bound, planned, declined, NTU,
+ * and expired deals use the signed line (a planned book's target is already on
+ * the placed share). A stored zero stays zero. Other statuses use an estimated
  * signed line when one is stored, otherwise a positive signed line, otherwise
  * the written line. A missing share is not replaced with 100%.
  */
@@ -41,6 +43,33 @@ interface ShareNode {
 interface ShareEdge {
   source?: string | null;
   target?: string | null;
+}
+
+const CLOSED_LAYER_STATUSES = new Set(['DECLINED', 'NTU', 'EXPIRED']);
+const BOUND_DEAL_STATUSES = new Set(['BOUND', 'BOUND_FOR_OPS']);
+const BOUND_LAYER_STATUSES = new Set(['BOUND', 'BOUND_FOR_OPS']);
+
+const STATUS_LABEL: Record<string, string> = {
+  SUBMISSION: 'Submission',
+  INDICATIVE: 'Indicative',
+  QUOTED: 'Quoted',
+  AUTHORIZED: 'Authorized',
+  FIRM_ORDER: 'Firm Order',
+  BOUND: 'Bound',
+  BOUND_FOR_OPS: 'Bound for ops',
+  DECLINED: 'Declined',
+  NTU: 'NTU',
+  EXPIRED: 'Expired',
+  PLANNED: 'Planned',
+};
+
+export interface LeftOutLayer {
+  nodeId: string;
+  label: string;
+  status: string;
+  statusLabel: string;
+  limit100: number | null;
+  premium100: number | null;
 }
 
 const LAYER_LIMIT_KEYS: Record<string, string> = {
@@ -168,6 +197,48 @@ function layerNodes(deal: ShareDeal): ShareNode[] {
   });
 }
 
+export function layerStatusCountsInDealTotal(dealStatus: string | null | undefined, layerStatus: string | null | undefined): boolean {
+  const deal = String(dealStatus ?? '').toUpperCase();
+  const status = String(layerStatus ?? '').toUpperCase();
+  if (BOUND_DEAL_STATUSES.has(deal)) {
+    if (!status) return true;
+    return BOUND_LAYER_STATUSES.has(status);
+  }
+  if (CLOSED_LAYER_STATUSES.has(deal)) return true;
+  if (CLOSED_LAYER_STATUSES.has(status)) return false;
+  return true;
+}
+
+function layerCountsInDealTotal(dealStatus: string, node: ShareNode): boolean {
+  return layerStatusCountsInDealTotal(dealStatus, String(paramsOf(node).status ?? ''));
+}
+
+function countingLayerNodes(deal: ShareDeal): ShareNode[] {
+  const dealStatus = String(deal.status ?? '').toUpperCase();
+  return layerNodes(deal).filter((node) => layerCountsInDealTotal(dealStatus, node));
+}
+
+export function layersLeftOutOfDealTotal(deal: ShareDeal): LeftOutLayer[] {
+  const dealStatus = String(deal.status ?? '').toUpperCase();
+  return layerNodes(deal)
+    .filter((node) => !layerCountsInDealTotal(dealStatus, node))
+    .map((node) => {
+      const params = paramsOf(node);
+      const hundred = layerHundred(node);
+      const status = String(params.status ?? '').toUpperCase();
+      const code = String(params.layerCode ?? '').trim();
+      const name = String(params.labelName ?? node.nodeId ?? 'Layer').trim();
+      return {
+        nodeId: String(node.nodeId ?? ''),
+        label: code ? `${code} ${name}` : name,
+        status,
+        statusLabel: STATUS_LABEL[status] ?? (status || 'No status'),
+        limit100: hundred.limit100,
+        premium100: hundred.premium100,
+      };
+    });
+}
+
 export function layerShare(deal: ShareDeal, node: ShareNode | null = null): { share: number | null; basis: ShareBasis; basisLabel: string } {
   const status = String(deal.status ?? '');
   const params = paramsOf(node);
@@ -210,7 +281,7 @@ export function layerOurAmount(deal: ShareDeal, node: ShareNode): ShareAmount {
 }
 
 export function programmeOurAmount(deal: ShareDeal): ShareAmount {
-  const layers = layerNodes(deal);
+  const layers = countingLayerNodes(deal);
   const rows = layers.map((node) => layerOurAmount(deal, node));
   let picked = layerShare(deal, null);
   if (rows.length && new Set(rows.map((row) => row.basis)).size === 1) {

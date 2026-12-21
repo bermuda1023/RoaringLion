@@ -357,6 +357,7 @@ def _occ(node_id: str, *, limit: float, attachment: float, premium: float) -> Gr
             "placedShare": 1.0,
             "writtenLine": 1.0,
             "labelName": node_id,
+            "status": "BOUND",
         },
     )
 

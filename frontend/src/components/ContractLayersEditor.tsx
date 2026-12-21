@@ -3,6 +3,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { apiUrl, fetchJson } from '../api/client';
 import { SortableTh } from './SortableTh';
 import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import { layerStatusCountsInDealTotal } from '../utils/ourShare';
 import {
   LAYER_COLUMN_BY_ID,
   SHARE_COLUMN_IDS,
@@ -207,11 +208,13 @@ function parseNum(text: string | undefined): number | null {
 export function ContractLayersEditor({
   programmeId,
   currency,
+  dealStatus,
   onSaved,
   onOpenStudio,
 }: {
   programmeId: string;
   currency: string;
+  dealStatus?: string | null;
   onSaved: () => void;
   onOpenStudio?: () => void;
 }) {
@@ -497,9 +500,10 @@ export function ContractLayersEditor({
   });
   // Match backend selective rollup: when explicit Pricing Output links exist, only linked layers roll up.
   const hasLinkedLayers = liveLayers.some(({ layer }) => Boolean(layer.linkedPricingNodeId));
-  const rollupLayers = hasLinkedLayers
+  const rollupLayers = (hasLinkedLayers
     ? liveLayers.filter(({ layer }) => Boolean(layer.linkedPricingNodeId))
-    : liveLayers;
+    : liveLayers
+  ).filter(({ layer }) => layerStatusCountsInDealTotal(dealStatus, layer.status));
   const totals = rollupLayers.reduce(
     (acc, { live: l }) => {
       acc.limit += l.limit ?? 0;
@@ -758,7 +762,7 @@ export function ContractLayersEditor({
       {savedMsg && <div className="success-banner">{savedMsg}</div>}
 
       {layers.length > 0 && (
-        <div className="layer-summary-grid">
+        <div className="layer-summary-grid" data-testid="layer-summary-totals">
           <div>
             <div style={{ color: 'var(--text-muted)' }}>Layers</div>
             <div style={{ fontWeight: 700, fontSize: 13 }}>{layers.length}</div>
@@ -785,6 +789,13 @@ export function ContractLayersEditor({
               {totalLossRatio == null ? '—' : `LR ${fmtRatioPct(totalLossRatio, 1)}`}
             </div>
           </div>
+          {rollupLayers.length < liveLayers.length && (
+            <div style={{ gridColumn: '1 / -1', fontSize: 12, color: 'var(--text-muted)' }}>
+              {dealStatus === 'BOUND' || dealStatus === 'BOUND_FOR_OPS'
+                ? 'These figures count bound layers. The others stay in the table.'
+                : 'These figures leave out declined, NTU, and expired layers. They stay in the table.'}
+            </div>
+          )}
         </div>
       )}
 

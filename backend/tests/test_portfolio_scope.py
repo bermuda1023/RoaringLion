@@ -57,6 +57,15 @@ def _deal(
     is_inwards_retro: bool = False,
     signed: float = 1.0,
 ) -> ProgrammeDeal:
+    for node in graph.nodes:
+        if node.node_type in (
+            NodeType.OCC_XL,
+            NodeType.AGG_XL,
+            NodeType.QUOTA_SHARE,
+            NodeType.SURPLUS_SHARE,
+            NodeType.ILW_OPTION,
+        ) and "status" not in (node.params or {}):
+            node.params = {**(node.params or {}), "status": ProgrammeStatus.BOUND.value}
     return ProgrammeDeal(
         programme_id=pid,
         cedent_name=f"Cedent {pid}",

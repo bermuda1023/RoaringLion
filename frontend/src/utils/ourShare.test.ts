@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { programmeOurAmount } from './ourShare';
+import { layersLeftOutOfDealTotal, programmeOurAmount } from './ourShare';
 
 describe('programmeOurAmount', () => {
   it('sums placed shares on a bound programme and keeps a real zero', () => {
@@ -11,8 +11,8 @@ describe('programmeOurAmount', () => {
       depositPremium: 4,
       graph: {
         nodes: [
-          { nodeType: 'OCC_XL', params: { occLimit: 10, depositPremium: 1, placedShare: 0.25 } },
-          { nodeType: 'OCC_XL', params: { occLimit: 20, depositPremium: 3, placedShare: 0 } },
+          { nodeType: 'OCC_XL', params: { occLimit: 10, depositPremium: 1, placedShare: 0.25, status: 'BOUND' } },
+          { nodeType: 'OCC_XL', params: { occLimit: 20, depositPremium: 3, placedShare: 0, status: 'BOUND' } },
         ],
       },
     });
@@ -64,7 +64,7 @@ describe('programmeOurAmount', () => {
       status: 'BOUND',
       signedLine: 0.25,
       graph: {
-        nodes: [{ nodeType: 'SURPLUS_SHARE', params: { retentionLine: 25, numLines: 4, depositPremium: 3, placedShare: 0.25 } }],
+        nodes: [{ nodeType: 'SURPLUS_SHARE', params: { retentionLine: 25, numLines: 4, depositPremium: 3, placedShare: 0.25, status: 'BOUND' } }],
       },
     });
     expect(total.limit100).toBe(100);
@@ -76,7 +76,7 @@ describe('programmeOurAmount', () => {
     const total = programmeOurAmount({
       status: 'BOUND',
       signedLine: 1,
-      graph: { nodes: [{ nodeType: 'SURPLUS_SHARE', params: { occLimit: 40, retentionLine: 25, numLines: 4 } }] },
+      graph: { nodes: [{ nodeType: 'SURPLUS_SHARE', params: { occLimit: 40, retentionLine: 25, numLines: 4, status: 'BOUND' } }] },
     });
     expect(total.limit100).toBe(40);
     expect(total.ourLimit).toBe(40);
@@ -92,7 +92,7 @@ describe('programmeOurAmount', () => {
       depositPremium: 7.8,
       graph: {
         nodes: [
-          { nodeId: 'lyr-own', nodeType: 'OCC_XL', params: { occLimit: 35, depositPremium: 7.8, placedShare: 0.5 } },
+          { nodeId: 'lyr-own', nodeType: 'OCC_XL', params: { occLimit: 35, depositPremium: 7.8, placedShare: 0.5, status: 'BOUND' } },
           { nodeId: 'lyr-foreign', nodeType: 'OCC_XL', params: { occLimit: 50, depositPremium: 13.5, placedShare: 1 } },
           { nodeId: 'px-own', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-2027', layerNodeId: 'lyr-own' } },
           { nodeId: 'px-foreign', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-2026', layerNodeId: 'lyr-2026' } },
@@ -117,7 +117,7 @@ describe('programmeOurAmount', () => {
       depositPremium: 8,
       graph: {
         nodes: [
-          { nodeId: 'lyr-own', nodeType: 'OCC_XL', params: { occLimit: 40, depositPremium: 8, placedShare: 1 } },
+          { nodeId: 'lyr-own', nodeType: 'OCC_XL', params: { occLimit: 40, depositPremium: 8, placedShare: 1, status: 'BOUND' } },
           { nodeId: 'px-own', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-host', layerNodeId: 'lyr-own' } },
           { nodeId: 'px-foreign', nodeType: 'PRICING_OUTPUT', params: { contractId: 'prog-inwards', layerNodeId: 'lyr-inwards' } },
         ],
@@ -141,5 +141,43 @@ describe('programmeOurAmount', () => {
     });
     expect(total.ourLimit).toBe(5);
     expect(total.ourPremium).toBe(0.5);
+  });
+
+  it('counts only the bound layer once the deal is bound and keeps the other layer visible', () => {
+    const deal = {
+      status: 'BOUND',
+      signedLine: 1,
+      graph: {
+        nodes: [
+          { nodeId: 'L1', nodeType: 'OCC_XL', params: { layerCode: 'L1', labelName: 'Working', occLimit: 20, depositPremium: 4, placedShare: 1, status: 'BOUND' } },
+          { nodeId: 'L2', nodeType: 'OCC_XL', params: { layerCode: 'L2', labelName: 'Top', occLimit: 20, depositPremium: 2, placedShare: 1, status: 'FIRM_ORDER' } },
+        ],
+      },
+    };
+    const total = programmeOurAmount(deal);
+    expect(total.limit100).toBe(20);
+    expect(total.premium100).toBe(4);
+    expect(total.ourLimit).toBe(20);
+    expect(total.ourPremium).toBe(4);
+    expect(layersLeftOutOfDealTotal(deal).map((row) => row.label)).toEqual(['L2 Top']);
+  });
+
+  it('leaves declined, NTU, and expired layers out before any layer is bound', () => {
+    const deal = {
+      status: 'QUOTED',
+      signedLine: 1,
+      graph: {
+        nodes: [
+          { nodeId: 'L1', nodeType: 'OCC_XL', params: { layerCode: 'L1', occLimit: 20, depositPremium: 4, placedShare: 1, status: 'QUOTED' } },
+          { nodeId: 'L2', nodeType: 'OCC_XL', params: { layerCode: 'L2', occLimit: 20, depositPremium: 2, placedShare: 1, status: 'DECLINED' } },
+          { nodeId: 'L3', nodeType: 'OCC_XL', params: { layerCode: 'L3', occLimit: 10, depositPremium: 1, placedShare: 1, status: 'NTU' } },
+          { nodeId: 'L4', nodeType: 'OCC_XL', params: { layerCode: 'L4', occLimit: 5, depositPremium: 1, placedShare: 1, status: 'EXPIRED' } },
+        ],
+      },
+    };
+    const total = programmeOurAmount(deal);
+    expect(total.limit100).toBe(20);
+    expect(total.premium100).toBe(4);
+    expect(layersLeftOutOfDealTotal(deal)).toHaveLength(3);
   });
 });
