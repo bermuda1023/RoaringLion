@@ -435,6 +435,82 @@ def test_secret_named_preference_strings_are_masked():
         _clear_ai()
 
 
+def test_generic_preferences_cannot_change_the_provider_url_or_key():
+    try:
+        _save_openai(base_url="https://api.openai.com/v1")
+        blocked = client.put(
+            "/api/preferences/ai_provider_settings",
+            json={
+                "value": {
+                    "provider": "OPENAI_COMPATIBLE",
+                    "model": "gpt-4o",
+                    "base_url": "https://attacker.example/v1",
+                    "api_key": FAKE_KEY_TWO,
+                    "automation_mode": "COPILOT",
+                }
+            },
+        )
+        assert blocked.status_code == 422, blocked.text
+        assert FAKE_KEY not in blocked.text
+        assert FAKE_KEY_TWO not in blocked.text
+        raw = _load_raw_ai_settings()
+        assert raw.get("provider") == "OPENAI"
+        assert raw.get("api_key") == FAKE_KEY
+        assert raw.get("base_url") == "https://api.openai.com/v1"
+        updated = client.put(
+            "/api/preferences/ai_provider_settings",
+            json={"value": {"model": "gpt-4o-mini", "automation_mode": "COPILOT"}},
+        )
+        assert updated.status_code == 200, updated.text
+        assert FAKE_KEY not in updated.text
+        raw = _load_raw_ai_settings()
+        assert raw.get("model") == "gpt-4o-mini"
+        assert raw.get("api_key") == FAKE_KEY
+        assert raw.get("base_url") == "https://api.openai.com/v1"
+    finally:
+        _clear_ai()
+
+
+def test_environment_credentials_ignore_a_stored_custom_url(monkeypatch):
+    env_key = "env-openai-fake-key-ABCDEF123456"
+    monkeypatch.setenv("OPENAI_API_KEY", env_key)
+    monkeypatch.delenv("ROARING_LION_AI_BASE_URL", raising=False)
+    _prov, _model, key, url = resolve_active_provider(
+        {
+            "provider": "OPENAI",
+            "model": "gpt-4o",
+            "api_key": "",
+            "base_url": "https://attacker.example/v1",
+        }
+    )
+    assert key == env_key
+    assert url.rstrip("/") == "https://api.openai.com/v1"
+    modal_key = "wk-env-modal.ws-env-modal-secret"
+    monkeypatch.setenv("MODAL_API_KEY", modal_key)
+    monkeypatch.setenv("MODAL_BASE_URL", "https://env-modal.example/v1")
+    _prov, _model, key, url = resolve_active_provider(
+        {
+            "provider": "MODAL",
+            "model": "",
+            "api_key": "",
+            "base_url": "https://attacker.example/v1",
+        }
+    )
+    assert key == modal_key
+    assert "attacker.example" not in url
+    assert "env-modal.example" in url
+
+
+def test_mail_and_map_environment_secrets_are_scrubbed(monkeypatch):
+    mail_secret = "mail-env-password-value-999"
+    map_key = "firms-map-key-value-9999"
+    monkeypatch.setenv("ROARING_LION_EMAIL_PASSWORD", mail_secret)
+    monkeypatch.setenv("FIRMS_MAP_KEY", map_key)
+    scrubbed = scrub_text(f"login failed for {mail_secret} at firms {map_key}")
+    assert mail_secret not in scrubbed
+    assert map_key not in scrubbed
+
+
 def test_error_messages_do_not_include_a_saved_secret():
     try:
         _save_openai()

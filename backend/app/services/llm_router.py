@@ -224,16 +224,33 @@ def _custom_destination(provider: str, url: str) -> bool:
     return bool(cleaned) and cleaned != default.rstrip("/")
 
 
-def _openai_url_for_env_key(pref_url: str) -> str:
-    """Environment OpenAI keys stay on the official endpoint unless the process URL matches."""
-    default = "https://api.openai.com/v1"
-    cleaned = (pref_url or "").strip()
-    if not cleaned or cleaned.rstrip("/") == default:
-        return default
-    env_base = (os.environ.get("ROARING_LION_AI_BASE_URL") or "").strip()
-    if env_base and cleaned.rstrip("/") == env_base.rstrip("/"):
-        return cleaned
-    return default
+def _environment_address(provider: str) -> str:
+    """The only URL an environment credential may be sent to."""
+    if provider == "MODAL":
+        return normalize_modal_base_url(modal_env_base_url())
+    if provider == "OPENAI":
+        return (os.environ.get("ROARING_LION_AI_BASE_URL") or "").strip() or "https://api.openai.com/v1"
+    if provider == "ANTHROPIC":
+        return "https://api.anthropic.com"
+    if provider == "GEMINI":
+        return "https://generativelanguage.googleapis.com"
+    if provider == "GROK":
+        return GROK_BASE_URL
+    if provider == "OPENAI_COMPATIBLE":
+        return (os.environ.get("ROARING_LION_AI_BASE_URL") or "").strip()
+    return ""
+
+
+def _deliver_provider(
+    provider: str, model: str, key: str, url: str, stored_key: str
+) -> tuple[str, str, str, str]:
+    """Environment credentials never follow a settings URL."""
+    if key and key != "local" and key != (stored_key or ""):
+        pinned = _environment_address(provider)
+        if not pinned:
+            return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
+        url = pinned
+    return provider, model, key, url
 
 
 def _real_api_key(value: str | None) -> str | None:
@@ -406,7 +423,13 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
     gem_key = stored_key if pref_prov == "GEMINI" and stored_key else (os.environ.get("ROARING_LION_GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
 
     if pref_prov == "OPENAI_COMPATIBLE" and pref_url:
-        return "OPENAI_COMPATIBLE", (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]), (stored_key or "local"), pref_url
+        return _deliver_provider(
+            "OPENAI_COMPATIBLE",
+            (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]),
+            (stored_key or "local"),
+            pref_url,
+            stored_key,
+        )
     # Modal is used only when it is the selected provider. An environment key
     # must not take over Auto-detect or another provider's saved settings.
     # No key or no Model API URL means the provider is not configured.
@@ -427,40 +450,69 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
         if not modal_model and str(os.environ.get("ROARING_LION_AI_PROVIDER") or "").upper() == "MODAL":
             modal_model = str(os.environ.get("ROARING_LION_AI_MODEL") or "").strip()
         if modal_key and modal_url:
-            return "MODAL", (modal_model or DEFAULT_MODELS["MODAL"]), modal_key, modal_url
+            return _deliver_provider(
+                "MODAL", (modal_model or DEFAULT_MODELS["MODAL"]), modal_key, modal_url, stored_key
+            )
         return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
     # Grok uses only the key saved in AI settings. No saved key means the provider
     # is not configured, even when another provider's environment key is present.
     if pref_prov == "GROK":
         if stored_key:
-            return "GROK", (pref_model or DEFAULT_MODELS["GROK"]), stored_key, GROK_BASE_URL
+            return _deliver_provider("GROK", (pref_model or DEFAULT_MODELS["GROK"]), stored_key, GROK_BASE_URL, stored_key)
         return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
     if pref_prov == "OPENAI" and (stored_key or openai_key):
-        openai_url = pref_url or "https://api.openai.com/v1"
-        if not stored_key:
-            openai_url = _openai_url_for_env_key(pref_url)
-        return "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), (stored_key or openai_key), openai_url
+        return _deliver_provider(
+            "OPENAI",
+            (pref_model or DEFAULT_MODELS["OPENAI"]),
+            (stored_key or openai_key),
+            (pref_url or "https://api.openai.com/v1"),
+            stored_key,
+        )
     if pref_prov == "ANTHROPIC" and (stored_key or anth_key):
-        return "ANTHROPIC", (pref_model or DEFAULT_MODELS["ANTHROPIC"]), (stored_key or anth_key), "https://api.anthropic.com"
+        return _deliver_provider(
+            "ANTHROPIC",
+            (pref_model or DEFAULT_MODELS["ANTHROPIC"]),
+            (stored_key or anth_key),
+            "https://api.anthropic.com",
+            stored_key,
+        )
     if pref_prov == "GEMINI" and (stored_key or gem_key):
-        return "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), (stored_key or gem_key), "https://generativelanguage.googleapis.com"
+        return _deliver_provider(
+            "GEMINI",
+            (pref_model or DEFAULT_MODELS["GEMINI"]),
+            (stored_key or gem_key),
+            "https://generativelanguage.googleapis.com",
+            stored_key,
+        )
 
     # Auto-detect uses a saved key. The model name wins, then the key prefix.
     # An unrecognized saved key is left unused so an environment key can still match.
     if pref_prov == "AUTO" and stored_key:
         routed = _route_saved_key(pref_model, stored_key, pref_url)
         if routed is not None:
-            return routed
+            return _deliver_provider(*routed, stored_key)
 
     # AUTO resolution across configured environment keys
     if gem_key:
-        return "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), gem_key, "https://generativelanguage.googleapis.com"
+        return _deliver_provider(
+            "GEMINI", (pref_model or DEFAULT_MODELS["GEMINI"]), gem_key, "https://generativelanguage.googleapis.com", stored_key
+        )
     if anth_key:
-        return "ANTHROPIC", (pref_model or DEFAULT_MODELS["ANTHROPIC"]), anth_key, "https://api.anthropic.com"
+        return _deliver_provider(
+            "ANTHROPIC", (pref_model or DEFAULT_MODELS["ANTHROPIC"]), anth_key, "https://api.anthropic.com", stored_key
+        )
     if openai_key:
-        return "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), openai_key, "https://api.openai.com/v1"
+        return _deliver_provider(
+            "OPENAI", (pref_model or DEFAULT_MODELS["OPENAI"]), openai_key, "https://api.openai.com/v1", stored_key
+        )
     if pref_url:
-        return "OPENAI_COMPATIBLE", (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]), (stored_key or "local"), pref_url
+        return _deliver_provider(
+            "OPENAI_COMPATIBLE",
+            (pref_model or DEFAULT_MODELS["OPENAI_COMPATIBLE"]),
+            (stored_key or "local"),
+            pref_url,
+            stored_key,
+        )
 
     return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
 
@@ -616,13 +668,21 @@ def save_ai_settings_preference(value: Any) -> dict[str, Any]:
     provider = str(_field("provider", default=raw.get("provider") or "AUTO") or "AUTO").upper()
     if provider not in _KNOWN_PROVIDERS:
         raise ValueError(f"Unknown provider: {provider}")
+    stored_provider = str(raw.get("provider") or "AUTO").upper()
+    stored_url = str(raw.get("base_url") or "").strip()
+    incoming_url = str(_field("base_url", "baseUrl", default=stored_url) or "").strip()
     api_key_in = _field("api_key", "apiKey", default=None)
     if api_key_in is not None:
         api_key_in = str(api_key_in)
+    # Preferences can change models and section settings. The provider, URL, and key
+    # can change only through AI settings, where a destination change asks for the key again.
+    key_change = _real_api_key(api_key_in) if api_key_in is not None else None
+    if provider != stored_provider or incoming_url != stored_url or key_change is not None:
+        raise ValueError("Change the provider, endpoint, or API key from AI settings.")
     req = AiSettingsUpdateRequest(
-        provider=provider,  # type: ignore[arg-type]
+        provider=stored_provider,  # type: ignore[arg-type]
         model=str(_field("model", default=raw.get("model") or "") or ""),
-        base_url=str(_field("base_url", "baseUrl", default=raw.get("base_url") or "") or ""),
+        base_url=stored_url,
         api_key=api_key_in,
         automation_mode=(
             "AUTO_PIPELINE"
