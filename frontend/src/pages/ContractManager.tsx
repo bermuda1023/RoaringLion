@@ -13,7 +13,7 @@ import { ProgrammeRateChange, type RateChangeComparison } from '../components/Pr
 import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import '../styles/kraken-workflows.css';
-import { bindBlockMessage } from '../utils/pricingBind';
+import { BindLayersDialog } from '../components/BindLayersDialog';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { ourShareTitle, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
@@ -688,19 +688,11 @@ export function ContractManager({
     },
   });
 
-  const bindMut = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: string }) => api.updateContract(id, { status }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['contracts'] });
-      qc.invalidateQueries({ queryKey: ['programmes'] });
-      qc.invalidateQueries({ queryKey: ['portfolio'] });
-      qc.invalidateQueries({ queryKey: ['contractDossier'] });
-    },
-  });
+  const [bindTarget, setBindTarget] = useState<ContractFull | null>(null);
 
   const stageMut = useMutation({
-    mutationFn: ({ id, workflowStage }: { id: string; workflowStage: string }) =>
-      api.updateContract(id, { workflowStage }),
+    mutationFn: ({ id, workflowStage, version }: { id: string; workflowStage: string; version?: number }) =>
+      api.updateContract(id, { workflowStage, expectedVersion: version }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['contractDossier'] });
@@ -708,8 +700,8 @@ export function ContractManager({
   });
 
   const saveEstimatedMut = useMutation({
-    mutationFn: ({ id, value }: { id: string; value: number | null }) =>
-      api.updateContract(id, { estimatedSignedLine: value }),
+    mutationFn: ({ id, value, version }: { id: string; value: number | null; version?: number }) =>
+      api.updateContract(id, { estimatedSignedLine: value, expectedVersion: version }),
     onSuccess: (_saved, vars) => {
       setEstimatedDrafts((drafts) => {
         if (!(vars.id in drafts)) return drafts;
@@ -730,6 +722,7 @@ export function ContractManager({
       const isIlw = draftStructure === 'ILW';
       const isHedge = draftDirection === 'EXTERNAL_RETRO' || draftDirection === 'INTERNAL_CEDED';
       return api.updateContract(activeId, {
+        expectedVersion: dossierQ.data?.contract.version,
         direction: draftDirection,
         isHedge,
         isInwardsRetro: !isHedge && draftInwardsRetro,
@@ -906,10 +899,10 @@ export function ContractManager({
           </div>
         )}
 
-        {(createMut.error || bindMut.error || saveEstimatedMut.error || saveProfileMut.error || addNoteMut.error || linkPriorMut.error || renewMut.error) && (
+        {(createMut.error || saveEstimatedMut.error || saveProfileMut.error || addNoteMut.error || linkPriorMut.error || renewMut.error) && (
           <div className="error-banner">
             {String(
-              ((createMut.error ?? bindMut.error ?? saveEstimatedMut.error ?? saveProfileMut.error ?? addNoteMut.error ?? linkPriorMut.error ?? renewMut.error) as Error)
+              ((createMut.error ?? saveEstimatedMut.error ?? saveProfileMut.error ?? addNoteMut.error ?? linkPriorMut.error ?? renewMut.error) as Error)
                 .message,
             )}
           </div>
@@ -1350,7 +1343,6 @@ export function ContractManager({
                 const ours = programmeOurAmount(c);
                 const hedge = isHedgeContract(c);
                 const typeLbl = contractTypeLabel(c);
-                const bindBlockedReason = bindBlockMessage(c.programmeId, c.graph, contractsQ.data ?? []);
                 return (
                   <Fragment key={c.programmeId}>
                   <tr
@@ -1442,7 +1434,7 @@ export function ContractManager({
                                   'Operational underwriting workflow stage'
                                 }
                                 onChange={(e) =>
-                                  stageMut.mutate({ id: c.programmeId, workflowStage: e.target.value })
+                                  stageMut.mutate({ id: c.programmeId, workflowStage: e.target.value, version: c.version })
                                 }
                               >
                                 {WORKFLOW_STAGES.map((st) => (
@@ -1503,7 +1495,7 @@ export function ContractManager({
                                     });
                                     return;
                                   }
-                                  saveEstimatedMut.mutate({ id: c.programmeId, value: nextValue });
+                                  saveEstimatedMut.mutate({ id: c.programmeId, value: nextValue, version: c.version });
                                 }}
                               />
                             </td>
@@ -1544,17 +1536,11 @@ export function ContractManager({
                     })}
                     <td className="num" data-col="actions" data-label="Actions" onClick={(e) => e.stopPropagation()}>
                       <div className="ledger-actions">
-                        {c.status !== 'BOUND' && (
+                        {c.status !== 'BOUND' && c.status !== 'BOUND_FOR_OPS' && (
                           <button
                             className="btn"
-                            disabled={Boolean(bindBlockedReason) || bindMut.isPending}
-                            title={bindBlockedReason ?? `Bind ${c.cedentName} — ${c.programmeName} to live book`}
-                            onClick={() => {
-                              if (bindBlockedReason) return;
-                              if (window.confirm(`Bind ${c.cedentName} — ${c.programmeName} to the live book?`)) {
-                                bindMut.mutate({ id: c.programmeId, status: 'BOUND' });
-                              }
-                            }}
+                            title={`Choose layers to bind on ${c.cedentName} — ${c.programmeName}`}
+                            onClick={() => setBindTarget(c)}
                           >
                             Bind
                           </button>
@@ -2011,8 +1997,10 @@ export function ContractManager({
                         onChange={(e) => setDraftStatus(e.target.value)}
                         style={{ width: '100%', marginTop: 3 }}
                       >
-                        {['SUBMISSION', 'QUOTED', 'FIRM_ORDER', 'BOUND', 'BOUND_FOR_OPS', 'DECLINED', 'NTU', 'EXPIRED'].map((st) => (
-                          <option key={st} value={st}>{st}</option>
+                        {['SUBMISSION', 'INDICATIVE', 'QUOTED', 'AUTHORIZED', 'FIRM_ORDER', 'BOUND', 'BOUND_FOR_OPS', 'DECLINED', 'NTU', 'EXPIRED', 'PLANNED'].map((st) => (
+                          <option key={st} value={st} disabled={st === 'BOUND' || st === 'BOUND_FOR_OPS'}>
+                            {st === 'BOUND' || st === 'BOUND_FOR_OPS' ? `${st} (use Bind)` : st}
+                          </option>
                         ))}
                       </select>
                     </label>
@@ -2701,6 +2689,22 @@ export function ContractManager({
           </table>
         </div>
       </div>
+      {bindTarget && (
+        <BindLayersDialog
+          programmeId={bindTarget.programmeId}
+          title={`${bindTarget.cedentName} — ${bindTarget.programmeName}`}
+          expectedVersion={bindTarget.version}
+          onClose={() => setBindTarget(null)}
+          onBound={() => {
+            setBindTarget(null);
+            qc.invalidateQueries({ queryKey: ['contracts'] });
+            qc.invalidateQueries({ queryKey: ['programmes'] });
+            qc.invalidateQueries({ queryKey: ['portfolio'] });
+            qc.invalidateQueries({ queryKey: ['contractDossier'] });
+            qc.invalidateQueries({ queryKey: ['contractLayers'] });
+          }}
+        />
+      )}
     </>
   );
 }

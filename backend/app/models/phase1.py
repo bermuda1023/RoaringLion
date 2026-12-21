@@ -122,6 +122,7 @@ class ContractNoteOut(CamelModel):
 
 class LinkPriorRequest(CamelModel):
     prior_contract_id: str | None = None
+    expected_version: int | None = None
 
 
 class RenewProgrammeRequest(CamelModel):
@@ -189,12 +190,16 @@ class ContractLayer(CamelModel):
     linked_pricing_label: str | None = None
     linked_feeder_node_id: str | None = None
     linked_feeder_label: str | None = None
+    status: str = ""
+    bind_block_reason: str | None = None
+    no_loss_data: bool = False
 
 
 class ContractLayerUpdate(CamelModel):
     node_id: str
     layer_code: str | None = None
     label: str | None = None
+    status: ProgrammeStatus | None = None
     limit: float | None = None
     attachment: float | None = None
     deposit_premium: float | None = None
@@ -232,6 +237,27 @@ class ContractLayerSpec(CamelModel):
 
 class ContractLayersUpdateRequest(CamelModel):
     layers: list[ContractLayerUpdate]
+    expected_version: int | None = None
+
+
+class BindLayersRequest(CamelModel):
+    """Choose which layers to bind. The name is stored as entered and unverified."""
+
+    layer_ids: list[str] = []
+    actor_name: str = ""
+    expected_version: int | None = None
+
+
+class BindLayerPreview(CamelModel):
+    node_id: str
+    layer_code: str = ""
+    label: str = ""
+    status: str
+    can_bind: bool
+    reason: str | None = None
+    pricing_node_id: str | None = None
+    no_loss_data: bool = False
+    no_loss_data_warning: str | None = None
 
 
 class RenewalChainRow(CamelModel):
@@ -384,6 +410,7 @@ class ContractUpdate(CamelModel):
     chain_id: str | None = None
     workflow_stage: str | None = None
     profile: ProgrammeProfile | None = None
+    expected_version: int | None = None
 
     @field_validator("inception_date")
     @classmethod

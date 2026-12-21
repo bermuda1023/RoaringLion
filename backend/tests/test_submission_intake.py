@@ -286,12 +286,14 @@ def test_confirm_without_extracted_layers_creates_zero_layers_and_bind_requires_
     )
     assert asked.status_code == 200, asked.text
 
-    blocked = client.post(f"/api/programmes/{pid}/bind")
+    blocked = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [], "actorName": "Alex Binder"},
+    )
     assert blocked.status_code == 422
-    assert "no layers" in blocked.json()["detail"].lower()
     still_quoted = client.put(f"/api/contracts/{pid}", json={"status": "BOUND"})
     assert still_quoted.status_code == 422
-    assert "no layers" in still_quoted.json()["detail"].lower()
+    assert "does not bind a layer" in still_quoted.json()["detail"]
     assert client.get(f"/api/programmes/{pid}").json()["status"] == "QUOTED"
 
     added = client.post(
@@ -308,7 +310,11 @@ def test_confirm_without_extracted_layers_creates_zero_layers_and_bind_requires_
     assert any(e["source"] == layer_id and e["target"] == f"out-{pid}" for e in graph["edges"])
     assert any(n["nodeType"] == "PRICING_OUTPUT" and n["params"].get("layerNodeId") == layer_id for n in graph["nodes"])
 
-    bound = client.post(f"/api/programmes/{pid}/bind")
+    assert client.put(f"/api/contracts/{pid}", json={"status": "FIRM_ORDER"}).status_code == 200
+    bound = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [layer_id], "actorName": "Alex Binder"},
+    )
     assert bound.status_code == 200, bound.text
     assert bound.json()["contract"]["status"] == "BOUND"
 

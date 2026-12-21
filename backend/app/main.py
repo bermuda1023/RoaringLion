@@ -47,6 +47,8 @@ from app.models.phase1 import (
     EltIngestRequest,
     IlwPriceRequest,
     IlwPriceResponse,
+    BindLayerPreview,
+    BindLayersRequest,
     PricingBinding,
     RelatedProgramme,
     SimSetDetail,
@@ -55,6 +57,7 @@ from app.models.phase1 import (
     YeltFromNodeRequest,
 )
 from app.services.business_planning import BusinessPlanStore, build_business_plan_portfolios
+from app.services.contract_version import StaleContractVersion
 from app.services.contracts import (
     ContractStore,
     contract_layers,
@@ -331,7 +334,9 @@ def update_contract(programme_id: str, patch: ContractUpdate) -> ContractFull:
         except KeyError as exc:
             raise HTTPException(status_code=422, detail=f"Unknown simSetId: {patch.sim_set_id}") from exc
     try:
-        full = CONTRACT_STORE.update_contract(programme_id, patch)
+        full = CONTRACT_STORE.update_contract(programme_id, patch, require_version=True)
+    except StaleContractVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not full:
@@ -397,9 +402,16 @@ def get_contract_layers(programme_id: str) -> list[ContractLayer]:
 @app.put("/api/contracts/{programme_id}/layers", response_model=list[ContractLayer])
 def update_contract_layers(programme_id: str, payload: ContractLayersUpdateRequest) -> list[ContractLayer]:
     try:
-        c = CONTRACT_STORE.update_layers(programme_id, payload.layers)
+        c = CONTRACT_STORE.update_layers(
+            programme_id,
+            payload.layers,
+            expected_version=payload.expected_version,
+            require_version=True,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc).strip("'\"")) from exc
+    except StaleContractVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
@@ -409,9 +421,20 @@ def update_contract_layers(programme_id: str, payload: ContractLayersUpdateReque
 
 
 @app.post("/api/contracts/{programme_id}/layers", response_model=list[ContractLayer])
-def add_contract_layer(programme_id: str, spec: ContractLayerSpec) -> list[ContractLayer]:
+def add_contract_layer(
+    programme_id: str,
+    spec: ContractLayerSpec,
+    expected_version: int | None = Query(default=None, alias="expectedVersion"),
+) -> list[ContractLayer]:
     try:
-        c = CONTRACT_STORE.add_layer(programme_id, spec)
+        c = CONTRACT_STORE.add_layer(
+            programme_id,
+            spec,
+            expected_version=expected_version,
+            require_version=True,
+        )
+    except StaleContractVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
@@ -421,11 +444,22 @@ def add_contract_layer(programme_id: str, spec: ContractLayerSpec) -> list[Contr
 
 
 @app.delete("/api/contracts/{programme_id}/layers/{node_id}", response_model=list[ContractLayer])
-def remove_contract_layer(programme_id: str, node_id: str) -> list[ContractLayer]:
+def remove_contract_layer(
+    programme_id: str,
+    node_id: str,
+    expected_version: int | None = Query(default=None, alias="expectedVersion"),
+) -> list[ContractLayer]:
     try:
-        c = CONTRACT_STORE.remove_layer(programme_id, node_id)
+        c = CONTRACT_STORE.remove_layer(
+            programme_id,
+            node_id,
+            expected_version=expected_version,
+            require_version=True,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc).strip("'\"")) from exc
+    except StaleContractVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
@@ -448,9 +482,20 @@ def get_programme(programme_id: str) -> ProgrammeDeal:
 
 
 @app.put("/api/programmes/{programme_id}/uplifts", response_model=ProgrammeDeal)
-def update_programme_uplifts(programme_id: str, rules: list[UpliftRule]) -> ProgrammeDeal:
+def update_programme_uplifts(
+    programme_id: str,
+    rules: list[UpliftRule],
+    expected_version: int | None = Query(default=None, alias="expectedVersion"),
+) -> ProgrammeDeal:
     try:
-        c = CONTRACT_STORE.update_uplifts(programme_id, rules)
+        c = CONTRACT_STORE.update_uplifts(
+            programme_id,
+            rules,
+            expected_version=expected_version,
+            require_version=True,
+        )
+    except StaleContractVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
@@ -711,10 +756,21 @@ def node_yelt_save(programme_id: str, node_id: str, req: YeltFromNodeRequest) ->
 
 
 @app.put("/api/programmes/{programme_id}/graph", response_model=ProgrammeDeal)
-def update_programme_graph(programme_id: str, graph: GraphSpec) -> ProgrammeDeal:
+def update_programme_graph(
+    programme_id: str,
+    graph: GraphSpec,
+    expected_version: int | None = Query(default=None, alias="expectedVersion"),
+) -> ProgrammeDeal:
     try:
         validate_dag_acyclic(graph)
-        c = CONTRACT_STORE.update_graph(programme_id, graph)
+        c = CONTRACT_STORE.update_graph(
+            programme_id,
+            graph,
+            expected_version=expected_version,
+            require_version=True,
+        )
+    except StaleContractVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
@@ -723,12 +779,31 @@ def update_programme_graph(programme_id: str, graph: GraphSpec) -> ProgrammeDeal
     return contract_to_programme_deal(c)
 
 
+@app.get("/api/programmes/{programme_id}/bind-preview", response_model=list[BindLayerPreview])
+def bind_programme_preview(programme_id: str) -> list[BindLayerPreview]:
+    rows = CONTRACT_STORE.bind_preview(programme_id)
+    if rows is None:
+        raise HTTPException(status_code=404, detail="Programme not found")
+    return [BindLayerPreview(**row) for row in rows]
+
+
 @app.post("/api/programmes/{programme_id}/bind")
-def bind_programme_snapshot(programme_id: str) -> dict:
+def bind_programme_snapshot(programme_id: str, payload: BindLayersRequest) -> dict:
     try:
-        res = CONTRACT_STORE.bind_deal(programme_id, LINEAGE)
+        res = CONTRACT_STORE.bind_deal(
+            programme_id,
+            LINEAGE,
+            layer_ids=payload.layer_ids,
+            actor_name=payload.actor_name,
+            expected_version=payload.expected_version,
+            require_version=True,
+        )
+    except StaleContractVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Bind failed and was rolled back: {exc}") from exc
     if not res:
         raise HTTPException(status_code=404, detail="Programme not found")
     full, manifest_id = res

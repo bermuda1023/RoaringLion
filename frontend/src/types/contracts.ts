@@ -121,6 +121,7 @@ export interface ProgrammeDeal {
   rol: number;
   collateralRequired: number;
   regionPerils: string[];
+  version?: number;
 }
 
 export interface EpPoint {

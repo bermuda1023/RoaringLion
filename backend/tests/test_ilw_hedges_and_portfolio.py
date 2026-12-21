@@ -306,7 +306,13 @@ def test_portfolio_comparison_with_vs_without_hedges_and_rollup_sign():
 def test_bound_unl_retro_hedge_reduces_portfolio_tvar_with_exact_conservation():
     """Binding the UNL retro hedge adds its negative Co-TVaR relief to the portfolio rollup."""
     before = client.get("/api/portfolio/comparison?view=ADJUSTED&totalCapital=160").json()
-    client.put("/api/contracts/prog-retro-unl-27", json={"status": "BOUND"})
+    assert client.put("/api/contracts/prog-retro-unl-27", json={"status": "FIRM_ORDER"}).status_code == 200
+    retro_layers = client.get("/api/contracts/prog-retro-unl-27/layers").json()
+    bound_retro = client.post(
+        "/api/programmes/prog-retro-unl-27/bind",
+        json={"layerIds": [row["nodeId"] for row in retro_layers], "actorName": "Alex Binder"},
+    )
+    assert bound_retro.status_code == 200, bound_retro.text
     try:
         after = client.get("/api/portfolio/comparison?view=ADJUSTED&totalCapital=160").json()
         assert after["withHedges"]["hedgeCount"] == before["withHedges"]["hedgeCount"] + 1

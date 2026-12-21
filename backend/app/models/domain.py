@@ -300,6 +300,7 @@ class ProgrammeDeal(CamelModel):
     collateral_required: float
     region_perils: list[str]
     perils: list[PerilCode]
+    version: int = 1
 
 
 class EpPoint(CamelModel):

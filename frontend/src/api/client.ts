@@ -286,6 +286,7 @@ export function putJson<T>(url: string, body?: unknown): Promise<T> {
 
 export const api = {
   listProgrammes: () => fetchJson<ProgrammeDeal[]>('/api/programmes'),
+  getProgramme: (id: string) => fetchJson<ProgrammeDeal>(`/api/programmes/${id}`),
   listContracts: (params?: { status?: string; search?: string }) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set('status', params.status);
@@ -316,22 +317,46 @@ export const api = {
     fetchJson<DagEvalResponse>(`/api/programmes/${id}/evaluate`, { method: 'POST' }),
   getDealAnalytics: (id: string) =>
     fetchJson<DealAnalyticsResponse>(`/api/programmes/${encodeURIComponent(id)}/deal-analytics`),
-  updateGraph: (id: string, graph: unknown) =>
-    fetchJson<ProgrammeDeal>(`/api/programmes/${id}/graph`, {
-      method: 'PUT',
-      body: JSON.stringify(graph),
-    }),
-  bindProgramme: (id: string) =>
+  updateGraph: (id: string, graph: unknown, expectedVersion?: number) =>
+    fetchJson<ProgrammeDeal>(
+      `/api/programmes/${id}/graph${expectedVersion == null ? '' : `?expectedVersion=${expectedVersion}`}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(graph),
+      },
+    ),
+  bindPreview: (id: string) =>
+    fetchJson<
+      {
+        nodeId: string;
+        layerCode: string;
+        label: string;
+        status: string;
+        canBind: boolean;
+        reason: string | null;
+        pricingNodeId: string | null;
+        noLossData?: boolean;
+        noLossDataWarning?: string | null;
+      }[]
+    >(`/api/programmes/${id}/bind-preview`),
+  bindProgramme: (
+    id: string,
+    payload: { layerIds: string[]; actorName: string; expectedVersion?: number },
+  ) =>
     fetchJson<{ contract: ContractFull; bindManifestId: string }>(`/api/programmes/${id}/bind`, {
       method: 'POST',
+      body: JSON.stringify(payload),
     }),
   listGraphTemplates: (programmeId?: string) =>
     fetchJson<GraphTemplate[]>(`/api/graph-templates${programmeId ? `?programmeId=${encodeURIComponent(programmeId)}` : ''}`),
-  updateUplifts: (id: string, rules: UpliftRule[]) =>
-    fetchJson<ProgrammeDeal>(`/api/programmes/${id}/uplifts`, {
-      method: 'PUT',
-      body: JSON.stringify(rules),
-    }),
+  updateUplifts: (id: string, rules: UpliftRule[], expectedVersion?: number) =>
+    fetchJson<ProgrammeDeal>(
+      `/api/programmes/${id}/uplifts${expectedVersion == null ? '' : `?expectedVersion=${expectedVersion}`}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(rules),
+      },
+    ),
   getPortfolioRollup: (view: ViewOfRisk, totalCapital: number, includeHedges = true) =>
     fetchJson<PortfolioRollupResponse>(
       `/api/portfolio/rollup?view=${view}&totalCapital=${totalCapital}&includeHedges=${includeHedges}`,

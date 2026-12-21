@@ -198,14 +198,19 @@ def test_hard_bind_guard_rejects_unlinked_layer_and_allows_linked():
     }
     assert client.put(f"/api/programmes/{pid}/graph", json=unlinked_g).status_code == 200
 
-    # Both /bind and PUT status=BOUND must reject with 422
-    r_bind = client.post(f"/api/programmes/{pid}/bind")
+    # Bind and a deal status change must both refuse. Status change never binds a layer.
+    assert client.put(f"/api/contracts/{pid}", json={"status": "FIRM_ORDER"}).status_code == 200
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    r_bind = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [layers[0]["nodeId"]], "actorName": "Alex Binder"},
+    )
     assert r_bind.status_code == 422
     assert "Pricing Output" in r_bind.json()["detail"]
 
     r_put_bound = client.put(f"/api/contracts/{pid}", json={"status": "BOUND"})
     assert r_put_bound.status_code == 422
-    assert "Pricing Output" in r_put_bound.json()["detail"]
+    assert "does not bind a layer" in r_put_bound.json()["detail"]
 
     # Re-attach Pricing Output node (with incoming edge) -> bind succeeds
     relinked_g = {
@@ -217,8 +222,18 @@ def test_hard_bind_guard_rejects_unlinked_layer_and_allows_linked():
         ],
     }
     assert client.put(f"/api/programmes/{pid}/graph", json=relinked_g).status_code == 200
+    assert client.put(f"/api/contracts/{pid}", json={"status": "FIRM_ORDER"}).status_code == 200
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert client.put(
+        f"/api/contracts/{pid}/layers",
+        json={"layers": [{"nodeId": layers[0]["nodeId"], "status": "FIRM_ORDER"}]},
+    ).status_code == 200
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
 
-    r_bind_ok = client.post(f"/api/programmes/{pid}/bind")
+    r_bind_ok = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [layers[0]["nodeId"]], "actorName": "Alex Binder"},
+    )
     assert r_bind_ok.status_code == 200, r_bind_ok.text
     assert r_bind_ok.json()["contract"]["status"] == "BOUND"
 

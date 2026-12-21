@@ -10,6 +10,8 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+import threading
+
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
@@ -53,6 +55,32 @@ from app.models.phase1 import (
     RenewalChainRow,
     RenewProgrammeRequest,
     SliceRollupRequest,
+)
+from app.services.contract_version import StaleContractVersion, assert_expected_version
+from app.services.layer_bind import (
+    ACTOR_REQUIRED,
+    BOUND_DEAL_STATUSES,
+    CREATE_BOUND_REFUSED,
+    STATUS_CHANGE_DOES_NOT_BIND,
+    any_bound_layer,
+    assert_bound_layers_stay_priced,
+    assert_layer_status_update,
+    assert_selected_layers_can_bind,
+    bind_block_reason,
+    clear_bound_status_for_renewal,
+    default_new_layer_status,
+    layer_nodes,
+    layer_status,
+    migrate_bound_deal_layers,
+    preserve_layer_status,
+    preview_layers,
+    stamp_layer_status,
+    sync_unbound_layers_to_deal_status,
+    unbind_bound_layers,
+)
+from app.services.layer_loss_data import (
+    layer_no_loss_data,
+    no_loss_data_note,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.node_labels import label_name, node_terms, relabel_graph, smart_label
@@ -354,6 +382,7 @@ def _layer_node(spec: ContractLayerSpec, node_id: str, written: float, signed: f
     if spec.layer_code is not None and spec.layer_code.strip():
         params["layerCode"] = spec.layer_code.strip()
     params["labelName"] = (spec.name or "").strip() or default_name
+    params.setdefault("status", ProgrammeStatus.QUOTED.value)
     return GraphNodeSpec(
         node_id=node_id,
         node_type=node_type,
@@ -942,6 +971,7 @@ def contract_to_programme_deal(c: ContractFull) -> ProgrammeDeal:
         collateral_required=c.collateral_required,
         region_perils=c.region_perils,
         perils=c.perils,
+        version=c.version,
     )
 
 
@@ -1056,6 +1086,9 @@ def graph_layers(
     default_brokerage: float = 0.10,
     programme_id: str | None = None,
     pricing_link_map: dict[str, tuple[str, str, str | None, str | None]] | None = None,
+    deal_status: ProgrammeStatus | str | None = None,
+    sim_set_id: str | None = None,
+    contracts: list | None = None,
 ) -> list[ContractLayer]:
     """Financial-terms nodes of a programme graph presented as contract layers (limits at 100%).
     Each layer carries its own price, lines, brokerage and RARC; contract values are defaults."""
@@ -1195,6 +1228,23 @@ def graph_layers(
                 linked_pricing_label=link_info[1] if link_info else None,
                 linked_feeder_node_id=link_info[2] if link_info else None,
                 linked_feeder_label=link_info[3] if link_info else None,
+                status=layer_status(p, deal_status or ProgrammeStatus.QUOTED).value,
+                bind_block_reason=(
+                    bind_block_reason(programme_id, graph, node, deal_status or ProgrammeStatus.QUOTED)
+                    if programme_id
+                    else None
+                ),
+                no_loss_data=(
+                    layer_no_loss_data(
+                        graph,
+                        node.node_id,
+                        sim_set_id=sim_set_id or "",
+                        programme_id=programme_id or "",
+                        contracts=contracts,
+                    )
+                    if sim_set_id is not None
+                    else False
+                ),
             )
         )
     return out
@@ -1222,6 +1272,9 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
         default_brokerage=c.brokerage_pct,
         programme_id=c.programme_id,
         pricing_link_map=link_map,
+        deal_status=c.status,
+        sim_set_id=c.sim_set_id,
+        contracts=all_contracts,
     )
 
 
@@ -1468,13 +1521,21 @@ def validate_pricing_links_one_to_one(
         seen_in_graph[key] = px.label
 
 
-def apply_layer_updates(graph: GraphSpec, updates: list[ContractLayerUpdate]) -> GraphSpec:
+def apply_layer_updates(
+    graph: GraphSpec,
+    updates: list[ContractLayerUpdate],
+    *,
+    programme_id: str = "",
+    deal_status: ProgrammeStatus | str = ProgrammeStatus.QUOTED,
+) -> GraphSpec:
     ensure_layer_codes(graph, strict=False)
     nodes = {n.node_id: n for n in graph.nodes}
     for u in updates:
         node = nodes.get(u.node_id)
         if node is None or node.node_type not in _LAYER_TYPES:
             raise KeyError(f"Layer {u.node_id} not found on this programme")
+        if u.status is not None:
+            assert_layer_status_update(programme_id, graph, node, deal_status, u.status)
         for name, val in (
             ("Written line", u.written_line),
             ("Signed line", u.signed_line),
@@ -1540,6 +1601,8 @@ def apply_layer_updates(graph: GraphSpec, updates: list[ContractLayerUpdate]) ->
                 p.pop("rarcPct", None)
             else:
                 p["rarcPct"] = u.rarc_pct
+        if u.status is not None:
+            p["status"] = u.status.value
         node.params = p
         node.label = smart_label(node.node_type, p, node.label)
     ensure_layer_codes(graph, strict=True)
@@ -1554,6 +1617,8 @@ def _active_rollup_layers(rec: ContractRecord, graph: GraphSpec) -> list[Contrac
             rec.signed_line,
             default_brokerage=rec.brokerage_pct,
             programme_id=rec.programme_id,
+            deal_status=rec.status,
+            sim_set_id=rec.sim_set_id,
         )
         if l.limit
     ]
@@ -1625,6 +1690,12 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
 class ContractStore:
     """SQLAlchemy-backed CMS Contract Ledger."""
 
+    def __init__(self) -> None:
+        self._write_lock = threading.RLock()
+
+    def _locked_contract(self, db, programme_id: str):
+        return db.get(ContractRecord, programme_id, with_for_update=True)
+
     def ensure_seeded(self, default_sim_set_id: str) -> None:
         with get_session() as db:
             existing_ids = {r[0] for r in db.query(ContractRecord.programme_id).all()}
@@ -1680,6 +1751,7 @@ class ContractStore:
                     db.add(DeskPreferenceRecord(pref_key="synthetic_book_topup_v1", value_json="true"))
                     db.commit()
                 _sync_issued_registry(db)
+                self.migrate_layer_bind_status()
                 return
             for idx, prog in enumerate((
                 _build_farmers_programme(default_sim_set_id),
@@ -2003,6 +2075,19 @@ class ContractStore:
         )
         with get_session() as db:
             _sync_issued_registry(db)
+        self.migrate_layer_bind_status()
+
+    def migrate_layer_bind_status(self) -> None:
+        """Write layer status onto existing graphs. Safe to run on every startup."""
+        with get_session() as db:
+            changed_any = False
+            for rec in db.query(ContractRecord).all():
+                graph = GraphSpec(**json.loads(rec.graph_json))
+                if migrate_bound_deal_layers(rec.programme_id, graph, rec.status):
+                    rec.graph_json = graph.model_dump_json()
+                    changed_any = True
+            if changed_any:
+                db.commit()
 
     def list_contracts(
         self,
@@ -2385,8 +2470,12 @@ class ContractStore:
                 ensure_layer_codes(graph, strict=True)
                 validate_pricing_links_one_to_one(prog_id, graph, all_existing)
             validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
-            if normalized_payload.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS):
-                validate_layers_have_pricing_outputs_for_bind(prog_id, graph, all_existing)
+            migrate_bound_deal_layers(prog_id, graph, normalized_payload.status)
+            if normalized_payload.status in BOUND_DEAL_STATUSES and not any_bound_layer(graph, normalized_payload.status):
+                raise ValueError(
+                    f"Cannot create programme '{prog_id}' as Bound: no layer has a Pricing Output "
+                    "that prices that same layer on this deal."
+                )
             collateral = (
                 (
                     0.0
@@ -2615,12 +2704,36 @@ class ContractStore:
             db.commit()
             return retired
 
-    def update_contract(self, programme_id: str, patch: ContractUpdate) -> ContractFull | None:
+    def update_contract(
+        self,
+        programme_id: str,
+        patch: ContractUpdate,
+        *,
+        require_version: bool = False,
+    ) -> ContractFull | None:
+        with self._write_lock:
+            return self._update_contract_locked(programme_id, patch, require_version=require_version)
+
+    def _update_contract_locked(
+        self,
+        programme_id: str,
+        patch: ContractUpdate,
+        *,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         with get_session() as db:
-            rec = db.get(ContractRecord, programme_id)
+            rec = self._locked_contract(db, programme_id)
             if not rec:
                 return None
+            assert_expected_version(
+                programme_id,
+                rec.version,
+                patch.expected_version,
+                required=require_version,
+            )
             data = patch.model_dump(exclude_unset=True)
+            data.pop("expected_version", None)
+            previous_status = ProgrammeStatus(rec.status)
             if "programme_id" in patch.model_fields_set:
                 incoming_pid = (patch.programme_id or "").strip() if patch.programme_id is not None else ""
                 if incoming_pid != rec.programme_id:
@@ -2694,10 +2807,25 @@ class ContractStore:
             if rec.inception_date and rec.expiry_date and rec.expiry_date < rec.inception_date:
                 raise ValueError("expiryDate must be on or after inceptionDate")
 
-            if "status" in data and rec.status in (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value):
-                all_contracts_for_bind = [_record_to_full(r) for r in db.query(ContractRecord).all()]
-                current_graph = GraphSpec(**json.loads(rec.graph_json))
-                validate_layers_have_pricing_outputs_for_bind(rec.programme_id, current_graph, all_contracts_for_bind)
+            if "status" in data:
+                next_status = ProgrammeStatus(rec.status)
+                if next_status in BOUND_DEAL_STATUSES and previous_status not in BOUND_DEAL_STATUSES:
+                    raise ValueError(STATUS_CHANGE_DOES_NOT_BIND)
+                if (
+                    next_status == ProgrammeStatus.BOUND_FOR_OPS
+                    and previous_status not in BOUND_DEAL_STATUSES
+                ):
+                    raise ValueError(STATUS_CHANGE_DOES_NOT_BIND)
+                graph = GraphSpec(**json.loads(rec.graph_json))
+                if previous_status in BOUND_DEAL_STATUSES and next_status not in BOUND_DEAL_STATUSES:
+                    unbind_bound_layers(graph, next_status)
+                elif next_status not in BOUND_DEAL_STATUSES:
+                    sync_unbound_layers_to_deal_status(
+                        graph,
+                        previous_deal_status=previous_status,
+                        next_deal_status=next_status,
+                    )
+                rec.graph_json = graph.model_dump_json()
 
             # Persist explicit workflow_stage or auto-advance on commercial status transition
             if explicit_stage is not None or "status" in data:
@@ -2882,11 +3010,40 @@ class ContractStore:
             graph = GraphSpec(**json.loads(rec.graph_json))
             return set(programme_source_pairs(graph, _sim_loss_files(db), rec.sim_set_id))
 
-    def update_uplifts(self, programme_id: str, rules: list[UpliftRule]) -> ContractFull | None:
+    def update_uplifts(
+        self,
+        programme_id: str,
+        rules: list[UpliftRule],
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
+        with self._write_lock:
+            return self._update_uplifts_locked(
+                programme_id,
+                rules,
+                expected_version=expected_version,
+                require_version=require_version,
+            )
+
+    def _update_uplifts_locked(
+        self,
+        programme_id: str,
+        rules: list[UpliftRule],
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         with get_session() as db:
-            rec = db.get(ContractRecord, programme_id)
+            rec = self._locked_contract(db, programme_id)
             if not rec:
                 return None
+            assert_expected_version(
+                programme_id,
+                rec.version,
+                expected_version,
+                required=require_version,
+            )
             graph = GraphSpec(**json.loads(rec.graph_json))
             pairs = programme_source_pairs(graph, _sim_loss_files(db), rec.sim_set_id)
             # ALL is the house factor saved before rows were per pair. It stays until the client leaves it out.
@@ -2913,20 +3070,50 @@ class ContractStore:
             db.refresh(rec)
             return _record_to_full(rec)
 
-    def update_layers(self, programme_id: str, updates: list[ContractLayerUpdate]) -> ContractFull | None:
+    def update_layers(
+        self,
+        programme_id: str,
+        updates: list[ContractLayerUpdate],
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         clear_rarc = any("rarc_pct" in u.model_fields_set for u in updates)
         return self._edit_layers(
             programme_id,
-            lambda graph, rec: apply_layer_updates(graph, updates),
+            lambda graph, rec: apply_layer_updates(
+                graph,
+                updates,
+                programme_id=programme_id,
+                deal_status=rec.status,
+            ),
             clear_rarc_if_empty=clear_rarc,
+            expected_version=expected_version,
+            require_version=require_version,
         )
 
-    def add_layer(self, programme_id: str, spec: ContractLayerSpec) -> ContractFull | None:
+    def add_layer(
+        self,
+        programme_id: str,
+        spec: ContractLayerSpec,
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         def edit(graph: GraphSpec, rec: ContractRecord) -> GraphSpec:
+            before = {n.node_id for n in graph.nodes}
             add_layer_to_graph(graph, spec, rec.written_line, rec.signed_line, programme_id=programme_id)
+            for node in graph.nodes:
+                if node.node_id not in before and node.node_type in _LAYER_TYPES:
+                    node.params = {**node.params, "status": default_new_layer_status(rec.status).value}
             return graph
 
-        return self._edit_layers(programme_id, edit)
+        return self._edit_layers(
+            programme_id,
+            edit,
+            expected_version=expected_version,
+            require_version=require_version,
+        )
 
     def add_layers(self, programme_id: str, specs: list[ContractLayerSpec]) -> ContractFull | None:
         """Atomically append multiple layers in a single DB transaction (no partial commits on error)."""
@@ -2934,27 +3121,81 @@ class ContractStore:
             return self.get_contract(programme_id)
 
         def edit(graph: GraphSpec, rec: ContractRecord) -> GraphSpec:
+            before = {n.node_id for n in graph.nodes}
             for spec in specs:
                 add_layer_to_graph(graph, spec, rec.written_line, rec.signed_line, programme_id=programme_id)
+            for node in graph.nodes:
+                if node.node_id not in before and node.node_type in _LAYER_TYPES:
+                    node.params = {**node.params, "status": default_new_layer_status(rec.status).value}
             return graph
 
         return self._edit_layers(programme_id, edit)
 
-    def remove_layer(self, programme_id: str, node_id: str) -> ContractFull | None:
+    def remove_layer(
+        self,
+        programme_id: str,
+        node_id: str,
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         def edit(graph: GraphSpec, rec: ContractRecord) -> GraphSpec:
             remove_layer_from_graph(graph, node_id, programme_id=programme_id)
             return graph
 
-        return self._edit_layers(programme_id, edit, clear_rarc_if_empty=True)
+        return self._edit_layers(
+            programme_id,
+            edit,
+            clear_rarc_if_empty=True,
+            expected_version=expected_version,
+            require_version=require_version,
+        )
 
-    def _edit_layers(self, programme_id: str, edit, *, clear_rarc_if_empty: bool = False) -> ContractFull | None:
+    def _edit_layers(
+        self,
+        programme_id: str,
+        edit,
+        *,
+        clear_rarc_if_empty: bool = False,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
+        from app.engine.slice_runner import validate_dag_acyclic
+
+        with self._write_lock:
+            return self._edit_layers_locked(
+                programme_id,
+                edit,
+                clear_rarc_if_empty=clear_rarc_if_empty,
+                expected_version=expected_version,
+                require_version=require_version,
+            )
+
+    def _edit_layers_locked(
+        self,
+        programme_id: str,
+        edit,
+        *,
+        clear_rarc_if_empty: bool = False,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         from app.engine.slice_runner import validate_dag_acyclic
 
         with get_session() as db:
-            rec = db.get(ContractRecord, programme_id)
+            rec = self._locked_contract(db, programme_id)
             if not rec:
                 return None
-            graph = edit(GraphSpec(**json.loads(rec.graph_json)), rec)
+            assert_expected_version(
+                programme_id,
+                rec.version,
+                expected_version,
+                required=require_version,
+            )
+            old_graph = GraphSpec(**json.loads(rec.graph_json))
+            graph = edit(old_graph.model_copy(deep=True), rec)
+            preserve_layer_status(old_graph, graph)
+            assert_bound_layers_stay_priced(programme_id, old_graph, graph, rec.status)
             validate_dag_acyclic(graph)
             existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
             validate_global_layer_ids_unique(programme_id, graph, existing_graph_rows=existing_rows)
@@ -2974,13 +3215,44 @@ class ContractStore:
             db.refresh(rec)
             return _record_to_full(rec)
 
-    def update_graph(self, programme_id: str, graph: GraphSpec) -> ContractFull | None:
+    def update_graph(
+        self,
+        programme_id: str,
+        graph: GraphSpec,
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
+        with self._write_lock:
+            return self._update_graph_locked(
+                programme_id,
+                graph,
+                expected_version=expected_version,
+                require_version=require_version,
+            )
+
+    def _update_graph_locked(
+        self,
+        programme_id: str,
+        graph: GraphSpec,
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         with get_session() as db:
-            rec = db.get(ContractRecord, programme_id)
+            rec = self._locked_contract(db, programme_id)
             if not rec:
                 return None
+            assert_expected_version(
+                programme_id,
+                rec.version,
+                expected_version,
+                required=require_version,
+            )
             all_contracts = [_record_to_full(r) for r in db.query(ContractRecord).all()]
             old_graph = GraphSpec(**json.loads(rec.graph_json))
+            preserve_layer_status(old_graph, graph)
+            assert_bound_layers_stay_priced(programme_id, old_graph, graph, rec.status)
             for node in graph.nodes:
                 if node.node_type == NodeType.PORTFOLIO_ROLLUP:
                     as_of = str(node.params.get("asOfDate") or rec.portfolio_snapshot_date or rec.inception_date or "2027-01-01").strip()
@@ -3025,34 +3297,141 @@ class ContractStore:
             db.refresh(rec)
             return _record_to_full(rec)
 
-    def bind_deal(self, programme_id: str, lineage: LineageRegistry) -> tuple[ContractFull, str] | None:
-        from app.models.domain import BreadcrumbStep
-
-        with get_session() as db:
-            rec = db.get(ContractRecord, programme_id)
-            if not rec:
-                return None
-            all_contracts = [_record_to_full(r) for r in db.query(ContractRecord).all()]
-            graph = GraphSpec(**json.loads(rec.graph_json))
-            validate_layers_have_pricing_outputs_for_bind(programme_id, graph, all_contracts)
-            rec.status = ProgrammeStatus.BOUND.value
-            rec.version += 1
-            rec.content_hash = canonical_hash({"programme_id": rec.programme_id, "version": rec.version, "status": "BOUND"})
-            rec.updated_at = datetime.now(timezone.utc)
-            db.commit()
-            db.refresh(rec)
-            full = _record_to_full(rec)
-
-        manifest = lineage.record_manifest(
-            run_type="DEAL_BIND",
-            input_hashes={"contract": full.content_hash, "graph": full.graph.content_hash, "uplift": full.uplift_set.content_hash},
-            parameters={"programme_id": programme_id, "signed_line": full.signed_line, "rol": full.rol},
-            output_payload={"status": "BOUND", "version": full.version},
-            breadcrumb=[
-                BreadcrumbStep(entity_type="PROGRAMME", entity_id=full.programme_id, label=f"{full.cedent_name} — {full.programme_name}", version=f"v{full.version}", content_hash=full.content_hash),
-                BreadcrumbStep(entity_type="DAG_GRAPH", entity_id=full.graph.graph_id, label=full.graph.name, version=f"v{full.graph.version}", content_hash=full.graph.content_hash),
-            ],
+    def bind_preview(self, programme_id: str) -> list[dict] | None:
+        full = self.get_contract(programme_id)
+        if not full:
+            return None
+        return preview_layers(
+            programme_id,
+            full.graph,
+            full.status,
+            sim_set_id=full.sim_set_id,
+            contracts=self.list_contracts(),
         )
+
+    def bind_deal(
+        self,
+        programme_id: str,
+        lineage: LineageRegistry,
+        *,
+        layer_ids: list[str],
+        actor_name: str,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> tuple[ContractFull, str] | None:
+        from app.models.domain import BreadcrumbStep
+        from app.services.cat_model_recipes import lock_programme_recipe_at_bind
+
+        actor = (actor_name or "").strip()
+        if not actor:
+            raise ValueError(ACTOR_REQUIRED)
+
+        with self._write_lock:
+            with get_session() as db:
+                rec = self._locked_contract(db, programme_id)
+                if not rec:
+                    return None
+                assert_expected_version(
+                    programme_id,
+                    rec.version,
+                    expected_version,
+                    required=require_version,
+                )
+                previous_status = rec.status
+                previous_graph_json = rec.graph_json
+                previous_version = rec.version
+                previous_hash = rec.content_hash
+                graph = GraphSpec(**json.loads(rec.graph_json))
+                chosen = assert_selected_layers_can_bind(programme_id, graph, rec.status, layer_ids)
+                missing_loss = [
+                    n.node_id
+                    for n in chosen
+                    if layer_no_loss_data(
+                        graph,
+                        n.node_id,
+                        sim_set_id=rec.sim_set_id,
+                        programme_id=programme_id,
+                        contracts=self.list_contracts(),
+                    )
+                ]
+                stamp_layer_status(graph, {n.node_id for n in chosen}, ProgrammeStatus.BOUND)
+                graph.version = graph.version + 1
+                graph.content_hash = canonical_hash({
+                    "nodes": [n.model_dump() for n in graph.nodes],
+                    "edges": [e.model_dump() for e in graph.edges],
+                })
+                rec.graph_json = graph.model_dump_json()
+                rec.status = ProgrammeStatus.BOUND.value
+                rec.version += 1
+                rec.content_hash = canonical_hash({
+                    "programme_id": rec.programme_id,
+                    "version": rec.version,
+                    "status": "BOUND",
+                    "layers": [n.node_id for n in chosen],
+                })
+                rec.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                db.refresh(rec)
+                full = _record_to_full(rec)
+
+            try:
+                if not is_hedge_direction(full.direction):
+                    lock_programme_recipe_at_bind(full, self.list_contracts(), lineage)
+                manifest = lineage.record_manifest(
+                    run_type="DEAL_BIND",
+                    input_hashes={
+                        "contract": full.content_hash,
+                        "graph": full.graph.content_hash,
+                        "uplift": full.uplift_set.content_hash,
+                    },
+                    parameters={
+                        "programme_id": programme_id,
+                        "signed_line": full.signed_line,
+                        "rol": full.rol,
+                        "layer_ids": [n.node_id for n in chosen],
+                        "actor_name": actor,
+                        "actor_verified": False,
+                        "actor_source": "entered",
+                        "layers_without_loss_data": missing_loss,
+                        "no_loss_data_note": no_loss_data_note(missing_loss),
+                    },
+                    output_payload={
+                        "status": "BOUND",
+                        "version": full.version,
+                        "layer_ids": [n.node_id for n in chosen],
+                        "actor_name": actor,
+                        "actor_verified": False,
+                        "layers_without_loss_data": missing_loss,
+                        "no_loss_data_note": no_loss_data_note(missing_loss),
+                    },
+                    breadcrumb=[
+                        BreadcrumbStep(
+                            entity_type="PROGRAMME",
+                            entity_id=full.programme_id,
+                            label=f"{full.cedent_name} — {full.programme_name}",
+                            version=f"v{full.version}",
+                            content_hash=full.content_hash,
+                        ),
+                        BreadcrumbStep(
+                            entity_type="DAG_GRAPH",
+                            entity_id=full.graph.graph_id,
+                            label=full.graph.name,
+                            version=f"v{full.graph.version}",
+                            content_hash=full.graph.content_hash,
+                        ),
+                    ],
+                )
+            except Exception:
+                with get_session() as db:
+                    rec = self._locked_contract(db, programme_id)
+                    if rec:
+                        rec.status = previous_status
+                        rec.graph_json = previous_graph_json
+                        rec.version = previous_version
+                        rec.content_hash = previous_hash
+                        rec.updated_at = datetime.now(timezone.utc)
+                        db.commit()
+                raise
         lineage.add_link(full.programme_id, manifest.manifest_id, LinkType.BOUND_AS)
         return full, manifest.manifest_id
 
@@ -3181,12 +3560,39 @@ class ContractStore:
         programme_id: str,
         prior_contract_id: str | None,
         lineage: LineageRegistry,
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
     ) -> ContractFull | None:
         """Link or unlink a programme to its prior underwriting year, unifying chain_id and copying prior-year metrics."""
+        with self._write_lock:
+            return self._link_prior_programme_locked(
+                programme_id,
+                prior_contract_id,
+                lineage,
+                expected_version=expected_version,
+                require_version=require_version,
+            )
+
+    def _link_prior_programme_locked(
+        self,
+        programme_id: str,
+        prior_contract_id: str | None,
+        lineage: LineageRegistry,
+        *,
+        expected_version: int | None = None,
+        require_version: bool = False,
+    ) -> ContractFull | None:
         with get_session() as db:
-            rec = db.get(ContractRecord, programme_id)
+            rec = self._locked_contract(db, programme_id)
             if not rec:
                 return None
+            assert_expected_version(
+                programme_id,
+                rec.version,
+                expected_version,
+                required=require_version,
+            )
 
             if prior_contract_id is None or prior_contract_id == "":
                 rec.prior_contract_id = None
@@ -3316,6 +3722,7 @@ class ContractStore:
             for node in src_graph.nodes:
                 if node.node_type in _LAYER_TYPES and req.rarc_total_pct is not None:
                     node.params = {**node.params, "rarcPct": req.rarc_total_pct}
+            clear_bound_status_for_renewal(src_graph)
             src_graph.graph_id = f"grp-{new_id}"
             src_graph.version = 1
             src_graph.content_hash = canonical_hash({
