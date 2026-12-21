@@ -131,7 +131,10 @@ def test_yoy_programme_renewal_chain_and_cycle_guard():
     assert r_chain.status_code == 200
     chain = r_chain.json()
     assert [row["treatyYear"] for row in chain] == [2027, 2026]
-    assert chain[0]["yoyLimitDeltaM"] == 5.0  # 85m - 80m
+    # Programme limit follows the layer stack. The 2026 row clones the 2027 layers, so the delta is 0.
+    assert chain[0]["yoyLimitDeltaM"] == 0.0
+    assert chain[0]["limit"] == 85.0
+    assert chain[1]["limit"] == 85.0
 
     # Self-link and cycle link must be rejected with 422
     assert client.post("/api/contracts/prog-farmers-us-27/link-prior", json={"priorContractId": "prog-farmers-us-27"}).status_code == 422
@@ -144,10 +147,17 @@ def test_yoy_programme_renewal_chain_and_cycle_guard():
     )
     assert r_ren.status_code == 200
     new_28 = r_ren.json()
-    assert new_28["treatyYear"] == 2028
-    assert new_28["priorContractId"] == "prog-farmers-us-27"
-    assert new_28["profile"]["priorYearLimitM"] == 85.0
+    try:
+        assert new_28["treatyYear"] == 2028
+        assert new_28["priorContractId"] == "prog-farmers-us-27"
+        assert new_28["profile"]["priorYearLimitM"] == 85.0
 
-    r_chain3 = client.get(f"/api/contracts/{new_28['programmeId']}/chain")
-    assert r_chain3.status_code == 200
-    assert [row["treatyYear"] for row in r_chain3.json()] == [2028, 2027, 2026]
+        r_chain3 = client.get(f"/api/contracts/{new_28['programmeId']}/chain")
+        assert r_chain3.status_code == 200
+        assert [row["treatyYear"] for row in r_chain3.json()] == [2028, 2027, 2026]
+    finally:
+        deleted = client.delete(
+            f"/api/contracts/{new_28['programmeId']}",
+            params={"forceBound": True, "purgeCompletely": True},
+        )
+        assert deleted.status_code in {200, 404}, deleted.text

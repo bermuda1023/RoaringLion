@@ -65,13 +65,23 @@ async def _wait_until(flag: threading.Event, timeout: float = 5.0) -> None:
 
 def test_sqlite_connection_uses_wal_and_a_30s_busy_timeout() -> None:
     with get_session() as db:
-        mode = db.execute(text("PRAGMA journal_mode")).scalar()
-        busy = db.execute(text("PRAGMA busy_timeout")).scalar()
-        sync = db.execute(text("PRAGMA synchronous")).scalar()
-    assert str(mode).lower() == "wal"
-    assert int(busy) == 30000
-    # NORMAL is 1. FULL is 2.
-    assert int(sync) == 1
+        dialect = db.get_bind().dialect.name
+        if dialect == "sqlite":
+            mode = db.execute(text("PRAGMA journal_mode")).scalar()
+            busy = db.execute(text("PRAGMA busy_timeout")).scalar()
+            sync = db.execute(text("PRAGMA synchronous")).scalar()
+            assert str(mode).lower() == "wal"
+            assert int(busy) == 30000
+            # NORMAL is 1. FULL is 2.
+            assert int(sync) == 1
+            return
+        assert dialect == "postgresql"
+        # Postgres has no SQLite journal. WAL is the server default, and a reader
+        # must still see committed rows while another session holds a write.
+        wal = db.execute(text("SHOW wal_level")).scalar()
+        assert str(wal).lower() in {"replica", "logical"}
+        isolation = db.execute(text("SHOW default_transaction_isolation")).scalar()
+        assert str(isolation).lower() == "read committed"
 
 
 def test_health_and_reads_stay_up_while_ingest_parses(monkeypatch: pytest.MonkeyPatch) -> None:

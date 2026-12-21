@@ -132,7 +132,14 @@ def test_api_first_slice_end_to_end():
 
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
-    assert r_health.json()["simSetsLoaded"] == 1
+    listed = client.get("/api/sim-sets")
+    assert listed.status_code == 200
+    non_industry = [row for row in listed.json() if not row.get("isIndustryCatalog")]
+    # Health counts every non-industry catalogue. A fresh process has the house file;
+    # catalogue ingest tests add real files and leave them loaded.
+    assert any(row["simSetId"] == "sim-synth-cat-v1-100k" for row in non_industry)
+    assert r_health.json()["simSetsLoaded"] == len(non_industry)
+    assert r_health.json()["simSetsLoaded"] >= 1
 
     r_eval = client.post("/api/programmes/prog-farmers-us-27/evaluate")
     assert r_eval.status_code == 200

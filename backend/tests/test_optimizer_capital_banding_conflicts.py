@@ -313,4 +313,8 @@ def test_renew_programme_uses_limit_minus_premium_for_collateral():
         # 90m limit * 20% ROL = 18m prem; at 50% line -> (90 - 18) * 0.5 = 36m deployed capital
         assert ren["collateralRequired"] == pytest.approx(36.0, abs=1e-2)
     finally:
-        client.put(f"/api/contracts/{ren['programmeId']}", json={"status": "DECLINED"})
+        deleted = client.delete(
+            f"/api/contracts/{ren['programmeId']}",
+            params={"forceBound": True, "purgeCompletely": True},
+        )
+        assert deleted.status_code in {200, 404}, deleted.text

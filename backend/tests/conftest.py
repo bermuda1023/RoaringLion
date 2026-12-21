@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import pytest
@@ -108,3 +109,19 @@ def _drain_background_note_refresh():
     from app.services.intake_gate import wait_for_note_refresh
 
     wait_for_note_refresh(30)
+
+
+@pytest.fixture(autouse=True)
+def _sim_sets_keep_readable_parquet():
+    """A catalogue row whose Parquet file is gone poisons every later book-wide route."""
+    yield
+    from app.db.database import get_session
+    from app.db.models import SimSetRecord
+
+    with get_session() as db:
+        missing = [
+            f"{row.sim_set_id} -> {row.parquet_path}"
+            for row in db.query(SimSetRecord).all()
+            if row.parquet_path and not Path(row.parquet_path).exists()
+        ]
+    assert not missing, "sim sets left pointing at missing parquet: " + ", ".join(missing)

@@ -40,6 +40,21 @@ from app.services.kraken_ask import (
 
 client = TestClient(app)
 _STORE = ContractStore()
+_CREATED: list[str] = []
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_created_programmes():
+    """These tests add BOUND, EUR, and unknown-peril deals. Later rollup and optimizer routes read the whole book."""
+    _CREATED.clear()
+    yield
+    for programme_id in list(_CREATED):
+        deleted = client.delete(
+            f"/api/contracts/{programme_id}",
+            params={"forceBound": True, "purgeCompletely": True},
+        )
+        assert deleted.status_code in {200, 404}, deleted.text
+    _CREATED.clear()
 
 
 def _settings(**extra) -> dict:
@@ -101,7 +116,9 @@ def _create(name: str, **overrides) -> dict:
     payload.update(overrides)
     res = client.post("/api/contracts", json=payload)
     assert res.status_code == 200, res.text
-    return res.json()
+    body = res.json()
+    _CREATED.append(body["programmeId"])
+    return body
 
 
 def _manual(programme_id: str, section: str, question: str = "What changed?") -> dict:

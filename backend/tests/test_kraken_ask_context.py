@@ -10,6 +10,7 @@ import json
 import uuid
 from contextlib import contextmanager
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.db.database import get_session
@@ -27,6 +28,53 @@ from app.main import app
 from app.services.kraken_ask_context import cite_file, named_programme_ids, select_file_text
 
 client = TestClient(app)
+_CREATED: list[str] = []
+_SIM_IDS: list[str] = []
+
+
+def _cleanup_ask_context_rows() -> None:
+    with get_session() as db:
+        for sim_id in list(_SIM_IDS):
+            sim = db.get(SimSetRecord, sim_id)
+            if sim is not None:
+                db.delete(sim)
+        db.commit()
+    for programme_id in list(_CREATED):
+        with get_session() as db:
+            for draft in (
+                db.query(SubmissionDraftRecord)
+                .filter(
+                    (SubmissionDraftRecord.target_programme_id == programme_id)
+                    | (SubmissionDraftRecord.confirmed_programme_id == programme_id)
+                )
+                .all()
+            ):
+                db.delete(draft)
+            # Contract purge does not remove exposure databases. A row whose
+            # portfolios omit portfolio_num makes every later catalogue read fail.
+            db.query(ExposureDatabaseRecord).filter(
+                ExposureDatabaseRecord.programme_id == programme_id
+            ).delete(synchronize_session=False)
+            db.query(ProgramChangeNoteRecord).filter(
+                ProgramChangeNoteRecord.programme_id == programme_id
+            ).delete(synchronize_session=False)
+            db.commit()
+        deleted = client.delete(
+            f"/api/contracts/{programme_id}",
+            params={"forceBound": True, "purgeCompletely": True},
+        )
+        assert deleted.status_code in {200, 404}, deleted.text
+    _CREATED.clear()
+    _SIM_IDS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_ask_context_state():
+    """The unread-catalogue fixture must not leave a missing Parquet path or an empty draft graph."""
+    _CREATED.clear()
+    _SIM_IDS.clear()
+    yield
+    _cleanup_ask_context_rows()
 
 
 def test_a_longer_topic_word_does_not_hide_the_programme_name():
@@ -95,7 +143,9 @@ def _create(name: str, **overrides) -> dict:
     payload.update(overrides)
     res = client.post("/api/contracts", json=payload)
     assert res.status_code == 200, res.text
-    return res.json()
+    body = res.json()
+    _CREATED.append(body["programmeId"])
+    return body
 
 
 def _submission(programme_id: str, filename: str, excerpt: str, *, ignored: bool = False) -> None:
@@ -134,6 +184,7 @@ def test_ask_quotes_saved_notes_files_and_programme_records_without_reading_loca
 
     prior = _create("American Family", programmeName=f"Prior Tower {marker}", treatyYear=2026, status="BOUND")
     sim_id = f"sim-uploaded-{marker}"
+    _SIM_IDS.append(sim_id)
     with get_session() as db:
         db.add(
             SimSetRecord(
