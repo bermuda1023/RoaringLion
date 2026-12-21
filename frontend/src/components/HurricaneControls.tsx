@@ -21,7 +21,7 @@ const CATEGORIES = [
 
 const LANDFALL_STATES = [
   'ME', 'MA', 'RI', 'CT', 'NY', 'NJ', 'DE', 'MD', 'VA',
-  'NC', 'SC', 'GA', 'FL', 'AL', 'MS', 'LA', 'TX', 'PR',
+  'NC', 'SC', 'GA', 'FL', 'AL', 'MS', 'LA', 'TX', 'PR', 'VI',
 ];
 
 function YearInput({
@@ -186,7 +186,11 @@ export function HurricaneControls({
             </option>
             {storms.map((s) => (
               <option key={s.stormId} value={s.stormId}>
-                {s.name} ({s.year}) · Cat {s.landfallCategory} {s.landfallState}
+                {s.name} ({s.year}) · {s.landfallStatus === 'unknown'
+                  ? 'landfall unknown'
+                  : s.landfallState
+                    ? `Cat ${s.landfallCategory} ${s.landfallState}`
+                    : 'no US landfall'}
               </option>
             ))}
           </select>

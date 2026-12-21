@@ -21,6 +21,16 @@ from typing import Any
 
 import httpx
 
+from app.exposure.state_geo import (
+    coastline_crossings,
+    crossing_is_confirmed,
+    jurisdiction_for_landfall_record,
+    nearest_state,
+    state_containing,
+    states_entered_by_track,
+    territory_sample_points,
+)
+
 HURDAT2_URLS: tuple[str, ...] = (
     "https://www.nhc.noaa.gov/data/hurdat/hurdat2-1851-2025-02272026.txt",
     "https://www.nhc.noaa.gov/data/hurdat/hurdat2-1851-2024-040425.txt",
@@ -57,30 +67,8 @@ class HurdatStorm:
     landfall_category: int
     landfall_state: str | None
     peak_wind_kt: int
+    landfall_status: str = "none"  # landfall | none | unknown
 
-
-# US coastal-state bounding boxes — ported from ExposureEclipse hurdat2.py
-STATE_BBOXES: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
-    "FL": ((24.4, -87.7), (31.1, -79.9)),
-    "GA": ((30.4, -85.7), (35.0, -80.7)),
-    "SC": ((32.0, -83.4), (35.2, -78.5)),
-    "NC": ((33.7, -84.4), (36.6, -75.4)),
-    "VA": ((36.5, -83.7), (39.5, -75.2)),
-    "MD": ((37.9, -79.5), (39.7, -75.0)),
-    "DE": ((38.4, -75.8), (39.9, -75.0)),
-    "NJ": ((38.8, -75.7), (41.4, -73.8)),
-    "NY": ((40.4, -79.8), (45.1, -71.7)),
-    "CT": ((40.9, -73.8), (42.1, -71.7)),
-    "RI": ((41.1, -71.9), (42.1, -71.0)),
-    "MA": ((41.2, -73.6), (43.0, -69.8)),
-    "NH": ((42.6, -72.7), (45.3, -70.5)),
-    "ME": ((42.9, -71.2), (47.6, -66.8)),
-    "AL": ((30.1, -88.6), (35.0, -84.8)),
-    "MS": ((30.0, -91.8), (35.1, -88.0)),
-    "LA": ((28.8, -94.1), (33.1, -88.7)),
-    "TX": ((25.7, -106.7), (36.6, -93.4)),
-    "PR": ((17.8, -67.4), (18.6, -65.2)),
-}
 
 STATE_TO_REGION_PERILS: dict[str, list[str]] = {
     "FL": ["US-FL-WS"],
@@ -102,6 +90,7 @@ STATE_TO_REGION_PERILS: dict[str, list[str]] = {
     "NH": ["US-NE-WS"],
     "ME": ["US-NE-WS"],
     "PR": ["US-FL-WS"],
+    "VI": ["US-FL-WS"],
 }
 
 STATE_PRESET_ID: dict[str, str] = {
@@ -116,7 +105,16 @@ STATE_PRESET_ID: dict[str, str] = {
     "NJ": "preset-ne-cat3",
     "NY": "preset-ne-cat3",
     "MA": "preset-ne-cat3",
+    "PR": "preset-ian-2022",
+    "VI": "preset-ian-2022",
 }
+
+
+def preset_id_for_landfall(state: str | None) -> str:
+    """Preset for a confirmed US landfall state. Empty when there is no US landfall."""
+    if not state:
+        return ""
+    return STATE_PRESET_ID.get(state, "")
 
 
 def category_for_wind(wind_kt: int) -> int:
@@ -137,10 +135,8 @@ def category_for_wind(wind_kt: int) -> int:
 
 
 def state_for_point(lat: float, lon: float) -> str | None:
-    for state, ((lat_min, lon_min), (lat_max, lon_max)) in STATE_BBOXES.items():
-        if lat_min <= lat <= lat_max and lon_min <= lon <= lon_max:
-            return state
-    return None
+    """US state or territory whose polygon contains the point. Offshore points return None."""
+    return state_containing(lat, lon)
 
 
 def region_perils_for_states(states: list[str] | set[str]) -> list[str]:
@@ -149,7 +145,7 @@ def region_perils_for_states(states: list[str] | set[str]) -> list[str]:
         for rp in STATE_TO_REGION_PERILS.get(st.upper(), []):
             if rp not in rps:
                 rps.append(rp)
-    return rps or ["US-FL-WS"]
+    return rps
 
 
 def _parse_lat(s: str) -> float:
@@ -190,26 +186,164 @@ def _parse_quad(row: list[str], start: int) -> tuple[int, int, int, int] | None:
     return q if max(q) > 0 else None
 
 
-def _landfall_summary(track: list[TrackPoint]) -> tuple[int, str | None]:
-    """Return (strongest_landfall_cat, landfall_state). (-2, None) if no US landfall."""
-    best_wind = -1
-    best_state: str | None = None
+def _l_marking_incomplete(year: int) -> bool:
+    """HURDAT2 L flags are incomplete for 1971-1990, and PR/VI can lack L in other years."""
+    return 1971 <= year <= 1990
+
+
+_TROPICAL_STATUS = frozenset({"TD", "TS", "HU", "SD", "SS"})
+
+
+def _tropical_at(track: list[TrackPoint], lat: float, lon: float) -> bool:
+    """True when the nearest best-track fix is still a tropical or subtropical cyclone."""
+    if not track:
+        return False
+    nearest = min(track, key=lambda pt: (pt.lat - lat) ** 2 + (pt.lon - lon) ** 2)
+    return nearest.status in _TROPICAL_STATUS
+
+
+# HURDAT2 omitted a US landfall that the NHC tropical cyclone report records,
+# or a later NHC reanalysis withdrew an operational landfall. Geometry alone
+# cannot settle these. Wind is the best-track intensity at the reported landfall.
+_NOAA_LANDFALL: dict[str, tuple[str, int]] = {
+    # AL151995 TCR: part of the eye passed over St. Croix. Best track 16 Sep 00Z, 90 kt.
+    "AL151995": ("VI", 90),
+}
+_NOAA_NO_US_LANDFALL: frozenset[str] = frozenset({
+    "AL142020",  # Marco TCR: dissipated south of Louisiana; no landfall
+    "AL141999",  # Jose TCR: landfall Tortola, British Virgin Islands
+    "AL032014",  # Bertha TCR: passed south of Puerto Rico; landfall Middle Caicos
+})
+
+
+def _landfall_summary(
+    track: list[TrackPoint],
+    year: int | None = None,
+    storm_id: str | None = None,
+) -> tuple[int, str | None, str]:
+    """Return (landfall_category, landfall_state, status).
+
+    status is ``landfall``, ``none``, or ``unknown``. Category uses wind at the
+    US landfall, not the storm's peak elsewhere. Multiple US landfalls keep the
+    strongest landfall wind and that state.
+    """
+    if not track:
+        return -2, None, "none"
+    year = year if year is not None else int(track[0].datetime_utc[:4])
+    events: list[tuple[int, str]] = []
+    has_l = False
     for pt in track:
-        if "L" in pt.record_id:
-            st = state_for_point(pt.lat, pt.lon)
-            if st and pt.wind_kt > best_wind:
-                best_wind = pt.wind_kt
-                best_state = st
-    if best_state is None:
-        # Fallback: strongest point inside a US coastal state box
-        for pt in track:
-            st = state_for_point(pt.lat, pt.lon)
-            if st and pt.wind_kt > best_wind:
-                best_wind = pt.wind_kt
-                best_state = st
-    if best_state is None or best_wind < 0:
-        return -2, None
-    return category_for_wind(best_wind), best_state
+        if "L" not in pt.record_id:
+            continue
+        has_l = True
+        # Keep extratropical L records. Sandy 2012 made landfall in New Jersey
+        # after becoming post-tropical, and HURDAT2 still marks that crossing L.
+        st = jurisdiction_for_landfall_record(pt.lat, pt.lon)
+        if st:
+            events.append((pt.wind_kt, st))
+
+    # Prefer a US L record when the file has one. Use coastline crossing only
+    # when this storm has no L record, or the year is in the 1971-1990 gap.
+    use_crossing = (not has_l) or _l_marking_incomplete(year)
+    uncertain = False
+    l_states = {st for _wind, st in events}
+    if use_crossing:
+        crossings = coastline_crossings(track, territories_only=False)
+        for st, wind, lat, lon, inland_nm in crossings:
+            if st in l_states:
+                continue
+            if not _tropical_at(track, lat, lon):
+                continue
+            if crossing_is_confirmed(st, inland_nm, track):
+                events.append((wind, st))
+            else:
+                uncertain = True
+        if not crossings and not has_l:
+            close = any(nearest_state(pt.lat, pt.lon, max_nm=3.0) for pt in track)
+            if close:
+                uncertain = True
+    elif has_l:
+        # Continental L marks are complete after 1990, but PR/VI landfalls can
+        # still be omitted. Do not let an interpolated crossing outrank an L wind.
+        for st, wind, lat, lon, inland_nm in coastline_crossings(track, territories_only=True):
+            if st in l_states:
+                continue
+            if not _tropical_at(track, lat, lon):
+                continue
+            if crossing_is_confirmed(st, inland_nm, track):
+                inside_winds = [
+                    pt.wind_kt for pt in track if state_containing(pt.lat, pt.lon) == st
+                ]
+                events.append((max(inside_winds) if inside_winds else wind, st))
+            else:
+                uncertain = True
+        # A best-track fix close to PR/VI, with no fix inside and no L record,
+        # is not enough to call a landfall (Marilyn 1995).
+        if not events and any(
+            (near := nearest_state(pt.lat, pt.lon, max_nm=8.0)) and near[0] in {"PR", "VI"}
+            for pt in track
+        ):
+            uncertain = True
+
+    if events:
+        # Strongest US landfall wind. Ties keep the earliest landfall.
+        wind, state = max(events, key=lambda item: item[0])
+        return category_for_wind(wind), state, "landfall"
+    if storm_id and storm_id in _NOAA_LANDFALL:
+        state, wind = _NOAA_LANDFALL[storm_id]
+        return category_for_wind(wind), state, "landfall"
+    if storm_id and storm_id in _NOAA_NO_US_LANDFALL:
+        return -2, None, "none"
+    if uncertain:
+        return -2, None, "unknown"
+    return -2, None, "none"
+
+
+def affected_states_for_track(
+    track: list[TrackPoint] | tuple[TrackPoint, ...],
+    *,
+    landfall_state: str | None = None,
+) -> list[str]:
+    """US states/territories the storm affected.
+
+    A jurisdiction is affected when the centre entered it, or when the track
+    wind field reached tropical-storm force (>= 34 kt) at a county sample or a
+    PR/VI sample point. Offshore passage inside a bounding box is not enough.
+    """
+    from app.exposure.hurricane_impact import county_geo
+
+    states: set[str] = set(states_entered_by_track(track))
+    if landfall_state:
+        states.add(landfall_state)
+
+    pts = list(track)
+    if not pts:
+        return sorted(states)
+    lats = [p.lat for p in pts]
+    lons = [p.lon for p in pts]
+    pad = 4.0
+    south, north = min(lats) - pad, max(lats) + pad
+    west, east = min(lons) - pad, max(lons) + pad
+    threshold_mph = 34.0 * KT_TO_MPH
+
+    samples_by_state: dict[str, list[tuple[float, float]]] = {}
+    for meta in county_geo().values():
+        if not (south <= meta.lat <= north and west <= meta.lon <= east):
+            continue
+        samples_by_state.setdefault(meta.state_usps, []).append((meta.lat, meta.lon))
+    for usps, pts_t in territory_sample_points().items():
+        for lat, lon in pts_t:
+            if south <= lat <= north and west <= lon <= east:
+                samples_by_state.setdefault(usps, []).append((lat, lon))
+
+    for usps, samples in samples_by_state.items():
+        if usps in states:
+            continue
+        for lat, lon in samples:
+            if max_wind_mph_at_point(lat, lon, pts) >= threshold_mph:
+                states.add(usps)
+                break
+    return sorted(states)
 
 
 def parse_hurdat2(raw: str, *, min_year: int = MIN_YEAR) -> list[HurdatStorm]:
@@ -266,7 +400,7 @@ def parse_hurdat2(raw: str, *, min_year: int = MIN_YEAR) -> list[HurdatStorm]:
                 continue
 
         if track:
-            lf_cat, lf_state = _landfall_summary(track)
+            lf_cat, lf_state, lf_status = _landfall_summary(track, year, storm_id)
             peak = max(p.wind_kt for p in track)
             storms.append(
                 HurdatStorm(
@@ -277,6 +411,7 @@ def parse_hurdat2(raw: str, *, min_year: int = MIN_YEAR) -> list[HurdatStorm]:
                     landfall_category=lf_cat,
                     landfall_state=lf_state,
                     peak_wind_kt=peak,
+                    landfall_status=lf_status,
                 )
             )
         i += 1 + n_rec
@@ -469,15 +604,17 @@ def _fallback_storms() -> list[HurdatStorm]:
             )
             for pt in raw["track"]
         )
+        lf_cat, lf_state, lf_status = _landfall_summary(list(pts), int(raw["year"]), str(raw["stormId"]))
         out.append(
             HurdatStorm(
                 storm_id=raw["stormId"],
                 name=raw["name"],
                 year=raw["year"],
                 track=pts,
-                landfall_category=raw["landfallCategory"],
-                landfall_state=raw["landfallState"],
+                landfall_category=lf_cat,
+                landfall_state=lf_state,
                 peak_wind_kt=raw["peakWindKt"],
+                landfall_status=lf_status,
             )
         )
     return out
@@ -984,7 +1121,7 @@ def generate_parametric_wind_field(
         sid = base_storm.storm_id
         sname = name or base_storm.name
         year = base_storm.year
-        lf_cat, lf_state = _landfall_summary(track)
+        lf_cat, lf_state, lf_status = _landfall_summary(track, year, sid)
         if lf_cat == -2:
             lf_cat = category_for_wind(max(p.wind_kt for p in track))
         used_rmax = rmax_nm or willoughby_rmax_nm(max(p.wind_kt for p in track), track[len(track) // 2].lat)
@@ -1019,7 +1156,7 @@ def generate_parametric_wind_field(
         sid = f"SYN-{int(abs(lat0 * 10))}{int(abs(lon0 * 10))}-{peak_wind_kt}"
         sname = (name or "SYNTHETIC STORM").strip().upper()
         year = 2027
-        lf_cat, lf_state = _landfall_summary(track)
+        lf_cat, lf_state, lf_status = _landfall_summary(track, year, sid)
         if lf_cat == -2:
             lf_cat = category_for_wind(peak_wind_kt)
         used_rmax = rmax_nm or willoughby_rmax_nm(peak_wind_kt, lat0)
@@ -1032,9 +1169,7 @@ def generate_parametric_wind_field(
         holland_b=holland_b,
         forward_speed_kt=forward_speed_kt,
     )
-    affected_states = sorted({st for p in track if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))})
-    if lf_state and lf_state not in affected_states:
-        affected_states.insert(0, lf_state)
+    affected_states = affected_states_for_track(track, landfall_state=lf_state)
     rps = region_perils_for_states(affected_states)
     actual_peak = max(p.wind_kt for p in track)
 
@@ -1043,8 +1178,9 @@ def generate_parametric_wind_field(
         "name": sname,
         "year": year,
         "synthetic": base_storm is None,
-        "landfallState": lf_state or (affected_states[0] if affected_states else "FL"),
-        "landfallCategory": max(0, lf_cat),
+        "landfallState": lf_state or "",
+        "landfallCategory": lf_cat if lf_status == "landfall" else max(0, category_for_wind(actual_peak)),
+        "landfallStatus": lf_status,
         "peakWindKt": actual_peak,
         "peakWindMph": round(actual_peak * KT_TO_MPH, 1),
         "rmaxNm": round(used_rmax, 1),
@@ -1053,7 +1189,7 @@ def generate_parametric_wind_field(
         "headingDeg": round(heading_deg, 1),
         "affectedStates": affected_states,
         "regionPerils": rps,
-        "presetId": STATE_PRESET_ID.get(lf_state or "FL", "preset-ian-2022"),
+        "presetId": preset_id_for_landfall(lf_state),
         "track": [
             {
                 "lat": p.lat,

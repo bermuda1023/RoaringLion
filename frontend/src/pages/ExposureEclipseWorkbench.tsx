@@ -1807,12 +1807,12 @@ export function ExposureEclipseWorkbench({
         stormId: fromLive.stormId,
         name: fromLive.name,
         year: fromLive.year ?? new Date().getUTCFullYear(),
-        landfallState: fromLive.landfallState ?? 'FL',
-        landfallCategory: fromLive.landfallCategory ?? 3,
+        landfallState: fromLive.landfallState ?? '',
+        landfallCategory: fromLive.landfallCategory ?? -2,
         peakWindKt: fromLive.intensityKt,
         peakWindMph: Math.round(fromLive.intensityKt * 1.15078 * 10) / 10,
-        presetId: 'preset-ian-2022',
-        regionPerils: [`US-${fromLive.landfallState ?? 'FL'}-WS`],
+        presetId: '',
+        regionPerils: fromLive.landfallState ? [`US-${fromLive.landfallState}-WS`] : [],
         track: [],
         windSwaths: { type: 'FeatureCollection', features: [] },
       };
@@ -1963,7 +1963,7 @@ export function ExposureEclipseWorkbench({
         lossMeanM: impactTotals.mean,
         presetId: selectedStorm.presetId,
         eventPeril: 'WS',
-        eventRegion: impactTopRegion ?? `US-${selectedStorm.landfallState || 'FL'}`,
+        eventRegion: impactTopRegion ?? (selectedStorm.landfallState ? `US-${selectedStorm.landfallState}` : ''),
       };
     }
     if (selectedStorm) {
@@ -1987,7 +1987,7 @@ export function ExposureEclipseWorkbench({
       return {
         kind: 'HURRICANE' as const,
         hasOverlap,
-        title: `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · Cat ${selectedStorm.landfallCategory} (${selectedStorm.peakWindMph} mph)`,
+        title: `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · ${selectedStorm.landfallStatus === 'unknown' ? 'landfall unknown' : selectedStorm.landfallState ? `Cat ${selectedStorm.landfallCategory} ${selectedStorm.landfallState}` : 'no US landfall'} (${selectedStorm.peakWindMph} mph)`,
         exposedTivM: Math.round(exposedTivM),
         exposedFraction: Number(frac.toFixed(4)),
         windMph: selectedStorm.peakWindMph,
@@ -1996,7 +1996,9 @@ export function ExposureEclipseWorkbench({
         eventRegion:
           selectedStorm.regionPerils[0]?.includes('-')
             ? selectedStorm.regionPerils[0].split('-').slice(0, -1).join('-')
-            : `US-${selectedStorm.landfallState || 'FL'}`,
+            : selectedStorm.landfallState
+              ? `US-${selectedStorm.landfallState}`
+              : '',
       };
     }
     if (wildfireEnabled && wildfireQ.data) {

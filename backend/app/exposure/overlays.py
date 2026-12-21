@@ -578,12 +578,12 @@ def list_hurricane_tracks(
     """Return NOAA HURDAT2 historical hurricane tracks + Holland/Willoughby wind swaths."""
     from app.exposure.hurdat2 import (
         KT_TO_MPH,
-        STATE_PRESET_ID,
+        affected_states_for_track,
         build_track_wind_swaths,
         category_for_wind,
         fetch_hurdat2_catalog,
+        preset_id_for_landfall,
         region_perils_for_states,
-        state_for_point,
     )
 
     catalog, is_live, source_label = fetch_hurdat2_catalog(force_refresh=force_refresh)
@@ -609,11 +609,7 @@ def list_hurricane_tracks(
         if len(storms_out) >= max(1, min(limit, 500)):
             continue
 
-        affected_states = sorted(
-            {st for p in s.track if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))}
-        )
-        if s.landfall_state and s.landfall_state not in affected_states:
-            affected_states.insert(0, s.landfall_state)
+        affected_states = affected_states_for_track(s.track, landfall_state=s.landfall_state)
         rps = region_perils_for_states(affected_states)
 
         from app.exposure.ibtracs import lookup_ibtracs_fields
@@ -656,11 +652,12 @@ def list_hurricane_tracks(
                 "stormId": s.storm_id,
                 "name": s.name,
                 "year": s.year,
-                "landfallState": s.landfall_state or (affected_states[0] if affected_states else ""),
-                "landfallCategory": max(0, effective_cat),
+                "landfallState": s.landfall_state or "",
+                "landfallCategory": s.landfall_category if s.landfall_status == "landfall" else -2,
+                "landfallStatus": s.landfall_status,
                 "peakWindKt": s.peak_wind_kt,
                 "peakWindMph": round(s.peak_wind_kt * KT_TO_MPH, 1),
-                "presetId": STATE_PRESET_ID.get(s.landfall_state or "FL", "preset-ian-2022"),
+                "presetId": preset_id_for_landfall(s.landfall_state),
                 "regionPerils": rps,
                 "affectedStates": affected_states,
                 "track": track_pts,

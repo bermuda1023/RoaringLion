@@ -149,6 +149,7 @@ export interface HurricaneOverlayStorm {
   year: number;
   landfallState: string;
   landfallCategory: number;
+  landfallStatus?: 'landfall' | 'none' | 'unknown';
   peakWindKt: number;
   peakWindMph: number;
   presetId: string;
@@ -462,6 +463,7 @@ export function ExposureMap({
     year: number;
     landfallCategory: number;
     landfallState: string;
+    landfallStatus?: string;
     peakWindKt: number;
     windKt: number;
     cat: number;
@@ -1104,6 +1106,7 @@ export function ExposureMap({
           year: Number(props.year ?? 0),
           landfallCategory: Number(props.landfallCategory ?? -1),
           landfallState: String(props.landfallState ?? ''),
+          landfallStatus: String(props.landfallStatus ?? ''),
           peakWindKt: Number(props.peakWindKt ?? 0),
           windKt: Number(props.windKt ?? 0),
           cat: Number(props.cat ?? -1),
@@ -1444,6 +1447,7 @@ export function ExposureMap({
               year: s.year,
               landfallCategory: s.landfallCategory,
               landfallState: s.landfallState,
+              landfallStatus: s.landfallStatus ?? '',
               peakWindKt: s.peakWindKt,
               windKt: Math.max(a.windKt, b.windKt),
               cat: Math.max(a.category, b.category),
@@ -2032,8 +2036,12 @@ export function ExposureMap({
               {hoveredTrack.name} ({hoveredTrack.year})
             </div>
             <div style={{ color: '#64748b', fontSize: 10.5, marginTop: 1 }}>
-              Landfall: {SAFFIR_SIMPSON_LABEL[hoveredTrack.landfallCategory] ?? '—'}
-              {hoveredTrack.landfallState ? ` · ${hoveredTrack.landfallState}` : ''}
+              Landfall:{' '}
+              {hoveredTrack.landfallStatus === 'unknown'
+                ? 'unknown'
+                : hoveredTrack.landfallState
+                  ? `${SAFFIR_SIMPSON_LABEL[hoveredTrack.landfallCategory] ?? '—'} · ${hoveredTrack.landfallState}`
+                  : 'none'}
             </div>
             <div style={{ borderTop: '1px solid #e2e8f0', margin: '5px 0 4px' }} />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4, fontSize: 11 }}>
@@ -2111,7 +2119,11 @@ export function ExposureMap({
             {hurricaneStorm && (
               <div>
                 <div style={{ fontWeight: 700, color: '#0f172a' }}>
-                  {hurricaneStorm.name} ({hurricaneStorm.year}) · Cat {hurricaneStorm.landfallCategory} ({hurricaneStorm.peakWindMph} mph)
+                  {hurricaneStorm.name} ({hurricaneStorm.year}) · {hurricaneStorm.landfallStatus === 'unknown'
+                    ? 'landfall unknown'
+                    : hurricaneStorm.landfallState
+                      ? `Cat ${hurricaneStorm.landfallCategory} ${hurricaneStorm.landfallState}`
+                      : 'no US landfall'} ({hurricaneStorm.peakWindMph} mph)
                 </div>
                 <div style={{ display: 'flex', gap: 6, marginTop: 2, fontSize: 10, color: '#475569' }}>
                   <span><b style={{ color: '#dc2626' }}>■</b> 64kt</span>

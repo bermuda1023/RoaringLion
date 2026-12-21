@@ -57,9 +57,10 @@ from app.exposure.hurdat2 import (
     KT_TO_MPH,
     TrackPoint,
     fetch_hurdat2_catalog,
+    affected_states_for_track,
+    category_for_wind,
     max_wind_mph_at_point,
     region_perils_for_states,
-    state_for_point,
 )
 from app.exposure.layer_calc import (
     evaluate_layer_filter_routing,
@@ -531,8 +532,8 @@ def run_portfolio_stress_test(
             holland_b = cs.holland_b
             fwd_speed_kt = cs.forward_speed_kt
             event_title = event_title or f"Hurricane {cs.name} ({cs.year})"
-            states = list(cs.affected_states) or sorted(
-                {st for p in track_pts if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))}
+            states = list(cs.affected_states) or affected_states_for_track(
+                track_pts, landfall_state=cs.landfall_state
             )
             inferred_rps = list(cs.region_perils) or region_perils_for_states(states)
             inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
@@ -542,10 +543,13 @@ def run_portfolio_stress_test(
             if storm is None:
                 raise KeyError(f"Unknown HURDAT2 storm '{req.storm_id}'")
             track_pts = storm.track
-            event_title = event_title or f"Hurricane {storm.name} ({storm.year}) · Cat {max(0, storm.landfall_category)}"
-            states = sorted({st for p in storm.track if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))})
-            if storm.landfall_state and storm.landfall_state not in states:
-                states.insert(0, storm.landfall_state)
+            title_cat = (
+                storm.landfall_category
+                if storm.landfall_status == "landfall"
+                else category_for_wind(storm.peak_wind_kt)
+            )
+            event_title = event_title or f"Hurricane {storm.name} ({storm.year}) · Cat {max(0, title_cat)}"
+            states = affected_states_for_track(storm.track, landfall_state=storm.landfall_state)
             inferred_rps = region_perils_for_states(states)
             inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
         else:
@@ -554,7 +558,7 @@ def run_portfolio_stress_test(
             storm = next((s for s in catalog if s.storm_id == "AL092022"), catalog[0])
             track_pts = storm.track
             event_title = event_title or f"Hurricane {storm.name} ({storm.year})"
-            states = sorted({st for p in storm.track if p.wind_kt >= 34 and (st := state_for_point(p.lat, p.lon))})
+            states = affected_states_for_track(storm.track, landfall_state=storm.landfall_state)
             inferred_rps = region_perils_for_states(states)
             inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
     elif req.event_kind == "PRESET":
