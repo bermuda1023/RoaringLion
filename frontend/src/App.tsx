@@ -555,7 +555,6 @@ export function App() {
             <p className="page-subtitle">{page.subtitle}</p>
           </div>
           <div className="page-meta">
-            <ActorNameControl />
             <span className="meta-chip">
               Programmes <strong>{programmesQ.data?.length ?? '—'}</strong>
             </span>

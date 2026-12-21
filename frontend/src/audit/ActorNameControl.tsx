@@ -50,7 +50,7 @@ export function ActorNameControl() {
           {name ? name : 'Name not set'}
         </button>
       )}
-      <span style={{ color: 'var(--text-muted)' }}>{name ? 'unverified' : 'optional, unverified'}</span>
+      <span className="actor-name-note">{name ? 'unverified' : 'optional, unverified'}</span>
     </div>
   );
 }

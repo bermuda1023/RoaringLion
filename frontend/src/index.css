@@ -244,6 +244,8 @@ a { color: var(--accent); }
   font-size: 13px;
   color: #c5d6e4;
 }
+.actor-name-note { color: var(--text-muted); }
+.sidebar .actor-name-note { color: #c5d6e4; }
 .sidebar-compute {
   display: block;
   margin: 2px 0 0 13px;
