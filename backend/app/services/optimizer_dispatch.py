@@ -59,8 +59,10 @@ MODAL_FUNCTION_NAME = "run_optimizer_job"
 # event-level OEP netting, tied-quantile Euler Co-TVaR, collateral-credit parity,
 # and stochastic RIP in the Sharpe covariance. Rev 5 keeps a Pricing Output link
 # inside the requested book, so a bound UNL snapshot no longer picks up an expired
-# prior-year layer. Rev 6 counts only Bound layers on a Bound deal.
-SOLVER_ENGINE_REV = 6
+# prior-year layer. Rev 6 counts only Bound layers on a Bound deal. Rev 7 reads
+# gross collateral yield and the management fee from fund settings. Both are 0%
+# until saved, so fund return and planning profit no longer add a built-in 3%.
+SOLVER_ENGINE_REV = 7
 # After a stale worker is seen, skip it for this long so the next run does not pay for
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0

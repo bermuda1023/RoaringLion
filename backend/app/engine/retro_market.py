@@ -35,8 +35,11 @@ RETRO_QUOTE_STEP_M = 5.0
 # quota-share collateral, and accepts proportional and ILW package layers. Rev 5
 # prices the bound book without following a link into an expired prior-year layer.
 # Rev 6 counts only Bound layers on a Bound deal, so a priced layer left unbound
-# stays out of the retro book and the UNL snapshot.
-RETRO_ENGINE_REV = 6
+# stays out of the retro book and the UNL snapshot. Rev 7 reads collateral yield,
+# the management fee, the performance fee, and the hurdle from fund settings.
+# Each is 0% until saved, so the retro waterfall no longer assumes 4.5%, 1.5%,
+# 15%, or 8%.
+RETRO_ENGINE_REV = 7
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(
