@@ -27,7 +27,7 @@ jobs:
   backend-sqlite:
     name: Backend (SQLite)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,10 +42,12 @@ jobs:
           shared-key: engine-py
       - name: Install backend and engine
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install maturin
-          python -m pip install -e "./backend[dev]"
-          maturin develop --manifest-path engine/pyproject.toml
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install maturin
+          .venv/bin/python -m pip install -e "./backend[dev]"
+          .venv/bin/maturin develop --manifest-path engine/pyproject.toml
       - name: pytest
         working-directory: backend
         env:
@@ -55,7 +57,7 @@ jobs:
   backend-postgres:
     name: Backend (Postgres)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16
@@ -84,10 +86,12 @@ jobs:
           shared-key: engine-py
       - name: Install backend and engine
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install maturin
-          python -m pip install -e "./backend[dev]"
-          maturin develop --manifest-path engine/pyproject.toml
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install maturin
+          .venv/bin/python -m pip install -e "./backend[dev]"
+          .venv/bin/maturin develop --manifest-path engine/pyproject.toml
       - name: pytest
         working-directory: backend
         env:
