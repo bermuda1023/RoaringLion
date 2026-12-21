@@ -23,18 +23,6 @@ from app.services.lineage import LineageRegistry
 
 client = TestClient(app)
 
-# contracts._layer_node stores every new layer as QUOTED. migrate_bound_deal_layers
-# only fills a status that is still missing, so a Declined or Authorized deal's
-# layers come back Quoted. Layer status stays with that product change.
-_LAYER_BORN_QUOTED = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "New layers are stored as QUOTED, so a Declined or Authorized deal's "
-        "layers do not keep the deal status. migrate_bound_deal_layers only "
-        "fills a missing status."
-    ),
-)
-
 S = ProgrammeStatus
 CEDENT_TAG = "Statusfilter"
 # Deals made by individual tests carry another tag so the paging tests can count the fixture's deals.
@@ -183,7 +171,6 @@ def test_manifest_records_the_statuses_asked_for_and_the_ones_used(deals):
 # ── Any status can be selected ──
 
 
-@_LAYER_BORN_QUOTED
 def test_declined_deals_enter_the_portfolio_when_selected_and_carry_their_status(deals):
     body = _explore(mode="FORWARD_PLANNING", includedStatuses=["BOUND", "DECLINED"])
     assert body["includedStatuses"] == ["BOUND", "DECLINED"]
@@ -202,7 +189,6 @@ def test_declined_deals_enter_the_portfolio_when_selected_and_carry_their_status
     assert declined["optimalLimitM"] == pytest.approx(10.0)
 
 
-@_LAYER_BORN_QUOTED
 def test_every_status_can_be_selected_in_either_mode(deals):
     every = [s.value for s in S]
     for mode in ("CURRENT", "FORWARD_PLANNING"):
@@ -488,7 +474,6 @@ def test_a_selection_matching_no_deal_is_a_clear_422_not_a_500():
 # ── Scoped, searchable, paged selection ──
 
 
-@_LAYER_BORN_QUOTED
 def test_candidates_report_defaults_counts_and_each_deals_status(deals):
     page = _candidates(mode="FORWARD_PLANNING", limit=100)
     assert page["usesDefaultStatuses"] is True
@@ -631,7 +616,6 @@ def test_ilw_contracts_stay_out_of_the_optimizer_whatever_their_status():
     assert counts["DECLINED"] == len(declined)
 
 
-@_LAYER_BORN_QUOTED
 def test_legacy_layers_endpoint_accepts_the_status_selection(deals):
     default_keys = {l["programmeId"] for l in client.get("/api/optimizer/layers?mode=FORWARD_PLANNING").json()}
     assert deals["declined"] not in default_keys
@@ -643,7 +627,6 @@ def test_legacy_layers_endpoint_accepts_the_status_selection(deals):
 # ── Pricing Output links to a contract in another status ──
 
 
-@_LAYER_BORN_QUOTED
 def test_linked_layer_follows_the_status_selection(deals):
     """A graph on one programme can price another contract's layer; that layer rolls up under the
     linked contract's status, so it obeys the same status selection."""
@@ -652,7 +635,24 @@ def test_linked_layer_follows_the_status_selection(deals):
     yelt, ind_yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id), SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
 
     def linked_statuses(target_status: ProgrammeStatus, **req) -> list[str]:
-        lookup = {target.programme_id: target.model_copy(update={"status": target_status})}
+        # A real status save writes the new status onto layers that were following the deal.
+        # This copy only changes the deal, so follow that rule for those layers here.
+        deal = target.model_copy(deep=True, update={"status": target_status})
+        original = str(target.status.value if hasattr(target.status, "value") else target.status)
+        for node in deal.graph.nodes:
+            if node.node_type not in (
+                NodeType.OCC_XL,
+                NodeType.AGG_XL,
+                NodeType.QUOTA_SHARE,
+                NodeType.AGG_QUOTA_SHARE,
+                NodeType.SURPLUS_SHARE,
+                NodeType.CASCADING_TOWER,
+                NodeType.ILW_OPTION,
+            ):
+                continue
+            if str(node.params.get("status") or "").upper() == original:
+                node.params = {**node.params, "status": target_status.value}
+        lookup = {deal.programme_id: deal}
         request = OptimizerRequest(granularity="LAYER", include_retro_ilw_candidate=False, **req)
         items, _ = _build_vectors([linker], yelt, ind_yelt, request, lookup)
         assert all(it["programme_id"] == target.programme_id for it in items)
@@ -668,7 +668,6 @@ def test_linked_layer_follows_the_status_selection(deals):
     assert linked_statuses(S.DECLINED, included_statuses=[S.BOUND, S.DECLINED]) == ["DECLINED"]
 
 
-@_LAYER_BORN_QUOTED
 def test_stored_cross_status_link_resolves_as_before_by_default_and_follows_an_explicit_selection():
     """A QUOTED programme's graph prices an AUTHORIZED contract's layer. CURRENT mode has always rolled
     that layer up (the route now fetches the linked contract by id); an explicit selection that leaves

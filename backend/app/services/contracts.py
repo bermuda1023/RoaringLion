@@ -78,8 +78,7 @@ from app.services.layer_bind import (
     stamp_new_layer_status,
     preview_layers,
     stamp_layer_status,
-    sync_unbound_layers_to_deal_status,
-    unbind_bound_layers,
+    BOUND_LAYER_STATUSES,
 )
 from app.services.layer_loss_data import (
     layer_no_loss_data,
@@ -332,7 +331,15 @@ def ensure_layer_codes(graph: GraphSpec, *, strict: bool = True) -> GraphSpec:
     return graph
 
 
-def _layer_node(spec: ContractLayerSpec, node_id: str, written: float, signed: float, position: dict) -> GraphNodeSpec:
+def _layer_node(
+    spec: ContractLayerSpec,
+    node_id: str,
+    written: float,
+    signed: float,
+    position: dict,
+    *,
+    status: ProgrammeStatus | None = None,
+) -> GraphNodeSpec:
     signed_line = spec.signed_line if spec.signed_line is not None else signed
     if spec.written_line is not None:
         written_line = spec.written_line
@@ -385,7 +392,8 @@ def _layer_node(spec: ContractLayerSpec, node_id: str, written: float, signed: f
     if spec.layer_code is not None and spec.layer_code.strip():
         params["layerCode"] = spec.layer_code.strip()
     params["labelName"] = (spec.name or "").strip() or default_name
-    params.setdefault("status", ProgrammeStatus.QUOTED.value)
+    if status is not None:
+        params["status"] = status.value
     return GraphNodeSpec(
         node_id=node_id,
         node_type=node_type,
@@ -393,6 +401,71 @@ def _layer_node(spec: ContractLayerSpec, node_id: str, written: float, signed: f
         params=params,
         position=position,
     )
+
+
+_CLOSED_DEAL_STATUSES = frozenset({
+    ProgrammeStatus.DECLINED,
+    ProgrammeStatus.NTU,
+    ProgrammeStatus.EXPIRED,
+})
+
+
+def _stored_programme_status(raw: object) -> ProgrammeStatus | None:
+    if raw is None:
+        return None
+    text = str(raw).strip().upper()
+    if not text:
+        return None
+    try:
+        return ProgrammeStatus(text)
+    except ValueError:
+        return None
+
+
+def apply_deal_status_to_layers(
+    graph: GraphSpec,
+    *,
+    previous_deal_status: ProgrammeStatus,
+    next_deal_status: ProgrammeStatus,
+) -> list[dict[str, str | None]]:
+    """Apply a deal status to the layers that follow it.
+
+    A new status other than Bound is written onto open layers. Bound, Declined,
+    NTU, and Expired layers keep their own status. Leaving Bound for an open
+    status is the explicit unbind, so those Bound layers take the new status.
+    Leaving Bound for Declined, NTU, or Expired is refused while a layer is
+    still Bound. This never writes Bound onto a layer.
+    """
+    if next_deal_status in BOUND_DEAL_STATUSES or next_deal_status == previous_deal_status:
+        return []
+    nodes = layer_nodes(graph)
+    bound_nodes = [
+        node
+        for node in nodes
+        if _stored_programme_status(node.params.get("status")) in BOUND_LAYER_STATUSES
+    ]
+    if next_deal_status in _CLOSED_DEAL_STATUSES and bound_nodes:
+        raise ValueError(
+            "This deal still has bound layers. Set the deal to an open status to unbind them "
+            f"before marking it {next_deal_status.value}."
+        )
+    release_bound = previous_deal_status in BOUND_DEAL_STATUSES
+    changes: list[dict[str, str | None]] = []
+    for node in nodes:
+        stored = _stored_programme_status(node.params.get("status"))
+        if stored in _CLOSED_DEAL_STATUSES:
+            continue
+        if stored in BOUND_LAYER_STATUSES and not release_bound:
+            continue
+        if stored == next_deal_status:
+            continue
+        node.params = {**node.params, "status": next_deal_status.value}
+        changes.append({
+            "node_id": node.node_id,
+            "before": stored.value if stored else None,
+            "after": next_deal_status.value,
+        })
+    return changes
 
 
 def _pricing_node(programme_id: str, layer_id: str, layer_name: str, position: dict) -> GraphNodeSpec:
@@ -662,7 +735,14 @@ def _default_graph_for_contract(
     for i, spec in enumerate(specs):
         lyr_id = f"lyr-{prog_id}" if i == 0 else f"lyr-{prog_id}-{i + 1}"
         y = 20 + i * 140
-        layer = _layer_node(spec, lyr_id, c.written_line, c.signed_line, {"x": 600, "y": y})
+        layer = _layer_node(
+            spec,
+            lyr_id,
+            c.written_line,
+            c.signed_line,
+            {"x": 600, "y": y},
+            status=default_new_layer_status(c.status),
+        )
         nodes.append(layer)
         nodes.append(_pricing_node(prog_id, lyr_id, layer.params["labelName"], {"x": 920, "y": y}))
         edges += [
@@ -2852,24 +2932,17 @@ class ContractStore:
             if rec.inception_date and rec.expiry_date and rec.expiry_date < rec.inception_date:
                 raise ValueError("expiryDate must be on or after inceptionDate")
 
+            layer_changes: list[dict[str, str | None]] = []
             if "status" in data:
                 next_status = ProgrammeStatus(rec.status)
                 if next_status in BOUND_DEAL_STATUSES and previous_status not in BOUND_DEAL_STATUSES:
                     raise ValueError(STATUS_CHANGE_DOES_NOT_BIND)
-                if (
-                    next_status == ProgrammeStatus.BOUND_FOR_OPS
-                    and previous_status not in BOUND_DEAL_STATUSES
-                ):
-                    raise ValueError(STATUS_CHANGE_DOES_NOT_BIND)
                 graph = GraphSpec(**json.loads(rec.graph_json))
-                if previous_status in BOUND_DEAL_STATUSES and next_status not in BOUND_DEAL_STATUSES:
-                    unbind_bound_layers(graph, next_status)
-                elif next_status not in BOUND_DEAL_STATUSES:
-                    sync_unbound_layers_to_deal_status(
-                        graph,
-                        previous_deal_status=previous_status,
-                        next_deal_status=next_status,
-                    )
+                layer_changes = apply_deal_status_to_layers(
+                    graph,
+                    previous_deal_status=previous_status,
+                    next_deal_status=next_status,
+                )
                 rec.graph_json = graph.model_dump_json()
                 _roll_up_layers(rec, graph)
 
@@ -3017,7 +3090,13 @@ class ContractStore:
             })
             rec.updated_at = datetime.now(timezone.utc)
             try:
-                note_contract_updated(db, rec, before_row, before_profile if isinstance(before_profile, dict) else {})
+                note_contract_updated(
+                    db,
+                    rec,
+                    before_row,
+                    before_profile if isinstance(before_profile, dict) else {},
+                    layer_changes=layer_changes,
+                )
                 db.commit()
             except IntegrityError as exc:
                 db.rollback()

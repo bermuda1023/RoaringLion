@@ -110,6 +110,7 @@ def test_bound_totals_count_only_the_bound_layer():
             "occAttachment": 60.0,
             "depositPremium": 1.0,
             "placedShare": 1.0,
+            "reinstatements": 1,
         },
     }
     graph["nodes"].append(added)

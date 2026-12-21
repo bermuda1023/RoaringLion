@@ -168,6 +168,29 @@ describe('ContractManager CMS cleanups', () => {
     expect(await screen.findByText(/Layer Terms & Lines/i)).toBeTruthy();
   });
 
+  it('says how many layers a deal status save will change', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/api/contracts')) return { ok: true, json: async () => [contractFixture] };
+        if (url.includes('/dossier')) return { ok: true, json: async () => dossierFixture };
+        return { ok: true, json: async () => [] };
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractManager onSelectProgramme={() => undefined} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click((await screen.findByText('Farmers Group')).closest('tr')!);
+    expect(screen.queryByTestId('deal-status-layer-note')).toBeNull();
+    fireEvent.change(await screen.findByLabelText('Deal Status'), { target: { value: 'AUTHORIZED' } });
+    expect((await screen.findByTestId('deal-status-layer-note')).textContent).toBe(
+      'Saving will change 2 layers to Authorized.',
+    );
+  });
+
   it('opens Exposure & Map for the programme and does not sync bound status or price a preset', async () => {
     const calls: string[] = [];
     vi.stubGlobal(

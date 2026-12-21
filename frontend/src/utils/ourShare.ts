@@ -197,6 +197,53 @@ function layerNodes(deal: ShareDeal): ShareNode[] {
   });
 }
 
+export interface DealStatusChangePreview {
+  changing: number;
+  message: string;
+  refused: boolean;
+}
+
+/** What a deal-status save will do to layers. Mirrors apply_deal_status_to_layers. */
+export function previewDealStatusChange(deal: ShareDeal, nextStatus: string | null | undefined): DealStatusChangePreview {
+  const current = String(deal.status ?? '').toUpperCase();
+  const next = String(nextStatus ?? '').toUpperCase();
+  const none = { changing: 0, message: '', refused: false };
+  if (!next || next === current) return none;
+  const statuses = layerNodes(deal).map((node) => String(paramsOf(node).status ?? '').toUpperCase());
+  const boundCount = statuses.filter((status) => BOUND_LAYER_STATUSES.has(status)).length;
+  const label = STATUS_LABEL[next] ?? next;
+  if (BOUND_DEAL_STATUSES.has(next)) {
+    return {
+      changing: 0,
+      refused: true,
+      message: 'Changing the deal status does not bind a layer. Use Bind and choose the layers.',
+    };
+  }
+  if (CLOSED_LAYER_STATUSES.has(next) && boundCount > 0) {
+    const noun = boundCount === 1 ? 'layer is' : 'layers are';
+    return {
+      changing: 0,
+      refused: true,
+      message: `${boundCount} ${noun} still Bound. Set the deal to an open status to unbind them before marking it ${label}.`,
+    };
+  }
+  const leavingBound = BOUND_DEAL_STATUSES.has(current);
+  const changing = statuses.filter((status) => {
+    if (CLOSED_LAYER_STATUSES.has(status)) return false;
+    if (BOUND_LAYER_STATUSES.has(status) && !leavingBound) return false;
+    return status !== next;
+  }).length;
+  if (changing === 0) {
+    return { changing: 0, refused: false, message: 'No open layer changes with this status.' };
+  }
+  const noun = changing === 1 ? 'layer' : 'layers';
+  return {
+    changing,
+    refused: false,
+    message: `Saving will change ${changing} ${noun} to ${label}.`,
+  };
+}
+
 export function layerStatusCountsInDealTotal(dealStatus: string | null | undefined, layerStatus: string | null | undefined): boolean {
   const deal = String(dealStatus ?? '').toUpperCase();
   const status = String(layerStatus ?? '').toUpperCase();

@@ -17,7 +17,7 @@ import { AuditTrail } from '../components/AuditTrail';
 import { BindLayersDialog } from '../components/BindLayersDialog';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
-import { layersLeftOutOfDealTotal, ourShareTitle, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
+import { layersLeftOutOfDealTotal, ourShareTitle, previewDealStatusChange, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
 import {
   contactsForBroker,
   getDirectory,
@@ -833,6 +833,7 @@ export function ContractManager({
 
   const d = dossierQ.data;
   const dossierOurs = d?.contract ? programmeOurAmount(d.contract) : null;
+  const dealStatusPreview = d?.contract ? previewDealStatusChange(d.contract, draftStatus) : null;
   const dossierLeftOut = d?.contract ? layersLeftOutOfDealTotal(d.contract) : [];
   const visibleNotes =
     d?.notes.filter((n) => (noteScope === 'cedent' ? true : n.programmeId === activeId)) ?? [];
@@ -2167,6 +2168,19 @@ export function ContractManager({
                       {saveProfileMut.isPending ? 'Saving…' : 'Save Programme Profile'}
                     </button>
                   </div>
+                  {dealStatusPreview?.message && (
+                    <p
+                      data-testid="deal-status-layer-note"
+                      role={dealStatusPreview.refused ? 'alert' : undefined}
+                      style={{
+                        fontSize: 12,
+                        margin: '0 0 8px',
+                        color: dealStatusPreview.refused ? 'var(--negative)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {dealStatusPreview.message}
+                    </p>
+                  )}
                   {saveProfileMut.error && (
                     <div className="error-banner" role="alert" ref={(node) => node?.scrollIntoView({ block: 'nearest' })} style={{ marginTop: 8 }}>
                       {String((saveProfileMut.error as Error).message)}

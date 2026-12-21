@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { layersLeftOutOfDealTotal, programmeOurAmount } from './ourShare';
+import { layersLeftOutOfDealTotal, previewDealStatusChange, programmeOurAmount } from './ourShare';
 
 describe('programmeOurAmount', () => {
   it('sums placed shares on a bound programme and keeps a real zero', () => {
@@ -179,5 +179,40 @@ describe('programmeOurAmount', () => {
     expect(total.limit100).toBe(20);
     expect(total.premium100).toBe(4);
     expect(layersLeftOutOfDealTotal(deal)).toHaveLength(3);
+  });
+});
+
+describe('previewDealStatusChange', () => {
+  const deal = {
+    status: 'QUOTED',
+    graph: {
+      nodes: [
+        { nodeId: 'L1', nodeType: 'OCC_XL', params: { status: 'QUOTED' } },
+        { nodeId: 'L2', nodeType: 'OCC_XL', params: { status: 'FIRM_ORDER' } },
+        { nodeId: 'L3', nodeType: 'OCC_XL', params: { status: 'DECLINED' } },
+        { nodeId: 'L4', nodeType: 'OCC_XL', params: { status: 'BOUND' } },
+      ],
+    },
+  };
+
+  it('counts open layers and leaves closed and bound layers', () => {
+    const preview = previewDealStatusChange(deal, 'AUTHORIZED');
+    expect(preview.changing).toBe(2);
+    expect(preview.refused).toBe(false);
+    expect(preview.message).toBe('Saving will change 2 layers to Authorized.');
+  });
+
+  it('refuses a closed status while a layer is still bound', () => {
+    const preview = previewDealStatusChange(deal, 'DECLINED');
+    expect(preview.refused).toBe(true);
+    expect(preview.changing).toBe(0);
+    expect(preview.message).toMatch(/still Bound/);
+  });
+
+  it('counts bound layers when leaving Bound for an open status', () => {
+    const preview = previewDealStatusChange({ ...deal, status: 'BOUND' }, 'QUOTED');
+    expect(preview.refused).toBe(false);
+    expect(preview.changing).toBe(2);
+    expect(preview.message).toBe('Saving will change 2 layers to Quoted.');
   });
 });

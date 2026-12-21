@@ -298,7 +298,13 @@ def note_contract_deleted(db: Session, rec: Any) -> None:
     )
 
 
-def note_contract_updated(db: Session, rec: Any, before_row: dict[str, Any], before_profile: dict[str, Any]) -> None:
+def note_contract_updated(
+    db: Session,
+    rec: Any,
+    before_row: dict[str, Any],
+    before_profile: dict[str, Any],
+    layer_changes: list[dict[str, Any]] | None = None,
+) -> None:
     after_row = commercial_snapshot(rec)
     after_profile = _profile(rec.profile_json)
     programme_id = rec.programme_id
@@ -306,13 +312,19 @@ def note_contract_updated(db: Session, rec: Any, before_row: dict[str, Any], bef
     status_after = str(after_row.get("status") or "")
     if status_before != status_after:
         kind = "UNBIND" if status_before in _BOUND and status_after not in _BOUND else "STATUS_CHANGE"
+        before_payload: dict[str, Any] = {"status": status_before}
+        after_payload: dict[str, Any] = {"status": status_after}
+        # The layers that follow the deal are part of this same status event.
+        if layer_changes:
+            before_payload["layers"] = {row["node_id"]: row.get("before") for row in layer_changes}
+            after_payload["layers"] = {row["node_id"]: row.get("after") for row in layer_changes}
         _record(
             db,
             run_type=kind,
             programme_id=programme_id,
             summary="Deal unbound" if kind == "UNBIND" else f"Status {status_before} → {status_after}",
-            before={"status": status_before},
-            after={"status": status_after},
+            before=before_payload,
+            after=after_payload,
         )
     rate_before, rate_after = _diff(before_profile, after_profile, _RATE_KEYS)
     if rate_before or rate_after:

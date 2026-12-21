@@ -278,6 +278,83 @@ def test_history_of_one_hundred_thousand_stays_paged(isolated_db):
     assert found.items[0].before == {"status": "QUOTED"}
 
 
+def test_a_status_change_rewrites_open_layers_in_one_event(isolated_db):
+    client = _client()
+    created = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "Cascade Mutual",
+            "programmeName": "Cascade Tower",
+            "treatyYear": 2027,
+            "renewalPeriod": "J27",
+            "status": "AUTHORIZED",
+            "limit": 40.0,
+            "attachment": 20.0,
+            "depositPremium": 6.0,
+            "layers": [
+                {"layerCode": "L1", "name": "Working", "limit": 20.0, "attachment": 20.0, "depositPremium": 4.0, "signedLine": 0.5},
+                {"layerCode": "L2", "name": "Top", "limit": 20.0, "attachment": 40.0, "depositPremium": 2.0, "signedLine": 0.5},
+            ],
+        },
+    )
+    assert created.status_code == 200, created.text
+    deal = created.json()
+    pid = deal["programmeId"]
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert {row["layerCode"]: row["status"] for row in layers} == {"L1": "AUTHORIZED", "L2": "AUTHORIZED"}
+
+    top = next(row for row in layers if row["layerCode"] == "L2")
+    marked = client.put(
+        f"/api/contracts/{pid}/layers",
+        json={"expectedVersion": deal["version"], "layers": [{"nodeId": top["nodeId"], "status": "DECLINED"}]},
+    )
+    assert marked.status_code == 200, marked.text
+    current = client.get(f"/api/programmes/{pid}").json()
+    moved = client.put(
+        f"/api/contracts/{pid}",
+        json={"status": "FIRM_ORDER", "expectedVersion": current["version"]},
+    )
+    assert moved.status_code == 200, moved.text
+    assert {row["layerCode"]: row["status"] for row in client.get(f"/api/contracts/{pid}/layers").json()} == {
+        "L1": "FIRM_ORDER",
+        "L2": "DECLINED",
+    }
+    status_events = _events(client, programmeId=pid, group="business", eventType="STATUS_CHANGE")
+    assert status_events["total"] == 1
+    event = status_events["items"][0]
+    assert event["before"]["status"] == "AUTHORIZED"
+    assert event["after"]["status"] == "FIRM_ORDER"
+    assert list(event["after"]["layers"].values()) == ["FIRM_ORDER"]
+    assert top["nodeId"] not in event["after"]["layers"]
+
+    working = next(row for row in client.get(f"/api/contracts/{pid}/layers").json() if row["layerCode"] == "L1")
+    bound = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [working["nodeId"]], "actorName": "Alex Binder", "expectedVersion": moved.json()["version"]},
+    )
+    assert bound.status_code == 200, bound.text
+    refused = client.put(
+        f"/api/contracts/{pid}",
+        json={"status": "DECLINED", "expectedVersion": bound.json()["contract"]["version"]},
+    )
+    assert refused.status_code == 422, refused.text
+    assert "bound layers" in refused.json()["detail"]
+    assert client.get(f"/api/programmes/{pid}").json()["status"] == "BOUND"
+
+    released = client.put(
+        f"/api/contracts/{pid}",
+        json={"status": "QUOTED", "expectedVersion": bound.json()["contract"]["version"]},
+    )
+    assert released.status_code == 200, released.text
+    assert {row["layerCode"]: row["status"] for row in client.get(f"/api/contracts/{pid}/layers").json()} == {
+        "L1": "QUOTED",
+        "L2": "DECLINED",
+    }
+    unbound = _events(client, programmeId=pid, group="business", eventType="UNBIND")
+    assert unbound["total"] == 1
+    assert list(unbound["items"][0]["after"]["layers"].values()) == ["QUOTED"]
+
+
 def test_alembic_adds_audit_columns_on_sqlite_and_an_existing_database(tmp_path):
     from alembic import command
     from alembic.config import Config
