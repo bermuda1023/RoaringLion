@@ -74,55 +74,81 @@ function StructuringFigure() {
     </g>
   );
 
+  const flowLabel = 'Ground-up severity feeds severity loads on the adjusted path, and both layers directly on the unadjusted path. Severity loads feed the occurrence layer and the aggregate layer. Both layers feed the pricing output.';
+  const label = (x: number, y: number, text: string) => (
+    <g key={text}>
+      <rect x={x} y={y - 13} width={text.length * 6.4 + 8} height="18" fill="#eef4f8" />
+      <text x={x + 4} y={y} fill="#3d5568" fontSize="12" fontWeight="650" fontFamily="IBM Plex Sans, system-ui, sans-serif">
+        {text}
+      </text>
+    </g>
+  );
+
   return (
-    <figure className="fig fig-studio" aria-label="Structuring graph from ground-up severity through occurrence and aggregate layers to the price">
+    <figure className="fig fig-studio" aria-label="Structuring graph from ground-up severity through loads and both layers to the price">
       <div className="studio-chrome">
         <span>Structuring Studio</span>
         <span>Occurrence and aggregate</span>
       </div>
-      <svg className="fig-svg studio-svg studio-svg-wide" viewBox="0 0 720 292" role="img" aria-label="Ground-up severity connects to severity loads, the occurrence layer, and the aggregate layer, and those three connect to the pricing output">
+      <svg className="fig-svg studio-svg studio-svg-wide" viewBox="0 0 720 400" role="img" aria-label={flowLabel}>
         <defs>
           <pattern id="studio-dots" width="18" height="18" patternUnits="userSpaceOnUse">
             <circle cx="1" cy="1" r="0.9" fill="rgba(12, 35, 64, 0.16)" />
           </pattern>
+          <marker id="studio-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0 L10 5 L0 10 Z" fill="#5d7386" />
+          </marker>
         </defs>
-        <rect width="720" height="292" fill="#eef4f8" />
-        <rect width="720" height="292" fill="url(#studio-dots)" />
-        <g fill="none" stroke="#7f97aa" strokeWidth="1.6">
-          <path d="M196 146 C 228 146, 228 47, 258 47" />
-          <path d="M196 146 H258" />
-          <path d="M196 146 C 228 146, 228 245, 258 245" />
-          <path d="M448 47 C 480 47, 480 146, 512 146" />
-          <path d="M448 146 H512" />
-          <path d="M448 245 C 480 245, 480 146, 512 146" />
+        <rect width="720" height="400" fill="#eef4f8" />
+        <rect width="720" height="400" fill="url(#studio-dots)" />
+        <g fill="none" stroke="#5d7386" strokeWidth="1.7" markerEnd="url(#studio-arrow)">
+          <path d="M182 168 C 201 168, 201 43, 220 43" />
+          <path d="M396 41 C 416 41, 520 54, 534 78" />
+          <path d="M396 26 H656 V221 H632" />
+          <path d="M632 107 H688 V343 H632" />
+          <path d="M534 250 V314" />
         </g>
-        {node(24, 117, 172, 'Ground-up severity', 'Windstorm catalogue', '#6e9cd4')}
-        {node(258, 18, 190, 'Severity loads', `Factor ${severityFactor('ADJUSTED').toFixed(3)}`, '#90939b')}
-        {node(258, 117, 190, 'Occurrence layer', '160 xs 40', '#d4899e')}
-        {node(258, 216, 190, 'Aggregate layer', 'Same graph, second view', '#d4899e')}
-        {node(512, 117, 184, 'Pricing output', `Loss on line ${formatPercent(adjusted.lossOnLine)}`, '#5bb49f')}
+        <g fill="none" stroke="#6d8498" strokeWidth="1.7" strokeDasharray="5 4" markerEnd="url(#studio-arrow)">
+          <path d="M182 178 C 280 178, 350 112, 436 112" />
+          <path d="M182 198 C 280 198, 350 221, 436 221" />
+        </g>
+        {label(186, 118, 'adjusted')}
+        {label(248, 186, 'unadjusted')}
+        {node(14, 150, 168, 'Ground-up severity', 'Windstorm catalogue', '#6e9cd4')}
+        {node(220, 14, 176, 'Severity loads', `Factor ${severityFactor('ADJUSTED').toFixed(3)}`, '#90939b')}
+        {node(436, 78, 196, 'Occurrence layer', '160 xs 40', '#d4899e')}
+        {node(436, 192, 196, 'Aggregate layer', 'Same graph, second view', '#d4899e')}
+        {node(220, 314, 412, 'Pricing output', `Loss on line ${formatPercent(adjusted.lossOnLine)}`, '#5bb49f')}
       </svg>
-      <svg className="fig-svg studio-svg studio-svg-narrow" viewBox="0 0 360 430" role="img" aria-label="Ground-up severity connects to severity loads, the occurrence layer, and the aggregate layer, and those three connect to the pricing output">
+      <svg className="fig-svg studio-svg studio-svg-narrow" viewBox="0 0 360 448" role="img" aria-label={flowLabel}>
         <defs>
           <pattern id="studio-dots-narrow" width="18" height="18" patternUnits="userSpaceOnUse">
             <circle cx="1" cy="1" r="0.9" fill="rgba(12, 35, 64, 0.16)" />
           </pattern>
+          <marker id="studio-arrow-narrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0 L10 5 L0 10 Z" fill="#5d7386" />
+          </marker>
         </defs>
-        <rect width="360" height="430" fill="#eef4f8" />
-        <rect width="360" height="430" fill="url(#studio-dots-narrow)" />
-        <g fill="none" stroke="#7f97aa" strokeWidth="1.6">
-          <path d="M180 76 V98 H62 V118" />
-          <path d="M180 76 V118" />
-          <path d="M180 76 V98 H298 V118" />
-          <path d="M62 176 V198 H180 V220" />
-          <path d="M180 176 V220" />
-          <path d="M298 176 V198 H180 V220" />
+        <rect width="360" height="448" fill="#eef4f8" />
+        <rect width="360" height="448" fill="url(#studio-dots-narrow)" />
+        <g fill="none" stroke="#5d7386" strokeWidth="1.7" markerEnd="url(#studio-arrow-narrow)">
+          <path d="M180 74 V116" />
+          <path d="M140 174 V190 H86 V222" />
+          <path d="M220 174 V190 H274 V222" />
+          <path d="M86 280 V318 H180 V348" />
+          <path d="M274 280 V318 H180 V348" />
         </g>
-        {node(30, 18, 300, 'Ground-up severity', 'Windstorm catalogue', '#6e9cd4')}
-        {node(8, 118, 108, 'Severity loads', `Factor ${severityFactor('ADJUSTED').toFixed(3)}`, '#90939b', true)}
-        {node(126, 118, 108, 'Occurrence', '160 xs 40', '#d4899e', true)}
-        {node(244, 118, 108, 'Aggregate', 'Second view', '#d4899e', true)}
-        {node(30, 220, 300, 'Pricing output', `Loss on line ${formatPercent(adjusted.lossOnLine)}`, '#5bb49f')}
+        <g fill="none" stroke="#6d8498" strokeWidth="1.7" strokeDasharray="5 4" markerEnd="url(#studio-arrow-narrow)">
+          <path d="M48 37 H10 V251 H16" />
+          <path d="M312 37 H350 V251 H344" />
+        </g>
+        {label(188, 100, 'adjusted')}
+        {label(132, 210, 'unadjusted')}
+        {node(48, 16, 264, 'Ground-up severity', 'Windstorm catalogue', '#6e9cd4')}
+        {node(70, 116, 220, 'Severity loads', `Factor ${severityFactor('ADJUSTED').toFixed(3)}`, '#90939b')}
+        {node(16, 222, 158, 'Occurrence', '160 xs 40', '#d4899e', true)}
+        {node(186, 222, 158, 'Aggregate', 'Second view', '#d4899e', true)}
+        {node(48, 348, 264, 'Pricing output', `Loss on line ${formatPercent(adjusted.lossOnLine)}`, '#5bb49f')}
       </svg>
       <div className="studio-readout">
         <div>

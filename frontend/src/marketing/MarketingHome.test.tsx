@@ -90,6 +90,12 @@ describe('MarketingHome', () => {
     }
     expect(screen.getByRole('link', { name: 'Open Structuring Studio' }).getAttribute('href')).toBe('/structuring');
     expect(screen.getByRole('figure', { name: /Structuring graph from ground-up severity/ }).textContent).toContain('Loss on line');
+    const graphs = screen.getAllByRole('img', { name: /Severity loads feed the occurrence layer and the aggregate layer/ });
+    expect(graphs).toHaveLength(2);
+    for (const graph of graphs) {
+      expect(graph.getAttribute('aria-label')).toContain('unadjusted path');
+      expect(graph.getAttribute('aria-label')).not.toMatch(/those three connect to the pricing output/);
+    }
     expect(document.body.textContent).not.toMatch(/rate on line 2\.6/i);
     expect(screen.getByRole('heading', { level: 2, name: 'Place the storm on the exposure' })).toBeTruthy();
     const mapFigure = screen.getByRole('figure', { name: /Hurricane wind field making landfall on Florida counties/ });
