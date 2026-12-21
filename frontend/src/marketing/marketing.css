@@ -1616,6 +1616,44 @@ html.kraken-marketing {
 .swatch-occ::before { background: #d4899e; }
 .swatch-hedge::before { background: #5bb49f; }
 
+.fig-map {
+  overflow: hidden;
+}
+
+.fig-map text {
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  fill: #3d5568;
+  paint-order: stroke fill;
+  stroke: #d5e3ee;
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.swatch-wind::before {
+  width: 1.15rem;
+  height: 0.7rem;
+  background: rgba(29, 78, 137, 0.16);
+  border: 1px solid #1d4e89;
+  border-radius: 999px;
+}
+
+.swatch-county::before {
+  width: 0.7rem;
+  height: 0.7rem;
+  background: #a9bfd0;
+  border: 1px solid rgba(12, 35, 64, 0.40);
+}
+
+.swatch-footprint::before {
+  width: 0.7rem;
+  height: 0.7rem;
+  background: rgba(12, 35, 64, 0.10);
+  border: 1.15px solid #0c2340;
+}
+
 .swatch-peak::before {
   width: 0.55rem;
   height: 0.55rem;

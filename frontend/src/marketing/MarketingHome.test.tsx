@@ -89,6 +89,13 @@ describe('MarketingHome', () => {
       });
     }
     expect(screen.getByRole('link', { name: 'Open Structuring Studio' }).getAttribute('href')).toBe('/structuring');
+    expect(screen.getByRole('heading', { level: 2, name: 'Place the storm on the exposure' })).toBeTruthy();
+    const mapFigure = screen.getByRole('figure', { name: /Hurricane wind field making landfall on Florida counties/ });
+    expect(mapFigure.textContent).toContain('Wind field');
+    expect(mapFigure.textContent).toContain('County aggregate');
+    expect(mapFigure.textContent).toContain('Footprint');
+    expect(mapFigure.querySelectorAll('path').length).toBeGreaterThan(70);
+    expect(mapFigure.textContent).not.toMatch(/TIV|\$|portfolio/i);
     expect(document.body.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);
     for (const href of ['/exposuremap', '/optimizer', '/contracts', '/retro', '/audit']) {
       expect(document.querySelector(`a[href="${href}"]`)).not.toBeNull();

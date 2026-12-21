@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ExposureFigure } from './ExposureFigure';
 import { MathModels } from './MathModels';
 import { PlatformTour } from './PlatformTour';
 import { SyntheticDemo } from './SyntheticDemo';
@@ -28,28 +29,6 @@ function KrakenMark() {
     </svg>
   );
 }
-
-const FOOTPRINT: ReadonlyArray<readonly [number, number, boolean]> = [
-  [78, 72, false],
-  [118, 64, false],
-  [164, 84, false],
-  [210, 68, true],
-  [246, 96, true],
-  [198, 112, true],
-  [242, 136, true],
-  [286, 118, true],
-  [268, 168, true],
-  [312, 156, true],
-  [318, 174, true],
-  [336, 178, false],
-  [378, 148, false],
-  [424, 112, false],
-  [472, 96, false],
-  [528, 84, false],
-  [584, 72, false],
-  [136, 104, false],
-  [360, 88, false],
-];
 
 function StructuringFigure() {
   return (
@@ -87,53 +66,6 @@ function PortfolioFigure() {
         <span className="swatch swatch-occ">Occurrence</span>
         <span className="swatch swatch-hedge">Hedged</span>
         <span className="fig-axis">Loss against return period</span>
-      </div>
-    </figure>
-  );
-}
-
-function ExposureFigure() {
-  return (
-    <figure className="fig fig-map" aria-label="Wind field crossing a coastline, with exposure marked where the footprint covers aggregated counties">
-      <svg className="fig-svg" viewBox="0 0 720 460" aria-hidden="true">
-        <rect width="720" height="460" fill="#d5e3ee" />
-        <path d="M0 390 C 140 372, 260 404, 420 378 S 640 360, 720 384" fill="none" stroke="rgba(12, 35, 64, 0.12)" strokeWidth="1.2" />
-        <path d="M0 424 C 180 408, 340 436, 520 412 S 680 400, 720 418" fill="none" stroke="rgba(12, 35, 64, 0.08)" strokeWidth="1.2" />
-        <path
-          d="M0 0 H720 V196 C 560 228, 390 168, 220 208 C 110 230, 40 188, 0 214 Z"
-          fill="#f7fafc"
-          stroke="#0c2340"
-          strokeWidth="1.35"
-        />
-        <g transform="translate(400 268) rotate(-12)">
-          <ellipse rx="150" ry="72" fill="rgba(12, 35, 64, 0.06)" stroke="#0c2340" strokeWidth="1.15" />
-          <ellipse rx="96" ry="44" fill="none" stroke="#1d4e89" strokeWidth="1.2" />
-          <ellipse rx="48" ry="22" fill="rgba(29, 78, 137, 0.16)" stroke="#1d4e89" strokeWidth="1.45" />
-        </g>
-        {FOOTPRINT.map(([x, y, inside]) => (
-          <rect
-            key={`${x}-${y}`}
-            x={x}
-            y={y}
-            width="18"
-            height="12"
-            fill={inside ? '#0c2340' : 'none'}
-            stroke={inside ? '#0c2340' : '#8aa0b3'}
-            strokeWidth="1"
-          />
-        ))}
-        <path
-          d="M196 58 H392 V188 H196 Z"
-          fill="none"
-          stroke="#0c2340"
-          strokeWidth="1.15"
-          strokeDasharray="4 3.5"
-        />
-      </svg>
-      <div className="fig-meta">
-        <span>Wind field</span>
-        <span>County aggregate</span>
-        <span className="fig-axis">Footprint</span>
       </div>
     </figure>
   );
