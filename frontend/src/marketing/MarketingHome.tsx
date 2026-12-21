@@ -53,13 +53,16 @@ function StructuringFigure() {
 function PortfolioFigure() {
   return (
     <figure className="fig fig-curves" aria-label="Occurrence, aggregate, and hedged exceedance curves">
-      <svg className="fig-svg" viewBox="0 0 640 320" aria-hidden="true">
-        <rect x="448" y="24" width="156" height="248" fill="rgba(12, 35, 64, 0.045)" />
-        <path d="M48 108 H604 M48 176 H604 M48 244 H604" fill="none" stroke="#e1ebf2" strokeWidth="1" />
-        <path d="M48 28 V272 H604" fill="none" stroke="#b7c9d4" strokeWidth="1.25" />
-        <path d="M72 246 C 170 236, 290 206, 410 158 S 560 72, 588 46" fill="none" stroke="#0c2340" strokeWidth="2.4" />
-        <path d="M72 252 C 180 246, 300 214, 420 176 S 560 96, 588 74" fill="none" stroke="#d4899e" strokeWidth="2.4" />
-        <path d="M72 252 C 190 248, 320 228, 440 198 S 560 156, 588 146" fill="none" stroke="#5bb49f" strokeWidth="2.4" strokeDasharray="6 5" />
+      <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
+        <rect x="0" y="0" width="640" height="340" fill="#f4f8fb" />
+        <rect x="468" y="36" width="132" height="248" fill="rgba(12, 35, 64, 0.05)" />
+        <path d="M56 96 H600 M56 156 H600 M56 216 H600 M56 276 H600" fill="none" stroke="#d5e2ec" strokeWidth="1" />
+        <path d="M56 36 V292 H600" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
+        <path d="M80 268 C 176 256, 292 220, 408 168 S 548 78, 584 52" fill="none" stroke="#0c2340" strokeWidth="2.6" />
+        <path d="M80 276 C 186 268, 304 232, 420 190 S 552 108, 584 82" fill="none" stroke="#c46b86" strokeWidth="2.4" />
+        <path d="M80 278 C 196 272, 322 248, 438 214 S 556 168, 584 156" fill="none" stroke="#3d9a86" strokeWidth="2.4" strokeDasharray="7 5" />
+        <text x="56" y="322" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Shorter return period</text>
+        <text x="600" y="322" textAnchor="end" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Longer return period</text>
       </svg>
       <div className="fig-meta">
         <span className="swatch swatch-agg">Aggregate</span>
@@ -74,12 +77,15 @@ function PortfolioFigure() {
 function OptimizerFigure() {
   return (
     <figure className="fig fig-frontier" aria-label="Optimizer frontier marking the peak of the objective and the signed line">
-      <svg className="fig-svg" viewBox="0 0 640 300" aria-hidden="true">
-        <path d="M56 86 H600 M56 148 H600 M56 210 H600" fill="none" stroke="#e1ebf2" strokeWidth="1" />
-        <path d="M56 28 V248 H600" fill="none" stroke="#b7c9d4" strokeWidth="1.25" />
-        <path d="M84 228 C 150 224, 210 186, 286 132 S 390 52, 432 48 S 520 108, 584 186" fill="none" stroke="#0c2340" strokeWidth="2.4" />
-        <path d="M432 34 L436.2 46.2 L449 46.6 L438.6 54.4 L442.4 66.6 L432 59.4 L421.6 66.6 L425.4 54.4 L415 46.6 L427.8 46.2 Z" fill="#0c2340" />
-        <path d="M250 156 L266 172 L250 188 L234 172 Z" fill="none" stroke="#0c2340" strokeWidth="1.6" />
+      <svg className="fig-svg" viewBox="0 0 640 320" aria-hidden="true">
+        <rect x="0" y="0" width="640" height="320" fill="#f4f8fb" />
+        <path d="M56 88 H600 M56 148 H600 M56 208 H600 M56 268 H600" fill="none" stroke="#d5e2ec" strokeWidth="1" />
+        <path d="M56 36 V276 H600" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
+        <path d="M84 252 C 150 246, 214 206, 292 148 S 396 64, 436 60 S 524 122, 588 204" fill="none" stroke="#0c2340" strokeWidth="2.6" />
+        <path d="M436 42 L440.4 54.6 L453.6 55 L443 62.8 L447 75.4 L436 67.8 L425 75.4 L429 62.8 L418.4 55 L431.6 54.6 Z" fill="#0c2340" />
+        <path d="M252 168 L270 186 L252 204 L234 186 Z" fill="none" stroke="#0c2340" strokeWidth="1.7" />
+        <text x="56" y="304" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Smaller line</text>
+        <text x="600" y="304" textAnchor="end" fill="#3d5568" fontSize="13" fontFamily="IBM Plex Sans, system-ui, sans-serif">Larger line</text>
       </svg>
       <div className="fig-meta">
         <span className="swatch swatch-agg">Return against tail</span>
@@ -220,18 +226,21 @@ export function MarketingHome() {
 
   useEffect(() => {
     const onScroll = () => {
-      const hero = document.getElementById('top');
-      const studies = document.querySelector('.studies') as HTMLElement | null;
-      const models = document.getElementById('models');
-      const tour = document.querySelector('.tour-band') as HTMLElement | null;
       const y = window.scrollY;
-      const heroLimit = hero ? Math.max(24, hero.offsetHeight - 72) : 12;
-      const lightAt = studies ? Math.max(heroLimit, studies.offsetTop - 8) : heroLimit;
-      const line = 160;
-      const modelsRect = models?.getBoundingClientRect();
-      const tourTop = tour?.getBoundingClientRect().top ?? Number.POSITIVE_INFINITY;
-      const inModels = !!modelsRect && modelsRect.top <= line && modelsRect.bottom > line && tourTop > line;
-      const next = inModels || (y > heroLimit && y < lightAt) ? 'dark' : y >= lightAt ? 'light' : 'hero';
+      const line = 72;
+      if (y <= 16) {
+        setBar((prev) => (prev === 'hero' ? prev : 'hero'));
+        return;
+      }
+      const covers = (selector: string) => {
+        const el = document.querySelector(selector);
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.top <= line && rect.bottom > line;
+      };
+      const next = covers('#top') || covers('.waterline') || covers('.study-map') || covers('.models-band') || covers('.close-band') || covers('.kh-footer')
+        ? 'dark'
+        : 'light';
       setBar((prev) => (prev === next ? prev : next));
     };
     onScroll();
@@ -252,6 +261,7 @@ export function MarketingHome() {
 
   return (
     <div className="kraken-home">
+      <a className="kh-skip" href="#main">Skip to content</a>
       <header className={bar === 'light' ? 'kraken-header is-scrolled' : bar === 'dark' ? 'kraken-header is-darkbar' : 'kraken-header'}>
         <a className="wordmark" href="/">
           <KrakenMark />
@@ -266,7 +276,7 @@ export function MarketingHome() {
           <a href="/contracts">Open platform</a>
         </nav>
       </header>
-      <main>
+      <main id="main">
         <HeroFilm reduced={reduced} onTry={() => setDemoOpen(true)} />
 
         <section className="waterline" aria-label="What the platform does">
@@ -276,11 +286,16 @@ export function MarketingHome() {
               Kraken prices catastrophe reinsurance. Structure the treaty, read what it does to the portfolio, place the storm, and choose the line.
             </p>
           </div>
+          <nav className="waterline-path" aria-label="From layer to line">
+            <a href="#study-structuring">Structure the treaty</a>
+            <a href="#study-portfolio">Read the portfolio</a>
+            <a href="#study-map">Place the storm</a>
+            <a href="#study-plan">Choose the line</a>
+          </nav>
         </section>
-        <div className="horizon" aria-hidden="true" />
 
         <div className="studies">
-          <article className="study">
+          <article className="study" id="study-structuring">
             <div className="study-copy">
               <h2>Build the layer on a graph</h2>
               <p>
@@ -291,7 +306,7 @@ export function MarketingHome() {
             <StructuringFigure />
           </article>
 
-          <article className="study study-returns">
+          <article className="study study-returns" id="study-portfolio">
             <PortfolioFigure />
             <div className="study-copy">
               <h2>Read the deal inside the book</h2>
@@ -302,7 +317,7 @@ export function MarketingHome() {
             </div>
           </article>
 
-          <article className="study study-map">
+          <article className="study study-map" id="study-map">
             <div className="study-copy">
               <h2>Place the storm on the exposure</h2>
               <p>
@@ -313,7 +328,7 @@ export function MarketingHome() {
             <ExposureFigure />
           </article>
 
-          <article className="study study-plan">
+          <article className="study study-plan" id="study-plan">
             <div className="study-copy">
               <h2>Choose the line, then roll the year</h2>
               <p>

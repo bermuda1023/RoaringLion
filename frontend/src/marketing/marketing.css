@@ -1,9 +1,11 @@
 .kraken-home {
-  --ink: #e4edf3;
+  --ink: #e7eef3;
   --foam: #0c2340;
   --foam-soft: #3d5568;
   --teal: #0c2340;
   --teal-hot: #0c2340;
+  --paper: #f4f8fb;
+  --night: #061018;
   /* Shell tokens from the workbench at 6fe5234, so imported charts and nodes match it. */
   --bg: #e4edf3;
   --surface: #f7fafc;
@@ -21,10 +23,11 @@
   --accent-soft: #14324f;
   --accent-bg: #e6eef6;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --kh-heading: clamp(2.05rem, 4vw, 3.35rem);
+  --kh-heading: clamp(2.15rem, 3.6vw, 3.45rem);
   --kh-body: 1.125rem;
   --kh-sm: 0.9375rem;
-  --header-h: 4.25rem;
+  --header-h: 4.35rem;
+  --page: min(90rem, calc(100% - 8vw));
   background: var(--ink);
   color: var(--foam);
   font-family: "IBM Plex Sans", system-ui, sans-serif;
@@ -32,10 +35,11 @@
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
   min-height: 100dvh;
+  overflow-x: clip;
 }
 
 html.kraken-marketing {
-  background: #e4edf3;
+  background: #e7eef3;
   scroll-padding-top: 5rem;
 }
 
@@ -56,11 +60,11 @@ html.kraken-marketing {
 .kraken-home h1 {
   font-family: "IBM Plex Sans", system-ui, sans-serif;
   font-weight: 800;
-  font-size: clamp(2.75rem, 4.5vw, 4.75rem);
-  line-height: 1.12;
-  letter-spacing: -0.04em;
-  max-width: 92%;
-  padding: 0.06em 0.12em 0.16em;
+  font-size: clamp(3.15rem, 6.4vw, 5.6rem);
+  line-height: 0.98;
+  letter-spacing: -0.045em;
+  max-width: 14ch;
+  padding: 0.04em 0 0.08em;
   overflow: visible;
   text-wrap: balance;
   color: #0c2340;
@@ -112,12 +116,34 @@ html.kraken-marketing {
 }
 
 #top,
+#main,
 #platform,
 #tour,
 #tour-structuring,
 #tour-portfolio,
-#tour-optimizer {
-  scroll-margin-top: 4.75rem;
+#tour-optimizer,
+#study-structuring,
+#study-portfolio,
+#study-map,
+#study-plan {
+  scroll-margin-top: 4.85rem;
+}
+
+.kh-skip {
+  position: absolute;
+  left: 1rem;
+  top: 0.75rem;
+  z-index: 40;
+  padding: 0.55rem 0.85rem;
+  background: #f7fafc;
+  color: #0c2340;
+  font-weight: 700;
+  text-decoration: none;
+  transform: translateY(-160%);
+}
+
+.kh-skip:focus {
+  transform: none;
 }
 
 #models {
@@ -138,17 +164,19 @@ html.kraken-marketing {
   padding: 0.7rem 4vw;
   background: transparent;
   border-bottom: 1px solid transparent;
-  transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
+  transition: background-color 180ms var(--ease), border-color 180ms var(--ease), backdrop-filter 180ms var(--ease);
 }
 
 .kraken-header.is-scrolled {
-  background: #e4edf3;
+  background: rgba(231, 238, 243, 0.94);
   border-bottom-color: #c5d4e0;
+  backdrop-filter: blur(14px);
 }
 
 .kraken-header.is-darkbar {
   background: rgba(6, 16, 24, 0.94);
   border-bottom-color: rgba(247, 250, 252, 0.16);
+  backdrop-filter: blur(14px);
 }
 
 .kraken-header:not(.is-scrolled) .wordmark,
@@ -221,6 +249,18 @@ html.kraken-marketing {
   outline-offset: 3px;
 }
 
+.kraken-header:not(.is-scrolled) a:focus-visible,
+.kraken-header.is-darkbar a:focus-visible,
+.hero-film button:focus-visible,
+.waterline a:focus-visible,
+.study-map a:focus-visible,
+.models-band a:focus-visible,
+.models-band button:focus-visible,
+.close-band a:focus-visible,
+.kh-footer a:focus-visible {
+  outline-color: #f7fafc;
+}
+
 .hero {
   position: relative;
   display: flex;
@@ -257,7 +297,7 @@ html.kraken-marketing {
 
 .hero.hero-film {
   justify-content: flex-end;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 0;
   height: 100dvh;
   min-height: 100dvh;
@@ -292,17 +332,18 @@ html.kraken-marketing {
 
 .hero-film-top {
   top: 0;
-  height: 8.5rem;
-  background: linear-gradient(to bottom, rgba(4, 10, 18, 0.62), rgba(4, 10, 18, 0));
+  height: 9.5rem;
+  background: linear-gradient(to bottom, rgba(4, 10, 18, 0.72), rgba(4, 10, 18, 0));
 }
 
 .hero-film-shade {
   bottom: 0;
-  height: 40%;
+  height: 58%;
   background: linear-gradient(
     to top,
-    rgba(4, 10, 18, 0.9) 0%,
-    rgba(4, 10, 18, 0.62) 42%,
+    rgba(4, 10, 18, 0.94) 0%,
+    rgba(4, 10, 18, 0.72) 38%,
+    rgba(4, 10, 18, 0.18) 72%,
     rgba(4, 10, 18, 0) 100%
   );
 }
@@ -310,21 +351,22 @@ html.kraken-marketing {
 .hero-film .hero-copy {
   position: relative;
   z-index: 2;
-  max-width: 40rem;
-  gap: 0.85rem;
-  padding: 0 4vw 2.75rem;
+  width: min(46rem, 100%);
+  max-width: none;
+  gap: 1.05rem;
+  padding: 0 4vw 3.15rem;
 }
 
 .hero-film h1 {
-  max-width: 11ch;
+  max-width: 12ch;
   color: #f7fafc;
-  text-shadow: 0 2px 22px rgba(0, 0, 0, 0.45);
+  text-shadow: 0 2px 28px rgba(0, 0, 0, 0.5);
 }
 
 .hero-film .hero-copy p {
-  max-width: 34ch;
+  max-width: 36ch;
   color: #e7eef4;
-  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.4);
+  text-shadow: 0 1px 14px rgba(0, 0, 0, 0.45);
 }
 
 .hero-film .kh-cta {
@@ -341,8 +383,8 @@ html.kraken-marketing {
 .hero-controls {
   position: absolute;
   z-index: 3;
-  top: calc(var(--header-h) + 0.75rem);
   right: 4vw;
+  bottom: 3.15rem;
   display: flex;
   gap: 0.45rem;
 }
@@ -350,9 +392,9 @@ html.kraken-marketing {
 .hero-controls button {
   min-height: 2.75rem;
   padding: 0 0.95rem;
-  border: 1px solid rgba(247, 250, 252, 0.5);
+  border: 1px solid rgba(247, 250, 252, 0.42);
   border-radius: 999px;
-  background: rgba(6, 16, 28, 0.4);
+  background: rgba(6, 16, 28, 0.46);
   color: #f7fafc;
   font-family: inherit;
   font-size: var(--kh-sm);
@@ -370,11 +412,9 @@ html.kraken-marketing {
 }
 
 .tour-band {
-  padding: 5.5rem clamp(1.5rem, 5vw, 5.5rem) 5.25rem;
-  background:
-    radial-gradient(920px 320px at 0% 0%, rgba(12, 35, 64, 0.05), transparent 68%),
-    #e6eef3;
-  border-top: 1px solid rgba(12, 35, 64, 0.12);
+  padding: 5.7rem clamp(1.5rem, 5vw, 5.5rem) 5.4rem;
+  background: #e7eef3;
+  border-top: 1px solid rgba(12, 35, 64, 0.1);
 }
 
 .tour-lead {
@@ -513,11 +553,16 @@ html.kraken-marketing {
   grid-template-columns: minmax(11rem, 16rem) minmax(0, 1fr);
   gap: 1rem 2.25rem;
   align-items: baseline;
-  padding: 1.35rem 0;
-  border-top: 1px solid rgba(12, 35, 64, 0.14);
+  padding: 1.2rem 0.85rem 1.2rem 0;
+  border-top: 1px solid rgba(12, 35, 64, 0.12);
   text-decoration: none;
   color: inherit;
-  transition: background-color 180ms var(--ease);
+  transition: background-color 180ms var(--ease), padding-left 180ms var(--ease);
+}
+
+.platform-index a:hover {
+  background: rgba(12, 35, 64, 0.035);
+  padding-left: 0.55rem;
 }
 
 .platform-index a p {
@@ -567,7 +612,7 @@ html.kraken-marketing {
   grid-template-columns: auto minmax(0, 1fr);
   gap: 1.25rem 4rem;
   align-items: start;
-  padding: 2.1rem clamp(1.5rem, 5vw, 5.5rem) 2.8rem;
+  padding: 2.2rem clamp(1.5rem, 5vw, 5.5rem) 2.9rem;
   background: #061018;
   border-top: 1px solid rgba(247, 250, 252, 0.14);
 }
@@ -925,12 +970,13 @@ html.kraken-marketing {
 
   .hero-film .hero-copy {
     max-width: 22rem;
-    padding: 0 5vw calc(1.4rem + env(safe-area-inset-bottom));
+    padding: 0 5vw calc(1.5rem + env(safe-area-inset-bottom));
   }
 
   .hero-controls {
     top: calc(var(--header-h) + 0.45rem);
     right: 5vw;
+    bottom: auto;
   }
 
   .hero-copy {
@@ -942,7 +988,8 @@ html.kraken-marketing {
   }
 
   .kraken-home .hero-film h1 {
-    font-size: clamp(2.45rem, 11vw, 3.15rem);
+    font-size: clamp(2.7rem, 12vw, 3.35rem);
+    max-width: 11ch;
   }
 
   .bench-main {
@@ -973,6 +1020,24 @@ html.kraken-marketing {
   .slider input {
     grid-column: 1 / -1;
   }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .study,
+  .waterline-inner,
+  .models-lead,
+  .tour-lead,
+  .ledger,
+  .close-inner {
+    animation: kh-rise-in 520ms var(--ease) both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 28%;
+  }
+}
+
+@keyframes kh-rise-in {
+  from { transform: translateY(14px); }
+  to { transform: translateY(0); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1055,7 +1120,7 @@ html.kraken-marketing {
   min-height: 28rem;
   background: #f7fafc;
   color: #0c2340;
-  border: 1px solid rgba(12, 35, 64, 0.16);
+  border: 1px solid rgba(12, 35, 64, 0.14);
   overflow: hidden;
 }
 
@@ -1274,12 +1339,13 @@ html.kraken-marketing {
 .waterline {
   background: #061018;
   color: #f7fafc;
-  padding: 6.4rem clamp(1.5rem, 5vw, 5.5rem) 4.25rem;
+  padding: 5.6rem clamp(1.5rem, 5vw, 5.5rem) 0;
 }
 
 .waterline-inner,
 .close-inner,
-.ledger {
+.ledger,
+.waterline-path {
   width: min(90rem, 100%);
   margin-inline: auto;
 }
@@ -1287,7 +1353,7 @@ html.kraken-marketing {
 .waterline-inner,
 .close-inner {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
   gap: 1.75rem 4.5rem;
   align-items: end;
 }
@@ -1298,22 +1364,47 @@ html.kraken-marketing {
 }
 
 .waterline h2 {
-  max-width: 12ch;
+  max-width: 13ch;
 }
 
 .waterline p,
 .close-band p {
-  max-width: 38ch;
+  max-width: 40ch;
   color: #d5e2ec;
 }
 
-.horizon {
-  height: 5.25rem;
-  background: linear-gradient(to bottom, #061018 0%, #0b1c30 46%, #e4edf3 100%);
+.waterline-path {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: 3.4rem;
+  border-top: 1px solid rgba(247, 250, 252, 0.16);
+}
+
+.waterline-path a {
+  display: flex;
+  align-items: flex-end;
+  min-height: 5.4rem;
+  padding: 1.15rem 1.15rem 1.35rem 0;
+  color: #f7fafc;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+  transition: color 180ms var(--ease), background-color 180ms var(--ease);
+}
+
+.waterline-path a + a {
+  padding-left: 1.15rem;
+  box-shadow: inset 1px 0 0 rgba(247, 250, 252, 0.14);
+}
+
+.waterline-path a:hover {
+  color: #ffffff;
+  background: rgba(247, 250, 252, 0.04);
 }
 
 .studies {
-  background: #e4edf3;
+  background: #e7eef3;
 }
 
 .study {
@@ -1323,13 +1414,13 @@ html.kraken-marketing {
   grid-template-columns: minmax(0, 0.84fr) minmax(0, 1.16fr);
   gap: 3rem 4.5rem;
   align-items: center;
-  padding: 5.25rem clamp(1.5rem, 5vw, 5.5rem);
-  border-top: 1px solid rgba(12, 35, 64, 0.12);
+  padding: 5.6rem clamp(1.5rem, 5vw, 5.5rem);
+  border-top: 1px solid rgba(12, 35, 64, 0.1);
 }
 
 .study:first-child {
   border-top: none;
-  padding-top: 1.75rem;
+  padding-top: 4.4rem;
 }
 
 .study > * {
@@ -1366,7 +1457,7 @@ html.kraken-marketing {
 .models-band {
   background: #061018;
   color: #f7fafc;
-  padding: 5.75rem clamp(1.5rem, 5vw, 5.5rem) 5.5rem;
+  padding: 5.9rem clamp(1.5rem, 5vw, 5.5rem) 5.6rem;
 }
 
 .models-lead,
@@ -1488,6 +1579,7 @@ html.kraken-marketing {
 
 .models-fig {
   min-width: 0;
+  background: #f4f8fb;
 }
 
 .models-fig .fig-meta {
@@ -1502,18 +1594,41 @@ html.kraken-marketing {
 
 .study-returns {
   grid-template-columns: minmax(0, 1.28fr) minmax(0, 0.72fr);
+  background: #f4f8fb;
+  width: 100%;
+  max-width: none;
+  padding-left: max(4vw, calc((100% - 90rem) / 2));
+  padding-right: max(4vw, calc((100% - 90rem) / 2));
 }
 
 .study-map {
   width: 100%;
   max-width: none;
-  padding-right: 0;
-  grid-template-columns: minmax(17rem, 26rem) minmax(0, 1fr);
-  gap: 2.25rem 3.25rem;
+  padding: 0;
+  grid-template-columns: minmax(18rem, 28rem) minmax(0, 1fr);
+  gap: 0;
+  background: #0b1c2e;
+  color: #f7fafc;
+  align-items: stretch;
+}
+
+.study-map h2,
+.study-map .study-link {
+  color: #f7fafc;
+  border-bottom-color: #f7fafc;
 }
 
 .study-map .study-copy {
-  padding-left: clamp(1.5rem, 5vw, 5.5rem);
+  padding: 4.6rem clamp(1.5rem, 5vw, 5.5rem);
+  justify-content: center;
+}
+
+.study-map .study-copy p {
+  color: #d5e2ec;
+}
+
+.study-map .study-link:hover {
+  color: #ffffff;
 }
 
 .study-plan {
@@ -1523,8 +1638,8 @@ html.kraken-marketing {
 .fig {
   margin: 0;
   background: #f7fafc;
-  border: 1px solid rgba(12, 35, 64, 0.16);
-  box-shadow: 0 28px 50px -40px rgba(6, 16, 24, 0.65);
+  border: 1px solid rgba(12, 35, 64, 0.14);
+  box-shadow: none;
 }
 
 .fig-svg {
@@ -1537,13 +1652,13 @@ html.kraken-marketing {
   position: relative;
   display: grid;
   grid-template-columns: 1fr 1.15fr 1fr;
-  grid-template-rows: 4.85rem 4.85rem 4.85rem;
-  gap: 1.15rem 1.25rem;
+  grid-template-rows: 5.1rem 5.1rem 5.1rem;
+  gap: 1.2rem 1.35rem;
   align-items: center;
-  padding: 1.5rem;
-  background-color: #f7fafc;
-  background-image: radial-gradient(rgba(12, 35, 64, 0.2) 0.85px, transparent 0.95px);
-  background-size: 16px 16px;
+  padding: 1.7rem;
+  background-color: #f4f8fb;
+  background-image: radial-gradient(rgba(12, 35, 64, 0.16) 0.85px, transparent 0.95px);
+  background-size: 18px 18px;
 }
 
 .fig-wires {
@@ -1566,9 +1681,9 @@ html.kraken-marketing {
   position: relative;
   z-index: 1;
   margin: 0;
-  padding: 0.8rem 0.85rem;
+  padding: 0.9rem 0.95rem;
   background: #f7fafc;
-  border: 1px solid #b7c9d4;
+  border: 1px solid #c5d4e0;
   border-left-width: 4px;
   font-size: var(--kh-sm);
   font-weight: 600;
@@ -1618,6 +1733,22 @@ html.kraken-marketing {
 
 .fig-map {
   overflow: hidden;
+  border: none;
+  background: #d5e3ee;
+}
+
+.fig-map .fig-meta {
+  background: #f7fafc;
+}
+
+.study-map .fig-map {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.study-map .fig-svg {
+  flex: 1 1 auto;
 }
 
 .fig-map text {
@@ -1693,14 +1824,14 @@ html.kraken-marketing {
 }
 
 .study-map .fig {
-  border-right: none;
+  border: none;
   min-height: 100%;
 }
 
 .ledger-band {
-  padding: 5.75rem clamp(1.5rem, 5vw, 5.5rem) 6rem;
+  padding: 5.9rem clamp(1.5rem, 5vw, 5.5rem) 6.1rem;
   background: #f4f8fb;
-  border-top: 1px solid rgba(12, 35, 64, 0.12);
+  border-top: 1px solid rgba(12, 35, 64, 0.1);
 }
 
 .ledger {
@@ -1717,6 +1848,7 @@ html.kraken-marketing {
   flex-direction: column;
   gap: 1rem;
   background: #f4f8fb;
+  padding-bottom: 0.5rem;
 }
 
 .ledger-lead p {
@@ -1727,10 +1859,10 @@ html.kraken-marketing {
 .close-band {
   position: relative;
   background:
-    radial-gradient(70% 140% at 100% 120%, rgba(90, 150, 198, 0.2), transparent 58%),
+    radial-gradient(70% 140% at 100% 120%, rgba(90, 150, 198, 0.22), transparent 58%),
     #061018;
   color: #f7fafc;
-  padding: 6.25rem clamp(1.5rem, 5vw, 5.5rem) 5.5rem;
+  padding: 6.4rem clamp(1.5rem, 5vw, 5.5rem) 5.7rem;
 }
 
 .close-band::before {
@@ -1778,25 +1910,48 @@ html.kraken-marketing {
   }
 
   .waterline {
-    padding: 4.75rem 5vw 2.75rem;
+    padding: 4.4rem 5vw 0;
+  }
+
+  .waterline-path {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    margin-top: 2.4rem;
+  }
+
+  .waterline-path a {
+    min-height: 4.2rem;
+  }
+
+  .waterline-path a:nth-child(3),
+  .waterline-path a:nth-child(4) {
+    box-shadow: inset 0 1px 0 rgba(247, 250, 252, 0.14);
+  }
+
+  .waterline-path a:nth-child(3) {
+    padding-left: 0;
   }
 
   .study,
-  .study-map {
+  .study-map,
+  .study-returns {
     width: 100%;
     padding: 3.15rem 5vw;
   }
 
   .study:first-child {
-    padding-top: 1.25rem;
+    padding-top: 2.6rem;
+  }
+
+  .study-map {
+    padding: 0;
   }
 
   .study-map .study-copy {
-    padding-left: 0;
+    padding: 3.15rem 5vw 1.5rem;
   }
 
   .study-map .fig {
-    border-right: 1px solid rgba(12, 35, 64, 0.16);
+    border: none;
   }
 
   .ledger-lead {
@@ -1842,6 +1997,12 @@ html.kraken-marketing {
 }
 
 @media (max-width: 420px) {
+  .waterline-path a {
+    min-height: 3.6rem;
+    padding-top: 0.95rem;
+    padding-bottom: 0.95rem;
+  }
+
   .fig-graph {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: none;

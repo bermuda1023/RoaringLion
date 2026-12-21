@@ -93,10 +93,11 @@ function FrontierFigure() {
   return (
     <figure className="fig models-fig" aria-label="Efficient frontier of expected profit against tail risk, with the peak of the objective marked">
       <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
-        <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#e1ebf2" strokeWidth="1" />
-        <path d="M56 28 V292 H604" fill="none" stroke="#b7c9d4" strokeWidth="1.25" />
-        <path d="M88 268 C 168 258, 236 214, 312 154 S 412 62, 468 58 S 548 118, 592 198" fill="none" stroke="#0c2340" strokeWidth="2.4" />
-        <path d="M88 276 C 176 270, 248 236, 324 186 S 424 108, 484 104 S 556 156, 592 214" fill="none" stroke="#d4899e" strokeWidth="2.2" strokeDasharray="6 5" />
+        <rect width="640" height="340" fill="#f4f8fb" />
+        <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#d5e2ec" strokeWidth="1" />
+        <path d="M56 28 V292 H604" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
+        <path d="M88 268 C 168 258, 236 214, 312 154 S 412 62, 468 58 S 548 118, 592 198" fill="none" stroke="#0c2340" strokeWidth="2.5" />
+        <path d="M88 276 C 176 270, 248 236, 324 186 S 424 108, 484 104 S 556 156, 592 214" fill="none" stroke="#c46b86" strokeWidth="2.2" strokeDasharray="6 5" />
         <path d="M468 44 L472.2 56.2 L485 56.6 L474.6 64.4 L478.4 76.6 L468 69.4 L457.6 76.6 L461.4 64.4 L451 56.6 L463.8 56.2 Z" fill="#0c2340" />
         <path d="M312 154 L328 170 L312 186 L296 170 Z" fill="none" stroke="#0c2340" strokeWidth="1.6" />
       </svg>
@@ -115,9 +116,10 @@ function EulerFigure() {
   return (
     <figure className="fig models-fig" aria-label="Euler Co-TVaR slices of the portfolio tail, with a signed hedge credit">
       <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
+        <rect width="640" height="340" fill="#f4f8fb" />
         <path d="M220 40 V248" fill="none" stroke="#b7c9d4" strokeWidth="1.25" />
         <rect x="220" y="56" width="180" height="36" fill="#0c2340" />
-        <rect x="220" y="108" width="180" height="36" fill="#d4899e" />
+        <rect x="220" y="108" width="180" height="36" fill="#c46b86" />
         <rect x="140" y="160" width="80" height="36" fill="rgba(91, 180, 159, 0.22)" stroke="#5bb49f" strokeWidth="2.2" />
         <rect x="220" y="264" width="280" height="20" fill="#0c2340" />
         <path d="M500 40 V284" fill="none" stroke="#8aa0b3" strokeWidth="1" strokeDasharray="4 3.5" />
@@ -170,12 +172,13 @@ function SeverityFigure() {
   return (
     <figure className="fig models-fig" aria-label="Peaks-over-threshold survival curve above the threshold, with a reinstatement cap on annual expected loss">
       <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
-        <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#e1ebf2" strokeWidth="1" />
-        <path d="M56 28 V292 H604" fill="none" stroke="#b7c9d4" strokeWidth="1.25" />
+        <rect width="640" height="340" fill="#f4f8fb" />
+        <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#d5e2ec" strokeWidth="1" />
+        <path d="M56 28 V292 H604" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
         <path d="M168 36 V292" fill="none" stroke="#8aa0b3" strokeWidth="1.2" strokeDasharray="4 3.5" />
         <path d="M168 72 C 230 96, 320 168, 410 214 C 490 248, 560 266, 600 274" fill="none" stroke="#0c2340" strokeWidth="2.4" />
-        <path d="M168 72 C 240 88, 340 128, 430 168 C 510 200, 560 228, 600 242" fill="none" stroke="#d4899e" strokeWidth="2.2" />
-        <path d="M168 214 H600" fill="none" stroke="#5bb49f" strokeWidth="2" strokeDasharray="6 5" />
+        <path d="M168 72 C 240 88, 340 128, 430 168 C 510 200, 560 228, 600 242" fill="none" stroke="#c46b86" strokeWidth="2.2" />
+        <path d="M168 214 H600" fill="none" stroke="#3d9a86" strokeWidth="2" strokeDasharray="6 5" />
       </svg>
       <div className="fig-meta">
         <span className="swatch swatch-agg">Lognormal tail</span>
@@ -191,11 +194,12 @@ function WindFigure() {
   return (
     <figure className="fig models-fig" aria-label="Holland radial wind profile peaking at Rmax, with a stronger right-of-track curve">
       <svg className="fig-svg" viewBox="0 0 640 340" aria-hidden="true">
-        <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#e1ebf2" strokeWidth="1" />
-        <path d="M56 28 V292 H604" fill="none" stroke="#b7c9d4" strokeWidth="1.25" />
+        <rect width="640" height="340" fill="#f4f8fb" />
+        <path d="M56 92 H604 M56 160 H604 M56 228 H604" fill="none" stroke="#d5e2ec" strokeWidth="1" />
+        <path d="M56 28 V292 H604" fill="none" stroke="#8aa0b3" strokeWidth="1.25" />
         <path d="M248 40 V292" fill="none" stroke="#8aa0b3" strokeWidth="1.2" strokeDasharray="4 3.5" />
         <path d="M72 248 C 120 236, 168 168, 248 72 C 292 118, 360 176, 448 214 S 560 248, 592 258" fill="none" stroke="#0c2340" strokeWidth="2.4" />
-        <path d="M72 256 C 124 246, 176 188, 248 96 C 300 138, 372 196, 456 228 S 564 258, 592 266" fill="none" stroke="#d4899e" strokeWidth="2.2" />
+        <path d="M72 256 C 124 246, 176 188, 248 96 C 300 138, 372 196, 456 228 S 564 258, 592 266" fill="none" stroke="#c46b86" strokeWidth="2.2" />
         <circle cx="248" cy="72" r="5" fill="#0c2340" />
       </svg>
       <div className="fig-meta">
