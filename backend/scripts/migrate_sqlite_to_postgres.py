@@ -36,7 +36,7 @@ from app.db.database import (  # noqa: E402
     import_all_models,
 )
 
-EXPECTED_TABLE_COUNT = 48
+EXPECTED_TABLE_COUNT = 49
 _COPY_BATCH = 500
 
 
@@ -99,7 +99,7 @@ def destination_row_counts(engine: Engine, metadata: MetaData | None = None) -> 
 
 
 def run_alembic_upgrade(url: str) -> None:
-    """Apply Alembic head. Stamps when init_engine() already created the 48 tables."""
+    """Apply Alembic head. Stamps when init_engine() already created the 49 tables."""
     from alembic import command
     from alembic.config import Config
 

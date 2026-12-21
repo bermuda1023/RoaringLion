@@ -74,9 +74,10 @@ def _run_alembic(url: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_metadata_registers_all_48_tables():
+def test_metadata_registers_all_49_tables():
     import_all_models()
-    assert len(Base.metadata.tables) == 48
+    assert len(Base.metadata.tables) == 49
+    assert "fund_assumption_changes" in Base.metadata.tables
 
 
 def test_ignored_for_notes_compiles_false_on_postgres_and_sqlite():
@@ -161,7 +162,8 @@ def test_alembic_upgrade_head_on_fresh_sqlite(tmp_path):
     expected = set(Base.metadata.tables)
     assert expected <= names
     assert "alembic_version" in names
-    assert len(expected) == 48
+    assert len(expected) == 49
+    assert "fund_assumption_changes" in names
 
 
 def test_sqlite_to_postgres_copy_script_dry_run_and_parity(tmp_path):
@@ -241,7 +243,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
 
     dry = migrate.migrate(sqlite_url, POSTGRES_URL, dry_run=True)
     assert dry["dry_run"] is True
-    assert len(dry["tables"]) == 48
+    assert len(dry["tables"]) == 49
     assert dry["source_counts"]["contracts"] == 1
     assert dry["source_counts"]["lineage_links"] == 1
 
@@ -255,7 +257,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
     with stamped.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     stamped.dispose()
-    assert version == "0002"
+    assert version == "0003"
     upgrade_again = _run_alembic(POSTGRES_URL)
     assert upgrade_again.returncode == 0, upgrade_again.stdout + upgrade_again.stderr
 
@@ -333,7 +335,7 @@ def test_alembic_upgrade_stamps_schema_created_by_init_engine():
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     names = set(inspect(engine).get_table_names())
     engine.dispose()
-    assert version == "0002"
+    assert version == "0003"
     import_all_models()
     assert set(Base.metadata.tables) <= names
 

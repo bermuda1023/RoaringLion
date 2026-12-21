@@ -50,7 +50,7 @@ _POSTGRES_POOL_RECYCLE = 1800
 
 
 def import_all_models() -> None:
-    """Register every ORM table on Base.metadata (48 tables across three modules)."""
+    """Register every ORM table on Base.metadata (49 tables across three modules)."""
     from app.db import models as _models  # noqa: F401
     from app.db import program_changes as _program_changes  # noqa: F401
     from app.services import program_watch_store as _program_watch_store  # noqa: F401
