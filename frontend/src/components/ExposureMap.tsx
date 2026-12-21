@@ -143,6 +143,24 @@ export interface ExposureMapPoint {
   yoyPct?: number | null;
 }
 
+export interface HurricaneLandfall {
+  state: string;
+  category: number;
+  windKt: number;
+}
+
+export function hurricaneLandfallText(storm: {
+  landfallStatus?: string;
+  landfallLabel?: string;
+  landfallState?: string;
+  landfallCategory?: number;
+}): string {
+  if (storm.landfallLabel) return storm.landfallLabel;
+  if (storm.landfallStatus === 'unknown') return 'landfall unknown';
+  if (storm.landfallState) return `Cat ${storm.landfallCategory} ${storm.landfallState}`;
+  return 'no US landfall';
+}
+
 export interface HurricaneOverlayStorm {
   stormId: string;
   name: string;
@@ -150,6 +168,8 @@ export interface HurricaneOverlayStorm {
   landfallState: string;
   landfallCategory: number;
   landfallStatus?: 'landfall' | 'none' | 'unknown';
+  landfallLabel?: string;
+  landfalls?: HurricaneLandfall[];
   peakWindKt: number;
   peakWindMph: number;
   presetId: string;
@@ -464,6 +484,7 @@ export function ExposureMap({
     landfallCategory: number;
     landfallState: string;
     landfallStatus?: string;
+    landfallLabel?: string;
     peakWindKt: number;
     windKt: number;
     cat: number;
@@ -1107,6 +1128,7 @@ export function ExposureMap({
           landfallCategory: Number(props.landfallCategory ?? -1),
           landfallState: String(props.landfallState ?? ''),
           landfallStatus: String(props.landfallStatus ?? ''),
+          landfallLabel: String(props.landfallLabel ?? ''),
           peakWindKt: Number(props.peakWindKt ?? 0),
           windKt: Number(props.windKt ?? 0),
           cat: Number(props.cat ?? -1),
@@ -1448,6 +1470,7 @@ export function ExposureMap({
               landfallCategory: s.landfallCategory,
               landfallState: s.landfallState,
               landfallStatus: s.landfallStatus ?? '',
+              landfallLabel: s.landfallLabel ?? '',
               peakWindKt: s.peakWindKt,
               windKt: Math.max(a.windKt, b.windKt),
               cat: Math.max(a.category, b.category),
@@ -2036,12 +2059,7 @@ export function ExposureMap({
               {hoveredTrack.name} ({hoveredTrack.year})
             </div>
             <div style={{ color: '#64748b', fontSize: 10.5, marginTop: 1 }}>
-              Landfall:{' '}
-              {hoveredTrack.landfallStatus === 'unknown'
-                ? 'unknown'
-                : hoveredTrack.landfallState
-                  ? `${SAFFIR_SIMPSON_LABEL[hoveredTrack.landfallCategory] ?? '—'} · ${hoveredTrack.landfallState}`
-                  : 'none'}
+              Landfall: {hurricaneLandfallText(hoveredTrack)}
             </div>
             <div style={{ borderTop: '1px solid #e2e8f0', margin: '5px 0 4px' }} />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4, fontSize: 11 }}>
@@ -2113,17 +2131,13 @@ export function ExposureMap({
               display: 'flex',
               flexDirection: 'column',
               gap: 4,
-              maxWidth: 260,
+              maxWidth: 420,
             }}
           >
             {hurricaneStorm && (
               <div>
                 <div style={{ fontWeight: 700, color: '#0f172a' }}>
-                  {hurricaneStorm.name} ({hurricaneStorm.year}) · {hurricaneStorm.landfallStatus === 'unknown'
-                    ? 'landfall unknown'
-                    : hurricaneStorm.landfallState
-                      ? `Cat ${hurricaneStorm.landfallCategory} ${hurricaneStorm.landfallState}`
-                      : 'no US landfall'} ({hurricaneStorm.peakWindMph} mph)
+                  {hurricaneStorm.name} ({hurricaneStorm.year}) · {hurricaneLandfallText(hurricaneStorm)} ({hurricaneStorm.peakWindMph} mph)
                 </div>
                 <div style={{ display: 'flex', gap: 6, marginTop: 2, fontSize: 10, color: '#475569' }}>
                   <span><b style={{ color: '#dc2626' }}>■</b> 64kt</span>

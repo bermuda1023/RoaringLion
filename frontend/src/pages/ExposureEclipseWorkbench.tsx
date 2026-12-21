@@ -1987,7 +1987,7 @@ export function ExposureEclipseWorkbench({
       return {
         kind: 'HURRICANE' as const,
         hasOverlap,
-        title: `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · ${selectedStorm.landfallStatus === 'unknown' ? 'landfall unknown' : selectedStorm.landfallState ? `Cat ${selectedStorm.landfallCategory} ${selectedStorm.landfallState}` : 'no US landfall'} (${selectedStorm.peakWindMph} mph)`,
+        title: `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · ${selectedStorm.landfallLabel || (selectedStorm.landfallStatus === 'unknown' ? 'landfall unknown' : selectedStorm.landfallState ? `Cat ${selectedStorm.landfallCategory} ${selectedStorm.landfallState}` : 'no US landfall')} (${selectedStorm.peakWindMph} mph)`,
         exposedTivM: Math.round(exposedTivM),
         exposedFraction: Number(frac.toFixed(4)),
         windMph: selectedStorm.peakWindMph,

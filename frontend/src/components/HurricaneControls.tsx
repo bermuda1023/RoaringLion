@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { SAFFIR_SIMPSON_COLORS, type HurricaneOverlayStorm } from './ExposureMap';
+import { SAFFIR_SIMPSON_COLORS, hurricaneLandfallText, type HurricaneOverlayStorm } from './ExposureMap';
 
 const CURRENT_YEAR = new Date().getUTCFullYear();
 const MIN_YEAR = 1950;
@@ -179,18 +179,14 @@ export function HurricaneControls({
             value={activeStormId ?? ''}
             onChange={(e) => onSelectStorm(e.target.value || null)}
             aria-label="Select hurricane wind field"
-            style={{ fontSize: 11.5, padding: '2px 6px', maxWidth: 205 }}
+            style={{ fontSize: 11.5, padding: '2px 6px', maxWidth: 360 }}
           >
             <option value="">
               {loading ? 'Loading HURDAT2…' : `${storms.length} tracks — click map or pick…`}
             </option>
             {storms.map((s) => (
               <option key={s.stormId} value={s.stormId}>
-                {s.name} ({s.year}) · {s.landfallStatus === 'unknown'
-                  ? 'landfall unknown'
-                  : s.landfallState
-                    ? `Cat ${s.landfallCategory} ${s.landfallState}`
-                    : 'no US landfall'}
+                {s.name} ({s.year}) · {hurricaneLandfallText(s)}
               </option>
             ))}
           </select>

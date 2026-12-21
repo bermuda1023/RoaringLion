@@ -59,6 +59,7 @@ from app.exposure.hurdat2 import (
     fetch_hurdat2_catalog,
     affected_states_for_track,
     category_for_wind,
+    landfall_phrase,
     max_wind_mph_at_point,
     region_perils_for_states,
 )
@@ -544,8 +545,17 @@ def run_portfolio_stress_test(
                 if storm.landfall_status == "landfall"
                 else category_for_wind(storm.peak_wind_kt)
             )
-            event_title = event_title or f"Hurricane {storm.name} ({storm.year}) · Cat {max(0, title_cat)}"
-            states = affected_states_for_track(storm.track, landfall_state=storm.landfall_state)
+            if storm.landfall_status == "landfall" and len(storm.landfalls) > 1:
+                event_title = event_title or (
+                    f"Hurricane {storm.name} ({storm.year}) · {landfall_phrase(storm.landfalls, status=storm.landfall_status)}"
+                )
+            else:
+                event_title = event_title or f"Hurricane {storm.name} ({storm.year}) · Cat {max(0, title_cat)}"
+            states = affected_states_for_track(
+                storm.track,
+                landfall_state=storm.landfall_state,
+                landfall_states=tuple(lf.state for lf in storm.landfalls),
+            )
             inferred_rps = region_perils_for_states(states)
             inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
         else:
@@ -554,7 +564,11 @@ def run_portfolio_stress_test(
             storm = next((s for s in catalog if s.storm_id == "AL092022"), catalog[0])
             track_pts = storm.track
             event_title = event_title or f"Hurricane {storm.name} ({storm.year})"
-            states = affected_states_for_track(storm.track, landfall_state=storm.landfall_state)
+            states = affected_states_for_track(
+                storm.track,
+                landfall_state=storm.landfall_state,
+                landfall_states=tuple(lf.state for lf in storm.landfalls),
+            )
             inferred_rps = region_perils_for_states(states)
             inferred_regions = sorted({rp.rsplit("-", 1)[0] for rp in inferred_rps if "-" in rp})
     elif req.event_kind == "PRESET":

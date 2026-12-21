@@ -120,7 +120,7 @@ def test_hurdat2_wind_field_and_recon_api_endpoints():
     assert r_hurr.status_code == 200
     hurr = r_hurr.json()
     assert hurr["count"] >= 1
-    assert all(s["landfallState"] == "FL" for s in hurr["storms"])
+    assert all(any(lf["state"] == "FL" for lf in s["landfalls"]) for s in hurr["storms"])
 
     r_gen = client.post(
         "/api/exposure/overlays/wind-field/generate",

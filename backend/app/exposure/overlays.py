@@ -582,6 +582,7 @@ def list_hurricane_tracks(
         build_track_wind_swaths,
         category_for_wind,
         fetch_hurdat2_catalog,
+        landfall_phrase,
         preset_id_for_landfall,
         region_perils_for_states,
     )
@@ -598,7 +599,8 @@ def list_hurricane_tracks(
         effective_cat = s.landfall_category if s.landfall_category != -2 else peak_cat
         if landfall_only and s.landfall_category == -2:
             continue
-        if landfall_states and (not s.landfall_state or s.landfall_state not in landfall_states):
+        hit_states = {lf.state for lf in s.landfalls}
+        if landfall_states and not hit_states.intersection(landfall_states):
             continue
         if effective_cat < min_category:
             continue
@@ -609,7 +611,11 @@ def list_hurricane_tracks(
         if len(storms_out) >= max(1, min(limit, 500)):
             continue
 
-        affected_states = affected_states_for_track(s.track, landfall_state=s.landfall_state)
+        affected_states = affected_states_for_track(
+            s.track,
+            landfall_state=s.landfall_state,
+            landfall_states=tuple(lf.state for lf in s.landfalls),
+        )
         rps = region_perils_for_states(affected_states)
 
         from app.exposure.ibtracs import lookup_ibtracs_fields
@@ -655,6 +661,11 @@ def list_hurricane_tracks(
                 "landfallState": s.landfall_state or "",
                 "landfallCategory": s.landfall_category if s.landfall_status == "landfall" else -2,
                 "landfallStatus": s.landfall_status,
+                "landfallLabel": landfall_phrase(s.landfalls, status=s.landfall_status),
+                "landfalls": [
+                    {"state": lf.state, "category": lf.category, "windKt": lf.wind_kt}
+                    for lf in s.landfalls
+                ],
                 "peakWindKt": s.peak_wind_kt,
                 "peakWindMph": round(s.peak_wind_kt * KT_TO_MPH, 1),
                 "presetId": preset_id_for_landfall(s.landfall_state),

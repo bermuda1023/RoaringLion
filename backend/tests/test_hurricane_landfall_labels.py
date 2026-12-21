@@ -6,8 +6,10 @@ from pathlib import Path
 
 from app.exposure.hurdat2 import (
     affected_states_for_track,
+    landfall_phrase,
     parse_hurdat2,
     preset_id_for_landfall,
+    region_perils_for_states,
     state_for_point,
 )
 from app.exposure.state_geo import jurisdiction_for_landfall_record, state_containing
@@ -36,13 +38,20 @@ def test_andrew_and_ian_use_landfall_record_wind_and_keep_later_states():
     assert andrew.landfall_status == "landfall"
     assert andrew.landfall_state == "FL"
     assert andrew.landfall_category == 5  # L wind 145 kt, not a later Gulf peak
-    andrew_states = affected_states_for_track(andrew.track, landfall_state=andrew.landfall_state)
+    assert [(lf.state, lf.category) for lf in andrew.landfalls] == [("FL", 5), ("LA", 3)]
+    assert landfall_phrase(andrew.landfalls, status="landfall") == "Cat 5 FL · also Cat 3 LA"
+    andrew_states = affected_states_for_track(
+        andrew.track,
+        landfall_state=andrew.landfall_state,
+        landfall_states=tuple(lf.state for lf in andrew.landfalls),
+    )
     assert "FL" in andrew_states and "LA" in andrew_states
 
     ian = storms["AL092022"]
     assert ian.landfall_status == "landfall"
     assert ian.landfall_state == "FL"
     assert ian.landfall_category == 4  # strongest US L is 130 kt at Cayo Costa, not the 110 kt Keys L
+    assert [(lf.state, lf.category) for lf in ian.landfalls] == [("FL", 3), ("FL", 4), ("SC", 1)]
     ian_states = affected_states_for_track(ian.track, landfall_state=ian.landfall_state)
     assert "FL" in ian_states and "SC" in ian_states
     assert preset_id_for_landfall(ian.landfall_state) == "preset-ian-2022"
@@ -103,6 +112,37 @@ def test_frederic_landfall_category_uses_coast_crossing_wind():
     assert frederic.landfall_state == "AL"
     # 00Z fix is 115 kt and still offshore; interpolated coast wind is 105 kt, category 3.
     assert frederic.landfall_category == 3
+
+
+def test_multiple_us_landfalls_are_all_listed_and_the_headline_prefers_the_mainland():
+    storms = _storms()
+    hugo = storms["AL111989"]
+    assert [(lf.state, lf.category, lf.wind_kt) for lf in hugo.landfalls] == [
+        ("VI", 4, 120),
+        ("PR", 3, 110),
+        ("SC", 4, 120),
+    ]
+    assert hugo.landfall_state == "SC"
+    assert hugo.landfall_category == 4
+    assert landfall_phrase(hugo.landfalls, status="landfall") == "Cat 4 SC · also Cat 4 VI, Cat 3 PR"
+    assert preset_id_for_landfall(hugo.landfall_state) == "preset-ne-cat3"
+    states = affected_states_for_track(
+        hugo.track,
+        landfall_states=tuple(lf.state for lf in hugo.landfalls),
+    )
+    assert {"SC", "VI", "PR"} <= set(states)
+    perils = region_perils_for_states(states)
+    assert "US-SE-WS" in perils and "US-FL-WS" in perils
+
+    katrina = storms["AL122005"]
+    assert [(lf.state, lf.category) for lf in katrina.landfalls] == [("FL", 1), ("LA", 3)]
+    assert katrina.landfall_state == "LA"
+    assert landfall_phrase(katrina.landfalls, status="landfall") == "Cat 3 LA · also Cat 1 FL"
+
+    ida = storms["AL092021"]
+    assert [(lf.state, lf.category) for lf in ida.landfalls] == [("LA", 4)]
+    assert ida.landfall_state == "LA"
+    assert landfall_phrase(ida.landfalls, status="landfall") == "Cat 4 LA"
 
 
 def test_marco_shallow_louisiana_clip_is_not_a_landfall():

@@ -166,50 +166,53 @@ def coastline_crossings(
     track: Iterable[Any],
     *,
     territories_only: bool = False,
-) -> list[tuple[str, int, float, float, float]]:
-    """Return (state, wind_kt, lat, lon, inland_nm) where the track enters US land.
+) -> list[tuple[str, int, float, float, float, bool]]:
+    """Return (state, wind_kt, lat, lon, inland_nm, from_water) on entry to US land.
 
     ``inland_nm`` is the deepest densified sample inside that state on the
     crossing segment. Wind is interpolated to the coastline sample, not the
-    peak wind earlier on the segment. ``territories_only`` keeps PR/VI
-    crossings and ignores continental entry.
+    peak wind earlier on the segment. ``from_water`` is true when the centre
+    came in from offshore. A later crossing of a state border is not another
+    landfall. ``territories_only`` keeps PR/VI crossings and ignores
+    continental entry.
     """
     pts = list(track)
     if len(pts) < 2:
         st = state_containing(pts[0].lat, pts[0].lon) if pts else None
         if st and (not territories_only or st in TERRITORIES):
-            return [(st, int(pts[0].wind_kt), pts[0].lat, pts[0].lon, _inland_nm(pts[0].lat, pts[0].lon, st))]
+            return [(st, int(pts[0].wind_kt), pts[0].lat, pts[0].lon, _inland_nm(pts[0].lat, pts[0].lon, st), True)]
         return []
 
-    crossings: list[tuple[str, int, float, float, float]] = []
+    crossings: list[tuple[str, int, float, float, float, bool]] = []
     prev_state = state_containing(pts[0].lat, pts[0].lon)
     if prev_state and (not territories_only or prev_state in TERRITORIES):
         crossings.append(
-            (prev_state, int(pts[0].wind_kt), pts[0].lat, pts[0].lon, _inland_nm(pts[0].lat, pts[0].lon, prev_state))
+            (prev_state, int(pts[0].wind_kt), pts[0].lat, pts[0].lon, _inland_nm(pts[0].lat, pts[0].lon, prev_state), True)
         )
 
     for a, b in zip(pts, pts[1:]):
         samples = _densify_segment(a.lat, a.lon, b.lat, b.lon)
         last = max(len(samples) - 1, 1)
-        segment: list[tuple[str, int, float, float, float]] = []
+        segment: list[tuple[str, int, float, float, float, bool]] = []
         for i, (lat, lon) in enumerate(samples):
             st = state_containing(lat, lon)
             if st and st != prev_state and (not territories_only or st in TERRITORIES):
                 # A fix already on the coast is the landfall wind. Otherwise
                 # interpolate, so a decayed inland fix does not set the category
                 # and an earlier offshore peak is not used either.
+                from_water = prev_state is None
                 near = nearest_state(a.lat, a.lon, max_nm=CONUS_L_SNAP_NM)
-                if prev_state is None and near and near[0] == st:
+                if from_water and near and near[0] == st:
                     wind = int(a.wind_kt)
                 else:
                     frac = i / last
                     wind = int(round(a.wind_kt + (b.wind_kt - a.wind_kt) * frac))
-                segment.append((st, wind, lat, lon, 0.0))
+                segment.append((st, wind, lat, lon, 0.0, from_water))
             if st and segment and segment[-1][0] == st:
                 depth = _inland_nm(lat, lon, st)
                 prev = segment[-1]
                 if depth > prev[4]:
-                    segment[-1] = (prev[0], prev[1], prev[2], prev[3], depth)
+                    segment[-1] = (prev[0], prev[1], prev[2], prev[3], depth, prev[5])
             prev_state = st
         crossings.extend(segment)
     return crossings
