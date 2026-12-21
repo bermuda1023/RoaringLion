@@ -168,6 +168,7 @@ fn fold_event_nets(
 ) -> (Vec<f64>, Vec<f64>) {
     let mut aep = vec![0.0_f64; num_trials];
     let mut oep = vec![0.0_f64; num_trials];
+    let mut seen = vec![false; num_trials];
     for (&(trial_id, _), &net) in nets {
         if trial_id == 0 {
             continue;
@@ -177,8 +178,12 @@ fn fold_event_nets(
             continue;
         }
         aep[trial] += net;
-        if net > oep[trial] {
+        // The first event sets occurrence, even when that net is negative.
+        // A later event replaces it only when it is larger. A trial with no
+        // events stays at zero.
+        if !seen[trial] || net > oep[trial] {
             oep[trial] = net;
+            seen[trial] = true;
         }
     }
     (aep, oep)
@@ -733,5 +738,21 @@ mod tests {
         assert!((stv - tv).abs() < 1e-12);
         assert!((sco[0] - co_same[0]).abs() < 1e-12);
         assert!((sco[1] - co_same[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_fold_event_nets_keeps_a_negative_first_event() {
+        let mut nets = std::collections::HashMap::new();
+        // Trial ids are 1-based. A trial with no events stays at zero.
+        nets.insert((1u32, 1u64), -4.0);
+        nets.insert((2u32, 1u64), -6.0);
+        nets.insert((2u32, 2u64), -1.0);
+        let (aep, oep) = fold_event_nets(&nets, 3);
+        assert!((oep[0] - (-4.0)).abs() < 1e-12);
+        assert!((aep[0] - (-4.0)).abs() < 1e-12);
+        assert!((oep[1] - (-1.0)).abs() < 1e-12);
+        assert!((aep[1] - (-7.0)).abs() < 1e-12);
+        assert!(oep[2].abs() < 1e-12);
+        assert!(aep[2].abs() < 1e-12);
     }
 }

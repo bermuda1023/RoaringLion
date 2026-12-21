@@ -253,12 +253,14 @@ export interface LayerAllocationRow {
   limit: number;
   premium: number;
   signedLine: number;
-  el: number;
+  el: number | null;
+  noLossData?: boolean;
   expectedRip: number;
   standaloneTvar250: number;
   eulerCotvar250: number;
   diversificationCreditPct: number;
-  marginalRocPct: number;
+  marginalRocPct: number | null;
+  marginalRocNote?: string | null;
 }
 
 export interface PortfolioEpPoint {
@@ -308,6 +310,8 @@ export interface PortfolioRollupResponse {
   hedgeCount?: number;
   totalCapital: number;
   deployedCollateral: number;
+  deployedCapitalBasis?: string;
+  lossDataIncomplete?: boolean;
   capitalUtilizationPct?: number;
   capitalHeadroomM?: number;
   capitalExceeded?: boolean;
@@ -702,8 +706,9 @@ export interface OptimizerLayerCatalogItem {
   limit1xM: number;
   premium1xM: number;
   capital1xM?: number;
-  el1xM: number;
-  expectedProfit1xM: number;
+  el1xM: number | null;
+  noLossData?: boolean;
+  expectedProfit1xM: number | null;
   rolPct: number;
   layerStructure?: string;
   attachment1xM?: number | null;

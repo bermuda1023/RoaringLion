@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from app.engine.pricing_link import LAYER_NODE_TYPES, pricing_wired_layer_ids
 from app.models.enums import NodeType
 from app.models.phase1 import ContractFull
+from app.services.our_share import layer_hundred, layer_share
 
 DEFAULT_SWEEP_DAMAGE_RATIOS: tuple[float, ...] = (
     0.005, 0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50, 0.75, 1.00,
@@ -47,6 +48,8 @@ class LayerTerms:
     tower_index: int = 0
     # None is an unlimited annual cap. 0 is one occurrence limit for the year.
     reinstatements: float | None = None
+    # False when the count was not stored. Pricing must not treat that as unlimited or as one shot.
+    reinstatements_known: bool = True
 
     def __post_init__(self) -> None:
         if self.deductible < 0:
@@ -405,11 +408,42 @@ def _outcome(terms: LayerTerms, in_layer: float) -> LayerOutcome:
     )
 
 
+def apply_aggregate_year(losses: list[float], terms: LayerTerms) -> list[LayerOutcome]:
+    """One year of an aggregate XL. Each event sees the subject already used this year.
+
+    A single call to apply_layer has no memory of an earlier event, so two events in
+    one year were each priced as if the aggregate had not moved. This walks the year
+    the same way the kernel does: subject accumulates, and the layer pays the new
+    slice of the aggregate limit.
+    """
+    if terms.layer_type != NodeType.AGG_XL.value:
+        return [apply_layer(loss, terms) for loss in losses]
+    cum_subject = 0.0
+    cum_layer = 0.0
+    attachment = max(terms.deductible, 0.0)
+    outcomes: list[LayerOutcome] = []
+    for raw in losses:
+        gross = max(0.0, float(raw))
+        if gross <= 0.0 or (terms.franchise > 0.0 and gross < terms.franchise):
+            outcomes.append(_outcome(terms, 0.0))
+            continue
+        cum_subject += gross
+        target = min(max(cum_subject - attachment, 0.0), max(terms.limit, 0.0))
+        in_layer = max(target - cum_layer, 0.0)
+        cum_layer += in_layer
+        outcomes.append(_outcome(terms, in_layer))
+    return outcomes
+
+
 def apply_layer(gross_loss: float, terms: LayerTerms) -> LayerOutcome:
     """Run one gross loss ($M) through one layer."""
     gross = max(0.0, float(gross_loss))
     if terms.layer_type == NodeType.SURPLUS_SHARE.value:
         in_layer = _surplus_pre_share(gross, terms)
+    elif terms.layer_type in (NodeType.QUOTA_SHARE.value, NodeType.AGG_QUOTA_SHARE.value):
+        if terms.cession_share is None:
+            raise ValueError("Cession is missing. Enter the cession before this layer can be priced.")
+        in_layer = min(gross * terms.cession_share, terms.limit)
     elif terms.cession_share is not None:
         in_layer = min(gross * terms.cession_share, terms.limit)
     elif terms.is_ilw:
@@ -441,6 +475,11 @@ def apply_cascading_period(losses: list[float], tranches: list[LayerTerms]) -> l
     cum_used = [0.0] * len(tranches)
     annual_caps: list[float] = []
     for terms in tranches:
+        if not terms.reinstatements_known:
+            name = terms.name or terms.layer_id or "layer"
+            raise ValueError(
+                f"{name}: reinstatements are missing. Enter a count, or mark the layer Unlimited."
+            )
         if terms.reinstatements is None:
             annual_caps.append(float("inf"))
         else:
@@ -655,10 +694,10 @@ def _franchise_of(params: dict) -> float:
 
 
 def _reinstatements_of(params: dict) -> float | None:
-    """Missing reinstatements is one limit (0). A blank value is unlimited."""
-    if "reinstatements" not in params:
-        return 0.0
-    if _blank(params.get("reinstatements")):
+    """Unlimited is the stored choice. A number is that count. A missing key is not a count."""
+    if params.get("reinstatementsUnlimited") is True:
+        return None
+    if "reinstatements" not in params or _blank(params.get("reinstatements")):
         return None
     return float(params["reinstatements"])
 
@@ -670,7 +709,6 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
     with no Pricing Output still returns every financial layer.
     """
     terms: list[LayerTerms] = []
-    default_share = max(0.0, min(1.0, _to_float(contract.signed_line, 1.0)))
     wired = pricing_wired_layer_ids(contract.graph, contract.programme_id)
 
     def _kept(node_id: str) -> bool:
@@ -686,7 +724,8 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
         p = node.params or {}
         code = str(p.get("layerCode") or f"L{idx + 1}")
         label = str(p.get("labelName") or node.label or code)
-        share = max(0.0, min(1.0, _to_float(p.get("placedShare"), default_share)))
+        share_value, _, _ = layer_share(contract, node)
+        share = 0.0 if share_value is None else max(0.0, min(1.0, share_value))
         franchise = _franchise_of(p)
 
         if node.node_type == NodeType.OCC_XL:
@@ -726,7 +765,11 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
             for s_idx, sub in enumerate(sub_layers, start=1):
                 limit = _to_float(sub.get("occLimit"), 0.0)
                 attach = _to_float(sub.get("occAttachment"), 0.0)
-                sub_share = max(0.0, min(1.0, _to_float(sub.get("placedShare"), share)))
+                sub_share_raw = sub.get("placedShare")
+                sub_share = share if _blank(sub_share_raw) else max(0.0, min(1.0, _to_float(sub_share_raw, share)))
+                known = sub.get("reinstatementsUnlimited") is True or (
+                    "reinstatements" in sub and not _blank(sub.get("reinstatements"))
+                )
                 if limit > 0:
                     terms.append(
                         LayerTerms(
@@ -740,7 +783,8 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                             franchise=_franchise_of(sub),
                             tower_id=node.node_id,
                             tower_index=s_idx,
-                            reinstatements=_reinstatements_of(sub),
+                            reinstatements=_reinstatements_of(sub) if known else None,
+                            reinstatements_known=known,
                         )
                     )
         elif node.node_type == NodeType.SURPLUS_SHARE:
@@ -766,19 +810,20 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                     )
                 )
         elif node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
-            cession = _to_float(p.get("cessionShare"), 0.25)
-            event_cap = _to_float(p.get("eventCap"), 0.0) or _to_float(p.get("aggCap"), 0.0) or _to_float(contract.limit, 50.0)
-            if event_cap > 0:
+            hundred, _premium = layer_hundred(node)
+            cession_raw = p.get("cessionShare")
+            cession = None if _blank(cession_raw) else max(0.0, min(1.0, _to_float(cession_raw, 0.0)))
+            if hundred is not None and hundred > 0:
                 terms.append(
                     LayerTerms(
                         deductible=0.0,
-                        limit=event_cap,
+                        limit=hundred,
                         share=share,
                         name=label,
                         layer_id=node.node_id,
                         layer_code=code,
                         layer_type=node.node_type.value,
-                        cession_share=max(0.0, min(1.0, cession)),
+                        cession_share=cession,
                     )
                 )
         elif node.node_type == NodeType.ILW_OPTION:
@@ -814,11 +859,14 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
         trigger_type = str(ilw_spec.get("triggerType") or "BINARY") if fallback_is_ilw else None
         ex_raw = ilw_spec.get("exhaustionBn") if fallback_is_ilw else None
         exhaustion_bn = _to_float(ex_raw, 0.0) if ex_raw not in (None, "") else None
+        programme_share, _, _ = layer_share(contract, None)
+        if programme_share is None:
+            return terms
         terms.append(
             LayerTerms(
                 deductible=max(0.0, _to_float(contract.attachment, 0.0)),
                 limit=_to_float(contract.limit, 0.0),
-                share=default_share,
+                share=max(0.0, min(1.0, programme_share)),
                 name=contract.programme_name,
                 layer_id=f"lyr-{contract.programme_id}",
                 layer_code="L1",

@@ -29,12 +29,14 @@ def test_all_48_seeded_programmes_have_exposures_and_dossier_link():
     r_clients = client.get("/api/exposure/clients")
     assert r_clients.status_code == 200
     ee_clients = r_clients.json()
-    assert len(ee_clients) == len(contracts)
+    # All is the active book. Expired, declined, and NTU stay out unless named.
+    active = [c for c in contracts if c["status"] not in {"EXPIRED", "DECLINED", "NTU"}]
+    assert len(ee_clients) == len(active)
 
     from app.exposure.stored_exposure import is_seeded_demo_programme
 
     by_prog = {c["programmeId"]: c for c in ee_clients}
-    for c in contracts:
+    for c in active:
         pid = c["programmeId"]
         assert pid in by_prog, f"Missing Exposure Eclipse record for {pid}"
         rec = by_prog[pid]
@@ -366,6 +368,16 @@ def test_regression_ilw_attaches_on_industry_index_units():
             label="FL $40B Binary ILW",
             params={"layerCode": "L3", "limit": 25.0, "trigger": 40.0, "triggerType": "BINARY", "placedShare": 1.0},
             position={"x": 600, "y": 400},
+        )
+    )
+    # A programme that already has Pricing Outputs only prices layers wired to one.
+    mixed.graph.nodes.append(
+        GraphNodeSpec(
+            node_id="px-ilw-mixed",
+            node_type=NodeType.PRICING_OUTPUT,
+            label="ILW price",
+            params={"contractId": mixed.programme_id, "layerNodeId": "lyr-ilw-mixed"},
+            position={"x": 760, "y": 400},
         )
     )
     mixed_res = push_exposure_through_layers(

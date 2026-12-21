@@ -403,12 +403,14 @@ class LayerAllocationRow(CamelModel):
     limit: float
     premium: float
     signed_line: float
-    el: float
+    el: float | None = None
+    no_loss_data: bool = False
     expected_rip: float
     standalone_tvar_250: float
     euler_cotvar_250: float
     diversification_credit_pct: float
-    marginal_roc_pct: float
+    marginal_roc_pct: float | None = None
+    marginal_roc_note: str | None = None
 
 
 class CdfPoint(CamelModel):
@@ -471,6 +473,8 @@ class PortfolioRollupResponse(CamelModel):
     hedge_count: int = 0
     total_capital: float
     deployed_collateral: float
+    deployed_capital_basis: str = "Hedges included"
+    loss_data_incomplete: bool = False
     capital_utilization_pct: float = 0.0
     capital_headroom_m: float = 0.0
     capital_exceeded: bool = False

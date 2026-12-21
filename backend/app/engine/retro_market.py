@@ -38,8 +38,10 @@ RETRO_QUOTE_STEP_M = 5.0
 # stays out of the retro book and the UNL snapshot. Rev 7 reads collateral yield,
 # the management fee, the performance fee, and the hurdle from fund settings.
 # Each is 0% until saved, so the retro waterfall no longer assumes 4.5%, 1.5%,
-# 15%, or 8%.
-RETRO_ENGINE_REV = 7
+# 15%, or 8%. Rev 8 is the same shared figure revision as the solver: signed
+# retro net, unknown expected loss when the loss file is missing, and no silent
+# 100% share, unlimited reinstatement, or 25% cession.
+RETRO_ENGINE_REV = 8
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(

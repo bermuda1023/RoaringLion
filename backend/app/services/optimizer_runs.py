@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException
 from app.db.database import get_session
 from app.db.models import OptimizerSavedRunRecord
 from app.services.fund_assumptions import load_fund_assumptions, rates_record, result_is_out_of_date
+from app.services.result_context import context_is_out_of_date, stamp_result_context
 from app.models.common import CamelModel
 
 # Same set as OptimizerObjective. Listed here so saving a run does not import the solver.
@@ -185,6 +186,9 @@ class SavedOptimizerRun(SaveOptimizerRunRequest):
     run_id: str
     saved_at: str
     out_of_date: bool = False
+    solver_engine_rev: int | None = None
+    retro_engine_rev: int | None = None
+    book_fingerprint: str | None = None
 
 
 def _iso(moment: datetime) -> str:
@@ -206,7 +210,14 @@ def _stored(run_id: str, saved_at: datetime, body: SaveOptimizerRunRequest) -> S
 def _from_row(rec: OptimizerSavedRunRecord) -> SavedOptimizerRun:
     run = SavedOptimizerRun.model_validate(json.loads(rec.payload_json or "{}"))
     current = load_fund_assumptions()
-    return run.model_copy(update={"out_of_date": result_is_out_of_date(run.fund_assumptions, current)})
+    stale = result_is_out_of_date(run.fund_assumptions, current) or context_is_out_of_date(
+        {
+            "solverEngineRev": run.solver_engine_rev,
+            "retroEngineRev": run.retro_engine_rev,
+            "bookFingerprint": run.book_fingerprint,
+        }
+    )
+    return run.model_copy(update={"out_of_date": stale})
 
 
 def _find_by_client_request(client_request_id: str) -> SavedOptimizerRun | None:
@@ -235,6 +246,14 @@ def save_optimizer_run(body: SaveOptimizerRunRequest) -> SavedOptimizerRun:
     saved_at = datetime.now(timezone.utc)
     saved = _stored(run_id, saved_at, body)
     payload = saved.model_dump(mode="json", by_alias=True)
+    stamp_result_context(payload)
+    saved = saved.model_copy(
+        update={
+            "solver_engine_rev": payload["solverEngineRev"],
+            "retro_engine_rev": payload["retroEngineRev"],
+            "book_fingerprint": payload["bookFingerprint"],
+        }
+    )
     with get_session() as db:
         db.add(
             OptimizerSavedRunRecord(

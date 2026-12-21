@@ -518,7 +518,10 @@ def evaluate_programme(programme_id: str) -> DagEvalResponse:
         c = CONTRACT_STORE.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
-        resp, _, _ = _evaluate_contract(c, LINEAGE)
+        try:
+            resp, _, _ = _evaluate_contract(c, LINEAGE)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return resp
 
 

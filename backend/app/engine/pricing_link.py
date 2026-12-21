@@ -79,6 +79,7 @@ class RollupLayerEntry:
     occ_vec_1x: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
     # Fraction of gross premium. Zero when the layer did not record brokeragePct.
     brokerage_pct: float = 0.0
+    no_loss_data: bool = False
 
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
@@ -151,21 +152,35 @@ def cascade_participation(node: Any, default_share: float) -> tuple[float, float
     return share, prem_100, prem_placed, lim_100, lim_placed
 
 
-def _layer_share_and_premium(node: Any, default_signed: float = 1.0) -> tuple[float, float]:
+def _kernel_share(node: Any, programme: Any = None, default_signed: float = 1.0) -> float:
+    """The share the kernel applied. A quote with no placed line is priced at its estimate."""
+    if programme is not None and node.node_type != NodeType.CASCADING_TOWER:
+        from app.services.our_share import layer_share
+
+        share, basis, _label = layer_share(programme, node)
+        stored = _opt_float(node.params.get("placedShare"))
+        if basis == "ESTIMATED_SIGNED" and share is not None and (stored is None or stored <= 1e-12):
+            return float(share)
+    explicit = _opt_float(node.params.get("placedShare"))
+    return default_signed if explicit is None else explicit
+
+
+def _layer_share_and_premium(
+    node: Any,
+    default_signed: float = 1.0,
+    programme: Any = None,
+) -> tuple[float, float]:
     """Share the kernel applied, and deposit at 100% of limit.
 
-    A missing placed share is the kernel default of 1.0 unless the caller passes the
-    programme signed line as the booked share. A cascading tower uses each tranche's
-    own placed share. When those shares agree, that share is returned. When they
-    differ, the share is the limit-weighted average of the tranches.
+    A missing placed share is the caller's booked share. A quote whose placed
+    share is zero is priced at its estimated line, which is the share the kernel
+    used. A cascading tower uses each tranche's own placed share.
     """
     p = node.params
     if node.node_type == NodeType.CASCADING_TOWER:
         share, prem_100, _, _, _ = cascade_participation(node, default_signed)
         return share, prem_100
-    explicit = _opt_float(p.get("placedShare"))
-    share = default_signed if explicit is None else explicit
-    return share, _safe_float(p.get("depositPremium"), 0.0)
+    return _kernel_share(node, programme, default_signed), _safe_float(p.get("depositPremium"), 0.0)
 
 
 def _node_brokerage_pct(node: Any, *, is_hedge: bool) -> float:
@@ -345,6 +360,7 @@ def compute_pricing_economics(
     *,
     view: str = "ADJUSTED",
     modelling_programme_id: str | None = None,
+    programme: Any = None,
 ) -> PricingEconomics:
     """Losses arriving at the node are already at the upstream layer's placed share; restate them at
     100% and re-apply the linked contract's signed line so a different contract can be priced
@@ -357,7 +373,7 @@ def compute_pricing_economics(
     if len(in_edges) == 1 and layer_inputs:
         e = layer_inputs[0]
         src = nodes_by_id[e.source]
-        share, upstream_premium = _layer_share_and_premium(src)
+        share, upstream_premium = _layer_share_and_premium(src, programme=programme)
         upstream_share = share * e.sign * e.weight
         if link.source == "LINKED":
             lim, att = _layer_limit_attachment(src)

@@ -94,6 +94,10 @@ def layer_hundred(node: Any) -> tuple[float | None, float | None]:
     if limit_key is None and kind not in ("SURPLUS_SHARE",):
         limit_key = "occLimit"
     limit = _opt(params.get(limit_key)) if limit_key else None
+    if limit is None and kind in ("QUOTA_SHARE", "AGG_QUOTA_SHARE"):
+        # The aggregate cap is the 100% limit. The event cap is that limit only when
+        # no aggregate cap was stored. A missing cap stays missing: nothing invents 50.
+        limit = _opt(params.get("eventCap"))
     if limit is None and kind not in _LAYER_LIMIT_KEYS and kind != "SURPLUS_SHARE":
         limit = _opt(params.get("limit"))
     if kind == "SURPLUS_SHARE":

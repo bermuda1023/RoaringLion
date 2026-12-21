@@ -15,8 +15,10 @@ from pydantic import Field
 from app.db.database import get_session
 from app.db.models import BookRetroCurveRecord
 from app.engine.optimizer import RetroMarketPoint
-from app.engine.retro_market import DEFAULT_CURVES
+from app.engine.retro_market import DEFAULT_CURVES, RETRO_ENGINE_REV
 from app.models.common import CamelModel
+from app.services.optimizer_dispatch import SOLVER_ENGINE_REV
+from app.services.result_context import book_fingerprint
 
 UNL_BOOK_ID = "fund-main-j27"
 
@@ -30,6 +32,7 @@ class BookRetroCurves(CamelModel):
     book_id: str
     aggregate: list[RetroMarketPoint]
     occurrence: list[RetroMarketPoint]
+    out_of_date: bool = False
 
 
 def _fallback(structure: str) -> list[RetroMarketPoint]:
@@ -56,7 +59,13 @@ def _from_row(rec: BookRetroCurveRecord) -> BookRetroCurves:
     raw = json.loads(rec.curves_json or "{}")
     aggregate = [RetroMarketPoint.model_validate(p) for p in raw.get("aggregate") or []]
     occurrence = [RetroMarketPoint.model_validate(p) for p in raw.get("occurrence") or []]
-    return _document(rec.book_id, aggregate, occurrence)
+    document = _document(rec.book_id, aggregate, occurrence)
+    current = (
+        raw.get("solverEngineRev") == SOLVER_ENGINE_REV
+        and raw.get("retroEngineRev") == RETRO_ENGINE_REV
+        and raw.get("bookFingerprint") == book_fingerprint()
+    )
+    return document.model_copy(update={"out_of_date": not current})
 
 
 def load_book_retro_curves(book_id: str) -> BookRetroCurves:
@@ -74,6 +83,9 @@ def save_book_retro_curves(book_id: str, body: BookRetroCurvesWrite) -> BookRetr
         {
             "aggregate": [p.model_dump(by_alias=True) for p in saved.aggregate],
             "occurrence": [p.model_dump(by_alias=True) for p in saved.occurrence],
+            "solverEngineRev": SOLVER_ENGINE_REV,
+            "retroEngineRev": RETRO_ENGINE_REV,
+            "bookFingerprint": book_fingerprint(),
         }
     )
     with get_session() as db:

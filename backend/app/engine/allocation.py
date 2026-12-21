@@ -92,6 +92,7 @@ class RetroAllocationResponse(CamelModel):
     currency: str
     compute_ms: float
     retro_cost_conservation_error: float
+    loss_data_incomplete: bool = False
     waterfall: FundWaterfallSummary
     layers: list[GrossNetLayerRow]
     manifest: RunManifest
@@ -237,7 +238,9 @@ def compute_gross_net_retro_allocation(
     retro_rec_vec, _, _ = evaluate_ilw_trial_payouts(ind_yelt, retro_req)
     retro_prem = req.retro_ilw_limit_m * req.retro_ilw_rol
     exp_retro_rec = float(np.mean(retro_rec_vec))
-    net_port = np.maximum(gross_port - retro_rec_vec, 0.0)
+    # A recovery larger than the gross loss stays negative. The layer scale below
+    # is still capped at the gross, so one layer is not given more than it lost.
+    net_port = gross_port - retro_rec_vec
 
     # Gross & Net Euler Co-TVaR (1-in-250)
     _, gross_tvar_250, gross_co = rle.euler_cotvar(np.ascontiguousarray(mat, dtype=np.float64), 250.0)
@@ -414,5 +417,8 @@ def compute_gross_net_retro_allocation(
         retro_cost_conservation_error=conservation_err,
         waterfall=waterfall,
         layers=rows,
+        loss_data_incomplete=any(
+            not str(getattr(p, "sim_set_id", "") or "").strip() for p in programmes
+        ),
         manifest=manifest,
     )

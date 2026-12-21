@@ -414,8 +414,8 @@ def test_zero_line_cascading_tower(shapes, sub_shares, programme_line, expect_sh
     their own lines, and the reported share is the limit-weighted average."""
     def tower(shares):
         subs = [
-            {"occLimit": 20.0, "occAttachment": 40.0, "depositPremium": 3.0},
-            {"occLimit": 20.0, "occAttachment": 60.0, "depositPremium": 2.0},
+            {"occLimit": 20.0, "occAttachment": 40.0, "depositPremium": 3.0, "reinstatements": 1},
+            {"occLimit": 20.0, "occAttachment": 60.0, "depositPremium": 2.0, "reinstatements": 1},
         ]
         layers = [{**sub, **({} if share is None else {"placedShare": share})} for sub, share in zip(subs, shares)]
         return GraphNodeSpec(node_id=shapes.zero, node_type=NodeType.CASCADING_TOWER, label="Tower", params={"layers": layers})

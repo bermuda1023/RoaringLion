@@ -413,6 +413,7 @@ class BurnCostResponse(CamelModel):
     ex_largest_burn_m: float
     burning_cost_rate_pct: float
     modelled_el_m: float | None = None
+    no_loss_data: bool = False
     credibility_blended_el_m: float | None = None
     recommended_technical_rol_pct: float | None = None
     yearly_rows: list[YearlyBurnRow]
@@ -447,14 +448,11 @@ def _blank_param(raw: Any) -> bool:
     return raw is None or (isinstance(raw, str) and not raw.strip())
 
 
-def _kernel_placed_share(raw: Any) -> float:
-    """Share the deterministic kernel applies. A blank placedShare is 1.0, not the signed line."""
-    if _blank_param(raw):
-        return 1.0
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return 1.0
+def _kernel_placed_share(raw: Any, *, where: str = "layer") -> float:
+    """Share the deterministic kernel applies. A blank share is an error, not 100%."""
+    from app.services.layer_terms import placed_share_or_error
+
+    return placed_share_or_error({"placedShare": raw}, where=where)
 
 
 def _node_limit_100(node: Any) -> float:
@@ -478,9 +476,9 @@ def _node_limit_100(node: Any) -> float:
 def _placed_limit_m(programme: ProgrammeDeal, wired: set[str] | None) -> float:
     """Limit on the same placed share the deterministic run cedes.
 
-    ``placedShare=1.0`` (and a blank share, which the kernel treats as 1.0) is a 100% cession,
-    so the rate uses the 100% limit. A fractional placed share uses that fraction of the 100%
-    limit. Hypotheticals store ``ProgrammeDeal.limit`` on the 100% treaty, the same as a real deal.
+    A stored placed share, including 1.0, is the cession the rate uses. A blank share is
+    an error. A fractional placed share uses that fraction of the 100% limit. Hypotheticals
+    store ``ProgrammeDeal.limit`` on the 100% treaty, the same as a real deal.
     """
     chosen = [
         node

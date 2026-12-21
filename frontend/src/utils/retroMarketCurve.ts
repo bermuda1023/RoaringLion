@@ -8,6 +8,7 @@ export interface RetroCurvePoint {
 export interface RetroMarketCurves {
   aggregate: RetroCurvePoint[];
   occurrence: RetroCurvePoint[];
+  outOfDate?: boolean;
 }
 
 /** The UNL book the Retro & Scenarios chart belongs to. */
@@ -148,11 +149,12 @@ export function retroCurvesUrl(bookId = RETRO_BOOK_ID): string {
 
 /** Load the chart saved on the book. Browser storage is not consulted. */
 export async function fetchRetroCurves(bookId = RETRO_BOOK_ID): Promise<RetroMarketCurves> {
-  const doc = await fetchJson<Partial<RetroMarketCurves> | null>(retroCurvesUrl(bookId));
+  const doc = await fetchJson<(Partial<RetroMarketCurves> & { outOfDate?: boolean }) | null>(retroCurvesUrl(bookId));
   const raw = doc && typeof doc === 'object' ? doc : {};
   return {
     aggregate: normalizeCurve(raw.aggregate, DEFAULT_RETRO_CURVES.aggregate),
     occurrence: normalizeCurve(raw.occurrence, DEFAULT_RETRO_CURVES.occurrence),
+    outOfDate: raw.outOfDate === true,
   };
 }
 

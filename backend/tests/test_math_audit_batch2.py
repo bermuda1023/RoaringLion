@@ -131,6 +131,7 @@ def _xl(node_id: str, limit: float, premium: float, share: float) -> GraphNodeSp
             "occAttachment": 0.0,
             "placedShare": share,
             "depositPremium": premium,
+            "reinstatements": 1,
         },
     )
 
@@ -178,9 +179,9 @@ def _book_row(**overrides) -> dict:
     return row
 
 
-def test_engine_revisions_are_seven():
-    assert SOLVER_ENGINE_REV == 7
-    assert RETRO_ENGINE_REV == 7
+def test_engine_revisions_are_eight():
+    assert SOLVER_ENGINE_REV == 8
+    assert RETRO_ENGINE_REV == 8
 
 
 def test_m04_package_layer_accepts_proportional_and_ilw(monkeypatch):

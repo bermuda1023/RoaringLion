@@ -62,7 +62,12 @@ MODAL_FUNCTION_NAME = "run_optimizer_job"
 # prior-year layer. Rev 6 counts only Bound layers on a Bound deal. Rev 7 reads
 # gross collateral yield and the management fee from fund settings. Both are 0%
 # until saved, so fund return and planning profit no longer add a built-in 3%.
-SOLVER_ENGINE_REV = 7
+# Rev 8 is the shared figure revision: tail counts round half away from zero,
+# a retro recovery can leave a signed net, a missing reinstatement count or
+# cession is an error, a missing share is not replaced with 100%, and a layer
+# with no loss file has an unknown expected loss. The bound-layer deal total
+# from rev 6 stays in this revision.
+SOLVER_ENGINE_REV = 8
 # After a stale worker is seen, skip it for this long so the next run does not pay for
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0

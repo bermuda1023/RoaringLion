@@ -1030,6 +1030,7 @@ class PlanPortfolioKpiPack(CamelModel):
     gross_premium_m: float
     net_premium_m: float
     expected_loss_m: float
+    expected_loss_incomplete: bool = False
     expected_profit_m: float
     mean_roc_pct: float
     deployed_capital_m: float
@@ -1435,6 +1436,7 @@ def evaluate_current_vs_planned_variance(
         net_p = float(rollup.net_premium if getattr(rollup, "net_premium", None) is not None else rollup.gross_premium)
         prof = float(getattr(rollup, "expected_net_profit", getattr(rollup, "expected_profit", 0.0)))
         el = float(getattr(rollup, "expected_net_loss", getattr(rollup, "expected_loss", 0.0)))
+        loss_incomplete = any(not str(getattr(deal, "sim_set_id", "") or "").strip() for deal in programmes)
         return PlanPortfolioKpiPack(
             label=lbl,
             deal_count=len(programmes),
@@ -1443,6 +1445,7 @@ def evaluate_current_vs_planned_variance(
             gross_premium_m=round(float(rollup.gross_premium), 3),
             net_premium_m=round(net_p, 3),
             expected_loss_m=round(el, 3),
+            expected_loss_incomplete=loss_incomplete,
             expected_profit_m=round(prof, 3),
             mean_roc_pct=round(float(rollup.mean_roc_pct), 2),
             deployed_capital_m=round(float(rollup.deployed_collateral), 3),

@@ -145,8 +145,8 @@ export function PortfolioReturnsView({
     },
     {
       label: 'Expected Loss (Net)',
-      gross: fmtMoneyM(withoutHedges.expectedLoss, 2),
-      net: fmtMoneyM(withHedges.expectedLoss, 2),
+      gross: withoutHedges.lossDataIncomplete ? 'unknown' : fmtMoneyM(withoutHedges.expectedLoss, 2),
+      net: withHedges.lossDataIncomplete ? 'unknown' : fmtMoneyM(withHedges.expectedLoss, 2),
       delta: fmtMoneyM(withHedges.expectedLoss - withoutHedges.expectedLoss, 2, { signed: true }),
       grossN: withoutHedges.expectedLoss,
       netN: withHedges.expectedLoss,
@@ -424,13 +424,19 @@ export function PortfolioReturnsView({
               <div
                 className="kpi"
                 data-testid="deployed-capital-kpi"
-                title="Auto-calculated: Σ max(0, (Limit − Deposit Premium) × Signed Line) for assumed layers + Σ Hedge Premium × Signed Line for hedge positions"
+                title="Assumed layers: max(0, limit − premium) × line. Hedges: premium × line. The same formula with hedges in the book and with hedges left out."
               >
-                <div className="kpi-label">Deployed Capital (Auto)</div>
+                <div className="kpi-label">
+                  {mode === 'without' ? 'Deployed capital, long only' : 'Deployed capital, hedges included'}
+                </div>
                 <div className="kpi-val" style={{ color: capitalExceeded ? 'var(--negative)' : 'var(--text-strong)' }}>
                   {fmtMoneyM(deployedCapitalM, 2)}
                 </div>
                 <div className="kpi-sub">
+                  {mode === 'without'
+                    ? `With hedges ${fmtMoneyM(withHedges.deployedCollateral, 2)}`
+                    : `Long only ${fmtMoneyM(withoutHedges.deployedCollateral, 2)}`}
+                  {' · '}
                   {fmtPct(capitalUtilPct, 1)} of {fmtMoneyM(totalCapital, 0)} ·{' '}
                   {capitalExceeded
                     ? `Over by ${fmtMoneyM(Math.abs(capitalHeadroomM), 1)}`
@@ -972,7 +978,9 @@ export function PortfolioReturnsView({
                       </td>
                       <td className="num">{fmtMoneyM(row.limit, 1)}</td>
                       <td className="num">{fmtMoneyM(row.premium, 2)}</td>
-                      <td className="num">{fmtMoneyM(row.el, 2)}</td>
+                      <td className="num" title={row.noLossData ? 'No loss file. Expected loss is unknown, not zero.' : undefined}>
+                        {row.el == null ? 'unknown' : fmtMoneyM(row.el, 2)}
+                      </td>
                       <td className="num">{fmtMoneyM(row.expectedRip, 2)}</td>
                       <td className="num">{fmtMoneyM(row.standaloneTvar250, 2)}</td>
                       <td
@@ -982,8 +990,12 @@ export function PortfolioReturnsView({
                         {fmtMoneyM(row.eulerCotvar250, 2)}
                       </td>
                       <td className="num">{fmtPct(row.diversificationCreditPct, 1)}</td>
-                      <td className="num" style={{ color: 'var(--accent)', fontWeight: 600 }}>
-                        {fmtPct(row.marginalRocPct, 1)}
+                      <td
+                        className="num"
+                        style={{ color: 'var(--accent)', fontWeight: 600 }}
+                        title={row.marginalRocNote === 'n/m' ? 'Marginal return is not meaningful at this Co-TVaR.' : undefined}
+                      >
+                        {row.marginalRocPct == null ? 'n/m' : fmtPct(row.marginalRocPct, 1)}
                       </td>
                     </tr>
                   ))}

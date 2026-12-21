@@ -263,7 +263,7 @@ def test_m17_hedge_is_signed_and_relief_is_not_clamped():
                 node_id="xl",
                 node_type=NodeType.OCC_XL,
                 label="XL",
-                params={"occLimit": 10.0, "occAttachment": 50.0, "placedShare": 1.0, "depositPremium": 10.0, "status": "BOUND"},
+                params={"occLimit": 10.0, "occAttachment": 50.0, "placedShare": 1.0, "depositPremium": 10.0, "reinstatements": 1, "status": "BOUND"},
             ),
         ],
         [_edge("src", "xl")],

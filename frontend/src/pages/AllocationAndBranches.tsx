@@ -145,6 +145,11 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
             {String((curvesQ.error as Error | null)?.message ?? (pointsQ.error as Error | null)?.message ?? saveError)}
           </div>
         )}
+        {curves?.outOfDate && (
+          <p className="deal-sub" role="status">
+            This saved retro curve is out of date. It is not the current market. Saving the chart again marks the new curve current.
+          </p>
+        )}
         {curves ? (
           <div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
@@ -222,6 +227,11 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
         )}
         {alloc && (
           <>
+            {alloc.lossDataIncomplete && (
+              <p className="deal-sub" role="status">
+                A deal in this book has no loss file. Its expected loss is unknown, not zero.
+              </p>
+            )}
             <div className="grid-kpi">
               <div className="kpi" title="Expected Return on Fund Capital before outwards retrocession costs and recoveries.">
                 <div className="kpi-label">Gross Mean ROC</div>
