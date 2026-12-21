@@ -40,35 +40,32 @@ def isolated_db(tmp_path):
 def test_direct_connection_ignores_a_forged_forwarding_header():
     assert (
         client_address(
-            peer="203.0.113.7",
-            forwarded_for="198.51.100.9",
-            connecting_ip="198.51.100.20",
+            peer="8.8.8.8",
+            forwarded_for="1.1.1.1",
+            connecting_ip="9.9.9.9",
         )
-        == "203.0.113.7"
+        == "8.8.8.8"
     )
 
 
 def test_trusted_proxy_uses_the_rightmost_public_forwarded_address():
-    assert (
-        client_address(peer="10.0.0.5", forwarded_for="198.51.100.9, 203.0.113.7")
-        == "203.0.113.7"
-    )
+    assert client_address(peer="10.0.0.5", forwarded_for="1.1.1.1, 8.8.8.8") == "8.8.8.8"
 
 
 def test_cloudflare_header_wins_over_a_spoofed_forwarded_list():
     assert (
         client_address(
             peer="10.0.0.5",
-            forwarded_for="203.0.113.7",
-            connecting_ip="2001:db8::7",
+            forwarded_for="1.1.1.1",
+            connecting_ip="2606:4700:4700::1111",
         )
-        == "2001:db8::7"
+        == "2606:4700:4700::1111"
     )
 
 
 def test_ipv6_and_mapped_ipv4_are_normalised():
-    assert client_address(peer="2001:db8::7") == "2001:db8::7"
-    assert client_address(peer="::ffff:203.0.113.7") == "203.0.113.7"
+    assert client_address(peer="2606:4700:4700::1111") == "2606:4700:4700::1111"
+    assert client_address(peer="::ffff:8.8.8.8") == "8.8.8.8"
     assert client_address(peer="not-an-address") is None
 
 
@@ -86,22 +83,40 @@ def _fund_body() -> dict:
 
 
 def test_a_save_records_the_socket_address_and_needs_no_name(isolated_db):
-    client = TestClient(app, client=("203.0.113.7", 50000))
+    client = TestClient(app, client=("8.8.8.8", 50000))
     saved = client.put(
         "/api/settings/fund-assumptions",
         json=_fund_body(),
-        headers={"X-Forwarded-For": "198.51.100.9", "CF-Connecting-IP": "198.51.100.20"},
+        headers={"X-Forwarded-For": "1.1.1.1", "CF-Connecting-IP": "9.9.9.9"},
     )
     assert saved.status_code == 200, saved.text
     row = saved.json()["history"][0]
     assert row["enteredName"] == ""
-    assert row["actorAddress"] == "203.0.113.7"
-    assert row["actorLabel"] == "IP 203.0.113.7"
+    assert row["actorAddress"] == "8.8.8.8"
+    assert row["actorLabel"] == "IP 8.8.8.8"
     assert row["nameUnverified"] is False
 
 
+def test_a_proxy_peer_keeps_the_appended_address_not_a_caller_prefix(isolated_db):
+    client = TestClient(app, client=("10.0.0.5", 50000))
+    saved = client.put(
+        "/api/settings/fund-assumptions",
+        json=_fund_body(),
+        headers={"X-Forwarded-For": "1.1.1.1, 8.8.8.8"},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["history"][0]["actorAddress"] == "8.8.8.8"
+    cloudflare = TestClient(app, client=("10.0.0.5", 50000))
+    overwritten = cloudflare.put(
+        "/api/settings/fund-assumptions",
+        json={**_fund_body(), "collateralYieldPct": 0.03},
+        headers={"X-Forwarded-For": "1.1.1.1", "CF-Connecting-IP": "9.9.9.9"},
+    )
+    assert overwritten.json()["history"][0]["actorAddress"] == "9.9.9.9"
+
+
 def test_an_optional_name_is_shown_unverified_beside_the_address(isolated_db):
-    client = TestClient(app, client=("203.0.113.7", 50000))
+    client = TestClient(app, client=("8.8.8.8", 50000))
     saved = client.put(
         "/api/settings/fund-assumptions",
         json=_fund_body(),
@@ -109,15 +124,15 @@ def test_an_optional_name_is_shown_unverified_beside_the_address(isolated_db):
     )
     row = saved.json()["history"][0]
     assert row["enteredName"] == "Alex Binder"
-    assert row["actorAddress"] == "203.0.113.7"
+    assert row["actorAddress"] == "8.8.8.8"
     assert row["nameUnverified"] is True
-    page = client.get("/api/audit/events", params={"name": "IP 203.0.113.7"})
+    page = client.get("/api/audit/events", params={"name": "IP 8.8.8.8"})
     assert page.status_code == 200
-    assert any(item["actorAddress"] == "203.0.113.7" for item in page.json()["items"])
+    assert any(item["actorAddress"] == "8.8.8.8" for item in page.json()["items"])
 
 
 def test_a_bad_name_is_rejected_and_writes_nothing(isolated_db):
-    client = TestClient(app, client=("203.0.113.7", 50000))
+    client = TestClient(app, client=("8.8.8.8", 50000))
     saved = client.put(
         "/api/settings/fund-assumptions",
         json=_fund_body(),
