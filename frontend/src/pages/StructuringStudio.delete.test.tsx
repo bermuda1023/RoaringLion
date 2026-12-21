@@ -87,6 +87,8 @@ vi.mock('../api/client', () => ({
     }),
     updateUplifts: async () => ({}),
     bindProgramme: async () => ({}),
+    getProgramme: async () => ({ version: 1 }),
+    bindPreview: async () => [],
   },
 }));
 

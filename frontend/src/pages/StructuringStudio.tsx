@@ -24,7 +24,8 @@ import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
-import { bindBlockMessage, connectNodes, removeEdge } from '../utils/pricingBind';
+import { connectNodes, removeEdge } from '../utils/pricingBind';
+import { BindLayersDialog } from '../components/BindLayersDialog';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
@@ -114,6 +115,7 @@ export function StructuringStudio({
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
   const [graphSavePending, setGraphSavePending] = useState(0);
   const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
+  const [bindOpen, setBindOpen] = useState(false);
   const [statSort, setStatSort] = useState<TableSort | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
   const onStatSort = (column: string) => setStatSort((current) => toggleSort(current, column));
@@ -124,9 +126,11 @@ export function StructuringStudio({
   const flightRef = useRef<{ running: boolean }>({ running: false });
   const pendingByProgramme = useRef(new Map<string, { graph: GraphSpec; generation: number }>());
   const saveGeneration = useRef(0);
+  const versionRef = useRef(selectedProg.version ?? 1);
   draftRef.current = draftGraph;
   dirtyRef.current = dirty;
   activeProgrammeRef.current = selectedProg.programmeId;
+  if (selectedProg.version != null) versionRef.current = Math.max(versionRef.current, selectedProg.version);
 
   useEffect(() => {
     setSelectedNodeId(null);
@@ -236,7 +240,7 @@ export function StructuringStudio({
     setGraphSavePending(1);
     setGraphSaveError(null);
     void api
-      .updateGraph(programmeId, cleanGraphForSave(pending.graph))
+      .updateGraph(programmeId, cleanGraphForSave(pending.graph), versionRef.current)
       .then((saved) => {
         const superseded = pendingByProgramme.current.has(programmeId);
         const serverGraph = saved?.graph;
@@ -249,6 +253,7 @@ export function StructuringStudio({
           draftRef.current = serverGraph;
           dirtyRef.current = false;
         }
+        if (saved?.version != null) versionRef.current = saved.version;
         if (!superseded && serverGraph) rememberSavedGraph(programmeId, serverGraph);
         if (onScreen) {
           setDraftGraph(serverGraph);
@@ -295,7 +300,7 @@ export function StructuringStudio({
 
   const upliftMut = useMutation({
     mutationFn: async () => {
-      await api.updateUplifts(selectedProg.programmeId, upliftRulesFromRows(upliftRows));
+      await api.updateUplifts(selectedProg.programmeId, upliftRulesFromRows(upliftRows), versionRef.current);
     },
     onSuccess: () => {
       setUpliftDirty(false);
@@ -309,14 +314,6 @@ export function StructuringStudio({
     },
   });
 
-  const bindMut = useMutation({
-    mutationFn: () => api.bindProgramme(selectedProg.programmeId),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['programmes'] });
-      qc.invalidateQueries({ queryKey: ['contracts'] });
-      qc.invalidateQueries({ queryKey: ['manifests'] });
-    },
-  });
 
   const unadjNodes = dagEvalQ.data?.views?.UNADJUSTED ?? [];
   const adjNodes = dagEvalQ.data?.views?.ADJUSTED ?? [];
@@ -598,27 +595,13 @@ export function StructuringStudio({
             <button className="btn" onClick={() => persistGraph(draftRef.current)} disabled={graphSavePending > 0}>
               {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
             </button>
-            {(() => {
-              const blockedMsg = bindBlockMessage(selectedProg.programmeId, draftGraph, allProgrammes, 'studio');
-              return (
-                <button
-                  className="btn btn-ghost"
-                  onClick={() => {
-                    if (blockedMsg) {
-                      setConnectNotice(blockedMsg);
-                      return;
-                    }
-                    if (window.confirm(`Bind ${selectedProg.cedentName} — ${selectedProg.programmeName} to the live book?`)) {
-                      bindMut.mutate();
-                    }
-                  }}
-                  disabled={Boolean(blockedMsg) || bindMut.isPending}
-                  title={blockedMsg ?? 'Bind deal snapshot to the live book'}
-                >
-                  {bindMut.isSuccess ? 'Bound Snapshot Locked' : 'Bind Deal Snapshot'}
-                </button>
-              );
-            })()}
+            <button
+              className="btn btn-ghost"
+              onClick={() => setBindOpen(true)}
+              title="Choose which layers to bind"
+            >
+              Bind layers
+            </button>
             <a
               className="btn btn-ghost"
               style={{ textDecoration: 'none' }}
@@ -640,12 +623,11 @@ export function StructuringStudio({
           </div>
         </div>
 
-        {(graphSaveError || upliftMut.error || bindMut.error || dagEvalQ.error) && (
+        {(graphSaveError || upliftMut.error || dagEvalQ.error) && (
           <div className="error-banner">
             {String(
               graphSaveError?.message ??
                 (upliftMut.error as Error | null)?.message ??
-                (bindMut.error as Error | null)?.message ??
                 (dagEvalQ.error as Error | null)?.message ??
                 'Request failed',
             )}
@@ -1476,6 +1458,21 @@ export function StructuringStudio({
         dagSettled={!dagEvalQ.isFetching}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
+      {bindOpen && (
+        <BindLayersDialog
+          programmeId={selectedProg.programmeId}
+          title={`${selectedProg.cedentName} — ${selectedProg.programmeName}`}
+          expectedVersion={versionRef.current}
+          onClose={() => setBindOpen(false)}
+          onBound={() => {
+            setBindOpen(false);
+            qc.invalidateQueries({ queryKey: ['programmes'] });
+            qc.invalidateQueries({ queryKey: ['contracts'] });
+            qc.invalidateQueries({ queryKey: ['manifests'] });
+            qc.invalidateQueries({ queryKey: ['contractLayers'] });
+          }}
+        />
+      )}
     </div>
   );
 }

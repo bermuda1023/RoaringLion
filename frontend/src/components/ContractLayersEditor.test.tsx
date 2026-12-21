@@ -87,6 +87,24 @@ const layer2: ContractLayer = {
 };
 
 describe('ContractLayersEditor', () => {
+  it('flags a layer with no loss data beside its status', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => [{ ...layer1, status: 'FIRM_ORDER', noLossData: true }],
+      })),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ContractLayersEditor programmeId="prog-noloss" currency="USD" onSaved={() => undefined} />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(/No loss data — expected loss is unknown, not zero/)).toBeTruthy();
+    expect(screen.getByLabelText('Status for L1')).toBeTruthy();
+  });
+
   it('renders an empty Layers & Lines state when a programme has no layers', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => [] })));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

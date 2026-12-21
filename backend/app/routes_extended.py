@@ -1319,6 +1319,14 @@ def create_extended_router(
             )
         if not req.layers:
             raise HTTPException(status_code=422, detail="At least one retro layer is required.")
+        if req.status == "BOUND":
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Retro apply cannot bind a hedge. Create the layers unbound, move them to "
+                    "Authorized or Firm Order, then bind the chosen layers."
+                ),
+            )
 
         snapshot_date = (req.as_of_date or "").strip() or f"{req.treaty_year}-01-01"
         renewal_period = f"J{str(req.treaty_year)[-2:]}"
@@ -1865,11 +1873,23 @@ def create_extended_router(
     @router.post("/api/contracts/{programme_id}/link-prior", response_model=ContractFull)
     def link_prior_contract(programme_id: str, payload: LinkPriorRequest) -> ContractFull:
         try:
-            out = contract_store.link_prior_programme(programme_id, payload.prior_contract_id, lineage)
+            out = contract_store.link_prior_programme(
+                programme_id,
+                payload.prior_contract_id,
+                lineage,
+                expected_version=payload.expected_version,
+                require_version=True,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            from app.services.contract_version import StaleContractVersion
+
+            if isinstance(exc, StaleContractVersion):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if isinstance(exc, ValueError):
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise
         if not out:
             raise HTTPException(status_code=404, detail="Contract not found")
         return out

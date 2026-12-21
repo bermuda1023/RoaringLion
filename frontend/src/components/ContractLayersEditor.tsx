@@ -64,6 +64,9 @@ export interface ContractLayer {
   name: string;
   terms: string | null;
   autoLabel: boolean;
+  status?: string;
+  bindBlockReason?: string | null;
+  noLossData?: boolean;
   hasLinkedPricingOutput?: boolean;
   linkedPricingNodeId?: string | null;
   linkedPricingLabel?: string | null;
@@ -284,6 +287,11 @@ export function ContractLayersEditor({
     queryKey: ['contractLayers', programmeId],
     queryFn: () => fetchJson<ContractLayer[]>(`/api/contracts/${programmeId}/layers`),
   });
+  const programmeQ = useQuery({
+    queryKey: ['programmes', programmeId, 'version'],
+    queryFn: () => fetchJson<{ version?: number }>(`/api/programmes/${programmeId}`),
+  });
+  const programmeVersion = programmeQ.data?.version;
 
   const blendsQ = useQuery({
     queryKey: ['layerElBlends', programmeId],
@@ -541,7 +549,7 @@ export function ContractLayersEditor({
       });
       return fetchJson<ContractLayer[]>(`/api/contracts/${programmeId}/layers`, {
         method: 'PUT',
-        body: JSON.stringify({ layers: payload }),
+        body: JSON.stringify({ layers: payload, expectedVersion: programmeVersion }),
       });
     },
     onSuccess: (updated) => {
@@ -579,7 +587,7 @@ export function ContractLayersEditor({
   const addMut = useMutation({
     mutationFn: (nl: NewLayerDraft) => {
       const parsedRarc = parseNum(nl.rarcPct);
-      return fetchJson<ContractLayer[]>(`/api/contracts/${programmeId}/layers`, {
+      return fetchJson<ContractLayer[]>(`/api/contracts/${programmeId}/layers${programmeVersion == null ? '' : `?expectedVersion=${programmeVersion}`}`, {
         method: 'POST',
         body: JSON.stringify({
           layerCode: nl.layerCode.trim() || undefined,
@@ -611,7 +619,10 @@ export function ContractLayersEditor({
 
   const removeMut = useMutation({
     mutationFn: (nodeId: string) =>
-      fetchJson<ContractLayer[]>(`/api/contracts/${programmeId}/layers/${encodeURIComponent(nodeId)}`, { method: 'DELETE' }),
+      fetchJson<ContractLayer[]>(
+        `/api/contracts/${programmeId}/layers/${encodeURIComponent(nodeId)}${programmeVersion == null ? '' : `?expectedVersion=${programmeVersion}`}`,
+        { method: 'DELETE' },
+      ),
     onSuccess: (updated, nodeId) => {
       qc.setQueryData(['contractLayers', programmeId], updated);
       qc.invalidateQueries({ queryKey: ['graphTemplates'] });
@@ -993,6 +1004,42 @@ export function ContractLayersEditor({
                       return (
                         <td key={colId} className="layer-name-cell" title={fullLabel || layer.label}>
                           {cell(layer, 'label', { title: fullLabel || layer.label })}
+                          <select
+                            aria-label={`Status for ${layer.layerCode || layer.label}`}
+                            value={layer.status || 'QUOTED'}
+                            disabled={layer.status === 'BOUND' || layer.status === 'BOUND_FOR_OPS'}
+                            onChange={(e) => {
+                              void fetchJson(`/api/contracts/${programmeId}/layers`, {
+                                method: 'PUT',
+                                body: JSON.stringify({
+                                  expectedVersion: programmeVersion,
+                                  layers: [{ nodeId: layer.nodeId, status: e.target.value }],
+                                }),
+                              })
+                                .then((updated) => {
+                                  qc.setQueryData(['contractLayers', programmeId], updated);
+                                  onSaved();
+                                })
+                                .catch((err: unknown) => {
+                                  setSavedMsg(err instanceof Error ? err.message : String(err));
+                                });
+                            }}
+                            style={{ display: 'block', marginTop: 4, fontSize: 11 }}
+                          >
+                            {['SUBMISSION', 'INDICATIVE', 'QUOTED', 'AUTHORIZED', 'FIRM_ORDER', 'DECLINED', 'NTU', 'EXPIRED', 'PLANNED', 'BOUND', 'BOUND_FOR_OPS'].map((st) => (
+                              <option key={st} value={st} disabled={st === 'BOUND' || st === 'BOUND_FOR_OPS'}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                          {layer.bindBlockReason && layer.status !== 'BOUND' && (
+                            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>{layer.bindBlockReason}</div>
+                          )}
+                          {layer.noLossData && (
+                            <div style={{ fontSize: 10, color: 'var(--warning)', marginTop: 2 }}>
+                              No loss data — expected loss is unknown, not zero.
+                            </div>
+                          )}
                           {termsLine && (
                             <div className="layer-terms-line" title={termsLine}>
                               {termsLine}

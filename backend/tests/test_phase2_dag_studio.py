@@ -137,7 +137,17 @@ def test_phase2_cycle_rejection_and_extended_nodes_and_bind():
     assert unadj["casc"]["el"] > 0.0
 
     # 3. Bind Deal Snapshot: refused until every layer has a linked Pricing Output node
-    r_bind_unlinked = client.post(f"/api/programmes/{pid}/bind")
+    assert client.put(f"/api/contracts/{pid}", json={"status": "FIRM_ORDER"}).status_code == 200
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert client.put(
+        f"/api/contracts/{pid}/layers",
+        json={"layers": [{"nodeId": row["nodeId"], "status": "FIRM_ORDER"} for row in layers]},
+    ).status_code == 200
+    preview = client.get(f"/api/programmes/{pid}/bind-preview").json()
+    r_bind_unlinked = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [row["nodeId"] for row in preview], "actorName": "Alex Binder"},
+    )
     assert r_bind_unlinked.status_code == 422
     assert "Pricing Output" in r_bind_unlinked.json()["detail"]
 
@@ -167,8 +177,18 @@ def test_phase2_cycle_rejection_and_extended_nodes_and_bind():
         ],
     }
     assert client.put(f"/api/programmes/{pid}/graph", json=linked_graph).status_code == 200
-    r_bind = client.post(f"/api/programmes/{pid}/bind")
-    assert r_bind.status_code == 200
+    assert client.put(f"/api/contracts/{pid}", json={"status": "FIRM_ORDER"}).status_code == 200
+    layers = client.get(f"/api/contracts/{pid}/layers").json()
+    assert client.put(
+        f"/api/contracts/{pid}/layers",
+        json={"layers": [{"nodeId": row["nodeId"], "status": "FIRM_ORDER"} for row in layers]},
+    ).status_code == 200
+    preview = client.get(f"/api/programmes/{pid}/bind-preview").json()
+    r_bind = client.post(
+        f"/api/programmes/{pid}/bind",
+        json={"layerIds": [row["nodeId"] for row in preview if row["canBind"]], "actorName": "Alex Binder"},
+    )
+    assert r_bind.status_code == 200, r_bind.text
     assert r_bind.json()["contract"]["status"] == "BOUND"
     assert r_bind.json()["bindManifestId"].startswith("man-deal_bind-")
 

@@ -649,7 +649,7 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     await waitFor(() => expect(screen.queryByTestId('dossier-row-prog-pacific-27')).toBeNull());
   });
 
-  it('displays inception/expiry dates in ledger and inline dossier and disables Bind when a layer has no linked Pricing Output', async () => {
+  it('displays inception/expiry dates in ledger and inline dossier and opens Bind so a layer without a Pricing Output can be explained', async () => {
     const datedUnlinkedContract = {
       ...contractFixture,
       programmeId: 'prog-unlinked-quoted',
@@ -686,6 +686,24 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
         if (url.includes('/dossier')) {
           return new Response(JSON.stringify(unlinkedDossier), { status: 200 });
         }
+        if (url.includes('/bind-preview')) {
+          return new Response(
+            JSON.stringify([
+              {
+                nodeId: 'lyr-prog-unlinked-quoted',
+                layerCode: 'L1',
+                label: '1st Cat XL',
+                status: 'QUOTED',
+                canBind: false,
+                reason: 'L1 (1st Cat XL) is QUOTED. Move the layer to Authorized or Firm Order first. Only Authorized or Firm Order layers can be bound.',
+                pricingNodeId: null,
+                noLossData: true,
+                noLossDataWarning: 'This layer has no loss data. Its expected loss is unknown and not zero.',
+              },
+            ]),
+            { status: 200 },
+          );
+        }
         return new Response(JSON.stringify([]), { status: 200 });
       }),
     );
@@ -705,10 +723,11 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     fireEvent.click(screen.getByText('Unlinked Cedent').closest('tr')!);
     expect(screen.getByText('2028-03-31')).toBeTruthy();
 
-    // Bind button is disabled because L1 has no linked Pricing Output node
     const bindBtn = screen.getByRole('button', { name: 'Bind' }) as HTMLButtonElement;
-    expect(bindBtn.disabled).toBe(true);
-    expect(bindBtn.title).toContain('Pricing Output');
+    expect(bindBtn.disabled).toBe(false);
+    fireEvent.click(bindBtn);
+    expect(await screen.findByText(/Move the layer to Authorized or Firm Order first/)).toBeTruthy();
+    expect(screen.getByText(/expected loss is unknown and not zero/)).toBeTruthy();
 
     // Inline dossier shows inception -> expiry badge and editable date inputs
     const termBadge = await screen.findByTestId('dossier-term-dates');
@@ -925,13 +944,13 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     fireEvent.blur(quotedLine);
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0].url).toContain('/api/contracts/prog-quoted-line');
-    expect(puts[0].body).toEqual({ estimatedSignedLine: 0.15 });
+    expect(puts[0].body).toEqual({ estimatedSignedLine: 0.15, expectedVersion: 1 });
     expect(puts[0].body).not.toHaveProperty('brokeragePct');
 
     fireEvent.change(boundLine, { target: { value: '' } });
     fireEvent.blur(boundLine);
     await waitFor(() => expect(puts).toHaveLength(2));
-    expect(puts[1].body).toEqual({ estimatedSignedLine: null });
+    expect(puts[1].body).toEqual({ estimatedSignedLine: null, expectedVersion: 1 });
   });
 
   it('defaults a new deal brokerage to 10% and saves a changed brokerage', async () => {

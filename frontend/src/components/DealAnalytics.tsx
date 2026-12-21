@@ -277,6 +277,10 @@ export function DealAnalytics({
     queryKey: ['deal-analytics', programmeId],
     queryFn: () => api.getDealAnalytics(programmeId),
   });
+  const programmeQ = useQuery({
+    queryKey: ['programmes', programmeId, 'version'],
+    queryFn: () => api.getProgramme(programmeId),
+  });
   const [view, setView] = useState<RiskView>('ADJUSTED');
   const [share, setShare] = useState<ShareBasis>('line');
   const [horizon, setHorizon] = useState<BookHorizon>('current');
@@ -293,7 +297,8 @@ export function DealAnalytics({
   }, [data?.programmeId, data?.estimatedSignedLine]);
 
   const saveRetro = useMutation({
-    mutationFn: (eligible: boolean) => api.updateContract(programmeId, { retroEligible: eligible }),
+    mutationFn: (eligible: boolean) =>
+      api.updateContract(programmeId, { retroEligible: eligible, expectedVersion: programmeQ.data?.version }),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
       await qc.invalidateQueries({ queryKey: ['contracts'] });
@@ -310,7 +315,7 @@ export function DealAnalytics({
       if (shareValue != null && (!Number.isFinite(shareValue) || shareValue < 0 || shareValue > 1)) {
         throw new Error('Estimated signed line is a percent from 0 to 100.');
       }
-      return api.updateContract(programmeId, { estimatedSignedLine: shareValue });
+      return api.updateContract(programmeId, { estimatedSignedLine: shareValue, expectedVersion: programmeQ.data?.version });
     },
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ['programmes'] });
