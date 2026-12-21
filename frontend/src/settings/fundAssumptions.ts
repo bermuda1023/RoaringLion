@@ -10,6 +10,11 @@ export interface FundAssumptionChange {
   managementFeePct: number;
   performanceFeePct: number;
   performanceHurdlePct: number;
+  targetReturnOnCapital: number | null;
+  brokeragePct: number | null;
+  frontingAndTaxPct: number | null;
+  operatingExpensePct: number | null;
+  marginPct: number | null;
 }
 
 export interface FundAssumptions {
@@ -17,6 +22,12 @@ export interface FundAssumptions {
   managementFeePct: number;
   performanceFeePct: number;
   performanceHurdlePct: number;
+  targetReturnOnCapital: number;
+  brokeragePct: number;
+  frontingAndTaxPct: number;
+  operatingExpensePct: number;
+  marginPct: number;
+  technicalAssumptionsSaved: boolean;
   source: 'default' | 'saved';
   netYieldPct: number;
   history: FundAssumptionChange[];
@@ -31,6 +42,11 @@ export function saveFundAssumptions(body: {
   managementFeePct: number;
   performanceFeePct: number;
   performanceHurdlePct: number;
+  targetReturnOnCapital: number;
+  brokeragePct: number;
+  frontingAndTaxPct: number;
+  operatingExpensePct: number;
+  marginPct: number;
   enteredName: string;
 }): Promise<FundAssumptions> {
   return putJson<FundAssumptions>('/api/settings/fund-assumptions', body);

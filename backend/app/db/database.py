@@ -224,6 +224,7 @@ def init_engine(db_url: str | None = None):
         with _engine.begin() as conn:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_group_id ON submission_drafts (group_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_submission_drafts_source_hash ON submission_drafts (source_hash)"))
+    ensure_fund_assumption_pricing_columns(_engine)
     ensure_claim_source_columns(_engine)
     ensure_exposure_source_columns(_engine)
     ensure_layer_peril_fit_columns(_engine)
@@ -284,6 +285,30 @@ def ensure_exposure_geo_rollup_columns(engine) -> None:
         return
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE exposure_geo_rollups ADD COLUMN currency VARCHAR(12) DEFAULT 'USD'"))
+
+
+def ensure_fund_assumption_pricing_columns(engine) -> None:
+    """Add technical-pricing columns to an existing fund-assumption history. Safe to run twice."""
+    insp = inspect(engine)
+    if "fund_assumption_changes" not in insp.get_table_names():
+        return
+    cols = {c["name"] for c in insp.get_columns("fund_assumption_changes")}
+    alters = [
+        name
+        for name in (
+            "target_return_on_capital",
+            "brokerage_pct",
+            "fronting_and_tax_pct",
+            "operating_expense_pct",
+            "margin_pct",
+        )
+        if name not in cols
+    ]
+    if not alters:
+        return
+    with engine.begin() as conn:
+        for name in alters:
+            conn.execute(text(f"ALTER TABLE fund_assumption_changes ADD COLUMN {name} FLOAT"))
 
 
 def ensure_claim_source_columns(engine) -> None:

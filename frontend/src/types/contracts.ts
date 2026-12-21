@@ -192,6 +192,23 @@ export interface PricingEconomics {
   returnOnTvar?: number | null;
   technicalPrice?: number | null;
   rateAdequacyPct?: number | null;
+  technicalAssumptions?: {
+    targetReturnOnCapital: number;
+    brokeragePct: number;
+    frontingAndTaxPct: number;
+    operatingExpensePct: number;
+    marginPct: number;
+    brokerageSource: 'deal' | 'central' | 'request';
+    saved: boolean;
+  } | null;
+  technicalComponents?: {
+    expectedLoss?: number;
+    capitalCharge?: number;
+    lessExpectedRip?: number;
+    expensesAndMargin?: number;
+  } | null;
+  technicalAssumptionsUnset?: boolean;
+  technicalPriceNote?: string | null;
   marginPct?: number | null;
   warnings: string[];
 }

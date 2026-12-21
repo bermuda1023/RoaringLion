@@ -19,9 +19,20 @@ import {
   saveFundAssumptions,
   type FundAssumptions,
 } from '../settings/fundAssumptions';
+import { SETTINGS_SECTION_KEY } from '../components/TechnicalPriceNotice';
 import '../styles/ask-kraken.css';
 
 type Section = 'directory' | 'ai' | 'fund';
+
+function initialSection(): Section {
+  try {
+    const next = sessionStorage.getItem(SETTINGS_SECTION_KEY);
+    if (next === 'fund' || next === 'ai' || next === 'directory') return next;
+  } catch {
+    // Storage can be unavailable. Directory remains the opening section.
+  }
+  return 'directory';
+}
 
 function newId(prefix: string): string {
   const cryptoApi = globalThis.crypto;
@@ -30,7 +41,14 @@ function newId(prefix: string): string {
 }
 
 export function SettingsPage({ onBack }: { onBack: () => void }) {
-  const [section, setSection] = useState<Section>('directory');
+  const [section, setSection] = useState<Section>(initialSection);
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem(SETTINGS_SECTION_KEY);
+    } catch {
+      // Leaving the key is harmless. The next open still names a section.
+    }
+  }, []);
   return (
     <div className="settings-page" data-testid="settings-page">
       <div className="ask-actions">
@@ -69,6 +87,11 @@ function FundAssumptionsPanel() {
   const [feePct, setFeePct] = useState('0');
   const [perfPct, setPerfPct] = useState('0');
   const [hurdlePct, setHurdlePct] = useState('0');
+  const [targetPct, setTargetPct] = useState('0');
+  const [brokeragePct, setBrokeragePct] = useState('0');
+  const [frontingPct, setFrontingPct] = useState('0');
+  const [opexPct, setOpexPct] = useState('0');
+  const [marginPct, setMarginPct] = useState('0');
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -80,6 +103,11 @@ function FundAssumptionsPanel() {
     setFeePct(percentFromFraction(data.managementFeePct));
     setPerfPct(percentFromFraction(data.performanceFeePct));
     setHurdlePct(percentFromFraction(data.performanceHurdlePct));
+    setTargetPct(percentFromFraction(data.targetReturnOnCapital));
+    setBrokeragePct(percentFromFraction(data.brokeragePct));
+    setFrontingPct(percentFromFraction(data.frontingAndTaxPct));
+    setOpexPct(percentFromFraction(data.operatingExpensePct));
+    setMarginPct(percentFromFraction(data.marginPct));
   }, [assumptionsQ.data]);
 
   const save = async () => {
@@ -91,6 +119,11 @@ function FundAssumptionsPanel() {
         managementFeePct: fractionFromPercent(feePct),
         performanceFeePct: fractionFromPercent(perfPct),
         performanceHurdlePct: fractionFromPercent(hurdlePct),
+        targetReturnOnCapital: fractionFromPercent(targetPct),
+        brokeragePct: fractionFromPercent(brokeragePct),
+        frontingAndTaxPct: fractionFromPercent(frontingPct),
+        operatingExpensePct: fractionFromPercent(opexPct),
+        marginPct: fractionFromPercent(marginPct),
         enteredName: name.trim(),
       });
       qc.setQueryData(['fund-assumptions'], saved);
@@ -110,11 +143,18 @@ function FundAssumptionsPanel() {
   return (
     <section data-testid="fund-assumptions">
       <p>
-        These rates are the only yield and fee assumptions. Nothing is saved until you save it here.
+        These rates are the only yield, fee, and technical pricing assumptions. Nothing is saved until you save it here.
         A blank setting is 0%. Net yield is gross collateral yield less the management fee, on fund capital.
         The performance fee and its hurdle apply to retro profit after fees and retro cost.
+        Target return, central brokerage, fronting and tax, operating expense, and margin are the technical price.
+        A brokerage stored on a deal is used instead of the central brokerage.
       </p>
       <p>{data?.source === 'saved' ? 'Using the saved rates.' : 'Nothing is saved yet. Every rate is 0%.'}</p>
+      <p>
+        {data?.technicalAssumptionsSaved
+          ? 'Technical pricing rates are saved.'
+          : 'Technical pricing rates are not saved. A technical price is not a full technical price until you save them, even at 0%.'}
+      </p>
       <div style={{ display: 'grid', gap: 10, maxWidth: 420 }}>
         <label>
           Gross yield on collateral (%)
@@ -131,6 +171,26 @@ function FundAssumptionsPanel() {
         <label>
           Performance hurdle (%)
           <input aria-label="Performance hurdle percent" value={hurdlePct} onChange={(e) => setHurdlePct(e.target.value)} />
+        </label>
+        <label>
+          Target return on capital (%)
+          <input aria-label="Target return on capital percent" value={targetPct} onChange={(e) => setTargetPct(e.target.value)} />
+        </label>
+        <label>
+          Central brokerage (%)
+          <input aria-label="Central brokerage percent" value={brokeragePct} onChange={(e) => setBrokeragePct(e.target.value)} />
+        </label>
+        <label>
+          Fronting and tax (%)
+          <input aria-label="Fronting and tax percent" value={frontingPct} onChange={(e) => setFrontingPct(e.target.value)} />
+        </label>
+        <label>
+          Operating expense (%)
+          <input aria-label="Operating expense percent" value={opexPct} onChange={(e) => setOpexPct(e.target.value)} />
+        </label>
+        <label>
+          Margin (%)
+          <input aria-label="Technical margin percent" value={marginPct} onChange={(e) => setMarginPct(e.target.value)} />
         </label>
         <div>Net yield {net.toFixed(2)}% of fund capital.</div>
         <label>
@@ -151,6 +211,9 @@ function FundAssumptionsPanel() {
             {row.changedAt} · {row.enteredName} (unverified) · yield {(row.collateralYieldPct * 100).toFixed(2)}% · fee{' '}
             {(row.managementFeePct * 100).toFixed(2)}% · performance {(row.performanceFeePct * 100).toFixed(2)}% above{' '}
             {(row.performanceHurdlePct * 100).toFixed(2)}%
+            {row.targetReturnOnCapital == null
+              ? ''
+              : ` · target ${((row.targetReturnOnCapital ?? 0) * 100).toFixed(2)}% · central brokerage ${((row.brokeragePct ?? 0) * 100).toFixed(2)}% · fronting ${((row.frontingAndTaxPct ?? 0) * 100).toFixed(2)}% · expense ${((row.operatingExpensePct ?? 0) * 100).toFixed(2)}% · margin ${((row.marginPct ?? 0) * 100).toFixed(2)}%`}
           </li>
         ))}
       </ul>

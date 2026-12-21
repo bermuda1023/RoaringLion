@@ -391,6 +391,8 @@ def _layers_with_loss_ratio(c: ContractFull, *, include_all_links: bool = False)
     try:
         dag_eval, _, _ = _evaluate_contract(c, LineageRegistry(persist=False), views=[ViewOfRisk.ADJUSTED])
         enrich_layers_with_loss_ratio(layers, dag_eval.views.get("ADJUSTED", []), c.programme_id)
+    except FundAssumptionsReadError:
+        raise
     except Exception:
         # Leave modelled fields None if the graph cannot be evaluated yet (e.g. missing loss source).
         pass

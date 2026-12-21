@@ -418,23 +418,31 @@ def compute_pricing_economics(
     our_limit_val = link.limit * link.signed_line if link.limit else None
     technical_price: float | None = None
     rate_adequacy_pct: float | None = None
+    technical_assumptions = None
+    technical_components = None
+    technical_assumptions_unset = False
+    technical_price_note = None
     if our_limit_val and our_limit_val > 0 and not link.is_hedge:
-        from app.engine.pricing_periods_fx import TechnicalPricingRequest, compute_technical_pricing
+        from app.services.fund_assumptions import price_for_deal
 
         unit_rip_ratio = _unit_rip_ratio(in_edges, nodes_by_id, ann, rip, upstream_share, upstream_premium)
-        tech = compute_technical_pricing(
-            TechnicalPricingRequest(
-                expected_loss_m=max(0.0, exp_loss),
-                allocated_capital_m=max(0.0, our_tvar),
-                limit_m=our_limit_val,
-                expected_rip_m=max(0.0, exp_rip),
-                expected_rip_ratio=unit_rip_ratio,
-                brokerage_pct=max(0.0, min(0.9, link.brokerage_pct)),
-                quoted_rol_pct=(rol * 100.0) if rol is not None else None,
-            )
+        tech = price_for_deal(
+            expected_loss_m=max(0.0, exp_loss),
+            allocated_capital_m=max(0.0, our_tvar),
+            limit_m=our_limit_val,
+            expected_rip_m=max(0.0, exp_rip),
+            expected_rip_ratio=unit_rip_ratio,
+            quoted_rol_pct=(rol * 100.0) if rol is not None else None,
+            deal_brokerage=link.brokerage_pct,
         )
         technical_price = tech.technical_premium_m
         rate_adequacy_pct = tech.rate_adequacy_pct
+        technical_assumptions = (
+            tech.technical_assumptions.model_dump(by_alias=True) if tech.technical_assumptions is not None else None
+        )
+        technical_components = tech.components_m
+        technical_assumptions_unset = tech.assumptions_unset
+        technical_price_note = tech.note
 
     margin_pct = round((profit / our_premium) * 100.0, 2) if our_premium > 0 else None
 
@@ -475,6 +483,10 @@ def compute_pricing_economics(
         return_on_tvar=round(profit / our_tvar, 6) if our_tvar > 0 else None,
         technical_price=technical_price,
         rate_adequacy_pct=rate_adequacy_pct,
+        technical_assumptions=technical_assumptions,
+        technical_components=technical_components,
+        technical_assumptions_unset=technical_assumptions_unset,
+        technical_price_note=technical_price_note,
         margin_pct=margin_pct,
         warnings=warnings,
     )

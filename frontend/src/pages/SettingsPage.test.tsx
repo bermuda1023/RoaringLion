@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { StrictMode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsPage } from './SettingsPage';
@@ -40,6 +41,7 @@ function json(body: unknown, status = 200): Response {
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -87,5 +89,90 @@ describe('Settings page', () => {
     await waitFor(() => expect(puts.length).toBe(2));
     expect(puts[1].url).toContain('/api/ai/settings');
     expect(puts[1].body.model).toBe('gemini-2.5-flash');
+  });
+
+  it('opens fund assumptions and saves the technical rates at the typed percents', async () => {
+    sessionStorage.setItem('kraken-settings-section', 'fund');
+    const puts: Record<string, unknown>[] = [];
+    const saved = {
+      collateralYieldPct: 0,
+      managementFeePct: 0,
+      performanceFeePct: 0,
+      performanceHurdlePct: 0,
+      targetReturnOnCapital: 0.14,
+      brokeragePct: 0.1,
+      frontingAndTaxPct: 0.03,
+      operatingExpensePct: 0.02,
+      marginPct: 0.03,
+      technicalAssumptionsSaved: true,
+      source: 'saved',
+      netYieldPct: 0,
+      history: [
+        {
+          changeId: 'fac-1',
+          changedAt: '2026-12-21T21:00:00Z',
+          enteredName: 'James',
+          nameUnverified: true,
+          nameNote: 'Name entered, unverified. There is no login.',
+          collateralYieldPct: 0,
+          managementFeePct: 0,
+          performanceFeePct: 0,
+          performanceHurdlePct: 0,
+          targetReturnOnCapital: 0.14,
+          brokeragePct: 0.1,
+          frontingAndTaxPct: 0.03,
+          operatingExpensePct: 0.02,
+          marginPct: 0.03,
+        },
+      ],
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/settings/fund-assumptions') && init?.method === 'PUT') {
+        puts.push(JSON.parse(String(init.body ?? '{}')));
+        return json(saved);
+      }
+      if (url.includes('/api/settings/fund-assumptions')) {
+        return json({
+          ...saved,
+          targetReturnOnCapital: 0,
+          brokeragePct: 0,
+          frontingAndTaxPct: 0,
+          operatingExpensePct: 0,
+          marginPct: 0,
+          technicalAssumptionsSaved: false,
+          source: 'default',
+          history: [],
+        });
+      }
+      return json({});
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={qc}>
+          <SettingsPage onBack={() => undefined} />
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect((await screen.findByRole('tab', { name: 'Fund assumptions' })).getAttribute('aria-selected')).toBe('true');
+    expect(await screen.findByText(/not a full technical price until you save them/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Target return on capital percent'), { target: { value: '14' } });
+    fireEvent.change(screen.getByLabelText('Central brokerage percent'), { target: { value: '10' } });
+    fireEvent.change(screen.getByLabelText('Fronting and tax percent'), { target: { value: '3' } });
+    fireEvent.change(screen.getByLabelText('Operating expense percent'), { target: { value: '2' } });
+    fireEvent.change(screen.getByLabelText('Technical margin percent'), { target: { value: '3' } });
+    fireEvent.change(screen.getByLabelText('Name for this change'), { target: { value: 'James' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save fund assumptions' }));
+    await waitFor(() => expect(puts.length).toBe(1));
+    expect(puts[0]).toMatchObject({
+      targetReturnOnCapital: 0.14,
+      brokeragePct: 0.1,
+      frontingAndTaxPct: 0.03,
+      operatingExpensePct: 0.02,
+      marginPct: 0.03,
+      enteredName: 'James',
+    });
+    expect(await screen.findByText(/target 14.00%/)).toBeTruthy();
   });
 });

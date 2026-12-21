@@ -998,10 +998,19 @@ def evaluate_programme_dag(
             content_hash=programme.graph.content_hash,
         ),
     ])
+    from app.services.fund_assumptions import technical_pricing_context
+
+    # Record the central technical rates on every priced evaluation. A later
+    # change marks this manifest out of date. A read failure is an error.
+    technical_record = technical_pricing_context().record()
     manifest = lineage.record_manifest(
         run_type="DAG_EVAL",
         input_hashes=input_hashes,
-        parameters={"programme_id": programme.programme_id, "views": [v.value for v in target_views]},
+        parameters={
+            "programme_id": programme.programme_id,
+            "views": [v.value for v in target_views],
+            "technicalAssumptions": technical_record,
+        },
         output_payload={k: [m.model_dump(by_alias=True) for m in v] for k, v in views_output.items()},
         breadcrumb=breadcrumb,
     )

@@ -193,6 +193,8 @@ export function App() {
     }
   };
 
+  const openSettingsRef = useRef<() => void>(() => undefined);
+
   const openAiSettings = () => {
     const prev = navRef.current;
     if (prev.tab !== 'aisettings') {
@@ -205,6 +207,13 @@ export function App() {
     }
     commitNav({ tab: 'aisettings', subView: null });
   };
+  openSettingsRef.current = openAiSettings;
+
+  useEffect(() => {
+    const open = () => openSettingsRef.current();
+    window.addEventListener('kraken-open-settings', open);
+    return () => window.removeEventListener('kraken-open-settings', open);
+  }, []);
 
   const closeAiSettings = () => {
     const back = aiSettingsReturn.current;

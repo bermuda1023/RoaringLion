@@ -179,7 +179,6 @@ from app.engine.pricing_periods_fx import (
     TechnicalPricingRequest,
     TechnicalPricingResponse,
     compute_seasonal_earning,
-    compute_technical_pricing,
     convert_currency,
 )
 from app.services.calc_dispatch import (
@@ -1530,8 +1529,10 @@ def create_extended_router(
 
     @router.post("/api/pricing/technical", response_model=TechnicalPricingResponse)
     def technical_pricing(req: TechnicalPricingRequest) -> TechnicalPricingResponse:
+        from app.services.fund_assumptions import price_technical_request
+
         try:
-            return compute_technical_pricing(req)
+            return price_technical_request(req)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1771,6 +1772,7 @@ def create_extended_router(
         prog_expected_profit = round(sum(l.expected_profit or 0.0 for l in active_layers), 6)
         prog_technical_price = round(sum(l.technical_price or 0.0 for l in active_layers), 4)
         prog_our_premium = sum(l.our_premium for l in active_layers)
+        prog_price_unset = any(l.technical_price is not None and l.technical_assumptions_unset for l in active_layers)
         prog_adequacy_pct = (
             round((prog_our_premium / prog_technical_price) * 100.0, 2)
             if prog_technical_price > 1e-6 and prog_our_premium > 0
@@ -1835,6 +1837,7 @@ def create_extended_router(
 
         # Linked ExposureEclipse programme (embedded unified exposure catalog)
         from app.exposure.catalog import build_client_exposure_detail
+        from app.services.fund_assumptions import UNSET_TECHNICAL_NOTE
 
         edm_ov, linked_job_id = cat_orch.linked_edms.get(c.programme_id, (None, None))
         ee_match = build_client_exposure_detail(
@@ -1878,6 +1881,8 @@ def create_extended_router(
                 "programmeExpectedProfit": prog_expected_profit,
                 "programmeTechnicalPrice": prog_technical_price,
                 "programmeAdequacyPct": prog_adequacy_pct,
+                "programmeTechnicalAssumptionsUnset": prog_price_unset,
+                "programmeTechnicalPriceNote": UNSET_TECHNICAL_NOTE if prog_price_unset else None,
                 "programmeMarginPct": prog_margin_pct,
                 "unadjustedNodes": [m.model_dump(by_alias=True) for m in dag_eval.views.get("UNADJUSTED", [])],
                 "adjustedNodes": [m.model_dump(by_alias=True) for m in adj_nodes],

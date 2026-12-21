@@ -179,12 +179,19 @@ def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalRe
         delta = ((a.el - u_el) / u_el * 100.0) if u_el > 1e-6 else 0.0
         tvar250 = next((pt.tvar for pt in a.ep_points if abs(pt.return_period - 250.0) < 1e-6), 0.0)
         elr_str = f"{a.elr * 100.0:.1f}%" if a.elr is not None else "—"
+        pricing = a.pricing
+        if pricing is not None and pricing.technical_price is not None:
+            note = " (not a full technical price)" if pricing.technical_assumptions_unset else ""
+            adeq = f"{pricing.rate_adequacy_pct:.1f}%" if pricing.rate_adequacy_pct is not None else "—"
+            tech_cells = f"<td class='num'>${pricing.technical_price:.3f}m{esc(note)}</td><td class='num'>{adeq}</td>"
+        else:
+            tech_cells = "<td class='num'>—</td><td class='num'>—</td>"
         rows.append(
             f"<tr><td>{esc(a.node_label)}</td><td>{esc(a.node_type.value)}</td>"
             f"<td class='num'>${u_el:.3f}m</td><td class='num'><b>${a.el:.3f}m</b></td>"
             f"<td class='num'>{delta:+.1f}%</td><td class='num'>${a.sd:.3f}m</td>"
             f"<td class='num'>${a.expected_rip:.3f}m</td><td class='num'>${tvar250:.2f}m</td>"
-            f"<td class='num'>{elr_str}</td></tr>"
+            f"<td class='num'>{elr_str}</td>{tech_cells}</tr>"
         )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/>
@@ -206,5 +213,6 @@ def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalRe
   <div class="meta">{esc(programme.cedent_name)} — {esc(programme.programme_name)} ({esc(programme.renewal_period)}) · Direction: <b>{'Hedge (Ceded)' if programme.is_hedge else 'Long (Assumed)'}</b> · Status: <b>{esc(programme.status.value)}</b> · UW: {esc(programme.underwriter)} · Broker: {esc(programme.broker)}</div></div>
   <div class="meta">Graph v{dag_eval.graph_version} · Manifest: <code>{esc(dag_eval.manifest.manifest_id)}</code></div>
 </div>
-<table><thead><tr><th>Node</th><th>Type</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
+<table><thead><tr><th>Node</th><th>Type</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th><th class="num">Technical price</th><th class="num">Adequacy</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
+<p class="meta">A technical price marked “not a full technical price” has no saved target return, fronting and tax, operating expense, or margin. Those rates are set in Settings. A brokerage stored on the deal is still used.</p>
 </body></html>"""

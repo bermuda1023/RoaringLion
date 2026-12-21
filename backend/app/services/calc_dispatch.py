@@ -412,6 +412,13 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
     operation = payload["operation"]
 
     if operation == "programme_dag":
+        from app.services.fund_assumptions import (
+            bind_technical_pricing_context,
+            reset_technical_pricing_context,
+            technical_context_from_payload,
+        )
+
+        technical_token = bind_technical_pricing_context(technical_context_from_payload(payload))
         yelt = decode_yelt(payload["yelt"])
         industry = _load_yelt(payload.get("industry_yelt"))
         programme = ProgrammeDeal.model_validate(payload["programme"])
@@ -431,7 +438,10 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 need_occurrence=bool(payload.get("need_occurrence", False)),
             )
 
-        (resp, vecs), manifests = _capture(_run)
+        try:
+            (resp, vecs), manifests = _capture(_run)
+        finally:
+            reset_technical_pricing_context(technical_token)
         presented = _present_vectors(
             vecs,
             return_vectors=bool(payload.get("return_vectors", False)),
@@ -631,6 +641,14 @@ def dispatch_programme_dag(
     env: Mapping[str, str] | None = None,
 ) -> tuple[DagEvalResponse, dict[str, Any]]:
     """Evaluate one programme DAG on Modal when configured, otherwise in this process."""
+    from app.services.fund_assumptions import (
+        bind_technical_pricing_context,
+        reset_technical_pricing_context,
+        technical_pricing_context,
+    )
+
+    technical = technical_pricing_context()
+    technical_token = bind_technical_pricing_context(technical)
 
     def run_local() -> tuple[DagEvalResponse, dict[str, Any]]:
         resp, vecs = evaluate_programme_dag(
@@ -662,6 +680,7 @@ def dispatch_programme_dag(
             "need_occurrence": need_occurrence,
             "return_vectors": return_vectors,
             "event_node_ids": event_node_ids,
+            "technicalPricingAssumptions": technical.record(),
             **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [programme]),
         }
 
@@ -671,13 +690,16 @@ def dispatch_programme_dag(
         vecs = _decode_vectors(envelope.get("vectors"))
         return resp, vecs
 
-    return _dispatch(
-        "programme_dag",
-        env=env,
-        run_local=run_local,
-        build_payload=build_payload,
-        hydrate=hydrate,
-    )
+    try:
+        return _dispatch(
+            "programme_dag",
+            env=env,
+            run_local=run_local,
+            build_payload=build_payload,
+            hydrate=hydrate,
+        )
+    finally:
+        reset_technical_pricing_context(technical_token)
 
 
 def dispatch_portfolio_rollup(

@@ -229,6 +229,12 @@ class FundAssumptionChangeRecord(Base):
     management_fee_pct: Mapped[float] = mapped_column(Float, default=0.0)
     performance_fee_pct: Mapped[float] = mapped_column(Float, default=0.0)
     performance_hurdle_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    # Null on a change that saved yield and fees only. Technical rates were not part of that save.
+    target_return_on_capital: Mapped[float | None] = mapped_column(Float, nullable=True)
+    brokerage_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fronting_and_tax_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    operating_expense_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    margin_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class OptimizerSavedRunRecord(Base):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 
 from pydantic import Field
@@ -20,12 +22,25 @@ class TechnicalPricingRequest(CamelModel):
     limit_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
     expected_rip_m: float = Field(default=0.0, ge=0, le=1_000_000, allow_inf_nan=False)
     expected_rip_ratio: float | None = Field(default=None, ge=0, le=10, allow_inf_nan=False)
-    target_return_on_capital: float = Field(default=0.14, ge=0, le=2, allow_inf_nan=False)
-    brokerage_pct: float = Field(default=0.10, ge=0, le=0.9, allow_inf_nan=False)
-    fronting_and_tax_pct: float = Field(default=0.03, ge=0, le=0.9, allow_inf_nan=False)
-    operating_expense_pct: float = Field(default=0.02, ge=0, le=0.9, allow_inf_nan=False)
-    margin_pct: float = Field(default=0.03, ge=0, le=0.9, allow_inf_nan=False)
+    # Omitted rates are filled from fund settings. These defaults are 0% and are not a price.
+    target_return_on_capital: float = Field(default=0.0, ge=0, le=2, allow_inf_nan=False)
+    brokerage_pct: float = Field(default=0.0, ge=0, le=0.9, allow_inf_nan=False)
+    fronting_and_tax_pct: float = Field(default=0.0, ge=0, le=0.9, allow_inf_nan=False)
+    operating_expense_pct: float = Field(default=0.0, ge=0, le=0.9, allow_inf_nan=False)
+    margin_pct: float = Field(default=0.0, ge=0, le=0.9, allow_inf_nan=False)
     quoted_rol_pct: float | None = Field(default=None, ge=0, le=500, allow_inf_nan=False)
+
+
+class TechnicalAssumptionUse(CamelModel):
+    """Rates that produced one technical price. Fractions. Brokerage may be the deal's."""
+
+    target_return_on_capital: float
+    brokerage_pct: float
+    fronting_and_tax_pct: float
+    operating_expense_pct: float
+    margin_pct: float
+    brokerage_source: Literal["deal", "central", "request"]
+    saved: bool
 
 
 class TechnicalPricingResponse(CamelModel):
@@ -34,6 +49,9 @@ class TechnicalPricingResponse(CamelModel):
     walk_away_rol_pct: float
     rate_adequacy_pct: float | None = None
     components_m: dict[str, float]
+    assumptions_unset: bool = False
+    note: str | None = None
+    technical_assumptions: TechnicalAssumptionUse | None = None
 
 
 def _premium_load_denominator(expense_ratio: float) -> float:

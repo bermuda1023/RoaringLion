@@ -186,6 +186,10 @@ class ContractLayer(CamelModel):
     loss_ratio: float | None = None
     technical_price: float | None = None
     rate_adequacy_pct: float | None = None
+    technical_assumptions: dict[str, Any] | None = None
+    technical_components: dict[str, float] | None = None
+    technical_assumptions_unset: bool = False
+    technical_price_note: str | None = None
     margin_pct: float | None = None
     editable: list[str] = []
     name: str = ""

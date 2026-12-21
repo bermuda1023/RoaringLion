@@ -1042,6 +1042,10 @@ def enrich_layers_with_loss_ratio(
             l.loss_ratio = p.loss_ratio
             l.technical_price = getattr(p, "technical_price", None)
             l.rate_adequacy_pct = getattr(p, "rate_adequacy_pct", None)
+            l.technical_assumptions = getattr(p, "technical_assumptions", None)
+            l.technical_components = getattr(p, "technical_components", None)
+            l.technical_assumptions_unset = bool(getattr(p, "technical_assumptions_unset", False))
+            l.technical_price_note = getattr(p, "technical_price_note", None)
             l.margin_pct = getattr(p, "margin_pct", None)
             continue
         m = node_by_id.get(l.node_id)

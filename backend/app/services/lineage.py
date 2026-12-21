@@ -207,6 +207,9 @@ class LineageRegistry:
 
     def check_staleness(self, current_entity_hashes: dict[str, str]) -> list[StaleManifestInfo]:
         """Walk recorded manifests and flag any whose breadcrumb/input hash no longer matches current state."""
+        from app.services.fund_assumptions import technical_pricing_context, technical_result_is_out_of_date
+
+        technical_now = technical_pricing_context()
         results: list[StaleManifestInfo] = []
         for m in self.list_manifests(limit=200):
             reasons: list[str] = []
@@ -214,6 +217,10 @@ class LineageRegistry:
                 cur_h = current_entity_hashes.get(step.entity_id)
                 if cur_h and step.content_hash and cur_h != step.content_hash:
                     reasons.append(f"{step.entity_type}:{step.entity_id} changed ({step.content_hash[:8]} -> {cur_h[:8]})")
+            if m.run_type == "DAG_EVAL" and technical_result_is_out_of_date(
+                (m.parameters or {}).get("technicalAssumptions"), technical_now
+            ):
+                reasons.append("Technical pricing assumptions changed")
             results.append(
                 StaleManifestInfo(
                     manifest_id=m.manifest_id,

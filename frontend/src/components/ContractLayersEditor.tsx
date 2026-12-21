@@ -32,6 +32,12 @@ import {
 } from '../utils/layerRollup';
 import { composeLabel, distinctTermsLine, nodeTerms } from '../utils/nodeLabels';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import {
+  TechnicalPriceNotice,
+  technicalAdequacyColor,
+  type TechnicalAssumptionUse,
+  type TechnicalComponents,
+} from './TechnicalPriceNotice';
 
 export interface ContractLayer {
   nodeId: string;
@@ -60,6 +66,10 @@ export interface ContractLayer {
   lossRatio?: number | null;
   technicalPrice?: number | null;
   rateAdequacyPct?: number | null;
+  technicalAssumptions?: TechnicalAssumptionUse | null;
+  technicalComponents?: TechnicalComponents | null;
+  technicalAssumptionsUnset?: boolean;
+  technicalPriceNote?: string | null;
   marginPct?: number | null;
   editable: string[];
   name: string;
@@ -685,6 +695,7 @@ export function ContractLayersEditor({
   const totalTechPrice = rollupLayers.reduce((s, { layer }) => s + (layer.technicalPrice ?? 0), 0);
   const totalAdequacy =
     totalTechPrice > 1e-6 && totals.ourPremium > 0 ? (totals.ourPremium / totalTechPrice) * 100 : null;
+  const technicalUnset = rollupLayers.some((row) => row.layer.technicalPrice != null && row.layer.technicalAssumptionsUnset);
   const colSpanAll = shownCols.length + 2;
 
   if (layersQ.isError) return <div className="error-banner">{String((layersQ.error as Error).message)}</div>;
@@ -1165,18 +1176,13 @@ export function ContractLayersEditor({
                             {l.expectedLoss == null ? '—' : fmtMoneyM(l.expectedLoss, 2)}
                           </span>
                           <span
-                            style={{
-                              color:
-                                layer.rateAdequacyPct == null
-                                  ? 'var(--text-faint)'
-                                  : layer.rateAdequacyPct >= 100
-                                    ? 'var(--positive)'
-                                    : 'var(--warning)',
-                            }}
+                            style={{ color: technicalAdequacyColor(layer.rateAdequacyPct, Boolean(layer.technicalAssumptionsUnset)) }}
                             title={
-                              layer.rateAdequacyPct != null
-                                ? `Rate adequacy ${layer.rateAdequacyPct.toFixed(1)}% · Tech price ${layer.technicalPrice != null ? fmtMoneyM(layer.technicalPrice, 2) : '—'}`
-                                : 'Rate adequacy unavailable'
+                              layer.technicalAssumptionsUnset
+                                ? layer.technicalPriceNote || 'This is not a full technical price'
+                                : layer.rateAdequacyPct != null
+                                  ? `Rate adequacy ${layer.rateAdequacyPct.toFixed(1)}% · Tech price ${layer.technicalPrice != null ? fmtMoneyM(layer.technicalPrice, 2) : '—'}`
+                                  : 'Rate adequacy unavailable'
                             }
                           >
                             {layer.rateAdequacyPct == null ? '—' : `${layer.rateAdequacyPct.toFixed(0)}%`}
@@ -1256,10 +1262,19 @@ export function ContractLayersEditor({
                             </div>
                             <div>
                               <span>Tech Price / Adequacy</span>
-                              <b>
+                              <b style={{ color: technicalAdequacyColor(layer.rateAdequacyPct, Boolean(layer.technicalAssumptionsUnset)) }}>
                                 {layer.technicalPrice == null ? '—' : fmtMoneyM(layer.technicalPrice, 2)}
                                 {layer.rateAdequacyPct != null ? ` (${layer.rateAdequacyPct.toFixed(1)}%)` : ''}
                               </b>
+                              {layer.technicalPrice != null ? (
+                                <TechnicalPriceNotice
+                                  unset={Boolean(layer.technicalAssumptionsUnset)}
+                                  note={layer.technicalPriceNote}
+                                  assumptions={layer.technicalAssumptions}
+                                  components={layer.technicalComponents}
+                                  money={(value) => fmtMoneyM(value, 2)}
+                                />
+                              ) : null}
                             </div>
                             <div>
                               <span>Expected Profit / Margin</span>
@@ -1508,7 +1523,7 @@ export function ContractLayersEditor({
                           <span style={{ color: hasAnyEl ? 'var(--accent)' : 'var(--text-faint)', fontWeight: 600 }}>
                             {hasAnyEl ? fmtMoneyM(totalEl, 2) : '—'}
                           </span>
-                          <span style={{ color: totalAdequacy == null ? 'var(--text-faint)' : totalAdequacy >= 100 ? 'var(--positive)' : 'var(--warning)' }}>
+                          <span style={{ color: technicalAdequacyColor(totalAdequacy, technicalUnset) }}>
                             {totalAdequacy == null ? '—' : `${totalAdequacy.toFixed(0)}%`}
                           </span>
                         </td>
