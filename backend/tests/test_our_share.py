@@ -30,8 +30,8 @@ def test_bound_layers_sum_placed_shares_and_keep_a_real_zero():
         limit=30.0,
         premium=4.0,
         nodes=[
-            _node("OCC_XL", occLimit=10, occAttachment=0, depositPremium=1, placedShare=0.25),
-            _node("OCC_XL", occLimit=20, occAttachment=10, depositPremium=3, placedShare=0.0),
+            _node("OCC_XL", status="BOUND", occLimit=10, occAttachment=0, depositPremium=1, placedShare=0.25),
+            _node("OCC_XL", status="BOUND", occLimit=20, occAttachment=10, depositPremium=3, placedShare=0.0),
         ],
     )
     first = layer_our_amount(deal, deal.graph.nodes[0])
@@ -115,7 +115,7 @@ def test_missing_premium_stays_missing_while_limit_is_scaled():
     deal = _deal(
         ProgrammeStatus.BOUND,
         signed=0.5,
-        nodes=[_node("ILW_OPTION", limit=20, placedShare=0.5)],
+        nodes=[_node("ILW_OPTION", status="BOUND", limit=20, placedShare=0.5)],
     )
     row = layer_our_amount(deal, deal.graph.nodes[0])
     assert row.limit_100 == 20
@@ -169,6 +169,7 @@ def test_cascading_tower_sums_tranche_limit_and_premium_at_the_first_share():
         nodes=[
             _node(
                 "CASCADING_TOWER",
+                status="BOUND",
                 layers=[
                     {"occLimit": 10, "depositPremium": 1, "placedShare": 0.2},
                     {"occLimit": 15, "depositPremium": 2, "placedShare": 0.2},
@@ -187,7 +188,7 @@ def test_surplus_share_limit_is_retention_times_lines_when_no_limit_is_named():
     deal = _deal(
         "BOUND",
         signed=0.25,
-        nodes=[_node("SURPLUS_SHARE", retentionLine=25, numLines=4, depositPremium=3, placedShare=0.25)],
+        nodes=[_node("SURPLUS_SHARE", status="BOUND", retentionLine=25, numLines=4, depositPremium=3, placedShare=0.25)],
     )
     total = programme_our_amount(deal)
     layer = layer_our_amount(deal, deal.graph.nodes[0])
@@ -202,7 +203,7 @@ def test_programme_our_share_ignores_a_layer_that_prices_another_programme():
     own = SimpleNamespace(
         node_id="lyr-own",
         node_type="OCC_XL",
-        params={"occLimit": 35, "depositPremium": 7.8, "placedShare": 0.5},
+        params={"status": "BOUND", "occLimit": 35, "depositPremium": 7.8, "placedShare": 0.5},
     )
     foreign = SimpleNamespace(
         node_id="lyr-foreign",
@@ -244,7 +245,7 @@ def test_programme_our_share_keeps_an_own_layer_that_also_prices_another_program
     own = SimpleNamespace(
         node_id="lyr-own",
         node_type="OCC_XL",
-        params={"occLimit": 40, "depositPremium": 8.0, "placedShare": 1.0},
+        params={"status": "BOUND", "occLimit": 40, "depositPremium": 8.0, "placedShare": 1.0},
     )
     px_own = SimpleNamespace(
         node_id="px-own",
@@ -281,7 +282,7 @@ def test_surplus_share_keeps_an_explicit_limit():
     deal = _deal(
         "BOUND",
         signed=1.0,
-        nodes=[_node("SURPLUS_SHARE", occLimit=40, retentionLine=25, numLines=4, depositPremium=1)],
+        nodes=[_node("SURPLUS_SHARE", status="BOUND", occLimit=40, retentionLine=25, numLines=4, depositPremium=1)],
     )
     total = programme_our_amount(deal)
     assert total.limit_100 == 40

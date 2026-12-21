@@ -75,3 +75,40 @@ def test_bound_totals_count_only_the_bound_layer():
     snap = client.get("/api/portfolio/snapshot-info", params={"asOfDate": "2027-01-01"}).json()
     snap_row = next(row for row in snap["programmes"] if row["programmeId"] == pid)
     assert [row["nodeId"] for row in snap_row["layers"]] == [working["nodeId"]]
+
+    graph = client.get(f"/api/programmes/{pid}").json()["graph"]
+    added = {
+        "nodeId": "lyr-added-no-status",
+        "nodeType": "OCC_XL",
+        "label": "Added",
+        "params": {
+            "layerCode": "L3",
+            "occLimit": 10.0,
+            "occAttachment": 60.0,
+            "depositPremium": 1.0,
+            "placedShare": 1.0,
+        },
+    }
+    graph["nodes"].append(added)
+    saved = client.put(f"/api/programmes/{pid}/graph", json=graph)
+    assert saved.status_code == 200, saved.text
+    added_row = next(row for row in client.get(f"/api/contracts/{pid}/layers").json() if row["nodeId"] == "lyr-added-no-status")
+    assert added_row["status"] == "QUOTED"
+    after_add = client.get(f"/api/programmes/{pid}").json()
+    assert after_add["limit"] == 20.0
+    assert after_add["depositPremium"] == 4.0
+
+    silent = client.get(f"/api/programmes/{pid}").json()["graph"]
+    for node in silent["nodes"]:
+        if node["nodeId"] == "lyr-added-no-status":
+            node["params"]["status"] = "BOUND"
+    refused = client.put(f"/api/programmes/{pid}/graph", json=silent)
+    assert refused.status_code == 422
+    assert "Use Bind" in refused.json()["detail"]
+
+    unbound = client.put(f"/api/contracts/{pid}", json={"status": "QUOTED"})
+    assert unbound.status_code == 200, unbound.text
+    restored = unbound.json()
+    assert restored["status"] == "QUOTED"
+    assert restored["limit"] == 40.0
+    assert restored["depositPremium"] == 6.0

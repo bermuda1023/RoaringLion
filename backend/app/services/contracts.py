@@ -73,7 +73,9 @@ from app.services.layer_bind import (
     layer_nodes,
     layer_status,
     migrate_bound_deal_layers,
+    assert_graph_does_not_bind,
     preserve_layer_status,
+    stamp_new_layer_status,
     preview_layers,
     stamp_layer_status,
     sync_unbound_layers_to_deal_status,
@@ -2832,6 +2834,7 @@ class ContractStore:
                         next_deal_status=next_status,
                     )
                 rec.graph_json = graph.model_dump_json()
+                _roll_up_layers(rec, graph)
 
             # Persist explicit workflow_stage or auto-advance on commercial status transition
             if explicit_stage is not None or "status" in data:
@@ -3201,6 +3204,8 @@ class ContractStore:
             old_graph = GraphSpec(**json.loads(rec.graph_json))
             graph = edit(old_graph.model_copy(deep=True), rec)
             preserve_layer_status(old_graph, graph)
+            stamp_new_layer_status(old_graph, graph, rec.status)
+            assert_graph_does_not_bind(old_graph, graph)
             assert_bound_layers_stay_priced(programme_id, old_graph, graph, rec.status)
             validate_dag_acyclic(graph)
             existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
@@ -3258,6 +3263,8 @@ class ContractStore:
             all_contracts = [_record_to_full(r) for r in db.query(ContractRecord).all()]
             old_graph = GraphSpec(**json.loads(rec.graph_json))
             preserve_layer_status(old_graph, graph)
+            stamp_new_layer_status(old_graph, graph, rec.status)
+            assert_graph_does_not_bind(old_graph, graph)
             assert_bound_layers_stay_priced(programme_id, old_graph, graph, rec.status)
             for node in graph.nodes:
                 if node.node_type == NodeType.PORTFOLIO_ROLLUP:
