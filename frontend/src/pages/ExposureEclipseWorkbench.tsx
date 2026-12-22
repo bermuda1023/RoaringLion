@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { ActorNameControl } from '../audit/ActorNameControl';
 import {
   ExposureMap,
   SAFFIR_SIMPSON_COLORS,
@@ -88,6 +89,7 @@ interface ExposureClientDetail {
   currency: string;
   serverName: string;
   edmDatabaseName: string;
+  sourceFileName?: string;
   ertStatus: string;
   totalTivM: number;
   priorTivM: number | null;
@@ -2369,7 +2371,9 @@ export function ExposureEclipseWorkbench({
                         <span className="ee-badge ee-badge-info">{detail.office}</span>
                         <span className="ee-badge ee-badge-info">{detail.treatyYear}</span>
                         {detail.demoData ? <span className="ee-badge" data-testid="ee-demo-data">Demo data</span> : null}
-                        {detail.ertStatus ? <span className="ee-badge ee-badge-ok">{detail.ertStatus}</span> : null}
+                        {detail.ertStatus && !['ERT_READY', 'UPLOADED', 'NO_EXPOSURE'].includes(detail.ertStatus) ? (
+                          <span className="ee-badge ee-badge-ok">{detail.ertStatus}</span>
+                        ) : null}
                       </div>
 
                       <div
@@ -2399,14 +2403,10 @@ export function ExposureEclipseWorkbench({
                         <strong>
                           {detail.layers.length} · {fmtRatioPct(detail.signedLine, 1)}
                         </strong>
-                        {detail.edmDatabaseName ? (
-                          <>
-                            <span style={{ color: 'var(--ee-ink-500)' }}>EDM</span>
-                            <code style={{ fontSize: 10.5, color: 'var(--ee-brand-700)', wordBreak: 'break-all' }}>
-                              {detail.edmDatabaseName}
-                            </code>
-                          </>
-                        ) : null}
+                        <span style={{ color: 'var(--ee-ink-500)' }}>File</span>
+                        <strong data-testid="ee-source-file" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                          {detail.sourceFileName || 'Not provided'}
+                        </strong>
                       </div>
                       {noUploadedExposure && (
                         <p data-testid="no-exposure-uploaded" style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--ee-ink-700)' }}>
@@ -2789,19 +2789,20 @@ export function ExposureEclipseWorkbench({
         <section className="ee-center" ref={centerRef}>
           {(onNavigateTab || onOpenStructure) && (
             <div className="ee-topstrip" data-testid="ee-topstrip">
-              {onNavigateTab ? (
-                <ProgrammeBreadcrumb
-                  current="exposure"
-                  variant="ee"
-                  programmeId={selectedProgId}
-                  cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
-                  programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
-                  status={detail?.status ?? activeProgMeta?.status}
-                  onNavigate={onNavigateTab}
-                />
-              ) : (
-                <span />
-              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                <ActorNameControl />
+                {onNavigateTab ? (
+                  <ProgrammeBreadcrumb
+                    current="exposure"
+                    variant="ee"
+                    programmeId={selectedProgId}
+                    cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
+                    programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
+                    status={detail?.status ?? activeProgMeta?.status}
+                    onNavigate={onNavigateTab}
+                  />
+                ) : null}
+              </div>
               {onOpenStructure && selectedProgId && (
                 <button
                   type="button"

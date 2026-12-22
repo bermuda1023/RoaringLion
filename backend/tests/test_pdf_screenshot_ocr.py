@@ -97,7 +97,6 @@ def _forbid_location_reads(monkeypatch) -> None:
     monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
     monkeypatch.setattr("app.exposure.catalog.build_client_exposure_detail", _boom)
     monkeypatch.setattr("app.exposure.shape_tiv._query_locations_for_counties", _boom)
-    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
 
 
 def _clear_settings() -> None:

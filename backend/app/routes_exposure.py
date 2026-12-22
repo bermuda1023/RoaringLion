@@ -667,6 +667,7 @@ def create_exposure_router(
                 valuation_date=valuation_date,
                 source_type=source_type,
                 portfolio_id=portfolio_id,
+                source_filename=Path(file.filename or "").name,
             )
         except IngestError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

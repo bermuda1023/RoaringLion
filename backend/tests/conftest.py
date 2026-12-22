@@ -12,6 +12,10 @@ from starlette.testclient import TestClient
 
 _tmp_dir = tempfile.mkdtemp(prefix="roaring_lion_pytest_")
 os.environ["ROARING_LION_DATA_DIR"] = _tmp_dir
+# The full demo book is about 150,000 buildings. Tests keep a smaller file and
+# wait for it, so a request never races an unfinished seed.
+os.environ["ROARING_LION_DEMO_LOCATION_CAP"] = "12000"
+os.environ["ROARING_LION_DEMO_SEED_BLOCKING"] = "1"
 
 _ORIG_REQUEST = TestClient.request
 

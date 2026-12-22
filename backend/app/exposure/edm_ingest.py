@@ -181,6 +181,34 @@ def discard_demo_exposure(programme_id: str) -> None:
         db.commit()
 
 
+def source_filename_for_programme(programme_id: str) -> str:
+    """Newest uploaded file name stored on a snapshot. Blank when none was recorded."""
+    pid = (programme_id or "").strip()
+    if not pid:
+        return ""
+    with get_session() as db:
+        rows = (
+            db.query(ExposureSnapshotRecord)
+            .filter(ExposureSnapshotRecord.programme_id == pid)
+            .all()
+        )
+        best = ""
+        best_at = None
+        for snap in rows:
+            try:
+                manifest = json.loads(snap.manifest_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            name = str(manifest.get("source_filename") or "").strip()
+            if not name:
+                continue
+            stamp = snap.ingested_at
+            if best_at is None or (stamp is not None and stamp >= best_at):
+                best = Path(name).name
+                best_at = stamp
+        return best
+
+
 def ingest_ert_fast_parquet(
     source_path: Path,
     *,
@@ -194,6 +222,7 @@ def ingest_ert_fast_parquet(
     portfolio_id: str | None = None,
     portname: str | None = None,
     keep_demo: bool = False,
+    source_filename: str = "",
 ) -> dict[str, Any]:
     """Normalize, partition, roll up, and catalog one Location Parquet."""
     edm = (edm_name or "").strip()
@@ -476,6 +505,7 @@ def ingest_ert_fast_parquet(
                 "currency": currency or "USD",
                 "valuation_date": valuation_date,
                 "parquet_path": str(dest),
+                "source_filename": (source_filename or "").strip(),
             }
             write_manifest(manifest_path_for(client, edm, pid, programme_id), manifest)
             rec = ExposureSnapshotRecord(

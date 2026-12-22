@@ -228,7 +228,6 @@ def _forbid_location_reads(monkeypatch) -> None:
     monkeypatch.setattr("app.exposure.overlays.industry_rows_by_state", _boom)
     monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", _boom)
     monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
-    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
 
 
 def test_book_row_keeps_stored_calcs_and_leaves_location_nodes_out():

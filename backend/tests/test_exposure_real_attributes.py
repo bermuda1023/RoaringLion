@@ -272,7 +272,7 @@ def test_seeded_demo_total_matches_the_county_schedule():
     body = client.get("/api/exposure/programmes/prog-syn-001").json()
     assert body["demoData"] is True
     assert abs(body["totalTivM"] - round(sum(best.values()), 2)) < 0.05
-    assert body["locationCount"] == len(best)
+    assert body["locationCount"] > len(best)
     assert body["constructionMix"]
 
 
@@ -338,6 +338,8 @@ def test_user_upload_replaces_the_demo_file_and_records_the_caller(tmp_path: Pat
     assert after["demoData"] is False
     assert after["totalTivM"] == 1.5
     assert after["constructionMix"] == {}
+    assert after["sourceFileName"] == "real.parquet"
+    assert after["ertStatus"] != "ERT_READY"
     with get_session() as db:
         leftover = (
             db.query(ExposureGeoRollupRecord)
@@ -359,3 +361,48 @@ def test_user_upload_replaces_the_demo_file_and_records_the_caller(tmp_path: Pat
     assert event.actor_address == "8.8.8.8"
     assert event.category == "business"
     assert event.system_job is None
+
+
+def test_full_demo_budget_is_ordinary_buildings():
+    import random
+
+    from app.exposure.demo_locations import plan_location_counts, split_location_dollars
+
+    dollars = {f"c{i}": 2_000_000_000 for i in range(100)}
+    counts = plan_location_counts(dollars, full=True)
+    total = sum(counts.values())
+    assert 100_000 <= total <= 250_000
+    average = 200_000_000_000 / total
+    assert 500_000 < average < 4_000_000
+    parts = split_location_dollars(2_000_000_000, counts["c0"], random.Random(1))
+    assert sum(parts) == 2_000_000_000
+    assert min(parts) > 0
+    assert max(parts) < 50_000_000
+
+
+def test_demo_points_sit_inside_the_county():
+    from app.exposure.demo_locations import place_demo_points
+    from app.exposure.state_geo import state_containing
+
+    points = place_demo_points("US-FL-12086", 25.7, -80.2, 36)
+    assert len(points) == 36
+    assert len({(round(lat, 3), round(lon, 3)) for lat, lon in points}) > 1
+    assert {state_containing(lat, lon) for lat, lon in points} == {"FL"}
+
+
+def test_ask_state_total_matches_stored_counties():
+    from app.services.kraken_ask import stored_state_tiv_m
+
+    body = client.get("/api/exposure/programmes/prog-syn-001").json()
+    best: dict[str, tuple[str, float]] = {}
+    for geo in body["geographies"]:
+        region = geo.get("region") or ""
+        state = region[3:5] if region.startswith("US-") and len(region) >= 5 else region
+        prev = best.get(geo["geographyId"])
+        if prev is None or geo["tivM"] > prev[1]:
+            best[geo["geographyId"]] = (state, geo["tivM"])
+    expected: dict[str, float] = {}
+    for state, tiv in best.values():
+        expected[state] = round(expected.get(state, 0.0) + tiv, 2)
+    assert stored_state_tiv_m("prog-syn-001") == expected
+    assert expected

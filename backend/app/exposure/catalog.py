@@ -175,6 +175,7 @@ class ExposureClientSummary(CamelModel):
     segment_tiv_m: dict[str, float]
     linked_edm_database_name: str | None = None
     linked_via_cat_model_job: str | None = None
+    source_file_name: str = ""
 
 
 class ExposureClientDetail(ExposureClientSummary):
@@ -623,6 +624,13 @@ _FALLBACK_COASTAL_BANDS: tuple[str, ...] = (
 )
 
 
+def _uploaded_file_name(programme_id: str) -> str:
+    """The name of the file the user uploaded. A generated demo file has none."""
+    from app.exposure.edm_ingest import source_filename_for_programme
+
+    return source_filename_for_programme(programme_id)
+
+
 def _coastal_band_for_county(geoid: str, anchor_bands: dict[str, str]) -> str:
     hit = anchor_bands.get(geoid)
     if hit is not None:
@@ -666,7 +674,6 @@ def _empty_or_uploaded_exposure_detail(
             granular_tiv_m = {}
             location_count = 0
         elif geo_rows:
-            ert = "ERT_READY"
             max_by_geo: dict[str, float] = {}
             for row in geo_rows:
                 granular_tiv_m[row.region_peril] = round(
@@ -741,6 +748,7 @@ def _empty_or_uploaded_exposure_detail(
         currency=currency or contract.currency or "USD",
         server_name="",
         edm_database_name=db_name,
+        source_file_name=_uploaded_file_name(contract.programme_id),
         ert_status=ert,
         exposure_data_cutoff_date="",
         total_tiv_m=total_tiv_m,

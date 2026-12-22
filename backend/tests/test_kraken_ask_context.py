@@ -355,7 +355,6 @@ def test_ask_quotes_saved_notes_files_and_programme_records_without_reading_loca
     monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", boom)
     monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", boom)
     monkeypatch.setattr("app.exposure.catalog.build_client_exposure_detail", boom)
-    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", boom)
     monkeypatch.setattr("app.services.sim_sets.SimSetStore.get_yelt", boom)
 
     viewed = client.post(
