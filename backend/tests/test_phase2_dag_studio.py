@@ -2,17 +2,41 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.engine.slice_runner import clear_dag_cache
 from app.main import app
 
+client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _remove_programmes_created_here():
+    before = {row["programmeId"] for row in client.get("/api/contracts").json()}
+    yield
+    for row in client.get("/api/contracts").json():
+        if row["programmeId"] not in before:
+            client.delete(
+                f"/api/contracts/{row['programmeId']}",
+                params={"purgeCompletely": True, "forceBound": True},
+            )
+
 
 def test_phase2_dag_cache_hits_on_downstream_edit():
     """Editing a downstream OccXL node hits cache on unchanged upstream LossSource & Filter nodes."""
-    client = TestClient(app)
     clear_dag_cache()
+    original = client.get("/api/programmes/prog-farmers-us-27").json()["graph"]
+    try:
+        _phase2_cache_hits_after_downstream_edit()
+    finally:
+        current = client.get("/api/programmes/prog-farmers-us-27").json()["graph"]
+        restored = {**original, "version": current["version"]}
+        put = client.put("/api/programmes/prog-farmers-us-27/graph", json=restored)
+        assert put.status_code == 200, put.text
 
+
+def _phase2_cache_hits_after_downstream_edit() -> None:
     r1 = client.post("/api/programmes/prog-farmers-us-27/evaluate")
     assert r1.status_code == 200
     assert r1.json()["cacheMisses"] > 0

@@ -159,6 +159,73 @@ def test_portfolio_compare_yoy_and_date_range_and_empty_slice_422():
     assert "matched 0 contracts" in bad.json()["detail"]
 
 
+def test_portfolio_tearsheet_shows_nm_when_marginal_roc_is_not_a_number():
+    """A layer whose marginal return is past six digits is stored as n/m, not a crash."""
+    from datetime import datetime, timezone
+
+    from app.models.domain import (
+        BreadcrumbStep,
+        LayerAllocationRow,
+        PortfolioRollupResponse,
+        RunManifest,
+    )
+    from app.models.enums import ViewOfRisk
+    from app.services.exports import build_portfolio_tearsheet_html
+
+    row = LayerAllocationRow(
+        programme_id="p",
+        layer_id="l",
+        layer_name="Tiny tail",
+        cedent_name="Cedar",
+        limit=20,
+        premium=4,
+        signed_line=1,
+        el=0.01,
+        expected_rip=0,
+        standalone_tvar_250=0.001,
+        euler_cotvar_250=0.00001,
+        diversification_credit_pct=0,
+        marginal_roc_pct=None,
+        marginal_roc_note="n/m",
+    )
+    rollup = PortfolioRollupResponse(
+        portfolio_id="fund",
+        portfolio_name="Book",
+        view=ViewOfRisk.ADJUSTED,
+        currency="USD",
+        num_trials=1000,
+        compute_ms=1,
+        total_capital=160,
+        deployed_collateral=10,
+        gross_premium=4,
+        expected_rip=0,
+        expected_loss=0.01,
+        expected_profit=3,
+        mean_roc_pct=1,
+        no_event_roc_pct=1,
+        break_even_prob_pct=50,
+        portfolio_var_250=1,
+        portfolio_tvar_250=2,
+        cotvar_sum_check_diff=0,
+        cdf_curve=[],
+        quantiles={},
+        guidelines=[],
+        layer_allocations=[row],
+        manifest=RunManifest(
+            manifest_id="man-1",
+            run_type="PORTFOLIO",
+            created_at=datetime.now(timezone.utc),
+            input_hashes={},
+            parameters={},
+            output_hash="abc",
+            breadcrumb=[BreadcrumbStep(entity_type="portfolio", entity_id="fund", label="Book")],
+        ),
+    )
+    html = build_portfolio_tearsheet_html(rollup)
+    assert "Tiny tail" in html
+    assert "n/m" in html
+
+
 def test_portfolio_csv_and_tearsheet_exports_contain_ep_return_periods():
     resp = client.get("/api/exports/portfolio-csv?view=ADJUSTED&totalCapital=160&includeHedges=true")
     assert resp.status_code == 200

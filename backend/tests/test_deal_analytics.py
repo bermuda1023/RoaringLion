@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.engine.deal_analytics import SOLVER_BASIS, participation_basis
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _remove_programmes_created_here():
+    before = {row["programmeId"] for row in client.get("/api/contracts").json()}
+    yield
+    for row in client.get("/api/contracts").json():
+        if row["programmeId"] not in before:
+            client.delete(
+                f"/api/contracts/{row['programmeId']}",
+                params={"purgeCompletely": True, "forceBound": True},
+            )
 
 
 def test_participation_basis_keeps_bound_on_the_signed_line():

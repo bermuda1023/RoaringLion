@@ -4,11 +4,24 @@ from __future__ import annotations
 
 import threading
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _remove_programmes_created_here():
+    before = {row["programmeId"] for row in client.get("/api/contracts").json()}
+    yield
+    for row in client.get("/api/contracts").json():
+        if row["programmeId"] not in before:
+            client.delete(
+                f"/api/contracts/{row['programmeId']}",
+                params={"purgeCompletely": True, "forceBound": True},
+            )
 
 STALE = "This deal was saved from an outdated version"
 

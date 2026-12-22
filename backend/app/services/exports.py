@@ -119,6 +119,12 @@ def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
             return "unknown"
         return f"${amount:.2f}m"
 
+    def _alloc_roc(pct: float | None, note: str | None) -> str:
+        # A return past six digits is stored as None with note "n/m".
+        if pct is None:
+            return note or "n/m"
+        return f"{pct:.1f}%"
+
     alloc_rows = "".join(
         f"<tr><td>{esc(r.cedent_name)}</td><td>{esc(r.layer_name)}</td>"
         f"<td>{'Hedge' if r.is_hedge else 'Long'}</td>"
@@ -126,7 +132,7 @@ def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
         f"<td class='num'>{_alloc_el(r.el, r.no_loss_data)}</td><td class='num'>${r.standalone_tvar_250:.2f}m</td>"
         f"<td class='num'><b>${r.euler_cotvar_250:.2f}m</b></td>"
         f"<td class='num'>{r.diversification_credit_pct:.1f}%</td>"
-        f"<td class='num'>{r.marginal_roc_pct:.1f}%</td></tr>"
+        f"<td class='num'>{_alloc_roc(r.marginal_roc_pct, r.marginal_roc_note)}</td></tr>"
         for r in rollup.layer_allocations
     )
     crumbs = " &rsaquo; ".join(

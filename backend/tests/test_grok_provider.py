@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -12,6 +13,18 @@ from app.services import llm_router
 from app.services.llm_router import GROK_BASE_URL, complete_json_agnostic, resolve_active_provider
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _remove_programmes_created_here():
+    before = {row["programmeId"] for row in client.get("/api/contracts").json()}
+    yield
+    for row in client.get("/api/contracts").json():
+        if row["programmeId"] not in before:
+            client.delete(
+                f"/api/contracts/{row['programmeId']}",
+                params={"purgeCompletely": True, "forceBound": True},
+            )
 
 
 def _put(**extra) -> dict:

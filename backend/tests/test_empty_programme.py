@@ -6,11 +6,24 @@ exposure database, a house YELT, county geographies, or demo-book losses.
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _remove_programmes_created_here():
+    before = {row["programmeId"] for row in client.get("/api/contracts").json()}
+    yield
+    for row in client.get("/api/contracts").json():
+        if row["programmeId"] not in before:
+            client.delete(
+                f"/api/contracts/{row['programmeId']}",
+                params={"purgeCompletely": True, "forceBound": True},
+            )
 
 _SYNTHETIC_PORTFOLIOS = [
     {
@@ -113,7 +126,10 @@ def test_new_programme_has_no_fabricated_exposure_yelt_claims_or_notes():
     assert dossier.json()["notes"] == []
     assert dossier.json()["claimsCount"] == 0
     assert dossier.json()["modelingLink"]["simSet"] is None
-    assert dossier.json()["pricingLink"]["programmeExpectedLoss"] == 0.0
+    # No loss file is unknown, not a modelled zero.
+    pricing = dossier.json()["pricingLink"]
+    assert pricing["programmeExpectedLoss"] is None
+    assert pricing["noLossData"] is True
 
     notes = client.get(f"/api/contracts/{pid}/notes")
     assert notes.status_code == 200
