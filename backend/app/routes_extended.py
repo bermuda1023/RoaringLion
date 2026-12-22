@@ -1870,13 +1870,21 @@ def create_extended_router(
             adj_nodes,
             c.programme_id,
         )
+        from app.services.layer_bind import layer_counts_in_bound_totals
+
+        # Deal modelled EL follows the same layers as Our Limit and Our Premium.
+        counted_layers = [
+            layer
+            for layer in enriched_layers
+            if layer_counts_in_bound_totals(c.status, {"status": layer.status})
+        ]
         programme_loss_ratio = compute_programme_loss_ratio(
-            enriched_layers,
+            counted_layers,
             adj_nodes,
             c.programme_id,
         )
-        linked_layers = [l for l in enriched_layers if l.linked_pricing_node_id]
-        active_layers = linked_layers if linked_layers else enriched_layers
+        linked_layers = [l for l in counted_layers if l.linked_pricing_node_id]
+        active_layers = linked_layers if linked_layers else counted_layers
         no_loss_data = bool(active_layers) and all(l.no_loss_data for l in active_layers)
         loss_data_incomplete = any(l.no_loss_data for l in active_layers) and not no_loss_data
         if active_layers and all(l.expected_loss is None for l in active_layers):

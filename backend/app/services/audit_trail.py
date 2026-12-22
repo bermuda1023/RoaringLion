@@ -897,6 +897,7 @@ def _lineage_filters(query: AuditQuery):
                 LineageManifestRecord.category == "routine",
                 and_(
                     or_(LineageManifestRecord.category.is_(None), LineageManifestRecord.category != "business"),
+                    or_(LineageManifestRecord.category.is_(None), LineageManifestRecord.category != "lineage"),
                     LineageManifestRecord.run_type.notin_(tuple(BUSINESS_RUN_TYPES)),
                 ),
             )
