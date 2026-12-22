@@ -1809,6 +1809,7 @@ def evaluate_portfolio_hedge_comparison(
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     collateral_yield_pct: float = 0.0,
     management_fee_pct: float = 0.0,
     performance_fee_pct: float = 0.0,
@@ -1836,6 +1837,7 @@ def evaluate_portfolio_hedge_comparison(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=False,
+            yelt_by_sim_id=yelt_by_sim_id,
             **rate_kwargs,
         )
         with_hedges = evaluate_portfolio_rollup(
@@ -1850,6 +1852,7 @@ def evaluate_portfolio_hedge_comparison(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=True,
+            yelt_by_sim_id=yelt_by_sim_id,
             **rate_kwargs,
         )
 
@@ -2040,6 +2043,7 @@ def evaluate_portfolio_comparison(
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     industry_yelt: YeltTable | None = None,
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     collateral_yield_pct: float = 0.0,
     management_fee_pct: float = 0.0,
     performance_fee_pct: float = 0.0,
@@ -2061,6 +2065,7 @@ def evaluate_portfolio_comparison(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges_a,
+            yelt_by_sim_id=yelt_by_sim_id,
             collateral_yield_pct=collateral_yield_pct,
             management_fee_pct=management_fee_pct,
             performance_fee_pct=performance_fee_pct,
@@ -2078,6 +2083,7 @@ def evaluate_portfolio_comparison(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges_b,
+            yelt_by_sim_id=yelt_by_sim_id,
             collateral_yield_pct=collateral_yield_pct,
             management_fee_pct=management_fee_pct,
             performance_fee_pct=performance_fee_pct,

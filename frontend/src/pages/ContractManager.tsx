@@ -1851,6 +1851,7 @@ export function ContractManager({
                 qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
                 qc.invalidateQueries({ queryKey: ['programmes'] });
                 qc.invalidateQueries({ queryKey: ['portfolio'] });
+                qc.invalidateQueries({ queryKey: ['deal-analytics'] });
                 qc.invalidateQueries({ queryKey: ['graphTemplates'] });
                 qc.invalidateQueries({ queryKey: ['dagEval'] });
               }}

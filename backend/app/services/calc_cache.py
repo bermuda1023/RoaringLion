@@ -79,14 +79,34 @@ def clear_result_cache() -> None:
 
 
 def deal_stamp(deals: Any) -> list[list[str]]:
+    """Fingerprint the inputs a portfolio calculation reads from each deal."""
     rows: list[list[str]] = []
     for deal in deals or []:
+        graph = getattr(deal, "graph", None)
+        uplift = getattr(deal, "uplift_set", None)
         rows.append([
             str(getattr(deal, "programme_id", "") or ""),
             str(getattr(deal, "content_hash", "") or ""),
+            str(getattr(deal, "version", "") or ""),
+            str(getattr(deal, "status", "") or ""),
+            str(getattr(deal, "sim_set_id", "") or ""),
+            str(getattr(graph, "content_hash", "") or ""),
+            str(getattr(uplift, "content_hash", "") or ""),
+            str(getattr(deal, "signed_line", "") or ""),
+            str(getattr(deal, "written_line", "") or ""),
+            str(getattr(deal, "direction", "") or ""),
+            str(getattr(deal, "limit", "") or ""),
+            str(getattr(deal, "deposit_premium", "") or ""),
         ])
     rows.sort()
     return rows
+
+
+def yelt_stamp(tables: Any) -> list[list[str]]:
+    return sorted(
+        [str(sim_id), content_hash_of(table)]
+        for sim_id, table in (tables or {}).items()
+    )
 
 
 def content_hash_of(value: Any) -> str:

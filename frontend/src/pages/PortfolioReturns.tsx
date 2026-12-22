@@ -1043,7 +1043,6 @@ export function PortfolioReturns({
     enabled: live,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    staleTime: 60_000,
   });
   const showFigures = live && !!compQ.data && !compQ.isFetching && !compQ.isError;
   return (

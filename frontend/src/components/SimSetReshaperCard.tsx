@@ -200,6 +200,8 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
       setResult(res);
       if (save) {
         qc.invalidateQueries({ queryKey: ['simSets'] });
+        qc.invalidateQueries({ queryKey: ['portfolio'] });
+        qc.invalidateQueries({ queryKey: ['deal-analytics'] });
       }
     },
   });
