@@ -549,9 +549,28 @@ def _weighted_tiv_mix(total_tiv_m: float, weights: dict[str, float]) -> dict[str
     return {k: round(total_tiv_m * (v / w_sum), 2) for k, v in weights.items()}
 
 
+# Book region chips group several states. A location file stores the state, so a
+# US-SE filter has to match a North Carolina county. Same groups as the Exposure page.
+_REGION_GROUP_STATES: dict[str, tuple[str, ...]] = {
+    "US-FL": ("FL", "PR"),
+    "US-TX": ("TX", "LA"),
+    "US-SE": ("GA", "SC", "NC", "AL", "MS", "VA"),
+    "US-NE": ("MD", "DE", "NJ", "NY", "CT", "RI", "MA", "NH", "ME", "PA"),
+}
+
+
+def _expanded_region_set(region_set: set[str]) -> set[str]:
+    expanded = {r.upper() for r in region_set}
+    for code in list(expanded):
+        for state in _REGION_GROUP_STATES.get(code, ()):
+            expanded.add(f"US-{state}")
+    return expanded
+
+
 def geo_matches_region_set(g: ExposureGeoRow, region_set: set[str] | None) -> bool:
     if not region_set:
         return True
+    expanded = _expanded_region_set(region_set)
     g_reg = g.region.upper()
     g_rp_reg = g.region_peril.rsplit("-", 1)[0].upper() if "-" in g.region_peril else g_reg
     g_ctry = g.country.upper()
@@ -561,7 +580,7 @@ def geo_matches_region_set(g: ExposureGeoRow, region_set: set[str] | None) -> bo
         or g_rp_reg == r
         or g_rp_reg.startswith(r + "-")
         or g_ctry == r
-        for r in region_set
+        for r in expanded
     )
 
 

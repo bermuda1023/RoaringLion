@@ -258,3 +258,104 @@ def test_mixed_book_labels_demo_and_keeps_real_attributes(tmp_path: Path):
     assert after["demoData"] is False
     assert after["totalTivM"] == 1.5
     assert after["edmDatabaseName"]
+
+
+def test_seeded_demo_total_matches_the_county_schedule():
+    from app.exposure.catalog import seed_county_targets
+    from app.services.contracts import ContractStore
+
+    contract = ContractStore().get_contract("prog-syn-001")
+    assert contract is not None
+    best: dict[str, float] = {}
+    for row in seed_county_targets(contract):
+        best[row.geography_id] = max(best.get(row.geography_id, 0.0), float(row.tiv_m))
+    body = client.get("/api/exposure/programmes/prog-syn-001").json()
+    assert body["demoData"] is True
+    assert abs(body["totalTivM"] - round(sum(best.values()), 2)) < 0.05
+    assert body["locationCount"] == len(best)
+    assert body["constructionMix"]
+
+
+def test_demo_seed_records_the_system_job_and_no_address():
+    from app.db.models import LineageManifestRecord
+
+    with get_session() as db:
+        rows = (
+            db.query(LineageManifestRecord)
+            .filter(LineageManifestRecord.run_type == "EDM_LOCATION_INGEST")
+            .all()
+        )
+    seeded = [row for row in rows if row.system_job == "Demo book"]
+    assert seeded
+    assert all(row.actor_address is None and row.category == "business" for row in seeded)
+
+
+def test_user_upload_replaces_the_demo_file_and_records_the_caller(tmp_path: Path):
+    from app.db.models import ExposureGeoRollupRecord, LineageManifestRecord
+    from app.exposure.demo_locations import write_demo_location_parquet
+    from app.exposure.edm_ingest import demo_edm_name
+    from app.services.actor_identity import system_actor
+    from app.services.contracts import ContractStore
+
+    pid = _create("Replace Demo Cedent")
+    contract = ContractStore().get_contract(pid)
+    assert contract is not None
+    dest = tmp_path / "demo.parquet"
+    assert write_demo_location_parquet(contract, dest) > 0
+    with system_actor("Demo book"):
+        ingest_ert_fast_parquet(
+            dest,
+            edm_name=demo_edm_name(pid),
+            programme_id=pid,
+            cedent_name="Replace Demo Cedent",
+            keep_demo=True,
+        )
+    with get_session() as db:
+        rec = db.get(ContractRecord, pid)
+        assert rec is not None
+        rec.seeded_demo = True
+        db.commit()
+    before = client.get(f"/api/exposure/programmes/{pid}").json()
+    assert before["demoData"] is True
+    assert before["totalTivM"] > 0
+
+    caller = TestClient(app, client=("8.8.8.8", 50000))
+    upload = tmp_path / "real.parquet"
+    _write(upload, [_base_row(WS_EXPLIM_NET=1_500_000.0, WS_TOTAL_TIV=1_500_000.0)])
+    with upload.open("rb") as fh:
+        uploaded = caller.post(
+            "/api/exposure/edm/ingest",
+            files={"file": ("real.parquet", fh, "application/octet-stream")},
+            data={
+                "edmName": f"EDM_{pid}",
+                "programmeId": pid,
+                "cedentName": "Replace Demo Cedent",
+            },
+            headers={"X-Forwarded-For": "1.1.1.1"},
+        )
+    assert uploaded.status_code == 200, uploaded.text
+    after = client.get(f"/api/exposure/programmes/{pid}").json()
+    assert after["demoData"] is False
+    assert after["totalTivM"] == 1.5
+    assert after["constructionMix"] == {}
+    with get_session() as db:
+        leftover = (
+            db.query(ExposureGeoRollupRecord)
+            .filter(
+                ExposureGeoRollupRecord.programme_id == pid,
+                ExposureGeoRollupRecord.edm_name == demo_edm_name(pid),
+            )
+            .count()
+        )
+        event = (
+            db.query(LineageManifestRecord)
+            .filter(
+                LineageManifestRecord.programme_id == pid,
+                LineageManifestRecord.summary == "Exposure locations uploaded",
+            )
+            .one()
+        )
+    assert leftover == 0
+    assert event.actor_address == "8.8.8.8"
+    assert event.category == "business"
+    assert event.system_job is None

@@ -76,8 +76,7 @@ def test_hurricane_impact_endpoint_for_deal_and_book_with_zero_overlap():
     assert s["countiesImpacted"] > 5
     assert 0 < s["tivInFieldM"] < s["scopeTivM"]
     assert s["customLossM"] > 0
-    assert s["occupancyProvided"] is False
-    assert any("Occupancy was not provided" in note for note in fl["notes"])
+    assert s["occupancyProvided"] is True
     top = fl["counties"][0]
     assert top["state"] == "FL" and top["windBands"] and top["speedBins"]
     assert abs(sum(c["tivM"] for c in fl["counties"]) - s["tivInFieldM"]) < 0.5
@@ -122,9 +121,9 @@ def test_book_stress_test_ranks_real_counties_from_the_wind_field():
     top_counties = [c["name"] for c in custom["byCounty"][:5]]
     assert any(n.startswith("Lee, FL") or n.startswith("Charlotte, FL") for n in top_counties)
     assert custom["summary"]["totalGroundUpLossM"] > 0
-    assert custom["summary"]["occupancyProvided"] is False
-    assert pcs["summary"]["occupancyProvided"] is False
-    assert any("Occupancy was not provided" in note for note in pcs["notes"])
+    assert custom["summary"]["occupancyProvided"] is True
+    assert pcs["summary"]["occupancyProvided"] is True
+    assert pcs["summary"]["totalGroundUpLossM"] > 0
     assert pcs["summary"]["totalBookTivM"] == custom["summary"]["totalBookTivM"]
 
 
@@ -136,13 +135,12 @@ def test_portfolio_geography_detail_and_attribute_filters():
         "/api/exposure/portfolio",
         params={"statuses": "ALL", "occupancies": "RESIDENTIAL", "constructions": "Wood", "yearBuilt": "Pre-1970"},
     ).json()
-    assert filtered["totalTivM"] == 0
-    assert filtered["attributeExclusion"]["excludedProgrammeCount"] == full["programmeCount"]
-    assert abs(filtered["attributeExclusion"]["excludedTivM"] - full["totalTivM"]) < 0.05
-    assert full["byOccupancyM"] == {}
-    assert full["byConstructionM"] == {}
-    assert full["byYearBuiltM"] == {}
-    assert full["byStoriesM"] == {}
+    assert 0 < filtered["totalTivM"] < full["totalTivM"]
+    assert full["byOccupancyM"]
+    assert full["byConstructionM"]
+    assert full["byYearBuiltM"]
+    assert full["byStoriesM"]
+    assert sum(full["byConstructionM"].values()) < full["totalTivM"]
 
     # State-level click (US-FL) returns every programme with Florida exposure
     fl = client.get("/api/exposure/portfolio/geography/US-FL", params={"statuses": "ALL"}).json()
@@ -150,9 +148,10 @@ def test_portfolio_geography_detail_and_attribute_filters():
     assert fl["programmeCount"] >= 3
     assert fl["totalTivM"] > 0
     assert abs(sum(p["shareOfAreaPct"] for p in fl["programmes"]) - 100.0) < 0.5
-    assert fl["byConstructionM"] == {}
-    assert fl["byYearBuiltM"] == {}
-    assert fl["byStoriesM"] == {}
+    assert fl["byConstructionM"]
+    assert fl["byYearBuiltM"]
+    assert fl["byStoriesM"]
+    assert sum(fl["byConstructionM"].values()) <= fl["totalTivM"] + 0.05
 
     # County-level click (Miami-Dade US-FL-12086) returns every programme in Miami-Dade
     dade = client.get("/api/exposure/portfolio/geography/US-FL-12086", params={"statuses": "ALL"}).json()
@@ -168,7 +167,7 @@ def _assert_mix_matches(deal_mix: dict, book_mix: dict) -> None:
 
 
 def test_deal_attribute_mixes_match_portfolio_for_the_same_programme():
-    """A seeded demo deal keeps its county value and does not invent property attributes."""
+    """A seeded demo deal's mixes are the ingested location file, and they match the book."""
     client = TestClient(app)
 
     commercial = client.get("/api/exposure/programmes/prog-syn-010")
@@ -179,23 +178,24 @@ def test_deal_attribute_mixes_match_portfolio_for_the_same_programme():
     tiv = deal["totalTivM"]
     assert tiv > 0
     assert deal["demoData"] is True
-    assert deal["locationCountProvided"] is False
-    assert deal["edmDatabaseName"] == ""
-    assert deal["ertStatus"] == ""
-    assert deal["constructionMix"] == {}
-    assert deal["yearBuiltMix"] == {}
-    assert deal["storiesMix"] == {}
-    assert book["byConstructionM"] == {}
-    assert book["byYearBuiltM"] == {}
-    assert book["byStoriesM"] == {}
+    assert deal["locationCountProvided"] is True
+    assert deal["locationCount"] > 0
+    assert deal["edmDatabaseName"].startswith("DEMO_")
+    assert deal["constructionMix"]
+    assert deal["yearBuiltMix"]
+    assert deal["storiesMix"]
+    assert sum(deal["constructionMix"].values()) <= tiv + 0.05
+    _assert_mix_matches(deal["constructionMix"], book["byConstructionM"])
+    _assert_mix_matches(deal["yearBuiltMix"], book["byYearBuiltM"])
+    _assert_mix_matches(deal["storiesMix"], book["byStoriesM"])
     assert abs(book["totalTivM"] - tiv) < 0.05
 
     homeowners = client.get("/api/exposure/programmes/prog-syn-004").json()
     ho_book = client.get("/api/exposure/portfolio", params={"statuses": "ALL", "search": "prog-syn-004"}).json()
     assert ho_book["programmeCount"] == 1
     assert homeowners["demoData"] is True
-    assert homeowners["constructionMix"] == {}
-    assert ho_book["byConstructionM"] == {}
+    assert homeowners["constructionMix"]
+    _assert_mix_matches(homeowners["constructionMix"], ho_book["byConstructionM"])
     assert abs(ho_book["totalTivM"] - homeowners["totalTivM"]) < 0.05
 
 
@@ -229,8 +229,9 @@ def test_map_drilldown_hurricane_impact_and_stress_reconcile_exactly():
     assert abs(sum(p["lossMeanM"] for p in imp_port_md["byProgramme"]) - imp_port_md["lossMeanM"]) < 0.05
     assert abs(sum(p["pcsLossM"] for p in imp_port_md["byProgramme"]) - imp_port_md["pcsLossM"]) < 0.05
 
-    # 3. Property filters exclude demo deals that have no attribute data. The screens still agree.
-    flt_qs = {"statuses": "BOUND", "occupancies": "RESIDENTIAL", "constructions": "Wood", "regions": "US-FL"}
+    # 3. A property filter keeps the locations that match. It does not scale the book.
+    flt_qs = {"statuses": "BOUND", "constructions": "Wood", "regions": "US-FL"}
+    full_fl = client.get("/api/exposure/portfolio", params={"statuses": "BOUND", "regions": "US-FL"}).json()
     f_port = client.get("/api/exposure/portfolio", params=flt_qs).json()
     f_imp = client.post(
         "/api/exposure/hurricanes/impact",
@@ -238,16 +239,14 @@ def test_map_drilldown_hurricane_impact_and_stress_reconcile_exactly():
             "stormId": "AL041992",
             "scope": "portfolio",
             "statuses": ["BOUND"],
-            "occupancies": ["RESIDENTIAL"],
             "constructions": ["Wood"],
             "regions": ["US-FL"],
         },
     ).json()
-    assert f_port["totalTivM"] == 0
-    assert f_port["attributeExclusion"]["excludedProgrammeCount"] > 0
-    assert f_port["attributeExclusion"]["excludedTivM"] > 0
+    assert full_fl["totalTivM"] > 0
+    assert 0 < f_port["totalTivM"] < full_fl["totalTivM"]
     assert abs(f_port["totalTivM"] - f_imp["summary"]["scopeTivM"]) < 0.05
-    assert f_imp["summary"]["attributeExclusion"]["excludedProgrammeCount"] > 0
+    assert set(f_port["byConstructionM"]) == {"Wood"}
 
     # 4. Region-group filter (US-SE) matches its constituent states (NC/SC/GA/AL)
     se_port = client.get("/api/exposure/portfolio", params={"statuses": "ALL", "regions": "US-SE"}).json()
@@ -279,21 +278,30 @@ def test_programme_geography_detail_recomputes_all_five_mixes_and_reconciles():
     assert 0 < orange["totalTivM"] < fl["totalTivM"] < deal["totalTivM"]
     assert 0 < tx["totalTivM"] < deal["totalTivM"]
 
-    # 2. Demo geographies do not invent construction, coast, age, occupancy, or storeys.
+    # 2. State mixes come from the location rows. One county can leave a field blank.
     mix_keys = ("byConstructionM", "byCoastalBandM", "byYearBuiltM", "byOccupancyM", "byStoriesM")
-    for geo in (fl, tx, dade, orange):
+    for geo in (fl, tx):
         assert geo["demoData"] is True
-        assert geo["locationCountProvided"] is False
+        assert geo["locationCountProvided"] is True
+        assert geo["locationCount"] > 0
         for mk in mix_keys:
-            assert geo[mk] == {}, f"{mk} was invented for {geo['geographyId']}"
+            assert geo[mk], f"{mk} missing for {geo['geographyId']}"
+            assert sum(geo[mk].values()) <= geo["totalTivM"] + 0.05
+    for geo in (dade, orange):
+        assert geo["demoData"] is True
+        assert geo["locationCountProvided"] is True
+        assert geo["locationCount"] == 1
+        present = [mk for mk in mix_keys if geo[mk]]
+        assert present
 
-    # 3. A filter on an attribute the deal does not have leaves the geography out.
+    # 3. A filter keeps only the rows that carry the selected construction.
     fl_wood = client.get(
         "/api/exposure/programmes/prog-farmers-us-27/geography/US-FL",
-        params={"constructions": "Wood", "occupancies": "RESIDENTIAL"},
+        params={"constructions": "Wood"},
     ).json()
-    assert fl_wood["totalTivM"] == 0
-    assert fl_wood["excluded"] is True
+    assert 0 < fl_wood["totalTivM"] < fl["totalTivM"]
+    assert fl_wood["excluded"] is False
+    assert set(fl_wood["byConstructionM"]) == {"Wood"}
 
 
 def test_portfolio_geography_detail_differs_across_geographies_and_includes_all_five_mixes():
@@ -306,17 +314,22 @@ def test_portfolio_geography_detail_differs_across_geographies_and_includes_all_
     orange = client.get("/api/exposure/portfolio/geography/US-FL-12095", params={"statuses": "ALL"}).json()
 
     mix_keys = ("byConstructionM", "byCoastalBandM", "byYearBuiltM", "byOccupancyM", "byStoriesM")
-    for geo in (fl, ca, dade, orange):
+    for geo in (fl, ca):
         assert geo["totalTivM"] > 0
-        assert geo["locationCountProvided"] is False
+        assert geo["locationCountProvided"] is True
+        assert geo["locationCount"] > 0
         for mk in mix_keys:
-            assert geo[mk] == {}, f"{mk} was invented for {geo['geographyId']}"
+            assert geo[mk], f"{mk} missing for {geo['geographyId']}"
+    for geo in (dade, orange):
+        assert geo["totalTivM"] > 0
+        assert geo["locationCountProvided"] is True
+        assert geo["locationCount"] > 0
 
-    # County totals stay strictly below state totals. Coastal bands are not hashed.
+    # County totals stay strictly below state totals. Coastal bands come from the file.
     assert 0 < dade["totalTivM"] < fl["totalTivM"]
     assert 0 < orange["totalTivM"] < fl["totalTivM"]
-    assert dade["byCoastalBandM"] == {}
-    assert orange["byCoastalBandM"] == {}
+    assert dade["byCoastalBandM"]
+    assert orange["byCoastalBandM"]
 
     # Industry TIV is reported separately and never contaminates portfolio client TIV
     assert fl["industryTivM"] is not None and fl["industryTivM"] > fl["totalTivM"]

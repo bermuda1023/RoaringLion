@@ -82,6 +82,8 @@ def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
     Portfolios in the same county are summed. Perils stay separate so the view
     can still take max-across-perils at geography grain.
     """
+    from app.exposure.overlays import county_industry_tiv_m
+
     rows = list_rollups(programme_id=programme_id, grain="county")
     acc: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
@@ -159,6 +161,7 @@ def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
                 location_count=int(slot["locationCount"] or 0),
                 location_count_provided=True,
                 coastal_band="",
+                industry_tiv_m=county_industry_tiv_m(gid),
                 attribute_slices=slices_to_wire(slot["slices"]),
             )
         )
