@@ -41,6 +41,7 @@ class LayerTerms:
     ilw_trigger_type: str | None = None  # BINARY | PRO_RATA
     ilw_exhaustion_bn: float | None = None
     franchise: float = 0.0
+    per_event_cap: float | None = None
     num_lines: float = 0.0
     retention_line: float = 0.0
     subject_sum_insured: float = 0.0
@@ -427,7 +428,8 @@ def apply_aggregate_year(losses: list[float], terms: LayerTerms) -> list[LayerOu
         if gross <= 0.0 or (terms.franchise > 0.0 and gross < terms.franchise):
             outcomes.append(_outcome(terms, 0.0))
             continue
-        cum_subject += gross
+        capped = min(gross, terms.per_event_cap) if (terms.per_event_cap is not None and terms.per_event_cap >= 0.0) else gross
+        cum_subject += capped
         target = min(max(cum_subject - attachment, 0.0), max(terms.limit, 0.0))
         in_layer = max(target - cum_layer, 0.0)
         cum_layer += in_layer
@@ -461,7 +463,12 @@ def apply_layer(gross_loss: float, terms: LayerTerms) -> LayerOutcome:
         if terms.franchise > 0.0 and gross < terms.franchise:
             in_layer = 0.0
         else:
-            in_layer = max(0.0, min(gross - terms.deductible, terms.limit))
+            subject = (
+                min(gross, terms.per_event_cap)
+                if (terms.layer_type == NodeType.AGG_XL.value and terms.per_event_cap is not None and terms.per_event_cap >= 0.0)
+                else gross
+            )
+            in_layer = max(0.0, min(subject - terms.deductible, terms.limit))
 
     return _outcome(terms, in_layer)
 
@@ -747,6 +754,8 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
         elif node.node_type == NodeType.AGG_XL:
             limit = _to_float(p.get("aggLimit"), 0.0)
             attach = _to_float(p.get("aggAttachment"), 0.0)
+            cap_raw = p.get("perEventCap")
+            per_event_cap = None if _blank(cap_raw) else max(0.0, _to_float(cap_raw, 0.0))
             if limit > 0:
                 terms.append(
                     LayerTerms(
@@ -758,6 +767,7 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
                         layer_code=code,
                         layer_type=node.node_type.value,
                         franchise=franchise,
+                        per_event_cap=per_event_cap,
                     )
                 )
         elif node.node_type == NodeType.CASCADING_TOWER:

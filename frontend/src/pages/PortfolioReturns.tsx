@@ -294,7 +294,7 @@ export function PortfolioReturnsView({
           <div className="card">
             <div className="card-title">
               <span>{active.portfolioName}</span>
-              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <div className="seg" role="group" aria-label="Hedge view mode">
                   <button
                     type="button"
@@ -460,7 +460,6 @@ export function PortfolioReturnsView({
                 <div className="kpi-label">Expected Profit</div>
                 <div className="kpi-val">{fmtMoneyM(active.expectedProfit, 2)}</div>
               </div>
-              <ProfitBuildUp build={active.profitBuildUp} />
               <div className="kpi">
                 <div className="kpi-label">1-in-250 TVaR</div>
                 <div className="kpi-val">{fmtMoneyM(active.portfolioTvar250, 2)}</div>
@@ -472,6 +471,8 @@ export function PortfolioReturnsView({
                 </div>
               </div>
             </div>
+
+            <ProfitBuildUp build={active.profitBuildUp} />
 
             {mode === 'compare' && (
               <section className="hedge-compare" data-testid="hedge-comparison-table" aria-label="With hedges against the long-only book">

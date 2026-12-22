@@ -19,18 +19,12 @@ import {
   saveFundAssumptions,
   type FundAssumptions,
 } from '../settings/fundAssumptions';
-import { SETTINGS_SECTION_KEY } from '../components/TechnicalPriceNotice';
 import '../styles/ask-kraken.css';
 
-type Section = 'directory' | 'ai' | 'fund';
+export type SettingsSection = 'directory' | 'ai' | 'fund';
 
-function initialSection(): Section {
-  try {
-    const next = sessionStorage.getItem(SETTINGS_SECTION_KEY);
-    if (next === 'fund' || next === 'ai' || next === 'directory') return next;
-  } catch {
-    // Storage can be unavailable. Directory remains the opening section.
-  }
+function normalizeSection(raw: string | null | undefined): SettingsSection {
+  if (raw === 'fund' || raw === 'ai' || raw === 'directory') return raw;
   return 'directory';
 }
 
@@ -40,15 +34,17 @@ function newId(prefix: string): string {
   return `${prefix}-${suffix}`;
 }
 
-export function SettingsPage({ onBack }: { onBack: () => void }) {
-  const [section, setSection] = useState<Section>(initialSection);
+export function SettingsPage({
+  onBack,
+  initialSection,
+}: {
+  onBack: () => void;
+  initialSection?: SettingsSection | null;
+}) {
+  const [section, setSection] = useState<SettingsSection>(() => normalizeSection(initialSection));
   useEffect(() => {
-    try {
-      sessionStorage.removeItem(SETTINGS_SECTION_KEY);
-    } catch {
-      // Leaving the key is harmless. The next open still names a section.
-    }
-  }, []);
+    if (initialSection) setSection(normalizeSection(initialSection));
+  }, [initialSection]);
   return (
     <div className="settings-page" data-testid="settings-page">
       <div className="ask-actions">

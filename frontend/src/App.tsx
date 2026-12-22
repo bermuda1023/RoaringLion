@@ -13,7 +13,7 @@ import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
 import { BusinessPlanning } from './pages/BusinessPlanning';
 import { CatModelsAndOps } from './pages/CatModelsAndOps';
-import { SettingsPage } from './pages/SettingsPage';
+import { SettingsPage, type SettingsSection } from './pages/SettingsPage';
 import { ContractManager, type DossierTab } from './pages/ContractManager';
 import { ExposureEclipseWorkbench } from './pages/ExposureEclipseWorkbench';
 import { PortfolioOptimizer, type OptimizerSubTab } from './pages/PortfolioOptimizer';
@@ -21,6 +21,7 @@ import { PortfolioReturns, type PortfolioSubTab } from './pages/PortfolioReturns
 import { SimSetCatalog } from './pages/SimSetCatalog';
 import { StructuringStudio } from './pages/StructuringStudio';
 import { SubmissionsInbox } from './pages/SubmissionsInbox';
+import { UserManual } from './pages/UserManual';
 import type { HealthStatus, ViewOfRisk } from './types/contracts';
 import { openProgrammeId } from './utils/browserSelection';
 import { fmtOptimizerCompute } from './utils/format';
@@ -71,7 +72,10 @@ const NAV_GROUPS: { label: string; className?: string; items: { key: TabKey; lab
   },
   {
     label: 'Platform',
-    items: [{ key: 'aisettings', label: 'Settings', icon: 'sliders' }],
+    items: [
+      { key: 'aisettings', label: 'Settings', icon: 'sliders' },
+      { key: 'manual', label: 'User Manual', icon: 'book' },
+    ],
   },
 ];
 
@@ -91,6 +95,10 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
   aisettings: {
     title: 'Settings',
     subtitle: 'Directory of underwriters, analysts, and brokers, and AI provider settings',
+  },
+  manual: {
+    title: 'User Manual',
+    subtitle: 'Complete reference guide for underwriting, exposure mapping, structuring, optimization, and governance',
   },
 };
 
@@ -191,9 +199,11 @@ export function App() {
     }
   };
 
-  const openSettingsRef = useRef<() => void>(() => undefined);
+  const openSettingsRef = useRef<(section?: SettingsSection | null) => void>(() => undefined);
 
-  const openAiSettings = () => {
+  const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
+
+  const openAiSettings = (section?: SettingsSection | null) => {
     const prev = navRef.current;
     if (prev.tab !== 'aisettings') {
       aiSettingsReturn.current = {
@@ -203,12 +213,16 @@ export function App() {
         subView: prev.subView,
       };
     }
+    setSettingsSection(section ?? null);
     commitNav({ tab: 'aisettings', subView: null });
   };
   openSettingsRef.current = openAiSettings;
 
   useEffect(() => {
-    const open = () => openSettingsRef.current();
+    const open = (event: Event) => {
+      const detail = (event as CustomEvent<{ section?: SettingsSection }>).detail;
+      openSettingsRef.current(detail?.section ?? null);
+    };
     window.addEventListener('kraken-open-settings', open);
     return () => window.removeEventListener('kraken-open-settings', open);
   }, []);
@@ -567,7 +581,8 @@ export function App() {
             <code>VITE_API_BASE_URL</code> in Vercel Project Settings, then redeploy.
           </div>
         )}
-        {tab === 'aisettings' && <SettingsPage onBack={closeAiSettings} />}
+        {tab === 'aisettings' && <SettingsPage onBack={closeAiSettings} initialSection={settingsSection} />}
+        {tab === 'manual' && <UserManual />}
 
         {tab === 'cms' && (
           <ContractManager

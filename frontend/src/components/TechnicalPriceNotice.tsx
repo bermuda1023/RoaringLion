@@ -28,12 +28,7 @@ export function technicalAdequacyColor(pct: number | null | undefined, unset: bo
 }
 
 export function openFundSettings(): void {
-  try {
-    sessionStorage.setItem(SETTINGS_SECTION_KEY, 'fund');
-  } catch {
-    // A private window can refuse storage. The settings page still opens on Directory.
-  }
-  window.dispatchEvent(new CustomEvent('kraken-open-settings'));
+  window.dispatchEvent(new CustomEvent('kraken-open-settings', { detail: { section: 'fund' } }));
 }
 
 function pct(fraction: number): string {

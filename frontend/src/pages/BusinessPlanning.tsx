@@ -730,7 +730,6 @@ export function BusinessPlanning({
                 Was {fmtMoneyM(baseline.expectedProfit, 2)} (
                 {fmtMoneyM(delta.deltaExpectedProfitM, 2, { signed: true })})
               </div>
-              <ProfitBuildUp build={proforma.profitBuildUp} />
             </div>
             <div className="kpi">
               <div className="kpi-label">Mean ROC / No-Event ROC</div>
@@ -749,6 +748,7 @@ export function BusinessPlanning({
               </div>
             </div>
           </div>
+          <ProfitBuildUp build={proforma.profitBuildUp} />
         </div>
       )}
 

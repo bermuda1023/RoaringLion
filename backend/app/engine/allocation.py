@@ -206,6 +206,7 @@ def compute_gross_net_retro_allocation(
             "premium": sign * float(entry.premium),
             "brokerage_cash": 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct),
             "blend_delta": blend_delta,
+            "is_hedge": bool(entry.is_hedge),
         })
 
     currencies = {(p.currency or "USD") for p in programmes}
@@ -244,14 +245,24 @@ def compute_gross_net_retro_allocation(
 
     # Gross & Net Euler Co-TVaR (1-in-250)
     _, gross_tvar_250, gross_co = rle.euler_cotvar(np.ascontiguousarray(mat, dtype=np.float64), 250.0)
-    # Build net layer matrix by proportionally netting retro recoveries across active layers per trial
-    safe_gross = np.where(gross_port > 1e-12, gross_port, 1.0)
-    rec_ratio = np.minimum(retro_rec_vec / safe_gross, 1.0)
-    net_mat = mat * (1.0 - rec_ratio[None, :])
+    # Build net layer matrix by proportionally netting overlay ILW recoveries across assumed layers only
+    # (existing bound outwards hedges have negative rows in `mat` and must not receive negative ILW recovery).
+    assumed_mask = np.array([not m_item.get("is_hedge", False) for m_item in layer_meta], dtype=bool)
+    assumed_gross = mat[assumed_mask].sum(axis=0) if np.any(assumed_mask) else np.zeros(yelt.num_trials, dtype=np.float64)
+    safe_gross = np.where(assumed_gross > 1e-12, assumed_gross, 1.0)
+    rec_ratio = np.where(assumed_gross > 1e-12, np.minimum(retro_rec_vec / safe_gross, 1.0), 0.0)
+    net_mat = mat.copy()
+    if np.any(assumed_mask):
+        net_mat[assumed_mask] = mat[assumed_mask] * (1.0 - rec_ratio[None, :])
     _, net_tvar_250, net_co = rle.euler_cotvar(np.ascontiguousarray(net_mat, dtype=np.float64), 250.0)
 
     # Per-layer expected recovery and TVaR relief
-    layer_exp_rec = np.mean(mat * rec_ratio[None, :], axis=1) if m > 0 else np.zeros(0)
+    if m > 0:
+        layer_exp_rec = np.zeros(m, dtype=np.float64)
+        if np.any(assumed_mask):
+            layer_exp_rec[assumed_mask] = np.mean(mat[assumed_mask] * rec_ratio[None, :], axis=1)
+    else:
+        layer_exp_rec = np.zeros(0)
     # Signed relief: a layer whose net Co-TVaR exceeds its gross Co-TVaR is a credit, not zero.
     layer_tvar_relief = (gross_co - net_co) if m > 0 else np.zeros(0)
 
@@ -318,8 +329,8 @@ def compute_gross_net_retro_allocation(
     perf_fee_trial = np.maximum(net_pre_perf_trial - hurdle_dollars, 0.0) * req.perf_fee_pct
     net_profit_trial = net_pre_perf_trial - perf_fee_trial
 
-    # Trapped collateral drag: when net_port > 0, holdback_buffer_ratio * net_port is locked an extra year
-    trapped_trial = np.minimum(req.total_capital, net_port * req.holdback_buffer_ratio)
+    # Trapped collateral drag: only positive net losses trap collateral (ILW cash gains trap $0, never negative).
+    trapped_trial = np.minimum(req.total_capital, np.maximum(net_port, 0.0) * req.holdback_buffer_ratio)
     exp_trapped = float(np.mean(trapped_trial))
     net_roc_pct = float(np.mean(net_profit_trial / req.total_capital)) * 100.0
     net_irr_pct = (float(np.mean(net_profit_trial)) / (req.total_capital + exp_trapped)) * 100.0

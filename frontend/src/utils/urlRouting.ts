@@ -11,7 +11,8 @@ export type TabKey =
   | 'optimizer'
   | 'modelsops'
   | 'benchmarks'
-  | 'aisettings';
+  | 'aisettings'
+  | 'manual';
 
 export type DossierSubTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake' | 'history';
 export type ExposureSubView = 'deal' | 'portfolio';
@@ -38,6 +39,7 @@ export const CANONICAL_TAB_SLUG: Record<TabKey, string> = {
   simsets: 'simulations',
   benchmarks: 'audit',
   aisettings: 'settings',
+  manual: 'manual',
 };
 
 const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
@@ -115,6 +117,13 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   // Settings. /ai-settings remains a legacy alias and redirects to /settings.
   settings: { tab: 'aisettings' },
   'ai-settings': { tab: 'aisettings' },
+
+  // User Manual
+  manual: { tab: 'manual' },
+  'user-manual': { tab: 'manual' },
+  guide: { tab: 'manual' },
+  docs: { tab: 'manual' },
+  help: { tab: 'manual' },
 };
 
 const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops']);

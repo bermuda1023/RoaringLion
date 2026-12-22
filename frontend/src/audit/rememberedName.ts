@@ -1,4 +1,10 @@
-/** Optional name for business changes. A later sign-in replaces this module only. */
+/**
+ * Optional name for business changes. A later sign-in replaces this module only.
+ *
+ * NOTE (deferred until multi-user login/SSO): Intentionally stored in per-browser
+ * `localStorage` rather than the shared database so one workstation does not overwrite
+ * another user's audit label prior to authenticated user sessions.
+ */
 
 const AUDIT_NAME_KEY = 'kraken.auditName';
 const NAME_EVENT = 'kraken-actor-name';
