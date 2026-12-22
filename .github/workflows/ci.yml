@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [retro, return-risk, book-a, book-b]
+        shard: [retro, return-risk, book-a, book-b, book-c]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -75,7 +75,16 @@ jobs:
               chosen = [path for path in files if path.name == solo[shard]]
           else:
               rest = [path for path in files if path.name not in solo.values()]
-              chosen = rest[0::2] if shard == "book-a" else rest[1::2]
+              # book-a grew past the 20-minute job limit. Keep book-b as it was
+              # and split the old book-a files across book-a and book-c.
+              if shard == "book-b":
+                  chosen = rest[1::2]
+              elif shard == "book-a":
+                  chosen = rest[0::2][0::2]
+              elif shard == "book-c":
+                  chosen = rest[0::2][1::2]
+              else:
+                  raise SystemExit(f"unknown shard {shard}")
           if not chosen:
               raise SystemExit(f"shard {shard} has no tests")
           print("\n".join(str(path) for path in chosen))
@@ -90,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [retro, return-risk, book-a, book-b]
+        shard: [retro, return-risk, book-a, book-b, book-c]
     services:
       postgres:
         image: postgres:16
@@ -160,7 +169,16 @@ jobs:
               chosen = [path for path in files if path.name == solo[shard]]
           else:
               rest = [path for path in files if path.name not in solo.values()]
-              chosen = rest[0::2] if shard == "book-a" else rest[1::2]
+              # book-a grew past the 20-minute job limit. Keep book-b as it was
+              # and split the old book-a files across book-a and book-c.
+              if shard == "book-b":
+                  chosen = rest[1::2]
+              elif shard == "book-a":
+                  chosen = rest[0::2][0::2]
+              elif shard == "book-c":
+                  chosen = rest[0::2][1::2]
+              else:
+                  raise SystemExit(f"unknown shard {shard}")
           if not chosen:
               raise SystemExit(f"shard {shard} has no tests")
           print("\n".join(str(path) for path in chosen))
