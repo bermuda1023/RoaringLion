@@ -956,6 +956,10 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <code>max(net_port, 0) × holdback_buffer_ratio</code> (you never incur negative trapped collateral), and
             restricts overlay recovery-ratio scaling strictly to assumed exposure rows.
           </li>
+          <li>
+            When the overlay pays more than the assumed layers lose, Gross vs Net shows that surplus on its own line,
+            Recovery above layer losses, and hides the line when the surplus is zero.
+          </li>
         </ul>
       </>
     ),

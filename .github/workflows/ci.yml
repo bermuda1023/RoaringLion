@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [retro, return-risk, book-a, book-b, book-c]
+        shard: [retro, return-risk, book-a, book-b, book-c, book-d]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -75,14 +75,16 @@ jobs:
               chosen = [path for path in files if path.name == solo[shard]]
           else:
               rest = [path for path in files if path.name not in solo.values()]
-              # book-a grew past the 20-minute job limit. Keep book-b as it was
-              # and split the old book-a files across book-a and book-c.
+              # book-c sat against the 20-minute job limit. Keep book-a and book-b
+              # as they were and split the old book-c files across book-c and book-d.
               if shard == "book-b":
                   chosen = rest[1::2]
               elif shard == "book-a":
                   chosen = rest[0::2][0::2]
               elif shard == "book-c":
-                  chosen = rest[0::2][1::2]
+                  chosen = rest[0::2][1::2][0::2]
+              elif shard == "book-d":
+                  chosen = rest[0::2][1::2][1::2]
               else:
                   raise SystemExit(f"unknown shard {shard}")
           if not chosen:
@@ -99,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [retro, return-risk, book-a, book-b, book-c]
+        shard: [retro, return-risk, book-a, book-b, book-c, book-d]
     services:
       postgres:
         image: postgres:16
@@ -169,14 +171,16 @@ jobs:
               chosen = [path for path in files if path.name == solo[shard]]
           else:
               rest = [path for path in files if path.name not in solo.values()]
-              # book-a grew past the 20-minute job limit. Keep book-b as it was
-              # and split the old book-a files across book-a and book-c.
+              # book-c sat against the 20-minute job limit. Keep book-a and book-b
+              # as they were and split the old book-c files across book-c and book-d.
               if shard == "book-b":
                   chosen = rest[1::2]
               elif shard == "book-a":
                   chosen = rest[0::2][0::2]
               elif shard == "book-c":
-                  chosen = rest[0::2][1::2]
+                  chosen = rest[0::2][1::2][0::2]
+              elif shard == "book-d":
+                  chosen = rest[0::2][1::2][1::2]
               else:
                   raise SystemExit(f"unknown shard {shard}")
           if not chosen:

@@ -319,11 +319,14 @@ def test_m17_hedge_is_signed_and_relief_is_not_clamped():
     # The overlay pays 25 while the assumed layer loses nothing, so that surplus
     # sits on no layer. Layers net of the recovery they received, less the surplus,
     # still equal the net book.
-    layer_recovery = sum(row.allocated_retro_recovery for row in allocated.layers)
-    surplus_recovery = allocated.waterfall.expected_retro_recovery - layer_recovery
+    surplus = allocated.recovery_above_layer_losses
+    assert surplus.label == "Recovery above layer losses"
+    assert surplus.expected_recovery == pytest.approx(25.0)
+    assert surplus.net_expected_loss == pytest.approx(-25.0)
+    assert surplus.gross_cotvar_250 is None
+    assert surplus.net_cotvar_250 is None
     layers_net = sum(row.gross_el - row.allocated_retro_recovery for row in allocated.layers)
-    assert surplus_recovery == pytest.approx(25.0)
-    assert layers_net - surplus_recovery == pytest.approx(allocated.waterfall.expected_net_loss)
+    assert layers_net + surplus.net_expected_loss == pytest.approx(allocated.waterfall.expected_net_loss)
 
 
 def test_m17_layers_absorb_the_overlay_when_assumed_losses_exceed_it():
@@ -385,8 +388,11 @@ def test_m17_layers_absorb_the_overlay_when_assumed_losses_exceed_it():
     assert by_id["xl"].gross_el == pytest.approx(30.0)
     assert by_id["xl"].allocated_retro_recovery == pytest.approx(25.0)
     assert by_id["ilw"].allocated_retro_recovery == pytest.approx(0.0)
+    surplus = allocated.recovery_above_layer_losses
+    assert surplus.expected_recovery == pytest.approx(0.0)
+    assert surplus.net_expected_loss == pytest.approx(0.0)
     layers_net = sum(row.gross_el - row.allocated_retro_recovery for row in allocated.layers)
-    assert layers_net == pytest.approx(allocated.waterfall.expected_net_loss)
+    assert layers_net + surplus.net_expected_loss == pytest.approx(allocated.waterfall.expected_net_loss)
 
 
 def test_m18_truncated_lognormal_and_annual_reinstatement_cap():

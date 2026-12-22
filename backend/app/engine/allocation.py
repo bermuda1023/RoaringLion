@@ -86,6 +86,19 @@ class FundWaterfallSummary(CamelModel):
     profit_build_up: ProfitBuildUp | None = None
 
 
+class RecoveryAboveLayerLosses(CamelModel):
+    """Overlay recovery that no assumed layer absorbs. This is not a layer."""
+
+    label: str = "Recovery above layer losses"
+    expected_recovery: float
+    net_expected_loss: float
+    gross_cotvar_250: float | None = None
+    net_cotvar_250: float | None = None
+    cotvar_note: str = (
+        "Co-TVaR is blank. This line is not a layer, and the layer Co-TVaR figures are unchanged."
+    )
+
+
 class RetroAllocationResponse(CamelModel):
     view: ViewOfRisk
     allocation_method: str
@@ -95,6 +108,7 @@ class RetroAllocationResponse(CamelModel):
     loss_data_incomplete: bool = False
     waterfall: FundWaterfallSummary
     layers: list[GrossNetLayerRow]
+    recovery_above_layer_losses: RecoveryAboveLayerLosses
     manifest: RunManifest
 
 
@@ -263,6 +277,14 @@ def compute_gross_net_retro_allocation(
             layer_exp_rec[assumed_mask] = np.mean(mat[assumed_mask] * rec_ratio[None, :], axis=1)
     else:
         layer_exp_rec = np.zeros(0)
+    # Per trial, the overlay can pay more than the assumed layers lose. That
+    # surplus is not assigned to a layer and is not part of the net book total
+    # beyond the recovery already taken in net_port.
+    absorbed = np.zeros(yelt.num_trials, dtype=np.float64)
+    if m > 0 and np.any(assumed_mask):
+        absorbed = np.sum(mat[assumed_mask] * rec_ratio[None, :], axis=0)
+    surplus_trial = np.maximum(np.asarray(retro_rec_vec, dtype=np.float64) - absorbed, 0.0)
+    surplus_recovery = float(np.mean(surplus_trial)) if surplus_trial.size else 0.0
     # Signed relief: a layer whose net Co-TVaR exceeds its gross Co-TVaR is a credit, not zero.
     layer_tvar_relief = (gross_co - net_co) if m > 0 else np.zeros(0)
 
@@ -428,6 +450,10 @@ def compute_gross_net_retro_allocation(
         retro_cost_conservation_error=conservation_err,
         waterfall=waterfall,
         layers=rows,
+        recovery_above_layer_losses=RecoveryAboveLayerLosses(
+            expected_recovery=round(surplus_recovery, 4),
+            net_expected_loss=round(-surplus_recovery, 4),
+        ),
         loss_data_incomplete=any(
             not str(getattr(p, "sim_set_id", "") or "").strip() for p in programmes
         ),

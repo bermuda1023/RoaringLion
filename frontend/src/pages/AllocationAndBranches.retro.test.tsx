@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AllocationAndBranches } from './AllocationAndBranches';
 
 const fetchJson = vi.hoisted(() => vi.fn());
-const postJson = vi.hoisted(() => vi.fn(async () => ({ waterfall: {}, layers: [], retroCostConservationError: 0 })));
+const postJson = vi.hoisted(() => vi.fn(async (): Promise<Record<string, unknown>> => ({ waterfall: {}, layers: [], retroCostConservationError: 0 })));
 
 vi.mock('../api/client', () => ({
   fetchJson,
@@ -212,5 +212,59 @@ describe('Retro market curves', () => {
     expect(await screen.findByText(/curve store down/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'drag Catastrophe XL' })).toBeNull();
     expect(fetchJson.mock.calls.filter((call) => call[1]?.method === 'PUT')).toHaveLength(0);
+  });
+
+  it('shows recovery above layer losses only when the overlay surplus is not zero', async () => {
+    fetchJson.mockImplementation(async (url: string) => (String(url).includes('retro-market-curves') ? serverCurves : []));
+    const waterfall = {
+      grossMeanRocPct: 1,
+      netMeanRocPct: 1,
+      netEffectiveIrrPct: 1,
+      expectedTrappedCollateral: 0,
+      grossTvar250: 1,
+      netTvar250: 1,
+      expectedNetProfit: 1,
+    };
+    const layer = {
+      programmeId: 'long',
+      layerId: 'xl',
+      cedentName: 'Cedent',
+      layerName: 'XL',
+      grossCotvar250: 1,
+      grossMrocPct: 1,
+      allocatedRetroCost: 0,
+      allocatedRetroRecovery: 0,
+      retroTvarRelief: 0,
+      netCotvar250: 1,
+      netMrocPct: 1,
+    };
+    postJson.mockResolvedValueOnce({
+      waterfall,
+      layers: [layer],
+      retroCostConservationError: 0,
+      recoveryAboveLayerLosses: {
+        expectedRecovery: 25,
+        netExpectedLoss: -25,
+        cotvarNote: 'Co-TVaR is blank.',
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AllocationAndBranches />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Compute Gross vs Net' }));
+    expect(await screen.findByText('Recovery above layer losses')).toBeTruthy();
+    expect(screen.getByText(/overlay recovery that no assumed layer absorbs/)).toBeTruthy();
+
+    postJson.mockResolvedValueOnce({
+      waterfall,
+      layers: [layer],
+      retroCostConservationError: 0,
+      recoveryAboveLayerLosses: { expectedRecovery: 0, netExpectedLoss: 0, cotvarNote: 'Co-TVaR is blank.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Compute Gross vs Net' }));
+    await waitFor(() => expect(screen.queryByText('Recovery above layer losses')).toBeNull());
   });
 });

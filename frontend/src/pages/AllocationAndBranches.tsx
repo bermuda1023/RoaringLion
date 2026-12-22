@@ -328,8 +328,28 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
                     <td className="num" style={{ color: 'var(--accent)', fontWeight: 600 }}>{fmtPct(l.netMrocPct, 1)}</td>
                   </tr>
                 ))}
+                {alloc.recoveryAboveLayerLosses?.expectedRecovery > 0 ? (
+                  <tr>
+                    <td></td>
+                    <td>Recovery above layer losses</td>
+                    <td className="num" title={alloc.recoveryAboveLayerLosses.cotvarNote}>—</td>
+                    <td className="num">—</td>
+                    <td className="num">—</td>
+                    <td className="num">{fmtMoneyM(alloc.recoveryAboveLayerLosses.expectedRecovery, 2)}</td>
+                    <td className="num" title={alloc.recoveryAboveLayerLosses.cotvarNote}>—</td>
+                    <td className="num" title={alloc.recoveryAboveLayerLosses.cotvarNote}>—</td>
+                    <td className="num">—</td>
+                  </tr>
+                ) : null}
               </tbody>
             </table></div>
+            {alloc.recoveryAboveLayerLosses?.expectedRecovery > 0 ? (
+              <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>
+                Recovery above layer losses is overlay recovery that no assumed layer absorbs, because the cover pays
+                more than those layers lose. It is not a layer. Co-TVaR is blank, and the layer figures and the net book
+                total are unchanged.
+              </p>
+            ) : null}
           </>
         )}
       </div>

@@ -42,7 +42,8 @@ RETRO_QUOTE_STEP_M = 5.0
 # retro net, unknown expected loss when the loss file is missing, and no silent
 # 100% share, unlimited reinstatement, or 25% cession. Rev 9 keeps the overlay
 # ILW recovery on assumed layers, so a bound outwards hedge no longer shares it.
-RETRO_ENGINE_REV = 9
+# Rev 10 returns the overlay recovery that no layer absorbs as its own line.
+RETRO_ENGINE_REV = 10
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(
