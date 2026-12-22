@@ -1,49 +1,146 @@
-# RoaringLion
+# Kraken (RoaringLion)
 
-Model-agnostic catastrophe reinsurance structuring, deterministic/claims calculation, collateralized fund portfolio analytics, and constrained optimization platform — powered by a compiled **Rust (PyO3 + Rayon)** simulation kernel and **HiGHS** LP/MILP solver.
+Model-agnostic catastrophe reinsurance underwriting, geospatial exposure & live-weather stress testing, historical burn & statistical tail fitting, visual DAG treaty structuring, collateralized fund portfolio analytics, business planning, and joint inwards/outwards optimization platform — powered by a compiled **Rust (PyO3 + Rayon)** simulation kernel and **HiGHS** LP/MILP/QP solver.
 
-## Phase 0 First Slice (Implemented)
+---
 
-- **Rust Simulation Kernel (`engine/`)**: Multi-threaded (`rayon`) stateful `OccXL` (with reinstatements & pro-rata RIP), `AggXL`, per-deal curve/flat uplifts, OEP/AEP VaR & TVaR, exact additive Euler Co-TVaR allocation, and deterministic per-loss traces sharing the exact same financial-terms code.
-- **Kernel & Solver Benchmark Gate (`bench/`)**: Measured Rust PyO3/Rayon vs Python loop on 100k trials × 500 layers and HiGHS LP/MILP with Rockafellar–Uryasev CVaR + semi-continuous minimum-line rules (`bench/results.json`).
-- **FastAPI Backend (`backend/`)**: Synthetic 100k-trial granular region-peril simulation set (`SYNTH_CAT_V1`), CMS programmes with per-deal uplifts (`UNADJUSTED` vs `ADJUSTED`), DAG evaluator, portfolio ROC/IRR CDF + Euler Co-TVaR rollup, deterministic chronological runner, and breadcrumb run-manifest lineage ledger.
-- **React + TypeScript Workbench (`frontend/`)**: Structuring DAG canvas (`@xyflow/react`), Unadjusted vs Adjusted Review Stats + live uplift editor, ROC/IRR CDF with Risk Appetite Guidelines (`echarts`), Euler Co-TVaR table, Deterministic Runner, and Benchmarks & Breadcrumb Ledger.
+## System Architecture
 
-## Quick Start
+| Tier | Directory | Stack & Responsibilities |
+| :--- | :--- | :--- |
+| **Rust Simulation Kernel** | `engine/` | Multi-threaded (`rayon`) PyO3 native extension (`roaring_lion_engine`): stateful `OccXL` (finite/unlimited reinstatements & pro-rata RIP), `AggXL` (franchise + `per_event_cap` AAD erosion cap), `CascadingTower` (corridor-preserving drop-down), `QuotaShare`, `SurplusShare`, `ILWOption`, event-grouped OEP/AEP VaR & TVaR, exact Acerbi–Tasche Euler Co-TVaR, and shared deterministic event traces. |
+| **FastAPI Backend & Solver** | `backend/` | Python 3.11+ FastAPI service, SQLAlchemy 2.0 + Alembic migrations (`0001`–`0005`) targeting PostgreSQL (`psycopg` v3 connection pooling, SQLite local dev fallback), HiGHS LP/MILP/QP joint inwards + contiguous-retro optimizer (Charnes–Cooper Sharpe QP, Rockafellar–Uryasev CVaR, Dinkelbach/Kelley RoTVaR), streaming PyArrow `ert_fast` Location Parquet ingestion, HURDAT2 coastline & Holland wind physics, Burn/Pareto/GPD/Lognormal POT engine, and LLM-agnostic AI note/assistant endpoints. |
+| **Optional Burst Compute** | `backend/app/modal_app.py` | Optional 8-physical-CPU / 16-GiB RAM **Modal** worker pool for parallel efficient-frontier and full 100,000-trial MILP/QP optimization sweeps (`MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`). Runs seamlessly in-process when unset. |
+| **React Workbench** | `frontend/` | React 18 + TypeScript + Vite workbench: `@xyflow/react` Structuring Studio DAG, Mapbox GL Exposure & Live Weather Map (with Drawn Shape & Wildfire Radius Clause tools), Apache ECharts EP/Pareto/Reshaper visualizations, Submissions Inbox, Programs CMS, Business Planning & Live Drift Variance Bridge, Portfolio Returns, Retro Allocation, Settings, and searchable/printable in-app **User Manual** (`/manual`). |
+| **Benchmarks** | `bench/` | Reproducible kernel & solver benchmarks (`100k trials × 500 layers` Rust Rayon vs Python + HiGHS MILP/QP scaling). |
 
-```bash
-# 1. Build Rust PyO3 kernel into .venv
-cd engine && ../.venv/bin/maturin develop --release
+---
 
-# 2. Run backend API (port 8000)
-cd ../backend && PYTHONPATH=. ../.venv/bin/uvicorn app.main:app --reload --port 8000
+## Key Capabilities & Actuarial Guarantees
 
-# 3. Run frontend dev server (port 5173, proxies /api -> :8000)
-cd ../frontend && npm install && npm run dev
+1. **100% Database-Backed State:** Programmes, DAG graphs, uploaded YELT/ELT catalogues, EDM county/state exposure rollups, burn/Pareto peril fits, business plans, centralized fund & technical pricing assumptions, LLM provider settings, and SHA-256 content-hashed lineage breadcrumbs persist in PostgreSQL.
+2. **Layer Geometry vs. Pricing Output Separation:** Layer nodes (`OCC_XL`, `AGG_XL`, `CASCADING_TOWER`, `QUOTA_SHARE`, `SURPLUS_SHARE`, `ILW_OPTION`) hold pure 100% treaty mechanics; commercial lines (`written_line`, `estimated_signed_line`, `signed_line`), brokerage, deposit premium, and experience blends sit on year-specific `PRICING_OUTPUT` nodes so a single structure can serve multiple renewal years.
+3. **Zero Silent Invention & Strict Validation:**
+   - Missing contractual terms (`placedShare`, `reinstatements` without `reinstatementsUnlimited`, or `cessionShare`) raise `MissingLayerTerm` rather than inventing defaults.
+   - Unattached loss catalogues flag `noLossData: true` (*"Expected loss is unknown and not zero"*).
+   - Uploaded YELT/ELT CSVs require explicit loss units (`USD`, `USD_M`, `USD_B`) and explicit `num_trials`, and reject ragged/truncated final rows.
+   - Programme saves enforce optimistic concurrency (`expectedVersion` → HTTP `409 Conflict` on stale writes), and binding occurs strictly per authorized layer (`AUTHORIZED` / `FIRM_ORDER` wired to an own-deal `PRICING_OUTPUT`).
+4. **Non-Circular Technical Pricing:** Solves closed-form `P_tech = (EL + CapitalCharge) / ((1 - e) + r)` using geometry-derived expected RIP ratio `r`, working identically on unquoted (`premium = 0`) and quoted deals. All 9 desk fund rates default to `0%` until explicitly saved in `/settings`.
+5. **Non-Destructive Deal & Industry YELT Reshaping:** Adjusts region-peril severity, event arrival frequency (cloning/thinning real events), negative-binomial intra-year clustering dispersion, two-way return-period OEP targets, and optional Year-Block Resampling while preserving vendor catalogues untouched.
+6. **Geospatial Exposure & Live Cat Stress Testing:** Streams RMS `ert_fast` Location Parquet batches into partitioned storage + SQL county/state rollups; evaluates coastline-accurate HURDAT2 tracks, segment-interpolated `Vmax`-anchored Holland wind fields, `Obs−GFS` / `Obs−ECMWF` diffs, auto-closing custom Drawn Shapes (e.g. tornado paths), and Wildfire-Only Radius Clauses (`WF Radius`).
+
+---
+
+## Repository Layout
+
+```text
+RoaringLion/
+├── engine/                     # Compiled Rust PyO3 + Rayon simulation kernel
+│   ├── Cargo.toml
+│   └── src/                    # OccXL, AggXL, Cascading, Proportional, ILW, Co-TVaR, Deterministic
+├── backend/
+│   ├── alembic.ini             # Alembic configuration
+│   ├── alembic/versions/       # Schema migrations 0001 through 0005
+│   ├── scripts/                # Operational utilities (e.g. migrate_sqlite_to_postgres.py)
+│   ├── app/
+│   │   ├── api/                # FastAPI routers (contracts, exposure, live weather, optimizer, etc.)
+│   │   ├── db/                 # SQLAlchemy models, Postgres/SQLite engine & session management
+│   │   ├── engine/             # DAG evaluator, HiGHS optimizer, retro market, reshaper, technical pricing
+│   │   ├── exposure/           # EDM Parquet ingest, HURDAT2 physics, drawn shapes, wildfire radius
+│   │   ├── services/           # Catalogue validation, snapshot builder, RARC, lineage, fund settings
+│   │   └── modal_app.py        # Optional 8-CPU / 16-GiB Modal remote compute worker
+│   └── tests/                  # Pytest golden math, conservation, parity, schema & API tests
+├── frontend/
+│   └── src/
+│       ├── pages/              # Workbench views (Programs, StructuringStudio, ExposureMap, UserManual, ...)
+│       ├── components/         # ProfitBuildUp, TechnicalPriceNotice, NavIcon, AskKraken, ...
+│       └── utils/              # URL router, share-basis resolver, formatters
+├── bench/                      # Kernel & HiGHS solver benchmark harness
+├── Dockerfile                  # Multi-stage Rust + Python production container
+├── render.yaml                 # Render Blueprint deployment definition
+└── vercel.json                 # Vercel frontend build & SPA rewrite configuration
 ```
 
-## Verification & Benchmarks
+---
+
+## Local Development Quick Start
+
+### 1. Build the Rust PyO3 Kernel
+```bash
+python -m venv .venv
+source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install maturin
+cd engine && maturin develop --release
+```
+
+### 2. Install Backend, Run Migrations & Start API (`:8000`)
+```bash
+cd ../backend
+pip install -e ".[dev]"
+
+# Apply Alembic schema migrations (defaults to local SQLite unless DATABASE_URL is set to Postgres)
+alembic upgrade head
+
+# Launch FastAPI server
+PYTHONPATH=. uvicorn app.main:app --reload --port 8000
+```
+
+> **Migrating an existing local SQLite database to PostgreSQL:**
+> ```bash
+> DATABASE_URL="postgresql+psycopg://user:pass@host:5432/kraken" \
+>   python backend/scripts/migrate_sqlite_to_postgres.py --sqlite-path backend/data/roaring_lion.db
+> ```
+
+### 3. Install & Start Frontend Workbench (`:5173`)
+```bash
+cd ../frontend
+npm install
+npm run dev
+```
+Open `http://localhost:5173` (proxies `/api` to `http://localhost:8000`). Visit `http://localhost:5173/manual` for the complete in-app Underwriter & Operator Manual.
+
+---
+
+## Environment Variables
+
+| Variable | Scope | Purpose |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | Backend | PostgreSQL connection URL (`postgresql://...` or `postgresql+psycopg://...`). Falls back to local SQLite when unset in dev. |
+| `CORS_ALLOW_ORIGINS` | Backend | Comma-separated allowed frontend origins for production CORS. |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `XAI_API_KEY` | Backend | Optional environment fallback LLM keys (can also be configured in `/settings`, where stored keys are redacted on all API reads). |
+| `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` | Backend | Enables remote 8-CPU / 16-GiB Modal offload for `/api/optimizer/solve`, `/frontier`, and `/explore`. |
+| `MODAL_APP_NAME` / `MODAL_ENVIRONMENT` | Backend | Optional Modal app override (defaults to `roaring-lion-optimizer`). |
+| `MODAL_PAGE_CALC` | Backend | Set to `1` only for very large books where interactive page rollups should also route to Modal; defaults to `0` (in-process). |
+| `VITE_API_BASE_URL` | Frontend (Build) | Backend base URL (e.g. `https://roaringlion-api.onrender.com`). |
+| `VITE_MAPBOX_TOKEN` | Frontend (Build) | Public Mapbox GL token for the Exposure & Live Weather map (never commit secrets to git). |
+
+---
+
+## Verification, Testing & Benchmarks
 
 ```bash
-# Rust kernel unit tests
+# 1. Rust simulation kernel unit tests
 cd engine && cargo test
 
-# Python golden, closed-form, deterministic-stochastic parity, conservation & API tests
-cd backend && PYTHONPATH=. ../.venv/bin/pytest -v
+# 2. Backend pytest suite (golden math, closed-form, parity, migrations, API guardrails)
+cd ../backend && PYTHONPATH=. pytest -v
 
-# Re-run kernel & HiGHS solver benchmarks
-.venv/bin/python bench/benchmark_kernel.py
+# 3. Frontend TypeScript strict check & Vitest unit tests
+cd ../frontend && npx tsc --noEmit && npm test -- --run
+
+# 4. Kernel & HiGHS solver throughput benchmark
+python ../bench/benchmark_kernel.py
 ```
 
-## Deployment (Vercel + Backend Container)
+---
 
-1. **Backend (`Dockerfile` / `render.yaml`)**: Deploy the repo to any Docker host (Render Blueprint via `render.yaml`, Railway, Fly.io, or an internal server). The multi-stage `Dockerfile` compiles the Rust PyO3 kernel and runs `uvicorn app.main:app` on `$PORT` with health check `/api/health`.
-2. **Optional Modal Compute Offload (`backend/app/modal_app.py`)**: Heavy optimizer and efficient-frontier runs (`POST /api/optimizer/solve`, `/api/optimizer/frontier`, `/api/optimizer/explore`) run locally in-process by default. To offload them to Modal (8 physical CPU cores, 16 GiB RAM), install the optional Modal client (`pip install -e "./backend[modal]"`), deploy the worker with `modal deploy backend/app/modal_app.py`, and set the standard Modal API token environment variables on the API host (never commit secret values):
-   - `MODAL_TOKEN_ID`
-   - `MODAL_TOKEN_SECRET`
-   - Optional overrides: `MODAL_APP_NAME` (default `roaring-lion-optimizer`) and `MODAL_ENVIRONMENT` (default workspace environment).
-   With either token variable unset, the API runs locally in-process and never imports `modal`. Programme evaluation, deal analytics, and portfolio roll-ups stay on the API even when the tokens are set: a Modal job per page read is slower than the process that already holds the loss table. Set `MODAL_PAGE_CALC=1` on the API host only when the book is large enough that those reads should use the same worker. For ephemeral local testing against Modal once configured, run `modal run backend/app/modal_app.py`.
-3. **Frontend (`vercel.json`)**: Connect the repo to Vercel (the root `vercel.json` builds `frontend/` into `frontend/dist` automatically). In Vercel Project Settings → Environment Variables, set `VITE_API_BASE_URL` to your backend URL (for example `https://roaringlion-api.onrender.com`) and `VITE_MAPBOX_TOKEN` to the Mapbox token the exposure map uses (the same public token as Exposure Eclipse; never commit it). Redeploy after either value changes — Vite inlines `VITE_*` at build time.
+## Production Deployment
 
-## Notes for Later
-- **Sidebar Audit Name (`frontend/src/audit/rememberedName.ts`)**: All underwriting, pricing, preferences, and fund settings persist to the backend database. The optional per-browser sidebar actor name (`kraken.auditName` sent as `X-Kraken-Actor-Name`) is intentionally kept in browser `localStorage` so one workstation does not overwrite another user's audit label prior to authenticated multi-user login/SSO; replace `rememberedName.ts` with the authenticated user identity once sign-in is added.
+1. **Backend Container (`Dockerfile` / `render.yaml`):** Multi-stage Docker build compiles `engine/` in release mode with Rust/maturin, installs `backend/`, runs schema checks, and serves `uvicorn app.main:app` on `$PORT` with health check `/api/health`.
+2. **Modal Compute Worker (Optional):** Install `pip install -e "./backend[modal]"`, run `modal deploy backend/app/modal_app.py`, and set `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` on the API container.
+3. **Frontend (`vercel.json`):** Builds `frontend/dist` with SPA route rewrites for all deep links (`/contracts`, `/exposuremap`, `/burn`, `/structuring`, `/portfolio`, `/planning`, `/optimizer`, `/retro`, `/manual`, etc.). Set `VITE_API_BASE_URL` and `VITE_MAPBOX_TOKEN` in Vercel environment settings and redeploy when changed.
+
+---
+
+## Architectural Note on Workstation Actor Identity
+- **Sidebar Audit Name (`frontend/src/audit/rememberedName.ts`):** All underwriting, pricing, preferences, and fund settings persist to PostgreSQL. The optional per-browser sidebar actor name (`kraken.auditName` sent via HTTP header `X-Kraken-Actor-Name`) is intentionally kept in browser `localStorage` so one workstation does not overwrite another colleague's audit label prior to authenticated SSO login; replace `rememberedName.ts` with verified OIDC/SAML JWT identity claims when multi-user authentication is enabled.

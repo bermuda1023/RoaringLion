@@ -1,82 +1,391 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
+
+type ManualCategory =
+  | 'Getting Started'
+  | 'Playbooks'
+  | 'Underwriting'
+  | 'Exposure & Weather'
+  | 'Structuring & Math'
+  | 'Portfolio & Optimizer'
+  | 'Data & Governance'
+  | 'Reference';
 
 interface ManualSection {
   id: string;
-  group: string;
+  group: ManualCategory;
   title: string;
   summary: string;
   keywords: string;
-  content: JSX.Element;
+  content: ReactNode;
 }
+
+const CATEGORY_FILTERS: readonly ('All' | ManualCategory)[] = [
+  'All',
+  'Getting Started',
+  'Playbooks',
+  'Underwriting',
+  'Exposure & Weather',
+  'Structuring & Math',
+  'Portfolio & Optimizer',
+  'Data & Governance',
+  'Reference',
+];
+
+const calloutStyle: React.CSSProperties = {
+  background: 'var(--bg-subtle, #f8fafc)',
+  borderLeft: '3px solid var(--accent, #1d4ed8)',
+  padding: '10px 12px',
+  borderRadius: '0 6px 6px 0',
+  margin: '10px 0',
+  fontSize: 13,
+};
+
+const warnCalloutStyle: React.CSSProperties = {
+  background: 'rgba(245, 158, 11, 0.09)',
+  borderLeft: '3px solid #d97706',
+  padding: '10px 12px',
+  borderRadius: '0 6px 6px 0',
+  margin: '10px 0',
+  fontSize: 13,
+};
+
+const formulaBoxStyle: React.CSSProperties = {
+  background: 'var(--bg-subtle, #f1f5f9)',
+  border: '1px solid var(--border, #e2e8f0)',
+  borderRadius: 6,
+  padding: '9px 12px',
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  fontSize: 12.5,
+  overflowX: 'auto',
+  margin: '8px 0 12px',
+};
 
 const MANUAL_SECTIONS: ManualSection[] = [
   {
     id: 'overview',
     group: 'Getting Started',
-    title: '1. Platform Overview & Navigation',
-    summary: 'End-to-end reinsurance underwriting workflow, deep-linkable URLs, and database-backed state.',
-    keywords: 'overview workflow url routing navigation deep link sidebar keyboard ask kraken',
+    title: '1. Platform Overview, Architecture & URL Navigation',
+    summary:
+      'How Kraken connects intake, exposure, experience rating, DAG structuring, portfolio analytics, business planning, and joint optimization on one database-backed engine.',
+    keywords:
+      'overview workflow url routing navigation deep link sidebar keyboard ask kraken architecture rust highs database',
     content: (
       <>
         <p>
-          <strong>Kraken (RoaringLion)</strong> is an integrated catastrophe reinsurance underwriting,
-          exposure analytics, experience rating, structuring, portfolio optimization, and business planning
-          platform powered by a Rust simulation kernel and a HiGHS LP/MILP/QP solver.
+          <strong>Kraken (RoaringLion)</strong> is an end-to-end catastrophe reinsurance underwriting, geospatial
+          exposure, experience rating, DAG treaty structuring, collateralized portfolio analytics, business planning,
+          and joint inwards/outwards optimization workbench.
         </p>
-        <h4>Typical Underwriting Workflow</h4>
+        <div style={calloutStyle}>
+          <strong>Core Design Guarantees:</strong>
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            <li>
+              <strong>100% Database-Backed Persistence:</strong> Every programme, layer graph, uploaded YELT/ELT,
+              location exposure rollup, burn/Pareto fit, fund assumption, business plan, and audit manifest is stored in
+              PostgreSQL (never ephemeral browser cache).
+            </li>
+            <li>
+              <strong>Zero Silent Invention:</strong> Missing contract terms (such as blank <code>placedShare</code> or
+              reinstatement count) halt pricing or binding with an explicit diagnostic rather than inventing defaults.
+              Layers without an attached loss catalogue are marked <code>noLossData</code> (&ldquo;Expected loss is
+              unknown and not zero&rdquo;) rather than a modelled <code>$0</code>.
+            </li>
+            <li>
+              <strong>Single Compiled Financial Kernel:</strong> Stochastic 100,000-trial rollups, deterministic event
+              traces, historical burn runs, and optimizer matrices execute through the exact same compiled{' '}
+              <strong>Rust (PyO3 + Rayon)</strong> treaty math and <strong>HiGHS</strong> LP/MILP/QP solver.
+            </li>
+          </ul>
+        </div>
+
+        <h4>End-to-End Underwriting Lifecycle</h4>
         <ol>
-          <li><strong>Submissions</strong> — Ingest broker slips, emails, and attachments into structured drafts before creating a programme.</li>
-          <li><strong>Programs (CMS)</strong> — Manage the programme ledger, dossier metadata, layer lines, renewal history, AI underwriting notes, and workflow stages.</li>
-          <li><strong>Exposure &amp; Map</strong> — Inspect TIV concentration, run live/historical HURDAT2 hurricane impacts, draw custom shapes (e.g. tornado paths), and run Wildfire Radius Clauses.</li>
-          <li><strong>Burn &amp; Claims</strong> — Match historical claims to PCS codes, apply exposure/severity trending and hours clauses, and fit per-peril Pareto / GPD / Lognormal tail curves.</li>
-          <li><strong>Structuring Studio</strong> — Build visual DAG structures separating reusable <em>layer geometry</em> from year-specific <em>Pricing Output</em> nodes, optionally blend experience EL, and reshape YELTs.</li>
-          <li><strong>Portfolio Returns &amp; Deal Analytics</strong> — Evaluate EP curves, Co-TVaR, Deployed Capital, Profit Build-Up, and side-by-side hedge accretion.</li>
-          <li><strong>Business Planning</strong> — Project snapshots forward to pro-forma target dates with rate changes, line scaling, non-renewals, and live drift variance bridges.</li>
-          <li><strong>Optimizer &amp; Retro</strong> — Jointly co-optimize inwards lines and outwards retro/ILW towers across the full 100,000-trial catalogue.</li>
+          <li>
+            <strong>Configure Desk Assumptions (<code>/settings</code>)</strong> — Set centralized Fund &amp; Technical
+            Pricing rates (Collateral Yield, Fees, Target RoC, Brokerage, Fronting/Tax, Opex, Margin), Directory, and AI
+            provider once for the desk.
+          </li>
+          <li>
+            <strong>Submissions Intake (<code>/submissions</code>)</strong> — Ingest broker slips, emails, SOVs, and loss
+            files into reviewable drafts; link prior-year renewals; promote approved drafts into unbound programmes.
+          </li>
+          <li>
+            <strong>Programs / Deal Dossier (<code>/contracts</code>)</strong> — Manage programme metadata, workflow
+            status stages, per-layer written/estimated-signed/signed lines, AI underwriting notes, RARC rate-change
+            metrics, and per-layer binding.
+          </li>
+          <li>
+            <strong>Exposure &amp; Map (<code>/exposuremap</code>)</strong> — Upload RMS <code>ert_fast</code> Location
+            Parquet files, inspect county/state TIV concentration, run live/historical HURDAT2 hurricanes, draw custom
+            hazard footprints (e.g. tornado paths), and evaluate Wildfire Radius Clauses.
+          </li>
+          <li>
+            <strong>Burn &amp; Claims (<code>/burn</code>)</strong> — Trend historical losses, group multi-state claims
+            by PCS code and hours clause, compute chronological historical burn EL, and fit per-peril Pareto, GPD, or
+            Truncated-Lognormal tail curves on a 100% market basis.
+          </li>
+          <li>
+            <strong>Structuring Studio (<code>/structuring</code>)</strong> — Wire reusable treaty geometry nodes to
+            year-specific <strong>Pricing Output</strong> nodes, blend experience EL by peril, or non-destructively
+            reshape deal/industry YELTs (severity, frequency, and return-period OEP targets).
+          </li>
+          <li>
+            <strong>Portfolio Returns &amp; Retro (<code>/portfolio</code>, <code>/retro</code>)</strong> — Evaluate
+            live OEP/AEP curves, side-by-side hedge accretion, Profit Build-Up waterfalls, exact Acerbi–Tasche Euler
+            Co-TVaR, and net-of-collateral retro allocations.
+          </li>
+          <li>
+            <strong>Business Planning &amp; Optimizer (<code>/planning</code>, <code>/optimizer</code>)</strong> —
+            Project renewal books with cohort rate/line rules, track 5-step Live Drift variance bridges, and jointly
+            co-optimize assumed lines with contiguous outwards retro/ILW towers.
+          </li>
         </ol>
-        <h4>Shareable Deep-Link URLs</h4>
-        <p>Every major view encodes its location directly in the browser URL so you can share links with colleagues:</p>
+
+        <h4>Shareable Deep-Link URL Reference</h4>
+        <p>
+          Every view synchronizes directly with the browser URL bar. Copy any URL to bookmark or share the exact
+          programme, tab, or comparison mode with a colleague:
+        </p>
         <table className="dense-table">
           <thead>
             <tr>
-              <th>URL Pattern</th>
-              <th>Opens</th>
+              <th>URL Route</th>
+              <th>Destination Workbench</th>
+              <th>Notes</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td><code>/contracts</code> · <code>/contracts/{'{id}'}/layers</code></td><td>Programs ledger or a specific programme dossier tab</td></tr>
-            <tr><td><code>/submissions</code></td><td>Submissions intake inbox</td></tr>
-            <tr><td><code>/exposuremap</code> · <code>/exposuremap/portfolio</code></td><td>Deal or portfolio Exposure &amp; Map workbench</td></tr>
-            <tr><td><code>/burn</code> · <code>/{'{id}'}/burn</code></td><td>Burn, Claims &amp; Experience Rating workbench</td></tr>
-            <tr><td><code>/structuring</code> · <code>/{'{id}'}/structuring</code></td><td>Structuring Studio DAG canvas</td></tr>
-            <tr><td><code>/portfolio</code> · <code>/portfolio/compare</code></td><td>Portfolio Returns &amp; hedge comparison</td></tr>
-            <tr><td><code>/planning</code></td><td>Business Planning pro-forma &amp; variance bridge</td></tr>
-            <tr><td><code>/optimizer</code> · <code>/optimizer/method</code></td><td>Portfolio Optimizer &amp; Math Methodology page</td></tr>
-            <tr><td><code>/retro</code></td><td>Gross-vs-Net Retro Allocation &amp; Scenarios</td></tr>
-            <tr><td><code>/simulations</code> · <code>/models</code> · <code>/audit</code></td><td>Simulation Sets, Cat Models &amp; Ops, Audit Trail</td></tr>
-            <tr><td><code>/settings</code> · <code>/manual</code></td><td>Settings (Directory, AI, Fund) and this User Manual</td></tr>
+            <tr>
+              <td><code>/contracts</code> · <code>/contracts/{'{id}'}/layers</code></td>
+              <td>Programs Ledger &amp; Dossier Tabs</td>
+              <td>Sub-tabs include <code>overview</code>, <code>layers</code>, <code>notes</code>, <code>documents</code>, <code>history</code></td>
+            </tr>
+            <tr>
+              <td><code>/submissions</code></td>
+              <td>Submissions Inbox</td>
+              <td>Email/folder/manual submission drafts prior to ledger creation</td>
+            </tr>
+            <tr>
+              <td><code>/exposuremap</code> · <code>/exposuremap/portfolio</code></td>
+              <td>Exposure &amp; Map Workbench</td>
+              <td>Full-viewport geospatial TIV, live weather, Drawn Shape &amp; WF Radius</td>
+            </tr>
+            <tr>
+              <td><code>/burn</code> · <code>/{'{id}'}/burn</code></td>
+              <td>Burn, Claims &amp; Experience Rating</td>
+              <td>100%-basis historical trending, burn cost, and statistical tail fitting</td>
+            </tr>
+            <tr>
+              <td><code>/structuring</code> · <code>/{'{id}'}/structuring</code></td>
+              <td>Structuring Studio (DAG Canvas)</td>
+              <td>Visual graph builder, Technical Pricing, Experience Blend &amp; YELT Reshaper</td>
+            </tr>
+            <tr>
+              <td><code>/portfolio</code> · <code>/portfolio/compare</code></td>
+              <td>Portfolio Returns</td>
+              <td>100k-trial OEP/AEP, Profit Build-Up, Co-TVaR &amp; Hedge Accretion</td>
+            </tr>
+            <tr>
+              <td><code>/planning</code></td>
+              <td>Business Planning</td>
+              <td>Pro-forma snapshot projection, cohort rules &amp; Live Drift Variance Bridge</td>
+            </tr>
+            <tr>
+              <td><code>/optimizer</code> · <code>/optimizer/method</code></td>
+              <td>Portfolio Optimizer &amp; Math Method</td>
+              <td>Joint inwards/outwards LP/MILP/QP solver &amp; mathematical proofs</td>
+            </tr>
+            <tr>
+              <td><code>/retro</code></td>
+              <td>Retro Allocation &amp; Scenarios</td>
+              <td>Gross-vs-Net layer economics, trapped collateral &amp; ILW profit attribution</td>
+            </tr>
+            <tr>
+              <td><code>/simulations</code> · <code>/models</code> · <code>/audit</code></td>
+              <td>Simulations, Cat Models &amp; Audit</td>
+              <td>YELT/ELT catalogues, EDM/CEDE model recipes &amp; SHA-256 lineage ledger</td>
+            </tr>
+            <tr>
+              <td><code>/settings</code> · <code>/manual</code></td>
+              <td>Settings &amp; User Manual</td>
+              <td>Directory, AI provider, centralized Fund Assumptions &amp; this handbook</td>
+            </tr>
           </tbody>
         </table>
       </>
     ),
   },
   {
+    id: 'playbooks',
+    group: 'Playbooks',
+    title: '2. Step-by-Step Operational Playbooks',
+    summary:
+      'Three concrete desk workflows: pricing & binding a new submission, responding to a live catastrophe / wildfire radius event, and running a renewal optimization cycle.',
+    keywords:
+      'playbook walkthrough tutorial step by step new submission bind live hurricane tornado wildfire radius renewal planning optimize',
+    content: (
+      <>
+        <h4>Playbook A — Pricing, Blending &amp; Binding a New Cat XL Submission</h4>
+        <ol>
+          <li>
+            <strong>Verify Fund Settings:</strong> Confirm <em>Settings → Fund &amp; Technical Pricing</em> has active
+            Target RoC, Expense, and Margin assumptions saved (if unset, technical prices show an amber warning).
+          </li>
+          <li>
+            <strong>Ingest &amp; Promote:</strong> Drop the broker slip PDF, historical loss exhibit, and YELT/exposure
+            files into <strong>Submissions</strong> (<code>/submissions</code>). Match to the prior-year contract if a
+            renewal, review parsed terms, and click <strong>Promote to Program</strong> (starts unbound at workflow
+            stage <em>Submission In</em>).
+          </li>
+          <li>
+            <strong>Attach Loss &amp; Exposure Data:</strong> Upload the deal&apos;s YELT/ELT CSV in{' '}
+            <strong>Simulation Sets</strong> (declaring <code>USD</code>, <code>USD_M</code>, or <code>USD_B</code> and
+            explicit <code>num_trials</code>) and its <code>ert_fast</code> Location Parquet in{' '}
+            <strong>Exposure &amp; Map</strong>. Record the exact EDM/CEDE portfolio recipe in{' '}
+            <strong>Cat Models</strong> (<code>/models</code>).
+          </li>
+          <li>
+            <strong>Experience Rate in Burn &amp; Claims (<code>/{'{id}'}/burn</code>):</strong> Set the historical year
+            window, annual severity trend, exposure growth index, and treaty hours clause (e.g. 168 hrs for WS). Fit a
+            per-peril Pareto or GPD tail curve and save the per-peril fit.
+          </li>
+          <li>
+            <strong>Structure &amp; Price in Structuring Studio (<code>/{'{id}'}/structuring</code>):</strong>
+            <ul>
+              <li>
+                Wire <code>LOSS_SOURCE</code> → treaty layer nodes (e.g. <code>OCC_XL</code> or{' '}
+                <code>CASCADING_TOWER</code>) → <code>PRICING_OUTPUT</code> nodes (one per layer).
+              </li>
+              <li>
+                On each layer node, enter 100% treaty terms: Attachment, Limit, Franchise, Reinstatements (or check{' '}
+                <em>Unlimited</em>).
+              </li>
+              <li>
+                On each <code>PRICING_OUTPUT</code> node, enter year-specific commercial terms: Deposit Premium (or ROL),
+                Brokerage %, Placed Share %, Written Line %, and Estimated Signed Line %.
+              </li>
+              <li>
+                Optional: Adjust per-peril Experience Blend weights (default 100% Cat Model) or open the{' '}
+                <strong>Adjusted View YELT Reshaper</strong> to preview and commit a frequency/severity/OEP skew.
+              </li>
+            </ul>
+          </li>
+          <li>
+            <strong>Generate AI Notes &amp; Advance Stage:</strong> In <strong>Programs → Underwriting Notes</strong>,
+            generate AI notes grounded in the deal documents, exposure deltas, EP curves, and RARC figures. Update
+            workflow stage to <em>Waiting for FOT</em> → <em>FOT Received</em>.
+          </li>
+          <li>
+            <strong>Authorize &amp; Bind Specific Layers:</strong> Move authorized layers to <code>AUTHORIZED</code> or{' '}
+            <code>FIRM_ORDER</code> status, enter final <strong>Signed Line %</strong> on their Pricing Outputs, and
+            click <strong>Bind Layer</strong>. Declined layers stay unbound on the same graph without polluting bound
+            portfolio totals.
+          </li>
+        </ol>
+
+        <h4>Playbook B — Live Catastrophe Response (Hurricane, Tornado Swath, or Wildfire Radius)</h4>
+        <ol>
+          <li>
+            Open <strong>Exposure &amp; Map</strong> (<code>/exposuremap/portfolio</code>) with Programme Filter set to{' '}
+            <strong>All</strong> (automatically scopes to active assumed contracts only).
+          </li>
+          <li>
+            <strong>For a Landfalling Hurricane:</strong> Toggle live NHC forecast cones or select an active/historical
+            HURDAT2 track, compare <code>Obs−GFS</code> / <code>Obs−ECMWF</code> wind-field diffs, and run the
+            Holland/Willoughby wind footprint across county exposures and book structures.
+          </li>
+          <li>
+            <strong>For a Tornado Path or Severe Hail Swath:</strong>
+            <ul>
+              <li>Set the top peril bar to <code>CS</code> (Severe Convective Storm).</li>
+              <li>
+                Click <strong>Draw Shape</strong> and click 3+ vertices along the damage corridor (or upload a NWS/SPC
+                GeoJSON polygon). The polygon auto-closes and displays <strong>In-Shape TIV</strong> by client.
+              </li>
+              <li>
+                Select the matching <strong>Simulation Set Region-Peril</strong> (e.g. <code>US-MW-CS</code>) and Damage
+                Ratio %, then click <strong>Run Shape Through Book Structures →</strong> to compute gross, ceded, and
+                net layer losses across every affected treaty.
+              </li>
+            </ul>
+          </li>
+          <li>
+            <strong>For an Active Wildfire Cluster (Radius Clause):</strong>
+            <ul>
+              <li>Select <code>WF</code> in the top peril bar (or enable live NIFC Wildfire perimeters).</li>
+              <li>
+                Click <strong>WF Radius</strong>, click the anchor point on the map, and set the treaty radius (e.g.{' '}
+                <code>150 mi</code> or <code>200 mi</code>).
+              </li>
+              <li>
+                Inspect the geodesic circle overlay comparing <strong>Burning-Fire WF TIV</strong> vs.{' '}
+                <strong>Total Circle WF TIV</strong> per cedent, then click{' '}
+                <strong>Push Radius Losses Through Structures →</strong>.
+              </li>
+            </ul>
+          </li>
+        </ol>
+
+        <h4>Playbook C — Renewal Business Planning &amp; Joint Inwards/Outwards Optimization</h4>
+        <ol>
+          <li>
+            <strong>Build Pro-Forma Renewal Plan (<code>/planning</code>):</strong> Snapshot the current bound book to
+            your target renewal date (e.g. 1/1). Apply cohort rate-change rules (e.g. +8% US Wind, −3% Intl EQ), scale
+            target lines, mark non-renewals, and add hypothetical target deals on a 100% treaty basis. Save the plan.
+          </li>
+          <li>
+            <strong>Co-Optimize Inwards &amp; Retro (<code>/optimizer</code>):</strong> Select your objective (e.g.{' '}
+            <em>Maximize Return on 1-in-250 TVaR</em> or <em>Maximize Underwriting Sharpe Ratio</em>), set Fund Capital
+            and peril TVaR sub-limits, enable candidate Outwards Retro structures (Contiguous Cat XL Tower, Agg XL,
+            Quota Share Sidecar, Industry ILWs), and click <strong>Solve</strong> or <strong>Run Efficient Frontier</strong>.
+          </li>
+          <li>
+            <strong>Verify Net Accretion (<code>/portfolio/compare</code> &amp; <code>/retro</code>):</strong> Inspect
+            the Side-by-Side hedge comparison banner (RoTVaR uplift in percentage points, TVaR 250 saved, cents spent
+            per dollar of TVaR saved) and review per-layer net economics after trapped collateral.
+          </li>
+          <li>
+            <strong>Track Execution Drift During Renewals (<code>/planning</code>):</strong> As real submissions quote
+            and bind, monitor the 5-step <strong>Live Drift Variance Bridge</strong> reconciling actual bound + pipeline
+            performance against your saved Business Plan.
+          </li>
+        </ol>
+      </>
+    ),
+  },
+  {
     id: 'submissions',
     group: 'Underwriting',
-    title: '2. Submissions Inbox & Intake',
-    summary: 'Turning broker emails, slips, and attachments into structured programme drafts.',
-    keywords: 'submissions intake email draft attachment slip parse programme create',
+    title: '3. Submissions Inbox & Document Intake',
+    summary:
+      'Ingesting broker emails, slips, SOVs, and loss exhibits into structured drafts while preserving full document provenance.',
+    keywords: 'submissions intake email draft attachment slip parse programme create renewal match provenance',
     content: (
       <>
         <p>
-          The <strong>Submissions</strong> tab collects incoming submissions (manual uploads, watched folders, or
-          email intake) into reviewable drafts before writing any data into the live programme ledger.
+          The <strong>Submissions</strong> inbox (<code>/submissions</code>) isolates noisy incoming broker emails and
+          file drops from the governed programme ledger until an underwriter reviews and promotes them.
         </p>
         <ul>
-          <li><strong>Draft Grouping:</strong> Attachments belonging to the same submission email stay grouped, while distinct emails sharing an attachment name keep separate drafts.</li>
-          <li><strong>Program Matching:</strong> Each draft is matched against existing programmes to flag renewals vs. new business and link prior-year chains.</li>
-          <li><strong>Source Preservation:</strong> Uploaded files and parsed fields persist in the backend database so underwriting notes and AI summaries can cite exact source documents.</li>
-          <li><strong>Promote to Program:</strong> Once reviewed, promote a draft into a new (unbound) programme. By design, new programmes cannot start directly in <code>BOUND</code> status—you bind specific authorized layers after pricing is attached.</li>
+          <li>
+            <strong>Collision-Proof Draft Grouping:</strong> Attachments arriving in the same email message are grouped
+            into one submission draft. Separate emails that happen to share generic filenames (e.g.{' '}
+            <code>Slip.pdf</code> or <code>LossHistory.xlsx</code>) remain isolated in separate drafts.
+          </li>
+          <li>
+            <strong>Automated Renewal Matching:</strong> Parsed cedent names, treaty titles, inception dates, and
+            brokers are scored against existing programmes to link prior-year contract IDs automatically for RARC and
+            exposure-movement comparisons.
+          </li>
+          <li>
+            <strong>Database Provenance:</strong> Raw uploaded documents and extracted structured metadata persist in the
+            database so AI Underwriting Notes and peer reviewers can trace every figure back to its source attachment.
+          </li>
+          <li>
+            <strong>Safe Promotion Guardrail:</strong> Promoting a draft creates an unbound programme in{' '}
+            <code>SUBMISSION</code> status. The API rejects creating any new programme directly in <code>BOUND</code>{' '}
+            status—binding always occurs at the individual layer level once complete terms and a Pricing Output exist.
+          </li>
         </ul>
       </>
     ),
@@ -84,274 +393,976 @@ const MANUAL_SECTIONS: ManualSection[] = [
   {
     id: 'programs',
     group: 'Underwriting',
-    title: '3. Programs (CMS), Layer Binding & RARC',
-    summary: 'Managing dossiers, per-layer statuses, optimistic concurrency, brokerage, and rate changes.',
-    keywords: 'programs cms contracts dossier layers binding status rarc power curve concurrency version broker',
+    title: '4. Programs (CMS), Share-Basis Hierarchy, Layer Binding & RARC',
+    summary:
+      'Complete reference for dossier management, optimistic concurrency, share-basis selection, per-layer binding rules, and all four RARC rate-change estimators.',
+    keywords:
+      'programs cms contracts dossier layers binding status signed line estimated signed line written line share basis rarc power curve concurrency expectedversion tear sheet',
     content: (
       <>
         <p>
-          The <strong>Programs</strong> tab (canonical route <code>/contracts</code>) is the system of record for
-          all Assumed treaties, Inwards Retro, External Retro hedges, and ILWs.
+          The <strong>Programs</strong> ledger (<code>/contracts</code>) manages Assumed Treaties, Inwards Retro,
+          Outwards UNL Retro hedges, and Industry Loss Warranties (ILWs). Inside a programme dossier,{' '}
+          <strong>Layers &amp; Lines</strong> consolidates layer economics, Estimated Signed Lines, the{' '}
+          <strong>Tear Sheet PDF</strong> generator, and direct launch into <strong>Structuring Studio</strong>.
         </p>
-        <h4>Core Dossier Fields &amp; Workflow Stages</h4>
-        <ul>
-          <li><strong>Programme Broker:</strong> Stored in one canonical field (legacy broker names remain searchable and intact on save).</li>
-          <li><strong>Workflow Stage:</strong> Tracks operational progress separately from legal status (e.g. <em>Submission In</em>, <em>Exposure QC</em>, <em>Modeling Sent</em>, <em>Modeling Back</em>, <em>Burn/Pareto Ready</em>, <em>Pricing Complete</em>, <em>Notes Done</em>, <em>Waiting for FOT</em>, <em>FOT Received</em>, <em>Ready to Bind</em>, <em>Bound &amp; Booked</em>).</li>
-          <li><strong>Optimistic Concurrency (<code>expectedVersion</code>):</strong> Every programme save sends the version loaded by your browser. If a colleague saved a newer version while you were editing, your save is safely refused instead of silently overwriting their changes.</li>
-        </ul>
-        <h4>Layer-Level Binding Rules</h4>
-        <p>Each layer node carries its own status on the graph (<code>params.status</code>). Changing a programme&apos;s header status <strong>never</strong> implicitly binds a layer:</p>
-        <ul>
-          <li>Only layers in <code>AUTHORIZED</code> or <code>FIRM_ORDER</code> status can be bound.</li>
-          <li>Every layer being bound must have complete priced terms (placed share, reinstatement count or explicit <em>Unlimited</em>, and cession share for proportional layers) and a <strong>Pricing Output</strong> on the same deal pricing that exact layer.</li>
-          <li>On a <code>BOUND</code> programme, only <strong>Bound</strong> layers count toward bound portfolio totals, UNL retro snapshots, and optimizer bound books.</li>
-          <li>Layers without an attached loss catalogue are explicitly flagged <code>noLossData</code>—their expected loss is treated as <strong>unknown</strong>, never as a modelled <code>$0</code>.</li>
-        </ul>
-        <h4>Risk-Adjusted Rate Change (RARC)</h4>
+
+        <h4>Share-Basis Hierarchy (How &ldquo;Our Share&rdquo; Is Resolved Everywhere)</h4>
         <p>
-          When a prior-year contract is linked, Kraken computes four RARC estimators: <strong>Exposure-band ROL</strong>,
-          <strong>Power Curve</strong> (log EL% vs. log ROL%, default headline), <strong>Nearest-EL% match</strong>, and
-          <strong>Same-Attachment Premium on Line</strong> (uplift-independent).
+          To ensure portfolio rollups, expected loss, deposit premium, and underwriting ratios are always computed on a
+          consistent participation basis, Kraken resolves a layer&apos;s active share using the contract/layer lifecycle
+          status:
         </p>
-        <p><strong>Tip:</strong> All underwriting ratios in the Layers table display on a consistent share basis (Signed Line when bound; Estimated Signed Line → Signed Line → Written Line when unbound).</p>
+        <table className="dense-table">
+          <thead>
+            <tr>
+              <th>Status Family</th>
+              <th>Statuses Included</th>
+              <th>Share Resolution Rule</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Final / Closed Statuses</strong></td>
+              <td><code>BOUND</code>, <code>BOUND_FOR_OPS</code>, <code>PLANNED</code>, <code>DECLINED</code>, <code>NTU</code>, <code>EXPIRED</code></td>
+              <td>
+                Uses <strong>Signed Line</strong> exclusively. If a stored Signed Line is explicitly <code>0%</code> (e.g.
+                allocated zero on signing), it stays <code>0%</code> and never falls back to Written Line.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>Open Pipeline Statuses</strong></td>
+              <td><code>SUBMISSION</code>, <code>QUOTED</code>, <code>AUTHORIZED</code>, <code>FIRM_ORDER</code></td>
+              <td>
+                1st: Stored <strong>Estimated Signed Line</strong> (when set, including <code>0%</code>) → 2nd: Positive{' '}
+                <strong>Signed Line</strong> → 3rd: <strong>Written Line</strong>.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <p>
+          <em>Note:</em> In <strong>Burn &amp; Claims</strong> and 100% treaty layer editors, metrics are displayed on a{' '}
+          <strong>100% market basis</strong> so Cat Model, Historical Burn, and Fitted Pareto figures compare
+          like-for-like without share distortion.
+        </p>
+
+        <h4>Layer-Level Status &amp; Binding Rules</h4>
+        <ul>
+          <li>
+            <strong>Per-Layer Status (<code>params.status</code>):</strong> Multi-layer submissions routinely authorize
+            Layers 2 and 3 while declining Layer 1. Each layer carries its own status on the DAG independently of the
+            programme header.
+          </li>
+          <li>
+            <strong>Strict Prerequisites to Bind a Layer:</strong>
+            <ol>
+              <li>The layer must currently be in <code>AUTHORIZED</code> or <code>FIRM_ORDER</code> status.</li>
+              <li>
+                All required treaty terms must be populated: <code>placedShare</code>, <code>reinstatements</code> (or
+                explicit <code>reinstatementsUnlimited: true</code>), and <code>cessionShare</code> on proportional
+                nodes.
+              </li>
+              <li>
+                A <code>PRICING_OUTPUT</code> node belonging to the <em>same programme</em> must be wired directly to
+                that layer.
+              </li>
+            </ol>
+          </li>
+          <li>
+            <strong>Portfolio Inclusion Rule:</strong> Even when a programme header is <code>BOUND</code>,{' '}
+            <strong>only layers whose own status is <code>BOUND</code> or <code>BOUND_FOR_OPS</code></strong> are
+            included in Bound Portfolio Returns, UNL Retro Snapshots, and the Optimizer&apos;s locked bound book.
+          </li>
+          <li>
+            <strong>Optimistic Concurrency (<code>expectedVersion</code>):</strong> Every programme update submits the{' '}
+            <code>version</code> loaded by your browser. If another underwriter or background task incremented the
+            programme version in the interim, the API returns HTTP <code>409 Conflict</code> rather than overwriting
+            concurrent edits.
+          </li>
+        </ul>
+
+        <h4>Four Risk-Adjusted Rate Change (RARC) Estimators</h4>
+        <p>
+          When a programme links to its expiring prior-year contract (<code>priorContractId</code>), Kraken computes
+          four distinct RARC metrics so attachment shifts, limit changes, and exposure growth are properly separated:
+        </p>
+        <table className="dense-table">
+          <thead>
+            <tr>
+              <th>RARC Estimator</th>
+              <th>Mathematical Definition</th>
+              <th>Best Used When</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. Power-Curve RARC (Default Headline)</strong></td>
+              <td>
+                Fits log-linear schedule <code>ln(ROL) = a + b · ln(EL%)</code> across prior-year layers (requires ≥2
+                layers with distinct positive EL% and ROL%), then compares renewal ROL against prior curve prediction at
+                the renewal layer&apos;s EL%.
+              </td>
+              <td>Multi-layer towers where attachment/limit shifted or exposure grew year-over-year.</td>
+            </tr>
+            <tr>
+              <td><strong>2. Exposure-Band ROL Change</strong></td>
+              <td>
+                Compares ROL across overlapping normalised attachment-to-exhaustion bands (% of TIV) weighted by band
+                width.
+              </td>
+              <td>Cedent TIV grew/shrank materially and layers were re-indexed to TIV.</td>
+            </tr>
+            <tr>
+              <td><strong>3. Nearest-EL% Match</strong></td>
+              <td>
+                Matches each renewal layer to the expiring layer with the closest modelled Loss on Line (EL%) and
+                computes risk-adjusted ROL/ELR change.
+              </td>
+              <td>Single-layer renewals or towers where empirical curve fit has &lt;2 anchor layers.</td>
+            </tr>
+            <tr>
+              <td><strong>4. Same-Attachment Premium on Line</strong></td>
+              <td>
+                Compares raw ROL at identical nominal dollar attachment &amp; limit (completely independent of model
+                uplifts).
+              </td>
+              <td>Pure commercial rate-on-line check free of cat-model version changes.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h4>AI Underwriting Notes</h4>
+        <p>
+          The <strong>Underwriting Notes</strong> generator synthesizes uploaded submission documents alongside live
+          system calculations (TIV deltas, OEP/AEP curve movements, RARC, experience burn vs. cat model, and technical
+          pricing adequacy) into structured committee sections using whichever LLM provider is configured in Settings.
+        </p>
       </>
     ),
   },
   {
     id: 'exposure',
-    group: 'Underwriting',
-    title: '4. Exposure & Map Workbench',
-    summary: 'EDM Parquet rollups, active book scope, HURDAT2 wind fields, Drawn Shapes, and Wildfire Radius Clauses.',
-    keywords: 'exposure map tiv edm parquet hurricane hurdat2 wind diff tornado drawn shape region peril wildfire radius clause',
+    group: 'Exposure & Weather',
+    title: '5. Exposure & Map Workbench, HURDAT2 Physics, Drawn Shapes & Wildfire Radius',
+    summary:
+      'Geospatial TIV rollups, active-book scoping, coastline-accurate HURDAT2 wind fields, custom polygon stress tests, and Wildfire Radius Clauses.',
+    keywords:
+      'exposure map tiv edm ert_fast parquet hurricane hurdat2 holland wind diff tornado hail drawn shape region peril wildfire radius clause',
     content: (
       <>
         <p>
-          The <strong>Exposure &amp; Map</strong> tab (<code>/exposuremap</code>) swaps into a full-viewport geospatial
-          workbench with live weather overlays, county/state choropleths, 3D TIV bars, and deterministic event stress testing.
+          <strong>Exposure &amp; Map</strong> (<code>/exposuremap</code>) renders county choropleths, 3D TIV columns,
+          live meteorological feeds, historical storm tracks, and interactive spatial stress-testing tools across the US
+          and global territories.
         </p>
-        <h4>Active Book Scope &amp; Real Attributes</h4>
+
+        <h4>Scoping &amp; Data Integrity Rules</h4>
         <ul>
-          <li><strong>&ldquo;All&rdquo; = Active Deals Only:</strong> Selecting <em>All</em> excludes <code>EXPIRED</code>, <code>DECLINED</code>, and <code>NTU</code> deals as well as outwards hedges so Exposure TIV always represents active assumed exposure.</li>
-          <li><strong>Real Attributes Only:</strong> Attribute filters (occupancy, construction, year built, stories, coastal band) sum only stored location slices. Deals missing a filtered attribute are excluded rather than estimated via synthetic ratios.</li>
-          <li><strong>EDM Location Parquet Ingest:</strong> Large RMS/location Parquet files are scanned in batches, normalized to FIPS/GEOID, partitioned by client/EDM/portfolio, and rolled up to SQL county/state tables so the map stays fast without reading raw location rows.</li>
-          <li><strong>Top Peril Filter:</strong> Supports <code>ALL</code>, <code>WS</code>, <code>EQ</code>, <code>CS</code>, and <code>WF</code> (Cyber is intentionally excluded from the cat exposure map).</li>
+          <li>
+            <strong>&ldquo;All&rdquo; = Active Assumed Book Only:</strong> Viewing <em>All Programmes</em> automatically
+            excludes <code>EXPIRED</code>, <code>DECLINED</code>, and <code>NTU</code> contracts as well as outwards
+            retro/ILW hedges so TIV totals reflect live in-force/pipeline exposure.
+          </li>
+          <li>
+            <strong>Strict Attribute Slicing:</strong> Filtering by Occupancy, Construction, Year Built, Stories, or
+            Coastal Distance sums only stored RMS location slices. Contracts lacking that attribute breakdown are
+            excluded from the filtered view (and listed in warnings) rather than fabricated with synthetic weights.
+            Seeded demo programmes are explicitly badged as sample exposure rows.
+          </li>
+          <li>
+            <strong>Peril Selector:</strong> Top peril bar switches county TIV between <code>ALL</code> (max across
+            modelled perils at each location), <code>WS</code> (Hurricane / Windstorm), <code>EQ</code> (Earthquake),{' '}
+            <code>CS</code> (Severe Convective Storm), and <code>WF</code> (Wildfire / Fire, matching both{' '}
+            <code>WF</code> and <code>FR</code> EDM columns). Cyber is excluded from the physical cat map.
+          </li>
         </ul>
-        <h4>HURDAT2 Hurricanes, Coastlines &amp; Live Weather</h4>
+
+        <h4>HURDAT2 Hurricanes, Wind Physics &amp; Forecast Diffs</h4>
         <ul>
-          <li>Historical and synthetic tracks use actual US coastline polygon crossings (not state bounding boxes) to classify mainland/territory landfalls and peak categories.</li>
-          <li><code>holland_wind_kt</code> anchors right-front eyewall wind at Earth-relative HURDAT2 <code>Vmax</code> and interpolates along 6-hour track segments so fast-moving storms never tunnel between fixes.</li>
-          <li><strong>Risk Climatology Bar:</strong> Displays <strong>Tornado</strong> and <strong>Hail</strong> climatology overlays.</li>
-          <li><strong>Wind Diff Overlays:</strong> Bilinearly resamples GFS/ECMWF onto the Obs IDW lattice for <code>Obs−GFS</code>, <code>Obs−ECMWF</code>, and <code>EC−GFS</code> comparisons.</li>
+          <li>
+            <strong>Polygon Coastline Landfalls:</strong> Landfall detection and peak US Saffir–Simpson categories use
+            exact coastline polygon crossings (mainland + territories) rather than rectangular state bounding boxes, so
+            offshore recurving storms are never misclassified as US landfalls.
+          </li>
+          <li>
+            <strong>Earth-Relative Holland / Willoughby Wind Field:</strong> <code>holland_wind_kt</code> anchors peak
+            right-front eyewall wind to Earth-relative HURDAT2 <code>Vmax</code> (avoiding double-adding storm
+            translation speed and applying left-of-track azimuthal decay) while interpolating continuously along 6-hour
+            track segments so fast-moving storms never skip counties between fixes.
+          </li>
+          <li>
+            <strong>Live Wind-Diff Lattices &amp; Climatology:</strong> Compare <code>Obs−GFS</code>,{' '}
+            <code>Obs−ECMWF</code>, and <code>EC−GFS</code> via bilinear resampling onto a shared coordinate grid, or
+            toggle <strong>Tornado</strong> and <strong>Hail</strong> historical risk climatology layers.
+          </li>
         </ul>
-        <h4>Custom Drawn Shape (e.g. Tornado Path)</h4>
-        <ol>
-          <li>Click <strong>Draw Shape</strong> in the toolbar and click 3 or more points on the map (or click <strong>Load GeoJSON</strong> to upload a polygon).</li>
-          <li>The shape <strong>automatically closes</strong> once 3+ vertices are placed and immediately previews <strong>In-Shape TIV</strong> by client, latched to the top-of-page peril filter (<code>ALL</code> = max across perils).</li>
-          <li>Optionally pick a <strong>Simulation Set Region-Peril</strong> from the live dropdown (populated from the platform&apos;s full simulation catalogue) and enter a Damage Ratio (%).</li>
-          <li>Click <strong>Run Shape Through Book Structures →</strong> to push in-shape TIV deterministically through every programme&apos;s wired layers and <code>REGION_PERIL_FILTER</code> nodes.</li>
-        </ol>
-        <h4>Wildfire-Only Radius Clause (WF Radius)</h4>
-        <p>
-          Available whenever <strong>Wildfire (live)</strong> or the <code>WF</code> peril filter is active. Models reinsurance
-          radius clauses (e.g. &ldquo;all fires burning within 150 miles of a chosen point&rdquo;):
-        </p>
-        <ol>
-          <li>Click <strong>WF Radius</strong> and click any center point on the map. The geodesic circle renders immediately on the map.</li>
-          <li>Pick a preset (<code>50 / 100 / 150 / 200 / 250 mi</code>) or enter a custom radius up to 1,000 miles.</li>
-          <li>Review both <strong>Burning-Fire WF TIV</strong> (exposure inside active fire perimeters within the radius) and <strong>Total Circle WF TIV</strong> (all WF exposure inside the circle) aggregated by client.</li>
-          <li>Click <strong>Push Radius Losses Through Structures →</strong> to run the aggregated losses deterministically through book layers.</li>
-        </ol>
+
+        <h4>Interactive Spatial Stress Testing</h4>
+        <table className="dense-table">
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>How It Works</th>
+              <th>Downstream Structure Routing</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Draw Shape</strong> (e.g. Tornado Path / Hail Swath / Flood Zone)</td>
+              <td>
+                Click <strong>Draw Shape</strong> and place 3+ vertices (or click <strong>Load GeoJSON</strong>). The
+                polygon <strong>auto-closes</strong> immediately at 3+ points and computes exact <strong>In-Shape TIV</strong>{' '}
+                by client using the active top-bar peril filter.
+              </td>
+              <td>
+                Pick any <strong>Simulation Set Region-Peril</strong> from the live catalogue dropdown (or leave{' '}
+                <em>Auto</em> to infer from touched states + peril), set Damage Ratio %, and click{' '}
+                <strong>Run Shape Through Book Structures →</strong> to push deterministic losses through all wired
+                treaty layers and <code>REGION_PERIL_FILTER</code> nodes.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>WF Radius</strong> (Wildfire-Only Radius Clause)</td>
+              <td>
+                Available when <code>WF</code> peril or live Wildfire perimeters are active. Click a map anchor point
+                and choose a radius (<code>50 / 100 / 150 / 200 / 250 mi</code> or custom up to <code>1,000 mi</code>).
+                Draws an exact geodesic circle on the map and aggregates both <strong>Burning-Fire WF TIV</strong>{' '}
+                (exposure inside active fire perimeters within the circle) and <strong>Total Circle WF TIV</strong> by
+                cedent.
+              </td>
+              <td>
+                Applies damage ratios to burning-perimeter TIV (plus optional circle-wide smoke/ember factor) and routes{' '}
+                <code>eventKind: &quot;WILDFIRE_RADIUS&quot;</code> deterministically through every programme&apos;s
+                occurrence, aggregate, and cascading layers.
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </>
     ),
   },
   {
     id: 'burn',
-    group: 'Underwriting',
-    title: '5. Burn, Claims & Experience Rating',
-    summary: 'Historical event trending, PCS matching, hours clause, and per-peril Pareto / GPD / Lognormal tail fitting.',
-    keywords: 'burn claims pcs hours clause pareto gpd lognormal trending experience rating 100% basis',
+    group: 'Structuring & Math',
+    title: '6. Burn, Claims & Statistical Tail Fitting (100% Market Basis)',
+    summary:
+      'Trending historical losses, PCS & hours-clause aggregation, chronological layer burn, and Pareto / GPD / Left-Truncated Lognormal POT curve fitting.',
+    keywords:
+      'burn claims pcs hours clause pareto mle gpd pwm truncated lognormal pot trending ldf experience rating 100% basis',
     content: (
       <>
         <p>
-          The <strong>Burn &amp; Claims</strong> workbench (<code>/burn</code>) compares historical loss experience
-          side-by-side against cat-model EL on a like-for-like <strong>100% market basis</strong>, separated by peril.
+          The <strong>Burn &amp; Claims</strong> workbench (<code>/burn</code>) evaluates historical cedent claims on a{' '}
+          <strong>100% treaty basis</strong>—separated cleanly by peril—so underwriters can compare Cat Model EL,
+          Empirical Burn EL, and Parametric Tail EL side-by-side before choosing any credibility blend in Structuring
+          Studio.
         </p>
+
+        <h4>1. Event Trending &amp; Hours-Clause Aggregation</h4>
+        <div style={formulaBoxStyle}>
+          TrendedEventLoss = RawHistoricalLoss × (1 + AnnualSeverityTrend)^(TargetYear − EventYear) × ExposureIndexRatio × LDF × OnLevelFactor
+        </div>
         <ul>
-          <li><strong>Hours Clause Grouping:</strong> Combines multi-state impacts of the same catastrophe within the treaty hours window (matching by shared PCS ID first, or peril family when PCS IDs are absent).</li>
-          <li><strong>Exposure &amp; Severity Trending:</strong> Compounds annual severity trend, exposure multipliers, LDFs, and on-level factors cleanly inside the selected burn window.</li>
-          <li><strong>Historical Burn EL:</strong> Passes actual trended historical events chronologically through wired layers (respecting annual reinstatement caps when event years are provided) and averages over the selected year span.</li>
-          <li><strong>By-Peril Curve Fitting:</strong> Supports <strong>Pareto (Type I MLE)</strong>, <strong>Generalized Pareto (GPD PWM)</strong>, and <strong>Left-Truncated Lognormal POT</strong>. Visualizes trended historical events against the fitted severity curve and layer attachments.</li>
-          <li><strong>Recommended Technical ROL:</strong> Uses the exact same <code>compute_technical_pricing</code> formula as Structuring Studio, substituting only the credibility-blended EL.</li>
+          <li>
+            <strong>Hours Clause Grouping:</strong> Multi-row claims occurring within the configured treaty hours window
+            (e.g. 72, 96, or 168 hours) are combined into a single occurrence when they share the same{' '}
+            <strong>PCS Catastrophe Code</strong> (or same peril family when PCS codes are blank; distinct PCS codes are
+            never merged together).
+          </li>
+          <li>
+            <strong>Chronological Layer Burn Cost:</strong> Trended occurrences are run chronologically through each
+            wired layer—honouring per-event franchises, occurrence limits, annual aggregate attachments/limits, and
+            annual reinstatement exhaustions—then divided by the selected historical year span <code>T</code> (never
+            inflated or deflated by our signed share).
+          </li>
         </ul>
+
+        <h4>2. Per-Peril Parametric Severity Distributions (Peaks-Over-Threshold)</h4>
+        <p>
+          Given <code>k</code> trended historical events exceeding threshold <code>u</code> across a <code>T</code>-year
+          observation window (arrival rate <code>λ = k / T</code>), Kraken fits three analytical tail distributions per
+          peril and plots the fitted exceedance curve directly over the empirical historical points:
+        </p>
+        <table className="dense-table">
+          <thead>
+            <tr>
+              <th>Distribution</th>
+              <th>Parameter Estimation &amp; Tail Behaviour</th>
+              <th>Closed-Form / Numerical Layer Expected Loss</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Pareto (Type I MLE)</strong></td>
+              <td>
+                Survival <code>S(x) = (u / x)^α</code> for <code>x ≥ u</code>, with closed-form MLE{' '}
+                <code>α̂ = k / Σ ln(x_i / u)</code> (optional upper tail cap <code>M</code> supported).
+              </td>
+              <td>
+                For layer <code>L xs A</code> (exhaustion <code>E = A + L</code>, with <code>A ≥ u</code>):<br />
+                <code>EL = λ · [ u^α / (α − 1) ] · (A^(1−α) − E^(1−α))</code> when <code>α ≠ 1</code>, or{' '}
+                <code>λ · u · ln(E / A)</code> when <code>α = 1</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>Generalized Pareto (GPD PWM)</strong></td>
+              <td>
+                Fits excess <code>Y = X − u</code> via Probability-Weighted Moments (Hosking &amp; Wallis) for scale{' '}
+                <code>σ &gt; 0</code> and shape <code>ξ</code>; handles heavy (<code>ξ &gt; 0</code>), exponential (
+                <code>ξ = 0</code>), and bounded (<code>ξ &lt; 0</code>) tails reliably on small 6–20 event samples.
+              </td>
+              <td>
+                Integrates survival <code>S_GPD(x − u) = (1 + ξ(x − u)/σ)^(−1/ξ)</code> across <code>[A, A + L]</code>{' '}
+                (respecting franchise and optional tail cap <code>M</code>) multiplied by Poisson rate <code>λ</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>Left-Truncated Lognormal (POT)</strong></td>
+              <td>
+                Maximizes conditional log-likelihood above threshold <code>u</code>:{' '}
+                <code>f(x | X ≥ u) = φ((ln x − μ)/σ) / [x σ (1 − Φ((ln u − μ)/σ))]</code>.
+              </td>
+              <td>
+                Integrates conditional exceedance probability across the layer corridor <code>[A, A + L]</code> via
+                high-precision Simpson/trapezoidal quadrature.
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </>
     ),
   },
   {
     id: 'structuring',
-    group: 'Underwriting',
-    title: '6. Structuring Studio (DAG, Blending & YELT Reshaping)',
-    summary: 'Building reusable treaty graphs, separating layer geometry from Pricing Outputs, and reshaping deal curves.',
-    keywords: 'structuring studio dag node occ_xl agg_xl cascading surplus ilw pricing output experience blend yelt reshape frequency severity',
+    group: 'Structuring & Math',
+    title: '7. Structuring Studio: DAG Nodes, Exact Treaty Math & YELT Reshaping',
+    summary:
+      'Complete mathematical specification of all DAG node types, Layer-vs-Pricing separation, Non-Circular Technical Pricing, and Non-Destructive YELT Reshaping.',
+    keywords:
+      'structuring studio dag occ_xl agg_xl per_event_cap cascading_tower surplus_share quota_share ilw_option pricing_output technical rol walk away yelt reshaper dispersion seed year block',
     content: (
       <>
+        <h4>Architectural Rule: Reusable Layer Geometry vs. Year-Specific Pricing Outputs</h4>
         <p>
-          <strong>Structuring Studio</strong> (<code>/structuring</code>) is a directed acyclic graph (DAG) canvas. Use the
-          fuzzy search bar to load any programme instantly.
+          In Structuring Studio (<code>/structuring</code>), <strong>Layer nodes hold zero year-specific commercial line
+          or brokerage fields</strong>—they define pure 100% treaty mechanics. Commercial participation terms (Deposit
+          Premium / Quoted ROL, Brokerage %, Written Line %, Estimated Signed Line %, Signed Line %, Placed Share %, and
+          Per-Peril Experience Blend weights) live on <strong>Pricing Output</strong> nodes. One treaty graph can
+          therefore price multiple renewal years or competing quote options without duplicating geometry.
         </p>
-        <h4>Core Design Principle: Layers vs. Pricing Outputs</h4>
-        <p>
-          Financial layer nodes define <strong>treaty mechanics</strong> (attachment, limit, franchise, per-event cap,
-          reinstatements). <strong>Pricing Output</strong> nodes bind a modelled layer to a specific contract/year&apos;s
-          financial terms (deposit premium, brokerage, written/signed line, estimated signed line). This lets one clean
-          structure serve multiple renewal years seamlessly.
-        </p>
-        <h4>Supported Node Types</h4>
+
+        <h4>Exact Treaty Node Equations</h4>
         <table className="dense-table">
           <thead>
             <tr>
-              <th>Node Type</th>
-              <th>Key Mechanics</th>
+              <th>DAG Node</th>
+              <th>Exact Payout / Erosion Formula (100% Treaty Basis)</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td><code>LOSS_SOURCE</code> / <code>INDUSTRY_INDEX_SOURCE</code></td><td>Reads the programme YELT or industry-loss catalogue ($B)</td></tr>
-            <tr><td><code>PORTFOLIO_ROLLUP</code></td><td>Aggregates an exact UNL portfolio snapshot for inwards/outwards retro evaluation</td></tr>
-            <tr><td><code>REGION_PERIL_FILTER</code> / <code>EVENT_ORDER_FILTER</code></td><td>Restricts events by region-peril key or chronological event rank (e.g. 2nd-event covers)</td></tr>
-            <tr><td><code>COMBINATION</code></td><td>Combines/nets streams (retains negative basis-risk offsets until downstream term nodes)</td></tr>
-            <tr><td><code>OCC_XL</code></td><td>Occurrence XL with franchise, finite/unlimited reinstatements, and pro-rata RIP</td></tr>
-            <tr><td><code>AGG_XL</code></td><td>Aggregate XL with per-event franchise, <strong>per-event cap</strong> (caps contribution to AAD/limit), and aggregate attachment/limit</td></tr>
-            <tr><td><code>CASCADING_TOWER</code></td><td>Drop-down tower preserving retained corridors between non-contiguous layers and dropping only by eroded underlying limit</td></tr>
-            <tr><td><code>QUOTA_SHARE</code> / <code>AGG_QUOTA_SHARE</code></td><td>Proportional cession with optional per-event and aggregate caps</td></tr>
-            <tr><td><code>SURPLUS_SHARE</code></td><td>Proportional surplus cession from dollar zero: <code>min(L×R, θ×X)</code> where <code>θ = min(L/(L+1), max(0, (V−R)/V))</code></td></tr>
-            <tr><td><code>ILW_OPTION</code></td><td>Binary, Pro-Rata (chronological limit erosion), Aggregate, or Second-Event industry-index payout</td></tr>
-            <tr><td><code>PRICING_OUTPUT</code></td><td>Binds modelled layer to contract terms, computes EL, ELR, RIP, Brokerage, Technical ROL, and Rate Adequacy</td></tr>
+            <tr>
+              <td><code>OCC_XL</code></td>
+              <td>
+                Per event <code>i</code> in a trial (after franchise check <code>X_i ≥ F</code>):{' '}
+                <code>r_i = min(L, max(0, X_i − A))</code>, capped by remaining aggregate annual capacity{' '}
+                <code>C_rem = (1 + K) · L − Σ_{'{j<i}'} p_j</code> (or uncapped when{' '}
+                <code>reinstatementsUnlimited = true</code>). Pro-rata reinstatement premium per recovery:{' '}
+                <code>RIP_i = (p_i / L) · c_k · P_dep</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>AGG_XL</code></td>
+              <td>
+                Each qualifying occurrence (<code>X_i ≥ F_event</code>) contributes{' '}
+                <code>e_i = min(PerEventCap, max(0, X_i − A_event))</code> (when <code>perEventCap</code> is set, a{' '}
+                <code>$50M</code> catastrophe with a <code>$10M</code> per-event cap erodes at most <code>$10M</code> of
+                the AAD). Annual recovery on summed contributions <code>S = Σ e_i</code> is{' '}
+                <code>min(L_agg, max(0, S − AAD))</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>CASCADING_TOWER</code></td>
+              <td>
+                Chronological multi-layer drop-down tower. When underlying layers erode by cumulative amount{' '}
+                <code>E_{'{<l}'}</code>, layer <code>l</code>&apos;s effective attachment drops to{' '}
+                <code>A_{'{l,eff}'} = max(cursor, A_l − E_{'{<l}'})</code>—preserving any unplaced retained corridors
+                between non-contiguous layers and enforcing occurrence franchises cleanly.
+              </td>
+            </tr>
+            <tr>
+              <td><code>QUOTA_SHARE</code> / <code>AGG_QUOTA_SHARE</code></td>
+              <td>
+                Cedes proportional share <code>c · X_i</code> subject to optional per-occurrence cession cap and annual
+                aggregate loss-ratio / dollar cap.
+              </td>
+            </tr>
+            <tr>
+              <td><code>SURPLUS_SHARE</code></td>
+              <td>
+                Proportional cession from dollar zero given retained line <code>R</code>, number of lines{' '}
+                <code>L</code>, and risk sum insured <code>V</code>: cedes{' '}
+                <code>min(L · R, θ · X_i)</code> where ceded proportion{' '}
+                <code>θ = min(L / (L + 1), max(0, (V − R) / V))</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>ILW_OPTION</code></td>
+              <td>
+                Triggers on industry-index catalogue loss ($B) exceeding strike <code>W</code>: supports{' '}
+                <code>BINARY</code> (full limit <code>L</code> on first trigger), <code>PRO_RATA</code> (exhaustion ramp
+                with chronological annual limit erosion across events), <code>AGGREGATE</code>, and{' '}
+                <code>SECOND_EVENT</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>REGION_PERIL_FILTER</code> / <code>EVENT_ORDER_FILTER</code> / <code>COMBINATION</code></td>
+              <td>
+                Filters event streams by region-peril IDs or chronological rank within trial (e.g. 2nd/3rd event covers),
+                or sums/nets multiple streams (preserving signed negative hedge recoveries until terminal payout nodes).
+              </td>
+            </tr>
           </tbody>
         </table>
-        <h4>Experience Blending &amp; Non-Destructive YELT Reshaping</h4>
+
+        <h4>Non-Circular Technical Pricing &amp; Walk-Away ROL</h4>
+        <p>
+          Because pro-rata reinstatement premium is proportional to deposit premium (<code>E[RIP] = r · P</code>, where{' '}
+          <code>r = Σ c_k · E[reinstatement_fraction_k]</code> depends only on loss geometry, not quoted price), Kraken
+          solves Technical Premium in closed form—even on unquoted submissions where quoted premium is <code>$0</code>:
+        </p>
+        <div style={formulaBoxStyle}>
+          P_tech = (EL + CapitalCharge) / ((1 − e) + r)
+          {'\n'}where:
+          {'\n'}  CapitalCharge = max(0, TailCapitalMetric − EL) × TargetRoC
+          {'\n'}  e             = Brokerage + FrontingAndTax + OperatingExpense + Margin
+          {'\n'}  r             = Expected RIP per $1 of Deposit Premium
+          {'\n'}  Technical ROL = P_tech / Limit
+          {'\n'}  Walk-Away ROL = (EL + 0.75 × CapitalCharge) / (((1 − (e − Margin)) + r) × Limit)
+        </div>
+        <p>
+          <strong>Worked Example:</strong> On a <code>$20M xs $30M</code> layer (100% basis) with <code>EL = $2.00M</code>{' '}
+          (10.0% LOL), 1@100% reinstatement giving <code>r = 0.095</code>, Tail Capital above EL of <code>$16.00M</code>{' '}
+          at <code>15%</code> Target RoC (<code>CapitalCharge = $2.40M</code>), and total load{' '}
+          <code>e = 10% brok + 2% tax + 4% opex + 5% margin = 21%</code>:{' '}
+          <code>P_tech = (2.00 + 2.40) / ((1 − 0.21) + 0.095) = $4.40M / 0.885 = $4.97M</code> →{' '}
+          <strong>Technical ROL = 24.86%</strong>.
+        </p>
+
+        <h4>Deal-Level &amp; Industry Non-Destructive YELT Reshaper</h4>
+        <p>
+          Accessible both inside <strong>Structuring Studio</strong> (per-programme Adjusted View Shaper) and{' '}
+          <strong>Simulation Sets</strong>, the combined Frequency + Severity Reshaper lets underwriters align curves
+          with historical experience (especially high-frequency aggregate deals) while keeping full portfolio rollups
+          mathematically coherent:
+        </p>
         <ul>
-          <li><strong>Per-Peril Experience Blend:</strong> Blend Cat Model EL, Historical Burn EL, and Fitted Pareto EL on the Pricing Output node.</li>
-          <li><strong>Deal-Level YELT Reshaper:</strong> Clone/thin real events by region-peril (frequency), scale severities, or target specific return-period OEP losses with full before/after EP graph preview. Saves as a <em>new</em> simulation set so vendor catalogues are never mutated.</li>
-          <li><strong>Year-Block Resampling:</strong> Preserves whole-trial <code>event_id</code> co-monotonicity so reshaped deals roll up cleanly with the rest of the portfolio.</li>
+          <li>
+            <strong>Severity Multiplier &amp; Two-Way OEP Return-Period Targets:</strong> Scales event severities by
+            region-peril or fits a smooth monotone power/spline warp matching user-specified return-period OEP anchors
+            (e.g. 1-in-10 yr → <code>$30M</code>, 1-in-50 yr → <code>$100M</code>) with live before/after EP curve
+            preview before committing.
+          </li>
+          <li>
+            <strong>Frequency Multiplier, Dispersion (Clustering) &amp; Seed:</strong>
+            <ul>
+              <li>
+                <strong>Frequency × (<code>m_f</code>):</strong> Thins (<code>m_f &lt; 1</code>) or clones (
+                <code>m_f &gt; 1</code>) real historical/stochastic event occurrences in that region-peril rather than
+                merely stretching dollar severities—critical for aggregate AAD erosion accuracy.
+              </li>
+              <li>
+                <strong>Dispersion (<code>d ≥ 0</code>):</strong> Controls negative-binomial intra-year event clustering
+                (<code>d = 0</code> = memoryless Poisson arrivals; <code>d &gt; 0</code> = active/quiet multi-event
+                cluster years such as active Atlantic hurricane seasons).
+              </li>
+              <li>
+                <strong>Seed:</strong> Deterministic PRNG seed (e.g. <code>2027</code>) ensuring two runs with identical
+                inputs produce bit-for-bit identical reshaped YELTs for auditability.
+              </li>
+            </ul>
+          </li>
+          <li>
+            <strong>Portfolio Rollup Compatibility &amp; Year-Block Resampling:</strong> Standard region-peril reshaping
+            preserves original <code>(trial_id, event_id)</code> stamps so reshaped deals roll up automatically alongside
+            unmodified deals. Optional <strong>Year-Block Resampling</strong> resamples whole simulation years intact so
+            cross-peril and cross-deal co-monotonicity within each resampled year is 100% preserved.
+          </li>
         </ul>
       </>
     ),
   },
   {
     id: 'portfolio',
-    group: 'Portfolio',
-    title: '7. Portfolio Returns & Retro Allocation',
-    summary: 'Side-by-side hedge accretion, Profit Build-Up, Co-TVaR, trapped collateral, and ILW profit mechanics.',
-    keywords: 'portfolio returns ep curve oep aep tvar cotvar profit build up trapped collateral ilw hedge accretion',
+    group: 'Portfolio & Optimizer',
+    title: '8. Portfolio Returns, Profit Build-Up, Co-TVaR & Retro Allocation',
+    summary:
+      'Understanding OEP/AEP rollups, hedge accretion KPIs, Deployed Capital, Acerbi–Tasche Euler Co-TVaR, trapped collateral, and standalone ILW profits.',
+    keywords:
+      'portfolio returns oep aep tvar cotvar acerbi tasche profit build up deployed capital hedge accretion trapped collateral ilw retro allocation',
     content: (
       <>
         <p>
-          <strong>Portfolio Returns</strong> (<code>/portfolio</code>) aggregates all active bound layers across the
-          entire 100,000-trial simulation catalogue using the Rust metrics engine.
+          <strong>Portfolio Returns</strong> (<code>/portfolio</code>) and <strong>Retro Allocation</strong> (
+          <code>/retro</code>) aggregate every active bound layer across all 100,000 trials in real time.
         </p>
+
+        <h4>Key Portfolio Equations &amp; Conventions</h4>
         <ul>
-          <li><strong>Hedge Modes:</strong> Toggle <em>Side-by-Side</em>, <em>With Hedges</em>, or <em>Without Hedges</em> to inspect TVaR 250 savings, net hedge cost, cents per dollar of TVaR saved, and Mean ROC delta.</li>
-          <li><strong>Profit Build-Up:</strong> Full waterfall below the KPI strip reconciling Net Premium, Brokerage, Expected RIP, Expected Loss, Net Yield, Management Fee, and Expected Profit.</li>
-          <li><strong>Deployed Capital:</strong> Assumed layers post <code>max(0, limit − premium) × line</code>; outwards hedges post <code>premium × line</code>.</li>
-          <li><strong>Exact Euler Co-TVaR:</strong> Uses Acerbi–Tasche tied-quantile conditional expectation so layer contributions sum exactly to Portfolio TVaR (verify via <em>Co-TVaR Sum Err</em>).</li>
-          <li><strong>OEP Event Grouping:</strong> Sums losses sharing <code>(trial_id, event_id)</code> (including negative retro recoveries and reshaped YELTs) before taking per-trial occurrence max.</li>
-          <li><strong>Gross-vs-Net Retro Allocation (<code>/retro</code>):</strong> Allocates retro premium via Tail Relief Co-TVaR, Expected Recovery, or Hybrid weighting. Standalone ILW basis-risk gains (<code>net_port &lt; 0</code>) contribute real positive cash profit while trapping <code>$0</code> collateral (never negative trapped collateral).</li>
+          <li>
+            <strong>Event-Grouped Portfolio OEP:</strong> Within each simulation trial, all layer losses and negative
+            outwards retro/ILW recoveries sharing the same <code>(trial_id, event_id)</code> are summed into net
+            per-occurrence portfolio losses <em>before</em> taking the per-trial annual maximum. AEP sums all net events
+            within each trial.
+          </li>
+          <li>
+            <strong>Deployed Capital:</strong>
+            <ul>
+              <li>
+                Assumed / Inwards layers post trust collateral equal to{' '}
+                <code>max(0, Limit − NetDepositPremium) × OurShare</code>.
+              </li>
+              <li>
+                Outwards Retro / ILW hedges consume cash premium equal to <code>DepositPremium × CededShare</code>{' '}
+                (offset by any contractual <code>retroCollateralCreditPct</code> on rated/collateralized UNL covers).
+              </li>
+            </ul>
+          </li>
+          <li>
+            <strong>Exact Additive Euler Co-TVaR (Acerbi–Tasche):</strong> At return period <code>RP</code> (tail
+            probability <code>α = 1 / RP</code>, e.g. <code>k = 400</code> worst trials out of <code>100,000</code> at
+            1-in-250), ties at the VaR boundary threshold are split proportionally via the exact Acerbi–Tasche fractional
+            weight so individual layer Co-TVaR contributions sum identically to Portfolio TVaR (verified live on screen
+            via <strong>Co-TVaR Sum Err ≈ 0</strong>).
+          </li>
+          <li>
+            <strong>Profit Build-Up Waterfall:</strong> Displayed directly beneath the responsive KPI strip (formatted
+            to 2 decimal places), reconciling Net Premium → Brokerage → Expected Reinstatement Premium → Expected Loss →
+            Collateral Treasury Yield → Management &amp; Performance Fees → Net Expected Profit.
+          </li>
+        </ul>
+
+        <h4>Gross-vs-Net Retro Allocation, Trapped Collateral &amp; ILW Basis-Risk Gains</h4>
+        <ul>
+          <li>
+            <strong>Retro Cost Allocation Modes (<code>/retro</code>):</strong> Attribute outwards hedge premium across
+            assumed programmes using <strong>Tail Relief (Co-TVaR reduction)</strong>,{' '}
+            <strong>Expected Recovery</strong>, or a <strong>50/50 Hybrid</strong> weight.
+          </li>
+          <li>
+            <strong>Trapped Collateral Floor &amp; Standalone ILW Profit:</strong> An industry-indexed ILW can trigger
+            in a simulation trial where our own cedents suffer little or no loss, yielding a net cash gain for the
+            portfolio in that trial (<code>net_port &lt; 0</code>). Kraken preserves that real positive cash profit in
+            trial P&amp;L and return metrics while flooring trapped-collateral lockup at{' '}
+            <code>max(net_port, 0) × holdback_buffer_ratio</code> (you never incur negative trapped collateral), and
+            restricts overlay recovery-ratio scaling strictly to assumed exposure rows.
+          </li>
         </ul>
       </>
     ),
   },
   {
-    id: 'planning',
-    group: 'Portfolio',
-    title: '8. Business Planning & Live Drift',
-    summary: 'Projecting a point-in-time book snapshot forward with cohort rules and tracking actual vs. plan variance.',
-    keywords: 'business planning proforma cohort rate change line scaling variance bridge live drift',
+    id: 'planning-optimizer',
+    group: 'Portfolio & Optimizer',
+    title: '9. Business Planning, Variance Bridge & Joint Portfolio Optimizer',
+    summary:
+      'Pro-forma renewal projections, 5-step Live Drift reconciliation, and full 100k-trial HiGHS LP/MILP/QP inwards + outwards co-optimization.',
+    keywords:
+      'business planning cohort rules variance bridge live drift optimizer efficient frontier highs lp milp qp sharpe charnes cooper contiguous retro modal',
     content: (
       <>
+        <h4>Business Planning &amp; 5-Step Live Drift Variance Bridge (<code>/planning</code>)</h4>
         <p>
-          <strong>Business Planning</strong> (<code>/planning</code>) takes a snapshot of your book and projects it
-          to a future target date (e.g. 1/1 or 7/1 renewal book).
+          Business Planning snapshots a baseline book and projects it to a target renewal date using filtered{' '}
+          <strong>Cohort Rules</strong> (rate change %, line scaling ×, non-renewals) plus{' '}
+          <strong>Hypothetical Target Deals</strong> (entered on a clean 100% treaty basis with participation controlled
+          solely via <code>signed_line</code>).
+        </p>
+        <p>
+          As live underwriting progresses, the <strong>Live Drift Variance Bridge</strong> reconciles{' '}
+          <em>Current Bound</em> → <em>Bound + Active Pipeline</em> → <em>Saved Business Plan</em> across five additive
+          steps:
+        </p>
+        <ol>
+          <li><strong>+ Assumed Pipeline:</strong> Open inwards submissions/quotes weighted by Estimated Signed Line.</li>
+          <li><strong>+ Pipeline Outwards Hedges:</strong> Open retro/ILW placements in progress.</li>
+          <li><strong>+ Underwriting Drift on Bound Deals:</strong> Actual bound rate/line/EL vs. planned assumptions on renewed deals.</li>
+          <li><strong>+ Pipeline Gap:</strong> Expected vs. target signings on in-flight renewals.</li>
+          <li><strong>+ Unwritten Plan Deals:</strong> Planned renewals or new-business targets not yet in the live ledger.</li>
+        </ol>
+
+        <h4>Joint Inwards &amp; Outwards Portfolio Optimizer (<code>/optimizer</code>)</h4>
+        <p>
+          Powered by Rust matrix assembly + the <strong>HiGHS</strong> solver (and automatically parallelized across 8
+          physical CPU cores / 16 GiB RAM on Modal when configured), the Optimizer solves directly over all{' '}
+          <strong>100,000 simulation trials</strong> (no downsampled 3,600-point approximations):
         </p>
         <ul>
-          <li><strong>Cohort Rules:</strong> Apply market rate changes, line scaling factors, renewals, and non-renewals across filtered cohorts of deals.</li>
-          <li><strong>Hypothetical Deals &amp; Layer Edits:</strong> Model new target programmes on a clean 100% treaty basis (our share lives on <code>signed_line</code> / <code>placedShare</code>).</li>
-          <li><strong>Live Drift Variance Bridge:</strong> Decomposes the exact gap between <em>Current Bound</em>, <em>Bound + Pipeline</em>, and <em>Planned Target</em> across five steps: Assumed Pipeline, Pipeline Outwards Hedges, Underwriting Drift on Bound Deals, Pipeline Gap, and Unwritten Plan Deals.</li>
+          <li>
+            <strong>Supported Objectives:</strong>
+            <ul>
+              <li><em>Maximize Expected Profit</em> / <em>Maximize Return on Deployed Collateral</em> (Rockafellar–Uryasev LP/MILP)</li>
+              <li><em>Maximize Return on 1-in-100 / 250 / 1000 TVaR</em> (exact fractional-programming / Dinkelbach + Kelley cutting-plane refinement)</li>
+              <li><em>Minimize 1-in-250 TVaR</em> subject to minimum profit/return floor</li>
+              <li><em>Minimize Annual P&amp;L Variance</em> (convex QP on net-of-RIP trial P&amp;L covariance <code>Σ</code>)</li>
+              <li>
+                <em>Maximize Underwriting Sharpe Ratio</em> (exact <strong>Charnes–Cooper homogenized convex QP</strong>{' '}
+                minimizing <code>y^T Σ y</code> subject to normalized excess net return <code>μ^T y = 1</code>, then
+                recovering weights <code>w = y / κ</code>).
+              </li>
+            </ul>
+          </li>
+          <li>
+            <strong>Simultaneous Outwards Candidate Menu:</strong> Co-optimizes assumed lines alongside{' '}
+            <strong>Contiguous Occurrence Cat XL Towers</strong> (priced off active-book perils with binary adjacency
+            constraints preventing gaps, overlaps, or zero-weight ghost bridge layers), <strong>Aggregate XL</strong>,{' '}
+            <strong>Whole-Account Quota Share / Sidecars</strong> (releasing proportional trust collateral), and{' '}
+            <strong>Multi-Peril Industry ILWs</strong>.
+          </li>
+          <li>
+            <strong>Semi-Continuous Minimum Lines &amp; Cardinality:</strong> Enforces commercial minimum written/signed
+            lines (either <code>x_j = 0</code> or <code>x_j ≥ L_min</code>) via MILP binary indicators. Full mathematical
+            derivations are documented interactively at <code>/optimizer/method</code>.
+          </li>
         </ul>
       </>
     ),
   },
   {
-    id: 'optimizer',
-    group: 'Portfolio',
-    title: '9. Portfolio Optimizer & Efficient Frontier',
-    summary: 'Co-optimizing inwards lines and outwards retro towers using HiGHS LP/MILP/QP across all 100k trials.',
-    keywords: 'optimizer efficient frontier sharpe qp min variance tvar retro tower contiguous collateral credit modal',
+    id: 'data-specs',
+    group: 'Data & Governance',
+    title: '10. Data Upload Specifications (YELT/ELT CSV & EDM Location Parquet)',
+    summary:
+      'Exact column schemas, accepted aliases, unit declarations, and validation rules for uploading loss catalogues and location exposure files.',
+    keywords:
+      'csv parquet upload format schema columns yelt elt num_trials loss_unit loss_m ert_fast explim_net total_tiv geoid fips',
     content: (
       <>
-        <p>
-          The <strong>Optimizer</strong> (<code>/optimizer</code>) jointly optimizes assumed participation lines and
-          outwards retro/ILW hedges directly on the full trial catalogue (offloaded to 8-CPU / 16 GB Modal workers when configured).
-        </p>
-        <ul>
-          <li><strong>Objectives:</strong> Maximize Expected Profit, Return on Collateral, Return on 1-in-100 / 250 / 1000 TVaR, Minimize 1-in-250 TVaR, Minimize Variance, or Maximize Underwriting Sharpe Ratio (exact Charnes–Cooper convex QP using net-of-RIP trial P&amp;L covariance).</li>
-          <li><strong>Joint Outwards Co-Optimization:</strong> Evaluates Aggregate XL, Occurrence Cat XL (priced off active-book perils, not unfiltered global catalog events), Whole-Account Quota Share / Sidecars (releasing proportional trust collateral), and Multi-Peril Industry ILWs.</li>
-          <li><strong>Contiguous Retro Towers:</strong> Binary linking enforces clean contiguous tower stacking with zero overlaps, zero gaps, and no zero-weight ghost bridge layers.</li>
-          <li><strong>Collateral Credit:</strong> When <code>retroCollateralCreditPct &gt; 0</code>, rated/collateralized UNL retro reduces net capital consistently in the solver matrix, snapshots, and post-solve feasibility guards.</li>
-          <li><strong>Detailed Math:</strong> See <code>/optimizer/method</code> for full equations, Kelley cutting-plane convergence, and resampling explanations.</li>
-        </ul>
-      </>
-    ),
-  },
-  {
-    id: 'models-audit-settings',
-    group: 'Data, Governance & Platform',
-    title: '10. Models, Audit Trail & Settings',
-    summary: 'Cat model recipes, immutable lineage breadcrumbs, centralized fund assumptions, and security defaults.',
-    keywords: 'models operations edm cede recipe lineage audit trail actor name settings fund assumptions technical pricing ai llm secret redaction',
-    content: (
-      <>
-        <h4>Cat Models &amp; Operations (<code>/models</code>)</h4>
-        <p>
-          Stores repeatable <strong>EDM / CEDE model recipes</strong> per programme (database name, portfolio IDs,
-          perils, and settings) so future vendor model updates can re-run the entire book with full repeatability.
-        </p>
-        <h4>Audit Trail &amp; Lineage (<code>/audit</code>)</h4>
-        <p>
-          Records SHA-256 content-hashed run manifests, business events (binds, setting changes, saves), caller address,
-          and optional sidebar actor name (<code>X-Kraken-Actor-Name</code>).
-        </p>
-        <h4>Settings (<code>/settings</code>)</h4>
-        <ul>
-          <li><strong>Directory:</strong> Manage underwriters, assistants, pricing analysts, and brokers.</li>
-          <li><strong>AI / LLM Provider:</strong> LLM-agnostic configuration (Gemini, OpenAI, Anthropic, xAI) with automatic server-side secret redaction—stored API keys are never returned in plaintext by the API.</li>
-          <li><strong>Fund &amp; Technical Pricing Assumptions:</strong> One centralized database record for Collateral Yield, Management Fee, Performance Fee, Hurdle, Target RoC, Default Brokerage, Fronting &amp; Tax, Operating Expense, and Margin. All default to <strong>0%</strong> until explicitly saved, and technical prices display an amber incomplete notice when unset.</li>
-        </ul>
-        <p><em>Technical Pricing Formula (non-circular, works even when unquoted):</em></p>
-        <p><code>P_tech = (EL + CapitalCharge) / ((1 − e) + r)</code>, where <code>e</code> is the expense + margin load and <code>r</code> is expected reinstatement premium per dollar of deposit premium.</p>
-      </>
-    ),
-  },
-  {
-    id: 'faq',
-    group: 'Reference',
-    title: '11. Glossary & Troubleshooting',
-    summary: 'Common terms, warning messages, and quick answers.',
-    keywords: 'glossary faq troubleshooting stale save missing loss data assumptions unset rol lol elr tvar aep oep rip',
-    content: (
-      <>
+        <h4>A. Stochastic Loss Catalogue CSV Specification (YELT &amp; ELT)</h4>
+        <div style={warnCalloutStyle}>
+          <strong>Strict Validation Rules (Why Uploads Never Guess Units or Trial Counts):</strong>
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            <li>
+              <strong>Explicit Loss Units Required:</strong> Declare <code>USD</code>, <code>USD_M</code>, or{' '}
+              <code>USD_B</code> in the upload form, via a unit-suffixed column header (<code>loss_m</code>,{' '}
+              <code>loss_usd</code>, <code>loss_b</code>), or via a <code>loss_unit</code> column. Cedent catalogues are
+              stored internally in <code>$M</code>; industry index catalogues in <code>$B</code>. Conflicting unit
+              declarations are rejected.
+            </li>
+            <li>
+              <strong>Explicit <code>num_trials</code> Required for YELTs:</strong> Because YELTs omit zero-loss
+              simulation years, the maximum <code>trial_id</code> in a sparse file can be smaller than the catalogue
+              length. Declare <code>num_trials</code> (e.g. <code>10000</code> or <code>100000</code>) in the form or in
+              a <code>num_trials</code> column unless every integer trial from <code>1..N</code> is present.
+            </li>
+            <li>
+              <strong>Truncation Guard:</strong> Ragged or incomplete final CSV rows are rejected immediately so partial
+              exports cannot corrupt AAL or tail TVaR.
+            </li>
+          </ul>
+        </div>
         <table className="dense-table">
           <thead>
             <tr>
-              <th>Term / Warning</th>
-              <th>Meaning</th>
+              <th>Field</th>
+              <th>Accepted CSV Header Aliases</th>
+              <th>Required?</th>
+              <th>Description / Example</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td><strong>AEP / OEP</strong></td><td>Aggregate / Occurrence Exceedance Probability — annual sum vs. single largest event (grouped by <code>event_id</code>) in each trial.</td></tr>
-            <tr><td><strong>TVaR / Co-TVaR</strong></td><td>Tail Value at Risk (average loss in the worst <code>1/RP</code> trials) and each layer&apos;s exact additive Euler share of that tail.</td></tr>
-            <tr><td><strong>ROL / LOL / ELR</strong></td><td>Rate on Line (Premium / Limit), Loss on Line (EL / Limit), Expected Loss Ratio (EL / [Premium + Expected RIP]).</td></tr>
-            <tr><td><strong>&ldquo;No loss data&rdquo;</strong></td><td>The layer&apos;s upstream source has no stored simulation catalogue; EL is unknown rather than modelled <code>$0</code>.</td></tr>
-            <tr><td><strong>&ldquo;Outdated version&rdquo; save error</strong></td><td>Another user saved the programme after you loaded it. Reload the latest version before saving again.</td></tr>
-            <tr><td><strong>&ldquo;Not a full technical price&rdquo;</strong></td><td>Target RoC, fronting/tax, opex, and margin have not been saved in Settings → Fund yet.</td></tr>
+            <tr>
+              <td><strong>Trial / Year ID</strong> (YELT)</td>
+              <td><code>trial_id</code>, <code>year_id</code>, <code>year</code>, <code>trial</code>, <code>sim_year</code></td>
+              <td>Yes (YELT)</td>
+              <td>1-based simulation year integer (<code>1 .. num_trials</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Event ID</strong></td>
+              <td><code>event_id</code>, <code>eventid</code>, <code>event</code></td>
+              <td>Yes</td>
+              <td>Integer catastrophe event identifier (shared across co-occurring portfolio deals)</td>
+            </tr>
+            <tr>
+              <td><strong>Loss Amount</strong> (YELT)</td>
+              <td><code>loss_m</code>, <code>loss_usd</code>, <code>loss_b</code>, <code>loss_amount</code>, <code>loss</code>, <code>gross_loss</code>, <code>ground_up_loss</code></td>
+              <td>Yes (YELT)</td>
+              <td>Positive occurrence loss in declared unit (prefer <code>loss_m</code> or <code>loss_usd</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Rate &amp; Mean/SD</strong> (ELT)</td>
+              <td><code>rate</code> / <code>annual_rate</code> + <code>mean_loss_m</code> / <code>mean_loss</code> (+ optional <code>sd_independent</code>, <code>sd_correlated</code>, <code>max_loss</code>)</td>
+              <td>Yes (ELT)</td>
+              <td>Parametric Event Loss Table rows simulated into stochastic trials via Beta/Gamma sampling</td>
+            </tr>
+            <tr>
+              <td><strong>Region-Peril</strong></td>
+              <td><code>region_peril</code>, <code>peril_region</code>, <code>peril</code></td>
+              <td>Recommended</td>
+              <td>Canonical tag such as <code>US-SE-WS</code>, <code>US-CA-EQ</code>, <code>US-MW-CS</code>, <code>US-CA-WF</code></td>
+            </tr>
+            <tr>
+              <td><strong>Day of Year</strong></td>
+              <td><code>day_of_year</code>, <code>day</code>, <code>event_day</code></td>
+              <td>Optional</td>
+              <td><code>1..365</code> for chronological ordering of cascading towers, reinstatements &amp; 2nd-event filters</td>
+            </tr>
+            <tr>
+              <td><strong>Catalogue Metadata</strong></td>
+              <td><code>num_trials</code> / <code>simulation_years</code>, <code>loss_unit</code></td>
+              <td>Optional cols</td>
+              <td>Can be supplied either as CSV columns or in the Simulation Set upload form</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h4>B. RMS <code>ert_fast</code> Location Exposure Parquet Specification</h4>
+        <p>
+          Uploaded Location Parquet files are streamed in bounded <code>4,096</code>-row Arrow batches, normalized to
+          5-digit county FIPS / GEOID, partitioned on disk by <code>client / EDM / portfolio</code>, and rolled up into
+          PostgreSQL county/state summary tables:
+        </p>
+        <table className="dense-table">
+          <thead>
+            <tr>
+              <th>Column Group</th>
+              <th>Accepted Parquet Column Names</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Location &amp; Portfolio IDs</strong></td>
+              <td><code>LOCID</code> (or <code>location_id</code>), <code>PORTID</code> / <code>PORTINFOID</code>, <code>PORTNUM</code>, <code>PORTNAME</code></td>
+              <td>Preserves multi-portfolio EDM separation (e.g. Portfolio 1 for WS, Portfolio 2 for CS)</td>
+            </tr>
+            <tr>
+              <td><strong>Geography</strong></td>
+              <td><code>LATITUDE</code>, <code>LONGITUDE</code>, <code>STATE</code>, <code>STATECODE</code>, <code>COUNTY</code>, <code>COUNTYCODE</code> / <code>GEOID</code></td>
+              <td>Full-dollar RMS amounts are automatically converted to platform <code>$M</code></td>
+            </tr>
+            <tr>
+              <td><strong>Peril Net &amp; Gross TIV</strong></td>
+              <td>
+                <code>{'{PERIL}'}_EXPLIM_NET</code> (net limit/TIV) and <code>{'{PERIL}'}_TOTAL_TIV</code> (gross TIV)
+                for <code>PERIL ∈ {'{EQ, WS, CS, FL, FR, TR}'}</code>
+              </td>
+              <td>
+                <code>HU</code> maps to <code>WS</code>; <code>SCS</code> maps to <code>CS</code>; <code>WF</code>{' '}
+                queries match both <code>WF</code> and <code>FR</code>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </>
+    ),
+  },
+  {
+    id: 'governance',
+    group: 'Data & Governance',
+    title: '11. Cat Model Recipes, Audit Lineage & Centralized Settings',
+    summary:
+      'Recording repeatable EDM/CEDE model settings, SHA-256 audit breadcrumbs, secret-redacted LLM providers, and centralized Fund Assumptions.',
+    keywords:
+      'cat models edm cede recipe rerun lineage audit sha256 actor name settings directory llm api key redaction fund assumptions',
+    content: (
+      <>
+        <h4>Cat Models &amp; Operations (<code>/models</code>)</h4>
+        <ul>
+          <li>
+            <strong>EDM / CEDE Model Recipes:</strong> Record which Exposure Database, portfolio numbers, peril mapping,
+            demand surge, storm-surge leakage, and vendor model version were used when pricing and binding each deal.
+          </li>
+          <li>
+            <strong>Model-Update Impact Readiness:</strong> Keeping an immutable recipe per bound contract enables
+            systematic book-wide reruns whenever vendor models update (e.g. comparing expiring vs. updated hurricane or
+            SCS vulnerability versions).
+          </li>
+        </ul>
+
+        <h4>Audit Trail &amp; SHA-256 Run Lineage (<code>/audit</code>)</h4>
+        <ul>
+          <li>
+            Every stochastic run, deterministic stress test, layer bind, programme edit, and fund-assumption update logs
+            an immutable database record containing a canonical <strong>SHA-256 input/output manifest hash</strong>,
+            timestamp, client IP, and optional workstation actor label (<code>X-Kraken-Actor-Name</code>).
+          </li>
+        </ul>
+
+        <h4>Centralized Settings (<code>/settings</code>)</h4>
+        <ul>
+          <li>
+            <strong>Team &amp; Broker Directory:</strong> Single source of truth for Underwriters, Underwriting
+            Assistants, Pricing Analysts, and Brokers referenced across dossiers.
+          </li>
+          <li>
+            <strong>LLM-Agnostic AI Provider &amp; Secret Redaction:</strong> Supports Google Gemini, OpenAI, Anthropic
+            Claude, and xAI Grok in Co-Pilot or Automated modes. API keys are stored server-side and masked on all GET
+            responses—saving other settings never overwrites a stored key with its masked placeholder.
+          </li>
+          <li>
+            <strong>Centralized Fund &amp; Technical Pricing Assumptions:</strong> Nine desk-wide parameters stored in
+            PostgreSQL (<em>Collateral Treasury Yield</em>, <em>Management Fee</em>, <em>Performance Fee</em>,{' '}
+            <em>Performance Hurdle</em>, <em>Target Return on Capital</em>, <em>Default Brokerage</em>,{' '}
+            <em>Fronting &amp; Premium Tax</em>, <em>Operating Expense</em>, and <em>Technical Margin</em>). All nine
+            start at <strong>0.00%</strong> on a fresh database until explicitly saved by the desk, with full change
+            history logged in <code>fund_assumption_changes</code>.
+          </li>
+        </ul>
+      </>
+    ),
+  },
+  {
+    id: 'troubleshooting',
+    group: 'Reference',
+    title: '12. Warning & Error Troubleshooting Matrix + Actuarial Glossary',
+    summary:
+      'Exact explanation and resolution steps for every platform guardrail message, plus standard reinsurance terminology.',
+    keywords:
+      'troubleshooting error warning missinglayerterm nolossdata expectedversion 409 conflict unset technical price staleness glossary aep oep tvar cotvar rol lol elr rip aad',
+    content: (
+      <>
+        <h4>Platform Guardrails &amp; Troubleshooting Matrix</h4>
+        <table className="dense-table">
+          <thead>
+            <tr>
+              <th>Banner / Error Message</th>
+              <th>Why It Appears</th>
+              <th>How to Resolve</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>&ldquo;Not a full technical price — fund assumptions unset&rdquo;</strong></td>
+              <td>
+                Target RoC, Fronting/Tax, Opex, and Margin are still at their initial <code>0%</code> database defaults.
+              </td>
+              <td>
+                Click the banner shortcut (or open <code>/settings</code> → <em>Fund &amp; Technical Pricing</em>) and
+                save your desk&apos;s active rates.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>&ldquo;Technical price calculated under earlier fund assumptions&rdquo;</strong></td>
+              <td>
+                Desk fund assumptions were updated in Settings after this layer&apos;s Pricing Output was last evaluated.
+              </td>
+              <td>
+                Open the programme in Structuring Studio and re-run / save the graph to refresh Technical ROL against
+                current assumptions.
+              </td>
+            </tr>
+            <tr>
+              <td><strong><code>noLossData</code> / &ldquo;Expected loss is unknown and not zero&rdquo;</strong></td>
+              <td>
+                The layer&apos;s upstream <code>LOSS_SOURCE</code> has no simulation catalogue attached (or references a
+                deleted simulation set).
+              </td>
+              <td>
+                Attach a valid Simulation Set on the <code>LOSS_SOURCE</code> node in Structuring Studio or upload the
+                deal&apos;s YELT/ELT in <code>/simulations</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><strong><code>MissingLayerTerm</code> on Price or Bind</strong></td>
+              <td>
+                A required contractual field is blank: <code>placedShare</code>, <code>reinstatements</code> (without{' '}
+                <em>Unlimited</em> checked), or <code>cessionShare</code> on a proportional node.
+              </td>
+              <td>
+                Populate the explicit term on the layer or Pricing Output node—Kraken never guesses 100% placement or
+                free unlimited reinstatements.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>&ldquo;Layer cannot be bound&rdquo;</strong></td>
+              <td>
+                Either the layer is not in <code>AUTHORIZED</code> / <code>FIRM_ORDER</code> status, or no{' '}
+                <code>PRICING_OUTPUT</code> on the same deal is wired to it.
+              </td>
+              <td>
+                Advance the layer status to <code>AUTHORIZED</code> or <code>FIRM_ORDER</code>, wire an own-deal{' '}
+                <code>PRICING_OUTPUT</code>, and enter final Signed Line %.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>HTTP 409 / &ldquo;Outdated programme version&rdquo;</strong></td>
+              <td>
+                Optimistic concurrency check (<code>expectedVersion</code>) detected a newer save in the database since
+                you opened the page.
+              </td>
+              <td>
+                Reload the programme to pull the latest version, re-apply your edit, and save.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>Catalogue Upload Rejected (Unit or Trial Count)</strong></td>
+              <td>
+                Loss unit (<code>USD</code> / <code>USD_M</code> / <code>USD_B</code>) was omitted/conflicting, sparse
+                YELT lacked <code>num_trials</code>, or the final CSV line was truncated.
+              </td>
+              <td>
+                Select the explicit unit and total simulation years (e.g. <code>100000</code>) in the upload dialog and
+                verify the CSV export completed cleanly.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h4>Actuarial &amp; Treaty Abbreviations</h4>
+        <table className="dense-table">
+          <thead>
+            <tr>
+              <th>Term</th>
+              <th>Definition</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>OEP / AEP</strong></td>
+              <td>
+                <strong>Occurrence / Aggregate Exceedance Probability:</strong> Distribution of the single largest net
+                event (grouped by <code>event_id</code>) vs. sum of all net events in each simulation year.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>VaR / TVaR / Co-TVaR</strong></td>
+              <td>
+                <strong>Value at Risk</strong> (quantile loss at return period <code>RP</code>),{' '}
+                <strong>Tail Value at Risk</strong> (conditional mean loss in the worst <code>1/RP</code> trials), and
+                each layer&apos;s exact additive <strong>Euler Co-TVaR</strong> share of portfolio tail risk.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>ROL / LOL / ELR</strong></td>
+              <td>
+                <strong>Rate on Line</strong> (<code>DepositPremium / Limit</code>), <strong>Loss on Line</strong> (
+                <code>EL / Limit</code>), and <strong>Expected Loss Ratio</strong> (
+                <code>EL / (DepositPremium + ExpectedRIP)</code>).
+              </td>
+            </tr>
+            <tr>
+              <td><strong>RIP</strong></td>
+              <td>
+                <strong>Reinstatement Premium:</strong> Additional premium paid pro-rata as occurrence limit erodes (
+                <code>(Recovery / Limit) × ReinstatementPct × DepositPremium</code>); income on assumed layers, cost on
+                outwards retro.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>AAD / Per-Event Cap</strong></td>
+              <td>
+                <strong>Annual Aggregate Deductible</strong> (attachment on an <code>AGG_XL</code>) and the maximum loss
+                any single catastrophe can contribute toward eroding that AAD.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>UNL vs. ILW</strong></td>
+              <td>
+                <strong>Ultimate Net Loss</strong> (indemnity recovery tied to actual cedent/portfolio losses) vs.{' '}
+                <strong>Industry Loss Warranty</strong> (index-triggered recovery tied to PCS/industry loss thresholds,
+                carrying basis risk).
+              </td>
+            </tr>
           </tbody>
         </table>
       </>
@@ -361,19 +1372,22 @@ const MANUAL_SECTIONS: ManualSection[] = [
 
 export function UserManual() {
   const [query, setQuery] = useState('');
+  const [category, setCategory] = useState<'All' | ManualCategory>('All');
   const [activeId, setActiveId] = useState<string>(MANUAL_SECTIONS[0].id);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return MANUAL_SECTIONS;
-    return MANUAL_SECTIONS.filter(
-      (s) =>
+    return MANUAL_SECTIONS.filter((s) => {
+      if (category !== 'All' && s.group !== category) return false;
+      if (!q) return true;
+      return (
         s.title.toLowerCase().includes(q) ||
         s.summary.toLowerCase().includes(q) ||
         s.keywords.toLowerCase().includes(q) ||
-        s.group.toLowerCase().includes(q),
-    );
-  }, [query]);
+        s.group.toLowerCase().includes(q)
+      );
+    });
+  }, [query, category]);
 
   const jumpTo = (id: string) => {
     setActiveId(id);
@@ -382,67 +1396,193 @@ export function UserManual() {
   };
 
   return (
-    <div data-testid="user-manual-page" style={{ display: 'grid', gridTemplateColumns: 'minmax(220px, 260px) minmax(0, 1fr)', gap: 18, alignItems: 'start' }}>
-      <aside
-        className="card"
-        style={{ position: 'sticky', top: 12, padding: '14px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}
-      >
-        <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--text-strong)' }}>Contents</div>
-        <input
-          type="search"
-          placeholder="Search manual…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          aria-label="Search user manual"
-          style={{ width: '100%' }}
-        />
-        <nav aria-label="User manual sections" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          {filtered.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => jumpTo(s.id)}
-              style={{
-                textAlign: 'left',
-                border: 'none',
-                background: activeId === s.id ? 'var(--bg-subtle, #eef2ff)' : 'transparent',
-                color: activeId === s.id ? 'var(--accent, #1d4ed8)' : 'var(--text-strong)',
-                fontWeight: activeId === s.id ? 600 : 400,
-                padding: '6px 8px',
-                borderRadius: 6,
-                fontSize: 12.5,
-                cursor: 'pointer',
-              }}
-            >
-              {s.title}
-            </button>
-          ))}
-          {filtered.length === 0 && (
-            <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '6px 4px' }}>
-              No matching sections.
-            </div>
-          )}
-        </nav>
-      </aside>
+    <div data-testid="user-manual-page" className="user-manual-root">
+      <style>{`
+        .user-manual-grid {
+          display: grid;
+          grid-template-columns: minmax(220px, 270px) minmax(0, 1fr);
+          gap: 18px;
+          align-items: start;
+        }
+        @media (max-width: 960px) {
+          .user-manual-grid {
+            grid-template-columns: minmax(0, 1fr);
+          }
+          .user-manual-sidebar {
+            position: static !important;
+          }
+        }
+        @media print {
+          .user-manual-no-print,
+          .user-manual-sidebar {
+            display: none !important;
+          }
+          .user-manual-grid {
+            display: block !important;
+          }
+          .user-manual-section {
+            break-inside: avoid-page;
+            box-shadow: none !important;
+            border: 1px solid #cbd5e1 !important;
+            margin-bottom: 14px !important;
+          }
+        }
+      `}</style>
 
-      <main style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
-        {filtered.map((s) => (
-          <section
-            key={s.id}
-            id={`manual-sec-${s.id}`}
-            className="card"
-            style={{ scrollMarginTop: 16 }}
-            onMouseEnter={() => setActiveId(s.id)}
+      <div
+        className="card user-manual-no-print"
+        style={{
+          marginBottom: 14,
+          padding: '12px 16px',
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+          {CATEGORY_FILTERS.map((cat) => {
+            const selected = category === cat;
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategory(cat)}
+                style={{
+                  border: '1px solid var(--border, #cbd5e1)',
+                  background: selected ? 'var(--accent, #1d4ed8)' : 'var(--bg-surface, #ffffff)',
+                  color: selected ? '#ffffff' : 'var(--text-strong)',
+                  fontWeight: selected ? 600 : 500,
+                  fontSize: 12,
+                  padding: '5px 10px',
+                  borderRadius: 999,
+                  cursor: 'pointer',
+                }}
+              >
+                {cat}
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            Showing {filtered.length} of {MANUAL_SECTIONS.length} chapters
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => window.print()}
+            title="Print or save the currently filtered User Manual chapters as a PDF"
+            style={{ fontSize: 12, padding: '5px 11px' }}
           >
-            <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--text-muted)', marginBottom: 4 }}>
-              {s.group}
-            </div>
-            <h2 style={{ margin: '0 0 6px', fontSize: 19, color: 'var(--text-strong)' }}>{s.title}</h2>
-            <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--text-muted)' }}>{s.summary}</p>
-            <div style={{ fontSize: 13.5, lineHeight: 1.6, color: 'var(--text-strong)' }}>{s.content}</div>
-          </section>
-        ))}
-      </main>
+            Print / Save PDF
+          </button>
+        </div>
+      </div>
+
+      <div className="user-manual-grid">
+        <aside
+          className="card user-manual-sidebar"
+          style={{
+            position: 'sticky',
+            top: 12,
+            padding: '14px 12px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+            maxHeight: 'calc(100vh - 32px)',
+            overflowY: 'auto',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--text-strong)' }}>Manual Contents</div>
+            {(query || category !== 'All') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('');
+                  setCategory('All');
+                }}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--accent, #1d4ed8)',
+                  fontSize: 11.5,
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                Reset
+              </button>
+            )}
+          </div>
+          <input
+            type="search"
+            placeholder="Search equations, tools, errors…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search user manual"
+            style={{ width: '100%' }}
+          />
+          <nav aria-label="User manual sections" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {filtered.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => jumpTo(s.id)}
+                style={{
+                  textAlign: 'left',
+                  border: 'none',
+                  background: activeId === s.id ? 'var(--bg-subtle, #eef2ff)' : 'transparent',
+                  color: activeId === s.id ? 'var(--accent, #1d4ed8)' : 'var(--text-strong)',
+                  fontWeight: activeId === s.id ? 600 : 400,
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  fontSize: 12.5,
+                  cursor: 'pointer',
+                }}
+              >
+                {s.title}
+              </button>
+            ))}
+            {filtered.length === 0 && (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '6px 4px' }}>
+                No matching chapters. Clear search or switch category to &ldquo;All&rdquo;.
+              </div>
+            )}
+          </nav>
+        </aside>
+
+        <main style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
+          {filtered.map((s) => (
+            <section
+              key={s.id}
+              id={`manual-sec-${s.id}`}
+              className="card user-manual-section"
+              style={{ scrollMarginTop: 16 }}
+              onMouseEnter={() => setActiveId(s.id)}
+            >
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 700,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.06em',
+                  color: 'var(--text-muted)',
+                  marginBottom: 4,
+                }}
+              >
+                {s.group}
+              </div>
+              <h2 style={{ margin: '0 0 6px', fontSize: 19, color: 'var(--text-strong)' }}>{s.title}</h2>
+              <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--text-muted)' }}>{s.summary}</p>
+              <div style={{ fontSize: 13.5, lineHeight: 1.62, color: 'var(--text-strong)' }}>{s.content}</div>
+            </section>
+          ))}
+        </main>
+      </div>
     </div>
   );
 }
