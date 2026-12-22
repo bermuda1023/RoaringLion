@@ -2760,7 +2760,7 @@ export function ExposureEclipseWorkbench({
                       </div>
                     ) : (portfolioQ.data.demoTivM ?? 0) > 0 ? (
                       <div style={{ fontSize: 11, color: 'var(--ee-ink-700)', marginTop: 4 }} data-testid="ee-book-demo-data">
-                        Demo data. County values are seeded. Property attributes were not provided.
+                        Demo data. Sample location rows, in the same shape as an upload.
                       </div>
                     ) : null}
                     {(portfolioQ.data.attributeExclusion?.excludedProgrammeCount ?? 0) > 0 ? (
