@@ -314,8 +314,79 @@ def test_m17_hedge_is_signed_and_relief_is_not_clamped():
     by_id = {row.layer_id: row for row in allocated.layers}
     assert by_id["ilw"].gross_premium < 0
     assert by_id["ilw"].gross_el == pytest.approx(-20.0)
-    assert by_id["ilw"].retro_tvar_relief < 0
+    assert by_id["ilw"].retro_tvar_relief == pytest.approx(0.0)
     assert sum(row.allocated_retro_cost for row in allocated.layers) == pytest.approx(0.0)
+    # The overlay pays 25 while the assumed layer loses nothing, so that surplus
+    # sits on no layer. Layers net of the recovery they received, less the surplus,
+    # still equal the net book.
+    layer_recovery = sum(row.allocated_retro_recovery for row in allocated.layers)
+    surplus_recovery = allocated.waterfall.expected_retro_recovery - layer_recovery
+    layers_net = sum(row.gross_el - row.allocated_retro_recovery for row in allocated.layers)
+    assert surplus_recovery == pytest.approx(25.0)
+    assert layers_net - surplus_recovery == pytest.approx(allocated.waterfall.expected_net_loss)
+
+
+def test_m17_layers_absorb_the_overlay_when_assumed_losses_exceed_it():
+    yelt = _yelt([80.0, 80.0, 80.0, 80.0], content_hash="t")
+    industry = _yelt([100.0, 100.0, 100.0, 100.0], content_hash="industry")
+    assumed = _deal(
+        [
+            GraphNodeSpec(node_id="src", node_type=NodeType.LOSS_SOURCE, label="Source", params={}),
+            GraphNodeSpec(
+                node_id="xl",
+                node_type=NodeType.OCC_XL,
+                label="XL",
+                params={"occLimit": 40.0, "occAttachment": 50.0, "placedShare": 1.0, "depositPremium": 10.0, "reinstatements": 1, "status": "BOUND"},
+            ),
+        ],
+        [_edge("src", "xl")],
+        programme_id="long",
+    )
+    hedge = _deal(
+        [
+            GraphNodeSpec(node_id="ind", node_type=NodeType.INDUSTRY_INDEX_SOURCE, label="Index", params={}),
+            GraphNodeSpec(
+                node_id="ilw",
+                node_type=NodeType.ILW_OPTION,
+                label="ILW",
+                params={"trigger": 0.0, "limit": 20.0, "placedShare": 1.0, "depositPremium": 5.0, "triggerType": "BINARY", "status": "BOUND"},
+            ),
+            GraphNodeSpec(node_id="book", node_type=NodeType.PORTFOLIO_ROLLUP, label="Book", params={}),
+        ],
+        [_edge("ind", "ilw")],
+        programme_id="hedge",
+        direction=ContractDirection.EXTERNAL_RETRO,
+        structure=StructureType.ILW,
+        instrument=InstrumentType.INDUSTRY_INDEX,
+    )
+
+    def resolver(scope, view):
+        return np.zeros(yelt.num_trials, dtype=np.float64), "snap"
+
+    allocated = compute_gross_net_retro_allocation(
+        req=RetroAllocationRequest(
+            view=ViewOfRisk.UNADJUSTED,
+            total_capital=100.0,
+            retro_ilw_limit_m=25.0,
+            retro_ilw_trigger_bn=0.0,
+            retro_ilw_rol=0.0,
+            amf_pct=0.0,
+            collateral_yield_pct=0.0,
+            perf_fee_pct=0.0,
+            perf_hurdle_pct=0.0,
+        ),
+        programmes=[assumed, hedge],
+        yelt=yelt,
+        ind_yelt=industry,
+        lineage=LineageRegistry(persist=False),
+        portfolio_unl_resolver=resolver,
+    )
+    by_id = {row.layer_id: row for row in allocated.layers}
+    assert by_id["xl"].gross_el == pytest.approx(30.0)
+    assert by_id["xl"].allocated_retro_recovery == pytest.approx(25.0)
+    assert by_id["ilw"].allocated_retro_recovery == pytest.approx(0.0)
+    layers_net = sum(row.gross_el - row.allocated_retro_recovery for row in allocated.layers)
+    assert layers_net == pytest.approx(allocated.waterfall.expected_net_loss)
 
 
 def test_m18_truncated_lognormal_and_annual_reinstatement_cap():

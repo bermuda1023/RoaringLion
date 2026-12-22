@@ -40,8 +40,9 @@ RETRO_QUOTE_STEP_M = 5.0
 # Each is 0% until saved, so the retro waterfall no longer assumes 4.5%, 1.5%,
 # 15%, or 8%. Rev 8 is the same shared figure revision as the solver: signed
 # retro net, unknown expected loss when the loss file is missing, and no silent
-# 100% share, unlimited reinstatement, or 25% cession.
-RETRO_ENGINE_REV = 8
+# 100% share, unlimited reinstatement, or 25% cession. Rev 9 keeps the overlay
+# ILW recovery on assumed layers, so a bound outwards hedge no longer shares it.
+RETRO_ENGINE_REV = 9
 RETRO_MIN_LIMIT_M = 5.0
 RETRO_MAX_LIMIT_M = 50.0
 RETRO_LIMITS_M = tuple(

@@ -92,7 +92,6 @@ describe('Settings page', () => {
   });
 
   it('opens fund assumptions and saves the technical rates at the typed percents', async () => {
-    sessionStorage.setItem('kraken-settings-section', 'fund');
     const puts: Record<string, unknown>[] = [];
     const saved = {
       collateralYieldPct: 0,
@@ -151,7 +150,7 @@ describe('Settings page', () => {
     render(
       <StrictMode>
         <QueryClientProvider client={qc}>
-          <SettingsPage onBack={() => undefined} />
+          <SettingsPage onBack={() => undefined} initialSection="fund" />
         </QueryClientProvider>
       </StrictMode>,
     );
