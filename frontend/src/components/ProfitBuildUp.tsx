@@ -17,7 +17,7 @@ export function ProfitBuildUp({ build }: { build: ProfitBuildUpModel | null | un
                 {line.label}
                 {line.ratePct != null ? ` (${fmtPct(line.ratePct, 2)})` : ''}
               </td>
-              <td className="num">{fmtMoneyM(line.amountM, 4)}</td>
+              <td className="num">{fmtMoneyM(line.amountM, 2)}</td>
             </tr>
           ))}
           {build.note ? (
@@ -30,7 +30,7 @@ export function ProfitBuildUp({ build }: { build: ProfitBuildUpModel | null | un
               <strong>{build.label}</strong>
             </td>
             <td className="num">
-              <strong>{fmtMoneyM(build.expectedProfitM, 4)}</strong>
+              <strong>{fmtMoneyM(build.expectedProfitM, 2)}</strong>
             </td>
           </tr>
         </tbody>
