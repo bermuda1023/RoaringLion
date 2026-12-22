@@ -121,7 +121,7 @@ def test_cms_profile_notes_and_360_dossier():
     assert any("underlying QS inuring" in n["body"] for n in dos["notes"])
     assert len(dos["pricingLink"]["adjustedNodes"]) >= 4
     assert dos["exposureLink"] is not None
-    assert dos["exposureLink"]["edmDatabaseName"] == "EDM_FARMERS_2027_Q1"
+    assert dos["exposureLink"]["edmDatabaseName"] == "DEMO_prog-farmers-us-27"
     assert dos["modelingLink"]["simSet"] is not None
 
 

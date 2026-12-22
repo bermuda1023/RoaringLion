@@ -1138,9 +1138,9 @@ def build_portfolio_exposure_rollup(
             if prev is None or g.tiv_m > prev.tiv_m:
                 prog_geo_max[g.geography_id] = g
 
-        if not prog_geo_max:
-            continue
-
+        # A deal with no stored location rows stays in the unfiltered book.
+        # Its value is zero and its location count is not provided. Dropping it
+        # made the programme count disagree with the status tally.
         full_tiv = sum(g.tiv_m for g in prog_geo_max.values())
         open_facts = programme_attribute_result(list(prog_geo_max.values()), AttributeFilters(), full_tiv_m=full_tiv)
         for key, bucket in (

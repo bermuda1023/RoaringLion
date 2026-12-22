@@ -101,9 +101,10 @@ def test_peak_rss_stays_within_2gb_render_budget():
         [sys.executable, "-c", _PROBE_SCRIPT],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         start_new_session=True,
     )
+    assert proc.returncode == 0, proc.stderr[-2000:] or proc.stdout[-2000:]
     metrics = json.loads(proc.stdout.strip().splitlines()[-1])
     peak_mb = float(metrics["peakMb"])
     steady_mb = float(metrics["steadyMb"])

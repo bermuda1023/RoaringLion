@@ -332,7 +332,9 @@ def test_peak_rss_stays_within_2gb_render_budget():
     # suite database, so the 48-programme seed check would see leftover deals.
     env.pop("DATABASE_URL", None)
     env.pop("ROARING_LION_DB_URL", None)
-    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True, timeout=60)
+    # Startup now writes the capped demo location file before the first request.
+    # That seed alone takes longer than the old 60 second limit.
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True, timeout=180)
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
     assert lines, f"Unexpected stdout: {proc.stdout}\nstderr: {proc.stderr}"
     import json
