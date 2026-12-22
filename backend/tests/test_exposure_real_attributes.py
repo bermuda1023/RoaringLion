@@ -390,6 +390,147 @@ def test_demo_points_sit_inside_the_county():
     assert {state_containing(lat, lon) for lat, lon in points} == {"FL"}
 
 
+def test_demo_seed_does_not_store_rows_beside_an_upload(tmp_path: Path):
+    from app.db.models import ExposureGeoRollupRecord, ExposureSnapshotRecord
+    from app.exposure.demo_locations import write_demo_location_parquet
+    from app.exposure.edm_ingest import IngestError, demo_edm_name
+    from app.services.contracts import ContractStore
+
+    pid = _create("Seed Race Cedent")
+    upload = tmp_path / "real.parquet"
+    _write(upload, [_base_row(WS_EXPLIM_NET=2_000_000.0, WS_TOTAL_TIV=2_000_000.0)])
+    ingest_ert_fast_parquet(
+        upload,
+        edm_name=f"EDM_{pid}",
+        programme_id=pid,
+        cedent_name="Seed Race Cedent",
+        source_filename="real.parquet",
+    )
+    contract = ContractStore().get_contract(pid)
+    assert contract is not None
+    dest = tmp_path / "demo.parquet"
+    assert write_demo_location_parquet(contract, dest) > 0
+    try:
+        ingest_ert_fast_parquet(
+            dest,
+            edm_name=demo_edm_name(pid),
+            programme_id=pid,
+            cedent_name="Seed Race Cedent",
+            keep_demo=True,
+        )
+        raise AssertionError("demo ingest should refuse a programme that already has an upload")
+    except IngestError:
+        pass
+    body = client.get(f"/api/exposure/programmes/{pid}").json()
+    assert body["totalTivM"] == 2.0
+    with get_session() as db:
+        names = {
+            name
+            for (name,) in db.query(ExposureSnapshotRecord.edm_name)
+            .filter(ExposureSnapshotRecord.programme_id == pid)
+            .all()
+        }
+        demo_rows = (
+            db.query(ExposureGeoRollupRecord)
+            .filter(
+                ExposureGeoRollupRecord.programme_id == pid,
+                ExposureGeoRollupRecord.edm_name == demo_edm_name(pid),
+            )
+            .count()
+        )
+    assert names == {f"EDM_{pid}"}
+    assert demo_rows == 0
+
+
+def test_failed_upload_keeps_the_demo_file(tmp_path: Path, monkeypatch):
+    from app.exposure.demo_locations import write_demo_location_parquet
+    from app.exposure.edm_ingest import demo_edm_name
+    from app.services.actor_identity import system_actor
+    from app.services.contracts import ContractStore
+
+    pid = _create("Failed Upload Cedent")
+    contract = ContractStore().get_contract(pid)
+    assert contract is not None
+    dest = tmp_path / "demo.parquet"
+    assert write_demo_location_parquet(contract, dest) > 0
+    with system_actor("Demo book"):
+        ingest_ert_fast_parquet(
+            dest,
+            edm_name=demo_edm_name(pid),
+            programme_id=pid,
+            cedent_name="Failed Upload Cedent",
+            keep_demo=True,
+        )
+    with get_session() as db:
+        rec = db.get(ContractRecord, pid)
+        assert rec is not None
+        rec.seeded_demo = True
+        db.commit()
+    before = client.get(f"/api/exposure/programmes/{pid}").json()
+    assert before["demoData"] is True
+    assert before["totalTivM"] > 0
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr("app.exposure.edm_ingest.write_manifest", boom)
+    upload = tmp_path / "real.parquet"
+    _write(upload, [_base_row(WS_EXPLIM_NET=1_500_000.0, WS_TOTAL_TIV=1_500_000.0)])
+    try:
+        ingest_ert_fast_parquet(
+            upload,
+            edm_name=f"EDM_{pid}",
+            programme_id=pid,
+            cedent_name="Failed Upload Cedent",
+            source_filename="real.parquet",
+        )
+        raise AssertionError("upload should fail")
+    except RuntimeError:
+        pass
+    after = client.get(f"/api/exposure/programmes/{pid}").json()
+    assert after["demoData"] is True
+    assert after["totalTivM"] == before["totalTivM"]
+    assert after["locationCount"] == before["locationCount"]
+
+
+def test_restart_does_not_rewrite_a_stored_demo_file():
+    from app.db.models import DeskPreferenceRecord, ExposureSnapshotRecord
+    from app.exposure.demo_locations import seed_demo_locations
+
+    with get_session() as db:
+        before = {
+            row.programme_id: (row.snapshot_id, row.content_hash, row.location_count)
+            for row in db.query(ExposureSnapshotRecord)
+            .filter(ExposureSnapshotRecord.programme_id == "prog-syn-001")
+            .all()
+        }
+        pref = db.get(DeskPreferenceRecord, "demo_location_seed_v2")
+        if pref is not None:
+            db.delete(pref)
+            db.commit()
+    assert before
+    seed_demo_locations()
+    with get_session() as db:
+        after = {
+            row.programme_id: (row.snapshot_id, row.content_hash, row.location_count)
+            for row in db.query(ExposureSnapshotRecord)
+            .filter(ExposureSnapshotRecord.programme_id == "prog-syn-001")
+            .all()
+        }
+    assert after == before
+
+
+def test_portfolio_hides_a_partial_book_while_demo_data_loads(monkeypatch):
+    monkeypatch.setattr(
+        "app.exposure.catalog._demo_seed_wire",
+        lambda: {"running": True, "done": 3, "total": 34},
+    )
+    body = client.get("/api/exposure/portfolio", params={"statuses": "ALL"}).json()
+    assert body["demoSeed"] == {"running": True, "done": 3, "total": 34}
+    assert body["totalTivM"] == 0
+    assert body["mapFeatures"] == []
+
+
 def test_ask_state_total_matches_stored_counties():
     from app.services.kraken_ask import stored_state_tiv_m
 

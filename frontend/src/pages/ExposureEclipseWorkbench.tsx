@@ -227,6 +227,7 @@ interface PortfolioExposureResponse {
   demoTivM?: number;
   realTivM?: number;
   demoProgrammeCount?: number;
+  demoSeed?: { running: boolean; done: number; total: number };
   attributeExclusion?: { excludedProgrammeCount: number; excludedTivM: number };
   availableByOccupancyM?: Record<string, number>;
   availableByConstructionM?: Record<string, number>;
@@ -1139,6 +1140,7 @@ export function ExposureEclipseWorkbench({
     ],
     queryFn: () => fetchJson<PortfolioExposureResponse>(`/api/exposure/portfolio?${buildPortfolioFilterParams().toString()}`),
     enabled: subView === 'portfolio',
+    refetchInterval: (query) => (query.state.data?.demoSeed?.running ? 2000 : false),
   });
 
   const effectivePortfolioPerils = useMemo(() => {
@@ -1928,7 +1930,7 @@ export function ExposureEclipseWorkbench({
     }
     const base: ExposureMapPoint[] =
       subView === 'portfolio'
-        ? (portfolioQ.data?.mapFeatures ?? [])
+        ? (portfolioQ.data?.demoSeed?.running ? [] : (portfolioQ.data?.mapFeatures ?? []))
         : (detail?.geographies ?? []).map((g) => ({
             ...g,
             yoyPct: detail?.yoyTivChangePct ?? null,
@@ -2742,7 +2744,19 @@ export function ExposureEclipseWorkbench({
                   </button>
                 )}
 
-                {portfolioQ.data && (
+                {portfolioQ.data?.demoSeed?.running ? (
+                  <div className="ee-card" style={{ background: 'var(--ee-brand-50)', borderColor: 'var(--ee-brand-400)' }} data-testid="ee-demo-seed-loading">
+                    <div style={{ fontSize: 11, color: 'var(--ee-brand-700)', fontWeight: 700 }}>
+                      DEMO DATA
+                    </div>
+                    <div style={{ fontSize: 16, fontWeight: 800, color: 'var(--ee-ink-900)', marginTop: 2 }}>
+                      Demo data is loading
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--ee-ink-600)', marginTop: 4 }}>
+                      {portfolioQ.data.demoSeed.done} of {portfolioQ.data.demoSeed.total} programmes
+                    </div>
+                  </div>
+                ) : portfolioQ.data && (
                   <div className="ee-card" style={{ background: 'var(--ee-brand-50)', borderColor: 'var(--ee-brand-400)' }}>
                     <div style={{ fontSize: 11, color: 'var(--ee-brand-700)', fontWeight: 700 }}>
                       MATCHED BOOK SUMMARY

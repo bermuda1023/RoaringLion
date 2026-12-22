@@ -418,6 +418,50 @@ def _mark_done(programme_id: str) -> None:
         db.commit()
 
 
+def _demo_snapshot_ready(programme_id: str) -> bool:
+    """True when this programme already has its demo location file stored."""
+    from app.db.database import get_session
+    from app.db.models import ExposureSnapshotRecord
+    from app.exposure.edm_ingest import demo_edm_name
+
+    expected = demo_edm_name(programme_id)
+    with get_session() as db:
+        rows = (
+            db.query(ExposureSnapshotRecord.location_count)
+            .filter(
+                ExposureSnapshotRecord.programme_id == programme_id,
+                ExposureSnapshotRecord.edm_name == expected,
+            )
+            .all()
+        )
+    return any(int(count or 0) > 0 for (count,) in rows)
+
+
+def demo_seed_status() -> dict[str, int | bool]:
+    """How far the background demo seed has got. Totals stay hidden while it runs."""
+    from app.db.database import get_session
+    from app.db.models import ContractRecord
+    from app.exposure.stored_exposure import seed_demo_book_enabled
+
+    if not seed_demo_book_enabled():
+        return {"running": False, "done": 0, "total": 0}
+    with get_session() as db:
+        flagged = [
+            pid
+            for (pid,) in db.query(ContractRecord.programme_id)
+            .filter(ContractRecord.seeded_demo.is_(True))
+            .all()
+        ]
+    done_ids = _progress()
+    done = 0
+    for pid in flagged:
+        if pid in done_ids or _demo_snapshot_ready(pid) or not _demo_file_only(pid):
+            done += 1
+    total = len(flagged)
+    alive = _thread is not None and _thread.is_alive()
+    return {"running": bool(alive or (total > 0 and done < total)), "done": done, "total": total}
+
+
 def _demo_file_only(programme_id: str) -> bool:
     from app.db.database import get_session
     from app.db.models import ExposureSnapshotRecord
@@ -472,6 +516,10 @@ def seed_demo_locations() -> None:
             if not _demo_file_only(contract.programme_id):
                 _mark_done(contract.programme_id)
                 continue
+            if _demo_snapshot_ready(contract.programme_id):
+                # A restart must not write the file again when it is already stored.
+                _mark_done(contract.programme_id)
+                continue
             pending.append(contract)
         if not pending:
             return
@@ -500,14 +548,29 @@ def seed_demo_locations() -> None:
                         counts=programme_counts,
                     )
                     if written > 0:
-                        ingest_ert_fast_parquet(
-                            dest,
-                            edm_name=demo_edm_name(programme_id),
-                            programme_id=programme_id,
-                            cedent_name=contract.cedent_name,
-                            currency=contract.currency or "USD",
-                            keep_demo=True,
-                        )
+                        from app.exposure.edm_ingest import EXPOSURE_WRITE_LOCK, IngestError
+
+                        with EXPOSURE_WRITE_LOCK:
+                            # Recheck under the same lock the upload uses. An
+                            # upload that finished while the file was written
+                            # must not sit beside these demo rows.
+                            if not _demo_file_only(programme_id):
+                                _mark_done(programme_id)
+                                continue
+                            try:
+                                ingest_ert_fast_parquet(
+                                    dest,
+                                    edm_name=demo_edm_name(programme_id),
+                                    programme_id=programme_id,
+                                    cedent_name=contract.cedent_name,
+                                    currency=contract.currency or "USD",
+                                    keep_demo=True,
+                                )
+                            except IngestError:
+                                if not _demo_file_only(programme_id):
+                                    _mark_done(programme_id)
+                                    continue
+                                raise
                     _mark_done(programme_id)
                 except Exception:
                     log.exception("Demo location seed failed for %s", programme_id)

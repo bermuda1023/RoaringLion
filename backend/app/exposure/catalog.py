@@ -947,6 +947,12 @@ def seed_county_targets(contract: ContractFull) -> list[ExposureGeoRow]:
     return geo_rows
 
 
+def _demo_seed_wire() -> dict[str, int | bool]:
+    from app.exposure.demo_locations import demo_seed_status
+
+    return demo_seed_status()
+
+
 def build_portfolio_exposure_rollup(
     contracts: list[ContractFull],
     *,
@@ -1210,6 +1216,12 @@ def build_portfolio_exposure_rollup(
     def _round_sorted(d: dict[str, float]) -> dict[str, float]:
         return {k: round(v, 2) for k, v in sorted(d.items(), key=lambda kv: -kv[1])}
 
+    seed = _demo_seed_wire()
+    if seed["running"]:
+        # A partial book is not the book. The screen shows the loading line instead.
+        map_features = []
+        total_tiv_m = 0.0
+        total_locations = 0
     return {
         "currency": "USD",
         "programmeCount": len(clients),
@@ -1220,6 +1232,7 @@ def build_portfolio_exposure_rollup(
         "demoTivM": round(demo_tiv_m, 2),
         "realTivM": round(real_tiv_m, 2),
         "demoProgrammeCount": sum(1 for c in clients if c.demo_data),
+        "demoSeed": _demo_seed_wire(),
         "attributeExclusion": {
             "excludedProgrammeCount": excluded_programme_count,
             "excludedTivM": round(excluded_tiv_m, 2),
