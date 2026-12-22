@@ -32,6 +32,17 @@ class PreferenceOut(CamelModel):
     updated_at: datetime | None = None
 
 
+# Screen layout only. These stay saved for the desk, and they are not audit events.
+# Older rows already stored for them are left as they are.
+DISPLAY_PREFERENCE_KEYS = frozenset({
+    "nav-collapsed",
+    "cms-layer-columns",
+    "exposure-drawer-height",
+    "exposure-pane-widths",
+    "pinned-target-plan",
+})
+
+
 def _decode(raw: str) -> Any:
     try:
         return json.loads(raw)
@@ -112,15 +123,10 @@ def save_preference(pref_key: str, value: Any) -> PreferenceOut:
         from app.services.audit_trail import record_settings_change
         from app.services.fund_assumptions import FUND_ASSUMPTIONS_PREF_KEY
 
-        if clean != FUND_ASSUMPTIONS_PREF_KEY:
-            if clean == "nav-collapsed":
-                summary = "Menu hidden" if bool(to_store) else "Menu shown"
-                before_value = None if stored is None else {"menu_hidden": bool(stored)}
-                after_value = {"menu_hidden": bool(to_store)}
-            else:
-                summary = f"Setting {clean} saved"
-                before_value = _audit_value(clean, redact_secrets(stored)) if stored is not None else None
-                after_value = _audit_value(clean, redact_secrets(to_store))
+        if clean != FUND_ASSUMPTIONS_PREF_KEY and clean not in DISPLAY_PREFERENCE_KEYS:
+            summary = f"Setting {clean} saved"
+            before_value = _audit_value(clean, redact_secrets(stored)) if stored is not None else None
+            after_value = _audit_value(clean, redact_secrets(to_store))
             record_settings_change(
                 db,
                 summary=summary,

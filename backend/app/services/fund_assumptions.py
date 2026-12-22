@@ -273,6 +273,9 @@ def save_fund_assumptions(body: FundAssumptionsSave) -> FundAssumptionsOut:
         raise
     except Exception as exc:
         raise FundAssumptionsReadError("Fund assumptions could not be saved") from exc
+    from app.services.calc_cache import mark_results_stale
+
+    mark_results_stale()
     return load_fund_assumptions()
 
 

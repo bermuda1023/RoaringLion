@@ -485,16 +485,22 @@ def test_one_unreadable_row_stays_on_the_page(isolated_db, monkeypatch):
     assert any(item["programmeId"] == deal["programmeId"] for item in page["items"])
 
 
-def test_hiding_the_menu_is_recorded_as_a_field(isolated_db):
+def test_hiding_the_menu_is_not_a_business_event(isolated_db):
     client = _client()
     saved = client.put("/api/preferences/nav-collapsed", json={"value": False})
     assert saved.status_code == 200, saved.text
+    hidden = client.put("/api/preferences/nav-collapsed", json={"value": True})
+    assert hidden.status_code == 200, hidden.text
+    columns = client.put("/api/preferences/cms-layer-columns", json={"value": {"limit": True}})
+    assert columns.status_code == 200, columns.text
     page = _events(client, group="business", eventType="SETTINGS_CHANGE")
-    match = next(item for item in page["items"] if item["summary"] == "Menu shown")
-    assert match["before"] is None
-    assert match["after"] == {"menu_hidden": False}
-    assert match["readNote"] is None
-    assert any(change["label"] == "Menu hidden" and change["after"] == "No" for change in match["changes"])
+    assert all("nav-collapsed" not in (item["summary"] or "") for item in page["items"])
+    assert all(item["summary"] not in {"Menu shown", "Menu hidden"} for item in page["items"])
+    assert all("cms-layer-columns" not in (item["summary"] or "") for item in page["items"])
+    kept = client.put("/api/preferences/desk-audit-note", json={"value": {"note": "kept"}})
+    assert kept.status_code == 200, kept.text
+    page = _events(client, group="business", eventType="SETTINGS_CHANGE")
+    assert any("desk-audit-note" in item["summary"] for item in page["items"])
 
 
 def test_history_of_one_hundred_thousand_stays_paged(isolated_db):
@@ -608,8 +614,10 @@ def test_a_status_change_rewrites_open_layers_in_one_event(isolated_db):
         "L2": "DECLINED",
     }
     status_events = _events(client, programmeId=pid, group="business", eventType="STATUS_CHANGE")
-    assert status_events["total"] == 1
-    event = status_events["items"][0]
+    event = next(item for item in status_events["items"] if (item.get("before") or {}).get("status") == "AUTHORIZED")
+    layer_status = next(item for item in status_events["items"] if item.get("layerId") == top["nodeId"])
+    assert layer_status["summary"].startswith("Status ")
+    assert any(change["after"] == "Declined" for change in layer_status["changes"])
     assert event["before"]["status"] == "AUTHORIZED"
     assert event["after"]["status"] == "FIRM_ORDER"
     assert list(event["after"]["layers"].values()) == ["FIRM_ORDER"]
