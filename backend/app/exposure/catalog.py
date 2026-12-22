@@ -568,6 +568,31 @@ def _expanded_region_set(region_set: set[str]) -> set[str]:
     return expanded
 
 
+def region_peril_covers(geo_region_peril: str, active_rps: list[str] | set[str]) -> bool:
+    """True when a stored state row belongs to a stated region-peril, including a group such as US-SE-WS."""
+    geo = (geo_region_peril or "").upper()
+    if not geo or "-" not in geo:
+        return False
+    geo_region, geo_peril = geo.rsplit("-", 1)
+    for raw in active_rps:
+        rp = (raw or "").upper()
+        if not rp:
+            continue
+        if geo == rp:
+            return True
+        if "-" not in rp:
+            continue
+        region, peril = rp.rsplit("-", 1)
+        if peril != geo_peril:
+            continue
+        if geo_region == region:
+            return True
+        states = _REGION_GROUP_STATES.get(region, ())
+        if geo_region in {f"US-{state}" for state in states}:
+            return True
+    return False
+
+
 def geo_matches_region_set(g: ExposureGeoRow, region_set: set[str] | None) -> bool:
     if not region_set:
         return True

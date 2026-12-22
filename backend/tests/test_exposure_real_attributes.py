@@ -531,6 +531,59 @@ def test_portfolio_hides_a_partial_book_while_demo_data_loads(monkeypatch):
     assert body["mapFeatures"] == []
 
 
+def test_automobile_uses_the_auto_damage_curve():
+    from app.exposure.damage_curves import resolve_curve_set
+
+    curve, _notes = resolve_curve_set(None)
+    assert curve.dr("Automobile", 100) == curve.dr("AUTO", 100)
+    assert curve.dr("Automobile", 100) != curve.dr("COMMERCIAL", 100)
+    assert curve.dr("Residential", 100) == curve.dr("RESIDENTIAL", 100)
+
+
+def test_group_region_scopes_state_rows_and_a_miss_is_not_the_whole_deal():
+    farmers = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-farmers-us-27",
+            "mode": "PRESET",
+            "presetId": "preset-ian-2022",
+            "exposedFraction": 0.45,
+        },
+    )
+    assert farmers.status_code == 200, farmers.text
+    body = farmers.json()
+    detail = client.get("/api/exposure/programmes/prog-farmers-us-27").json()
+    assert body["totalTivM"] == detail["totalTivM"]
+    assert set(body["tivByRegionPerilM"]) >= {"US-FL-WS", "US-TX-WS", "US-SE-WS"}
+    scoped = round(sum(body["tivByRegionPerilM"].values()), 2)
+    assert abs(scoped - detail["totalTivM"]) < 0.05
+    assert abs(body["exposedTivM"] - round(scoped * 0.45, 4)) < 0.05
+
+    southeast = client.post(
+        "/api/exposure/push-through-layers",
+        json={"programmeId": "prog-syn-006", "mode": "PRESET", "exposedFraction": 0.45},
+    )
+    assert southeast.status_code == 200, southeast.text
+    se = southeast.json()
+    se_detail = client.get("/api/exposure/programmes/prog-syn-006").json()
+    assert se["tivByRegionPerilM"].get("US-SE-WS") == se_detail["totalTivM"]
+    assert abs(se["exposedTivM"] - round(se_detail["totalTivM"] * 0.45, 4)) < 0.05
+
+    missed = client.post(
+        "/api/exposure/push-through-layers",
+        json={
+            "programmeId": "prog-syn-006",
+            "mode": "PRESET",
+            "regionPerils": ["US-CA-EQ"],
+            "exposedFraction": 0.45,
+        },
+    )
+    assert missed.status_code == 200, missed.text
+    miss = missed.json()
+    assert miss["exposedTivM"] == 0
+    assert miss["groundUpLossM"] == 0
+
+
 def test_ask_state_total_matches_stored_counties():
     from app.services.kraken_ask import stored_state_tiv_m
 
