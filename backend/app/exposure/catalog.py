@@ -21,6 +21,8 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import Field
+
 from app.models.common import CamelModel
 from app.models.enums import is_outwards_hedge
 from app.models.phase1 import ContractFull
@@ -133,9 +135,11 @@ class ExposureGeoRow(CamelModel):
     contents_m: float
     bi_m: float
     location_count: int
+    location_count_provided: bool = True
     coastal_band: str
     industry_tiv_m: float | None = None
     client_market_share_pct: float | None = None
+    attribute_slices: list[dict[str, Any]] = Field(default_factory=list, exclude=True)
 
 
 class ExposureClientSummary(CamelModel):
@@ -159,6 +163,9 @@ class ExposureClientSummary(CamelModel):
     prior_tiv_m: float | None = None
     yoy_tiv_change_pct: float | None = None
     location_count: int
+    location_count_provided: bool = True
+    demo_data: bool = False
+    attribute_coverage: dict[str, float] = {}
     limit_m: float
     attachment_m: float
     signed_line: float
@@ -168,6 +175,7 @@ class ExposureClientSummary(CamelModel):
     segment_tiv_m: dict[str, float]
     linked_edm_database_name: str | None = None
     linked_via_cat_model_job: str | None = None
+    source_file_name: str = ""
 
 
 class ExposureClientDetail(ExposureClientSummary):
@@ -542,9 +550,28 @@ def _weighted_tiv_mix(total_tiv_m: float, weights: dict[str, float]) -> dict[str
     return {k: round(total_tiv_m * (v / w_sum), 2) for k, v in weights.items()}
 
 
+# Book region chips group several states. A location file stores the state, so a
+# US-SE filter has to match a North Carolina county. Same groups as the Exposure page.
+_REGION_GROUP_STATES: dict[str, tuple[str, ...]] = {
+    "US-FL": ("FL", "PR"),
+    "US-TX": ("TX", "LA"),
+    "US-SE": ("GA", "SC", "NC", "AL", "MS", "VA"),
+    "US-NE": ("MD", "DE", "NJ", "NY", "CT", "RI", "MA", "NH", "ME", "PA"),
+}
+
+
+def _expanded_region_set(region_set: set[str]) -> set[str]:
+    expanded = {r.upper() for r in region_set}
+    for code in list(expanded):
+        for state in _REGION_GROUP_STATES.get(code, ()):
+            expanded.add(f"US-{state}")
+    return expanded
+
+
 def geo_matches_region_set(g: ExposureGeoRow, region_set: set[str] | None) -> bool:
     if not region_set:
         return True
+    expanded = _expanded_region_set(region_set)
     g_reg = g.region.upper()
     g_rp_reg = g.region_peril.rsplit("-", 1)[0].upper() if "-" in g.region_peril else g_reg
     g_ctry = g.country.upper()
@@ -554,7 +581,7 @@ def geo_matches_region_set(g: ExposureGeoRow, region_set: set[str] | None) -> bo
         or g_rp_reg == r
         or g_rp_reg.startswith(r + "-")
         or g_ctry == r
-        for r in region_set
+        for r in expanded
     )
 
 
@@ -595,6 +622,13 @@ _FALLBACK_COASTAL_BANDS: tuple[str, ...] = (
     "f=> 5.0 - 10 Miles from Coast",
     "g=> +10 Miles from Coast",
 )
+
+
+def _uploaded_file_name(programme_id: str) -> str:
+    """The name of the file the user uploaded. A generated demo file has none."""
+    from app.exposure.edm_ingest import source_filename_for_programme
+
+    return source_filename_for_programme(programme_id)
 
 
 def _coastal_band_for_county(geoid: str, anchor_bands: dict[str, str]) -> str:
@@ -640,7 +674,6 @@ def _empty_or_uploaded_exposure_detail(
             granular_tiv_m = {}
             location_count = 0
         elif geo_rows:
-            ert = "ERT_READY"
             max_by_geo: dict[str, float] = {}
             for row in geo_rows:
                 granular_tiv_m[row.region_peril] = round(
@@ -670,6 +703,20 @@ def _empty_or_uploaded_exposure_detail(
             yoy_pct = round(((total_tiv_m - prior_tiv_m) / prior_tiv_m) * 100.0, 2)
         elif prior_tiv_m <= 0:
             prior_tiv_m = None
+    from app.exposure.attribute_filter import AttributeFilters, programme_attribute_result
+
+    max_uploaded: dict[str, ExposureGeoRow] = {}
+    for row in geo_rows:
+        prev = max_uploaded.get(row.geography_id)
+        if prev is None or row.tiv_m > prev.tiv_m:
+            max_uploaded[row.geography_id] = row
+    uploaded_facts = programme_attribute_result(
+        list(max_uploaded.values()),
+        AttributeFilters(),
+        full_tiv_m=total_tiv_m,
+    )
+    from app.exposure.stored_exposure import is_seeded_demo_programme
+
     layer_terms = layers_from_contract(contract)
     layers_wire = [
         {
@@ -701,26 +748,30 @@ def _empty_or_uploaded_exposure_detail(
         currency=currency or contract.currency or "USD",
         server_name="",
         edm_database_name=db_name,
+        source_file_name=_uploaded_file_name(contract.programme_id),
         ert_status=ert,
         exposure_data_cutoff_date="",
         total_tiv_m=total_tiv_m,
         prior_tiv_m=prior_tiv_m,
         yoy_tiv_change_pct=yoy_pct,
         location_count=location_count,
+        location_count_provided=location_count > 0,
+        demo_data=is_seeded_demo_programme(contract.programme_id),
+        attribute_coverage=uploaded_facts.provided_tiv_m,
         limit_m=round(float(contract.limit or 0.0), 4),
         attachment_m=round(float(contract.attachment or 0.0), 4),
         signed_line=round(float(contract.signed_line or 0.0), 6),
         region_perils=stated_regions,
         perils=[p.value for p in contract.perils],
         granular_tiv_m=granular_tiv_m,
-        segment_tiv_m={},
+        segment_tiv_m=uploaded_facts.mixes.get("occupancy", {}),
         linked_edm_database_name=db_name or None,
         linked_via_cat_model_job=linked_job_id,
         geographies=geo_rows,
-        construction_mix={},
-        year_built_mix={},
-        stories_mix={},
-        distance_to_coast_mix={},
+        construction_mix=uploaded_facts.mixes.get("construction", {}),
+        year_built_mix=uploaded_facts.mixes.get("yearBuilt", {}),
+        stories_mix=uploaded_facts.mixes.get("stories", {}),
+        distance_to_coast_mix=uploaded_facts.mixes.get("coastalBand", {}),
         layers=layers_wire,
     )
 
@@ -734,20 +785,25 @@ def build_client_exposure_detail(
 ) -> ExposureClientDetail:
     """Exposure profile for one programme.
 
-    Startup demo programmes keep their catalog profiles. Every other programme is
-    empty unless an exposure database was stored for that programme id.
+    County rows, attributes, and location counts come from an ingested location
+    file. A programme with no file is empty. Demo and real deals use this same
+    path. The demo label is the stored flag, not a guess from the name.
     """
-    from app.exposure.stored_exposure import is_seeded_demo_programme
+    return _empty_or_uploaded_exposure_detail(
+        contract,
+        prior_contract=prior_contract,
+        linked_job_id=linked_job_id,
+    )
 
-    if not is_seeded_demo_programme(contract.programme_id):
-        return _empty_or_uploaded_exposure_detail(
-            contract,
-            prior_contract=prior_contract,
-            linked_job_id=linked_job_id,
-        )
 
+def seed_county_targets(contract: ContractFull) -> list[ExposureGeoRow]:
+    """County insured values written once into the demo location file.
+
+    The dollars are the book the map already showed, including the anchor
+    spread across counties. Nothing in the request path calls this, and it
+    does not invent year, construction, occupancy, or storeys.
+    """
     from app.exposure.hurricane_impact import county_geo
-    from app.exposure.layer_calc import layers_from_contract
     from app.exposure.overlays import STATE_CENTROIDS, county_industry_tiv_m, industry_rows_by_state
 
     rps = _effective_region_perils(contract)
@@ -888,97 +944,7 @@ def build_client_exposure_detail(
     for rp in rps:
         granular_tiv_m[rp] = round(sum(r.tiv_m for r in geo_rows if r.region_peril == rp), 2)
 
-    total_tiv_m = round(sum(r.tiv_m for r in max_row_by_geo.values()), 2)
-    location_count = int(sum(r.location_count for r in max_row_by_geo.values()))
-
-    seg_weights = _segment_weights_for_contract(contract)
-    segment_tiv_m = {k: round(total_tiv_m * w, 2) for k, w in seg_weights.items()}
-
-    # Same normalized weights as the portfolio pivot, so one programme reports identical shares.
-    construction_mix = _weighted_tiv_mix(total_tiv_m, _construction_weights_for_contract(contract))
-    year_built_mix = _weighted_tiv_mix(total_tiv_m, _year_built_weights_for_contract(contract))
-    stories_mix = _weighted_tiv_mix(total_tiv_m, _stories_weights_for_contract(contract))
-    dtc_totals: dict[str, float] = {}
-    for row in max_row_by_geo.values():
-        dtc_totals[row.coastal_band] = round(dtc_totals.get(row.coastal_band, 0.0) + row.tiv_m, 2)
-
-    prior_tiv_m: float | None = None
-    yoy_pct: float | None = None
-    if prior_contract is not None:
-        prior_detail = build_client_exposure_detail(prior_contract)
-        prior_tiv_m = prior_detail.total_tiv_m
-        if prior_tiv_m > 0:
-            yoy_pct = round(((total_tiv_m - prior_tiv_m) / prior_tiv_m) * 100.0, 2)
-
-    cedent_slug = _stable_slug(contract.cedent_name)
-    edm_peril = rps[0].split("-")[-1] if rps else "MULTI"
-    canonical_edm_overrides = {
-        "prog-farmers-us-27": "EDM_FARMERS_2027_Q1",
-        "prog-farmers-us-26": "EDM_FARMERS_2026_Q1",
-        "prog-pacific-eq-27": "EDM_PACIFIC_EQ_2027",
-    }
-    is_canonical_fixture = contract.programme_id in canonical_edm_overrides
-    default_edm = canonical_edm_overrides.get(
-        contract.programme_id,
-        f"Re_{contract.office.upper()}_{str(contract.treaty_year)[-2:]}"
-        f"_{cedent_slug.replace('-', '_').upper()[:18]}_{edm_peril}_EDM_01",
-    )
-    resolved_edm = default_edm if is_canonical_fixture else (linked_edm_override or default_edm)
-    ee_prog_id = contract.exposure_eclipse_programme_id or canonical_ee_programme_id(contract.programme_id)
-
-    layer_terms = layers_from_contract(contract)
-    layers_wire = [
-        {
-            "layerId": l.layer_id,
-            "layerCode": l.layer_code,
-            "layerType": l.layer_type,
-            "name": l.name,
-            "attachmentM": l.deductible,
-            "limitM": l.limit,
-            "signedLine": l.share,
-            "cessionShare": l.cession_share,
-            "isIlw": l.is_ilw,
-        }
-        for l in layer_terms
-    ]
-
-    return ExposureClientDetail(
-        programme_id=contract.programme_id,
-        exposure_eclipse_programme_id=ee_prog_id,
-        cedent_id=f"ced-{cedent_slug}",
-        cedent_name=contract.cedent_name,
-        chain_id=contract.chain_id or f"chain-{contract.programme_id}",
-        programme_name=contract.programme_name,
-        treaty_year=contract.treaty_year,
-        office=contract.office,
-        status=contract.status.value,
-        direction=contract.direction.value,
-        structure=contract.structure.value,
-        currency=contract.currency,
-        server_name=_server_for_office(contract.office),
-        edm_database_name=resolved_edm,
-        ert_status="ERT_READY",
-        exposure_data_cutoff_date=f"{contract.treaty_year - 1}-09-30T00:00:00Z",
-        total_tiv_m=total_tiv_m,
-        prior_tiv_m=prior_tiv_m,
-        yoy_tiv_change_pct=yoy_pct,
-        location_count=location_count,
-        limit_m=round(float(contract.limit or 0.0), 4),
-        attachment_m=round(float(contract.attachment or 0.0), 4),
-        signed_line=round(float(contract.signed_line or 0.0), 6),
-        region_perils=rps,
-        perils=[p.value for p in contract.perils],
-        granular_tiv_m=granular_tiv_m,
-        segment_tiv_m=segment_tiv_m,
-        linked_edm_database_name=linked_edm_override,
-        linked_via_cat_model_job=linked_job_id,
-        geographies=geo_rows,
-        construction_mix=construction_mix,
-        year_built_mix=year_built_mix,
-        stories_mix=stories_mix,
-        distance_to_coast_mix=dtc_totals,
-        layers=layers_wire,
-    )
+    return geo_rows
 
 
 def build_portfolio_exposure_rollup(
@@ -1085,11 +1051,30 @@ def build_portfolio_exposure_rollup(
     coastal_totals: dict[str, float] = {}
     status_totals: dict[str, float] = {}
 
-    occ_set = {x.upper() for x in occupancies} if occupancies else None
-    const_set = {x.lower() for x in constructions} if constructions else None
-    yb_set = {x.lower() for x in year_built} if year_built else None
-    st_set = {x.lower() for x in stories} if stories else None
-    coast_set = {x.lower() for x in coastal_bands} if coastal_bands else None
+    from app.exposure.attribute_filter import (
+        AttributeFilters,
+        matched_location_count,
+        matched_tiv_m,
+        programme_attribute_result,
+    )
+
+    attr_filters = AttributeFilters(
+        occupancies=occupancies,
+        constructions=constructions,
+        year_built=year_built,
+        stories=stories,
+        coastal_bands=coastal_bands,
+    )
+    excluded_programme_count = 0
+    excluded_tiv_m = 0.0
+    demo_tiv_m = 0.0
+    real_tiv_m = 0.0
+    locations_provided = True
+    available_segments: dict[str, float] = {}
+    available_construction: dict[str, float] = {}
+    available_year: dict[str, float] = {}
+    available_stories: dict[str, float] = {}
+    available_coast: dict[str, float] = {}
 
     for c in filtered:
         prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
@@ -1100,16 +1085,6 @@ def build_portfolio_exposure_rollup(
             linked_edm_override=edm_override,
             linked_job_id=job_id,
         )
-        attr_scale = _attribute_scale_factor(
-            c,
-            occupancies=occ_set,
-            constructions=constructions,
-            year_built=year_built,
-            stories=stories,
-        )
-        if attr_scale <= 0.0:
-            continue
-
         # Per-programme max across perils at geography grain
         prog_geo_max: dict[str, ExposureGeoRow] = {}
         for g in detail.geographies:
@@ -1119,11 +1094,13 @@ def build_portfolio_exposure_rollup(
                 continue
             if not geo_matches_region_set(g, region_set):
                 continue
-            if coast_set and g.coastal_band.lower() not in coast_set:
-                continue
-            scaled_tiv = g.tiv_m * attr_scale
-            rp_totals[g.region_peril] = rp_totals.get(g.region_peril, 0.0) + scaled_tiv
-            peril_totals[g.peril] = peril_totals.get(g.peril, 0.0) + scaled_tiv
+            row_tiv = matched_tiv_m(g, attr_filters)
+            if not attr_filters.enabled:
+                rp_totals[g.region_peril] = rp_totals.get(g.region_peril, 0.0) + g.tiv_m
+                peril_totals[g.peril] = peril_totals.get(g.peril, 0.0) + g.tiv_m
+            elif row_tiv > 0:
+                rp_totals[g.region_peril] = rp_totals.get(g.region_peril, 0.0) + row_tiv
+                peril_totals[g.peril] = peril_totals.get(g.peril, 0.0) + row_tiv
             prev = prog_geo_max.get(g.geography_id)
             if prev is None or g.tiv_m > prev.tiv_m:
                 prog_geo_max[g.geography_id] = g
@@ -1131,14 +1108,41 @@ def build_portfolio_exposure_rollup(
         if not prog_geo_max:
             continue
 
-        clients.append(ExposureClientSummary(**detail.model_dump(exclude={"geographies", "construction_mix", "year_built_mix", "stories_mix", "distance_to_coast_mix", "layers"})))
-        prog_scoped_tiv = sum(g.tiv_m * attr_scale for g in prog_geo_max.values())
+        full_tiv = sum(g.tiv_m for g in prog_geo_max.values())
+        open_facts = programme_attribute_result(list(prog_geo_max.values()), AttributeFilters(), full_tiv_m=full_tiv)
+        for key, bucket in (
+            ("occupancy", available_segments),
+            ("construction", available_construction),
+            ("yearBuilt", available_year),
+            ("stories", available_stories),
+            ("coastalBand", available_coast),
+        ):
+            for label, tiv in open_facts.mixes.get(key, {}).items():
+                bucket[label] = bucket.get(label, 0.0) + tiv
+        facts = programme_attribute_result(list(prog_geo_max.values()), attr_filters, full_tiv_m=full_tiv)
+        matched_total = sum(matched_tiv_m(g, attr_filters) for g in prog_geo_max.values())
+        if facts.excluded or (attr_filters.enabled and matched_total <= 0):
+            excluded_programme_count += 1
+            excluded_tiv_m += full_tiv
+            continue
+
+        clients.append(ExposureClientSummary(**detail.model_dump(exclude={"geographies", "construction_mix", "year_built_mix", "stories_mix", "distance_to_coast_mix", "layers", "attribute_slices"})))
+        prog_scoped_tiv = sum(matched_tiv_m(g, attr_filters) for g in prog_geo_max.values())
         status_totals[c.status.value] = status_totals.get(c.status.value, 0.0) + prog_scoped_tiv
+        if detail.demo_data:
+            demo_tiv_m += prog_scoped_tiv
+        else:
+            real_tiv_m += prog_scoped_tiv
+        if not detail.location_count_provided:
+            locations_provided = False
 
         for gid, g in prog_geo_max.items():
-            g_tiv = g.tiv_m * attr_scale
-            g_locs = max(1, int(round(g.location_count * attr_scale))) if g.location_count > 0 else 0
-            coastal_totals[g.coastal_band] = coastal_totals.get(g.coastal_band, 0.0) + g_tiv
+            g_tiv = matched_tiv_m(g, attr_filters)
+            if attr_filters.enabled and g_tiv <= 0:
+                continue
+            g_locs = matched_location_count(g, attr_filters)
+            if g.coastal_band:
+                coastal_totals[g.coastal_band] = coastal_totals.get(g.coastal_band, 0.0) + g_tiv
             slot = geo_accum.get(gid)
             if slot is None:
                 slot = {
@@ -1157,35 +1161,22 @@ def build_portfolio_exposure_rollup(
                 }
                 geo_accum[gid] = slot
             slot["tivM"] += g_tiv
-            slot["locationCount"] += g_locs
+            if g_locs is not None:
+                slot["locationCount"] += g_locs
+            slot["locationCountProvided"] = bool(slot.get("locationCountProvided", True) and g_locs is not None)
             slot["programmeCount"] += 1
             slot["perils"].add(g.peril)
             slot["cedents"].add(c.cedent_name)
 
-        # Attribute breakdowns for Visual Pivot Table
-        sw = _segment_weights_for_contract(c)
-        sw_sum = sum(v for k, v in sw.items() if not occ_set or k.upper() in occ_set) or 1.0
-        for k, v in sw.items():
-            if not occ_set or k.upper() in occ_set:
-                segment_totals[k] = segment_totals.get(k, 0.0) + prog_scoped_tiv * (v / sw_sum)
-
-        cw = _construction_weights_for_contract(c)
-        cw_sum = sum(v for k, v in cw.items() if not const_set or k.lower() in const_set) or 1.0
-        for k, v in cw.items():
-            if not const_set or k.lower() in const_set:
-                construction_totals[k] = construction_totals.get(k, 0.0) + prog_scoped_tiv * (v / cw_sum)
-
-        yw = _year_built_weights_for_contract(c)
-        yw_sum = sum(v for k, v in yw.items() if not yb_set or k.lower() in yb_set) or 1.0
-        for k, v in yw.items():
-            if not yb_set or k.lower() in yb_set:
-                year_built_totals[k] = year_built_totals.get(k, 0.0) + prog_scoped_tiv * (v / yw_sum)
-
-        stw = _stories_weights_for_contract(c)
-        stw_sum = sum(v for k, v in stw.items() if not st_set or k.lower() in st_set) or 1.0
-        for k, v in stw.items():
-            if not st_set or k.lower() in st_set:
-                stories_totals[k] = stories_totals.get(k, 0.0) + prog_scoped_tiv * (v / stw_sum)
+        for key, bucket in (
+            ("occupancy", segment_totals),
+            ("construction", construction_totals),
+            ("yearBuilt", year_built_totals),
+            ("stories", stories_totals),
+            ("coastalBand", coastal_totals),
+        ):
+            for label, tiv in facts.mixes.get(key, {}).items():
+                bucket[label] = bucket.get(label, 0.0) + tiv
 
     total_tiv_m = round(sum(slot["tivM"] for slot in geo_accum.values()), 2)
     total_locations = sum(slot["locationCount"] for slot in geo_accum.values())
@@ -1206,7 +1197,8 @@ def build_portfolio_exposure_rollup(
                 "lon": slot["lon"],
                 "tivM": slot_tiv,
                 "shareOfPortfolioPct": share,
-                "locationCount": slot["locationCount"],
+                "locationCount": slot["locationCount"] if slot.get("locationCountProvided", True) else None,
+                "locationCountProvided": bool(slot.get("locationCountProvided", True)),
                 "programmeCount": slot["programmeCount"],
                 "perils": sorted(slot["perils"]),
                 "topCedents": sorted(slot["cedents"])[:5],
@@ -1223,7 +1215,20 @@ def build_portfolio_exposure_rollup(
         "programmeCount": len(clients),
         "cedentCount": len({c.cedent_name for c in clients}),
         "totalTivM": total_tiv_m,
-        "totalLocations": total_locations,
+        "totalLocations": total_locations if locations_provided else None,
+        "locationsProvided": locations_provided,
+        "demoTivM": round(demo_tiv_m, 2),
+        "realTivM": round(real_tiv_m, 2),
+        "demoProgrammeCount": sum(1 for c in clients if c.demo_data),
+        "attributeExclusion": {
+            "excludedProgrammeCount": excluded_programme_count,
+            "excludedTivM": round(excluded_tiv_m, 2),
+        },
+        "availableByOccupancyM": {k: round(v, 2) for k, v in sorted(available_segments.items())},
+        "availableByConstructionM": {k: round(v, 2) for k, v in sorted(available_construction.items())},
+        "availableByYearBuiltM": {k: round(v, 2) for k, v in sorted(available_year.items())},
+        "availableByStoriesM": {k: round(v, 2) for k, v in sorted(available_stories.items())},
+        "availableByCoastalBandM": {k: round(v, 2) for k, v in sorted(available_coast.items())},
         "byRegionPerilM": _round_sorted(rp_totals),
         "byPerilM": _round_sorted(peril_totals),
         "bySegmentM": {k: round(v, 2) for k, v in segment_totals.items()},
@@ -1531,11 +1536,20 @@ def build_programme_geography_detail(
     is_state_id = len(gid_u) == 5 and gid_u.startswith("US-") and gid_u[3:].isalpha()
     level = "state" if is_state_id else ("county" if gid_u.startswith("US-") and len(gid_u) > 5 else "zone")
 
-    occ_set = {x.upper() for x in occupancies} if occupancies else None
-    const_set = {x.lower() for x in constructions} if constructions else None
-    yb_set = {x.lower() for x in year_built} if year_built else None
-    st_set = {x.lower() for x in stories} if stories else None
-    coast_set = {x.lower() for x in coastal_bands} if coastal_bands else None
+    from app.exposure.attribute_filter import (
+        AttributeFilters,
+        matched_location_count,
+        matched_tiv_m,
+        programme_attribute_result,
+    )
+
+    attr_filters = AttributeFilters(
+        occupancies=occupancies,
+        constructions=constructions,
+        year_built=year_built,
+        stories=stories,
+        coastal_bands=coastal_bands,
+    )
     peril_set = {p.upper() for p in perils} if perils else None
     region_set = {r.upper() for r in regions} if regions else None
 
@@ -1545,15 +1559,7 @@ def build_programme_geography_detail(
         linked_edm_override=linked_edm_override,
         linked_job_id=linked_job_id,
     )
-    attr_scale = _attribute_scale_factor(
-        contract,
-        occupancies=occ_set,
-        constructions=constructions,
-        year_built=year_built,
-        stories=stories,
-    )
 
-    # Compute programme scope TIV under the same active map filters (max-across-perils per geography)
     scope_by_geo: dict[str, ExposureGeoRow] = {}
     for g in detail.geographies:
         from app.exposure.edm_schema import expand_peril_filter
@@ -1562,12 +1568,11 @@ def build_programme_geography_detail(
             continue
         if not geo_matches_region_set(g, region_set):
             continue
-        if coast_set and g.coastal_band.lower() not in coast_set:
-            continue
         prev = scope_by_geo.get(g.geography_id)
-        if prev is None or g.tiv_m > prev.tiv_m:
+        if prev is None or matched_tiv_m(g, attr_filters) > matched_tiv_m(prev, attr_filters):
             scope_by_geo[g.geography_id] = g
-    scope_tiv_raw = sum(g.tiv_m * attr_scale for g in scope_by_geo.values()) if attr_scale > 0 else 0.0
+    scope_facts = programme_attribute_result(list(scope_by_geo.values()), attr_filters, full_tiv_m=sum(g.tiv_m for g in scope_by_geo.values()))
+    scope_tiv_raw = 0.0 if scope_facts.excluded else sum(matched_tiv_m(g, attr_filters) for g in scope_by_geo.values())
 
     matched_by_geo, matched_perils, area_name = _match_geography_rows(
         detail.geographies,
@@ -1575,43 +1580,24 @@ def build_programme_geography_detail(
         is_state_id,
         peril_set=peril_set,
         region_set=region_set,
-        coast_set=coast_set,
+        coast_set=None,
     )
 
-    occ_totals: dict[str, float] = {}
-    const_totals: dict[str, float] = {}
-    yb_totals: dict[str, float] = {}
-    stories_totals: dict[str, float] = {}
-    coastal_totals: dict[str, float] = {}
-    area_tiv_raw = 0.0
-    area_locs = 0
-    industry_vals: list[float] = []
-
-    if attr_scale > 0 and matched_by_geo:
-        all_max_by_geo = _max_rows_by_geo(detail.geographies)
-        area_tiv_raw = sum(g.tiv_m * attr_scale for g in matched_by_geo.values())
-        area_locs = sum(
-            max(1, int(round(g.location_count * attr_scale))) if g.location_count > 0 else 0
-            for g in matched_by_geo.values()
-        )
-        for g in matched_by_geo.values():
-            coastal_totals[g.coastal_band] = coastal_totals.get(g.coastal_band, 0.0) + g.tiv_m * attr_scale
-            if g.industry_tiv_m is not None:
-                industry_vals.append(g.industry_tiv_m)
-        _accumulate_geo_attribute_mixes(
-            contract,
-            all_max_by_geo,
-            matched_by_geo,
-            attr_scale,
-            occ_set=occ_set,
-            const_set=const_set,
-            yb_set=yb_set,
-            st_set=st_set,
-            occ_totals=occ_totals,
-            const_totals=const_totals,
-            yb_totals=yb_totals,
-            stories_totals=stories_totals,
-        )
+    area_facts = programme_attribute_result(
+        list(matched_by_geo.values()),
+        attr_filters,
+        full_tiv_m=sum(g.tiv_m for g in matched_by_geo.values()),
+    )
+    area_tiv_raw = 0.0 if area_facts.excluded else sum(matched_tiv_m(g, attr_filters) for g in matched_by_geo.values())
+    loc_parts = [matched_location_count(g, attr_filters) for g in matched_by_geo.values()]
+    locs_known = all(part is not None for part in loc_parts)
+    area_locs = sum(part or 0 for part in loc_parts) if locs_known else None
+    industry_vals = [g.industry_tiv_m for g in matched_by_geo.values() if g.industry_tiv_m is not None and not area_facts.excluded]
+    occ_totals = {} if area_facts.excluded else dict(area_facts.mixes.get("occupancy", {}))
+    const_totals = {} if area_facts.excluded else dict(area_facts.mixes.get("construction", {}))
+    yb_totals = {} if area_facts.excluded else dict(area_facts.mixes.get("yearBuilt", {}))
+    stories_totals = {} if area_facts.excluded else dict(area_facts.mixes.get("stories", {}))
+    coastal_totals = {} if area_facts.excluded else dict(area_facts.mixes.get("coastalBand", {}))
 
     area_industry_tiv_m = round(sum(industry_vals), 2) if industry_vals else None
     client_mkt_share = (
@@ -1628,6 +1614,9 @@ def build_programme_geography_detail(
         "currency": contract.currency,
         "totalTivM": round(area_tiv_raw, 2),
         "locationCount": area_locs,
+        "locationCountProvided": locs_known and not area_facts.excluded,
+        "demoData": detail.demo_data,
+        "excluded": area_facts.excluded,
         "shareOfScopePct": round((area_tiv_raw / scope_tiv_raw) * 100.0, 2) if scope_tiv_raw > 0 else 0.0,
         "industryTivM": area_industry_tiv_m,
         "clientMarketSharePct": client_mkt_share,
@@ -1689,10 +1678,25 @@ def build_portfolio_geography_detail(
     peril_set = {p.upper() for p in perils} if perils else None
     region_set = {r.upper() for r in regions} if regions else None
 
+    from app.exposure.attribute_filter import (
+        AttributeFilters,
+        matched_location_count,
+        matched_tiv_m,
+        programme_attribute_result,
+    )
+
+    attr_filters = AttributeFilters(
+        occupancies=occupancies,
+        constructions=constructions,
+        year_built=year_built,
+        stories=stories,
+        coastal_bands=coastal_bands,
+    )
     scoped_ids = {c["programmeId"] for c in rollup.get("clients", [])}
     area_name = gid_u
     total_area_tiv = 0.0
     total_area_locs = 0
+    locations_known = True
     occ_totals: dict[str, float] = {}
     const_totals: dict[str, float] = {}
     yb_totals: dict[str, float] = {}
@@ -1708,11 +1712,6 @@ def build_portfolio_geography_detail(
         prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
         edm_ov, job_id = linked_map.get(c.programme_id, (None, None))
         detail = build_client_exposure_detail(c, prior_contract=prior, linked_edm_override=edm_ov, linked_job_id=job_id)
-        attr_scale = _attribute_scale_factor(
-            c, occupancies=occ_set, constructions=constructions, year_built=year_built, stories=stories
-        )
-        if attr_scale <= 0:
-            continue
 
         matched_by_geo, matched_perils, matched_name = _match_geography_rows(
             detail.geographies,
@@ -1720,39 +1719,45 @@ def build_portfolio_geography_detail(
             is_state_id,
             peril_set=peril_set,
             region_set=region_set,
-            coast_set=coast_set,
+            coast_set=None,
         )
         if not matched_by_geo:
+            continue
+        facts = programme_attribute_result(
+            list(matched_by_geo.values()),
+            attr_filters,
+            full_tiv_m=sum(g.tiv_m for g in matched_by_geo.values()),
+        )
+        if facts.excluded:
             continue
         if not is_state_id:
             area_name = matched_name
 
-        p_tiv_raw = sum(g.tiv_m * attr_scale for g in matched_by_geo.values())
+        p_tiv_raw = sum(matched_tiv_m(g, attr_filters) for g in matched_by_geo.values())
         p_tiv = round(p_tiv_raw, 2)
-        p_locs = sum(max(1, int(round(g.location_count * attr_scale))) for g in matched_by_geo.values())
+        loc_parts = [matched_location_count(g, attr_filters) for g in matched_by_geo.values()]
+        if any(part is None for part in loc_parts):
+            locations_known = False
+            p_locs = None
+        else:
+            p_locs = sum(part or 0 for part in loc_parts)
+            total_area_locs += p_locs or 0
         total_area_tiv += p_tiv_raw
-        total_area_locs += p_locs
 
         for g in matched_by_geo.values():
-            coastal_totals[g.coastal_band] = coastal_totals.get(g.coastal_band, 0.0) + g.tiv_m * attr_scale
             if g.industry_tiv_m is not None and g.geography_id not in industry_tiv_by_geo:
                 industry_tiv_by_geo[g.geography_id] = g.industry_tiv_m
 
-        all_max_by_geo = _max_rows_by_geo(detail.geographies)
-        _accumulate_geo_attribute_mixes(
-            c,
-            all_max_by_geo,
-            matched_by_geo,
-            attr_scale,
-            occ_set=occ_set,
-            const_set=const_set,
-            yb_set=yb_set,
-            st_set=st_set,
-            occ_totals=occ_totals,
-            const_totals=const_totals,
-            yb_totals=yb_totals,
-            stories_totals=stories_totals,
-        )
+        for label, tiv in facts.mixes.get("occupancy", {}).items():
+            occ_totals[label] = occ_totals.get(label, 0.0) + tiv
+        for label, tiv in facts.mixes.get("construction", {}).items():
+            const_totals[label] = const_totals.get(label, 0.0) + tiv
+        for label, tiv in facts.mixes.get("yearBuilt", {}).items():
+            yb_totals[label] = yb_totals.get(label, 0.0) + tiv
+        for label, tiv in facts.mixes.get("stories", {}).items():
+            stories_totals[label] = stories_totals.get(label, 0.0) + tiv
+        for label, tiv in facts.mixes.get("coastalBand", {}).items():
+            coastal_totals[label] = coastal_totals.get(label, 0.0) + tiv
 
         prog_rows.append(
             {
@@ -1767,6 +1772,7 @@ def build_portfolio_geography_detail(
                 "tivM": p_tiv,
                 "_tivRaw": p_tiv_raw,
                 "locationCount": p_locs,
+                "demoData": detail.demo_data,
                 "perils": sorted(matched_perils),
                 "limitM": round(float(c.limit or 0.0), 2),
                 "attachmentM": round(float(c.attachment or 0.0), 2),
@@ -1793,7 +1799,8 @@ def build_portfolio_geography_detail(
         "level": level,
         "currency": "USD",
         "totalTivM": total_area_tiv_rounded,
-        "locationCount": total_area_locs,
+        "locationCount": total_area_locs if locations_known else None,
+        "locationCountProvided": locations_known,
         "programmeCount": len(prog_rows),
         "shareOfBookPct": round((total_area_tiv / book_total_tiv) * 100.0, 2) if book_total_tiv > 0 else 0.0,
         "industryTivM": area_industry_tiv_m,

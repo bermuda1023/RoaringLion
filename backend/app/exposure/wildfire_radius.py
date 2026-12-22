@@ -20,10 +20,7 @@ from typing import Any
 
 from pydantic import Field
 
-from app.exposure.catalog import (
-    _attribute_scale_factor,
-    build_client_exposure_detail,
-)
+from app.exposure.catalog import build_client_exposure_detail
 from app.exposure.edm_lineage import parquet_paths_for_programme
 from app.exposure.edm_schema import canonical_peril, net_tiv_column
 from app.exposure.edm_store import column_as_pylist, iter_parquet_batches, numeric_or_zero
@@ -353,7 +350,7 @@ def evaluate_wildfire_radius_clause(
             if not wf_geos:
                 continue
             currencies.add(detail.currency or c.currency or "USD")
-            attr_scale = _attribute_scale_factor(c)
+            attr_scale = 1.0
             seen_gids: dict[str, float] = {}
             seen_locs: dict[str, int] = {}
             for g in wf_geos:

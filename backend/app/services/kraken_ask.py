@@ -35,13 +35,15 @@ from app.db.models import (
     SubmissionDraftRecord,
     UwMemoRecord,
 )
-from app.exposure.catalog import anchor_state_tiv
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep
 from app.models.enums import ProgrammeStatus
 from app.models.phase1 import ContractFull
 from app.services.contracts import ContractStore, contract_layers
 from app.services.llm_router import SECTION_KEYS, complete_json_agnostic, consume_provider_error, get_ai_settings
+
+_NO_LOCATION_FILE = "No location file is stored."
+_STATE_SOURCE = "exposure.county_rollups"
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +127,7 @@ class StateTivChange(CamelModel):
     delta_pct: float | None = None
     current_currency: str | None = None
     prior_currency: str | None = None
-    source: str = "exposure.anchor_state_aggregate"
+    source: str = "exposure.county_rollups"
     unavailable_reason: str | None = None
 
 
@@ -136,7 +138,7 @@ class AnchorTotal(CamelModel):
     delta_pct: float | None = None
     current_currency: str | None = None
     prior_currency: str | None = None
-    source: str = "exposure.anchor_state_aggregate"
+    source: str = "exposure.county_rollups"
     unavailable_reason: str | None = None
 
 
@@ -573,28 +575,63 @@ def _peril_metrics(current: ContractFull, prior: ContractFull, money_ok: bool) -
     return metrics
 
 
+def stored_state_tiv_m(programme_id: str) -> dict[str, float] | None:
+    """Sum stored county rollups to a state. None when the programme has no location file."""
+    from app.exposure.edm_rollups import geography_rows_for_programme
+
+    rows = geography_rows_for_programme(programme_id)
+    if not rows:
+        return None
+    best: dict[str, tuple[str, float]] = {}
+    for row in rows:
+        region = row.region or ""
+        if region.startswith("US-") and len(region) >= 5:
+            state = region[3:5]
+        else:
+            state = region or row.geography_id
+        tiv = float(row.tiv_m or 0.0)
+        prev = best.get(row.geography_id)
+        if prev is None or tiv > prev[1]:
+            best[row.geography_id] = (state, tiv)
+    totals: dict[str, float] = {}
+    for state, tiv in best.values():
+        if not state:
+            continue
+        totals[state] = round(totals.get(state, 0.0) + tiv, 2)
+    return totals
+
+
+def _missing_file(programme: ContractFull) -> list[MissingRegionPeril]:
+    return [
+        MissingRegionPeril(
+            programme_id=programme.programme_id,
+            region_peril=region_peril,
+            tiv_m=None,
+            reason=_NO_LOCATION_FILE,
+        )
+        for region_peril in programme.region_perils
+        if region_peril
+    ]
+
+
 def _state_rows(current: ContractFull, prior: ContractFull, money_ok: bool) -> tuple[list[StateTivChange], AnchorTotal, dict[str, float | None], list[MissingRegionPeril]]:
-    current_anchor = anchor_state_tiv(current)
-    prior_anchor = anchor_state_tiv(prior)
-    complete = current_anchor.complete and prior_anchor.complete
-    enabled = complete and money_ok
+    current_states = stored_state_tiv_m(current.programme_id)
+    prior_states = stored_state_tiv_m(prior.programme_id)
+    current_known = current_states is not None
+    prior_known = prior_states is not None
+    enabled = current_known and prior_known and money_ok
     cur_ccy = _ccy(current.currency)
     prior_ccy = _ccy(prior.currency)
     block_reason = None
-    if not money_ok:
+    if not current_known or not prior_known:
+        block_reason = f"State insured value is not available. {_NO_LOCATION_FILE}"
+    elif not money_ok:
         block_reason = "Currencies are not converted."
-    elif not complete:
-        block_reason = "A region-peril has no anchor aggregate, so state deltas are withheld."
-    names = set(current_anchor.states) | set(prior_anchor.states)
+    names = set(current_states or {}) | set(prior_states or {})
     rows: list[StateTivChange] = []
     for name in sorted(names):
-        current_value = current_anchor.states.get(name)
-        prior_value = prior_anchor.states.get(name)
-        if enabled:
-            if current_value is None:
-                current_value = 0.0
-            if prior_value is None:
-                prior_value = 0.0
+        current_value = None if current_states is None else current_states.get(name, 0.0)
+        prior_value = None if prior_states is None else prior_states.get(name, 0.0)
         delta, delta_pct, zero_reason = tiv_delta(current_value, prior_value, enabled=enabled)
         rows.append(
             StateTivChange(
@@ -605,11 +642,12 @@ def _state_rows(current: ContractFull, prior: ContractFull, money_ok: bool) -> t
                 delta_pct=delta_pct,
                 current_currency=cur_ccy or None,
                 prior_currency=prior_ccy or None,
+                source=_STATE_SOURCE,
                 unavailable_reason=zero_reason or (None if enabled else block_reason),
             )
         )
-    current_total = current_anchor.allocated_total if current_anchor.complete else None
-    prior_total = prior_anchor.allocated_total if prior_anchor.complete else None
+    current_total = round(sum(current_states.values()), 2) if current_states is not None else None
+    prior_total = round(sum(prior_states.values()), 2) if prior_states is not None else None
     total_delta, total_pct, total_zero = tiv_delta(current_total, prior_total, enabled=enabled)
     anchor_total = AnchorTotal(
         current_tiv_m=current_total,
@@ -618,30 +656,15 @@ def _state_rows(current: ContractFull, prior: ContractFull, money_ok: bool) -> t
         delta_pct=total_pct,
         current_currency=cur_ccy or None,
         prior_currency=prior_ccy or None,
+        source=_STATE_SOURCE,
         unavailable_reason=total_zero or (None if enabled else block_reason),
     )
-    missing = [
-        MissingRegionPeril(
-            programme_id=current.programme_id,
-            region_peril=region_peril,
-            tiv_m=share,
-            reason=f"No anchor aggregate for {region_peril}.",
-        )
-        for region_peril, share in current_anchor.missing
-    ]
-    missing.extend(
-        MissingRegionPeril(
-            programme_id=prior.programme_id,
-            region_peril=region_peril,
-            tiv_m=share,
-            reason=f"No anchor aggregate for {region_peril}.",
-        )
-        for region_peril, share in prior_anchor.missing
-    )
-    unallocated = {
-        "current": current_anchor.unallocated if current_anchor.unallocated else None,
-        "prior": prior_anchor.unallocated if prior_anchor.unallocated else None,
-    }
+    missing: list[MissingRegionPeril] = []
+    if not current_known:
+        missing.extend(_missing_file(current))
+    if not prior_known:
+        missing.extend(_missing_file(prior))
+    unallocated = {"current": None, "prior": None}
     return rows, anchor_total, unallocated, missing
 
 
@@ -671,7 +694,7 @@ def build_comparison(store: ContractStore, programme: ContractFull) -> PriorBoun
     metrics = _programme_metrics(programme, prior, money_ok)
     state_changes, anchor_total, unallocated, missing = _state_rows(programme, prior, money_ok)
     sources = [SourceLabel(id=metric.source, label=metric.label) for metric in metrics]
-    sources.append(SourceLabel(id="exposure.anchor_state_aggregate", label="Anchor-state TIV"))
+    sources.append(SourceLabel(id=_STATE_SOURCE, label="Stored state TIV"))
     return PriorBoundComparison(
         current_programme_id=programme.programme_id,
         prior_programme_id=prior.programme_id,
@@ -781,7 +804,7 @@ def _tiv_sentence(
                 text += f" {reason}"
         else:
             text += f" Change {change} ({_qty(delta_pct)}%)."
-    return f"{text} Source exposure.anchor_state_aggregate."
+    return f"{text} Source {_STATE_SOURCE}."
 
 
 def _fallback_body(section: str, comparison: PriorBoundComparison, instruction: str) -> str:
@@ -799,12 +822,12 @@ def _fallback_body(section: str, comparison: PriorBoundComparison, instruction: 
             lines.append(_format_metric(metric))
     if section == "EXPOSURE_TIV":
         if comparison.anchor_total.current_tiv_m is None and comparison.anchor_total.prior_tiv_m is None:
-            lines.append(comparison.anchor_total.unavailable_reason or "Anchor-state TIV is not available.")
+            lines.append(comparison.anchor_total.unavailable_reason or "State insured value is not available.")
         else:
             total = comparison.anchor_total
             lines.append(
                 _tiv_sentence(
-                    "Anchor-state total",
+                    "Stored state total",
                     current=total.current_tiv_m,
                     prior=total.prior_tiv_m,
                     delta=total.delta_tiv_m,
@@ -984,9 +1007,9 @@ def ask_kraken(store: ContractStore, req: AskKrakenRequest, lineage: Any) -> Ask
     if section == "EXPOSURE_TIV":
         metric_sources.append(
             AiSourceRef(
-                id="exposure.anchor_state_aggregate",
-                label="Anchor-state TIV",
-                detail="State totals from region-peril anchors. Location rows were not read.",
+                id=_STATE_SOURCE,
+                label="Stored state TIV",
+                detail="State totals summed from stored county rollups. Location rows were not read.",
             )
         )
     sources = metric_sources + note_sources

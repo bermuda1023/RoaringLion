@@ -618,10 +618,20 @@ def client_county_tiv(geographies: list[Any], segment_tiv_m: dict[str, float]) -
     if not max_by_geo:
         return {}
 
-    seg_total = sum(segment_tiv_m.values()) or 1.0
-    res_w = segment_tiv_m.get("RESIDENTIAL", 0.0) / seg_total
-    auto_w = segment_tiv_m.get("AUTO", 0.0) / seg_total
-    com_w = max(0.0, 1.0 - res_w - auto_w)
+    def _seg(*keys: str) -> float:
+        return sum(float(segment_tiv_m.get(key, 0.0) or 0.0) for key in keys)
+
+    known_res = _seg("RESIDENTIAL", "Residential")
+    known_auto = _seg("AUTO", "Automobile")
+    known_com = _seg("COMMERCIAL", "Commercial")
+    known = known_res + known_auto + known_com
+    if known <= 0:
+        # No occupancy was provided. Do not treat the county as commercial.
+        res_w = auto_w = com_w = 0.0
+    else:
+        res_w = known_res / known
+        auto_w = known_auto / known
+        com_w = known_com / known
 
     out: dict[str, CountyTiv] = {}
     for gid, g in max_by_geo.items():

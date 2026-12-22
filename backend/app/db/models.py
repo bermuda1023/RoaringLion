@@ -39,6 +39,8 @@ class ContractRecord(Base):
     direction: Mapped[str] = mapped_column(String(30), index=True, default="ASSUMED")
     # Long assumed retro. Outwards hedges stay on direction and are not this flag.
     is_inwards_retro: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    # Set only by the startup seeder. An upload clears it. Never inferred from the cedent name.
+    seeded_demo: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     # Null follows the default: standard inwards UNL is in in-place UNL retro; inwards retro and ILWs are not.
     retro_eligible: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     structure: Mapped[str] = mapped_column(String(30), default="OCC_XL")
@@ -691,6 +693,8 @@ class ExposureGeoRollupRecord(Base):
     lat: Mapped[float] = mapped_column(Float, default=0.0)
     lon: Mapped[float] = mapped_column(Float, default=0.0)
     currency: Mapped[str] = mapped_column(String(12), default="USD")
+    # County attribute slices aggregated at ingest. The location table is not read for these.
+    attribute_slices_json: Mapped[str] = mapped_column(Text, default="[]")
 
 
 class ExposureLineageRecord(Base):

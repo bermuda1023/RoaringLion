@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
+
+from app.exposure.rms_attributes import slices_to_wire
 
 from app.db.database import get_session
 from app.db.models import ExposureGeoRollupRecord, ExposureSnapshotRecord
@@ -52,6 +55,7 @@ def list_rollups(
                 "lat": r.lat,
                 "lon": r.lon,
                 "currency": r.currency or "USD",
+                "attributeSlicesJson": r.attribute_slices_json or "[]",
             }
             for r in rows
         ]
@@ -78,6 +82,8 @@ def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
     Portfolios in the same county are summed. Perils stay separate so the view
     can still take max-across-perils at geography grain.
     """
+    from app.exposure.overlays import county_industry_tiv_m
+
     rows = list_rollups(programme_id=programme_id, grain="county")
     acc: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
@@ -89,7 +95,7 @@ def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
         key = (gid, peril)
         slot = acc.get(key)
         if slot is None:
-            acc[key] = {
+            slot = {
                 "geographyId": gid,
                 "name": r["name"] or gid,
                 "state": r["state"] or "",
@@ -98,31 +104,65 @@ def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
                 "peril": peril,
                 "tivM": tiv,
                 "locationCount": int(r["locationCount"] or 0),
+                "slices": {},
             }
+            acc[key] = slot
         else:
             slot["tivM"] += tiv
             slot["locationCount"] += int(r["locationCount"] or 0)
+        try:
+            parsed = json.loads(r.get("attributeSlicesJson") or "[]")
+        except json.JSONDecodeError:
+            parsed = []
+        for piece in parsed if isinstance(parsed, list) else []:
+            slice_key = (
+                piece.get("yearBuilt"),
+                piece.get("construction"),
+                piece.get("occupancy"),
+                piece.get("stories"),
+                piece.get("coastalBand"),
+            )
+            cell = slot["slices"].get(slice_key)
+            tiv_piece = float(piece.get("tivM") or 0.0)
+            loc_piece = float(piece.get("locationCount") or 0.0)
+            if cell is None:
+                slot["slices"][slice_key] = [tiv_piece, loc_piece]
+            else:
+                cell[0] += tiv_piece
+                cell[1] += loc_piece
     out: list[ExposureGeoRow] = []
     for slot in acc.values():
         state = slot["state"]
         peril = slot["peril"]
         gid = slot["geographyId"]
+        if state:
+            country = "US"
+            region = f"US-{state}"
+        elif "-" in gid:
+            region = gid.rsplit("-", 1)[0]
+            country = region.split("-")[0]
+        else:
+            region = gid or "US"
+            country = ""
         out.append(
             ExposureGeoRow(
                 geography_id=gid,
                 name=slot["name"] or gid,
-                country="US",
-                region=f"US-{state}" if state else "US",
+                country=country,
+                region=region,
                 lat=float(slot["lat"] or 0.0),
                 lon=float(slot["lon"] or 0.0),
-                region_peril=f"US-{state}-{peril}" if state else peril,
+                region_peril=f"{region}-{peril}" if region else peril,
                 peril=peril,
                 tiv_m=round(float(slot["tivM"]), 4),
                 building_m=0.0,
                 contents_m=0.0,
                 bi_m=0.0,
                 location_count=int(slot["locationCount"] or 0),
+                location_count_provided=True,
                 coastal_band="",
+                industry_tiv_m=county_industry_tiv_m(gid),
+                attribute_slices=slices_to_wire(slot["slices"]),
             )
         )
     return out

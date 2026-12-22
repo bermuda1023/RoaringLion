@@ -450,10 +450,7 @@ export function App() {
   if (tab === 'exposure') {
     const exposureSubView: 'deal' | 'portfolio' = subView === 'portfolio' ? 'portfolio' : 'deal';
     return (
-      <div className="exposure-frame" style={{ position: 'relative' }}>
-      <div style={{ position: 'absolute', top: 8, right: 12, zIndex: 30 }}>
-        <ActorNameControl />
-      </div>
+      <div className="exposure-frame">
       <ExposureEclipseWorkbench
         embedded
         programmes={programmesQ.data ?? []}

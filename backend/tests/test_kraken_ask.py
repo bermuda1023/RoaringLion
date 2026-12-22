@@ -16,12 +16,6 @@ from app.db.database import get_session
 from datetime import datetime, timezone
 
 from app.db.models import AiNoteDraftRecord, SubmissionDraftRecord
-from app.exposure.catalog import (
-    REGION_PERIL_GEOS,
-    _base_tiv_m_for_contract,
-    _deterministic_unit,
-    anchor_state_tiv,
-)
 from app.main import app
 from app.models.phase1 import ContractFull
 from app.services.contracts import ContractStore
@@ -160,12 +154,9 @@ def test_prose_states_millions_and_rate_changes_in_points(monkeypatch):
     assert rol_text == "Rate on line: 18% versus 20%. Change -2 percentage points. Source contract.rol."
     assert "-10" not in rol_text
     tiv = _fallback_body("EXPOSURE_TIV", comparison, "")
-    florida = next(line for line in tiv.splitlines() if line.startswith("FL:"))
-    assert florida.startswith("FL: USD ")
-    assert "m versus USD " in florida
-    assert florida.endswith("Source exposure.anchor_state_aggregate.")
-    assert "deltaPct" not in florida
-    assert " FL USD" not in florida
+    assert "State insured value is not available. No location file is stored." in tiv
+    assert "anchor" not in tiv.lower()
+    assert "exposure.anchor_state_aggregate" not in tiv
 
     captured: dict[str, object] = {}
 
@@ -421,14 +412,12 @@ def test_comparison_is_sourced_and_does_not_invent_currency_or_states(monkeypatc
     assert rol.current == 18.0
     assert rol.prior == 20.0
     assert rol.delta == -2.0
-    florida = next(row for row in comparison.state_changes if row.state == "FL")
-    assert florida.current_tiv_m is not None and florida.current_tiv_m > 0
-    assert florida.prior_tiv_m is None
-    assert florida.delta_tiv_m is None
-    assert florida.delta_pct is None
-    assert florida.unavailable_reason == "Currencies are not converted."
+    assert comparison.state_changes == []
+    assert comparison.anchor_total.current_tiv_m is None
+    assert comparison.anchor_total.prior_tiv_m is None
     assert comparison.anchor_total.delta_tiv_m is None
     assert comparison.anchor_total.delta_pct is None
+    assert "No location file is stored." in (comparison.anchor_total.unavailable_reason or "")
 
     zero_prior = _create(
         "ZeroStatePrior",
@@ -451,16 +440,10 @@ def test_comparison_is_sourced_and_does_not_invent_currency_or_states(monkeypatc
     zero_full = _STORE.get_contract(zero_current["programmeId"])
     assert zero_full is not None
     zero_compared = build_comparison(_STORE, zero_full)
-    florida_zero = next(row for row in zero_compared.state_changes if row.state == "FL")
-    assert florida_zero.prior_tiv_m == 0.0
-    assert florida_zero.current_tiv_m is not None and florida_zero.current_tiv_m > 0
-    assert florida_zero.delta_pct is None
-    assert florida_zero.unavailable_reason == "Prior TIV is zero."
-    assert florida_zero.delta_tiv_m == florida_zero.current_tiv_m
-    texas = next(row for row in zero_compared.state_changes if row.state == "TX")
-    assert texas.current_tiv_m == 0.0
-    assert texas.prior_tiv_m is not None and texas.prior_tiv_m > 0
-    assert texas.delta_pct == -100.0
+    assert zero_compared.state_changes == []
+    assert zero_compared.anchor_total.current_tiv_m is None
+    assert zero_compared.anchor_total.prior_tiv_m is None
+    assert "No location file is stored." in (zero_compared.anchor_total.unavailable_reason or "")
 
     same_ccy_prior = _create(
         "PctPrior",
@@ -485,18 +468,10 @@ def test_comparison_is_sourced_and_does_not_invent_currency_or_states(monkeypatc
     assert isinstance(current_full, ContractFull)
     assert isinstance(prior_full, ContractFull)
     priced = build_comparison(_STORE, current_full)
-    current_anchor = anchor_state_tiv(current_full)
-    prior_anchor = anchor_state_tiv(prior_full)
-    florida_same = next(row for row in priced.state_changes if row.state == "FL")
-    assert florida_same.current_tiv_m == current_anchor.states["FL"]
-    assert florida_same.prior_tiv_m == prior_anchor.states["FL"]
-    assert florida_same.delta_pct == round((florida_same.current_tiv_m / florida_same.prior_tiv_m - 1.0) * 100.0, 4)
-    assert priced.anchor_total.delta_pct == round(
-        (priced.anchor_total.current_tiv_m / priced.anchor_total.prior_tiv_m - 1.0) * 100.0,
-        4,
-    )
-    expected_fl = _expected_state_tiv(current_full, "FL")
-    assert florida_same.current_tiv_m == expected_fl
+    assert priced.state_changes == []
+    assert priced.anchor_total.current_tiv_m is None
+    assert priced.anchor_total.prior_tiv_m is None
+    assert "No location file is stored." in (priced.anchor_total.unavailable_reason or "")
 
     missing = _create("MissingPeril", regionPerils=["XX-NO-SUCH"], priorContractId=same_ccy_prior["programmeId"])
     missing_full = _STORE.get_contract(missing["programmeId"])
@@ -515,26 +490,6 @@ def test_comparison_is_sourced_and_does_not_invent_currency_or_states(monkeypatc
     assert empty.comparable is False
     assert empty.unavailable_reason == "No prior bound programme on this renewal chain."
     assert empty.metrics == []
-
-
-def _expected_state_tiv(programme: ContractFull, state: str) -> float:
-    """Independent copy of the anchor-state sum for one fully anchored programme."""
-    region_perils = [rp for rp in programme.region_perils if rp]
-    base = _base_tiv_m_for_contract(programme)
-    weights = [0.55 + _deterministic_unit(f"rp:{programme.programme_id}:{rp}") for rp in region_perils]
-    weight_sum = sum(weights) or 1.0
-    total = 0.0
-    for region_peril, weight in zip(region_perils, weights):
-        share = round(base * (weight / weight_sum), 2)
-        for anchor in REGION_PERIL_GEOS[region_peril]:
-            name = anchor.region[3:5] if anchor.region.startswith("US-") else anchor.region
-            if name != state:
-                continue
-            jitter = 0.88 + 0.24 * _deterministic_unit(
-                f"geo:{programme.programme_id}:{region_peril}:{anchor.geography_id}"
-            )
-            total = round(total + round(share * anchor.weight * jitter, 2), 2)
-    return total
 
 
 def _add_submission(programme_id: str, *, filename: str, excerpt: str, source_hash: str) -> str:
@@ -583,7 +538,6 @@ def _forbid_location_reads(monkeypatch) -> None:
     monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", _boom)
     monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
     monkeypatch.setattr("app.exposure.catalog.build_client_exposure_detail", _boom)
-    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
 
 
 def test_section_stays_until_a_new_file_then_the_draft_can_be_edited(monkeypatch):
@@ -793,7 +747,6 @@ def test_free_question_without_provider_uses_stored_line_and_contribution(monkey
     monkeypatch.setattr("app.exposure.overlays.industry_rows_by_state", _boom)
     monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", _boom)
     monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
-    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
 
     farmers = _create(
         "FarmersAsk",

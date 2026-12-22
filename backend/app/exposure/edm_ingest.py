@@ -57,6 +57,17 @@ from app.models.domain import BreadcrumbStep
 from app.services.lineage import LineageRegistry, canonical_hash
 
 
+def _alias(names: list[str], aliases: tuple[str, ...]) -> str | None:
+    lower = {n.lower(): n for n in names}
+    for alias in aliases:
+        if alias in names:
+            return alias
+        hit = lower.get(alias.lower())
+        if hit:
+            return hit
+    return None
+
+
 STORED_LOCATION_COLUMNS = [
     "LOCID",
     "LATITUDE",
@@ -139,6 +150,65 @@ def _portfolio_key(portnum: str, portid: str, portname: str, fallback: str) -> s
     return portnum or portid or portname or fallback or ""
 
 
+def demo_edm_name(programme_id: str) -> str:
+    """Database name of the one-time demo location file for a programme."""
+    return f"DEMO_{(programme_id or '').strip()}"
+
+
+def discard_demo_exposure(programme_id: str) -> None:
+    """Remove the seeded location file for one programme. A user upload calls this."""
+    pid = (programme_id or "").strip()
+    if not pid:
+        return
+    edm = demo_edm_name(pid)
+    with get_session() as db:
+        snaps = (
+            db.query(ExposureSnapshotRecord)
+            .filter(
+                ExposureSnapshotRecord.programme_id == pid,
+                ExposureSnapshotRecord.edm_name == edm,
+            )
+            .all()
+        )
+        for snap in snaps:
+            db.query(ExposureGeoRollupRecord).filter(
+                ExposureGeoRollupRecord.snapshot_id == snap.snapshot_id
+            ).delete()
+            db.delete(snap)
+        catalog = db.get(ExposureDatabaseRecord, edm)
+        if catalog is not None:
+            db.delete(catalog)
+        db.commit()
+
+
+def source_filename_for_programme(programme_id: str) -> str:
+    """Newest uploaded file name stored on a snapshot. Blank when none was recorded."""
+    pid = (programme_id or "").strip()
+    if not pid:
+        return ""
+    with get_session() as db:
+        rows = (
+            db.query(ExposureSnapshotRecord)
+            .filter(ExposureSnapshotRecord.programme_id == pid)
+            .all()
+        )
+        best = ""
+        best_at = None
+        for snap in rows:
+            try:
+                manifest = json.loads(snap.manifest_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            name = str(manifest.get("source_filename") or "").strip()
+            if not name:
+                continue
+            stamp = snap.ingested_at
+            if best_at is None or (stamp is not None and stamp >= best_at):
+                best = Path(name).name
+                best_at = stamp
+        return best
+
+
 def ingest_ert_fast_parquet(
     source_path: Path,
     *,
@@ -151,6 +221,8 @@ def ingest_ert_fast_parquet(
     source_type: str = SOURCE_ERT_FAST,
     portfolio_id: str | None = None,
     portname: str | None = None,
+    keep_demo: bool = False,
+    source_filename: str = "",
 ) -> dict[str, Any]:
     """Normalize, partition, roll up, and catalog one Location Parquet."""
     edm = (edm_name or "").strip()
@@ -168,7 +240,44 @@ def ingest_ert_fast_parquet(
         raise IngestError("Location Parquet must include LATITUDE and LONGITUDE.")
     if not cols["locid"]:
         raise IngestError("Location Parquet must include LOCID.")
+    from app.exposure.rms_attributes import (
+        COAST_ALIASES,
+        CONSTR_CODE_ALIASES,
+        CONSTR_SCHEME_ALIASES,
+        CONSTR_TEXT_ALIASES,
+        OCC_CODE_ALIASES,
+        OCC_SCHEME_ALIASES,
+        OCC_TEXT_ALIASES,
+        STORIES_ALIASES,
+        YEAR_ALIASES,
+        classify_attribute_row,
+        slice_key,
+        slices_to_wire,
+    )
+
     peril_cols = _peril_source_columns(names)
+    # Cyber has no ert_fast column. Keep CY_EXPLIM_NET when a file actually has it
+    # so those county dollars are not dropped on the floor.
+    for prefix in ("CY",):
+        net_name = f"{prefix}_EXPLIM_NET"
+        gross_name = f"{prefix}_TOTAL_TIV"
+        lower = {n.lower(): n for n in names}
+        net_hit = net_name if net_name in names else lower.get(net_name.lower())
+        gross_hit = gross_name if gross_name in names else lower.get(gross_name.lower())
+        if net_hit or gross_hit:
+            peril_cols[prefix] = (net_hit, gross_hit)
+    geoid_col = _alias(names, ("GEOID", "GeoId", "geographyId"))
+    attr_cols = {
+        "year": _alias(names, YEAR_ALIASES),
+        "stories": _alias(names, STORIES_ALIASES),
+        "constr_scheme": _alias(names, CONSTR_SCHEME_ALIASES),
+        "constr_code": _alias(names, CONSTR_CODE_ALIASES),
+        "constr_text": _alias(names, CONSTR_TEXT_ALIASES),
+        "occ_scheme": _alias(names, OCC_SCHEME_ALIASES),
+        "occ_code": _alias(names, OCC_CODE_ALIASES),
+        "occ_text": _alias(names, OCC_TEXT_ALIASES),
+        "dist_coast": _alias(names, COAST_ALIASES),
+    }
     if not any(net or gross for net, gross in peril_cols.values()):
         raise IngestError(
             "Location Parquet must include ert_fast peril TIV columns "
@@ -179,9 +288,9 @@ def ingest_ert_fast_parquet(
     schema = _location_schema()
     writers: dict[str, PartitionWriter] = {}
     port_names: dict[str, str] = {}
-    # peril -> portfolio -> county geoid -> [tiv_m, loc_count, name, usps]
+    # peril -> portfolio -> county key -> [tiv_m, loc_count, name, usps, lat, lon]
     county_acc: dict[str, dict[str, dict[str, list[Any]]]] = defaultdict(
-        lambda: defaultdict(lambda: defaultdict(lambda: [0.0, 0, "", ""]))
+        lambda: defaultdict(lambda: defaultdict(lambda: [0.0, 0, "", "", 0.0, 0.0]))
     )
     state_acc: dict[str, dict[str, dict[str, list[Any]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
@@ -191,14 +300,21 @@ def ingest_ert_fast_parquet(
     port_nums: dict[str, int] = {}
     port_tiv_max: dict[str, float] = defaultdict(float)
     peril_port_tiv: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    # portfolio -> peril -> geoid -> slice key -> [tiv_m, location_count]
+    slice_acc: dict[str, dict[str, dict[str, dict[tuple, list[float]]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(dict))
+    )
 
     needed = [c for c in cols.values() if c]
+    needed.extend(c for c in attr_cols.values() if c)
     for net, gross in peril_cols.values():
         if net:
             needed.append(net)
         if gross:
             needed.append(gross)
     needed = list(dict.fromkeys(needed))
+    if geoid_col and geoid_col not in needed:
+        needed.append(geoid_col)
 
     pf = pq.ParquetFile(source_path)
     for batch in pf.iter_batches(batch_size=SCAN_BATCH_SIZE, columns=needed):
@@ -213,6 +329,7 @@ def ingest_ert_fast_parquet(
         portids = batch.column(cols["portid"]).to_pylist() if cols["portid"] else [""] * n
         portnums = batch.column(cols["portnum"]).to_pylist() if cols["portnum"] else [""] * n
         portnames = batch.column(cols["portname"]).to_pylist() if cols["portname"] else [""] * n
+        geoids = batch.column(geoid_col).to_pylist() if geoid_col else [""] * n
         peril_values: dict[str, list[float]] = {}
         for prefix, (net_col, gross_col) in peril_cols.items():
             chosen = net_col or gross_col
@@ -225,6 +342,10 @@ def ingest_ert_fast_parquet(
         for prefix, (_net_col, gross_col) in peril_cols.items():
             raw = batch.column(gross_col).to_pylist() if gross_col else [0.0] * n
             gross_values[prefix] = [dollars_to_millions(v) for v in raw]
+        attr_values = {
+            key: (batch.column(col).to_pylist() if col else [None] * n)
+            for key, col in attr_cols.items()
+        }
 
         buckets: dict[str, dict[str, list[Any]]] = {}
         for i in range(n):
@@ -246,6 +367,10 @@ def ingest_ert_fast_parquet(
                 county=_as_str(counties[i]),
                 countycode=_as_str(countycodes[i]),
             )
+            supplied_geoid = _as_str(geoids[i])
+            if not geoid and supplied_geoid:
+                geoid = supplied_geoid
+                usps = ""
             slot = buckets.setdefault(pid, {name: [] for name in STORED_LOCATION_COLUMNS})
             slot["LOCID"].append(_as_str(locids[i]))
             slot["LATITUDE"].append(float(lats[i] or 0.0))
@@ -263,11 +388,12 @@ def ingest_ert_fast_parquet(
             if lat_v != 0.0 or lon_v != 0.0:
                 port_geocoded[pid] += 1
             loc_max = 0.0
-            for prefix in ERT_PERILS:
+            for prefix in peril_values:
                 net_m = float(peril_values[prefix][i])
-                # Partitioned files store platform $M so shape scans do not reconvert.
-                slot[net_tiv_column(prefix)].append(net_m)
-                slot[gross_tiv_column(prefix)].append(float(gross_values[prefix][i]))
+                if prefix in ERT_PERILS:
+                    # Partitioned files store platform $M so shape scans do not reconvert.
+                    slot[net_tiv_column(prefix)].append(net_m)
+                    slot[gross_tiv_column(prefix)].append(float(gross_values.get(prefix, [0.0] * n)[i]))
                 if net_m > loc_max:
                     loc_max = net_m
                 if net_m:
@@ -278,10 +404,37 @@ def ingest_ert_fast_parquet(
                         cell[1] += 1
                         cell[2] = county_name or cell[2]
                         cell[3] = usps or cell[3]
+                        if not cell[4] and not cell[5]:
+                            cell[4] = lat_v
+                            cell[5] = lon_v
                     if usps:
                         st = state_acc[pid][prefix][usps]
                         st[0] += net_m
                         st[1] += 1
+            labels = classify_attribute_row(
+                year=attr_values["year"][i],
+                stories=attr_values["stories"][i],
+                constr_scheme=attr_values["constr_scheme"][i],
+                constr_code=attr_values["constr_code"][i],
+                constr_text=attr_values["constr_text"][i],
+                occ_scheme=attr_values["occ_scheme"][i],
+                occ_code=attr_values["occ_code"][i],
+                occ_text=attr_values["occ_text"][i],
+                dist_coast=attr_values["dist_coast"][i],
+            )
+            key = slice_key(labels)
+            if geoid and any(labels.values()):
+                for prefix in peril_values:
+                    net_m = float(peril_values[prefix][i])
+                    if not net_m:
+                        continue
+                    bucket = slice_acc[pid][prefix][geoid]
+                    cell = bucket.get(key)
+                    if cell is None:
+                        bucket[key] = [net_m, 1.0]
+                    else:
+                        cell[0] += net_m
+                        cell[1] += 1.0
             port_counts[pid] += 1
             if loc_max > port_tiv_max[pid]:
                 # Track max-across-perils at location grain, then sum below.
@@ -306,6 +459,9 @@ def ingest_ert_fast_parquet(
     source_hash = file_sha256(source_path)
     snapshots: list[dict[str, Any]] = []
     portfolios_wire: list[dict[str, Any]] = []
+
+    if programme_id and not keep_demo:
+        discard_demo_exposure(programme_id)
 
     with get_session() as db:
         for pid, writer in writers.items():
@@ -349,6 +505,7 @@ def ingest_ert_fast_parquet(
                 "currency": currency or "USD",
                 "valuation_date": valuation_date,
                 "parquet_path": str(dest),
+                "source_filename": (source_filename or "").strip(),
             }
             write_manifest(manifest_path_for(client, edm, pid, programme_id), manifest)
             rec = ExposureSnapshotRecord(
@@ -371,9 +528,11 @@ def ingest_ert_fast_parquet(
             county_max: dict[str, dict[str, Any]] = {}
             for prefix, counties in county_acc[pid].items():
                 plat = prefix
-                for geoid, (tiv_m, loc_n, cname, usps) in counties.items():
-                    lat, lon = county_centroid(geoid)
-                    gid = geography_id_for(usps, geoid)
+                for geoid, (tiv_m, loc_n, cname, usps, row_lat, row_lon) in counties.items():
+                    lat, lon = county_centroid(geoid) if usps else (0.0, 0.0)
+                    if lat == 0.0 and lon == 0.0:
+                        lat, lon = float(row_lat or 0.0), float(row_lon or 0.0)
+                    gid = geography_id_for(usps, geoid) if usps else geoid
                     db.add(
                         ExposureGeoRollupRecord(
                             rollup_id=f"{snap_id}:county:{plat}:{geoid}",
@@ -392,6 +551,9 @@ def ingest_ert_fast_parquet(
                             lat=lat,
                             lon=lon,
                             currency=currency or "USD",
+                            attribute_slices_json=json.dumps(
+                                slices_to_wire(slice_acc[pid][prefix].get(geoid, {}))
+                            ),
                         )
                     )
                     prev = county_max.get(geoid)
@@ -485,6 +647,11 @@ def ingest_ert_fast_parquet(
         catalog.updated_at = ingested_at
         db.commit()
 
+    if programme_id and not keep_demo:
+        from app.exposure.stored_exposure import clear_seeded_demo
+
+        clear_seeded_demo(programme_id)
+
     payload = {
         "edmName": edm,
         "programmeId": programme_id,
@@ -513,6 +680,8 @@ def ingest_ert_fast_parquet(
         input_hashes={"parquet": source_hash},
         parameters={"edmName": edm, "programmeId": programme_id, "sourceType": kind, "currency": currency or "USD"},
         output_payload=payload,
+        programme_id=programme_id,
+        summary="Demo location file seeded" if keep_demo else "Exposure locations uploaded",
         breadcrumb=[
             BreadcrumbStep(entity_type="edm", entity_id=edm, label="EDM", content_hash=source_hash),
             *[

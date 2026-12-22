@@ -243,10 +243,22 @@ def push_exposure_through_layers(
         tiv_exp = scoped_tiv_m * frac
         if tiv_exp <= 0:
             return 0.0, 0.0
-        loss_m = sum(
-            (seg_tiv * frac) * curve.dr(seg, wind_mph)
-            for seg, seg_tiv in scoped_segment_tiv.items()
-        )
+        if scoped_segment_tiv:
+            loss_m = sum(
+                (seg_tiv * frac) * curve.dr(seg, wind_mph)
+                for seg, seg_tiv in scoped_segment_tiv.items()
+            )
+        else:
+            ratio = (
+                req.damage_ratio
+                if req.damage_ratio is not None
+                else (preset.default_damage_ratio if preset is not None else 0.04)
+            )
+            loss_m = tiv_exp * ratio
+            if "Occupancy was not provided" not in " ".join(notes):
+                notes.append(
+                    "Occupancy was not provided. Ground-up loss uses the event damage ratio, not an occupancy curve."
+                )
         dr = loss_m / tiv_exp if tiv_exp > 0 else 0.0
         return round(loss_m, 4), round(dr, 6)
 

@@ -37,7 +37,6 @@ def _forbid_location_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", _boom)
     monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
     monkeypatch.setattr("app.exposure.catalog.build_client_exposure_detail", _boom)
-    monkeypatch.setattr("app.services.kraken_ask.anchor_state_tiv", _boom)
 
 
 def _forbid_live_ai(monkeypatch: pytest.MonkeyPatch) -> None:

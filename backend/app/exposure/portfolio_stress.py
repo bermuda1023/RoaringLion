@@ -253,11 +253,17 @@ def _programme_shape_county_tiv(
     unique_geos: list[ExposureGeoRow],
     attr_scale: float,
     peril_tiv: str | None,
+    *,
+    prefer_county: bool = False,
 ) -> tuple[list[tuple[ExposureGeoRow, float]], bool]:
-    """Return ([(geo_row, exposed_tiv_m)], used_location_parquet) for one programme inside `geom`."""
+    """Return ([(geo_row, exposed_tiv_m)], used_location_parquet) for one programme inside `geom`.
+
+    prefer_county is set when an attribute filter is on. County rows already hold the
+    matching insured value, and a location scan would put non-matching locations back in.
+    """
     from pathlib import Path
 
-    snapshots = parquet_paths_for_programme(c.programme_id, peril=peril_tiv)
+    snapshots = [] if prefer_county else parquet_paths_for_programme(c.programme_id, peril=peril_tiv)
     existing = [(ck, p, cur) for ck, p, cur in snapshots if Path(p).exists()]
     c_meta = county_geo()
     if existing and county_fracs:
@@ -648,6 +654,11 @@ def run_portfolio_stress_test(
     st_set = {x.strip() for x in req.stories if x.strip()} if req.stories else None
     coast_set = {x.strip().lower() for x in req.coastal_bands if x.strip()} if req.coastal_bands else None
     evaluated_count = 0
+    attribute_excluded_programmes = 0
+    attribute_excluded_tiv_m = 0.0
+    occupancy_provided = False
+    demo_book_tiv_m = 0.0
+    real_book_tiv_m = 0.0
 
     for c in scoped_contracts:
         prior = by_id.get(c.prior_contract_id) if c.prior_contract_id else None
@@ -658,20 +669,46 @@ def run_portfolio_stress_test(
             linked_edm_override=edm_ov,
             linked_job_id=job_id,
         )
-        attr_scale = _attribute_scale_factor(
-            c, occupancies=occ_set, constructions=const_set, year_built=yb_set, stories=st_set
+        from app.exposure.attribute_filter import AttributeFilters, matched_tiv_m, programme_attribute_result
+
+        attr_filters = AttributeFilters(
+            occupancies=occ_set,
+            constructions=const_set,
+            year_built=yb_set,
+            stories=st_set,
+            coastal_bands=coast_set,
         )
-        if attr_scale <= 0.0:
-            continue
         filtered_geos = [
             g
             for g in detail.geographies
             if (not peril_filter_set or g.peril in peril_filter_set)
             and geo_matches_region_set(g, region_filter_set)
-            and (not coast_set or g.coastal_band.lower() in coast_set)
         ]
         if not filtered_geos:
             continue
+        if attr_filters.enabled:
+            unique_probe = _dedup_geos(filtered_geos)
+            facts = programme_attribute_result(
+                unique_probe,
+                attr_filters,
+                full_tiv_m=sum(g.tiv_m for g in unique_probe),
+            )
+            if facts.excluded:
+                attribute_excluded_programmes += 1
+                attribute_excluded_tiv_m += facts.full_tiv_m
+                continue
+            kept: list[ExposureGeoRow] = []
+            for g in filtered_geos:
+                matched = matched_tiv_m(g, attr_filters)
+                if matched <= 0:
+                    continue
+                kept.append(g.model_copy(update={"tiv_m": matched}))
+            filtered_geos = kept
+            if not filtered_geos:
+                continue
+        attr_scale = 1.0
+        if detail.segment_tiv_m:
+            occupancy_provided = True
         evaluated_count += 1
         layer_terms = layers_from_contract(c)
         unique_geos = _dedup_geos(filtered_geos)
@@ -692,6 +729,10 @@ def run_portfolio_stress_test(
         is_hedge = is_outwards_hedge(c)
         if not is_hedge:
             total_book_tiv_m += scoped_prog_tiv_m
+            if detail.demo_data:
+                demo_book_tiv_m += scoped_prog_tiv_m
+            else:
+                real_book_tiv_m += scoped_prog_tiv_m
 
         # Per-geography exposure & ground-up loss strictly respecting geographic overlap
         geo_losses: list[tuple[ExposureGeoRow, float, float, float]] = []  # (geo, peak_wind_mph, exp_tiv_m, gu_loss_m)
@@ -705,6 +746,7 @@ def run_portfolio_stress_test(
                 unique_geos,
                 attr_scale,
                 shape_peril_tiv,
+                prefer_county=attr_filters.enabled,
             )
             dr_shape = (
                 req.damage_ratio
@@ -716,6 +758,9 @@ def run_portfolio_stress_test(
                 geo_losses.append((row, 0.0, round(exp_tiv, 4), gu_g))
         elif req.event_kind == "WILDFIRE_RADIUS" and radius_center_geo is not None:
             rad_tiv = radius_prog_tiv.get(c.programme_id, 0.0) * attr_scale
+            if attr_filters.enabled and facts.full_tiv_m > 0:
+                matched_book = sum(g.tiv_m for g in unique_geos)
+                rad_tiv *= matched_book / facts.full_tiv_m
             if rad_tiv > 1e-6:
                 dr_wf = req.damage_ratio if req.damage_ratio is not None else 0.35
                 gu_g = round(rad_tiv * dr_wf, 4)
@@ -750,7 +795,14 @@ def run_portfolio_stress_test(
                     continue
                 if w_mph > prog_peak_wind:
                     prog_peak_wind = w_mph
-                dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
+                if seg_weights:
+                    dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
+                else:
+                    dr_geo = (
+                        req.damage_ratio
+                        if req.damage_ratio is not None
+                        else (preset.default_damage_ratio if preset else 0.04)
+                    )
                 exp_tiv = g.tiv_m * attr_scale
                 gu_g = round(exp_tiv * dr_geo, 4)
                 geo_losses.append((g, w_mph, exp_tiv, gu_g))
@@ -773,7 +825,14 @@ def run_portfolio_stress_test(
                 if req.wind_mph is not None or (preset and preset.wind_mph is not None):
                     w_mph = req.wind_mph if req.wind_mph is not None else float(preset.wind_mph or 0.0)
                     prog_peak_wind = max(prog_peak_wind, w_mph)
-                    dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
+                    if seg_weights:
+                        dr_geo = sum(w_seg * curve.dr(seg, w_mph) for seg, w_seg in seg_weights.items())
+                    else:
+                        dr_geo = (
+                            req.damage_ratio
+                            if req.damage_ratio is not None
+                            else (preset.default_damage_ratio if preset else 0.04)
+                        )
                 else:
                     w_mph = 0.0
                     dr_geo = (
@@ -941,6 +1000,7 @@ def run_portfolio_stress_test(
                 "structure": c.structure.value,
                 "currency": c.currency,
                 "totalTivM": detail.total_tiv_m,
+                "demoData": detail.demo_data,
                 "exposedTivM": round(prog_exp_tiv, 2),
                 "peakWindMph": round(prog_peak_wind, 1),
                 "groundUpLossM": round(prog_gu, 2),
@@ -1027,6 +1087,14 @@ def run_portfolio_stress_test(
             for r in rows
         ]
 
+    if not occupancy_provided:
+        notes.append("Occupancy was not provided. A PCS or occupancy-curve loss is not an occupancy-adjusted result.")
+    if demo_book_tiv_m > 0 and real_book_tiv_m > 0:
+        notes.append(
+            f"Demo data is ${demo_book_tiv_m:,.2f}M of the ${total_book_tiv_m:,.2f}M book. The rest is uploaded exposure."
+        )
+    elif demo_book_tiv_m > 0:
+        notes.append("Demo data. County insured values are seeded. Property attributes were not provided.")
     return {
         "currency": "USD",
         "eventKind": req.event_kind,
@@ -1044,6 +1112,13 @@ def run_portfolio_stress_test(
             "layersExhausted": layers_exhausted_total,
             "layersFilteredOut": layers_filtered_out_total,
             "totalBookTivM": round(total_book_tiv_m, 2),
+            "demoTivM": round(demo_book_tiv_m, 2),
+            "realTivM": round(real_book_tiv_m, 2),
+            "occupancyProvided": occupancy_provided,
+            "attributeExclusion": {
+                "excludedProgrammeCount": attribute_excluded_programmes,
+                "excludedTivM": round(attribute_excluded_tiv_m, 2),
+            },
             "exposedTivM": round(total_exposed_tiv_m, 2),
             "totalGroundUpLossM": round(total_gu_loss_m, 2),
             "grossCededLossM": round(gross_ceded_loss_m, 2),

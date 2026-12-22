@@ -136,6 +136,14 @@ def init_engine(db_url: str | None = None):
         if "estimated_signed_line" not in cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE contracts ADD COLUMN estimated_signed_line FLOAT"))
+        if "seeded_demo" not in cols:
+            with _engine.begin() as conn:
+                default_sql = boolean_server_default_sql(_engine.dialect.name)
+                conn.execute(
+                    text(
+                        f"ALTER TABLE contracts ADD COLUMN seeded_demo BOOLEAN NOT NULL DEFAULT {default_sql}"
+                    )
+                )
         if "is_inwards_retro" not in cols:
             with _engine.begin() as conn:
                 default_sql = boolean_server_default_sql(_engine.dialect.name)
@@ -277,15 +285,21 @@ def ensure_exposure_snapshot_client_index(engine) -> None:
 
 
 def ensure_exposure_geo_rollup_columns(engine) -> None:
-    """Add currency to an existing geo-rollup table. Safe to run twice."""
+    """Add currency and attribute slices to an existing geo-rollup table. Safe to run twice."""
     insp = inspect(engine)
     if "exposure_geo_rollups" not in insp.get_table_names():
         return
     cols = {c["name"] for c in insp.get_columns("exposure_geo_rollups")}
-    if "currency" in cols:
+    alters: list[str] = []
+    if "currency" not in cols:
+        alters.append("ALTER TABLE exposure_geo_rollups ADD COLUMN currency VARCHAR(12) DEFAULT 'USD'")
+    if "attribute_slices_json" not in cols:
+        alters.append("ALTER TABLE exposure_geo_rollups ADD COLUMN attribute_slices_json TEXT DEFAULT '[]'")
+    if not alters:
         return
     with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE exposure_geo_rollups ADD COLUMN currency VARCHAR(12) DEFAULT 'USD'"))
+        for stmt in alters:
+            conn.execute(text(stmt))
 
 
 def ensure_fund_assumption_pricing_columns(engine) -> None:

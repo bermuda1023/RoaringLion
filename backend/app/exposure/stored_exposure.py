@@ -14,10 +14,13 @@ wrote the rows.
 from __future__ import annotations
 
 import json
+import os
 from functools import lru_cache
 
 from app.db.database import get_session
-from app.db.models import ExposureDatabaseRecord, ProgrammeModelRecipeRecord
+from app.db.models import ContractRecord, DeskPreferenceRecord, ExposureDatabaseRecord, ProgrammeModelRecipeRecord
+
+_SEEDED_DEMO_PREFERENCE = "seeded_demo_origin_v1"
 
 SYNTHETIC_PORTFOLIO_CODES = frozenset(
     {
@@ -49,7 +52,63 @@ def seeded_demo_programme_ids() -> frozenset[str]:
 
 
 def is_seeded_demo_programme(programme_id: str) -> bool:
-    return (programme_id or "").strip() in seeded_demo_programme_ids()
+    """True only when the seeder wrote this row and no upload has replaced it.
+
+    The flag is stored on the row. A cedent name never decides this.
+    """
+    pid = (programme_id or "").strip()
+    if not pid:
+        return False
+    with get_session() as db:
+        rec = db.get(ContractRecord, pid)
+        return bool(rec and rec.seeded_demo)
+
+
+def seed_demo_book_enabled() -> bool:
+    """Unset keeps today's startup book. ``0`` / ``false`` / ``no`` / ``off`` starts empty."""
+    raw = os.getenv("ROARING_LION_SEED_DEMO_BOOK", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def programme_has_real_upload(programme_id: str) -> bool:
+    if real_exposure_for_programme(programme_id) is not None:
+        return True
+    from app.exposure.edm_rollups import programme_has_location_snapshot
+
+    return programme_has_location_snapshot(programme_id)
+
+
+def clear_seeded_demo(programme_id: str) -> None:
+    pid = (programme_id or "").strip()
+    if not pid:
+        return
+    with get_session() as db:
+        rec = db.get(ContractRecord, pid)
+        if rec is not None and rec.seeded_demo:
+            rec.seeded_demo = False
+            db.commit()
+
+
+def backfill_seeded_demo_flags() -> None:
+    """Mark seeder-created rows once. Uploads stay unmarked. Nothing is deleted."""
+    with get_session() as db:
+        if db.get(DeskPreferenceRecord, _SEEDED_DEMO_PREFERENCE) is not None:
+            return
+        ids = seeded_demo_programme_ids()
+        rows = db.query(ContractRecord).all()
+        pending = [rec.programme_id for rec in rows if rec.programme_id in ids and not rec.seeded_demo]
+    for pid in pending:
+        if programme_has_real_upload(pid):
+            continue
+        with get_session() as db:
+            rec = db.get(ContractRecord, pid)
+            if rec is not None and not rec.seeded_demo:
+                rec.seeded_demo = True
+                db.commit()
+    with get_session() as db:
+        if db.get(DeskPreferenceRecord, _SEEDED_DEMO_PREFERENCE) is None:
+            db.add(DeskPreferenceRecord(pref_key=_SEEDED_DEMO_PREFERENCE, value_json="true"))
+            db.commit()
 
 
 def portfolios_are_synthetic(raw_json: str | None) -> bool:

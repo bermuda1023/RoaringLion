@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { ActorNameControl } from '../audit/ActorNameControl';
 import {
   ExposureMap,
   SAFFIR_SIMPSON_COLORS,
@@ -88,11 +89,14 @@ interface ExposureClientDetail {
   currency: string;
   serverName: string;
   edmDatabaseName: string;
+  sourceFileName?: string;
   ertStatus: string;
   totalTivM: number;
   priorTivM: number | null;
   yoyTivChangePct: number | null;
   locationCount: number;
+  locationCountProvided?: boolean;
+  demoData?: boolean;
   limitM: number;
   attachmentM: number;
   signedLine: number;
@@ -218,7 +222,17 @@ interface PortfolioExposureResponse {
   programmeCount: number;
   cedentCount: number;
   totalTivM: number;
-  totalLocations: number;
+  totalLocations: number | null;
+  locationsProvided?: boolean;
+  demoTivM?: number;
+  realTivM?: number;
+  demoProgrammeCount?: number;
+  attributeExclusion?: { excludedProgrammeCount: number; excludedTivM: number };
+  availableByOccupancyM?: Record<string, number>;
+  availableByConstructionM?: Record<string, number>;
+  availableByYearBuiltM?: Record<string, number>;
+  availableByStoriesM?: Record<string, number>;
+  availableByCoastalBandM?: Record<string, number>;
   byRegionPerilM: Record<string, number>;
   byPerilM: Record<string, number>;
   bySegmentM: Record<string, number>;
@@ -422,6 +436,10 @@ interface PortfolioStressTestResponse {
     layersExhausted: number;
     layersFilteredOut: number;
     totalBookTivM: number;
+    demoTivM?: number;
+    realTivM?: number;
+    occupancyProvided?: boolean;
+    attributeExclusion?: { excludedProgrammeCount: number; excludedTivM: number };
     exposedTivM: number;
     totalGroundUpLossM: number;
     grossCededLossM: number;
@@ -468,6 +486,7 @@ interface PortfolioStressTestResponse {
     status: string;
     direction: string;
     structure: string;
+    demoData?: boolean;
     currency: string;
     totalTivM: number;
     exposedTivM: number;
@@ -505,7 +524,8 @@ interface PortfolioGeographyDetailResponse {
   level: 'state' | 'county' | 'zone';
   currency: string;
   totalTivM: number;
-  locationCount: number;
+  locationCount: number | null;
+  locationCountProvided?: boolean;
   programmeCount: number;
   shareOfBookPct: number;
   industryTivM?: number | null;
@@ -541,7 +561,10 @@ interface ProgrammeGeographyDetailResponse {
   level: 'state' | 'county' | 'zone';
   currency: string;
   totalTivM: number;
-  locationCount: number;
+  locationCount: number | null;
+  locationCountProvided?: boolean;
+  demoData?: boolean;
+  excluded?: boolean;
   shareOfScopePct: number;
   industryTivM?: number | null;
   clientMarketSharePct?: number | null;
@@ -551,18 +574,6 @@ interface ProgrammeGeographyDetailResponse {
   byYearBuiltM: Record<string, number>;
   byStoriesM: Record<string, number>;
   byCoastalBandM: Record<string, number>;
-}
-
-function scaleMixRecord(mix: Record<string, number> | undefined, targetTivM: number): Record<string, number> {
-  if (!mix || targetTivM <= 0) return {};
-  const entries = Object.entries(mix).filter(([, v]) => v > 0);
-  const sum = entries.reduce((acc, [, v]) => acc + v, 0);
-  if (sum <= 0) return {};
-  const out: Record<string, number> = {};
-  for (const [k, v] of entries.sort((a, b) => b[1] - a[1])) {
-    out[k] = Math.round((targetTivM * (v / sum)) * 100) / 100;
-  }
-  return out;
 }
 
 function computeDealFallbackMixes(
@@ -614,32 +625,21 @@ function computeDealFallbackMixes(
 
   let totalTivM = 0;
   let locationCount = 0;
-  const coastRaw: Record<string, number> = {};
   for (const g of matchedByGeo.values()) {
     totalTivM += g.tivM;
-    locationCount += g.locationCount ?? 0;
-    coastRaw[g.coastalBand] = (coastRaw[g.coastalBand] ?? 0) + g.tivM;
-  }
-  const byCoastalBandM: Record<string, number> = {};
-  for (const [k, v] of Object.entries(coastRaw).sort((a, b) => b[1] - a[1])) {
-    byCoastalBandM[k] = Math.round(v * 100) / 100;
+    if (g.locationCount != null) locationCount += g.locationCount;
   }
 
   return {
     totalTivM: Math.round(totalTivM * 100) / 100,
     locationCount,
-    byConstructionM: scaleMixRecord(detail.constructionMix, totalTivM),
-    byCoastalBandM,
-    byYearBuiltM: scaleMixRecord(detail.yearBuiltMix, totalTivM),
-    byOccupancyM: scaleMixRecord(detail.segmentTivM, totalTivM),
-    byStoriesM: scaleMixRecord(detail.storiesMix, totalTivM),
+    byConstructionM: {},
+    byCoastalBandM: {},
+    byYearBuiltM: {},
+    byOccupancyM: {},
+    byStoriesM: {},
   };
 }
-
-const ATTR_OCCUPANCIES = ['RESIDENTIAL', 'COMMERCIAL', 'INDUSTRIAL', 'AUTO'];
-const ATTR_CONSTRUCTIONS = ['Wood', 'Masonry', 'Reinforced Concrete', 'Steel'];
-const ATTR_YEAR_BUILT = ['Pre-1970', '1970–1994', '1995–2009', '2010+'];
-const ATTR_STORIES = ['1–3 Stories', '4–7 Stories', '8+ Stories'];
 
 const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF'];
 
@@ -1967,39 +1967,8 @@ export function ExposureEclipseWorkbench({
       };
     }
     if (selectedStorm) {
-      const rpSet = new Set(selectedStorm.regionPerils);
-      let matchedTiv = 0;
-      if (uniqueGeos.length > 0) {
-        const hasSwaths = (selectedStorm.windSwaths?.features?.length ?? 0) > 0;
-        for (const g of uniqueGeos) {
-          const inSwath = hasSwaths && pointInFeatureCollection(g.lon, g.lat, selectedStorm.windSwaths);
-          const inRp = Boolean(g.regionPeril && rpSet.has(g.regionPeril));
-          if (inSwath || inRp) matchedTiv += g.tivM;
-        }
-      } else {
-        matchedTiv = Object.entries(detail.granularTivM)
-          .filter(([rp]) => rpSet.has(rp))
-          .reduce((acc, [, v]) => acc + v, 0);
-      }
-      const hasOverlap = matchedTiv > 0;
-      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.45) : 0;
-      const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
-      return {
-        kind: 'HURRICANE' as const,
-        hasOverlap,
-        title: `Hurricane ${selectedStorm.name} (${selectedStorm.year}) · ${selectedStorm.landfallLabel || (selectedStorm.landfallStatus === 'unknown' ? 'landfall unknown' : selectedStorm.landfallState ? `Cat ${selectedStorm.landfallCategory} ${selectedStorm.landfallState}` : 'no US landfall')} (${selectedStorm.peakWindMph} mph)`,
-        exposedTivM: Math.round(exposedTivM),
-        exposedFraction: Number(frac.toFixed(4)),
-        windMph: selectedStorm.peakWindMph,
-        presetId: selectedStorm.presetId,
-        eventPeril: 'WS',
-        eventRegion:
-          selectedStorm.regionPerils[0]?.includes('-')
-            ? selectedStorm.regionPerils[0].split('-').slice(0, -1).join('-')
-            : selectedStorm.landfallState
-              ? `US-${selectedStorm.landfallState}`
-              : '',
-      };
+      // The impact request is still loading. Do not preview a share of county value.
+      return null;
     }
     if (wildfireEnabled && wildfireQ.data) {
       const states = new Set(wildfireQ.data.affectedStates.map((s) => `US-${s.state.toUpperCase()}`));
@@ -2010,7 +1979,7 @@ export function ExposureEclipseWorkbench({
         if (inPerimeter || inState) matchedTiv += g.tivM;
       }
       const hasOverlap = matchedTiv > 0;
-      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.28) : 0;
+      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv) : 0;
       const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
       const topWfState = wildfireQ.data.affectedStates[0]?.state?.toUpperCase() || 'CA';
       return {
@@ -2037,7 +2006,7 @@ export function ExposureEclipseWorkbench({
         if (inAlertPoly || inAlertState) matchedTiv += g.tivM;
       }
       const hasOverlap = matchedTiv > 0;
-      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv * 0.22) : 0;
+      const exposedTivM = hasOverlap ? Math.min(detail.totalTivM, matchedTiv) : 0;
       const frac = hasOverlap && detail.totalTivM > 0 ? Math.min(1, exposedTivM / detail.totalTivM) : 0;
       const firstAlertRegion = [...alertStates][0] || 'US-FL';
       return {
@@ -2187,7 +2156,7 @@ export function ExposureEclipseWorkbench({
   const handleExportStressCsv = () => {
     if (!stressResult) return;
     const rows = [
-      ['Programme ID', 'Cedent', 'Programme', 'Office', 'Status', 'Direction', 'Structure', 'Exposed TIV ($M)', 'Peak Wind (mph)', 'Ground-Up Loss ($M)', 'Ceded Loss ($M)', 'Impact Status', 'Top County'],
+      ['Programme ID', 'Cedent', 'Programme', 'Office', 'Status', 'Direction', 'Structure', 'Demo data', 'Exposed TIV ($M)', 'Peak Wind (mph)', 'Ground-Up Loss ($M)', 'Ceded Loss ($M)', 'Impact Status', 'Top County'],
       ...stressResult.programmes.map((p) => [
         p.programmeId,
         `"${p.cedentName.replace(/"/g, '""')}"`,
@@ -2196,6 +2165,7 @@ export function ExposureEclipseWorkbench({
         p.status,
         p.direction,
         p.structure,
+        p.demoData ? 'Demo data' : '',
         String(p.exposedTivM),
         String(p.peakWindMph),
         String(p.groundUpLossM),
@@ -2222,7 +2192,9 @@ export function ExposureEclipseWorkbench({
         `"${p.name.replace(/"/g, '""')}"`,
         p.region,
         String(p.tivM),
-        String(p.locationCount ?? 0),
+        p.locationCount == null || (p as { locationCountProvided?: boolean }).locationCountProvided === false
+          ? 'Not provided'
+          : String(p.locationCount),
         (p.perils ?? (p.peril ? [p.peril] : [])).join('|'),
       ]),
     ];
@@ -2398,7 +2370,10 @@ export function ExposureEclipseWorkbench({
                       <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 7 }}>
                         <span className="ee-badge ee-badge-info">{detail.office}</span>
                         <span className="ee-badge ee-badge-info">{detail.treatyYear}</span>
-                        <span className="ee-badge ee-badge-ok">{detail.ertStatus}</span>
+                        {detail.demoData ? <span className="ee-badge" data-testid="ee-demo-data">Demo data</span> : null}
+                        {detail.ertStatus && !['ERT_READY', 'UPLOADED', 'NO_EXPOSURE'].includes(detail.ertStatus) ? (
+                          <span className="ee-badge ee-badge-ok">{detail.ertStatus}</span>
+                        ) : null}
                       </div>
 
                       <div
@@ -2419,7 +2394,7 @@ export function ExposureEclipseWorkbench({
                             : fmtMoneyM(detail.totalTivM, 1)}
                         </strong>
                         <span style={{ color: 'var(--ee-ink-500)' }}>Locations</span>
-                        <strong>{fmtNum(detail.locationCount, 0)}</strong>
+                        <strong>{detail.locationCountProvided === false ? 'Not provided' : fmtNum(detail.locationCount, 0)}</strong>
                         <span style={{ color: 'var(--ee-ink-500)' }}>Structure</span>
                         <strong>
                           {fmtMoneyM(detail.limitM, 0)} xs {fmtMoneyM(detail.attachmentM, 0)}
@@ -2428,14 +2403,10 @@ export function ExposureEclipseWorkbench({
                         <strong>
                           {detail.layers.length} · {fmtRatioPct(detail.signedLine, 1)}
                         </strong>
-                        {detail.edmDatabaseName ? (
-                          <>
-                            <span style={{ color: 'var(--ee-ink-500)' }}>EDM</span>
-                            <code style={{ fontSize: 10.5, color: 'var(--ee-brand-700)', wordBreak: 'break-all' }}>
-                              {detail.edmDatabaseName}
-                            </code>
-                          </>
-                        ) : null}
+                        <span style={{ color: 'var(--ee-ink-500)' }}>File</span>
+                        <strong data-testid="ee-source-file" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                          {detail.sourceFileName || 'Not provided'}
+                        </strong>
                       </div>
                       {noUploadedExposure && (
                         <p data-testid="no-exposure-uploaded" style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--ee-ink-700)' }}>
@@ -2713,66 +2684,38 @@ export function ExposureEclipseWorkbench({
                     )}
                   </div>
                   <div style={{ display: 'grid', gap: 7 }}>
-                    <div>
-                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Occupancy</div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
-                        {ATTR_OCCUPANCIES.map((occ) => (
-                          <button
-                            key={occ}
-                            type="button"
-                            className={`ee-chip ${attrOccupancies.includes(occ) ? 'active' : ''}`}
-                            onClick={() => setAttrOccupancies((prev) => toggleInList(prev, occ))}
-                          >
-                            {occ.charAt(0) + occ.slice(1).toLowerCase()}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Build Material</div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
-                        {ATTR_CONSTRUCTIONS.map((mat) => (
-                          <button
-                            key={mat}
-                            type="button"
-                            className={`ee-chip ${attrConstructions.includes(mat) ? 'active' : ''}`}
-                            onClick={() => setAttrConstructions((prev) => toggleInList(prev, mat))}
-                          >
-                            {mat}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Property Age (Year Built)</div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
-                        {ATTR_YEAR_BUILT.map((yb) => (
-                          <button
-                            key={yb}
-                            type="button"
-                            className={`ee-chip ${attrYearBuilt.includes(yb) ? 'active' : ''}`}
-                            onClick={() => setAttrYearBuilt((prev) => toggleInList(prev, yb))}
-                          >
-                            {yb}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>Stories</div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
-                        {ATTR_STORIES.map((st) => (
-                          <button
-                            key={st}
-                            type="button"
-                            className={`ee-chip ${attrStories.includes(st) ? 'active' : ''}`}
-                            onClick={() => setAttrStories((prev) => toggleInList(prev, st))}
-                          >
-                            {st}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                    {(
+                      [
+                        ['Occupancy', portfolioQ.data?.availableByOccupancyM, attrOccupancies, setAttrOccupancies],
+                        ['Build Material', portfolioQ.data?.availableByConstructionM, attrConstructions, setAttrConstructions],
+                        ['Property Age (Year Built)', portfolioQ.data?.availableByYearBuiltM, attrYearBuilt, setAttrYearBuilt],
+                        ['Stories', portfolioQ.data?.availableByStoriesM, attrStories, setAttrStories],
+                      ] as const
+                    ).map(([label, available, selected, setSelected]) => {
+                      const options = Object.keys(available ?? {});
+                      const shown = [...new Set([...options, ...selected])];
+                      return (
+                        <div key={label}>
+                          <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ee-ink-500)', marginBottom: 3 }}>{label}</div>
+                          {shown.length === 0 ? (
+                            <div style={{ fontSize: 11, color: 'var(--ee-ink-500)' }}>Not provided</div>
+                          ) : (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                              {shown.map((option) => (
+                                <button
+                                  key={option}
+                                  type="button"
+                                  className={`ee-chip ${selected.includes(option) ? 'active' : ''}`}
+                                  onClick={() => setSelected((prev) => toggleInList(prev, option))}
+                                >
+                                  {option}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -2809,8 +2752,23 @@ export function ExposureEclipseWorkbench({
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--ee-ink-600)' }}>
                       {portfolioQ.data.programmeCount} programmes · {portfolioQ.data.cedentCount} cedents ·{' '}
-                      {fmtNum(portfolioQ.data.totalLocations, 0)} locs
+                      {portfolioQ.data.locationsProvided === false ? 'locations not provided' : `${fmtNum(portfolioQ.data.totalLocations, 0)} locs`}
                     </div>
+                    {(portfolioQ.data.demoTivM ?? 0) > 0 && (portfolioQ.data.realTivM ?? 0) > 0 ? (
+                      <div style={{ fontSize: 11, color: 'var(--ee-ink-700)', marginTop: 4 }}>
+                        Demo data is {fmtMoneyM(portfolioQ.data.demoTivM ?? 0, 1)} of this total. Uploaded exposure is {fmtMoneyM(portfolioQ.data.realTivM ?? 0, 1)}.
+                      </div>
+                    ) : (portfolioQ.data.demoTivM ?? 0) > 0 ? (
+                      <div style={{ fontSize: 11, color: 'var(--ee-ink-700)', marginTop: 4 }} data-testid="ee-book-demo-data">
+                        Demo data. Sample location rows, in the same shape as an upload.
+                      </div>
+                    ) : null}
+                    {(portfolioQ.data.attributeExclusion?.excludedProgrammeCount ?? 0) > 0 ? (
+                      <div style={{ fontSize: 11, color: 'var(--ee-ink-700)', marginTop: 4 }} data-testid="ee-attribute-exclusion">
+                        Left out {portfolioQ.data.attributeExclusion?.excludedProgrammeCount} programmes
+                        {' '}({fmtMoneyM(portfolioQ.data.attributeExclusion?.excludedTivM ?? 0, 1)}) with no matching attribute.
+                      </div>
+                    ) : null}
                   </div>
                 )}
               </div>
@@ -2831,19 +2789,20 @@ export function ExposureEclipseWorkbench({
         <section className="ee-center" ref={centerRef}>
           {(onNavigateTab || onOpenStructure) && (
             <div className="ee-topstrip" data-testid="ee-topstrip">
-              {onNavigateTab ? (
-                <ProgrammeBreadcrumb
-                  current="exposure"
-                  variant="ee"
-                  programmeId={selectedProgId}
-                  cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
-                  programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
-                  status={detail?.status ?? activeProgMeta?.status}
-                  onNavigate={onNavigateTab}
-                />
-              ) : (
-                <span />
-              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                <ActorNameControl />
+                {onNavigateTab ? (
+                  <ProgrammeBreadcrumb
+                    current="exposure"
+                    variant="ee"
+                    programmeId={selectedProgId}
+                    cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
+                    programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
+                    status={detail?.status ?? activeProgMeta?.status}
+                    onNavigate={onNavigateTab}
+                  />
+                ) : null}
+              </div>
               {onOpenStructure && selectedProgId && (
                 <button
                   type="button"
@@ -4530,6 +4489,12 @@ export function ExposureEclipseWorkbench({
                             </div>
                             <div className="ee-kpi-box-sub">
                               {stressResult.summary.programmesEvaluated} programmes · {stressResult.summary.programmesImpacted} impacted
+                              {(stressResult.summary.demoTivM ?? 0) > 0 && (stressResult.summary.realTivM ?? 0) > 0
+                                ? ` · Demo data ${fmtMoneyM(stressResult.summary.demoTivM ?? 0, 1)}`
+                                : (stressResult.summary.demoTivM ?? 0) > 0
+                                  ? ' · Demo data'
+                                  : ''}
+                              {stressResult.summary.occupancyProvided === false ? ' · Occupancy not provided' : ''}
                             </div>
                           </div>
                           <div className="ee-kpi-box">
@@ -5307,7 +5272,13 @@ export function ExposureEclipseWorkbench({
                     <span style={{ color: 'var(--ee-ink-500)' }}>TIV</span>
                     <strong>{fmtMoneyM(displayTivM, 1)}</strong>
                     <span style={{ color: 'var(--ee-ink-500)' }}>Locations</span>
-                    <strong>{fmtNum(displayLocations, 0)}</strong>
+                    <strong>
+                      {displayLocations == null ||
+                      matchedDealGeo?.locationCountProvided === false ||
+                      matchedPortfolioGeo?.locationCountProvided === false
+                        ? 'Not provided'
+                        : fmtNum(displayLocations, 0)}
+                    </strong>
                     {displaySharePct != null && (
                       <>
                         <span style={{ color: 'var(--ee-ink-500)' }}>Share of Scope</span>
@@ -5347,7 +5318,14 @@ export function ExposureEclipseWorkbench({
                   ] as const
                 ).map(([title, mapObj, testId]) => {
                   const rows = Object.entries(mapObj);
-                  if (!rows.length) return null;
+                  if (!rows.length) {
+                    return (
+                      <div key={title} className="ee-card" data-testid={testId}>
+                        <div className="ee-section-label">{title}</div>
+                        <div style={{ fontSize: 12, color: 'var(--ee-ink-500)', marginTop: 4 }}>Not provided</div>
+                      </div>
+                    );
+                  }
                   const total = rows.reduce((a, [, v]) => a + v, 0) || 1;
                   return (
                     <div key={title} className="ee-card" data-testid={testId}>
@@ -5473,7 +5451,14 @@ export function ExposureEclipseWorkbench({
                   ] as const
                 ).map(([title, mapObj, activeList, setter, testId]) => {
                   const rows = Object.entries(mapObj);
-                  if (!rows.length) return null;
+                  if (!rows.length) {
+                    return (
+                      <div key={title} className="ee-card" data-testid={testId}>
+                        <div className="ee-section-label">{title}</div>
+                        <div style={{ fontSize: 12, color: 'var(--ee-ink-500)', marginTop: 4 }}>Not provided</div>
+                      </div>
+                    );
+                  }
                   const total = rows.reduce((a, [, v]) => a + v, 0) || 1;
                   return (
                     <div key={title} className="ee-card" data-testid={testId}>
