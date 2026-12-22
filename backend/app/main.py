@@ -315,6 +315,9 @@ async def ingest_yelt_upload(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
+    from app.services.calc_cache import mark_results_stale
+
+    mark_results_stale()
     return detail
 
 
@@ -327,6 +330,9 @@ def ingest_elt(req: EltIngestRequest) -> SimSetDetail:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
+    from app.services.calc_cache import mark_results_stale
+
+    mark_results_stale()
     return detail
 
 
@@ -973,7 +979,8 @@ def get_portfolio_comparison(
     bound = [all_deals[c.programme_id] for c in all_contracts if c.status == ProgrammeStatus.BOUND]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached
+    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached, yelt_stamp
     from app.services.fund_assumptions import rollup_rate_kwargs
 
     key = result_key(
@@ -985,6 +992,7 @@ def get_portfolio_comparison(
             "book": deal_stamp(all_deals.values()),
             "yelt": content_hash_of(yelt),
             "industry": content_hash_of(ind_yelt),
+            "extra_yelts": yelt_stamp(custom_yelts),
             "rates": rollup_rate_kwargs(),
         },
     )
@@ -1004,6 +1012,7 @@ def get_portfolio_comparison(
             portfolio_unl_resolver=_make_portfolio_unl_resolver(),
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
+            yelt_by_sim_id=custom_yelts or None,
         )
 
     try:
@@ -1319,7 +1328,8 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
 
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached
+    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached, yelt_stamp
     from app.services.fund_assumptions import rollup_rate_kwargs
 
     key = result_key(
@@ -1332,6 +1342,7 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
             "spec_b": req.portfolio_b.model_dump(mode="json"),
             "yelt": content_hash_of(yelt),
             "industry": content_hash_of(ind_yelt),
+            "extra_yelts": yelt_stamp(custom_yelts),
             "rates": rollup_rate_kwargs(),
         },
     )
@@ -1356,6 +1367,7 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
             portfolio_unl_resolver=_make_portfolio_unl_resolver(),
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
+            yelt_by_sim_id=custom_yelts or None,
             )
 
     try:

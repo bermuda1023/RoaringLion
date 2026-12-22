@@ -951,7 +951,7 @@ def create_extended_router(
 
     @router.post("/api/allocation/gross-net", response_model=RetroAllocationResponse)
     def run_gross_net_allocation(req: RetroAllocationRequest) -> RetroAllocationResponse:
-        from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached
+        from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached, yelt_stamp
         from app.services.fund_assumptions import rollup_rate_kwargs
 
         req = apply_retro_assumptions(req)
@@ -959,6 +959,7 @@ def create_extended_router(
         bound = _bound_deals()
         yelt = sim_store.get_yelt(base_sim_id)
         ind_yelt = sim_store.get_yelt(ind_sim_id)
+        custom_yelts = _yelts_for([*bound, *all_deals.values()])
         key = result_key(
             "retro_allocation",
             {
@@ -967,6 +968,7 @@ def create_extended_router(
                 "book": deal_stamp(all_deals.values()),
                 "yelt": content_hash_of(yelt),
                 "industry": content_hash_of(ind_yelt),
+                "extra_yelts": yelt_stamp(custom_yelts),
                 "rates": rollup_rate_kwargs(),
             },
         )
@@ -980,7 +982,7 @@ def create_extended_router(
             ind_yelt=sim_store.get_yelt(ind_sim_id),
             lineage=lineage,
             all_programmes=all_deals,
-            yelt_by_sim_id=_yelts_for([*bound, *all_deals.values()]),
+            yelt_by_sim_id=custom_yelts or None,
                 )
 
         return serve_cached(key, compute)
@@ -1029,11 +1031,13 @@ def create_extended_router(
             raise HTTPException(status_code=404, detail="Branch not found")
         rates = rollup_rate_kwargs()
         bound = _bound_deals()
+        book = [contract_to_programme_deal(c) for c in contract_store.list_contracts()]
         key = result_key(
             "backtest",
             {
                 "request": req.model_dump(mode="json"),
                 "bound": deal_stamp(bound),
+                "book": deal_stamp(book),
                 "branch": None if br is None else getattr(br, "content_hash", None) or br.branch_id,
                 "rates": rates,
             },

@@ -490,6 +490,9 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
         industry = _load_yelt(payload.get("industry_yelt"))
         resolver = _resolver_from_payload(payload, yelt)
 
+        raw_map = payload.get("yelt_by_sim_id") or {}
+        yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_map.items()} if raw_map else None
+
         def _run(lineage: LineageRegistry):
             return evaluate_portfolio_hedge_comparison(
                 portfolio_id=payload["portfolio_id"],
@@ -502,6 +505,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 all_programmes=all_programmes,
                 industry_yelt=industry,
                 portfolio_unl_resolver=resolver,
+                yelt_by_sim_id=yelt_by_sim_id,
                 collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
                 management_fee_pct=float(payload.get("management_fee_pct", 0.0) or 0.0),
                 performance_fee_pct=float(payload.get("performance_fee_pct", 0.0) or 0.0),
@@ -521,6 +525,9 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
             portfolio_unl_resolver=resolver,
         )
 
+        raw_map = payload.get("yelt_by_sim_id") or {}
+        yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_map.items()} if raw_map else None
+
         def _run(lineage: LineageRegistry):
             return evaluate_portfolio_comparison(
                 label_a=payload["label_a"],
@@ -534,6 +541,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 total_capital_b=float(payload["total_capital_b"]),
                 include_hedges_b=bool(payload["include_hedges_b"]),
                 lineage=lineage,
+                yelt_by_sim_id=yelt_by_sim_id,
                 collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
                 management_fee_pct=float(payload.get("management_fee_pct", 0.0) or 0.0),
                 performance_fee_pct=float(payload.get("performance_fee_pct", 0.0) or 0.0),
@@ -783,6 +791,7 @@ def dispatch_portfolio_hedge_comparison(
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
     collateral_yield_pct: float | None = None,
     management_fee_pct: float | None = None,
@@ -803,6 +812,7 @@ def dispatch_portfolio_hedge_comparison(
             all_programmes=all_programmes,
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
             **rates,
         )
 
@@ -813,6 +823,7 @@ def dispatch_portfolio_hedge_comparison(
             "portfolio_name": portfolio_name,
             "programmes": _dump_deals(programmes),
             "yelt": encode_yelt(yelt, is_industry=False),
+            "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
             "view": view.value,
             "total_capital": total_capital,
             "all_programmes": _dump_deal_map(all_programmes),
@@ -854,6 +865,7 @@ def dispatch_portfolio_comparison(
     unl_snapshot_loader: UnlLoader | None = None,
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
     collateral_yield_pct: float | None = None,
     management_fee_pct: float | None = None,
@@ -879,6 +891,7 @@ def dispatch_portfolio_comparison(
             all_programmes=all_programmes,
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
+            yelt_by_sim_id=yelt_by_sim_id,
             **rates,
         )
 
@@ -896,6 +909,7 @@ def dispatch_portfolio_comparison(
             "total_capital_b": total_capital_b,
             "include_hedges_b": include_hedges_b,
             "yelt": encode_yelt(yelt, is_industry=False),
+            "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             **rates,

@@ -266,3 +266,183 @@ def test_opening_portfolio_twice_calculates_once_and_a_status_change_does_not(is
         assert _events(client, group="routine")["total"] == 2
     finally:
         clear_result_cache()
+
+
+def _contract(client: TestClient, programme_id: str) -> dict:
+    rows = client.get("/api/contracts").json()
+    for row in rows:
+        if row["programmeId"] == programme_id:
+            return row
+    raise AssertionError(f"{programme_id} is not on the book")
+
+
+def _portfolio_loss(client: TestClient) -> float:
+    response = client.get("/api/portfolio/comparison?view=ADJUSTED&totalCapital=160")
+    assert response.status_code == 200, response.text
+    return float(response.json()["withHedges"]["expectedLoss"])
+
+
+def _deal_loss(client: TestClient, programme_id: str) -> float:
+    response = client.get(f"/api/programmes/{programme_id}/deal-analytics")
+    assert response.status_code == 200, response.text
+    return float(response.json()["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"])
+
+
+def _allocation_loss(client: TestClient) -> float:
+    response = client.post("/api/allocation/gross-net", json={"totalCapital": 160})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    return round(sum(float(row["grossEl"]) for row in body["layers"]), 6)
+
+
+def test_figures_follow_a_status_change_a_settings_change_and_a_new_loss_file():
+    """A reused result must not survive a change to the book, the fund settings, or a loss file."""
+    clear_result_cache()
+    client = _client()
+    quoted = _contract(client, "prog-syn-024")
+    deal = _contract(client, "prog-syn-001")
+    programme_id = deal["programmeId"]
+    original_sim = deal["simSetId"]
+    assumptions = client.get("/api/settings/fund-assumptions").json()
+    quoted_layer_id = None
+    quoted_layer_status = None
+    unbound = False
+    try:
+        before_portfolio = _portfolio_loss(client)
+        before_deal = _deal_loss(client, programme_id)
+        before_alloc = _allocation_loss(client)
+        routine_before = _events(client, group="routine")["total"]
+
+        # Opening again reuses the stored comparison and writes no new routine row.
+        assert _portfolio_loss(client) == before_portfolio
+        assert _events(client, group="routine")["total"] == routine_before
+
+        # A quoted layer leaving the open book must not leave Portfolio Returns or Retro on an old result.
+        quoted_layers = client.get(f"/api/contracts/{quoted['programmeId']}/layers").json()
+        quoted_layer = next(row for row in quoted_layers if row["status"] == "QUOTED")
+        quoted_layer_id = quoted_layer["nodeId"]
+        quoted_layer_status = quoted_layer["status"]
+        quoted_saved = client.put(
+            f"/api/contracts/{quoted['programmeId']}/layers",
+            json={
+                "expectedVersion": quoted["version"],
+                "layers": [{"nodeId": quoted_layer_id, "status": "NTU"}],
+            },
+        )
+        assert quoted_saved.status_code == 200, quoted_saved.text
+        assert _events(client, group="routine")["total"] == routine_before
+        quoted_deal_loss = _deal_loss(client, quoted["programmeId"])
+        assert _portfolio_loss(client) == before_portfolio
+        assert _allocation_loss(client) == before_alloc
+        clear_result_cache()
+        assert _portfolio_loss(client) == before_portfolio
+        assert _deal_loss(client, quoted["programmeId"]) == quoted_deal_loss
+        assert _allocation_loss(client) == before_alloc
+
+        base = next(row for row in client.get("/api/sim-sets").json() if row["simSetId"] == original_sim)
+        uploaded = client.post(
+            "/api/sim-sets/ingest/elt",
+            json={
+                "name": "Replacement loss file",
+                "numTrials": base["numTrials"],
+                "lossUnit": "USD_M",
+                "rows": [{"eventId": 1, "annualRate": 0.8, "meanLoss": 400.0, "regionPerilKey": "US-FL-WS"}],
+            },
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        current = _contract(client, programme_id)
+        attached = client.put(
+            f"/api/contracts/{programme_id}",
+            json={"simSetId": uploaded.json()["simSetId"], "expectedVersion": current["version"]},
+        )
+        assert attached.status_code == 200, attached.text
+        after_file = _portfolio_loss(client)
+        after_file_deal = _deal_loss(client, programme_id)
+        after_file_alloc = _allocation_loss(client)
+        assert after_file != before_portfolio
+        assert after_file_deal != before_deal
+        assert after_file_alloc != before_alloc
+        clear_result_cache()
+        assert _portfolio_loss(client) == after_file
+        assert _deal_loss(client, programme_id) == after_file_deal
+        assert _allocation_loss(client) == after_file_alloc
+
+        # Taking a bound deal off the book changes the figures, and the next view matches a fresh calculation.
+        current = _contract(client, programme_id)
+        unbound_save = client.put(
+            f"/api/contracts/{programme_id}",
+            json={"status": "QUOTED", "expectedVersion": current["version"]},
+        )
+        assert unbound_save.status_code == 200, unbound_save.text
+        unbound = True
+        after_status = _portfolio_loss(client)
+        assert after_status != before_portfolio
+        assert _deal_loss(client, programme_id) != before_deal
+        after_status_alloc = _allocation_loss(client)
+        assert after_status_alloc != before_alloc
+        clear_result_cache()
+        assert _portfolio_loss(client) == after_status
+        assert _allocation_loss(client) == after_status_alloc
+        assert after_status != after_file
+
+        roc_before_settings = float(
+            client.get("/api/portfolio/comparison?view=ADJUSTED&totalCapital=160").json()["withHedges"]["meanRocPct"]
+        )
+        changed = client.put(
+            "/api/settings/fund-assumptions",
+            json={
+                "collateralYieldPct": 0.04,
+                "managementFeePct": assumptions["managementFeePct"],
+                "performanceFeePct": assumptions["performanceFeePct"],
+                "performanceHurdlePct": assumptions["performanceHurdlePct"],
+            },
+        )
+        assert changed.status_code == 200, changed.text
+        after_settings = client.get("/api/portfolio/comparison?view=ADJUSTED&totalCapital=160")
+        assert after_settings.status_code == 200, after_settings.text
+        settings_roc = float(after_settings.json()["withHedges"]["meanRocPct"])
+        assert settings_roc != roc_before_settings
+        clear_result_cache()
+        fresh_settings = client.get("/api/portfolio/comparison?view=ADJUSTED&totalCapital=160")
+        assert float(fresh_settings.json()["withHedges"]["meanRocPct"]) == settings_roc
+    finally:
+        if quoted_layer_id and quoted_layer_status:
+            quoted_now = _contract(client, quoted["programmeId"])
+            client.put(
+                f"/api/contracts/{quoted['programmeId']}/layers",
+                json={
+                    "expectedVersion": quoted_now["version"],
+                    "layers": [{"nodeId": quoted_layer_id, "status": quoted_layer_status}],
+                },
+            )
+        current = _contract(client, programme_id)
+        if current.get("simSetId") != original_sim:
+            client.put(
+                f"/api/contracts/{programme_id}",
+                json={"simSetId": original_sim, "expectedVersion": current["version"]},
+            )
+            current = _contract(client, programme_id)
+        if unbound:
+            layers_now = client.get(f"/api/contracts/{programme_id}/layers").json()
+            client.put(
+                f"/api/contracts/{programme_id}/layers",
+                json={
+                    "expectedVersion": current["version"],
+                    "layers": [{"nodeId": row["nodeId"], "status": "BOUND"} for row in layers_now],
+                },
+            )
+            current = _contract(client, programme_id)
+            client.put(
+                f"/api/contracts/{programme_id}",
+                json={"status": "BOUND", "expectedVersion": current["version"]},
+            )
+        client.put(
+            "/api/settings/fund-assumptions",
+            json={
+                "collateralYieldPct": assumptions["collateralYieldPct"],
+                "managementFeePct": assumptions["managementFeePct"],
+                "performanceFeePct": assumptions["performanceFeePct"],
+                "performanceHurdlePct": assumptions["performanceHurdlePct"],
+            },
+        )
+        clear_result_cache()

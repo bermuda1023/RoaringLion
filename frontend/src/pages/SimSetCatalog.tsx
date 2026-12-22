@@ -62,6 +62,9 @@ export function SimSetCatalog() {
     onSuccess: (detail) => {
       setWarnings(detail.warnings ?? []);
       qc.invalidateQueries({ queryKey: ['simSets'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
     },
   });
 
@@ -84,6 +87,9 @@ export function SimSetCatalog() {
     onSuccess: (detail) => {
       setWarnings(detail.warnings ?? []);
       qc.invalidateQueries({ queryKey: ['simSets'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
     },
   });
 
