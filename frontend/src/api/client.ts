@@ -34,6 +34,7 @@ export interface AuditEvent {
   nameUnverified: boolean;
   nameNote: string;
   summary: string;
+  readNote?: string | null;
   before?: unknown;
   after?: unknown;
   changes?: { label: string; before: string; after: string }[];

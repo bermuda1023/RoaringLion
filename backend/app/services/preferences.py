@@ -75,6 +75,13 @@ def _stored_value(pref_key: str) -> Any:
         return _decode(row.value_json)
 
 
+def _audit_value(key: str, value: Any) -> Any:
+    """A setting is stored as fields. A plain true/false or text keeps its key."""
+    if value is None or isinstance(value, (dict, list)):
+        return value
+    return {key: value}
+
+
 def save_preference(pref_key: str, value: Any) -> PreferenceOut:
     clean = pref_key.strip()
     if not clean:
@@ -106,11 +113,19 @@ def save_preference(pref_key: str, value: Any) -> PreferenceOut:
         from app.services.fund_assumptions import FUND_ASSUMPTIONS_PREF_KEY
 
         if clean != FUND_ASSUMPTIONS_PREF_KEY:
+            if clean == "nav-collapsed":
+                summary = "Menu hidden" if bool(to_store) else "Menu shown"
+                before_value = None if stored is None else {"menu_hidden": bool(stored)}
+                after_value = {"menu_hidden": bool(to_store)}
+            else:
+                summary = f"Setting {clean} saved"
+                before_value = _audit_value(clean, redact_secrets(stored)) if stored is not None else None
+                after_value = _audit_value(clean, redact_secrets(to_store))
             record_settings_change(
                 db,
-                summary=f"Setting {clean} saved",
-                before=redact_secrets(stored) if stored is not None else None,
-                after=redact_secrets(to_store),
+                summary=summary,
+                before=before_value,
+                after=after_value,
             )
         db.commit()
         db.refresh(row)

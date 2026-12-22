@@ -137,9 +137,10 @@ class AuditEventOut(CamelModel):
     name_unverified: bool = False
     name_note: str
     summary: str
-    before: dict[str, Any] | list[Any] | None = None
-    after: dict[str, Any] | list[Any] | None = None
+    before: Any = None
+    after: Any = None
     changes: list[AuditChange] = Field(default_factory=list)
+    read_note: str | None = None
     source: str
 
 
@@ -297,8 +298,16 @@ def _show_value(value: Any) -> str:
     return text
 
 
+def _plain_value(value: Any) -> bool:
+    return value is not None and not isinstance(value, (dict, list))
+
+
 def describe_changes(before: Any, after: Any) -> list[AuditChange]:
     """Readable field list. Equal values and stored names are left out."""
+    if _plain_value(before) or _plain_value(after):
+        if before == after:
+            return []
+        return [AuditChange(label="Value", before=_show_value(before), after=_show_value(after))]
     if isinstance(before, list) or isinstance(after, list):
         if before == after:
             return []
@@ -960,8 +969,12 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                 group: AuditGroup = "business" if (rec.category == "business" or is_business_run_type(rec.run_type)) else "routine"
                 before = _loads(rec.before_json)
                 after = _loads(rec.after_json)
-                items.append(
-                    AuditEventOut(
+                try:
+                    changes = describe_changes(before, after)
+                    read_note = None
+                    if _plain_value(before) or _plain_value(after):
+                        read_note = "Stored as a single value, not a list of fields."
+                    item = AuditEventOut(
                         event_id=rec.manifest_id,
                         group=group,
                         event_type=rec.run_type,
@@ -979,10 +992,25 @@ def search_audit(query: AuditQuery | None = None, **kwargs: Any) -> AuditPage:
                         summary=_summary(rec.run_type, rec.summary),
                         before=before,
                         after=after,
-                        changes=describe_changes(before, after),
+                        changes=changes,
+                        read_note=read_note,
                         source="lineage",
                     )
-                )
+                except Exception:
+                    item = AuditEventOut(
+                        event_id=rec.manifest_id,
+                        group=group,
+                        event_type=rec.run_type,
+                        programme_id=rec.programme_id or None,
+                        programme_name=deal_names.get(rec.programme_id or ""),
+                        created_at=_iso(rec.created_at),
+                        actor_label=label,
+                        name_note=note,
+                        summary=_summary(rec.run_type, rec.summary),
+                        read_note="This row could not be read. The rest of the history is shown.",
+                        source="lineage",
+                    )
+                items.append(item)
                 continue
             fund = funds.get(row.event_id)
             if fund is None:

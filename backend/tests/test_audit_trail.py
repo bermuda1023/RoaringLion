@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import insert, inspect, text
 
 from app.db import database as dbmod
-from app.db.database import init_engine
+from app.db.database import get_session, init_engine
 from app.db.models import LineageManifestRecord
 from app.main import app
 
@@ -411,6 +411,90 @@ def test_secrets_are_not_stored_on_a_settings_event(isolated_db):
     dumped = str(match["before"]) + str(match["after"])
     assert secret not in dumped
     assert "mail.example" in dumped
+
+
+def test_a_plain_true_or_false_does_not_hide_the_other_events(isolated_db):
+    client = _client()
+    deal = _create_deal(client, "PlainValue")
+    now = datetime.now(timezone.utc)
+    with get_session() as db:
+        db.add(
+            LineageManifestRecord(
+                manifest_id="man-plain-bool",
+                run_type="SETTINGS_CHANGE",
+                created_at=now,
+                actor="",
+                engine_version="test",
+                input_hashes_json="{}",
+                parameters_json="{}",
+                output_hash="plainboolplainboolplainboolpl",
+                breadcrumb_json="[]",
+                category="business",
+                summary="Setting nav-collapsed saved",
+                before_json="true",
+                after_json="false",
+            )
+        )
+        db.commit()
+    page = _events(client, group="business")
+    plain = next(item for item in page["items"] if item["eventId"] == "man-plain-bool")
+    created = next(item for item in page["items"] if item["programmeId"] == deal["programmeId"])
+    assert plain["before"] is True
+    assert plain["after"] is False
+    assert plain["changes"] == [{"label": "Value", "before": "Yes", "after": "No"}]
+    assert "single value" in plain["readNote"]
+    assert created["eventType"] == "DEAL_CREATE"
+
+
+def test_one_unreadable_row_stays_on_the_page(isolated_db, monkeypatch):
+    client = _client()
+    deal = _create_deal(client, "Readable")
+    now = datetime.now(timezone.utc)
+    with get_session() as db:
+        db.add(
+            LineageManifestRecord(
+                manifest_id="man-unreadable",
+                run_type="SETTINGS_CHANGE",
+                created_at=now,
+                actor="",
+                engine_version="test",
+                input_hashes_json="{}",
+                parameters_json="{}",
+                output_hash="unreadablereadablereadablereaa",
+                breadcrumb_json="[]",
+                category="business",
+                summary="Setting that broke",
+                before_json="{}",
+                after_json="{}",
+            )
+        )
+        db.commit()
+    from app.services import audit_trail
+
+    real = audit_trail.describe_changes
+
+    def boom(before, after):
+        if before == {} and after == {}:
+            raise RuntimeError("bad row")
+        return real(before, after)
+
+    monkeypatch.setattr(audit_trail, "describe_changes", boom)
+    page = _events(client, group="business")
+    broken = next(item for item in page["items"] if item["eventId"] == "man-unreadable")
+    assert "could not be read" in broken["readNote"]
+    assert any(item["programmeId"] == deal["programmeId"] for item in page["items"])
+
+
+def test_hiding_the_menu_is_recorded_as_a_field(isolated_db):
+    client = _client()
+    saved = client.put("/api/preferences/nav-collapsed", json={"value": False})
+    assert saved.status_code == 200, saved.text
+    page = _events(client, group="business", eventType="SETTINGS_CHANGE")
+    match = next(item for item in page["items"] if item["summary"] == "Menu shown")
+    assert match["before"] is None
+    assert match["after"] == {"menu_hidden": False}
+    assert match["readNote"] is None
+    assert any(change["label"] == "Menu hidden" and change["after"] == "No" for change in match["changes"])
 
 
 def test_history_of_one_hundred_thousand_stays_paged(isolated_db):

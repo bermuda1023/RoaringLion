@@ -313,6 +313,9 @@ function AuditRow({ event, open, onToggle }: { event: AuditEvent; open: boolean;
         </td>
         <td style={{ whiteSpace: 'normal', minWidth: 220 }}>
           <div>{event.summary}</div>
+          {event.readNote && (
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{event.readNote}</div>
+          )}
           {changes.length > 0 && (
             <button type="button" className="btn btn-ghost" onClick={onToggle} aria-expanded={open} style={{ marginTop: 4 }}>
               {open ? 'Hide changes' : 'Show changes'}
