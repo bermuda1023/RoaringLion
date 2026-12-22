@@ -369,6 +369,31 @@ def test_alembic_upgrade_applies_0002_and_0003_on_older_startup_schema():
     engine.dispose()
 
 
+def test_alembic_upgrade_applies_0005_when_startup_schema_stopped_at_0004():
+    """A startup database that already has the 0004 columns still needs 0005.
+
+    Stamping it at 0001 would replay 0002 and fail on columns that exist.
+    """
+    _postgres_or_skip()
+    _reset_postgres()
+    created = _run_alembic(POSTGRES_URL, "0004")
+    assert created.returncode == 0, created.stdout + created.stderr
+    engine = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
+    contract_cols = {col["name"] for col in inspect(engine).get_columns("contracts")}
+    rollup_cols = {col["name"] for col in inspect(engine).get_columns("exposure_geo_rollups")}
+    assert "seeded_demo" not in contract_cols
+    assert "attribute_slices_json" not in rollup_cols
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE alembic_version"))
+    engine.dispose()
+
+    upgraded = _run_alembic(POSTGRES_URL)
+    assert upgraded.returncode == 0, upgraded.stdout + upgraded.stderr
+    engine = create_engine(POSTGRES_URL, pool_pre_ping=True, future=True)
+    _assert_0002_and_0003_applied(engine)
+    engine.dispose()
+
+
 def test_alembic_upgrade_stamps_schema_created_by_init_engine():
     _postgres_or_skip()
     _reset_postgres()
