@@ -192,6 +192,8 @@ def build_hurricane_impact(
                     kept.append(g.model_copy(update={"tiv_m": matched}))
                 filtered_geos = kept
                 if not filtered_geos:
+                    attribute_excluded_programmes += 1
+                    attribute_excluded_tiv_m += facts.full_tiv_m
                     continue
             attr_scale = 1.0
             if detail.segment_tiv_m:

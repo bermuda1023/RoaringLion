@@ -584,6 +584,137 @@ def test_group_region_scopes_state_rows_and_a_miss_is_not_the_whole_deal():
     assert miss["groundUpLossM"] == 0
 
 
+def test_auto_filter_matches_automobile_and_a_region_group_keeps_state_deals(tmp_path: Path):
+    pid = _create("Auto Filter Cedent")
+    _write(
+        tmp_path / "auto.parquet",
+        [
+            _base_row(
+                OCCSCHEME="RMS",
+                OCCTYPE=4,
+                WS_EXPLIM_NET=1_000_000.0,
+                WS_TOTAL_TIV=1_000_000.0,
+            )
+        ],
+    )
+    ingest_ert_fast_parquet(
+        tmp_path / "auto.parquet",
+        edm_name=f"EDM_{pid}",
+        programme_id=pid,
+        cedent_name="Auto Filter Cedent",
+    )
+    auto = client.get(
+        "/api/exposure/portfolio",
+        params={"statuses": "ALL", "search": pid, "occupancies": "AUTO"},
+    ).json()
+    assert auto["programmeCount"] == 1
+    assert auto["totalTivM"] == 1.0
+
+    grouped = client.get(
+        "/api/exposure/portfolio",
+        params={"statuses": "ALL", "regions": "US-SE"},
+    ).json()
+    assert grouped["programmeCount"] >= 1
+    assert grouped["totalTivM"] > 0
+
+
+def test_combined_filter_counts_a_deal_with_no_matching_row(tmp_path: Path):
+    pid = _create("Combo Filter Cedent")
+    _write(
+        tmp_path / "combo.parquet",
+        [
+            _base_row(
+                LOCID="1",
+                CONSTRSCHEME="RMS",
+                CONSTRCODE=1,
+                OCCSCHEME="RMS",
+                OCCTYPE=1,
+                YEARBUILT=2015,
+                WS_EXPLIM_NET=2_000_000.0,
+                WS_TOTAL_TIV=2_000_000.0,
+            ),
+            _base_row(
+                LOCID="2",
+                LATITUDE=MIAMI[0] + 0.01,
+                LONGITUDE=MIAMI[1] + 0.01,
+                CONSTRSCHEME="RMS",
+                CONSTRCODE=4,
+                OCCSCHEME="RMS",
+                OCCTYPE=2,
+                YEARBUILT=1980,
+                WS_EXPLIM_NET=3_000_000.0,
+                WS_TOTAL_TIV=3_000_000.0,
+            ),
+        ],
+    )
+    ingest_ert_fast_parquet(
+        tmp_path / "combo.parquet",
+        edm_name=f"EDM_{pid}",
+        programme_id=pid,
+        cedent_name="Combo Filter Cedent",
+    )
+    stress = client.post(
+        "/api/exposure/portfolio/stress-test",
+        json={
+            "statuses": ["ALL"],
+            "search": pid,
+            "eventKind": "HURRICANE",
+            "stormId": "AL092022",
+            "constructions": ["Wood"],
+            "occupancies": ["Commercial"],
+        },
+    )
+    assert stress.status_code == 200, stress.text
+    exclusion = stress.json()["summary"]["attributeExclusion"]
+    assert exclusion["excludedProgrammeCount"] == 1
+    assert exclusion["excludedTivM"] == 5.0
+
+    area = client.get(
+        "/api/exposure/portfolio/geography/US-FL-12086",
+        params={
+            "statuses": "ALL",
+            "search": pid,
+            "constructions": "Wood",
+            "occupancies": "Commercial",
+        },
+    ).json()
+    ids = [row.get("programmeId") for row in area.get("programmes") or area.get("byProgramme") or []]
+    assert pid not in ids
+
+
+def test_demo_stress_note_does_not_deny_attributes():
+    stress = client.post(
+        "/api/exposure/portfolio/stress-test",
+        json={"statuses": ["ALL"], "eventKind": "HURRICANE", "stormId": "AL092022"},
+    )
+    assert stress.status_code == 200, stress.text
+    notes = " ".join(stress.json().get("notes") or [])
+    assert "Property attributes were not provided" not in notes
+    assert "Demo data" in notes
+
+
+def test_seed_flag_off_does_not_write_demo_flags(monkeypatch):
+    from app.db.models import DeskPreferenceRecord
+    from app.services.contracts import ContractStore
+
+    with get_session() as db:
+        rec = db.get(ContractRecord, "prog-syn-001")
+        assert rec is not None
+        rec.seeded_demo = False
+        pref = db.get(DeskPreferenceRecord, "seeded_demo_origin_v1")
+        if pref is not None:
+            db.delete(pref)
+        db.commit()
+    monkeypatch.setenv("ROARING_LION_SEED_DEMO_BOOK", "off")
+    ContractStore().ensure_seeded("sim-unused")
+    with get_session() as db:
+        rec = db.get(ContractRecord, "prog-syn-001")
+        assert rec is not None
+        assert rec.seeded_demo is False
+        rec.seeded_demo = True
+        db.commit()
+
+
 def test_ask_state_total_matches_stored_counties():
     from app.services.kraken_ask import stored_state_tiv_m
 

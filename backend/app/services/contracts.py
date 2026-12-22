@@ -1866,7 +1866,6 @@ class ContractStore:
                     _sync_issued_registry(db)
                     db.commit()
                     self.migrate_layer_bind_status()
-                    backfill_seeded_demo_flags()
                 return
             if existing_ids:
                 # Top up legacy 6-contract dev databases once without overriding user-modified books.

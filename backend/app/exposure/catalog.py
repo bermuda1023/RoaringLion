@@ -1066,7 +1066,9 @@ def build_portfolio_exposure_rollup(
                 f"{rp.split('-')[0]}-{rp.split('-')[1]}" if len(rp.split("-")) >= 2 else rp
                 for rp in c_rps
             }
-            if not any(any(cr == r or cr.startswith(r + "-") for r in region_set) for cr in c_regs):
+            expanded_filter = _expanded_region_set(region_set)
+            expanded_contract = _expanded_region_set(c_regs)
+            if not expanded_contract.intersection(expanded_filter):
                 continue
         filtered.append(c)
 
@@ -1121,7 +1123,7 @@ def build_portfolio_exposure_rollup(
         for g in detail.geographies:
             if expanded_perils and g.peril not in expanded_perils:
                 continue
-            if rp_u and rp_u != "ALL" and g.region_peril != rp_u:
+            if rp_u and rp_u != "ALL" and not region_peril_covers(g.region_peril, [rp_u]):
                 continue
             if not geo_matches_region_set(g, region_set):
                 continue
@@ -1607,7 +1609,8 @@ def build_programme_geography_detail(
         if not geo_matches_region_set(g, region_set):
             continue
         prev = scope_by_geo.get(g.geography_id)
-        if prev is None or matched_tiv_m(g, attr_filters) > matched_tiv_m(prev, attr_filters):
+        # Same peril row as the map: the largest full county value, then the filter.
+        if prev is None or g.tiv_m > prev.tiv_m:
             scope_by_geo[g.geography_id] = g
     scope_facts = programme_attribute_result(list(scope_by_geo.values()), attr_filters, full_tiv_m=sum(g.tiv_m for g in scope_by_geo.values()))
     scope_tiv_raw = 0.0 if scope_facts.excluded else sum(matched_tiv_m(g, attr_filters) for g in scope_by_geo.values())
@@ -1772,6 +1775,8 @@ def build_portfolio_geography_detail(
             area_name = matched_name
 
         p_tiv_raw = sum(matched_tiv_m(g, attr_filters) for g in matched_by_geo.values())
+        if attr_filters.enabled and p_tiv_raw <= 0:
+            continue
         p_tiv = round(p_tiv_raw, 2)
         loc_parts = [matched_location_count(g, attr_filters) for g in matched_by_geo.values()]
         if any(part is None for part in loc_parts):

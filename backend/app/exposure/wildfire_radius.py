@@ -201,12 +201,35 @@ class WildfireRadiusClauseRequest(CamelModel):
     search: str | None = None
 
 
+def _row_matches_filters(cols: dict[str, list], idx: int, attr_filters) -> bool:
+    if attr_filters is None or not attr_filters.enabled:
+        return True
+    from app.exposure.attribute_filter import _matches
+    from app.exposure.rms_attributes import classify_attribute_row
+
+    def _cell(name: str):
+        vals = cols.get(name) or []
+        return vals[idx] if idx < len(vals) else None
+
+    labels = classify_attribute_row(
+        year=_cell("YEARBUILT"),
+        stories=_cell("NUMSTORIES"),
+        constr_scheme=_cell("CONSTRSCHEME"),
+        constr_code=_cell("CONSTRCODE"),
+        occ_scheme=_cell("OCCSCHEME"),
+        occ_code=_cell("OCCTYPE"),
+        dist_coast=_cell("DISTCOAST"),
+    )
+    return _matches(labels, attr_filters.active())
+
+
 def evaluate_wildfire_radius_clause(
     req: WildfireRadiusClauseRequest,
     contracts: list[ContractFull],
     *,
     linked_edm_by_prog: dict[str, tuple[str, str]] | None = None,
     include_hedges: bool = False,
+    attr_filters=None,
 ) -> dict[str, Any]:
     """Aggregate Wildfire TIV within `radius_miles` of `(center_lat, center_lon)` by client and programme.
 
@@ -237,7 +260,20 @@ def evaluate_wildfire_radius_clause(
     linked_map = linked_edm_by_prog or {}
     by_id = {c.programme_id: c for c in contracts}
 
-    scan_cols = ["LOCID", "LATITUDE", "LONGITUDE", "GEOID", "COUNTYCODE"]
+    scan_cols = [
+        "LOCID",
+        "LATITUDE",
+        "LONGITUDE",
+        "GEOID",
+        "COUNTYCODE",
+        "YEARBUILT",
+        "NUMSTORIES",
+        "CONSTRSCHEME",
+        "CONSTRCODE",
+        "OCCSCHEME",
+        "OCCTYPE",
+        "DISTCOAST",
+    ]
     for p in ("WF", "FR"):
         prefix = canonical_peril(p)
         for col in (net_tiv_column(prefix), f"{prefix}_TOTAL_TIV"):
@@ -323,6 +359,8 @@ def evaluate_wildfire_radius_clause(
                         tiv_m = _wf_tiv_from_batch(cols, i)
                         if tiv_m <= 0:
                             continue
+                        if not _row_matches_filters(cols, i, attr_filters):
+                            continue
                         la = numeric_or_zero(lats[i] if i < len(lats) else 0.0)
                         lo = numeric_or_zero(lons[i] if i < len(lons) else 0.0)
                         if haversine_miles(req.center_lat, req.center_lon, la, lo) > req.radius_miles:
@@ -350,14 +388,15 @@ def evaluate_wildfire_radius_clause(
             if not wf_geos:
                 continue
             currencies.add(detail.currency or c.currency or "USD")
-            attr_scale = 1.0
+            from app.exposure.attribute_filter import matched_tiv_m
+
             seen_gids: dict[str, float] = {}
             seen_locs: dict[str, int] = {}
             for g in wf_geos:
                 # Match by county GEOID (last 5 digits if prefixed) or direct distance
                 gid = g.geography_id
                 geoid_key = gid.split("-")[-1] if "-" in gid else gid
-                tiv_val = g.tiv_m * attr_scale
+                tiv_val = matched_tiv_m(g, attr_filters) if attr_filters is not None else g.tiv_m
                 if geoid_key in seen_gids:
                     seen_gids[geoid_key] = max(seen_gids[geoid_key], tiv_val)
                     seen_locs[geoid_key] = max(seen_locs[geoid_key], int(g.location_count or 0))
