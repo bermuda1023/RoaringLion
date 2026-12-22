@@ -163,6 +163,21 @@ def _select_default_preset(region_perils: list[str]):
     return SCENARIO_PRESETS[0]
 
 
+def _tiv_by_stated_region(detail, active_rps: list[str]) -> dict[str, float]:
+    """Insured value under each stated region-peril, with group codes covering their states."""
+    from app.exposure.catalog import region_peril_covers
+
+    out: dict[str, float] = {}
+    for rp in active_rps:
+        best: dict[str, float] = {}
+        for g in detail.geographies:
+            if region_peril_covers(g.region_peril, [rp]) and g.tiv_m > best.get(g.geography_id, 0.0):
+                best[g.geography_id] = g.tiv_m
+        if best:
+            out[rp] = round(sum(best.values()), 2)
+    return out
+
+
 def push_exposure_through_layers(
     req: PushExposureRequest,
     contract: ContractFull,
@@ -182,8 +197,11 @@ def push_exposure_through_layers(
     curve, notes = resolve_curve_set(req.curve_set_id)
     layer_terms = layers_from_contract(contract)
 
-    # Filter region-perils if requested; otherwise evaluate the client's full region-peril footprint
-    active_rps = [rp for rp in (req.region_perils or []) if rp in detail.granular_tiv_m] or list(detail.region_perils)
+    # Keep a stated group code such as US-SE-WS. Uploaded rows use the state,
+    # US-NC-WS, and dropping the group would either miss those rows or, when
+    # nothing matches, fall through to the whole deal.
+    requested = [rp for rp in (req.region_perils or []) if rp]
+    active_rps = requested or list(detail.region_perils)
     if not active_rps:
         active_rps = list(detail.granular_tiv_m.keys())
 
@@ -204,12 +222,15 @@ def push_exposure_through_layers(
             f"ILW index trigger evaluated against regional industry insured TIV (${scoped_tiv_m / 1000:,.0f}B)."
         )
     else:
+        from app.exposure.catalog import region_peril_covers
+
         max_by_geo: dict[str, float] = {}
         for g in detail.geographies:
-            if g.region_peril in active_rps:
+            if region_peril_covers(g.region_peril, active_rps):
                 if g.tiv_m > max_by_geo.get(g.geography_id, 0.0):
                     max_by_geo[g.geography_id] = g.tiv_m
-        scoped_tiv_m = round(sum(max_by_geo.values()), 2) if max_by_geo else detail.total_tiv_m
+        # A failed match is zero. It is never the whole deal.
+        scoped_tiv_m = round(sum(max_by_geo.values()), 2) if max_by_geo else 0.0
         if has_ilw_layer:
             industry_tiv_m = industry_index_tiv_m_for_ilw(contract)
             notes.append(
@@ -456,7 +477,7 @@ def push_exposure_through_layers(
         ground_up_loss_m=primary_gu,
         loss_band_m=band,
         tiv_by_segment_m=scoped_segment_tiv,
-        tiv_by_region_peril_m={rp: detail.granular_tiv_m[rp] for rp in active_rps if rp in detail.granular_tiv_m},
+        tiv_by_region_peril_m=_tiv_by_stated_region(detail, active_rps),
         scenarios=[_to_wire_scenario(s) for s in scenario_results],
         payout_sweep=[_to_wire_scenario(s) for s in sweep_results],
         deterministic_trace=det_trace,

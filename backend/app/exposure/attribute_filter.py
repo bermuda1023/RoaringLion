@@ -11,6 +11,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+def _occupancy_token(label: str) -> str:
+    """AUTO and Automobile are the same occupancy."""
+    token = label.strip().upper()
+    if token in {"AUTO", "AUTOMOBILE"}:
+        return "AUTOMOBILE"
+    return token
+
+
 DIMENSIONS = (
     ("occupancy", "occupancy"),
     ("construction", "construction"),
@@ -30,7 +38,7 @@ class AttributeFilters:
 
     def active(self) -> list[tuple[str, str, set[str]]]:
         selected = {
-            "occupancy": {x.upper() for x in self.occupancies} if self.occupancies else None,
+            "occupancy": {_occupancy_token(x) for x in self.occupancies} if self.occupancies else None,
             "construction": {x.lower() for x in self.constructions} if self.constructions else None,
             "year_built": {x.lower() for x in self.year_built} if self.year_built else None,
             "stories": {x.lower() for x in self.stories} if self.stories else None,
@@ -67,7 +75,7 @@ def _matches(row: dict[str, Any], active: list[tuple[str, str, set[str]]]) -> bo
         label = row.get(field_name)
         if not label:
             return False
-        token = str(label).upper() if field_name == "occupancy" else str(label).lower()
+        token = _occupancy_token(str(label)) if field_name == "occupancy" else str(label).lower()
         if token not in chosen:
             return False
     return True

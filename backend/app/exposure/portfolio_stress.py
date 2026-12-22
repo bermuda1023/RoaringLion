@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from app.exposure.attribute_filter import AttributeFilters
 from app.exposure.catalog import (
     SCENARIO_PRESETS,
     ExposureGeoRow,
@@ -488,6 +489,13 @@ def run_portfolio_stress_test(
             contracts,
             linked_edm_by_prog=linked_map,
             include_hedges=True,
+            attr_filters=AttributeFilters(
+                occupancies={x.strip().upper() for x in req.occupancies if x.strip()} if req.occupancies else None,
+                constructions={x.strip() for x in req.constructions if x.strip()} if req.constructions else None,
+                year_built={x.strip() for x in req.year_built if x.strip()} if req.year_built else None,
+                stories={x.strip() for x in req.stories if x.strip()} if req.stories else None,
+                coastal_bands={x.strip().lower() for x in req.coastal_bands if x.strip()} if req.coastal_bands else None,
+            ),
         )
         for prow in wf_res["byProgramme"]:
             tiv_val = float(prow["circleTivM"] if req.radius_use_circle_tiv else prow["burningFireTivM"])
@@ -669,7 +677,7 @@ def run_portfolio_stress_test(
             linked_edm_override=edm_ov,
             linked_job_id=job_id,
         )
-        from app.exposure.attribute_filter import AttributeFilters, matched_tiv_m, programme_attribute_result
+        from app.exposure.attribute_filter import matched_tiv_m, programme_attribute_result
 
         attr_filters = AttributeFilters(
             occupancies=occ_set,
@@ -705,6 +713,8 @@ def run_portfolio_stress_test(
                 kept.append(g.model_copy(update={"tiv_m": matched}))
             filtered_geos = kept
             if not filtered_geos:
+                attribute_excluded_programmes += 1
+                attribute_excluded_tiv_m += facts.full_tiv_m
                 continue
         attr_scale = 1.0
         if detail.segment_tiv_m:
@@ -757,10 +767,8 @@ def run_portfolio_stress_test(
                 gu_g = round(exp_tiv * dr_shape, 4)
                 geo_losses.append((row, 0.0, round(exp_tiv, 4), gu_g))
         elif req.event_kind == "WILDFIRE_RADIUS" and radius_center_geo is not None:
-            rad_tiv = radius_prog_tiv.get(c.programme_id, 0.0) * attr_scale
-            if attr_filters.enabled and facts.full_tiv_m > 0:
-                matched_book = sum(g.tiv_m for g in unique_geos)
-                rad_tiv *= matched_book / facts.full_tiv_m
+            # The radius scan already kept only matching locations when a filter is on.
+            rad_tiv = radius_prog_tiv.get(c.programme_id, 0.0)
             if rad_tiv > 1e-6:
                 dr_wf = req.damage_ratio if req.damage_ratio is not None else 0.35
                 gu_g = round(rad_tiv * dr_wf, 4)
@@ -809,10 +817,13 @@ def run_portfolio_stress_test(
             else:
                 # Region / state match for preset, wildfire, flood, or custom events
                 g_reg = g.region.upper()
+                from app.exposure.catalog import _expanded_region_set, region_peril_covers
+
+                expanded_events = _expanded_region_set(ev_region_set) if ev_region_set else set()
                 matches_region = (
-                    g_reg in ev_region_set
-                    or any(g_reg.startswith(r + "-") or r.startswith(g_reg + "-") for r in ev_region_set)
-                    or g.region_peril.upper() in ev_rp_set
+                    g_reg in expanded_events
+                    or any(g_reg.startswith(r + "-") for r in expanded_events)
+                    or region_peril_covers(g.region_peril, ev_rp_set)
                 )
                 if not matches_region:
                     continue
@@ -1094,7 +1105,7 @@ def run_portfolio_stress_test(
             f"Demo data is ${demo_book_tiv_m:,.2f}M of the ${total_book_tiv_m:,.2f}M book. The rest is uploaded exposure."
         )
     elif demo_book_tiv_m > 0:
-        notes.append("Demo data. County insured values are seeded. Property attributes were not provided.")
+        notes.append("Demo data. Sample location rows, in the same shape as an upload.")
     return {
         "currency": "USD",
         "eventKind": req.event_kind,

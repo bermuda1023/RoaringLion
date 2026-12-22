@@ -96,6 +96,12 @@ class CurveSet:
         seg_key = segment.upper()
         if seg_key == "INDUSTRIAL":
             seg_key = "COMMERCIAL"
+        elif seg_key in {"AUTOMOBILE", "AUTO"}:
+            seg_key = "AUTO"
+        elif seg_key == "RESIDENTIAL":
+            seg_key = "RESIDENTIAL"
+        elif seg_key == "COMMERCIAL":
+            seg_key = "COMMERCIAL"
         table = self.segments.get(seg_key) or self.segments.get("COMMERCIAL")
         if not table or marine_mph <= 0:
             return 0.0

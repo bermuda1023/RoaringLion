@@ -8,6 +8,7 @@ the persisted rollups, never the location table.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -24,6 +25,11 @@ from app.db.models import (
     ExposureSnapshotRecord,
 )
 from app.exposure.edm_adapter import adapter_for
+
+# One writer at a time for a programme's location rows. The background demo
+# seed and a user upload both take this lock around the database write, so an
+# upload cannot land between the seed's check and its insert.
+EXPOSURE_WRITE_LOCK = threading.RLock()
 from app.exposure.edm_geo import county_centroid, geography_id_for, normalize_geoid
 from app.exposure.edm_schema import (
     ALLOWED_SOURCE_TYPES,
@@ -155,30 +161,56 @@ def demo_edm_name(programme_id: str) -> str:
     return f"DEMO_{(programme_id or '').strip()}"
 
 
+def _delete_demo_rows(db, programme_id: str) -> None:
+    """Drop the seeded location file inside the caller's session. Does not commit."""
+    pid = (programme_id or "").strip()
+    if not pid:
+        return
+    edm = demo_edm_name(pid)
+    snaps = (
+        db.query(ExposureSnapshotRecord)
+        .filter(
+            ExposureSnapshotRecord.programme_id == pid,
+            ExposureSnapshotRecord.edm_name == edm,
+        )
+        .all()
+    )
+    for snap in snaps:
+        db.query(ExposureGeoRollupRecord).filter(
+            ExposureGeoRollupRecord.snapshot_id == snap.snapshot_id
+        ).delete()
+        db.delete(snap)
+    catalog = db.get(ExposureDatabaseRecord, edm)
+    if catalog is not None:
+        db.delete(catalog)
+
+
 def discard_demo_exposure(programme_id: str) -> None:
     """Remove the seeded location file for one programme. A user upload calls this."""
     pid = (programme_id or "").strip()
     if not pid:
         return
-    edm = demo_edm_name(pid)
     with get_session() as db:
-        snaps = (
-            db.query(ExposureSnapshotRecord)
+        _delete_demo_rows(db, pid)
+        db.commit()
+
+
+def programme_has_non_demo_snapshot(programme_id: str) -> bool:
+    """True when a stored location file for this programme is not the demo file."""
+    pid = (programme_id or "").strip()
+    if not pid:
+        return False
+    expected = demo_edm_name(pid)
+    with get_session() as db:
+        row = (
+            db.query(ExposureSnapshotRecord.snapshot_id)
             .filter(
                 ExposureSnapshotRecord.programme_id == pid,
-                ExposureSnapshotRecord.edm_name == edm,
+                ExposureSnapshotRecord.edm_name != expected,
             )
-            .all()
+            .first()
         )
-        for snap in snaps:
-            db.query(ExposureGeoRollupRecord).filter(
-                ExposureGeoRollupRecord.snapshot_id == snap.snapshot_id
-            ).delete()
-            db.delete(snap)
-        catalog = db.get(ExposureDatabaseRecord, edm)
-        if catalog is not None:
-            db.delete(catalog)
-        db.commit()
+    return row is not None
 
 
 def source_filename_for_programme(programme_id: str) -> str:
@@ -460,10 +492,14 @@ def ingest_ert_fast_parquet(
     snapshots: list[dict[str, Any]] = []
     portfolios_wire: list[dict[str, Any]] = []
 
-    if programme_id and not keep_demo:
-        discard_demo_exposure(programme_id)
-
-    with get_session() as db:
+    with EXPOSURE_WRITE_LOCK, get_session() as db:
+        if programme_id and keep_demo and programme_has_non_demo_snapshot(programme_id):
+            raise IngestError("A location upload is already stored for this programme.")
+        if programme_id and not keep_demo:
+            # Same transaction as the new rows. A failed write rolls this back,
+            # so the demo file is still there.
+            _delete_demo_rows(db, programme_id)
+            db.flush()
         for pid, writer in writers.items():
             writer.close()
             dest = writer.path
