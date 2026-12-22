@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { type EpDimension, type EpMetricKey, PortfolioEpChart } from '../components/PortfolioEpChart';
@@ -33,8 +33,31 @@ const EP_METRIC_LABELS: Record<EpMetricKey, string> = {
   oepTvar: 'OEP TVaR',
 };
 
+function PortfolioSectionTabs({
+  subTab,
+  onSelect,
+}: {
+  subTab: PortfolioSubTab;
+  onSelect: (next: PortfolioSubTab) => void;
+}) {
+  return (
+    <div className="tabs" role="tablist" aria-label="Portfolio analysis sections" style={{ marginBottom: 14 }}>
+      <button type="button" role="tab" aria-selected={subTab === 'live'} className={`tab ${subTab === 'live' ? 'active' : ''}`} onClick={() => onSelect('live')}>
+        Live Rollup &amp; EP Curves
+      </button>
+      <button type="button" role="tab" aria-selected={subTab === 'compare'} className={`tab ${subTab === 'compare' ? 'active' : ''}`} onClick={() => onSelect('compare')}>
+        Compare Portfolios (YoY &amp; Plan)
+      </button>
+      <button type="button" role="tab" aria-selected={subTab === 'variance'} className={`tab ${subTab === 'variance' ? 'active' : ''}`} onClick={() => onSelect('variance')}>
+        Current vs. Planned (Live Drift)
+      </button>
+    </div>
+  );
+}
+
 export function PortfolioReturnsView({
   data,
+  liveError = null,
   portfolioView,
   onChangeView,
   totalCapital,
@@ -45,7 +68,8 @@ export function PortfolioReturnsView({
   refreshKey,
   initialComparePlanId,
 }: {
-  data: PortfolioHedgeComparisonResponse;
+  data: PortfolioHedgeComparisonResponse | null;
+  liveError?: string | null;
   portfolioView: ViewOfRisk;
   onChangeView: (v: ViewOfRisk) => void;
   totalCapital: number;
@@ -84,6 +108,33 @@ export function PortfolioReturnsView({
   const onSliceSort = (column: string) => setSliceSort((current) => toggleSort(current, column));
   const onRocSort = (column: string) => setRocSort((current) => toggleSort(current, column));
   const onAllocSort = (column: string) => setAllocSort((current) => toggleSort(current, column));
+
+  if (subTab !== 'live' || !data) {
+    return (
+      <>
+        <PortfolioSectionTabs subTab={subTab} onSelect={setSubTab} />
+        {subTab === 'variance' ? (
+          <PlanVarianceTrackerCard
+            totalCapital={totalCapital}
+            portfolioView={portfolioView}
+            initialPlanId={initialComparePlanId}
+          />
+        ) : subTab === 'compare' ? (
+          <PortfolioTimelineCompare
+            defaultCapital={totalCapital}
+            defaultView={portfolioView}
+            refreshKey={refreshKey}
+          />
+        ) : liveError ? (
+          <div className="error-banner">{liveError}</div>
+        ) : (
+          <div className="card" style={{ color: 'var(--text-muted)' }}>
+            Evaluating portfolio rollup (with &amp; without hedges)…
+          </div>
+        )}
+      </>
+    );
+  }
 
   const { withHedges, withoutHedges, accretion } = data;
   const active: PortfolioRollupResponse = mode === 'without' ? withoutHedges : withHedges;
@@ -238,50 +289,8 @@ export function PortfolioReturnsView({
 
   return (
     <>
-      <div className="tabs" role="tablist" aria-label="Portfolio analysis sections" style={{ marginBottom: 14 }}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'live'}
-          className={`tab ${subTab === 'live' ? 'active' : ''}`}
-          onClick={() => setSubTab('live')}
-        >
-          Live Rollup &amp; EP Curves
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'compare'}
-          className={`tab ${subTab === 'compare' ? 'active' : ''}`}
-          onClick={() => setSubTab('compare')}
-        >
-          Compare Portfolios (YoY &amp; Plan)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'variance'}
-          className={`tab ${subTab === 'variance' ? 'active' : ''}`}
-          onClick={() => setSubTab('variance')}
-        >
-          Current vs. Planned (Live Drift)
-        </button>
-      </div>
-
-      {subTab === 'variance' ? (
-        <PlanVarianceTrackerCard
-          totalCapital={totalCapital}
-          portfolioView={portfolioView}
-          initialPlanId={initialComparePlanId}
-        />
-      ) : subTab === 'compare' ? (
-        <PortfolioTimelineCompare
-          defaultCapital={totalCapital}
-          defaultView={portfolioView}
-          refreshKey={refreshKey}
-        />
-      ) : (
-        <>
+      <PortfolioSectionTabs subTab={subTab} onSelect={setSubTab} />
+      <>
           <div className="card">
             <div className="card-title">
               <span>{active.portfolioName}</span>
@@ -1003,8 +1012,7 @@ export function PortfolioReturnsView({
               </table>
             </div>
           </div>
-        </>
-      )}
+      </>
     </>
   );
 }
@@ -1028,25 +1036,20 @@ export function PortfolioReturns({
   refreshKey?: number | string;
   initialComparePlanId?: string | null;
 }) {
+  const live = (subTab ?? 'live') === 'live';
   const compQ = useQuery({
     queryKey: ['portfolio', portfolioView, totalCapital, refreshKey],
     queryFn: () => api.getPortfolioComparison(portfolioView, totalCapital),
-    placeholderData: keepPreviousData,
+    enabled: live,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    staleTime: 60_000,
   });
-
-  if (compQ.isError) {
-    return <div className="error-banner">{String((compQ.error as Error).message)}</div>;
-  }
-  if (!compQ.data) {
-    return (
-      <div className="card" style={{ color: 'var(--text-muted)' }}>
-        Evaluating portfolio rollup (with &amp; without hedges)…
-      </div>
-    );
-  }
+  const showFigures = live && !!compQ.data && !compQ.isFetching && !compQ.isError;
   return (
     <PortfolioReturnsView
-      data={compQ.data}
+      data={showFigures ? compQ.data : null}
+      liveError={live && compQ.isError ? String((compQ.error as Error).message) : null}
       portfolioView={portfolioView}
       onChangeView={onChangeView}
       totalCapital={totalCapital}

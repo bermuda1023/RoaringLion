@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { api, fetchJson, postJson } from '../api/client';
 import { ProfitBuildUp } from '../components/ProfitBuildUp';
 import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
@@ -64,9 +64,15 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
     );
   };
 
+  const allocKey = `${allocMethod}|${retroRp}|${retroTriggerBn}|${retroLimit}|${totalCapital}`;
+  const allocKeyRef = useRef(allocKey);
+  allocKeyRef.current = allocKey;
+  const allocPending = useRef(allocKey);
+  const [allocFor, setAllocFor] = useState<string | null>(null);
   const allocMut = useMutation({
-    mutationFn: () =>
-      postJson<any>('/api/allocation/gross-net', {
+    mutationFn: () => {
+      allocPending.current = allocKeyRef.current;
+      return postJson<any>('/api/allocation/gross-net', {
         view: 'ADJUSTED',
         totalCapital,
         allocationMethod: allocMethod,
@@ -74,7 +80,9 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
         retroIlwTriggerBn: retroTriggerBn,
         retroIlwLimitM: retroLimit,
         retroIlwRol: 0.2,
-      }),
+      });
+    },
+    onSuccess: () => setAllocFor(allocPending.current),
   });
 
   const branchesQ = useQuery({
@@ -100,14 +108,22 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
       postJson<any>(`/api/branches/${branchId}/diff?view=ADJUSTED&totalCapital=${totalCapital}`),
   });
 
+  const btKey = String(totalCapital);
+  const btKeyRef = useRef(btKey);
+  btKeyRef.current = btKey;
+  const btPending = useRef(btKey);
+  const [btFor, setBtFor] = useState<string | null>(null);
   const btMut = useMutation({
-    mutationFn: (branchId?: string) =>
-      postJson<any>('/api/backtest/matrix', {
+    mutationFn: (branchId?: string) => {
+      btPending.current = btKeyRef.current;
+      return postJson<any>('/api/backtest/matrix', {
         branchId: branchId ?? null,
         startYear: 1990,
         endYear: 2025,
         asIsTrended: true,
-      }),
+      });
+    },
+    onSuccess: () => setBtFor(btPending.current),
   });
 
   const reverseMut = useMutation({
@@ -122,12 +138,8 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
     onSuccess: () => qc.invalidateQueries({ queryKey: ['scenarios'] }),
   });
 
-  useEffect(() => {
-    allocMut.mutate();
-    btMut.mutate(undefined);
-  }, []);
-
-  const alloc = allocMut.data;
+  const alloc = allocFor === allocKey && !allocMut.isPending ? allocMut.data : null;
+  const backtest = btFor === btKey && !btMut.isPending ? btMut.data : null;
 
   return (
     <>
@@ -361,6 +373,9 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
             <button className="btn" disabled={!branchName.trim() || createBranchMut.isPending} onClick={() => createBranchMut.mutate()}>
               Branch, Diff & Backtest
             </button>
+            <button className="btn" disabled={btMut.isPending} onClick={() => btMut.mutate(undefined)}>
+              {btMut.isPending ? 'Running backtest…' : 'Run backtest'}
+            </button>
           </div>
           {diffMut.data && (
             <div style={{ padding: 8, background: 'var(--surface-sunken)', borderRadius: 6, marginBottom: 8, fontSize: 12 }}>
@@ -370,17 +385,17 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
               {fmtMoneyM(diffMut.data.deltaTvar250, 1, { signed: true })})
             </div>
           )}
-          {btMut.data && (
+          {backtest && (
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
               Historical Backtest (1990–2025 Trended As-Is): Baseline Avg ROC{' '}
-              <strong style={{ color: 'var(--text)' }}>{btMut.data.baselineAvgRocPct}%</strong>
-              {btMut.data.branchAvgRocPct != null && (
+              <strong style={{ color: 'var(--text)' }}>{backtest.baselineAvgRocPct}%</strong>
+              {backtest.branchAvgRocPct != null && (
                 <>
                   {' '}
-                  | Branch Avg ROC <strong style={{ color: 'var(--accent)' }}>{btMut.data.branchAvgRocPct}%</strong>
+                  | Branch Avg ROC <strong style={{ color: 'var(--accent)' }}>{backtest.branchAvgRocPct}%</strong>
                 </>
               )}{' '}
-              | Worst Year: <strong>{btMut.data.worstYearBaseline}</strong> ({btMut.data.worstYearRocPct}%)
+              | Worst Year: <strong>{backtest.worstYearBaseline}</strong> ({backtest.worstYearRocPct}%)
             </div>
           )}
           <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-muted)' }}>

@@ -162,6 +162,17 @@ class LineageRegistry:
             entered = validate_actor_name(entered) or ""
         if entered and not stored_actor:
             stored_actor = entered[:80]
+        persist_row = True
+        if resolved_category != "business":
+            from app.services.calc_cache import current_reason, routine_records_suppressed
+
+            reason = current_reason()
+            if reason:
+                parameters = {**parameters, "started_by": reason}
+                if not (summary or "").strip():
+                    summary = reason
+            if routine_records_suppressed():
+                persist_row = False
         manifest_id = f"man-{run_type.lower()}-{uuid.uuid4().hex[:10]}"
         out_hash = canonical_hash(output_payload)
         now = datetime.now(timezone.utc)
@@ -175,6 +186,8 @@ class LineageRegistry:
             output_hash=out_hash,
             breadcrumb=breadcrumb,
         )
+        if not persist_row:
+            return manifest
         self._mem_manifests[manifest_id] = manifest
         resolved_programme = (programme_id or "").strip() or _param_text(parameters, "programme_id", "programmeId")
         resolved_layer = (layer_id or "").strip() or _param_text(parameters, "layer_id", "layerId")

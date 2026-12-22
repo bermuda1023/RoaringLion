@@ -951,10 +951,29 @@ def create_extended_router(
 
     @router.post("/api/allocation/gross-net", response_model=RetroAllocationResponse)
     def run_gross_net_allocation(req: RetroAllocationRequest) -> RetroAllocationResponse:
+        from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached
+        from app.services.fund_assumptions import rollup_rate_kwargs
+
         req = apply_retro_assumptions(req)
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
         bound = _bound_deals()
-        return dispatch_gross_net_allocation(
+        yelt = sim_store.get_yelt(base_sim_id)
+        ind_yelt = sim_store.get_yelt(ind_sim_id)
+        key = result_key(
+            "retro_allocation",
+            {
+                "request": req.model_dump(mode="json"),
+                "bound": deal_stamp(bound),
+                "book": deal_stamp(all_deals.values()),
+                "yelt": content_hash_of(yelt),
+                "industry": content_hash_of(ind_yelt),
+                "rates": rollup_rate_kwargs(),
+            },
+        )
+
+        def compute() -> RetroAllocationResponse:
+            with calculation("Run pressed"):
+                return dispatch_gross_net_allocation(
             req=req,
             programmes=bound,
             yelt=sim_store.get_yelt(base_sim_id),
@@ -962,7 +981,9 @@ def create_extended_router(
             lineage=lineage,
             all_programmes=all_deals,
             yelt_by_sim_id=_yelts_for([*bound, *all_deals.values()]),
-        )
+                )
+
+        return serve_cached(key, compute)
 
     # ── Phase 3b: Portfolio Branching, All-Direction Backtest Matrix & Scenario Forge ──
 
@@ -984,10 +1005,13 @@ def create_extended_router(
         view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
         total_capital: float = Query(default=160.0, alias="totalCapital", gt=0),
     ) -> BranchDiffResponse:
+        from app.services.calc_cache import calculation
+
         br = branch_svc.get_branch(branch_id)
         if not br:
             raise HTTPException(status_code=404, detail="Branch not found")
-        return branch_svc.diff_branch(
+        with calculation("Run pressed"):
+            return branch_svc.diff_branch(
             branch=br,
             baseline_programmes=_bound_deals(),
             yelt=sim_store.get_yelt(base_sim_id),
@@ -998,17 +1022,34 @@ def create_extended_router(
 
     @router.post("/api/backtest/matrix", response_model=BacktestMatrixResponse)
     def run_backtest_matrix(req: BacktestMatrixRequest) -> BacktestMatrixResponse:
+        from app.services.calc_cache import calculation, deal_stamp, result_key, serve_cached
+
         br = branch_svc.get_branch(req.branch_id) if req.branch_id else None
         if req.branch_id and br is None:
             raise HTTPException(status_code=404, detail="Branch not found")
         rates = rollup_rate_kwargs()
-        return run_all_direction_backtest(
-            req=req,
-            baseline_programmes=_bound_deals(),
-            branch=br,
-            lineage=lineage,
-            net_yield_pct=rates["collateral_yield_pct"] - rates["management_fee_pct"],
+        bound = _bound_deals()
+        key = result_key(
+            "backtest",
+            {
+                "request": req.model_dump(mode="json"),
+                "bound": deal_stamp(bound),
+                "branch": None if br is None else getattr(br, "content_hash", None) or br.branch_id,
+                "rates": rates,
+            },
         )
+
+        def compute() -> BacktestMatrixResponse:
+            with calculation("Run pressed"):
+                return run_all_direction_backtest(
+                    req=req,
+                    baseline_programmes=bound,
+                    branch=br,
+                    lineage=lineage,
+                    net_yield_pct=rates["collateral_yield_pct"] - rates["management_fee_pct"],
+                )
+
+        return serve_cached(key, compute)
 
     @router.get("/api/books/{book_id}/retro-market-curves", response_model=BookRetroCurves)
     def get_book_retro_curves(book_id: str) -> BookRetroCurves:
@@ -1659,23 +1700,26 @@ def create_extended_router(
         total_capital: float = Query(default=160.0, alias="totalCapital", gt=0),
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> PlainTextResponse:
+        from app.services.calc_cache import calculation
+
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
         yelt = sim_store.get_yelt(base_sim_id)
-        rollup = dispatch_portfolio_rollup(
-            portfolio_id="fund-main-j27",
-            portfolio_name="RoaringLion Collateralized Cat Fund — J27",
-            programmes=_bound_all_deals(),
-            yelt=yelt,
-            view=view,
-            total_capital=total_capital,
-            lineage=lineage,
-            all_programmes=all_deals,
-            industry_yelt=sim_store.get_yelt(ind_sim_id),
-            portfolio_unl_resolver=_make_unl_resolver(),
-            include_hedges=include_hedges,
-            unl_snapshot_loader=_load_book_deals,
-            unl_yelt=yelt,
-        )
+        with calculation("Portfolio export"):
+            rollup = dispatch_portfolio_rollup(
+                portfolio_id="fund-main-j27",
+                portfolio_name="RoaringLion Collateralized Cat Fund — J27",
+                programmes=_bound_all_deals(),
+                yelt=yelt,
+                view=view,
+                total_capital=total_capital,
+                lineage=lineage,
+                all_programmes=all_deals,
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                portfolio_unl_resolver=_make_unl_resolver(),
+                include_hedges=include_hedges,
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=yelt,
+            )
         csv_body = build_portfolio_csv(rollup)
         return PlainTextResponse(
             content=csv_body,
@@ -1689,23 +1733,26 @@ def create_extended_router(
         total_capital: float = Query(default=160.0, alias="totalCapital", gt=0),
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> HTMLResponse:
+        from app.services.calc_cache import calculation
+
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
         yelt = sim_store.get_yelt(base_sim_id)
-        rollup = dispatch_portfolio_rollup(
-            portfolio_id="fund-main-j27",
-            portfolio_name="RoaringLion Collateralized Cat Fund — J27",
-            programmes=_bound_all_deals(),
-            yelt=yelt,
-            view=view,
-            total_capital=total_capital,
-            lineage=lineage,
-            all_programmes=all_deals,
-            industry_yelt=sim_store.get_yelt(ind_sim_id),
-            portfolio_unl_resolver=_make_unl_resolver(),
-            include_hedges=include_hedges,
-            unl_snapshot_loader=_load_book_deals,
-            unl_yelt=yelt,
-        )
+        with calculation("Portfolio export"):
+            rollup = dispatch_portfolio_rollup(
+                portfolio_id="fund-main-j27",
+                portfolio_name="RoaringLion Collateralized Cat Fund — J27",
+                programmes=_bound_all_deals(),
+                yelt=yelt,
+                view=view,
+                total_capital=total_capital,
+                lineage=lineage,
+                all_programmes=all_deals,
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                portfolio_unl_resolver=_make_unl_resolver(),
+                include_hedges=include_hedges,
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=yelt,
+            )
         return HTMLResponse(content=build_portfolio_tearsheet_html(rollup))
 
     @router.get("/api/exports/programme-tearsheet/{programme_id}", response_class=HTMLResponse)

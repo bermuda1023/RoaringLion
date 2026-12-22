@@ -1289,6 +1289,27 @@ def evaluate_portfolio_rollup(
     Hedge (ceded/retro) layers contribute negative loss (recoveries), negative premium (cost),
     negative RIP, and negative Euler Co-TVaR (tail capital relief).
     """
+    from app.services.calc_cache import cached_result, content_hash_of, deal_stamp, remember_result, result_key
+
+    cache_key = result_key(
+        "portfolio_rollup",
+        {
+            "portfolio_id": portfolio_id,
+            "view": view.value,
+            "total_capital": total_capital,
+            "include_hedges": include_hedges,
+            "programmes": deal_stamp(programmes),
+            "book": deal_stamp((all_programmes or {}).values()),
+            "yelt": content_hash_of(yelt),
+            "industry": content_hash_of(industry_yelt),
+            "extra_yelts": sorted((sid, content_hash_of(table)) for sid, table in (yelt_by_sim_id or {}).items()),
+            "rates": [collateral_yield_pct, management_fee_pct, performance_fee_pct, performance_hurdle_pct],
+            "persist": bool(getattr(lineage, "persist", True)),
+        },
+    )
+    cached = cached_result(cache_key)
+    if cached is not None:
+        return cached
     t0 = time.perf_counter()
     active_progs = [p for p in programmes if include_hedges or not is_hedge_direction(p.direction)]
     currencies = {p.currency for p in active_progs}
@@ -1719,7 +1740,7 @@ def evaluate_portfolio_rollup(
         breadcrumb=breadcrumbs,
     )
 
-    return PortfolioRollupResponse(
+    response = PortfolioRollupResponse(
         portfolio_id=portfolio_id,
         portfolio_name=portfolio_name,
         view=view,
@@ -1772,6 +1793,8 @@ def evaluate_portfolio_rollup(
         layer_allocations=alloc_rows,
         manifest=manifest,
     )
+    remember_result(cache_key, response)
+    return response
 
 
 def evaluate_portfolio_hedge_comparison(
@@ -1792,40 +1815,43 @@ def evaluate_portfolio_hedge_comparison(
     performance_hurdle_pct: float = 0.0,
 ) -> PortfolioHedgeComparisonResponse:
     """Compare portfolio metrics with hedges (net) vs without hedges (long-only) and evaluate accretion."""
+    from app.services.calc_cache import suppress_routine_records
+
     rate_kwargs = dict(
         collateral_yield_pct=collateral_yield_pct,
         management_fee_pct=management_fee_pct,
         performance_fee_pct=performance_fee_pct,
         performance_hurdle_pct=performance_hurdle_pct,
     )
-    without_hedges = evaluate_portfolio_rollup(
-        portfolio_id=f"{portfolio_id}-gross",
-        portfolio_name=f"{portfolio_name} (Without Hedges)",
-        programmes=programmes,
-        yelt=yelt,
-        view=view,
-        total_capital=total_capital,
-        lineage=lineage,
-        all_programmes=all_programmes,
-        industry_yelt=industry_yelt,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        include_hedges=False,
-        **rate_kwargs,
-    )
-    with_hedges = evaluate_portfolio_rollup(
-        portfolio_id=portfolio_id,
-        portfolio_name=portfolio_name,
-        programmes=programmes,
-        yelt=yelt,
-        view=view,
-        total_capital=total_capital,
-        lineage=lineage,
-        all_programmes=all_programmes,
-        industry_yelt=industry_yelt,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        include_hedges=True,
-        **rate_kwargs,
-    )
+    with suppress_routine_records():
+        without_hedges = evaluate_portfolio_rollup(
+            portfolio_id=f"{portfolio_id}-gross",
+            portfolio_name=f"{portfolio_name} (Without Hedges)",
+            programmes=programmes,
+            yelt=yelt,
+            view=view,
+            total_capital=total_capital,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            industry_yelt=industry_yelt,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            include_hedges=False,
+            **rate_kwargs,
+        )
+        with_hedges = evaluate_portfolio_rollup(
+            portfolio_id=portfolio_id,
+            portfolio_name=portfolio_name,
+            programmes=programmes,
+            yelt=yelt,
+            view=view,
+            total_capital=total_capital,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            industry_yelt=industry_yelt,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            include_hedges=True,
+            **rate_kwargs,
+        )
 
     has_hedges = with_hedges.hedge_count > 0
     net_hedge_cost = with_hedges.hedge_premium - with_hedges.expected_hedge_recovery
@@ -2020,40 +2046,43 @@ def evaluate_portfolio_comparison(
     performance_hurdle_pct: float = 0.0,
 ) -> PortfolioCompareResponse:
     """Compare any two portfolio slices (e.g., YoY 2027 vs 2026, Plan vs Current, Net vs Gross) sequentially."""
-    rollup_a = evaluate_portfolio_rollup(
-        portfolio_id="compare-a",
-        portfolio_name=label_a,
-        programmes=programmes_a,
-        yelt=yelt,
-        view=view_a,
-        total_capital=total_capital_a,
-        lineage=lineage,
-        all_programmes=all_programmes,
-        industry_yelt=industry_yelt,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        include_hedges=include_hedges_a,
-        collateral_yield_pct=collateral_yield_pct,
-        management_fee_pct=management_fee_pct,
-        performance_fee_pct=performance_fee_pct,
-        performance_hurdle_pct=performance_hurdle_pct,
-    )
-    rollup_b = evaluate_portfolio_rollup(
-        portfolio_id="compare-b",
-        portfolio_name=label_b,
-        programmes=programmes_b,
-        yelt=yelt,
-        view=view_b,
-        total_capital=total_capital_b,
-        lineage=lineage,
-        all_programmes=all_programmes,
-        industry_yelt=industry_yelt,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        include_hedges=include_hedges_b,
-        collateral_yield_pct=collateral_yield_pct,
-        management_fee_pct=management_fee_pct,
-        performance_fee_pct=performance_fee_pct,
-        performance_hurdle_pct=performance_hurdle_pct,
-    )
+    from app.services.calc_cache import suppress_routine_records
+
+    with suppress_routine_records():
+        rollup_a = evaluate_portfolio_rollup(
+            portfolio_id="compare-a",
+            portfolio_name=label_a,
+            programmes=programmes_a,
+            yelt=yelt,
+            view=view_a,
+            total_capital=total_capital_a,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            industry_yelt=industry_yelt,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            include_hedges=include_hedges_a,
+            collateral_yield_pct=collateral_yield_pct,
+            management_fee_pct=management_fee_pct,
+            performance_fee_pct=performance_fee_pct,
+            performance_hurdle_pct=performance_hurdle_pct,
+        )
+        rollup_b = evaluate_portfolio_rollup(
+            portfolio_id="compare-b",
+            portfolio_name=label_b,
+            programmes=programmes_b,
+            yelt=yelt,
+            view=view_b,
+            total_capital=total_capital_b,
+            lineage=lineage,
+            all_programmes=all_programmes,
+            industry_yelt=industry_yelt,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            include_hedges=include_hedges_b,
+            collateral_yield_pct=collateral_yield_pct,
+            management_fee_pct=management_fee_pct,
+            performance_fee_pct=performance_fee_pct,
+            performance_hurdle_pct=performance_hurdle_pct,
+        )
 
     if rollup_a.currency != rollup_b.currency:
         raise ValueError(

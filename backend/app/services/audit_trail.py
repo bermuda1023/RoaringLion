@@ -245,6 +245,21 @@ def _summary(run_type: str, stored: str | None) -> str:
 
 _SKIP_CHANGE_KEYS = frozenset({"programme_name", "cedent_name", "version", "layer_ids"})
 
+# Same words the deal screen uses. NTU stays NTU.
+_STATUS_LABELS = {
+    "SUBMISSION": "Submission",
+    "INDICATIVE": "Indicative",
+    "QUOTED": "Quoted",
+    "AUTHORIZED": "Authorized",
+    "FIRM_ORDER": "Firm Order",
+    "BOUND": "Bound",
+    "BOUND_FOR_OPS": "Bound for ops",
+    "DECLINED": "Declined",
+    "NTU": "NTU",
+    "EXPIRED": "Expired",
+    "PLANNED": "Planned",
+}
+
 _FIELD_LABELS = {
     "status": "Deal status",
     "workflow_stage": "Workflow",
@@ -271,6 +286,13 @@ def _field_label(key: str) -> str:
     return key.replace("_", " ").strip().capitalize()
 
 
+def _status_label(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "unset"
+    return _STATUS_LABELS.get(text, text)
+
+
 def _show_value(value: Any) -> str:
     if value is None or value == "":
         return "—"
@@ -292,7 +314,9 @@ def _show_value(value: Any) -> str:
         return "; ".join(parts) if parts else "—"
     if isinstance(value, dict):
         return "; ".join(f"{_field_label(str(key))}: {_show_value(item)}" for key, item in value.items())
-    text = str(value)
+    text = str(value).strip()
+    if text in _STATUS_LABELS:
+        return _STATUS_LABELS[text]
     if text.isupper() and any(ch.isalpha() for ch in text):
         return text.replace("_", " ").title()
     return text
@@ -443,6 +467,8 @@ def _record(
 ) -> str | None:
     from app.models.domain import BreadcrumbStep
 
+    from app.services.calc_cache import mark_results_stale
+
     registry = LineageRegistry(persist=True)
     steps = []
     if programme_id:
@@ -462,6 +488,7 @@ def _record(
         before=before,
         after=after,
     )
+    mark_results_stale()
     return manifest.manifest_id
 
 
@@ -556,7 +583,7 @@ def note_contract_updated(
         summary = "Rate-change choice saved"
     elif set(before) <= {"status", "workflow_stage", "layers"}:
         kind = "STATUS_CHANGE"
-        summary = f"Status {status_before or 'unset'} → {status_after or 'unset'}" if "status" in before else (
+        summary = f"Status {_status_label(status_before)} → {_status_label(status_after)}" if "status" in before else (
             f"Workflow {stage_before or 'unset'} → {stage_after or 'unset'}"
         )
     elif bound:
@@ -665,15 +692,67 @@ def _layer_map(graph: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+_STATUS_BOOKKEEPING = frozenset({"authorizedLine", "technicalRol"})
+
+
+def _layer_body(blob: dict[str, Any] | None) -> dict[str, Any]:
+    if not blob:
+        return {}
+    params = dict(blob.get("params") or {})
+    params.pop("status", None)
+    for key in _STATUS_BOOKKEEPING:
+        params.pop(key, None)
+    return {
+        "label": blob.get("label"),
+        "node_type": blob.get("node_type"),
+        "params": params,
+    }
+
+
+def _layer_status(blob: dict[str, Any] | None) -> Any:
+    if not blob:
+        return None
+    params = blob.get("params") or {}
+    if isinstance(params, dict) and params.get("status"):
+        return params.get("status")
+    return blob.get("status")
+
+
 def note_layers(db: Session, programme_id: str, before_graph: Any, after_graph: Any) -> None:
     before = _layer_map(before_graph)
     after = _layer_map(after_graph)
     if before == after:
         return
     changed = sorted(set(before) | set(after))
-    old = {key: before.get(key) for key in changed if before.get(key) != after.get(key)}
-    new = {key: after.get(key) for key in changed if before.get(key) != after.get(key)}
     layer_ids = [key for key in changed if before.get(key) != after.get(key)]
+    old = {key: before.get(key) for key in layer_ids}
+    new = {key: after.get(key) for key in layer_ids}
+    status_only = bool(layer_ids)
+    for key in layer_ids:
+        previous = before.get(key)
+        current = after.get(key)
+        if not isinstance(previous, dict) or not isinstance(current, dict):
+            status_only = False
+            break
+        if _layer_body(previous) != _layer_body(current) or _layer_status(previous) == _layer_status(current):
+            status_only = False
+            break
+    if status_only:
+        if len(layer_ids) == 1:
+            summary = f"Status {_status_label(_layer_status(before.get(layer_ids[0])))} → {_status_label(_layer_status(after.get(layer_ids[0])))}"
+        else:
+            summary = "Layer statuses changed"
+        _record(
+            db,
+            run_type="STATUS_CHANGE",
+            programme_id=programme_id,
+            summary=summary,
+            before=old,
+            after=new,
+            layer_id=layer_ids[0] if len(layer_ids) == 1 else None,
+            layer_ids=layer_ids,
+        )
+        return
     _record(
         db,
         run_type="LAYER_EDIT",

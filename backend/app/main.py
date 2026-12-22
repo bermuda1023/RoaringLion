@@ -939,8 +939,11 @@ def get_portfolio_rollup(
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
     custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    from app.services.calc_cache import calculation
+
     try:
-        return dispatch_portfolio_rollup(
+        with calculation("Portfolio rollup"):
+            return dispatch_portfolio_rollup(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=bound,
@@ -970,8 +973,25 @@ def get_portfolio_comparison(
     bound = [all_deals[c.programme_id] for c in all_contracts if c.status == ProgrammeStatus.BOUND]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    try:
-        return dispatch_portfolio_hedge_comparison(
+    from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached
+    from app.services.fund_assumptions import rollup_rate_kwargs
+
+    key = result_key(
+        "portfolio_hedge_comparison",
+        {
+            "view": view.value,
+            "total_capital": total_capital,
+            "bound": deal_stamp(bound),
+            "book": deal_stamp(all_deals.values()),
+            "yelt": content_hash_of(yelt),
+            "industry": content_hash_of(ind_yelt),
+            "rates": rollup_rate_kwargs(),
+        },
+    )
+
+    def compute() -> PortfolioHedgeComparisonResponse:
+        with calculation("Opened Portfolio Returns"):
+            return dispatch_portfolio_hedge_comparison(
             portfolio_id="fund-main-j27",
             portfolio_name="RoaringLion Collateralized Cat Fund — J27",
             programmes=bound,
@@ -985,6 +1005,9 @@ def get_portfolio_comparison(
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
         )
+
+    try:
+        return serve_cached(key, compute)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1044,8 +1067,11 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in CONTRACT_STORE.list_contracts()}
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+    from app.services.calc_cache import calculation
+
     try:
-        return dispatch_portfolio_rollup(
+        with calculation("Slice rollup"):
+            return dispatch_portfolio_rollup(
             portfolio_id="slice-rollup",
             portfolio_name=req.portfolio_name,
             programmes=[contract_to_programme_deal(c) for c in selected],
@@ -1293,8 +1319,26 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
 
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    try:
-        return dispatch_portfolio_comparison(
+    from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached
+    from app.services.fund_assumptions import rollup_rate_kwargs
+
+    key = result_key(
+        "portfolio_compare",
+        {
+            "a": deal_stamp(progs_a),
+            "b": deal_stamp(progs_b),
+            "book": deal_stamp(all_deals.values()),
+            "spec_a": req.portfolio_a.model_dump(mode="json"),
+            "spec_b": req.portfolio_b.model_dump(mode="json"),
+            "yelt": content_hash_of(yelt),
+            "industry": content_hash_of(ind_yelt),
+            "rates": rollup_rate_kwargs(),
+        },
+    )
+
+    def compute() -> PortfolioCompareResponse:
+        with calculation("Run pressed"):
+            return dispatch_portfolio_comparison(
             label_a=req.portfolio_a.label,
             programmes_a=progs_a,
             view_a=req.portfolio_a.view,
@@ -1312,7 +1356,10 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
             portfolio_unl_resolver=_make_portfolio_unl_resolver(),
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
-        )
+            )
+
+    try:
+        return serve_cached(key, compute)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

@@ -1,0 +1,160 @@
+"""Small in-memory cache for portfolio calculations.
+
+A result is reused only when the inputs, fund settings, and engine revision match.
+A saved change bumps the book revision, so the next view calculates again.
+The cache holds a few responses and drops the oldest. It does not keep trial vectors.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
+from typing import Any, TypeVar
+
+from app.models.domain import RunManifest
+
+T = TypeVar("T")
+
+ENGINE_REVISION = str(RunManifest.model_fields["engine_version"].default or "0.1.0-rust")
+_MAX_ENTRIES = 4
+
+_reason: ContextVar[str | None] = ContextVar("calc_reason", default=None)
+_suppress: ContextVar[bool] = ContextVar("suppress_routine_records", default=False)
+_lock = Lock()
+_items: OrderedDict[str, Any] = OrderedDict()
+_inflight: dict[str, Lock] = {}
+_revision = 0
+
+
+def current_reason() -> str | None:
+    return _reason.get()
+
+
+def routine_records_suppressed() -> bool:
+    return _suppress.get()
+
+
+@contextmanager
+def calculation(reason: str):
+    """Name what started a calculation. The audit row stores this text."""
+    token = _reason.set(reason)
+    try:
+        yield
+    finally:
+        _reason.reset(token)
+
+
+@contextmanager
+def suppress_routine_records():
+    """Skip routine rows for steps inside a calculation the page already records."""
+    token = _suppress.set(True)
+    try:
+        yield
+    finally:
+        _suppress.reset(token)
+
+
+def revision() -> int:
+    with _lock:
+        return _revision
+
+
+def mark_results_stale() -> None:
+    """A save marks cached figures out of date. It does not calculate."""
+    global _revision
+    with _lock:
+        _revision += 1
+        _items.clear()
+
+
+def clear_result_cache() -> None:
+    global _revision
+    with _lock:
+        _items.clear()
+        _inflight.clear()
+        _revision = 0
+
+
+def deal_stamp(deals: Any) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for deal in deals or []:
+        rows.append([
+            str(getattr(deal, "programme_id", "") or ""),
+            str(getattr(deal, "content_hash", "") or ""),
+        ])
+    rows.sort()
+    return rows
+
+
+def content_hash_of(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(getattr(value, "content_hash", "") or "")
+
+
+def result_key(kind: str, parts: dict[str, Any]) -> str:
+    from app.services.lineage import canonical_hash
+
+    return canonical_hash({
+        "kind": kind,
+        "engine": ENGINE_REVISION,
+        "book": revision(),
+        **parts,
+    })
+
+
+def cached_result(key: str) -> Any | None:
+    with _lock:
+        hit = _items.get(key)
+        if hit is not None:
+            _items.move_to_end(key)
+        return hit
+
+
+def remember_result(key: str, value: Any) -> None:
+    with _lock:
+        _items[key] = value
+        _items.move_to_end(key)
+        while len(_items) > _MAX_ENTRIES:
+            _items.popitem(last=False)
+
+
+def serve_cached(key: str, compute: Callable[[], T]) -> T:
+    """Return the stored result, or calculate once and store it."""
+    with _lock:
+        hit = _items.get(key)
+        if hit is not None:
+            _items.move_to_end(key)
+            return hit
+        gate = _inflight.get(key)
+        leader = gate is None
+        if leader:
+            gate = Lock()
+            _inflight[key] = gate
+    assert gate is not None
+    if not leader:
+        with gate:
+            with _lock:
+                hit = _items.get(key)
+                if hit is not None:
+                    _items.move_to_end(key)
+                    return hit
+        return compute()
+    with gate:
+        try:
+            value = compute()
+        except Exception:
+            raise
+        else:
+            with _lock:
+                _items[key] = value
+                _items.move_to_end(key)
+                while len(_items) > _MAX_ENTRIES:
+                    _items.popitem(last=False)
+            return value
+        finally:
+            with _lock:
+                _inflight.pop(key, None)

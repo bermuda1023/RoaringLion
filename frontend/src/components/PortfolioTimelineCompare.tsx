@@ -319,7 +319,7 @@ function SliceBuilderCard({
 
 export function PortfolioTimelineCompareView({
   options,
-  result,
+  result: incoming,
   isPending,
   error,
   defaultCapital,
@@ -375,6 +375,7 @@ export function PortfolioTimelineCompareView({
   const [kpiSort, setKpiSort] = useState<TableSort | null>(null);
   const [epSort, setEpSort] = useState<TableSort | null>(null);
   const [splitSort, setSplitSort] = useState<TableSort | null>(null);
+  const [ranKey, setRanKey] = useState<string | null>(null);
   const onKpiSort = (column: string) => setKpiSort((current) => toggleSort(current, column));
   const onEpSort = (column: string) => setEpSort((current) => toggleSort(current, column));
   const onSplitSort = (column: string) => setSplitSort((current) => toggleSort(current, column));
@@ -385,10 +386,15 @@ export function PortfolioTimelineCompareView({
   const applyPreset = (preset: PortfolioComparePreset) => {
     const nextA = fromPresetSlice(preset.portfolioA, defaultCapital, defaultView);
     const nextB = fromPresetSlice(preset.portfolioB, defaultCapital, defaultView);
+    const request = {
+      portfolioA: toApiSpec({ ...nextA, totalCapital: defaultCapital }),
+      portfolioB: toApiSpec({ ...nextB, totalCapital: defaultCapital }),
+    };
     setActivePresetId(preset.id);
     setSliceA(nextA);
     setSliceB(nextB);
-    onRunCompare({ portfolioA: toApiSpec(nextA), portfolioB: toApiSpec(nextB) });
+    setRanKey(JSON.stringify(request));
+    onRunCompare(request);
   };
 
   const handleSwap = () => {
@@ -397,20 +403,30 @@ export function PortfolioTimelineCompareView({
     const nextB = sliceA;
     setSliceA(nextA);
     setSliceB(nextB);
-    if (result && countB > 0 && countA > 0) {
-      onRunCompare({
-        portfolioA: toApiSpec({ ...nextA, totalCapital: defaultCapital }),
-        portfolioB: toApiSpec({ ...nextB, totalCapital: defaultCapital }),
-      });
+    const request = {
+      portfolioA: toApiSpec({ ...nextA, totalCapital: defaultCapital }),
+      portfolioB: toApiSpec({ ...nextB, totalCapital: defaultCapital }),
+    };
+    if (incoming && countB > 0 && countA > 0) {
+      setRanKey(JSON.stringify(request));
+      onRunCompare(request);
     }
   };
 
   const handleRun = () => {
-    onRunCompare({
+    const request = {
       portfolioA: toApiSpec({ ...sliceA, totalCapital: defaultCapital }),
       portfolioB: toApiSpec({ ...sliceB, totalCapital: defaultCapital }),
-    });
+    };
+    setRanKey(JSON.stringify(request));
+    onRunCompare(request);
   };
+
+  const currentKey = JSON.stringify({
+    portfolioA: toApiSpec({ ...sliceA, totalCapital: defaultCapital }),
+    portfolioB: toApiSpec({ ...sliceB, totalCapital: defaultCapital }),
+  });
+  const result = !isPending && (ranKey === null || ranKey === currentKey) ? incoming : null;
 
   const splitRows: EpSplitDeltaRow[] = useMemo(() => {
     if (!result) return [];
@@ -922,18 +938,14 @@ export function PortfolioTimelineCompare({
   const compareMut = useMutation({
     mutationFn: api.comparePortfolios,
   });
+  const compareInputs = `${defaultCapital}|${defaultView}|${refreshKey ?? ''}`;
+  const compareInputsRef = useRef(compareInputs);
 
-  const autoRanRef = useRef(false);
   useEffect(() => {
-    if (autoRanRef.current) return;
-    const first = optionsQ.data?.presets?.[0];
-    if (!first) return;
-    autoRanRef.current = true;
-    compareMut.mutate({
-      portfolioA: { ...first.portfolioA, totalCapital: defaultCapital, view: first.portfolioA.view ?? defaultView },
-      portfolioB: { ...first.portfolioB, totalCapital: defaultCapital, view: first.portfolioB.view ?? defaultView },
-    });
-  }, [optionsQ.data, defaultCapital, defaultView]);
+    if (compareInputsRef.current === compareInputs) return;
+    compareInputsRef.current = compareInputs;
+    compareMut.reset();
+  }, [compareInputs, compareMut]);
 
   if (optionsQ.isError) {
     return <div className="error-banner">{String((optionsQ.error as Error).message)}</div>;
