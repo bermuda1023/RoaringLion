@@ -118,11 +118,13 @@ def content_hash_of(value: Any) -> str:
 def result_key(kind: str, parts: dict[str, Any]) -> str:
     from app.services.lineage import canonical_hash
 
+    # Callers pass their own "book" stamp. The revision must stay in the key,
+    # otherwise a save that clears the cache can be followed by the old result.
     return canonical_hash({
+        **parts,
         "kind": kind,
         "engine": ENGINE_REVISION,
-        "book": revision(),
-        **parts,
+        "revision": revision(),
     })
 
 
@@ -134,8 +136,10 @@ def cached_result(key: str) -> Any | None:
         return hit
 
 
-def remember_result(key: str, value: Any) -> None:
+def remember_result(key: str, value: Any, *, built_revision: int | None = None) -> None:
     with _lock:
+        if built_revision is not None and built_revision != _revision:
+            return
         _items[key] = value
         _items.move_to_end(key)
         while len(_items) > _MAX_ENTRIES:
@@ -154,6 +158,7 @@ def serve_cached(key: str, compute: Callable[[], T]) -> T:
         if leader:
             gate = Lock()
             _inflight[key] = gate
+        built_revision = _revision
     assert gate is not None
     if not leader:
         with gate:
@@ -170,10 +175,12 @@ def serve_cached(key: str, compute: Callable[[], T]) -> T:
             raise
         else:
             with _lock:
-                _items[key] = value
-                _items.move_to_end(key)
-                while len(_items) > _MAX_ENTRIES:
-                    _items.popitem(last=False)
+                # A save during the calculation must not put the old result back.
+                if built_revision == _revision:
+                    _items[key] = value
+                    _items.move_to_end(key)
+                    while len(_items) > _MAX_ENTRIES:
+                        _items.popitem(last=False)
             return value
         finally:
             with _lock:

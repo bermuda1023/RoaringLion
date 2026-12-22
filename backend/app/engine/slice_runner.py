@@ -1289,8 +1289,9 @@ def evaluate_portfolio_rollup(
     Hedge (ceded/retro) layers contribute negative loss (recoveries), negative premium (cost),
     negative RIP, and negative Euler Co-TVaR (tail capital relief).
     """
-    from app.services.calc_cache import cached_result, content_hash_of, deal_stamp, remember_result, result_key
+    from app.services.calc_cache import cached_result, content_hash_of, deal_stamp, remember_result, result_key, revision
 
+    built_revision = revision()
     cache_key = result_key(
         "portfolio_rollup",
         {
@@ -1793,7 +1794,7 @@ def evaluate_portfolio_rollup(
         layer_allocations=alloc_rows,
         manifest=manifest,
     )
-    remember_result(cache_key, response)
+    remember_result(cache_key, response, built_revision=built_revision)
     return response
 
 

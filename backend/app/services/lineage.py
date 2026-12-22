@@ -172,7 +172,9 @@ class LineageRegistry:
                 if not (summary or "").strip():
                     summary = reason
             if routine_records_suppressed():
-                persist_row = False
+                # Keep the manifest so a comparison breadcrumb can still open it.
+                # It is not a routine audit row: the page records the comparison once.
+                resolved_category = "lineage"
         manifest_id = f"man-{run_type.lower()}-{uuid.uuid4().hex[:10]}"
         out_hash = canonical_hash(output_payload)
         now = datetime.now(timezone.utc)

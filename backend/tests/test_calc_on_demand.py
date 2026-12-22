@@ -142,30 +142,50 @@ def test_a_repeat_view_reuses_the_result_until_the_book_changes():
     assert serve_cached(first, lambda: compute(160)) == 161
     assert calls == [160]
     mark_results_stale()
-    changed = result_key("portfolio_hedge_comparison", {"capital": 160, "book": "b"})
-    assert serve_cached(changed, lambda: compute(200)) == 201
+    # The caller stamp is unchanged. The revision still has to miss the old key.
+    same_stamp = result_key("portfolio_hedge_comparison", {"capital": 160, "book": "a"})
+    assert same_stamp != first
+    assert serve_cached(same_stamp, lambda: compute(200)) == 201
     assert calls == [160, 200]
+
+
+def test_a_result_finished_after_a_save_is_not_reused():
+    clear_result_cache()
+    key = result_key("portfolio_hedge_comparison", {"capital": 160, "book": "same"})
+
+    def compute() -> str:
+        mark_results_stale()
+        return "before-save"
+
+    assert serve_cached(key, compute) == "before-save"
+    again = result_key("portfolio_hedge_comparison", {"capital": 160, "book": "same"})
+    assert serve_cached(again, lambda: "after-save") == "after-save"
 
 
 def test_a_nested_rollup_is_not_its_own_routine_row(isolated_db):
     from app.services.lineage import LineageRegistry
 
     registry = LineageRegistry(persist=True)
+    nested_ids: list[str] = []
     with calculation("Opened Portfolio Returns"):
         with suppress_routine_records():
-            registry.record_manifest(
-                run_type="PORTFOLIO_ROLLUP",
-                input_hashes={"side": "gross"},
-                parameters={},
-                output_payload={"side": "gross"},
-                breadcrumb=[],
+            nested_ids.append(
+                registry.record_manifest(
+                    run_type="PORTFOLIO_ROLLUP",
+                    input_hashes={"side": "gross"},
+                    parameters={},
+                    output_payload={"side": "gross"},
+                    breadcrumb=[],
+                ).manifest_id
             )
-            registry.record_manifest(
-                run_type="PORTFOLIO_ROLLUP",
-                input_hashes={"side": "net"},
-                parameters={},
-                output_payload={"side": "net"},
-                breadcrumb=[],
+            nested_ids.append(
+                registry.record_manifest(
+                    run_type="PORTFOLIO_ROLLUP",
+                    input_hashes={"side": "net"},
+                    parameters={},
+                    output_payload={"side": "net"},
+                    breadcrumb=[],
+                ).manifest_id
             )
         registry.record_manifest(
             run_type="PORTFOLIO_HEDGE_COMPARISON",
@@ -174,10 +194,15 @@ def test_a_nested_rollup_is_not_its_own_routine_row(isolated_db):
             output_payload={"book": "fund"},
             breadcrumb=[],
         )
-    page = _events(_client(), group="routine")
+    client = _client()
+    page = _events(client, group="routine")
     assert page["total"] == 1
     assert page["items"][0]["eventType"] == "PORTFOLIO_HEDGE_COMPARISON"
     assert page["items"][0]["summary"] == "Opened Portfolio Returns"
+    for manifest_id in nested_ids:
+        found = client.get(f"/api/lineage/manifests/{manifest_id}")
+        assert found.status_code == 200, found.text
+        assert found.json()["runType"] == "PORTFOLIO_ROLLUP"
 
 
 def test_opening_portfolio_twice_calculates_once_and_a_status_change_does_not(isolated_db, monkeypatch):
@@ -332,6 +357,21 @@ def test_figures_follow_a_status_change_a_settings_change_and_a_new_loss_file():
         assert quoted_saved.status_code == 200, quoted_saved.text
         assert _events(client, group="routine")["total"] == routine_before
         quoted_deal_loss = _deal_loss(client, quoted["programmeId"])
+        dossier_el = client.get(f"/api/contracts/{quoted['programmeId']}/dossier").json()["pricingLink"]["programmeExpectedLoss"]
+        quoted_layers_after = client.get(f"/api/contracts/{quoted['programmeId']}/layers").json()
+        counted_el = round(
+            sum(
+                float(row["expectedLoss"])
+                for row in quoted_layers_after
+                if row["status"] not in {"NTU", "DECLINED", "EXPIRED"} and row.get("expectedLoss") is not None
+            ),
+            6,
+        )
+        assert dossier_el == counted_el
+        assert dossier_el != round(
+            sum(float(row["expectedLoss"]) for row in quoted_layers_after if row.get("expectedLoss") is not None),
+            6,
+        )
         assert _portfolio_loss(client) == before_portfolio
         assert _allocation_loss(client) == before_alloc
         clear_result_cache()
