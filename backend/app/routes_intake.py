@@ -95,6 +95,11 @@ def create_intake_router(
         attach: bool = Form(default=False),
         num_trials: int | None = Form(default=None),
         loss_unit: str | None = Form(default=None),
+        event_catalog_id: str | None = Form(default=None),
+        region: str | None = Form(default=None),
+        peril: str | None = Form(default=None),
+        vendor: str | None = Form(default=None),
+        event_rate_file: UploadFile | None = File(default=None),
     ) -> SubmissionDraftOut:
         # Take the single ingest slot before reading the body, so a second upload
         # waits without a second copy of the file in memory. The wait is in a
@@ -105,6 +110,8 @@ def create_intake_router(
             raw = await _read_upload(file)
             if not raw:
                 raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+            rate_raw = await event_rate_file.read() if event_rate_file is not None else None
+            rate_name = event_rate_file.filename if event_rate_file is not None else None
             try:
                 draft = await asyncio.to_thread(
                     lambda: svc.ingest_file(
@@ -119,6 +126,12 @@ def create_intake_router(
                         gate_held=True,
                         num_trials=num_trials,
                         loss_unit=loss_unit,
+                        event_catalog_id=event_catalog_id,
+                        region=region,
+                        peril=peril,
+                        vendor=vendor,
+                        event_rate_bytes=rate_raw or None,
+                        event_rate_filename=rate_name,
                     )
                 )
             except KeyError as exc:

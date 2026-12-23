@@ -1685,6 +1685,12 @@ class SubmissionIntakeService:
         gate_held: bool = False,
         num_trials: int | None = None,
         loss_unit: str | None = None,
+        event_catalog_id: str | None = None,
+        region: str | None = None,
+        peril: str | None = None,
+        vendor: str | None = None,
+        event_rate_bytes: bytes | None = None,
+        event_rate_filename: str | None = None,
     ) -> SubmissionDraftOut:
         """Process one submission file through the unified pipeline and save a PENDING_REVIEW draft.
 
@@ -1714,6 +1720,12 @@ class SubmissionIntakeService:
                 refresh_notes=refresh_notes,
                 num_trials=num_trials,
                 loss_unit=loss_unit,
+                event_catalog_id=event_catalog_id,
+                region=region,
+                peril=peril,
+                vendor=vendor,
+                event_rate_bytes=event_rate_bytes,
+                event_rate_filename=event_rate_filename,
             )
         with ingest_lock:
             return self._ingest_file_holding_gate(
@@ -1735,6 +1747,12 @@ class SubmissionIntakeService:
                 refresh_notes=refresh_notes,
                 num_trials=num_trials,
                 loss_unit=loss_unit,
+                event_catalog_id=event_catalog_id,
+                region=region,
+                peril=peril,
+                vendor=vendor,
+                event_rate_bytes=event_rate_bytes,
+                event_rate_filename=event_rate_filename,
             )
 
     def _ingest_file_holding_gate(
@@ -1758,6 +1776,12 @@ class SubmissionIntakeService:
         refresh_notes: bool = True,
         num_trials: int | None = None,
         loss_unit: str | None = None,
+        event_catalog_id: str | None = None,
+        region: str | None = None,
+        peril: str | None = None,
+        vendor: str | None = None,
+        event_rate_bytes: bytes | None = None,
+        event_rate_filename: str | None = None,
     ) -> SubmissionDraftOut:
         """Ingest one file. Caller holds the one-at-a-time slot.
 
@@ -1843,6 +1867,20 @@ class SubmissionIntakeService:
         overall_conf = parsed.overall_confidence
 
         # YELT / ELT modelling files skip any LLM and go directly through existing SimSetStore ingest
+        if event_rate_bytes and parsed.file_kind == IntakeFileKind.YELT:
+            from app.services.event_rates import store_event_rate_table
+
+            catalog_for_rates = (event_catalog_id or "").strip()
+            if not catalog_for_rates:
+                raise ValueError(
+                    "An event-rate / event-info table needs a vendor catalogue id. Declare the catalogue on the upload."
+                )
+            store_event_rate_table(
+                catalog_id=catalog_for_rates,
+                raw_bytes=event_rate_bytes,
+                filename=event_rate_filename or "event_rates.csv",
+                vendor=vendor,
+            )
         if parsed.file_kind == IntakeFileKind.YELT and parsed.yelt_spec is not None:
             spec = parsed.yelt_spec
             declared_trials = num_trials if num_trials not in (None, 0) else spec.num_trials
@@ -1854,17 +1892,20 @@ class SubmissionIntakeService:
                 raw_bytes=raw_bytes,
                 filename=filename,
                 name=f"Submission YELT — {Path(filename).stem}",
-                event_catalog_id="SUBMISSION_YELT",
+                event_catalog_id=(event_catalog_id or "").strip() or "SUBMISSION_YELT",
                 num_trials=declared_trials,
                 currency=spec.currency,
-                trial_col=spec.trial_col,
-                event_col=spec.event_col,
+                trial_col=spec.trial_col or "trial_id",
+                event_col=spec.event_col or "event_id",
                 loss_col=spec.loss_col,
                 day_col=spec.day_col,
                 region_peril_col=spec.region_peril_col,
                 default_region_peril=spec.default_region_peril,
                 is_industry_catalog=False,
                 lineage=self.lineage,
+                region=region,
+                peril=peril,
+                vendor=vendor,
                 loss_unit=loss_unit or spec.loss_unit,
             )
             sim_set_id = sim_detail.sim_set_id
@@ -1892,14 +1933,40 @@ class SubmissionIntakeService:
                     header_unit=spec.loss_unit,
                     column_unit=None,
                 )
+            catalog_id = (event_catalog_id or "").strip()
+            if event_rate_bytes:
+                from app.services.event_rates import store_event_rate_table
+
+                if not catalog_id:
+                    raise ValueError(
+                        "An event-rate table needs a vendor catalogue id so the ELT can be paired. "
+                        "Declare the catalogue on the upload."
+                    )
+                store_event_rate_table(
+                    catalog_id=catalog_id,
+                    raw_bytes=event_rate_bytes,
+                    filename=event_rate_filename or "event_rates.csv",
+                    vendor=vendor,
+                )
+            if spec.needs_rate_table and not catalog_id:
+                raise ValueError(
+                    "This ELT has no Rate column. Declare the vendor catalogue id and upload the "
+                    "matching event-rate table. Rates are not invented."
+                )
+            if not catalog_id:
+                # Unrelated drop-in ELTs must not share one occurrence set.
+                catalog_id = f"SUBMISSION_ELT_{uuid.uuid4().hex[:10]}"
             sim_detail = self.sim_store.ingest_elt(
                 EltIngestRequest(
                     name=f"Submission ELT — {Path(filename).stem}",
-                    event_catalog_id="SUBMISSION_ELT",
+                    event_catalog_id=catalog_id,
                     num_trials=spec.num_trials,
                     currency=spec.currency,
                     rows=spec.rows,
                     loss_unit=resolved_unit,
+                    region=region,
+                    peril=peril,
+                    vendor=vendor,
                 ),
                 self.lineage,
             )

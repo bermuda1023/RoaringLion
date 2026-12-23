@@ -114,6 +114,18 @@ class SimSetRecord(Base):
     parquet_path: Mapped[str] = mapped_column(String(400))
     content_hash: Mapped[str] = mapped_column(String(32))
     is_industry_catalog: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), index=True)
+    # Ordered region-peril keys that parquet rp_id values index. Empty means house REGION_PERILS.
+    rp_keys_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class EventRateTableRecord(Base):
+    __tablename__ = "event_rate_tables"
+
+    catalog_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    vendor: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    parquet_path: Mapped[str] = mapped_column(String(400))
+    event_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 

@@ -15,7 +15,12 @@ export function SimSetCatalog() {
   const [rpCol, setRpCol] = useState('');
   const [numTrials, setNumTrials] = useState<number | ''>('');
   const [lossUnit, setLossUnit] = useState('');
+  const [catalogId, setCatalogId] = useState('RMS_CATALOG');
+  const [region, setRegion] = useState('');
+  const [peril, setPeril] = useState('');
+  const [vendor, setVendor] = useState('RMS');
   const [file, setFile] = useState<File | null>(null);
+  const [rateFile, setRateFile] = useState<File | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [sort, setSort] = useState<TableSort | null>(null);
   const onSort = (column: string) => setSort((current) => toggleSort(current, column));
@@ -51,13 +56,18 @@ export function SimSetCatalog() {
       const fd = new FormData();
       fd.append('file', file);
       fd.append('name', name);
+      fd.append('event_catalog_id', catalogId.trim() || 'SYNTH_CAT_V1');
       fd.append('num_trials', String(numTrials === '' ? '' : numTrials));
       fd.append('trial_col', trialCol);
       fd.append('event_col', eventCol);
       fd.append('loss_col', lossCol);
       fd.append('region_peril_col', rpCol);
       fd.append('loss_unit', lossUnit);
-      return api.ingestYeltFile(fd);
+      if (region.trim()) fd.append('region', region.trim());
+      if (peril.trim()) fd.append('peril', peril.trim());
+      if (vendor.trim()) fd.append('vendor', vendor.trim());
+      if (rateFile) fd.append('event_rate_file', rateFile);
+      return api.ingestLossFile(fd);
     },
     onSuccess: (detail) => {
       setWarnings(detail.warnings ?? []);
@@ -72,9 +82,9 @@ export function SimSetCatalog() {
     onMutate: () => setWarnings([]),
     mutationFn: () =>
       api.ingestElt({
-        name: 'Sample Vendor ELT -> 50k YELT',
+        name: 'Sample Vendor ELT -> 100k YELT',
         eventCatalogId: 'SYNTH_CAT_V1',
-        numTrials: 50000,
+        numTrials: 100000,
         currency: 'USD',
         seed: 2027,
         lossUnit: 'USD_M',
@@ -99,7 +109,7 @@ export function SimSetCatalog() {
         <div className="card-title">
           <span>Registered Simulation Sets</span>
           <button className="btn" onClick={() => sampleEltMut.mutate()}>
-            Simulate Sample ELT → 50k YELT
+            Simulate Sample ELT → 100k YELT
           </button>
         </div>
         <div className="table-wrap"><table>
@@ -146,48 +156,45 @@ export function SimSetCatalog() {
 
       <div className="card">
         <div className="card-title">
-          <span>Upload Event Loss Table</span>
+          <span>Upload ELT, PLT, or YELT/YLT</span>
         </div>
         <p style={{ margin: '0 0 8px', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-          Declare the catalogue trial count and whether losses are dollars, millions, or billions.
-          A YELT may omit years with no loss. Amounts are never rescaled from their size.
+          CSV or Parquet. RMS ELT headers such as EventID, Loss, Standard Deviation Independent,
+          Standard Deviation Correlated, and Exposure are recognised. Declare dollars, thousands,
+          millions, or billions. Amounts are never rescaled from their size. An ELT without Rate
+          needs the matching event-rate table for the same catalogue. Vendor ELTs simulate to
+          100,000 years on the platform.
         </p>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <input type="file" aria-label="Event loss table file" accept=".csv,.parquet" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+          <input type="file" aria-label="Event rate table file" accept=".csv,.parquet" onChange={(e) => setRateFile(e.target.files?.[0] ?? null)} />
           <input aria-label="Simulation set name" value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="Simulation Set Name" style={{ width: 180 }} />
-          <input aria-label="Trial column" value={trialCol} autoComplete="off" onChange={(e) => setTrialCol(e.target.value)} placeholder="e.g. trial_id" style={{ width: 110 }} />
-          <input aria-label="Event column" value={eventCol} autoComplete="off" onChange={(e) => setEventCol(e.target.value)} placeholder="e.g. event_id" style={{ width: 110 }} />
-          <input aria-label="Loss column" value={lossCol} autoComplete="off" onChange={(e) => setLossCol(e.target.value)} placeholder="e.g. loss_m" style={{ width: 130 }} />
-          <input aria-label="Region peril column" value={rpCol} autoComplete="off" onChange={(e) => setRpCol(e.target.value)} placeholder="e.g. region_peril_key" style={{ width: 160 }} />
+          <input aria-label="Vendor catalogue id" value={catalogId} autoComplete="off" onChange={(e) => setCatalogId(e.target.value)} placeholder="Catalogue id" style={{ width: 140 }} />
+          <input aria-label="Vendor" value={vendor} autoComplete="off" onChange={(e) => setVendor(e.target.value)} placeholder="RMS or AIR" style={{ width: 90 }} />
+          <input aria-label="Region" value={region} autoComplete="off" onChange={(e) => setRegion(e.target.value)} placeholder="Region e.g. US-HI" style={{ width: 120 }} />
+          <input aria-label="Peril" value={peril} autoComplete="off" onChange={(e) => setPeril(e.target.value)} placeholder="Peril e.g. WS" style={{ width: 90 }} />
+          <input aria-label="Trial column" value={trialCol} autoComplete="off" onChange={(e) => setTrialCol(e.target.value)} placeholder="Year / trial (YELT)" style={{ width: 130 }} />
+          <input aria-label="Event column" value={eventCol} autoComplete="off" onChange={(e) => setEventCol(e.target.value)} placeholder="EventID" style={{ width: 110 }} />
+          <input aria-label="Loss column" value={lossCol} autoComplete="off" onChange={(e) => setLossCol(e.target.value)} placeholder="Loss" style={{ width: 110 }} />
+          <input aria-label="Region peril column" value={rpCol} autoComplete="off" onChange={(e) => setRpCol(e.target.value)} placeholder="region_peril_key" style={{ width: 150 }} />
           <input
             type="number"
             aria-label="Number of trials"
             value={numTrials}
-            placeholder="Trials"
+            placeholder="YELT trials"
             onChange={(e) => setNumTrials(e.target.value.trim() === '' ? '' : Number(e.target.value))}
-            style={{ width: 85 }}
+            style={{ width: 100 }}
           />
           <select aria-label="Loss unit" value={lossUnit} onChange={(e) => setLossUnit(e.target.value)}>
             <option value="">Loss unit</option>
             <option value="USD_M">Millions ($M)</option>
+            <option value="USD_K">Thousands ($K)</option>
             <option value="USD">Dollars</option>
             <option value="USD_B">Billions ($B)</option>
           </select>
           <button
             className="btn"
-            disabled={
-              !file ||
-              uploadMut.isPending ||
-              !name.trim() ||
-              !trialCol.trim() ||
-              !eventCol.trim() ||
-              !lossCol.trim() ||
-              !rpCol.trim() ||
-              numTrials === '' ||
-              !Number.isFinite(numTrials) ||
-              numTrials <= 0 ||
-              !lossUnit
-            }
+            disabled={!file || uploadMut.isPending || !name.trim() || !lossUnit || !catalogId.trim()}
             onClick={() => uploadMut.mutate()}
           >
             {uploadMut.isPending ? 'Ingesting...' : 'Ingest to Parquet'}

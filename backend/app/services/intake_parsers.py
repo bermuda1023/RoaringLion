@@ -75,20 +75,30 @@ IMAGE_INTAKE_EXTS = {
     ".avif",
 }
 
-_TRIAL_COLS = {"trial_id", "trial", "sim_year", "simulation_year", "year_id"}
+_TRIAL_COLS = {"trial_id", "trial", "sim_year", "simulation_year", "year_id", "year", "yearid", "period", "period_id"}
 _EVENT_COLS = {"event_id", "eventid", "event", "evt_id"}
 _LOSS_COLS = {
     "loss_amount", "loss", "gross_loss", "ground_up_loss", "gu_loss", "amount",
     "loss_m", "loss_amount_m", "loss_usd_m", "loss_millions",
     "loss_usd", "loss_amount_usd", "loss_dollars",
+    "loss_k", "loss_usd_k", "loss_amount_k",
     "loss_b", "loss_bn", "loss_amount_b", "industry_loss_b",
 }
 _DAY_COLS = {"day_of_year", "day", "doy", "event_day"}
 _RP_COLS = {"region_peril_key", "region_peril", "regionperil", "peril_region", "zone_peril"}
 _RATE_COLS = {"annual_rate", "rate", "frequency", "freq", "annual_frequency"}
-_MEAN_COLS = {"mean_loss", "mean", "expected_loss", "avg_loss", "loss_mean", "mean_loss_m", "mean_loss_usd", "mean_loss_b"}
-_SD_INDEP_COLS = {"sd_indep", "sdi", "std_indep", "sd_independent"}
-_SD_CORR_COLS = {"sd_corr", "sdc", "std_corr", "sd_correlated"}
+_MEAN_COLS = {
+    "mean_loss", "mean", "expected_loss", "avg_loss", "loss_mean",
+    "mean_loss_m", "mean_loss_usd", "mean_loss_k", "mean_loss_usd_k", "mean_loss_b",
+}
+_SD_INDEP_COLS = {
+    "sd_indep", "sdi", "std_indep", "sd_independent", "stddevi",
+    "standard_deviation_independent", "independent_standard_deviation",
+}
+_SD_CORR_COLS = {
+    "sd_corr", "sdc", "std_corr", "sd_correlated", "stddevc",
+    "standard_deviation_correlated", "correlated_standard_deviation",
+}
 _MAX_LOSS_COLS = {"max_loss", "exp_value", "exposure", "max_payout"}
 
 _CANONICAL_RP_SET = set(REGION_PERILS)
@@ -143,8 +153,10 @@ class DetectedYeltSpec:
 class DetectedEltSpec:
     rows: list[EltRowInput]
     currency: str = "USD"
-    num_trials: int = 10_000
+    num_trials: int = 100_000
     loss_unit: str | None = None
+    vendor_elt: bool = False
+    needs_rate_table: bool = False
 
 
 @dataclass
@@ -165,6 +177,187 @@ def _find_col(col_map: dict[str, str], candidates: set[str]) -> str | None:
         if c in col_map:
             return col_map[c]
     return None
+
+
+def _header_is_vendor_elt(col_map: dict[str, str]) -> bool:
+    names = set(col_map)
+    rms_sd = bool(names & {
+        "standard_deviation_independent",
+        "standard_deviation_correlated",
+        "stddevi",
+        "stddevc",
+    })
+    return rms_sd or ("exposure" in names and bool(names & _EVENT_COLS) and bool(names & _LOSS_COLS))
+
+
+def _looks_like_modelling_header(col_map: dict[str, str]) -> bool:
+    names = set(col_map)
+    has_event = bool(names & _EVENT_COLS)
+    has_trial = bool(names & _TRIAL_COLS)
+    has_loss = bool(names & _LOSS_COLS) or bool(names & _MEAN_COLS)
+    has_rate = bool(names & _RATE_COLS)
+    return (has_event and has_loss) or (has_trial and has_loss) or (has_event and has_rate)
+
+
+def _parse_elt_rows(
+    parsed_rows: list[dict[str, str]],
+    *,
+    event_col: str,
+    rate_col: str | None,
+    val_col: str,
+    sd_i_col: str | None,
+    sd_c_col: str | None,
+    max_col: str | None,
+    day_col: str | None,
+    rp_col: str | None,
+    vendor_elt: bool,
+) -> list[EltRowInput]:
+    rows: list[EltRowInput] = []
+    elt_num_trials = 100_000
+    cumulative_rate = 0.0
+    if len(parsed_rows) > MAX_ELT_ROWS:
+        raise ValueError(
+            f"This ELT has more than {MAX_ELT_ROWS:,} rows. Split the catalogue and upload again."
+        )
+    for idx, row in enumerate(parsed_rows):
+        try:
+            ev_id = int(float(row[event_col]))
+            mean = float(row[val_col])
+            rate = float(row[rate_col]) if rate_col else 0.0
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ValueError(
+                f"ELT row {idx + 2} has a blank or non-numeric EventID, Rate, or Loss. "
+                "Fix the row and upload the full catalogue again."
+            ) from exc
+        if rate_col and rate <= 0:
+            continue
+        if mean < 0:
+            raise ValueError(
+                f"ELT row {idx + 2} has a negative mean_loss ({mean}). "
+                "Use zero or positive losses and upload again."
+            )
+        if rate_col and (not (rate == rate) or rate > MAX_ELT_ANNUAL_RATE):
+            raise ValueError(
+                f"ELT annual_rate ({rate}) exceeds the maximum allowed rate ({MAX_ELT_ANNUAL_RATE:g} events/year)."
+            )
+        if rate_col:
+            cumulative_rate += rate
+            if cumulative_rate * elt_num_trials > MAX_ELT_EXPECTED_EVENTS:
+                raise ValueError(
+                    f"ELT expected simulated events ({cumulative_rate * elt_num_trials:,.0f}) exceeds the maximum allowed ({MAX_ELT_EXPECTED_EVENTS:,})."
+                )
+        sdi = _safe_float(row.get(sd_i_col), 0.0) if sd_i_col else 0.0
+        sdc = _safe_float(row.get(sd_c_col), 0.0) if sd_c_col else 0.0
+        mx = _safe_float(row.get(max_col), None) if max_col else None
+        if not rp_col:
+            if vendor_elt:
+                rp = ""
+            else:
+                raise ValueError(
+                    "The ELT has no region-peril column. Add region_peril_key such as US-FL-WS or US-HI-WS, "
+                    "or declare the region and peril on the upload. Rows are not mapped to US-FL-WS by default."
+                )
+        else:
+            rp = str(row.get(rp_col) or "").strip()
+            if rp:
+                require_known_region_peril(rp, row_label=f"ELT row {idx + 2}")
+        if day_col:
+            day = int(_safe_float(row.get(day_col), 0.0) or 0)
+            if day and not 1 <= day <= 365:
+                raise ValueError(f"ELT row {idx + 2}: day_of_year must be between 1 and 365")
+        elif vendor_elt:
+            # 0 means the event-info table must supply the day. Never default a vendor ELT to 240.
+            day = 0
+        else:
+            day = 240
+        rows.append(
+            EltRowInput(
+                event_id=ev_id,
+                annual_rate=rate,
+                mean_loss=mean,
+                sd_indep=sdi or 0.0,
+                sd_corr=sdc or 0.0,
+                max_loss=mx,
+                region_peril_key=rp,
+                day_of_year=day if day else (0 if vendor_elt else 240),
+            )
+        )
+    return rows
+
+
+def _detect_parquet_modelling(
+    raw_bytes: bytes,
+) -> tuple[IntakeFileKind | None, DetectedYeltSpec | None, DetectedEltSpec | None]:
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(io.BytesIO(raw_bytes))
+    names = list(pf.schema_arrow.names)
+    col_map = {_norm_col(n): n for n in names}
+    trial_col = _find_col(col_map, _TRIAL_COLS)
+    event_col = _find_col(col_map, _EVENT_COLS)
+    loss_col = _find_col(col_map, _LOSS_COLS)
+    rate_col = _find_col(col_map, _RATE_COLS)
+    mean_col = _find_col(col_map, _MEAN_COLS)
+    sd_i_col = _find_col(col_map, _SD_INDEP_COLS)
+    sd_c_col = _find_col(col_map, _SD_CORR_COLS)
+    max_col = _find_col(col_map, _MAX_LOSS_COLS)
+    day_col = _find_col(col_map, _DAY_COLS)
+    rp_col = _find_col(col_map, _RP_COLS)
+    vendor_elt = _header_is_vendor_elt(col_map) or (bool(event_col) and not trial_col and not rate_col)
+
+    if event_col and not trial_col and (rate_col or mean_col or loss_col) and (rate_col or sd_i_col or sd_c_col or max_col or vendor_elt):
+        table = pf.read()
+        parsed = [
+            {name: ("" if row.get(name) is None else str(row.get(name))) for name in names}
+            for row in table.to_pylist()
+        ]
+        del table
+        val_col = mean_col or loss_col
+        if not val_col:
+            raise ValueError("ELT requires EventID and Loss (or mean_loss).")
+        rows = _parse_elt_rows(
+            parsed,
+            event_col=event_col,
+            rate_col=rate_col,
+            val_col=val_col,
+            sd_i_col=sd_i_col,
+            sd_c_col=sd_c_col,
+            max_col=max_col,
+            day_col=day_col,
+            rp_col=rp_col,
+            vendor_elt=vendor_elt or not rate_col,
+        )
+        if not rows:
+            raise ValueError("The ELT has no usable event rows.")
+        header_unit = unit_from_header(val_col)
+        return (
+            IntakeFileKind.ELT,
+            None,
+            DetectedEltSpec(
+                rows=rows,
+                num_trials=100_000,
+                loss_unit=header_unit,
+                vendor_elt=True,
+                needs_rate_table=not rate_col,
+            ),
+        )
+    if (trial_col or event_col) and loss_col:
+        spec = _detect_parquet_yelt(raw_bytes)
+        if trial_col:
+            spec.trial_col = trial_col
+        if event_col:
+            spec.event_col = event_col
+        spec.loss_col = loss_col
+        spec.day_col = day_col
+        spec.region_peril_col = rp_col
+        return IntakeFileKind.YELT, spec, None
+    if _looks_like_modelling_header(col_map):
+        raise ValueError(
+            "This Parquet file looks like an ELT, PLT, or YELT, but the required columns could not be read. "
+            "An ELT needs EventID and Loss, plus Rate or a stored event-rate table. "
+            "A failed ELT is not treated as a claims listing."
+        )
+    return None, None, None
 
 
 def _detect_parquet_yelt(raw_bytes: bytes) -> DetectedYeltSpec:
@@ -293,70 +486,28 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
             None,
         )
 
-    # ELT: has event_id + annual_rate + mean_loss (or loss)
-    if event_col and rate_col and (mean_col or loss_col):
+    sd_i_col = _find_col(col_map, _SD_INDEP_COLS)
+    sd_c_col = _find_col(col_map, _SD_CORR_COLS)
+    max_col = _find_col(col_map, _MAX_LOSS_COLS)
+    vendor_elt = _header_is_vendor_elt(col_map) or (bool(event_col) and not trial_col and not rate_col and bool(loss_col or mean_col))
+
+    # ELT: EventID + Loss/mean. Rate may be absent when an event-rate table will be paired.
+    if event_col and not trial_col and (mean_col or loss_col) and (rate_col or vendor_elt or sd_i_col or sd_c_col or max_col):
         val_col = mean_col or loss_col
         assert val_col is not None
-        sd_i_col = _find_col(col_map, _SD_INDEP_COLS)
-        sd_c_col = _find_col(col_map, _SD_CORR_COLS)
-        max_col = _find_col(col_map, _MAX_LOSS_COLS)
-        rows: list[EltRowInput] = []
-        elt_num_trials = 10_000
-        cumulative_rate = 0.0
         header_rows, parsed_rows = parse_csv_rows(raw_bytes)
-        if len(parsed_rows) > MAX_ELT_ROWS:
-            raise ValueError(
-                f"This ELT has more than {MAX_ELT_ROWS:,} rows. Split the catalogue and upload again."
-            )
-        for idx, row in enumerate(parsed_rows):
-            try:
-                ev_id = int(float(row[event_col]))
-                rate = float(row[rate_col])
-                mean = float(row[val_col])
-            except (TypeError, ValueError, KeyError) as exc:
-                raise ValueError(
-                    f"ELT row {idx + 2} has a blank or non-numeric event_id, annual_rate, or mean loss. "
-                    "Fix the row and upload the full catalogue again."
-                ) from exc
-            if rate <= 0:
-                continue
-            if mean < 0:
-                raise ValueError(
-                    f"ELT row {idx + 2} has a negative mean_loss ({mean}). "
-                    "Use zero or positive losses and upload again."
-                )
-            if not (rate == rate) or rate > MAX_ELT_ANNUAL_RATE:
-                raise ValueError(
-                    f"ELT annual_rate ({rate}) exceeds the maximum allowed rate ({MAX_ELT_ANNUAL_RATE:g} events/year)."
-                )
-            cumulative_rate += rate
-            if cumulative_rate * elt_num_trials > MAX_ELT_EXPECTED_EVENTS:
-                raise ValueError(
-                    f"ELT expected simulated events ({cumulative_rate * elt_num_trials:,.0f}) exceeds the maximum allowed ({MAX_ELT_EXPECTED_EVENTS:,})."
-                )
-            sdi = _safe_float(row.get(sd_i_col), 0.0) if sd_i_col else 0.0
-            sdc = _safe_float(row.get(sd_c_col), 0.0) if sd_c_col else 0.0
-            mx = _safe_float(row.get(max_col), None) if max_col else None
-            if not rp_col:
-                raise ValueError(
-                    "The ELT has no region-peril column. Add region_peril_key such as US-FL-WS. "
-                    "Rows are not mapped to US-FL-WS by default."
-                )
-            rp = str(row.get(rp_col) or "").strip()
-            require_known_region_peril(rp, row_label=f"ELT row {idx + 2}")
-            day = int(_safe_float(row.get(day_col), 240.0) or 240) if day_col else 240
-            rows.append(
-                EltRowInput(
-                    event_id=ev_id,
-                    annual_rate=rate,
-                    mean_loss=mean,
-                    sd_indep=sdi or 0.0,
-                    sd_corr=sdc or 0.0,
-                    max_loss=mx,
-                    region_peril_key=rp,
-                    day_of_year=max(1, min(365, day)),
-                )
-            )
+        rows = _parse_elt_rows(
+            parsed_rows,
+            event_col=event_col,
+            rate_col=rate_col,
+            val_col=val_col,
+            sd_i_col=sd_i_col,
+            sd_c_col=sd_c_col,
+            max_col=max_col,
+            day_col=day_col,
+            rp_col=rp_col,
+            vendor_elt=vendor_elt or not rate_col,
+        )
         if rows:
             header_unit = unit_from_header(val_col)
             column_unit = declared_unit_from_rows(parsed_rows, header_rows)
@@ -366,7 +517,48 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
                     "Use one unit on the column name and any loss_unit column."
                 )
             elt_unit = column_unit or header_unit
-            return IntakeFileKind.ELT, None, DetectedEltSpec(rows=rows, num_trials=10_000, loss_unit=elt_unit)
+            return (
+                IntakeFileKind.ELT,
+                None,
+                DetectedEltSpec(
+                    rows=rows,
+                    num_trials=100_000,
+                    loss_unit=elt_unit,
+                    vendor_elt=vendor_elt or not rate_col,
+                    needs_rate_table=not rate_col,
+                ),
+            )
+        raise ValueError("The ELT has no usable event rows.")
+
+    # AIR YLT / RMS PLT: year or period + loss, EventID optional.
+    if trial_col and loss_col and not event_col:
+        header_rows, rows = parse_csv_rows(raw_bytes)
+        declared_trials = declared_trial_count_from_rows(rows, header_rows)
+        declared_unit = declared_unit_from_rows(rows, header_rows) or unit_from_header(loss_col)
+        default_rp = ""
+        if rp_col and rows and rows[0].get(rp_col):
+            default_rp = str(rows[0][rp_col]).strip()
+        return (
+            IntakeFileKind.YELT,
+            DetectedYeltSpec(
+                trial_col=trial_col,
+                event_col="",
+                loss_col=loss_col,
+                day_col=day_col,
+                region_peril_col=rp_col,
+                default_region_peril=default_rp,
+                num_trials=declared_trials,
+                loss_unit=declared_unit,
+            ),
+            None,
+        )
+
+    if _looks_like_modelling_header(col_map):
+        raise ValueError(
+            "This file looks like an ELT, PLT, or YELT, but the required columns could not be read. "
+            "An ELT needs EventID and Loss, plus Rate or a stored event-rate table. "
+            "A failed ELT is not treated as a claims listing."
+        )
 
     return None, None, None
 
@@ -2023,11 +2215,22 @@ def parse_submission_bytes(
     ext = Path(filename).suffix.lower()
 
     if ext == ".parquet":
-        spec = _detect_parquet_yelt(raw_bytes)
-        return ParsedSubmissionFile(
-            file_kind=IntakeFileKind.YELT,
-            yelt_spec=spec,
-            overall_confidence=0.98,
+        kind, yelt_spec, elt_spec = _detect_parquet_modelling(raw_bytes)
+        if kind == IntakeFileKind.YELT and yelt_spec is not None:
+            return ParsedSubmissionFile(
+                file_kind=IntakeFileKind.YELT,
+                yelt_spec=yelt_spec,
+                overall_confidence=0.98,
+            )
+        if kind == IntakeFileKind.ELT and elt_spec is not None:
+            return ParsedSubmissionFile(
+                file_kind=IntakeFileKind.ELT,
+                elt_spec=elt_spec,
+                overall_confidence=0.96,
+            )
+        raise ValueError(
+            "This Parquet file is not a recognised ELT, PLT, or YELT. "
+            "A failed modelling file is not treated as a claims listing."
         )
 
     if ext == ".csv":
@@ -2043,6 +2246,18 @@ def parse_submission_bytes(
                 file_kind=IntakeFileKind.ELT,
                 elt_spec=elt_spec,
                 overall_confidence=0.96,
+            )
+        sample = raw_bytes[:65_536].decode("utf-8-sig", errors="replace")
+        reader = csv.reader(io.StringIO(sample))
+        try:
+            header = next(reader)
+        except StopIteration:
+            header = []
+        col_map = {_norm_col(h): h for h in header if h and h.strip()}
+        if _looks_like_modelling_header(col_map):
+            raise ValueError(
+                "This CSV looks like an ELT, PLT, or YELT, but it could not be parsed. "
+                "A failed modelling file is not treated as a claims listing."
             )
 
     if ext == ".pdf":

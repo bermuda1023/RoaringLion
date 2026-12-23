@@ -8,7 +8,7 @@ Generates:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -33,6 +33,14 @@ REGION_PERILS: list[str] = [
 RP_TO_ID: dict[str, int] = {k: i for i, k in enumerate(REGION_PERILS)}
 
 
+def rp_keys_for(table: "YeltTable") -> list[str]:
+    """Keys that this table's rp_id values index. House catalogues use REGION_PERILS."""
+    keys = getattr(table, "region_peril_keys", None)
+    if keys:
+        return list(keys)
+    return list(REGION_PERILS)
+
+
 @dataclass(slots=True)
 class YeltTable:
     sim_set_id: str
@@ -43,9 +51,11 @@ class YeltTable:
     trial_ids: np.ndarray       # uint32, sorted ascending (1..=num_trials)
     event_ids: np.ndarray       # uint64
     day_of_year: np.ndarray     # uint16
-    rp_ids: np.ndarray          # int32 (index into REGION_PERILS)
+    rp_ids: np.ndarray          # int32 (index into region_peril_keys, or REGION_PERILS when keys are unset)
     losses: np.ndarray          # float64 ($M)
     content_hash: str
+    # Ordered keys that rp_id indexes. None means the house REGION_PERILS list.
+    region_peril_keys: list[str] | None = field(default=None)
 
 
 def blank_yelt(*, num_trials: int, sim_set_id: str = "", currency: str = "USD") -> YeltTable:

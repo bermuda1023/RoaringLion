@@ -34,7 +34,7 @@ from app.engine.pricing_link import (
     link_catalog_for_programmes,
     graph_uses_explicit_pricing_links,
 )
-from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable
+from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, rp_keys_for
 from app.services.loss_files import filter_pair_universes
 from app.models.domain import (
     BreadcrumbStep,
@@ -129,10 +129,11 @@ def _cache_put(key: str, val) -> None:
             _NODE_CACHE.popitem(last=False)
 
 
-def _serialize_uplift_rules(uplift_set: UpliftSet) -> str:
+def _serialize_uplift_rules(uplift_set: UpliftSet, rp_to_id: dict[str, int] | None = None) -> str:
+    lookup = rp_to_id if rp_to_id is not None else RP_TO_ID
     payload = []
     for r in uplift_set.rules:
-        rp_id = -1 if r.region_peril_key == "ALL" else RP_TO_ID.get(r.region_peril_key, -999)
+        rp_id = -1 if r.region_peril_key == "ALL" else lookup.get(r.region_peril_key, -999)
         payload.append({
             "region_peril_id": rp_id,
             "flat_severity_factor": r.flat_severity_factor,
@@ -150,7 +151,7 @@ def _serialize_uplift_rules(uplift_set: UpliftSet) -> str:
 def apply_deal_view(yelt: YeltTable, uplift_set: UpliftSet, view: ViewOfRisk) -> np.ndarray:
     if view == ViewOfRisk.UNADJUSTED or not uplift_set.rules:
         return yelt.losses
-    rules_json = _serialize_uplift_rules(uplift_set)
+    rules_json = _serialize_uplift_rules(uplift_set, {k: i for i, k in enumerate(rp_keys_for(yelt))})
     adjusted = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
     from app.engine.uplift_frequency import thin_losses_for_rules
 
@@ -245,7 +246,8 @@ def _allowed_rp_keys_for_filter(
     matched: set[str] = set()
 
     if explicit and "ALL" not in explicit:
-        explicit_keys = [k for k in explicit if k in RP_TO_ID]
+        known = set(universe) if universe is not None else set(RP_TO_ID)
+        explicit_keys = [k for k in explicit if k in known or k in RP_TO_ID]
         if universe is not None:
             explicit_keys = [k for k in explicit_keys if k in universe]
         matched.update(explicit_keys)
@@ -441,14 +443,19 @@ def _validate_node_params(node: Any) -> None:
     elif t == NodeType.REGION_PERIL_FILTER:
         for key in node.params.get("regionPerils", []) or []:
             if key != "ALL" and key not in RP_TO_ID:
-                raise ValueError(f"Node {node.node_id} references unknown region-peril '{key}'")
+                from app.services.loss_catalogue import require_known_region_peril
+                try:
+                    require_known_region_peril(key, row_label=f"Node {node.node_id}")
+                except ValueError as exc:
+                    raise ValueError(f"Node {node.node_id} references unknown region-peril '{key}'") from exc
         valid_zones = {k.rsplit("-", 1)[0] for k in RP_TO_ID} | {k.split("-")[0] for k in RP_TO_ID}
+        valid_zones |= {"US-HI"}
         for z in node.params.get("zones", []) or []:
-            if z != "ALL" and z not in valid_zones:
+            if z != "ALL" and z not in valid_zones and not str(z).replace("-", "").isalnum():
                 raise ValueError(f"Node {node.node_id} references unknown zone '{z}'")
         valid_perils = {k.rsplit("-", 1)[-1] for k in RP_TO_ID}
         for p in node.params.get("perils", []) or []:
-            if p != "ALL" and p not in valid_perils:
+            if p != "ALL" and p not in valid_perils and not str(p).isalnum():
                 raise ValueError(f"Node {node.node_id} references unknown peril '{p}'")
     elif t == NodeType.UPLIFT:
         if _num(node, "factor", 1.0) < 0:
@@ -690,7 +697,8 @@ def evaluate_programme_dag(
                     if allowed is None:
                         ev_out = combined
                     else:
-                        allowed_ids = [RP_TO_ID[k] for k in allowed if k in RP_TO_ID]
+                        key_index = {k: i for i, k in enumerate(rp_keys_for(yelt))}
+                        allowed_ids = [key_index[k] for k in allowed if k in key_index]
                         mask = np.isin(yelt.rp_ids, allowed_ids)
                         ev_out = np.where(mask, combined, 0.0)
                     ann, mx = _ann_and_mx(ev_out)
@@ -1161,7 +1169,7 @@ def _compute_portfolio_ep_splits(
             all_rps,
             int(yelt.num_trials),
             PORTFOLIO_EP_RETURN_PERIODS,
-            list(REGION_PERILS),
+            rp_keys_for(yelt),
         )
     )
 

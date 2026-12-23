@@ -116,13 +116,13 @@ def test_unknown_elt_region_peril_is_rejected():
             "name": "Unknown peril ELT",
             "numTrials": 20,
             "lossUnit": "USD_M",
-            "rows": [{"eventId": 1, "annualRate": 0.1, "meanLoss": 10.0, "regionPerilKey": "NOT-A-CODE"}],
+            "rows": [{"eventId": 1, "annualRate": 0.1, "meanLoss": 10.0, "regionPerilKey": "???"}],
         },
     )
     assert res.status_code == 422, res.text
     detail = res.json()["detail"]
-    assert "NOT-A-CODE" in detail
-    assert "US-FL-WS" in detail
+    assert "???" in detail
+    assert "unusable" in detail.lower() or "region-peril" in detail.lower()
     assert _sim_ids() == before
 
 
@@ -206,10 +206,10 @@ def test_intake_sparse_yelt_loads_when_form_declares_trials_and_unit():
 
 def test_intake_unknown_elt_is_rejected_without_storing_a_set():
     before = _sim_ids()
-    elt = b"event_id,annual_rate,mean_loss_m,region_peril_key\n1,0.1,10.0,NOT-A-CODE\n"
+    elt = b"event_id,annual_rate,mean_loss_m,region_peril_key\n1,0.1,10.0,???\n"
     res = client.post("/api/intake/drop-in", files={"file": ("bad_elt.csv", elt, "text/csv")})
     assert res.status_code == 422, res.text
-    assert "NOT-A-CODE" in res.json()["detail"]
+    assert "???" in res.json()["detail"]
     assert _sim_ids() == before
 
 
@@ -236,7 +236,7 @@ def test_elt_drop_in_yelt_trial_field_does_not_change_simulation_length():
     assert res.status_code == 200, res.text
     draft = res.json()
     sim = next(s for s in client.get("/api/sim-sets").json() if s["simSetId"] == draft["simSetId"])
-    assert sim["numTrials"] == 10_000
+    assert sim["numTrials"] == 100_000
     client.post(f"/api/intake/drafts/{draft['draftId']}/discard")
 
 

@@ -26,6 +26,11 @@ export function SubmissionDropZone({
   const [error, setError] = useState<string | null>(null);
   const [lossUnit, setLossUnit] = useState('');
   const [numTrials, setNumTrials] = useState('');
+  const [catalogId, setCatalogId] = useState('');
+  const [region, setRegion] = useState('');
+  const [peril, setPeril] = useState('');
+  const [vendor, setVendor] = useState('');
+  const [rateFile, setRateFile] = useState<File | null>(null);
 
   const handleFiles = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
@@ -37,6 +42,11 @@ export function SubmissionDropZone({
         const draft = await intakeApi.uploadDropIn(file, programmeId, attachToProgramme, {
           lossUnit: lossUnit || undefined,
           numTrials: numTrials.trim() === '' ? undefined : Number(numTrials),
+          eventCatalogId: catalogId.trim() || undefined,
+          region: region.trim() || undefined,
+          peril: peril.trim() || undefined,
+          vendor: vendor.trim() || undefined,
+          eventRateFile: rateFile,
         });
         onDraftCreated(draft);
       }
@@ -122,6 +132,7 @@ export function SubmissionDropZone({
           >
             <option value="">Declare or use file header</option>
             <option value="USD_M">Millions ($M)</option>
+            <option value="USD_K">Thousands ($K)</option>
             <option value="USD">Dollars</option>
             <option value="USD_B">Billions ($B)</option>
           </select>
@@ -138,8 +149,59 @@ export function SubmissionDropZone({
             style={{ width: 120, marginLeft: 6 }}
           />
         </label>
+        <label style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Catalogue
+          <input
+            aria-label="Vendor catalogue id"
+            value={catalogId}
+            placeholder="RMS / AIR id"
+            onChange={(e) => setCatalogId(e.target.value)}
+            style={{ width: 120, marginLeft: 6 }}
+          />
+        </label>
+        <label style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Region
+          <input
+            aria-label="Declared region"
+            value={region}
+            placeholder="US-HI"
+            onChange={(e) => setRegion(e.target.value)}
+            style={{ width: 80, marginLeft: 6 }}
+          />
+        </label>
+        <label style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Peril
+          <input
+            aria-label="Declared peril"
+            value={peril}
+            placeholder="WS"
+            onChange={(e) => setPeril(e.target.value)}
+            style={{ width: 60, marginLeft: 6 }}
+          />
+        </label>
+        <label style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Vendor
+          <input
+            aria-label="Vendor"
+            value={vendor}
+            placeholder="RMS or AIR"
+            onChange={(e) => setVendor(e.target.value)}
+            style={{ width: 90, marginLeft: 6 }}
+          />
+        </label>
+        <label style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          Event-rate table
+          <input
+            aria-label="Event rate table file"
+            type="file"
+            accept=".csv,.parquet"
+            onChange={(e) => setRateFile(e.target.files?.[0] ?? null)}
+            style={{ marginLeft: 6 }}
+          />
+        </label>
         <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-          YELT and ELT uploads need a declared unit. Sparse YELTs also need the catalogue trial count. Amounts are never rescaled from size.
+          CSV or Parquet ELT, PLT, and YELT/YLT are accepted on the platform. Declare USD, USD_K, USD_M, or USD_B.
+          An ELT without Rate needs the catalogue id and event-rate table. Amounts are never rescaled from size.
         </span>
       </div>
       {error && (

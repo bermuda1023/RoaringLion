@@ -280,10 +280,24 @@ async def ingest_yelt_upload(
     peril: str | None = Form(None),
     vendor: str | None = Form(None),
     loss_unit: str | None = Form(None),
+    event_rate_file: UploadFile | None = File(None),
 ) -> SimSetDetail:
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file upload")
+    if event_rate_file is not None:
+        rate_raw = await event_rate_file.read()
+        if rate_raw:
+            from app.services.event_rates import store_event_rate_table
+            try:
+                store_event_rate_table(
+                    catalog_id=event_catalog_id,
+                    raw_bytes=rate_raw,
+                    filename=event_rate_file.filename or "event_rates.csv",
+                    vendor=vendor,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
     if len(raw) > 200_000_000:
         raise HTTPException(status_code=413, detail="Upload exceeds 200 MB limit")
     if num_trials is not None and not 1 <= num_trials <= 1_000_000:
@@ -317,6 +331,136 @@ async def ingest_yelt_upload(
     SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
     from app.services.calc_cache import mark_results_stale
 
+    mark_results_stale()
+    return detail
+
+
+@app.post("/api/sim-sets/event-rates")
+async def upload_event_rate_table(
+    file: UploadFile = File(...),
+    event_catalog_id: str = Form(...),
+    vendor: str | None = Form(None),
+) -> dict:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty event-rate table")
+    from app.services.event_rates import store_event_rate_table
+    try:
+        rates = store_event_rate_table(
+            catalog_id=event_catalog_id,
+            raw_bytes=raw,
+            filename=file.filename or "event_rates.csv",
+            vendor=vendor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"catalogId": event_catalog_id, "eventCount": len(rates)}
+
+
+@app.post("/api/sim-sets/ingest/file", response_model=SimSetDetail)
+async def ingest_loss_file(
+    file: UploadFile = File(...),
+    name: str = Form(...),
+    event_catalog_id: str = Form("SYNTH_CAT_V1"),
+    num_trials: int | None = Form(None),
+    currency: str = Form("USD"),
+    trial_col: str = Form(""),
+    event_col: str = Form(""),
+    loss_col: str = Form(""),
+    day_col: str | None = Form(None),
+    region_peril_col: str | None = Form(None),
+    default_region_peril: str = Form(""),
+    is_industry_catalog: bool = Form(False),
+    region: str | None = Form(None),
+    peril: str | None = Form(None),
+    vendor: str | None = Form(None),
+    loss_unit: str | None = Form(None),
+    event_rate_file: UploadFile | None = File(None),
+) -> SimSetDetail:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty file upload")
+    if event_rate_file is not None:
+        rate_raw = await event_rate_file.read()
+        if rate_raw:
+            from app.services.event_rates import store_event_rate_table
+            try:
+                store_event_rate_table(
+                    catalog_id=event_catalog_id,
+                    raw_bytes=rate_raw,
+                    filename=event_rate_file.filename or "event_rates.csv",
+                    vendor=vendor,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from app.models.intake import IntakeFileKind
+    from app.models.phase1 import EltIngestRequest
+    from app.services.intake_parsers import parse_submission_bytes
+
+    try:
+        parsed = parse_submission_bytes(raw, filename=file.filename or "upload.csv")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if parsed.file_kind == IntakeFileKind.ELT and parsed.elt_spec is not None:
+        spec = parsed.elt_spec
+        req = EltIngestRequest(
+            name=name,
+            event_catalog_id=event_catalog_id,
+            num_trials=100_000,
+            currency=currency,
+            rows=spec.rows,
+            loss_unit=loss_unit or spec.loss_unit,
+            region=region,
+            peril=peril,
+            vendor=vendor,
+            is_industry_catalog=is_industry_catalog,
+        )
+        try:
+            detail = await asyncio.to_thread(run_exclusive, lambda: SIM_STORE.ingest_elt(req, LINEAGE))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
+        from app.services.calc_cache import mark_results_stale
+        mark_results_stale()
+        return detail
+
+    if parsed.file_kind != IntakeFileKind.YELT or parsed.yelt_spec is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Upload a CSV or Parquet ELT, PLT, or YELT/YLT. A failed modelling file is not treated as claims.",
+        )
+    spec = parsed.yelt_spec
+    declared_trials = num_trials if num_trials not in (None, 0) else spec.num_trials
+
+    def _ingest_yelt() -> SimSetDetail:
+        return SIM_STORE.ingest_yelt_bytes(
+            raw_bytes=raw,
+            filename=file.filename or "upload.csv",
+            name=name,
+            event_catalog_id=event_catalog_id,
+            num_trials=declared_trials,
+            currency=currency,
+            trial_col=trial_col or spec.trial_col or "trial_id",
+            event_col=event_col or spec.event_col or "event_id",
+            loss_col=loss_col or spec.loss_col or "loss_amount",
+            day_col=day_col or spec.day_col,
+            region_peril_col=region_peril_col or spec.region_peril_col,
+            default_region_peril=default_region_peril or spec.default_region_peril,
+            is_industry_catalog=is_industry_catalog,
+            lineage=LINEAGE,
+            region=region,
+            peril=peril,
+            vendor=vendor,
+            loss_unit=loss_unit or spec.loss_unit,
+        )
+
+    try:
+        detail = await asyncio.to_thread(run_exclusive, _ingest_yelt)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
+    from app.services.calc_cache import mark_results_stale
     mark_results_stale()
     return detail
 

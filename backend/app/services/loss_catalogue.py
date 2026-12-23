@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -18,9 +19,10 @@ from app.engine.sim_generator import RP_TO_ID
 
 # Stored kernel units: cedent catalogues in $M, industry catalogues in $B.
 UNIT_USD = "USD"
+UNIT_USD_K = "USD_K"
 UNIT_USD_M = "USD_M"
 UNIT_USD_B = "USD_B"
-ALLOWED_UNITS = {UNIT_USD, UNIT_USD_M, UNIT_USD_B}
+ALLOWED_UNITS = {UNIT_USD, UNIT_USD_K, UNIT_USD_M, UNIT_USD_B}
 
 # Warn when a declared $M / $B file looks like raw dollars. Never convert from this.
 CEDENT_DOLLAR_SCALE_WARN = 10_000.0
@@ -31,6 +33,12 @@ _UNIT_ALIASES = {
     "dollar": UNIT_USD,
     "dollars": UNIT_USD,
     "$": UNIT_USD,
+    "usd_k": UNIT_USD_K,
+    "usdk": UNIT_USD_K,
+    "k": UNIT_USD_K,
+    "thousand": UNIT_USD_K,
+    "thousands": UNIT_USD_K,
+    "$k": UNIT_USD_K,
     "usd_m": UNIT_USD_M,
     "usdm": UNIT_USD_M,
     "m": UNIT_USD_M,
@@ -56,6 +64,11 @@ _HEADER_UNIT = {
     "loss_amount_usd": UNIT_USD,
     "loss_dollars": UNIT_USD,
     "mean_loss_usd": UNIT_USD,
+    "loss_k": UNIT_USD_K,
+    "loss_usd_k": UNIT_USD_K,
+    "loss_amount_k": UNIT_USD_K,
+    "mean_loss_k": UNIT_USD_K,
+    "mean_loss_usd_k": UNIT_USD_K,
     "loss_b": UNIT_USD_B,
     "loss_bn": UNIT_USD_B,
     "loss_amount_b": UNIT_USD_B,
@@ -77,6 +90,9 @@ LOSS_COL_ALIASES = {
     "loss_usd",
     "loss_amount_usd",
     "loss_dollars",
+    "loss_k",
+    "loss_usd_k",
+    "loss_amount_k",
     "loss_b",
     "loss_bn",
     "loss_amount_b",
@@ -91,6 +107,8 @@ MEAN_COL_ALIASES = {
     "loss_mean",
     "mean_loss_m",
     "mean_loss_usd",
+    "mean_loss_k",
+    "mean_loss_usd_k",
     "mean_loss_b",
 }
 
@@ -141,8 +159,8 @@ def resolve_loss_unit(
     found = [u for u in (declared_n, header_n, column_n) if u]
     if not found:
         raise CatalogueError(
-            "Loss units are not declared. Confirm whether amounts are dollars, millions ($M), "
-            "or billions ($B) on the upload form, or name the column loss_m / mean_loss_m "
+            "Loss units are not declared. Confirm whether amounts are dollars, thousands ($K), "
+            "millions ($M), or billions ($B) on the upload form, or name the column loss_m / mean_loss_m "
             "(or add a loss_unit column). Amounts are never rescaled from their size."
         )
     if len(set(found)) > 1:
@@ -160,16 +178,20 @@ def convert_to_stored(amount: float, unit: str, *, industry: bool) -> float:
             return amount
         if unit == UNIT_USD_M:
             return amount / 1_000.0
+        if unit == UNIT_USD_K:
+            return amount / 1_000_000.0
         if unit == UNIT_USD:
             return amount / 1_000_000_000.0
     else:
         if unit == UNIT_USD_M:
             return amount
+        if unit == UNIT_USD_K:
+            return amount / 1_000.0
         if unit == UNIT_USD:
             return amount / 1_000_000.0
         if unit == UNIT_USD_B:
             return amount * 1_000.0
-    raise CatalogueError(f"Unknown loss unit '{unit}'. Use dollars, $M, or $B.")
+    raise CatalogueError(f"Unknown loss unit '{unit}'. Use dollars, $K, $M, or $B.")
 
 
 def size_warning(losses: Iterable[float], unit: str, *, industry: bool) -> str | None:
@@ -280,7 +302,7 @@ def declared_unit_from_rows(rows: list[dict[str, str]], header: list[str]) -> st
         unit = normalize_unit(raw)
         if not unit:
             raise CatalogueError(
-                f"CSV row {i} has an unknown loss unit '{raw}'. Use dollars, USD_M, or USD_B."
+                f"CSV row {i} has an unknown loss unit '{raw}'. Use dollars, USD_K, USD_M, or USD_B."
             )
         values.add(unit)
     if len(values) != 1:
@@ -340,19 +362,27 @@ def require_finite_non_negative(amount: float, *, row_label: str) -> float:
     return amount
 
 
+_VENDOR_RP = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$")
+
+
 def require_known_region_peril(code: str, *, row_label: str) -> str:
+    """Accept house codes and vendor region-peril keys such as US-HI-WS.
+
+    Blank codes are rejected. A vendor key is stored as given and is not mapped
+    onto US-FL-WS. House REGION_PERILS remains the synthetic book catalogue.
+    """
     key = (code or "").strip()
     if not key:
         raise CatalogueError(
-            f"{row_label} has no region-peril code. Add a region_peril_key such as US-FL-WS. "
-            "Unknown or blank codes are not mapped to US-FL-WS."
+            f"{row_label} has no region-peril code. Add a region_peril_key such as US-FL-WS or US-HI-WS, "
+            "or declare the region and peril on the upload. Blank codes are not mapped to US-FL-WS."
         )
-    if key not in RP_TO_ID:
-        raise CatalogueError(
-            f"{row_label} has unknown region-peril code '{key}'. "
-            "Use a platform code such as US-FL-WS, US-CA-EQ, or EU-DE-WS. Unknown codes are not priced as Florida wind."
-        )
-    return key
+    if key in RP_TO_ID or _VENDOR_RP.match(key):
+        return key
+    raise CatalogueError(
+        f"{row_label} has an unusable region-peril code '{key}'. "
+        "Use letters, digits, and - _ . / only. Blank codes are not priced as Florida wind."
+    )
 
 
 def check_yelt_arrays(

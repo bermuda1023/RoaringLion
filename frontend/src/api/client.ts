@@ -361,6 +361,16 @@ export const api = {
     if (!res.ok) throw new Error(readableError(res.status, await res.text()));
     return res.json() as Promise<SimSetDetail>;
   },
+  ingestLossFile: async (formData: FormData): Promise<SimSetDetail> => {
+    const res = await fetch(apiUrl('/api/sim-sets/ingest/file'), { method: 'POST', headers: actorNameHeaders(), body: formData });
+    if (!res.ok) throw new Error(readableError(res.status, await res.text()));
+    return res.json() as Promise<SimSetDetail>;
+  },
+  uploadEventRateTable: async (formData: FormData): Promise<{ catalogId: string; eventCount: number }> => {
+    const res = await fetch(apiUrl('/api/sim-sets/event-rates'), { method: 'POST', headers: actorNameHeaders(), body: formData });
+    if (!res.ok) throw new Error(readableError(res.status, await res.text()));
+    return res.json() as Promise<{ catalogId: string; eventCount: number }>;
+  },
   ingestElt: (payload: Record<string, unknown>) =>
     fetchJson<SimSetDetail>('/api/sim-sets/ingest/elt', { method: 'POST', body: JSON.stringify(payload) }),
   priceIlw: (payload: IlwPriceRequest) =>

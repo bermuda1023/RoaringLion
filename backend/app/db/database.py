@@ -191,6 +191,11 @@ def init_engine(db_url: str | None = None):
                     "ON contracts (lower(programme_id))"
                 )
             )
+    if "sim_sets" in insp.get_table_names():
+        sim_cols = {c["name"] for c in insp.get_columns("sim_sets")}
+        if "rp_keys_json" not in sim_cols:
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE sim_sets ADD COLUMN rp_keys_json TEXT DEFAULT '[]'"))
     if "optimizer_saved_runs" in insp.get_table_names():
         run_cols = {c["name"] for c in insp.get_columns("optimizer_saved_runs")}
         if "client_request_id" not in run_cols:

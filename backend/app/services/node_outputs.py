@@ -122,9 +122,10 @@ def node_yelt_table(
     )
 
 
-def _region_peril_names(rp_ids: np.ndarray) -> list[str]:
-    names = np.array(REGION_PERILS + ["UNKNOWN"], dtype=object)
-    return names[np.where((rp_ids >= 0) & (rp_ids < len(REGION_PERILS)), rp_ids, len(REGION_PERILS))].tolist()
+def _region_peril_names(rp_ids: np.ndarray, keys: list[str] | None = None) -> list[str]:
+    catalog = list(keys) if keys else list(REGION_PERILS)
+    names = np.array(catalog + ["UNKNOWN"], dtype=object)
+    return names[np.where((rp_ids >= 0) & (rp_ids < len(catalog)), rp_ids, len(catalog))].tolist()
 
 
 def yelt_export_bytes(table: YeltTable, fmt: str) -> bytes:
@@ -132,7 +133,7 @@ def yelt_export_bytes(table: YeltTable, fmt: str) -> bytes:
         "trial_id": pa.array(table.trial_ids, type=pa.uint32()),
         "event_id": pa.array(table.event_ids, type=pa.uint64()),
         "day_of_year": pa.array(table.day_of_year, type=pa.uint16()),
-        "region_peril": pa.array(_region_peril_names(table.rp_ids), type=pa.string()),
+        "region_peril": pa.array(_region_peril_names(table.rp_ids, getattr(table, "region_peril_keys", None)), type=pa.string()),
         "loss_amount": pa.array(table.losses, type=pa.float64()),
     })
     buf = io.BytesIO()
@@ -148,7 +149,7 @@ def yelt_summary(table: YeltTable, top_n: int = 8) -> dict:
     n = table.num_trials
     annual = np.bincount(table.trial_ids.astype(np.int64) - 1, weights=losses, minlength=n) if len(losses) else np.zeros(n)
     order = np.argsort(losses)[::-1][:top_n]
-    names = _region_peril_names(table.rp_ids[order]) if len(order) else []
+    names = _region_peril_names(table.rp_ids[order], getattr(table, "region_peril_keys", None)) if len(order) else []
     return {
         "numTrials": n,
         "eventRows": int(len(losses)),

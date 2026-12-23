@@ -305,7 +305,15 @@ export const intakeApi = {
     file: File,
     programmeId?: string | null,
     attach?: boolean,
-    loss?: { lossUnit?: string; numTrials?: number },
+    loss?: {
+      lossUnit?: string;
+      numTrials?: number;
+      eventCatalogId?: string;
+      region?: string;
+      peril?: string;
+      vendor?: string;
+      eventRateFile?: File | null;
+    },
   ): Promise<SubmissionDraftOut> => {
     const fd = new FormData();
     fd.append('file', file);
@@ -313,6 +321,11 @@ export const intakeApi = {
     if (attach) fd.append('attach', 'true');
     if (loss?.lossUnit) fd.append('loss_unit', loss.lossUnit);
     if (loss?.numTrials && Number.isFinite(loss.numTrials)) fd.append('num_trials', String(loss.numTrials));
+    if (loss?.eventCatalogId) fd.append('event_catalog_id', loss.eventCatalogId);
+    if (loss?.region) fd.append('region', loss.region);
+    if (loss?.peril) fd.append('peril', loss.peril);
+    if (loss?.vendor) fd.append('vendor', loss.vendor);
+    if (loss?.eventRateFile) fd.append('event_rate_file', loss.eventRateFile);
     const res = await fetch(apiUrl('/api/intake/drop-in'), {
       method: 'POST',
       headers: actorNameHeaders(),
