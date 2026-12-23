@@ -26,7 +26,7 @@ def _validate_iso_date_str(v: str | None, field_name: str) -> str | None:
     return s
 
 from .common import CamelModel
-from .domain import GraphSpec, RunManifest, SimSetSummary, UpliftSet
+from .domain import GraphSpec, ModelView, RunManifest, SimSetSummary, UpliftSet
 from .enums import (
     ContractDirection,
     IlwTriggerType,
@@ -34,6 +34,7 @@ from .enums import (
     PerilCode,
     PlacementType,
     ProgrammeStatus,
+    ModelVendor,
     SimSetFormat,
     StructureType,
     ViewOfRisk,
@@ -400,6 +401,8 @@ class ContractUpdate(CamelModel):
     expiry_date: str | None = None
     portfolio_snapshot_date: str | None = None
     sim_set_id: str | None = None
+    model_views: list[ModelView] | None = None
+    active_model_view: ModelVendor | None = None
     written_line: float | None = None
     signed_line: float | None = None
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
@@ -480,6 +483,8 @@ class ContractFull(CamelModel):
     collateral_required: float = 0.0
     currency: str = "USD"
     sim_set_id: str
+    model_views: list[ModelView] = []
+    active_model_view: ModelVendor | None = None
     exposure_eclipse_programme_id: str | None = None
     watched_folder: str | None = None
     region_perils: list[str] = []

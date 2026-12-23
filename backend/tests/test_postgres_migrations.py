@@ -77,7 +77,7 @@ def _run_alembic(url: str, revision: str = "head") -> subprocess.CompletedProces
 def _postgres_or_skip() -> None:
     """Skip locally when Postgres is down. Fail when the suite itself is on Postgres.
 
-    CI's Postgres job is the only place 0002 through 0007 are applied to a real server.
+    CI's Postgres job is the only place 0002 through 0008 are applied to a real server.
     A missing migration database there must not turn into a skip.
     """
     if _postgres_available():
@@ -85,7 +85,7 @@ def _postgres_or_skip() -> None:
     if os.getenv("DATABASE_URL", "").startswith("postgres"):
         pytest.fail(
             f"PostgreSQL migration database is not reachable at {POSTGRES_URL}. "
-            "Create it before pytest so revisions 0002 through 0007 actually run."
+            "Create it before pytest so revisions 0002 through 0008 actually run."
         )
     pytest.skip("live PostgreSQL is not available")
 
@@ -100,7 +100,7 @@ def _assert_0002_and_0003_applied(engine) -> None:
     cols = {col["name"] for col in inspect(engine).get_columns("lineage_manifests")}
     contract_cols = {col["name"] for col in inspect(engine).get_columns("contracts")}
     rollup_cols = {col["name"] for col in inspect(engine).get_columns("exposure_geo_rollups")}
-    assert _alembic_version(engine) == "0007"
+    assert _alembic_version(engine) == "0008"
     sim_cols = {col["name"] for col in inspect(engine).get_columns("sim_sets")}
     assert "rp_keys_json" in sim_cols
     assert "book_sim_set_id" in sim_cols
@@ -108,6 +108,8 @@ def _assert_0002_and_0003_applied(engine) -> None:
     assert "fund_assumption_changes" in names
     assert {"category", "before_json", "actor_address", "system_job"} <= cols
     assert "seeded_demo" in contract_cols
+    assert "model_views_json" in contract_cols
+    assert "active_model_view" in contract_cols
     assert "attribute_slices_json" in rollup_cols
 
 
@@ -294,7 +296,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
     with stamped.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     stamped.dispose()
-    assert version == "0007"
+    assert version == "0008"
     upgrade_again = _run_alembic(POSTGRES_URL)
     assert upgrade_again.returncode == 0, upgrade_again.stdout + upgrade_again.stderr
 
@@ -313,7 +315,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
 
 
 def test_alembic_upgrade_head_on_fresh_postgres():
-    """Empty database: upgrade head applies 0001, then 0002 through 0007."""
+    """Empty database: upgrade head applies 0001, then 0002 through 0008."""
     _postgres_or_skip()
     _reset_postgres()
     result = _run_alembic(POSTGRES_URL)
@@ -353,7 +355,7 @@ def test_alembic_upgrade_applies_0002_and_0003_on_older_startup_schema():
     """A database built by startup code from before 0002 has no alembic stamp.
 
     It has the baseline tables, no audit columns, and no fund-assumption table.
-    upgrade head must apply 0002 through 0007 instead of running 0001 again.
+    upgrade head must apply 0002 through 0008 instead of running 0001 again.
     """
     _postgres_or_skip()
     _reset_postgres()
@@ -399,7 +401,7 @@ def test_alembic_upgrade_stamps_schema_created_by_init_engine():
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
     names = set(inspect(engine).get_table_names())
     engine.dispose()
-    assert version == "0007"
+    assert version == "0008"
     import_all_models()
     assert set(Base.metadata.tables) <= names
 

@@ -155,6 +155,12 @@ def init_engine(db_url: str | None = None):
         if "retro_eligible" not in cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE contracts ADD COLUMN retro_eligible BOOLEAN"))
+        if "model_views_json" not in cols:
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE contracts ADD COLUMN model_views_json TEXT DEFAULT '[]'"))
+        if "active_model_view" not in cols:
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE contracts ADD COLUMN active_model_view VARCHAR(8)"))
         if "unique_code_key" not in cols:
             import json as _json
 

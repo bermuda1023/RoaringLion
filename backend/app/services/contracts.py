@@ -23,6 +23,7 @@ from app.models.domain import (
     GraphEdgeSpec,
     GraphNodeSpec,
     GraphSpec,
+    ModelView,
     ProgrammeDeal,
     UpliftRule,
     UpliftSet,
@@ -84,6 +85,12 @@ from app.services.layer_loss_data import (
     no_loss_data_note,
 )
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.model_views import (
+    apply_active_view,
+    dump_model_views,
+    parse_model_views,
+    sync_view_from_sim_set,
+)
 from app.services.node_labels import label_name, node_terms, relabel_graph, smart_label
 from app.services.loss_files import files_from_stored, programme_source_pairs, validate_filters_match_loss_files
 from app.services.portfolio_snapshot import (
@@ -1005,6 +1012,8 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         collateral_required=r.collateral_required,
         currency=r.currency,
         sim_set_id=r.sim_set_id,
+        model_views=parse_model_views(getattr(r, "model_views_json", "[]")),
+        active_model_view=getattr(r, "active_model_view", None) or None,
         exposure_eclipse_programme_id=r.exposure_eclipse_programme_id,
         watched_folder=getattr(r, "watched_folder", None),
         region_perils=json.loads(r.region_perils_json),
@@ -1042,6 +1051,8 @@ def contract_to_programme_deal(c: ContractFull) -> ProgrammeDeal:
         portfolio_snapshot_date=c.portfolio_snapshot_date,
         currency=c.currency,
         sim_set_id=c.sim_set_id,
+        model_views=list(c.model_views or []),
+        active_model_view=c.active_model_view.value if c.active_model_view else None,
         uplift_set=c.uplift_set,
         graph=c.graph,
         written_line=c.written_line,
@@ -2718,6 +2729,8 @@ class ContractStore:
                 collateral_required=collateral,
                 currency=normalized_payload.currency,
                 sim_set_id=sim_set_id,
+                model_views_json="[]",
+                active_model_view=None,
                 exposure_eclipse_programme_id=normalized_payload.exposure_eclipse_programme_id,
                 watched_folder=normalized_payload.watched_folder,
                 region_perils_json=json.dumps(normalized_payload.region_perils),
@@ -2730,6 +2743,8 @@ class ContractStore:
                 version=1,
                 content_hash=chash,
             )
+            if sim_set_id:
+                sync_view_from_sim_set(rec, db.get(SimSetRecord, sim_set_id), activate=True)
             if normalized_payload.layers and normalized_payload.graph is None:
                 _roll_up_layers(rec, graph)
             else:
@@ -2946,6 +2961,13 @@ class ContractStore:
             for k, v in data.items():
                 if k == "custom_tags":
                     rec.custom_tags_json = json.dumps(v)
+                elif k == "model_views":
+                    views = [ModelView.model_validate(item) for item in (v or [])]
+                    rec.model_views_json = dump_model_views(views)
+                elif k == "active_model_view":
+                    if v is not None:
+                        apply_active_view(rec, v)
+                        rewire_needed = True
                 elif k == "profile" and v is not None:
                     prev_prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
                     prev_code = (prev_prof.unique_code or "").strip()
@@ -2992,6 +3014,9 @@ class ContractStore:
                     setattr(rec, k, v)
                 if k in ("direction", "structure", "instrument", "portfolio_snapshot_date", "sim_set_id"):
                     rewire_needed = True
+
+            if "sim_set_id" in data and rec.sim_set_id:
+                sync_view_from_sim_set(rec, db.get(SimSetRecord, rec.sim_set_id), activate=True)
 
             if rec.inception_date and rec.expiry_date and rec.expiry_date < rec.inception_date:
                 raise ValueError("expiryDate must be on or after inceptionDate")

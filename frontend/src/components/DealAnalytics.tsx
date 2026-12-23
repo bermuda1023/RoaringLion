@@ -289,6 +289,7 @@ export function DealAnalytics({
   const [statistic, setStatistic] = useState<LossStatistic>('exceedance');
   const [dimension, setDimension] = useState<EpDimension>('TOTAL');
   const [lineDraft, setLineDraft] = useState('');
+  const [modelSort, setModelSort] = useState<TableSort | null>(null);
 
   const data = analyticsQ.data;
   useEffect(() => {
@@ -305,6 +306,17 @@ export function DealAnalytics({
       await qc.invalidateQueries({ queryKey: ['programmes'] });
       await qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
       await qc.invalidateQueries({ queryKey: ['portfolio'] });
+    },
+  });
+
+  const saveModelView = useMutation({
+    mutationFn: (vendor: 'RMS' | 'AIR') =>
+      api.updateContract(programmeId, { activeModelView: vendor, expectedVersion: programmeQ.data?.version }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
+      await qc.invalidateQueries({ queryKey: ['programmes'] });
+      await qc.invalidateQueries({ queryKey: ['contracts'] });
+      await qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
     },
   });
 
@@ -430,6 +442,21 @@ export function DealAnalytics({
               <option value="ADJUSTED">Adjusted</option>
               <option value="UNADJUSTED">Unadjusted</option>
             </select>
+            {(programmeQ.data?.modelViews?.length ?? 0) > 0 && (
+              <select
+                aria-label="Model view"
+                title="AIR or RMS prices this deal. Adjusted and Unadjusted still apply on top of the selected model."
+                data-testid="deal-model-view"
+                value={programmeQ.data?.activeModelView ?? programmeQ.data?.modelViews?.[0]?.vendor ?? ''}
+                onChange={(e) => saveModelView.mutate(e.target.value as 'RMS' | 'AIR')}
+              >
+                {(programmeQ.data?.modelViews ?? []).map((item) => (
+                  <option key={item.vendor} value={item.vendor}>
+                    {item.vendor}
+                  </option>
+                ))}
+              </select>
+            )}
             <select aria-label="Share aggregation" title={`100% is the whole layer. At the line uses the ${data.lineBasisLabel.toLowerCase()}.`} data-testid="deal-share" value={share} onChange={(e) => setShare(e.target.value as ShareBasis)}>
               <option value="full">100%</option>
               <option value="line">At the line</option>
@@ -466,6 +493,35 @@ export function DealAnalytics({
           <p className="deal-note" data-testid="deal-solver-note">
             {data.solverNote} {shown.primary.note}
           </p>
+          {(programmeQ.data?.modelViews?.length ?? 0) > 0 && (
+            <div className="table-wrap">
+              <table data-testid="deal-model-views">
+                <thead>
+                  <tr>
+                    <SortableTh column="vendor" sort={modelSort} onSort={(column) => setModelSort((current) => toggleSort(current, column))}>Vendor</SortableTh>
+                    <SortableTh column="native" sort={modelSort} onSort={(column) => setModelSort((current) => toggleSort(current, column))}>Native table</SortableTh>
+                    <SortableTh column="book" sort={modelSort} onSort={(column) => setModelSort((current) => toggleSort(current, column))}>Book view</SortableTh>
+                    <SortableTh column="format" sort={modelSort} onSort={(column) => setModelSort((current) => toggleSort(current, column))}>Format</SortableTh>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortBy(programmeQ.data?.modelViews ?? [], modelSort, (row, column) => {
+                    if (column === 'native') return row.nativeSimSetId;
+                    if (column === 'book') return row.bookSimSetId;
+                    if (column === 'format') return row.sourceFormat;
+                    return row.vendor;
+                  }).map((row) => (
+                    <tr key={row.vendor}>
+                      <td>{row.vendor}</td>
+                      <td>{row.nativeSimSetId}</td>
+                      <td>{row.bookSimSetId}</td>
+                      <td>{row.sourceFormat}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <div className="grid-kpi">
             <div className="kpi">

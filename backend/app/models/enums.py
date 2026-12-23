@@ -10,6 +10,11 @@ class ViewOfRisk(str, Enum):
     ADJUSTED = "ADJUSTED"
 
 
+class ModelVendor(str, Enum):
+    RMS = "RMS"
+    AIR = "AIR"
+
+
 class PerilCode(str, Enum):
     WS = "WS"
     EQ = "EQ"

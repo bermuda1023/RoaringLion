@@ -883,6 +883,53 @@ def _evaluate_contract(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from app.services.model_views import graph_model_vendors, native_id_for_vendor, override_node_ids
+
+    overrides = graph_model_vendors(prog.graph)
+    active = (c.active_model_view.value if c.active_model_view else "") or ""
+    extra = [vendor for vendor in overrides if vendor != active]
+    if extra:
+        for vendor in extra:
+            native = native_id_for_vendor(c.model_views, vendor)
+            if not native:
+                continue
+            try:
+                vendor_yelt = SIM_STORE.get_yelt(native)
+            except KeyError:
+                continue
+            vendor_prog = prog.model_copy(update={"sim_set_id": native})
+            try:
+                vendor_resp, vendor_vecs = dispatch_programme_dag(
+                    vendor_prog,
+                    vendor_yelt,
+                    lineage,
+                    views=views,
+                    industry_yelt=ind_yelt,
+                    pricing_links=links,
+                    portfolio_unl_resolver=unl_resolver,
+                    unl_snapshot_loader=_book_snapshot,
+                    unl_yelt=SIM_STORE.get_yelt(_base_yelt.sim_set_id),
+                    exclude_programme_id=c.programme_id,
+                    return_vectors=event_node_ids is not None,
+                    event_node_ids=event_node_ids,
+                )
+            except ValueError:
+                continue
+            override_ids = override_node_ids(prog.graph, vendor)
+            for view_key, metrics in vendor_resp.views.items():
+                by_id = {item.node_id: item for item in metrics}
+                merged = []
+                for item in resp.views.get(view_key, []):
+                    merged.append(by_id[item.node_id] if item.node_id in override_ids and item.node_id in by_id else item)
+                resp.views[view_key] = merged
+            if vecs and vendor_vecs:
+                for view_key, ev_map in vendor_vecs.get("events", {}).items():
+                    dest = vecs.get("events", {}).get(view_key)
+                    if dest is None:
+                        continue
+                    for node_id in override_ids:
+                        if node_id in ev_map:
+                            dest[node_id] = ev_map[node_id]
     return resp, vecs, yelt
 
 

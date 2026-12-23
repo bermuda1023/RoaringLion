@@ -579,6 +579,21 @@ export function PricingOutputPanel({
 
       {fact(adjusted, 'Adjusted')}
       {fact(unadjusted, 'Unadjusted')}
+      {onParams && (
+        <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+          Model vendor
+          <select
+            aria-label="Layer model vendor"
+            data-testid="layer-model-vendor"
+            value={typeof node.params.modelVendor === 'string' ? node.params.modelVendor : ''}
+            onChange={(e) => onParams({ ...node.params, modelVendor: e.target.value || undefined })}
+          >
+            <option value="">Programme view</option>
+            <option value="RMS">RMS</option>
+            <option value="AIR">AIR</option>
+          </select>
+        </label>
+      )}
     </div>
   );
 }

@@ -592,6 +592,31 @@ export function StructuringStudio({
             No YELT uploaded for this programme. Cat curves stay at zero until a loss file is attached.
           </div>
         )}
+        {(selectedProg.modelViews?.length ?? 0) > 0 && (
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, marginBottom: 8 }}>
+            Model view
+            <select
+              aria-label="Model view"
+              data-testid="studio-model-view"
+              value={selectedProg.activeModelView ?? selectedProg.modelViews?.[0]?.vendor ?? ''}
+              onChange={(e) => {
+                void api.updateContract(selectedProg.programmeId, {
+                  activeModelView: e.target.value,
+                  expectedVersion: selectedProg.version,
+                }).then(() => {
+                  void qc.invalidateQueries({ queryKey: ['programmes'] });
+                  void qc.invalidateQueries({ queryKey: ['contracts'] });
+                });
+              }}
+            >
+              {(selectedProg.modelViews ?? []).map((item) => (
+                <option key={item.vendor} value={item.vendor}>
+                  {item.vendor}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="card-title">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             Calculation Graph <span className="badge">v{selectedProg.graph.version}</span>
@@ -1148,6 +1173,23 @@ export function StructuringStudio({
                               .filter(Boolean)
                               .join(' · ')}`}
                       </div>
+                      <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Model vendor
+                        <select
+                          aria-label="Peril model vendor"
+                          data-testid="peril-model-vendor"
+                          value={typeof selectedNode.params.modelVendor === 'string' ? selectedNode.params.modelVendor : ''}
+                          onChange={(e) =>
+                            updateSelectedNode((n) =>
+                              withParams(n, { ...n.params, modelVendor: e.target.value || undefined }),
+                            )
+                          }
+                        >
+                          <option value="">Programme view</option>
+                          <option value="RMS">RMS</option>
+                          <option value="AIR">AIR</option>
+                        </select>
+                      </label>
                     </div>
                   );
                 })()}

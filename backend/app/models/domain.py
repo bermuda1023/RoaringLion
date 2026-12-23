@@ -14,6 +14,7 @@ from .enums import (
     InstrumentType,
     LinkType,
     LossSourceType,
+    ModelVendor,
     NodeType,
     PerilCode,
     ProgrammeStatus,
@@ -213,6 +214,16 @@ class UpliftRule(CamelModel):
         return raw
 
 
+class ModelView(CamelModel):
+    """One vendor loss table on a programme. Uplift stays on ViewOfRisk."""
+
+    vendor: ModelVendor
+    native_sim_set_id: str
+    book_sim_set_id: str
+    region_perils: list[str] = []
+    source_format: str = "YELT"
+
+
 class UpliftSet(CamelModel):
     uplift_set_id: str
     name: str
@@ -288,6 +299,8 @@ class ProgrammeDeal(CamelModel):
     portfolio_snapshot_date: str | None = None
     currency: str = "USD"
     sim_set_id: str
+    model_views: list["ModelView"] = []
+    active_model_view: str | None = None
     uplift_set: UpliftSet
     graph: GraphSpec
     written_line: float

@@ -20,11 +20,14 @@ vi.mock('echarts', () => ({
 }));
 
 const getDealAnalytics = vi.fn();
+const getProgramme = vi.fn();
+const updateContract = vi.fn();
 
 vi.mock('../api/client', () => ({
   api: {
     getDealAnalytics: (...args: unknown[]) => getDealAnalytics(...args),
-    updateContract: vi.fn(),
+    getProgramme: (...args: unknown[]) => getProgramme(...args),
+    updateContract: (...args: unknown[]) => updateContract(...args),
   },
 }));
 
@@ -160,6 +163,17 @@ describe('Deal analytics exceedance charts', () => {
   beforeEach(() => {
     echartsMock.setOption.mockClear();
     getDealAnalytics.mockResolvedValue(analytics());
+    getProgramme.mockResolvedValue({
+      programmeId: 'prog-1',
+      version: 1,
+      simSetId: 'sim-rms',
+      activeModelView: 'RMS',
+      modelViews: [
+        { vendor: 'RMS', nativeSimSetId: 'sim-rms', bookSimSetId: 'sim-rms-b100k', regionPerils: ['US-FL-WS'], sourceFormat: 'YELT' },
+        { vendor: 'AIR', nativeSimSetId: 'sim-air', bookSimSetId: 'sim-air-b100k', regionPerils: ['US-FL-WS'], sourceFormat: 'YELT' },
+      ],
+    });
+    updateContract.mockResolvedValue({});
   });
 
   it('follows the page dropdowns and leaves the basis on AEP exceedance', async () => {
@@ -171,6 +185,8 @@ describe('Deal analytics exceedance charts', () => {
     );
 
     await waitFor(() => expect(screen.getByTestId('portfolio-ep-chart').getAttribute('data-series')).toBe('Adjusted AEP'));
+    await waitFor(() => expect((screen.getByLabelText('Model view') as HTMLSelectElement).value).toBe('RMS'));
+    expect(screen.getByTestId('deal-model-views').textContent).toContain('AIR');
     expect((screen.getByLabelText('Tail basis') as HTMLSelectElement).value).toBe('AEP');
     expect((screen.getByLabelText('Loss statistic') as HTMLSelectElement).value).toBe('exceedance');
     expect(screen.getByTestId('portfolio-compare-ep-chart').getAttribute('data-series')).toBe(

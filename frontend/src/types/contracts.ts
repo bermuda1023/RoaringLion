@@ -1,4 +1,13 @@
 export type ViewOfRisk = 'UNADJUSTED' | 'ADJUSTED';
+export type ModelVendor = 'RMS' | 'AIR';
+
+export interface ModelView {
+  vendor: ModelVendor;
+  nativeSimSetId: string;
+  bookSimSetId: string;
+  regionPerils: string[];
+  sourceFormat: string;
+}
 export type ContractDirection = 'ASSUMED' | 'INTERNAL_CEDED' | 'EXTERNAL_RETRO';
 export type StructureType = 'OCC_XL' | 'AGG_XL' | 'QUOTA_SHARE' | 'STOP_LOSS' | 'CASCADING' | 'ILW' | 'CAT_BOND';
 export type InstrumentType = 'UNL' | 'INDUSTRY_INDEX' | 'PARAMETRIC' | 'HYBRID';
@@ -110,6 +119,8 @@ export interface ProgrammeDeal {
   portfolioSnapshotDate?: string | null;
   currency: string;
   simSetId: string;
+  modelViews?: ModelView[];
+  activeModelView?: 'RMS' | 'AIR' | null;
   upliftSet: UpliftSet;
   graph: GraphSpec;
   writtenLine: number;
