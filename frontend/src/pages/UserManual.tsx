@@ -1170,8 +1170,36 @@ const MANUAL_SECTIONS: ManualSection[] = [
       'cat models edm cede recipe rerun lineage audit sha256 actor name settings directory llm api key redaction fund assumptions',
     content: (
       <>
-        <h4>Cat Models &amp; Operations (<code>/models</code>)</h4>
+        <h4>Cat Models &amp; Operations (<code>/models</code> &amp; <code>/models/method</code>)</h4>
         <ul>
+          <li>
+            <strong>RMS &amp; AIR Loss Table Ingest (ELT, PLT, YELT/YLT):</strong> Upload CSV or Parquet vendor files on
+            SimSet Catalog or Submission Drop-in with explicit units (<code>USD</code>, <code>USD_K</code>,{' '}
+            <code>USD_M</code> → stored <code>$M</code>) and open region-peril keys (e.g. <code>US-HI-WS</code>). RMS ELTs
+            without an inline <code>Rate</code> column pair with an uploaded vendor Event-Rate table for the same
+            catalogue ID.
+          </li>
+          <li>
+            <strong>100,000-Year Shared Occurrence Clock &amp; Beta Secondary Uncertainty:</strong> Vendor ELTs simulate
+            to 100,000 years on a persisted shared catalogue occurrence set using bounded Beta severity on{' '}
+            <code>[0, Exposure]</code> (<code>StdDevC</code> shared across deals on the storm; <code>StdDevI</code>{' '}
+            independent per deal). Shorter uploaded AIR YLTs and RMS PLTs keep native length for exact standalone EL, OEP,
+            and AEP, while building a rank-reordered 100,000-year book view (no raw tiling) for portfolio UNL.
+          </li>
+          <li>
+            <strong>Dual Model Views beside Adjusted/Unadjusted Uplift:</strong> Programmes store both <code>RMS</code>{' '}
+            and <code>AIR</code> views in <code>modelViews[]</code>. Switching active model view points{' '}
+            <code>sim_set_id</code> at that vendor&apos;s native table so the existing <code>UNADJUSTED</code> /{' '}
+            <code>ADJUSTED</code> uplift DAG runs unchanged, with optional per-layer or per-peril vendor overrides.
+          </li>
+          <li>
+            <strong>Master Catalogue &amp; Cross-Vendor Roll-Up:</strong> Configure the platform&apos;s active 100,000-year
+            master vendor (default <code>RMS</code>, switchable to <code>AIR</code>) and editable per-peril-region{' '}
+            <code>rho</code> (default <code>0.70</code>; non-overlapping perils map independently at <code>0.00</code>).
+            Same-vendor deals match <code>(trial, EventID)</code> directly on the master; single-vendor deals from the
+            other vendor roll up via Iman-Conover copula without distorting standalone native EP. See the{' '}
+            <strong>Method</strong> tab (<code>/models/method</code>) for full charts and worked diagrams.
+          </li>
           <li>
             <strong>EDM / CEDE Model Recipes:</strong> Record which Exposure Database, portfolio numbers, peril mapping,
             demand surge, storm-surge leakage, and vendor model version were used when pricing and binding each deal.

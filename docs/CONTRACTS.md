@@ -8,6 +8,12 @@ Two views only per deal:
 - `UNADJUSTED` — simulation set exactly as supplied.
 - `ADJUSTED` — `UNADJUSTED` with that deal's own versioned uplift set applied.
 
+Do not add `MODELLED` to `ViewOfRisk`. Vendor model selection (`ModelVendor`: `RMS` | `AIR`) is a separate orthogonal axis on the programme:
+- `modelViews[]`: `{ vendor: RMS | AIR, nativeSimSetId, bookSimSetId, regionPerils, sourceFormat }`
+- `activeModelView`: active vendor view (`RMS` | `AIR`)
+- `ContractFull.sim_set_id` remains the single active pricing pointer. Switching `activeModelView` points `sim_set_id` at that vendor's native table, and the existing `UNADJUSTED` / `ADJUSTED` uplift DAG runs unchanged.
+- Optional `modelVendor` on a `PRICING_OUTPUT` or `REGION_PERIL_FILTER` node runs a separate DAG pass on that vendor's native table and merges outputs for the override node and its descendants; AIR and RMS are never mixed inside one DAG pass.
+
 An uplift row is one region and one peril that the programme's loss source actually has (`region` and `peril` are the same codes a `REGION_PERIL_FILTER` already uses, and `regionPerilKey` is `{region}-{peril}`). The row list is built from that loss source's loss files. A pair that is not on the source is not offered and is rejected on save. A rule stored before these columns existed keeps its single number as `growthFactor`, with `itvLoad` and `leLoad` at 1, so the applied uplift does not change. A rule stored as `ALL` stays as its own row and is still applied to every region until that row is removed. Saving the pair rows does not drop it.
 
 Three recorded factors say why the load is there. They are not a new loss model:
@@ -43,10 +49,14 @@ Columnar sorted by `(trial_id, day_of_year, event_id)`:
 - `region_peril_key`: `string` (dictionary/integer-encoded in kernel)
 - `loss_amount`: `float64` stored in `$M` for cedent catalogues and `$B` for industry catalogues
 - `currency`: ISO 4217 (`USD`, `EUR`, `GBP`, `JPY`, ...)
-- `event_catalog_id`: `string` (single catalogue assumed in Phase 0, e.g. `SYNTH_CAT_V1`)
-- Uploaded YELT/ELT files must declare loss units (`USD`, `USD_M`, or `USD_B`) on the upload form, in the column name (`loss_m`, `mean_loss_m`), or in a `loss_unit` column. A size check may warn; amounts are never rescaled from magnitude.
+- `event_catalog_id`: `string` (catalogue identifier, e.g. `SYNTH_CAT_V1`, or a vendor RMS/AIR catalogue ID)
+- Uploaded YELT/ELT/PLT files (CSV or Parquet) are detected by header, not filename, and must declare loss units (`USD`, `USD_K`, `USD_M`, or `USD_B` for industry) on the upload form, in the column name (`loss_m`, `mean_loss_m`), or in a `loss_unit` column. Amounts convert explicitly to stored `$M` (`$B` for industry); amounts are never rescaled from magnitude.
+- Vendor ELTs (RMS and AIR): require `EventID`, mean/`Loss`, and either `Rate` or an uploaded vendor event-rate / event-info table for the same catalogue ID (`event_rate_tables`). Reject if both are missing; a failed ELT is never classified as claims. Recognise RMS headers (`Standard Deviation Independent` / `StdDevI`, `Standard Deviation Correlated` / `StdDevC`, `Exposure`). Vendor ELTs simulate to `100,000` years on a shared persisted occurrence set `(trial, EventID, day, Z_corr)` per catalogue using bounded **Beta secondary uncertainty** on `[0, Exposure]` (`StdDevC` shared at catalogue/event/trial, `StdDevI` independent per deal; both SDs 0 yields deterministic capped mean). Vendor event days come from the file or event table and never default to 240.
+- Open vendor region-peril keys (e.g. `US-HI-WS`) are accepted, persisted in `sim_sets.rp_keys_json`, and passed to Rust `portfolio_ep_splits` (while `REGION_PERILS` remains the synthetic house book catalogue).
+- Uploaded YLTs/PLTs (`AIR YELT/YLT`, `RMS PLT`) are already simulated and never re-simulated. Standalone pricing always uses the native uploaded length so deal EL, OEP, and AEP stay exact. A separate `100,000`-year book view (`{native}-b100k`, hidden from `/api/sim-sets`) is built for portfolio UNL: for native `N` dividing `100,000` (10k, 20k, 25k, 50k), repeat each native year `100,000/N` times and Iman-Conover reorder whole years onto the target rank (no raw tiling); for non-divisor `N`, expand by empirical quantiles onto `100,000` years and scale once so mapped AAL equals native AAL.
+- Portfolio master catalogue & cross-vendor roll-up (`GET`/`PUT /api/cat-models/master-catalog`): book-level `masterCatalogVendor` (default `RMS`, switchable to `AIR`), `masterCatalogId`, `defaultOverlapRho` (default `0.70`), and editable per-peril-region `perilRegionRho`. Same-vendor deals matching the master catalogue roll up on their native 100k table with direct `(trial_id, event_id)` matching in UNL/retro. Cross-vendor or single-vendor deals without EDM/CEDE align onto the master per peril-region via Gaussian copula (Iman-Conover) at configured `rho`, with non-overlapping perils mapped independently (`rho = 0.0`).
 - A YELT may omit trials with no loss. Missing trial ids are years with zero loss. Sparse files must declare `num_trials` (form or `num_trials` column). A dense file whose trial ids are exactly `1..max` may use that max as the catalogue length.
-- Truncated CSV rows, unknown region-peril codes, undeclared units, and negative or non-finite losses are rejected. Unknown ELT codes are not priced as `US-FL-WS`.
+- Truncated CSV rows, unusable region-peril codes, undeclared units, and negative or non-finite losses are rejected. Unknown ELT codes are not priced as `US-FL-WS`.
 
 ## 4. Layer & DAG Node Types (`NodeType`)
 

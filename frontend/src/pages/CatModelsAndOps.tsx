@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
+import { CatModelingMethodology } from '../components/CatModelingMethodology';
 import { CatModelRecipeWorkbench } from '../components/CatModelRecipeCard';
 import { MasterCatalogCard } from '../components/MasterCatalogCard';
 import { SortableTh } from '../components/SortableTh';
@@ -33,14 +34,24 @@ export function CatModelsAndOps({
   onSelectProgramme,
   onOpenStructure,
   onOpenExposure,
+  subView,
+  onSubViewChange,
 }: {
   programmes?: ProgrammeDeal[];
   selectedProgId?: string;
   onSelectProgramme?: (id: string) => void;
   onOpenStructure?: (id: string) => void;
   onOpenExposure?: (id: string) => void;
+  subView?: 'workbench' | 'method' | null;
+  onSubViewChange?: (next: 'workbench' | 'method') => void;
 } = {}) {
   const qc = useQueryClient();
+  const [localSubTab, setLocalSubTab] = useState<'workbench' | 'method'>(subView === 'method' ? 'method' : 'workbench');
+  const activeSubTab: 'workbench' | 'method' = subView === 'method' || subView === 'workbench' ? subView : localSubTab;
+  const setSubTab = (next: 'workbench' | 'method') => {
+    setLocalSubTab(next);
+    onSubViewChange?.(next);
+  };
   const [vendor, setVendor] = useState('RMS');
   const [synthRp, setSynthRp] = useState('US-CA-WF');
   const [slipText, setSlipText] = useState('');
@@ -140,13 +151,58 @@ export function CatModelsAndOps({
 
   return (
     <>
-      <CatModelRecipeWorkbench
-        programmes={programmes}
-        selectedProgId={selectedProgId}
-        onSelectProgramme={onSelectProgramme}
-      />
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          marginBottom: 12,
+          flexWrap: 'wrap',
+        }}
+      >
+        <div className="tabs" role="tablist" aria-label="Cat Modeling sections" style={{ marginBottom: 0 }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'workbench'}
+            className={`tab${activeSubTab === 'workbench' ? ' active' : ''}`}
+            onClick={() => setSubTab('workbench')}
+            data-testid="cat-modeling-tab-workbench"
+          >
+            Workbench
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'method'}
+            className={`tab${activeSubTab === 'method' ? ' active' : ''}`}
+            onClick={() => setSubTab('method')}
+            data-testid="cat-modeling-tab-method"
+          >
+            Method
+          </button>
+        </div>
+        <button
+          type="button"
+          className={`method-side${activeSubTab === 'method' ? ' active' : ''}`}
+          onClick={() => setSubTab(activeSubTab === 'method' ? 'workbench' : 'method')}
+        >
+          {activeSubTab === 'method' ? '← Back to Workbench' : 'Method'}
+        </button>
+      </div>
 
-      <MasterCatalogCard />
+      {activeSubTab === 'method' ? (
+        <CatModelingMethodology />
+      ) : (
+        <>
+          <CatModelRecipeWorkbench
+            programmes={programmes}
+            selectedProgId={selectedProgId}
+            onSelectProgramme={onSelectProgramme}
+          />
+
+          <MasterCatalogCard />
 
       <div className="grid-2">
         <div className="card">
@@ -318,6 +374,8 @@ export function CatModelsAndOps({
           )}
         </div>
       </div>
+        </>
+      )}
     </>
   );
 }

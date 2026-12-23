@@ -18,6 +18,7 @@ export type DossierSubTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burncl
 export type ExposureSubView = 'deal' | 'portfolio';
 export type PortfolioSubView = 'live' | 'compare' | 'variance';
 export type OptimizerSubView = 'config' | 'results' | 'portfolio' | 'method';
+export type CatModelSubView = 'workbench' | 'method';
 
 export interface AppRoute {
   tab: TabKey;
@@ -132,6 +133,7 @@ const DOSSIER_SUB_TABS = new Set<string>(['profile', 'layers', 'notes', 'pricing
 const EXPOSURE_SUB_VIEWS = new Set<string>(['deal', 'portfolio']);
 const PORTFOLIO_SUB_VIEWS = new Set<string>(['live', 'compare', 'variance']);
 const OPTIMIZER_SUB_VIEWS = new Set<string>(['config', 'results', 'portfolio', 'method']);
+const MODELS_SUB_VIEWS = new Set<string>(['workbench', 'method']);
 
 export function isProgrammeScopedTab(tab: TabKey): boolean {
   return PROGRAMME_SCOPED_TABS.has(tab);
@@ -174,6 +176,9 @@ export function normalizeSubView(tab: TabKey, raw: string | null | undefined): s
     case 'optimizer':
       if (!OPTIMIZER_SUB_VIEWS.has(lower) || lower === 'config') return null;
       return lower;
+    case 'modelsops':
+      if (!MODELS_SUB_VIEWS.has(lower) || lower === 'workbench') return null;
+      return lower;
     case 'planning': {
       const trimmed = raw.trim();
       return trimmed ? trimmed : null;
@@ -194,6 +199,8 @@ function isKnownSubView(tab: TabKey, raw: string): boolean {
       return PORTFOLIO_SUB_VIEWS.has(lower);
     case 'optimizer':
       return OPTIMIZER_SUB_VIEWS.has(lower);
+    case 'modelsops':
+      return MODELS_SUB_VIEWS.has(lower);
     case 'planning':
       return Boolean(raw.trim());
     default:

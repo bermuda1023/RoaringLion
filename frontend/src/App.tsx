@@ -674,6 +674,10 @@ export function App() {
             programmes={programmesQ.data ?? []}
             selectedProgId={selectedProgId || pendingUrlProgId}
             onSelectProgramme={setSelectedProgId}
+            subView={subView === 'method' ? 'method' : 'workbench'}
+            onSubViewChange={(next) => {
+              commitNav({ tab: 'modelsops', subView: next === 'method' ? 'method' : null });
+            }}
             onOpenStructure={(id) => {
               commitNav({ tab: 'dag', sessionProgrammeId: id || null, subView: null });
             }}
