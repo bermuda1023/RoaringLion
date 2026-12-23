@@ -105,7 +105,7 @@ def test_one_core_stays_serial_and_a_milp_searches_on_reserved_cores(monkeypatch
     milp = highspy.Highs()
     _configure_highs_for_reserved_cores(milp, use_milp=True)
     assert _highs_options(milp) == {
-        "parallel": "off",
+        "parallel": "on",
         "threads": 8,
         "simplex_strategy": 1,
         "simplex_min_concurrency": before["simplex_min_concurrency"],
@@ -192,3 +192,37 @@ def test_explore_sweep_matches_serial_deals_premiums_and_metrics(monkeypatch: py
         body.pop("compute_ms", None)
         body.pop("manifest", None)
     assert parallel_body == serial_body
+
+
+def test_parallel_retro_milp_explore_respects_caps_and_towers(monkeypatch: pytest.MonkeyPatch):
+    yelt, ind_yelt, deals, programmes = _portfolio()
+    req = _request(
+        objective="MAX_RETURN_ON_TVAR_250",
+        suggest_retro_from_market=True,
+        retro_stack_layers=True,
+        min_retro_line_share=0.5,
+    )
+    monkeypatch.setenv(OPTIMIZER_CORES_ENV, "4")
+    monkeypatch.setattr("app.engine.optimizer._available_cpus", lambda: 4)
+    res = explore_efficient_frontier(
+        req=req,
+        programmes=deals,
+        yelt=yelt,
+        ind_yelt=ind_yelt,
+        lineage=LineageRegistry(persist=False),
+        num_points=_POINTS,
+        all_programmes=programmes,
+    )
+    legal = [pt for pt in res.frontier if pt.status in ("Optimal", "Feasible")]
+    assert legal
+    for pt in legal:
+        assert pt.metrics.tvar_250_m <= 115.05
+        assert pt.retro_stack is not None
+        layers = sorted(pt.retro_stack.layers, key=lambda l: (l.structure, l.attachment_m))
+        by_struct: dict[str, list] = {}
+        for lyr in layers:
+            assert lyr.line_pct >= 49.99
+            by_struct.setdefault(lyr.structure, []).append(lyr)
+        for group_layers in by_struct.values():
+            for lo_l, hi_l in zip(group_layers, group_layers[1:]):
+                assert abs(hi_l.attachment_m - lo_l.exhaust_m) <= 0.1

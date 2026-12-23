@@ -7,6 +7,7 @@ floor. Every other limit the user set stays a hard ceiling on every slice.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import highspy
@@ -256,11 +257,16 @@ def _build_variance_qp(handle, layer_req: OptimizerRequest, mat: np.ndarray, cov
     var_bounds = opt._resolve_item_bounds(layer_req, items)
 
     h = highspy.Highs()
-    qp_threads = opt.optimizer_thread_count()
-    opt._ensure_highs_scheduler_threads(h, -1)
-    opt._ensure_highs_scheduler_threads(h, qp_threads)
-    h.setOptionValue("output_flag", False)
-    h.setOptionValue("threads", qp_threads)
+    if getattr(opt._HIGHS_PARALLEL_WORKER, "active", False):
+        h.setOptionValue("output_flag", False)
+        h.setOptionValue("parallel", "off")
+        h.setOptionValue("threads", 1)
+    else:
+        qp_threads = opt.optimizer_thread_count()
+        opt._ensure_highs_scheduler_threads(h, -1)
+        opt._ensure_highs_scheduler_threads(h, qp_threads)
+        h.setOptionValue("output_flag", False)
+        h.setOptionValue("threads", qp_threads)
     h.changeObjectiveSense(highspy.ObjSense.kMinimize)
 
     col_lb = np.array([float(lb) for lb, _ub, _lk in var_bounds], dtype=np.float64)
@@ -1033,14 +1039,61 @@ def _trace_epsilon(
         )
         weights[idx] = np.asarray(opt_w, dtype=np.float64).copy()
 
-    # Sweep sequentially on the shared HiGHS handle so each slice warm-starts from the
-    # previous optimal basis, stays at 1x memory, uses HiGHS's native multi-core SIP/MIP
-    # solver when cores are reserved, and matches the serial run bit-for-bit.
-    for s_idx, s_budget in work:
-        solver, status, opt_w, diags = resolve_slice(
-            handle, axis=axis, budget=s_budget, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf
-        )
-        _store(s_idx, s_budget, solver, status, opt_w, diags)
+    from app.engine import optimizer as opt
+
+    n_threads = opt.optimizer_thread_count()
+    inc_100_flag = axis == "tvar_100" or _active_tvar_cap(layer_req.max_tvar_100_m) is not None
+    inc_1000_flag = axis == "tvar_1000" or _whole_book_cap(layer_req) is not None
+
+    if handle.use_milp and n_threads >= 2 and len(work) >= 2:
+        # For MILP models, basis warm-starting across slices does not bypass branch-and-bound.
+        # Parallelize independent slices across reserved CPU cores and seed each slice with `w_min`,
+        # which is guaranteed primal-feasible for every budget >= b_min.
+        occ_sub_cur = None if occ_mat is None else occ_mat[:, tail_idx]
+        slice_workers = min(n_threads, len(work))
+
+        def _solve_milp_slice(item_pair: tuple[int, float]):
+            s_idx_w, s_budget_w = item_pair
+            opt._HIGHS_PARALLEL_WORKER.active = True
+            try:
+                loc_h = _build_highs_model(
+                    req=sweep_req,
+                    items=items,
+                    mat=mat,
+                    tail_mat=tail_mat,
+                    include_tvar_100=inc_100_flag,
+                    include_tvar_1000=inc_1000_flag,
+                    occ_mat=occ_mat,
+                    occ_tail=occ_sub_cur,
+                    mip_time_limit=30.0,
+                    warm_w=w_min,
+                )
+                try:
+                    sv, st, ow, dg = resolve_slice(
+                        loc_h, axis=axis, budget=s_budget_w, layer_req=layer_req, mat=mat, w_mat_buf=None
+                    )
+                    return s_idx_w, s_budget_w, sv, st, ow, dg
+                finally:
+                    del loc_h
+            finally:
+                opt._HIGHS_PARALLEL_WORKER.active = False
+
+        with opt._highs_parallel_worker_pool():
+            with ThreadPoolExecutor(max_workers=slice_workers) as pool:
+                slice_results = list(pool.map(_solve_milp_slice, work))
+        for s_idx, s_budget, solver, status, opt_w, diags in slice_results:
+            _store(s_idx, s_budget, solver, status, opt_w, diags)
+    else:
+        # Sweep sequentially on the shared HiGHS handle for pure LPs (or 1-core hosts) so each
+        # slice warm-starts from the previous optimal basis, stays at 1x memory, uses HiGHS's
+        # native multi-core SIP solver when cores are reserved, and matches serial bit-for-bit.
+        for s_idx, s_budget in work:
+            if handle.use_milp:
+                opt._set_mip_warm_start(handle, w_min)
+            solver, status, opt_w, diags = resolve_slice(
+                handle, axis=axis, budget=s_budget, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf
+            )
+            _store(s_idx, s_budget, solver, status, opt_w, diags)
 
     for _ in range(4):
         if not violated:
@@ -1052,10 +1105,50 @@ def _trace_epsilon(
         tail_idx = np.unique(np.concatenate([tail_idx, extra]))
         handle, tail_mat = _rebuild(layer_req, sweep_req, items, mat, occ_mat, tail_idx, axis, handle)
         still: list[tuple[int, float, np.ndarray]] = []
-        for idx, budget, _old in violated:
-            solver, status, opt_w, diags = resolve_slice(
-                handle, axis=axis, budget=budget, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf
-            )
+        if handle.use_milp and n_threads >= 2 and len(violated) >= 2:
+            occ_sub_enr = None if occ_mat is None else occ_mat[:, tail_idx]
+            enr_workers = min(n_threads, len(violated))
+
+            def _solve_enr_slice(v_tuple: tuple[int, float, np.ndarray]):
+                v_idx, v_budget, _v_old = v_tuple
+                opt._HIGHS_PARALLEL_WORKER.active = True
+                try:
+                    loc_h = _build_highs_model(
+                        req=sweep_req,
+                        items=items,
+                        mat=mat,
+                        tail_mat=tail_mat,
+                        include_tvar_100=inc_100_flag,
+                        include_tvar_1000=inc_1000_flag,
+                        occ_mat=occ_mat,
+                        occ_tail=occ_sub_enr,
+                        mip_time_limit=30.0,
+                        warm_w=w_min,
+                    )
+                    try:
+                        sv, st, ow, dg = resolve_slice(
+                            loc_h, axis=axis, budget=v_budget, layer_req=layer_req, mat=mat, w_mat_buf=None
+                        )
+                        return v_idx, v_budget, sv, st, ow, dg
+                    finally:
+                        del loc_h
+                finally:
+                    opt._HIGHS_PARALLEL_WORKER.active = False
+
+            with opt._highs_parallel_worker_pool():
+                with ThreadPoolExecutor(max_workers=enr_workers) as pool:
+                    enr_results = list(pool.map(_solve_enr_slice, violated))
+        else:
+            enr_results = []
+            for idx, budget, _old in violated:
+                if handle.use_milp:
+                    opt._set_mip_warm_start(handle, w_min)
+                solver, status, opt_w, diags = resolve_slice(
+                    handle, axis=axis, budget=budget, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf
+                )
+                enr_results.append((idx, budget, solver, status, opt_w, diags))
+
+        for idx, budget, solver, status, opt_w, diags in enr_results:
             metric = _catalogue_metric(axis, items, mat, opt_w, layer_req, w_mat_buf) if status in _LEGAL else 0.0
             breaches = _breaches(layer_req, items, mat, occ_mat, opt_w) if status in _LEGAL else []
             over = status in _LEGAL and not _within(metric, budget)
