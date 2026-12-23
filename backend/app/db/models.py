@@ -116,6 +116,8 @@ class SimSetRecord(Base):
     is_industry_catalog: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), index=True)
     # Ordered region-peril keys that parquet rp_id values index. Empty means house REGION_PERILS.
     rp_keys_json: Mapped[str] = mapped_column(Text, default="[]")
+    # 100k book view used for portfolio UNL. Empty or equal to sim_set_id when native is already 100k.
+    book_sim_set_id: Mapped[str] = mapped_column(String(80), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 

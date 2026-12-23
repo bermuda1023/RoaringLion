@@ -717,6 +717,19 @@ def _custom_yelts_for_deals(deals: list[ProgrammeDeal], base_sim_id: str) -> dic
     return out
 
 
+def _book_yelts_for_deals(deals: list[ProgrammeDeal], base_sim_id: str) -> dict[str, YeltTable]:
+    """Load the 100k book view for each programme, keyed by the native sim set id."""
+    out: dict[str, YeltTable] = {}
+    for d in deals:
+        sid = (d.sim_set_id or "").strip()
+        if sid and sid != base_sim_id and sid not in out:
+            try:
+                out[sid] = SIM_STORE.get_book_yelt(sid)
+            except KeyError:
+                pass
+    return out
+
+
 @app.get("/api/programmes/{programme_id}/deal-analytics", response_model=DealAnalyticsResponse)
 def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
     """Programme EP and marginal impact. Aggregates and existing trials only."""
@@ -729,6 +742,7 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
         yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
         ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
         custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+        book_yelts = _book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
         try:
             result = dispatch_deal_analytics(
                 subject=all_deals[programme_id],
@@ -741,6 +755,7 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
                 unl_yelt=yelt,
                 exclude_programme_id=programme_id,
                 yelt_by_sim_id=custom_yelts or None,
+                book_yelt_by_sim_id=book_yelts or None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -779,7 +794,7 @@ def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
     shares = {(layer.programme_id, layer.layer_id): layer.share for layer in req.layers}
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    custom_yelts = _book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     try:
         return dispatch_tail_basis(
             programmes=all_deals,
@@ -814,6 +829,10 @@ def _make_portfolio_unl_resolver(*, exclude_programme_id: str | None = None):
         load_yelt=lambda: SIM_STORE.get_yelt(_base_yelt.sim_set_id),
         load_industry_yelt=lambda: SIM_STORE.get_yelt(_ind_yelt.sim_set_id),
         plan_loader=_plan_loader,
+        load_yelt_by_sim_id=lambda deals: _book_yelts_for_deals(
+            [d if hasattr(d, "sim_set_id") else d for d in deals],
+            _base_yelt.sim_set_id,
+        ),
     )
 
 
@@ -1088,7 +1107,7 @@ def get_portfolio_rollup(
     bound = [all_deals[c.programme_id] for c in all_contracts if c.status == ProgrammeStatus.BOUND]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    custom_yelts = _book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     from app.services.calc_cache import calculation
 
     try:
@@ -1123,7 +1142,7 @@ def get_portfolio_comparison(
     bound = [all_deals[c.programme_id] for c in all_contracts if c.status == ProgrammeStatus.BOUND]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    custom_yelts = _book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached, yelt_stamp
     from app.services.fund_assumptions import rollup_rate_kwargs
 
@@ -1472,7 +1491,7 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
 
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    custom_yelts = _custom_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    custom_yelts = _book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached, yelt_stamp
     from app.services.fund_assumptions import rollup_rate_kwargs
 

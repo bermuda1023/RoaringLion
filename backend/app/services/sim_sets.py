@@ -19,6 +19,7 @@ from app.db.models import SimSetRecord
 from app.engine.elt_simulator import simulate_elt_to_yelt
 from app.engine.elt_simulator import VENDOR_ELT_TRIALS
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, generate_synthetic_sim_set, rp_keys_for
+from app.engine.trial_map import BOOK_TRIALS, book_sim_set_id, is_book_sim_set_id, map_to_book_view
 from app.services.event_rates import apply_event_rates
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
@@ -226,6 +227,7 @@ class SimSetStore:
         is_industry: bool,
         loss_files: list[dict] | None = None,
         vendor: str | None = None,
+        book_sim_set_id: str | None = None,
     ) -> SimSetRecord:
         p = _sim_dir() / f"{table.sim_set_id}.parquet"
         write_yelt_parquet(table, p)
@@ -235,6 +237,9 @@ class SimSetStore:
             unique_rps, sim_set_id=table.sim_set_id, name=table.name, vendor=vendor,
         )
         file_keys = sorted({str(item.get("regionPeril")) for item in files if item.get("regionPeril")})
+        book_id = (book_sim_set_id or "").strip()
+        if not book_id and int(table.num_trials) == BOOK_TRIALS:
+            book_id = table.sim_set_id
         rec = SimSetRecord(
             sim_set_id=table.sim_set_id,
             name=table.name,
@@ -245,6 +250,7 @@ class SimSetStore:
             currency=table.currency,
             region_perils_json=json.dumps(file_keys or unique_rps or REGION_PERILS),
             rp_keys_json=json.dumps(keys),
+            book_sim_set_id=book_id,
             loss_files_json=json.dumps(files),
             parquet_path=str(p),
             content_hash=table.content_hash,
@@ -296,6 +302,70 @@ class SimSetStore:
             return blank_yelt(num_trials=num_trials)
         return self.get_yelt(sid)
 
+    def book_pointer(self, sim_set_id: str) -> str:
+        sid = (sim_set_id or "").strip()
+        if not sid:
+            return ""
+        with get_session() as db:
+            rec = db.get(SimSetRecord, sid)
+            if rec is None:
+                return sid
+            pointed = (getattr(rec, "book_sim_set_id", None) or "").strip()
+            if pointed:
+                return pointed
+            if int(rec.num_trials) == BOOK_TRIALS:
+                return sid
+        return self.ensure_book_view(sid)
+
+    def get_book_yelt(self, sim_set_id: str) -> YeltTable:
+        """100k book view for UNL. Native 100k tables are their own book view."""
+        return self.get_yelt(self.book_pointer(sim_set_id))
+
+    def ensure_book_view(self, sim_set_id: str) -> str:
+        """Persist a 100k book view for a short native table. Returns the book sim set id."""
+        sid = (sim_set_id or "").strip()
+        native = self.get_yelt(sid)
+        if int(native.num_trials) == BOOK_TRIALS:
+            with get_session() as db:
+                rec = db.get(SimSetRecord, sid)
+                if rec is not None and not (rec.book_sim_set_id or "").strip():
+                    rec.book_sim_set_id = sid
+                    db.commit()
+            return sid
+        book_id = book_sim_set_id(sid)
+        with get_session() as db:
+            existing = db.get(SimSetRecord, book_id)
+            native_rec = db.get(SimSetRecord, sid)
+            if existing is not None and Path(existing.parquet_path).exists():
+                if native_rec is not None and native_rec.book_sim_set_id != book_id:
+                    native_rec.book_sim_set_id = book_id
+                    db.commit()
+                return book_id
+        target = None
+        try:
+            target = self.get_yelt("sim-synth-cat-v1-100k")
+        except KeyError:
+            target = None
+        book = map_to_book_view(native, target, book_trials=BOOK_TRIALS, sim_set_id=book_id)
+        with get_session() as db:
+            native_rec = db.get(SimSetRecord, sid)
+            files = json.loads(native_rec.loss_files_json) if native_rec and native_rec.loss_files_json else None
+            self._persist(
+                db,
+                book,
+                SimSetFormat.DERIVED,
+                is_industry=bool(native_rec.is_industry_catalog) if native_rec else False,
+                loss_files=files,
+                book_sim_set_id=book_id,
+            )
+            if native_rec is not None:
+                native_rec.book_sim_set_id = book_id
+            db.commit()
+        self._cache.pop(native.sim_set_id, None)
+        self._cache.pop(book_id, None)
+        _trim_memory()
+        return book_id
+
     def list_sim_sets(self, *, industry_only: bool | None = None) -> list[SimSetDetail]:
         with get_session() as db:
             q = db.query(SimSetRecord)
@@ -306,6 +376,8 @@ class SimSetStore:
             recs = q.order_by(SimSetRecord.created_at.desc()).all()
             out: list[SimSetDetail] = []
             for r in recs:
+                if is_book_sim_set_id(r.sim_set_id):
+                    continue
                 aal = None
                 if r.sim_set_id in self._cache:
                     t = self._cache[r.sim_set_id]
@@ -555,6 +627,8 @@ class SimSetStore:
         except Exception:
             self.discard_sim_set(sim_id)
             raise
+        if int(rec.num_trials) != BOOK_TRIALS:
+            self.ensure_book_view(sim_id)
         return SimSetDetail(
             sim_set_id=rec.sim_set_id,
             name=rec.name,
@@ -636,6 +710,8 @@ class SimSetStore:
         except Exception:
             self.discard_sim_set(sim_id)
             raise
+        if int(rec.num_trials) != BOOK_TRIALS:
+            self.ensure_book_view(sim_id)
         return SimSetDetail(
             sim_set_id=rec.sim_set_id,
             name=rec.name,

@@ -295,14 +295,15 @@ def test_m06_programmes_use_their_assigned_simulation():
         np.array([99.0]),
         _yelt([99.0], events=[9], num_trials=2, content_hash="storm"),
     )
-    assert float(np.sum(extra)) == 0.0
+    # A book-view EventID that is not on the house catalogue still lands on that book year.
+    assert extra.tolist() == pytest.approx([99.0, 0.0])
     _accumulate_unl_events(
         extra,
         house_two,
         np.array([99.0]),
         _yelt([99.0], trials=[2], events=[8], num_trials=2, content_hash="storm"),
     )
-    assert extra.tolist() == pytest.approx([0.0, 99.0])
+    assert extra.tolist() == pytest.approx([99.0, 99.0])
 
     items, mat = _build_vectors(
         [deal],

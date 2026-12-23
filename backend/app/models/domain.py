@@ -230,6 +230,7 @@ class SimSetSummary(CamelModel):
     currency: str
     region_perils: list[str]
     content_hash: str
+    book_sim_set_id: str = ""
 
 
 class GraphNodeSpec(CamelModel):

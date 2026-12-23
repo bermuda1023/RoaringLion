@@ -905,6 +905,25 @@ def _accumulate_unl_events(
     if np.any(valid):
         dest = order[pos[valid]]
         np.add.at(total, dest, arr[valid])
+    unmatched = ~valid
+    # A 100k book view keeps vendor EventIDs, which are not house catalogue ids.
+    # Place those occurrence losses on the same book year so UNL still sees them.
+    if np.any(unmatched) and int(prog_yelt.num_trials) == int(house.num_trials):
+        first_row = np.full(int(house.num_trials) + 1, -1, dtype=np.int64)
+        house_trials = house.trial_ids.astype(np.int64)
+        if house_trials.size:
+            change = np.empty(house_trials.size, dtype=bool)
+            change[0] = True
+            change[1:] = house_trials[1:] != house_trials[:-1]
+            first_idx = np.flatnonzero(change)
+            first_row[house_trials[first_idx]] = first_idx
+        dest_trial = prog_yelt.trial_ids[unmatched].astype(np.int64)
+        in_range = (dest_trial >= 1) & (dest_trial <= int(house.num_trials))
+        rows = np.full(dest_trial.shape, -1, dtype=np.int64)
+        rows[in_range] = first_row[dest_trial[in_range]]
+        placed = rows >= 0
+        if np.any(placed):
+            np.add.at(total, rows[placed], arr[unmatched][placed])
 
 
 def compute_unl_portfolio_events(

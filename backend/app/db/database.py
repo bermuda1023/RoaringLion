@@ -196,6 +196,9 @@ def init_engine(db_url: str | None = None):
         if "rp_keys_json" not in sim_cols:
             with _engine.begin() as conn:
                 conn.execute(text("ALTER TABLE sim_sets ADD COLUMN rp_keys_json TEXT DEFAULT '[]'"))
+        if "book_sim_set_id" not in sim_cols:
+            with _engine.begin() as conn:
+                conn.execute(text("ALTER TABLE sim_sets ADD COLUMN book_sim_set_id VARCHAR(80) DEFAULT ''"))
     if "optimizer_saved_runs" in insp.get_table_names():
         run_cols = {c["name"] for c in insp.get_columns("optimizer_saved_runs")}
         if "client_request_id" not in run_cols:

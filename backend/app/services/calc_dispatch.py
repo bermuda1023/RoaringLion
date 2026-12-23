@@ -584,6 +584,8 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
         yelt = decode_yelt(payload["yelt"])
         raw_map = payload.get("yelt_by_sim_id") or {}
         yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_map.items()} if raw_map else None
+        raw_book = payload.get("book_yelt_by_sim_id") or {}
+        book_yelt_by_sim_id = {k: decode_yelt(v) for k, v in raw_book.items()} if raw_book else None
         result = build_deal_analytics(
             subject=ProgrammeDeal.model_validate(payload["subject"]),
             book=_load_deals(payload["book"]),
@@ -592,6 +594,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
             all_programmes=_load_deal_map(payload.get("all_programmes")) or {},
             portfolio_unl_resolver=_resolver_from_payload(payload, yelt),
             yelt_by_sim_id=yelt_by_sim_id,
+            book_yelt_by_sim_id=book_yelt_by_sim_id,
         )
         return {"operation": operation, "result": result.model_dump(mode="json"), "manifests": []}
 
@@ -1013,6 +1016,7 @@ def dispatch_deal_analytics(
     unl_yelt: YeltTable | None = None,
     exclude_programme_id: str | None = None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    book_yelt_by_sim_id: dict[str, YeltTable] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> DealAnalyticsResponse:
     def run_local() -> DealAnalyticsResponse:
@@ -1024,6 +1028,7 @@ def dispatch_deal_analytics(
             all_programmes=all_programmes,
             portfolio_unl_resolver=portfolio_unl_resolver,
             yelt_by_sim_id=yelt_by_sim_id,
+            book_yelt_by_sim_id=book_yelt_by_sim_id,
         )
 
     def build_payload() -> dict[str, Any]:
@@ -1033,6 +1038,7 @@ def dispatch_deal_analytics(
             "book": _dump_deals(book),
             "yelt": encode_yelt(yelt, is_industry=False),
             "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
+            "book_yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (book_yelt_by_sim_id or {}).items()},
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "all_programmes": _dump_deal_map(all_programmes),
             **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [subject, *book]),

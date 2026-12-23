@@ -1108,6 +1108,10 @@ def _resolve_prog_yelt(
 
     An industry-index id uses the industry catalogue, which is a reference file.
     Any other id that was not loaded stays empty.
+
+    A loaded custom table is used at its own trial count. Standalone pricing
+    keeps a short native YELT. Portfolio callers pass the 100k book view in
+    yelt_by_sim_id so UNL sees a table on the book clock.
     """
     from app.engine.sim_generator import blank_yelt
 
@@ -1116,7 +1120,7 @@ def _resolve_prog_yelt(
         return blank_yelt(num_trials=default_yelt.num_trials)
     if yelt_by_sim_id:
         custom = yelt_by_sim_id.get(sid)
-        if custom is not None and custom.num_trials == default_yelt.num_trials:
+        if custom is not None:
             return custom
     if industry_yelt is not None and sid == industry_yelt.sim_set_id:
         return industry_yelt

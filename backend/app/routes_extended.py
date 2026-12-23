@@ -404,7 +404,7 @@ def create_extended_router(
             sid = (getattr(deal, "sim_set_id", "") or "").strip()
             if sid and sid != base_sim_id and sid not in out:
                 try:
-                    out[sid] = sim_store.get_yelt(sid)
+                    out[sid] = sim_store.get_book_yelt(sid)
                 except KeyError:
                     pass
         return out
@@ -2599,7 +2599,7 @@ def create_extended_router(
         for c in contract_store.list_contracts():
             if c.sim_set_id and c.sim_set_id != base_sim_id and c.sim_set_id not in custom_yelts:
                 try:
-                    custom_yelts[c.sim_set_id] = sim_store.get_yelt(c.sim_set_id)
+                    custom_yelts[c.sim_set_id] = sim_store.get_book_yelt(c.sim_set_id)
                 except KeyError:
                     pass
         return evaluate_current_vs_planned_variance(

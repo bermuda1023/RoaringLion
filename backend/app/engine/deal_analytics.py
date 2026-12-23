@@ -1000,6 +1000,7 @@ def build_deal_analytics(
     all_programmes: dict[str, ProgrammeDeal],
     portfolio_unl_resolver: Callable | None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    book_yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> DealAnalyticsResponse:
     """Programme EP, with/without portfolio impact, and the upcoming retro purchase.
 
@@ -1008,9 +1009,10 @@ def build_deal_analytics(
     the in-place recoveries and only adds its own loss.
     """
     n_events = len(yelt.losses)
-    n_trials = yelt.num_trials
     subject_yelt = _resolve_prog_yelt(subject, yelt, yelt_by_sim_id, industry_yelt)
     n_subject_events = len(subject_yelt.losses)
+    n_trials = int(subject_yelt.num_trials)
+    book_map = book_yelt_by_sim_id if book_yelt_by_sim_id is not None else yelt_by_sim_id
     basis, basis_label = participation_basis(_status(subject), subject.estimated_signed_line)
     limitations = [
         "Curves are read from the existing year-event trials. The location table is not loaded.",
@@ -1193,28 +1195,57 @@ def build_deal_analytics(
         line_bucket = _empty_bucket(n_events)
         signed_full = np.negative(curve_full) if subject_hedge else curve_full
         signed_line = np.negative(curve_line) if subject_hedge else curve_line
-        if subject_yelt is yelt and n_subject_events == n_events:
-            full_bucket.events = signed_full
-            line_bucket.events = signed_line
+        port_yelt = subject_yelt
+        port_full = signed_full
+        port_line = signed_line
+        if int(subject_yelt.num_trials) != int(yelt.num_trials):
+            port_yelt = _resolve_prog_yelt(subject, yelt, book_map, industry_yelt)
+            _, port_vecs = _eval_both(
+                subject, port_yelt, industry_yelt, portfolio_unl_resolver, need_events=True
+            )
+            port_curve_full = np.zeros(len(port_yelt.losses), dtype=np.float64)
+            port_curve_line = np.zeros(len(port_yelt.losses), dtype=np.float64)
+            port_ev_map = port_vecs["events"][key]
+            for entry in _rollup_for(
+                subject,
+                port_vecs["annual"][key],
+                port_vecs["rip"][key],
+                all_programmes,
+                claims,
+                exclude_source=None,
+            ):
+                full_ev = _full_events(entry, port_ev_map, len(port_yelt.losses))
+                if full_ev is None:
+                    continue
+                node = subject_nodes.get(entry.layer_id)
+                line_share = _entry_line_share(entry, subject, node)
+                line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
+                port_curve_full += full_ev
+                port_curve_line += line_ev
+            port_full = np.negative(port_curve_full) if subject_hedge else port_curve_full
+            port_line = np.negative(port_curve_line) if subject_hedge else port_curve_line
+        if port_yelt is yelt and len(port_full) == n_events:
+            full_bucket.events = port_full
+            line_bucket.events = port_line
         else:
-            nz_f = np.flatnonzero(np.abs(signed_full) > 1e-12)
+            nz_f = np.flatnonzero(np.abs(port_full) > 1e-12)
             if nz_f.size > 0:
                 full_bucket.extra_chunks.append(
                     (
-                        np.ascontiguousarray(signed_full[nz_f], dtype=np.float64),
-                        subject_yelt.trial_ids[nz_f],
-                        subject_yelt.event_ids[nz_f],
-                        subject_yelt.rp_ids[nz_f],
+                        np.ascontiguousarray(port_full[nz_f], dtype=np.float64),
+                        port_yelt.trial_ids[nz_f],
+                        port_yelt.event_ids[nz_f],
+                        port_yelt.rp_ids[nz_f],
                     )
                 )
-            nz_l = np.flatnonzero(np.abs(signed_line) > 1e-12)
+            nz_l = np.flatnonzero(np.abs(port_line) > 1e-12)
             if nz_l.size > 0:
                 line_bucket.extra_chunks.append(
                     (
-                        np.ascontiguousarray(signed_line[nz_l], dtype=np.float64),
-                        subject_yelt.trial_ids[nz_l],
-                        subject_yelt.event_ids[nz_l],
-                        subject_yelt.rp_ids[nz_l],
+                        np.ascontiguousarray(port_line[nz_l], dtype=np.float64),
+                        port_yelt.trial_ids[nz_l],
+                        port_yelt.event_ids[nz_l],
+                        port_yelt.rp_ids[nz_l],
                     )
                 )
         if subject_hedge:
@@ -1337,7 +1368,7 @@ def build_deal_analytics(
         bound = status in _BOUND
         if not bound:
             prog = _retarget(prog, lambda node, p=prog: _layer_line_share(node, p))
-        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
+        prog_yelt = _resolve_prog_yelt(prog, yelt, book_map, industry_yelt)
         _, vecs = _eval_both(prog, prog_yelt, industry_yelt, book_resolver, need_events=False)
         open_retro = (
             hedge
