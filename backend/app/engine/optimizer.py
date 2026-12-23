@@ -4766,6 +4766,7 @@ def _solve_max_return_on_tvar(
     w_mat_buf: np.ndarray | None = None,
     occ_mat: np.ndarray | None = None,
     occ_tail: np.ndarray | None = None,
+    seed_w0: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic], np.ndarray | None]:
     """Maximize Expected Return / TVaR(horizon_rp) subject to all LP/MILP constraints via Dinkelbach's method.
 
@@ -4776,6 +4777,7 @@ def _solve_max_return_on_tvar(
     so the caller can enrich the scenario subset with its missing tail trials and re-solve.
     """
     base_req = req.model_copy(update={"objective": "MAX_EXPECTED_PROFIT"})
+    pre_reprice_tv = bool(getattr(req, "suggest_retro_from_market", False))
     handle = _build_highs_model(
         req=base_req,
         items=items,
@@ -4785,7 +4787,9 @@ def _solve_max_return_on_tvar(
         include_tvar_1000=(horizon_rp >= 999.0),
         occ_mat=occ_mat,
         occ_tail=occ_tail,
-        mip_time_limit=25.0,
+        mip_rel_gap=0.012 if pre_reprice_tv else 0.005,
+        mip_time_limit=12.0 if pre_reprice_tv else 25.0,
+        warm_w=seed_w0,
     )
     h = handle.highs
     m = handle.m
@@ -4807,18 +4811,30 @@ def _solve_max_return_on_tvar(
     def _eval_true_tvar(w_vec: np.ndarray) -> float:
         return float(_fast_var_tvar_multi(mat, w_vec, [horizon_rp])[0][1])
 
-    # Iteration 0: max expected profit to obtain a valid non-zero starting portfolio & ratio
-    h.run()
-    status_str = h.modelStatusToString(h.getModelStatus())
-    sol = h.getSolution()
-    if status_str not in ("Optimal", "Feasible") or len(sol.col_value) < m:
-        diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
-        return solver_name, status_str, handle.cur_w, diags, None
+    # Iteration 0: reuse caller's max-profit anchor when valid, else solve max expected profit
+    if (
+        handle.use_milp
+        and seed_w0 is not None
+        and len(seed_w0) == m
+        and np.all(np.isfinite(seed_w0))
+        and not any(rc.metric in ("VAR", "TVAR") for rc in (handle.roc_constraints or []))
+        and float(np.dot(seed_w0, handle.profit_1x)) > 1e-6
+    ):
+        w0 = np.asarray(seed_w0, dtype=np.float64).copy()
+        status_str = "Optimal"
+        sol = h.getSolution()
+    else:
+        h.run()
+        status_str = h.modelStatusToString(h.getModelStatus())
+        sol = h.getSolution()
+        if status_str not in ("Optimal", "Feasible") or len(sol.col_value) < m:
+            diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
+            return solver_name, status_str, handle.cur_w, diags, None
 
-    w0 = np.array(sol.col_value[:m], dtype=np.float64)
-    if not np.all(np.isfinite(w0)):
-        diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
-        return solver_name, status_str, handle.cur_w, diags, None
+        w0 = np.array(sol.col_value[:m], dtype=np.float64)
+        if not np.all(np.isfinite(w0)):
+            diags = _extract_diagnostics(handle, mat=mat, opt_w=handle.cur_w, sol=sol, w_mat_buf=w_mat_buf)
+            return solver_name, status_str, handle.cur_w, diags, None
 
     if any(rc.metric in ("VAR", "TVAR") for rc in (handle.roc_constraints or [])):
         status_str, sol, w0, _ = _enforce_roc_cutting_planes(
@@ -4959,6 +4975,7 @@ def _solve_max_return_on_tvar_enriched(
     max_rounds: int = 2,
     w_mat_buf: np.ndarray | None = None,
     occ_mat: np.ndarray | None = None,
+    seed_w0: np.ndarray | None = None,
 ) -> tuple[str, str, np.ndarray, list[ConstraintDiagnostic], np.ndarray]:
     """Run fractional Return/TVaR solve with cutting-plane tail enrichment so true 100k TVaR caps hold."""
     cur_idx = tail_idx
@@ -4971,6 +4988,7 @@ def _solve_max_return_on_tvar_enriched(
         w_mat_buf=w_mat_buf,
         occ_mat=occ_mat,
         occ_tail=None if occ_mat is None else occ_mat[:, cur_idx],
+        seed_w0=seed_w0,
     )
     for _ in range(max_rounds):
         if status_str not in ("Optimal", "Feasible"):
@@ -6703,7 +6721,7 @@ def explore_efficient_frontier(
             # dynamically re-centers attachments on pass 0, applies damping (0.7/0.3) from pass 1
             # to eliminate vertex oscillation, and stops when ||delta w||_inf < 0.5%.
             if retro_market_idxs and (differs or violates_count):
-                max_joint_iters = 5
+                max_joint_iters = 4
                 last_good_w = pt_w.copy()
                 last_good_pt = pt
                 inc_100 = sweep_axis.key == "tvar_100" or _active_tvar_cap(layer_req.max_tvar_100_m) is not None
@@ -6712,7 +6730,8 @@ def explore_efficient_frontier(
                 for _j_iter in range(max_joint_iters):
                     if idx == budget_idx and _j_iter == 0:
                         loc_tail_idx = _tail_index_for(loc_mat, loc_occ, req=layer_req)
-                    iter_time_limit = 22.0 if _j_iter < max_joint_iters - 1 else 45.0
+                    iter_gap = 0.01 if _j_iter == 0 else 0.005
+                    iter_time_limit = 10.0 if _j_iter < max_joint_iters - 1 else 18.0
 
                     def _solve_point_pass(cur_tail_idx: np.ndarray, seed_w: np.ndarray):
                         loc_tail_mat_p = loc_mat[:, cur_tail_idx]
@@ -6725,6 +6744,7 @@ def explore_efficient_frontier(
                             include_tvar_1000=inc_1000,
                             occ_mat=loc_occ,
                             occ_tail=None if loc_occ is None else loc_occ[:, cur_tail_idx],
+                            mip_rel_gap=iter_gap,
                             mip_time_limit=iter_time_limit,
                             warm_w=seed_w,
                         )

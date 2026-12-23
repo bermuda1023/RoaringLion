@@ -967,3 +967,52 @@ def test_guard_demotes_published_overlapping_retro_tower():
     assert guarded.frontier[0].status == "Infeasible"
     assert guarded.frontier[1].status == "Optimal"
     assert guarded.recommended_index == 1
+
+
+def test_concurrent_identical_modal_calls_coalesce_into_single_job(monkeypatch: pytest.MonkeyPatch):
+    """If a gateway timeout retries an identical request while Modal is still running, only 1 Modal job fires."""
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    remote_calls = 0
+    lock = threading.Lock()
+
+    def _slow_remote(payload: dict[str, Any], *, env=None) -> dict[str, Any]:
+        nonlocal remote_calls
+        with lock:
+            remote_calls += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return {"operation": payload["operation"], "result": {"ok": True}, "solver_engine_rev": od.SOLVER_ENGINE_REV}
+
+    monkeypatch.setattr(od, "_invoke_modal_function", _slow_remote)
+    payload = {
+        "operation": "explore",
+        "num_points": 12,
+        "req": {"mode": "CURRENT", "suggestRetroFromMarket": True},
+        "yelt": {"content_hash": "h1"},
+        "ind_yelt": {"content_hash": "h2"},
+        "programmes": [{"programmeId": "p1", "version": 1, "updatedAt": "2026-12-22"}],
+    }
+    results: list[dict[str, Any]] = []
+
+    def _caller():
+        results.append(od._invoke_modal_singleflight(payload))
+
+    t1 = threading.Thread(target=_caller)
+    t2 = threading.Thread(target=_caller)
+    t3 = threading.Thread(target=_caller)
+    t1.start()
+    assert started.wait(timeout=2.0)
+    t2.start()
+    t3.start()
+    threading.Event().wait(0.05)
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    t3.join(timeout=2.0)
+
+    assert remote_calls == 1
+    assert len(results) == 3
+    assert all(r["result"] == {"ok": True} for r in results)

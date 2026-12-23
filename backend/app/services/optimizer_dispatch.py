@@ -12,9 +12,11 @@ Design invariants:
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 import io
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
@@ -72,6 +74,8 @@ SOLVER_ENGINE_REV = 8
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0
 _retro_worker_stale_until = 0.0
+_INFLIGHT_MODAL_LOCK = threading.Lock()
+_INFLIGHT_MODAL_JOBS: dict[str, Future[dict[str, Any]]] = {}
 _log = logging.getLogger(__name__)
 
 # Capacity /api/health reports for the optimizer. These match the machines the
@@ -439,6 +443,66 @@ def _invoke_modal_function(
     return fn.remote(payload)
 
 
+def _modal_inflight_key(payload: dict[str, Any], *, env: Mapping[str, str] | None = None) -> str:
+    """Content-addressed fingerprint for coalescing concurrent identical Modal calls."""
+    from app.services.lineage import canonical_hash
+
+    app_name, env_name = modal_target_config(env)
+    prog_vers = [
+        (
+            p.get("programmeId") or p.get("programme_id"),
+            p.get("version"),
+            p.get("updatedAt") or p.get("updated_at"),
+        )
+        for p in (payload.get("programmes") or [])
+        if isinstance(p, Mapping)
+    ]
+    return canonical_hash(
+        {
+            "app": app_name,
+            "env": env_name,
+            "op": payload.get("operation"),
+            "pts": payload.get("num_points"),
+            "req": payload.get("req"),
+            "yelt": (payload.get("yelt") or {}).get("content_hash"),
+            "ind_yelt": (payload.get("ind_yelt") or {}).get("content_hash"),
+            "progs": prog_vers,
+            "plans": sorted((payload.get("planned_books") or {}).keys()),
+        }
+    )
+
+
+def _invoke_modal_singleflight(
+    payload: dict[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Coalesce concurrent identical Modal calls so gateway/browser retries join the active job."""
+    key = _modal_inflight_key(payload, env=env)
+    leader = False
+    with _INFLIGHT_MODAL_LOCK:
+        fut = _INFLIGHT_MODAL_JOBS.get(key)
+        if fut is None:
+            fut = Future()
+            _INFLIGHT_MODAL_JOBS[key] = fut
+            leader = True
+    if not leader:
+        _log.info("Joining in-flight Modal optimizer job (%s, key=%s)", payload.get("operation"), key[:12])
+        return fut.result()
+    try:
+        envelope = _invoke_modal_function(payload, env=env)
+    except BaseException as exc:
+        with _INFLIGHT_MODAL_LOCK:
+            _INFLIGHT_MODAL_JOBS.pop(key, None)
+        fut.set_exception(exc)
+        raise
+    else:
+        with _INFLIGHT_MODAL_LOCK:
+            _INFLIGHT_MODAL_JOBS.pop(key, None)
+        fut.set_result(envelope)
+        return envelope
+
+
 def explore_retro_worker_is_current(result: Any) -> bool:
     """True when every retro package on the frontier was built by the current engine.
 
@@ -602,7 +666,7 @@ def dispatch_optimizer_run(
         yelt_by_sim_id=yelt_by_sim_id,
     )
     try:
-        envelope = _invoke_modal_function(payload, env=env)
+        envelope = _invoke_modal_singleflight(payload, env=env)
     except Exception as exc:
         if not _worker_rejected_empty_tail_cap(exc):
             raise

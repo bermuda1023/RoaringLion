@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import threading
 from typing import Any, Callable, Literal
 
 import numpy as np
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.adapters.cat_models import CatModelOrchestrator, ModelRunJob, ModelRunRequest
@@ -768,6 +771,46 @@ def create_extended_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    def _run_with_keepalive(work_fn: Callable[[], Any], *, heartbeat_s: float = 12.0):
+        """Run `work_fn` synchronously up to `heartbeat_s`; if still running, stream JSON keepalive spaces.
+
+        Cloud reverse proxies drop HTTP connections that stay silent for 60s, causing clients or
+        load balancers to retry and enqueue duplicate jobs. Leading ASCII spaces (`0x20`) are valid
+        RFC-8259 JSON whitespace ignored by `res.json()`, keeping the connection alive until the
+        JSON payload completes. Fast runs (<12s) and validation errors return synchronously.
+        """
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _target() -> None:
+            try:
+                box["result"] = work_fn()
+            except BaseException as exc:
+                box["error"] = exc
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_target, daemon=True)
+        worker.start()
+        if done.wait(timeout=heartbeat_s):
+            if "error" in box:
+                raise box["error"]
+            return box["result"]
+
+        def _stream():
+            yield b" "
+            while not done.wait(timeout=heartbeat_s):
+                yield b" "
+            if "error" in box:
+                raise box["error"]
+            yield json.dumps(jsonable_encoder(box["result"], by_alias=True)).encode("utf-8")
+
+        return StreamingResponse(
+            _stream(),
+            media_type="application/json",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     # ── Phase 2b: Burn Cost & Live Claims ──
 
     @router.get("/api/burn-cost/region-perils")
@@ -1148,12 +1191,12 @@ def create_extended_router(
     # ── Phase 4: True HiGHS Constrained Portfolio Optimizer & Efficient Frontier ──
 
     @router.post("/api/optimizer/solve", response_model=OptimizerResponse)
-    def run_optimizer(req: OptimizerRequest) -> OptimizerResponse:
-        return _run_optimizer("solve", req)
+    def run_optimizer(req: OptimizerRequest):
+        return _run_with_keepalive(lambda: _run_optimizer("solve", req))
 
     @router.post("/api/optimizer/frontier", response_model=list[FrontierPoint])
-    def run_frontier(req: OptimizerRequest, num_points: int = Query(default=6, ge=2, le=12)) -> list[FrontierPoint]:
-        return _run_optimizer("frontier", req, num_points=num_points)
+    def run_frontier(req: OptimizerRequest, num_points: int = Query(default=6, ge=2, le=12)):
+        return _run_with_keepalive(lambda: _run_optimizer("frontier", req, num_points=num_points))
 
     @router.get("/api/optimizer/layers", response_model=list[OptimizerLayerCatalogItem])
     def get_optimizer_layers(
@@ -1331,11 +1374,14 @@ def create_extended_router(
     def run_frontier_explorer(
         req: OptimizerRequest,
         num_points: int = Query(default=12, ge=4, le=20),
-    ) -> FrontierExplorerResponse:
-        result = _run_optimizer("explore", req, num_points=num_points)
-        # The worker returns the point. This process writes it. The worker's disk is not the store.
-        remember_explored_portfolio(req, result)
-        return result
+    ):
+        def _explore_and_remember() -> FrontierExplorerResponse:
+            result = _run_optimizer("explore", req, num_points=num_points)
+            # The worker returns the point. This process writes it. The worker's disk is not the store.
+            remember_explored_portfolio(req, result)
+            return result
+
+        return _run_with_keepalive(_explore_and_remember)
 
     register_saved_run_routes(router)
     register_portfolio_result_routes(router)

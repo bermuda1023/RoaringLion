@@ -288,11 +288,13 @@ export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> 
   let res: Response | null = null;
   let lastErr: unknown = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const t0 = Date.now();
     try {
       res = await fetch(target, reqInit);
       lastErr = null;
       if (attempt < maxAttempts && (res.status === 502 || res.status === 503 || res.status === 504)) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        const delayMs = Date.now() - t0 >= 45_000 ? 1200 : 600;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;
       }
       break;
@@ -302,7 +304,8 @@ export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> 
       }
       lastErr = err;
       if (attempt < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        const delayMs = Date.now() - t0 >= 45_000 ? 1200 : 400;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
     }
   }

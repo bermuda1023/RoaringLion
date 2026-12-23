@@ -582,6 +582,7 @@ def _solve_min_variance(handle, *, mu: float, layer_req: OptimizerRequest, mat: 
 
 def _build(layer_req, sweep_req, items, mat, occ_mat, tail_idx, axis: str):
     tail_mat = mat[:, tail_idx]
+    pre_reprice = bool(getattr(layer_req, "suggest_retro_from_market", False))
     handle = _build_highs_model(
         req=sweep_req,
         items=items,
@@ -591,6 +592,8 @@ def _build(layer_req, sweep_req, items, mat, occ_mat, tail_idx, axis: str):
         include_tvar_1000=axis == "tvar_1000" or _whole_book_cap(layer_req) is not None,
         occ_mat=occ_mat,
         occ_tail=None if occ_mat is None else occ_mat[:, tail_idx],
+        mip_rel_gap=0.015 if pre_reprice else 0.005,
+        mip_time_limit=12.0 if pre_reprice else 35.0,
     )
     return handle, tail_mat
 
@@ -891,6 +894,10 @@ def _trace_epsilon(
         return TracedFrontier(points, [np.array([]) for _ in points], tail_idx, tail_mat, make_sweep_axis(req.objective))
 
     # Anchor 1: minimise the swept risk under the same constraints.
+    if handle.use_milp:
+        from app.engine import optimizer as _opt_warm
+
+        _opt_warm._set_mip_warm_start(handle, w_max)
     solver_min, status_min, w_min, diags_min = _solve_min_metric(handle, axis, layer_req, mat, w_mat_buf)
     if axis.startswith("tvar"):
         for _ in range(2):
@@ -932,6 +939,10 @@ def _trace_epsilon(
     # Lexicographic Anchor 1: among portfolios achieving the minimum swept risk b_min,
     # pick the one with highest expected profit so the left endpoint is Pareto-efficient.
     lex_eps = max(1e-7, abs(b_min) * 1e-7)
+    if handle.use_milp:
+        from app.engine import optimizer as _opt_lex
+
+        _opt_lex._set_mip_warm_start(handle, w_min)
     solver_lex, status_lex, w_lex, diags_lex = resolve_slice(
         handle, axis=axis, budget=b_min + lex_eps, layer_req=layer_req, mat=mat, w_mat_buf=w_mat_buf
     )
@@ -964,7 +975,7 @@ def _trace_epsilon(
 
     # Exact ratio portfolio, solved on this tail, then the grid is filled around it.
     tangency = _ratio_tangency(
-        req, layer_req, items, mat, occ_mat, tail_idx, w_mat_buf, axis
+        req, layer_req, items, mat, occ_mat, tail_idx, w_mat_buf, axis, seed_w0=w_max
     )
     if tangency is not None and len(tangency[4]) != len(tail_idx):
         tail_idx = tangency[4]
@@ -1051,6 +1062,9 @@ def _trace_epsilon(
         # which is guaranteed primal-feasible for every budget >= b_min.
         occ_sub_cur = None if occ_mat is None else occ_mat[:, tail_idx]
         slice_workers = min(n_threads, len(work))
+        pre_reprice_slice = bool(getattr(layer_req, "suggest_retro_from_market", False))
+        slice_gap = 0.015 if pre_reprice_slice else 0.005
+        slice_tlim = 10.0 if pre_reprice_slice else 25.0
 
         def _solve_milp_slice(item_pair: tuple[int, float]):
             s_idx_w, s_budget_w = item_pair
@@ -1065,7 +1079,8 @@ def _trace_epsilon(
                     include_tvar_1000=inc_1000_flag,
                     occ_mat=occ_mat,
                     occ_tail=occ_sub_cur,
-                    mip_time_limit=30.0,
+                    mip_rel_gap=slice_gap,
+                    mip_time_limit=slice_tlim,
                     warm_w=w_min,
                 )
                 try:
@@ -1201,7 +1216,7 @@ def _trace_epsilon(
     )
 
 
-def _ratio_tangency(req, layer_req, items, mat, occ_mat, tail_idx, w_mat_buf, axis: str):
+def _ratio_tangency(req, layer_req, items, mat, occ_mat, tail_idx, w_mat_buf, axis: str, *, seed_w0=None):
     from app.engine import optimizer as opt
 
     if req.objective == "MAX_RETURN_ON_COLLATERAL":
@@ -1217,6 +1232,7 @@ def _ratio_tangency(req, layer_req, items, mat, occ_mat, tail_idx, w_mat_buf, ax
             horizon_rp=RATIO_OBJECTIVE_RP[req.objective],
             w_mat_buf=w_mat_buf,
             occ_mat=occ_mat,
+            seed_w0=seed_w0,
         )
     else:
         return None
