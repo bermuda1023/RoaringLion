@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { CatModelRecipeWorkbench } from '../components/CatModelRecipeCard';
+import { MasterCatalogCard } from '../components/MasterCatalogCard';
 import { SortableTh } from '../components/SortableTh';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
@@ -144,6 +145,8 @@ export function CatModelsAndOps({
         selectedProgId={selectedProgId}
         onSelectProgramme={onSelectProgramme}
       />
+
+      <MasterCatalogCard />
 
       <div className="grid-2">
         <div className="card">

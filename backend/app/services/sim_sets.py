@@ -19,7 +19,7 @@ from app.db.models import SimSetRecord
 from app.engine.elt_simulator import simulate_elt_to_yelt
 from app.engine.elt_simulator import VENDOR_ELT_TRIALS
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, generate_synthetic_sim_set, rp_keys_for
-from app.engine.trial_map import BOOK_TRIALS, book_sim_set_id, is_book_sim_set_id, map_to_book_view
+from app.engine.trial_map import BOOK_TRIALS, book_sim_set_id, is_book_sim_set_id, map_cross_vendor_to_master, map_to_book_view
 from app.services.event_rates import apply_event_rates
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
@@ -302,51 +302,117 @@ class SimSetStore:
             return blank_yelt(num_trials=num_trials)
         return self.get_yelt(sid)
 
-    def book_pointer(self, sim_set_id: str) -> str:
+    def invalidate_book_views_cache(self) -> None:
+        """Evict cached book views after the active master catalogue or rho settings change."""
+        for key in list(self._cache.keys()):
+            if is_book_sim_set_id(key):
+                self._cache.pop(key, None)
+
+    def _book_meta_path(self, book_id: str) -> Path:
+        return _sim_dir() / f"{book_id}.meta.json"
+
+    def _read_book_sig(self, book_id: str) -> str:
+        meta_path = self._book_meta_path(book_id)
+        if not meta_path.exists():
+            return ""
+        try:
+            payload = json.loads(meta_path.read_text(encoding="utf-8"))
+            return str(payload.get("master_sig") or "")
+        except Exception:
+            return ""
+
+    def _write_book_sig(self, book_id: str, sig: str) -> None:
+        meta_path = self._book_meta_path(book_id)
+        meta_path.write_text(json.dumps({"master_sig": sig}), encoding="utf-8")
+
+    def book_pointer(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> str:
         sid = (sim_set_id or "").strip()
         if not sid:
             return ""
+        from app.services.master_catalog import (
+            get_master_catalog_settings,
+            master_config_signature,
+            resolve_master_sim_set_id,
+        )
+        from app.services.model_views import vendor_from_sim
+
+        settings = get_master_catalog_settings()
+        master_sim_id = resolve_master_sim_set_id(fallback_master_id, settings)
+        if sid == master_sim_id:
+            return sid
         with get_session() as db:
             rec = db.get(SimSetRecord, sid)
             if rec is None:
                 return sid
-            pointed = (getattr(rec, "book_sim_set_id", None) or "").strip()
-            if pointed:
-                return pointed
-            if int(rec.num_trials) == BOOK_TRIALS:
+            vendor = vendor_from_sim(rec)
+            same_vendor = vendor is None or vendor == settings.master_catalog_vendor
+            if same_vendor and int(rec.num_trials) == BOOK_TRIALS:
                 return sid
-        return self.ensure_book_view(sid)
+            book_id = book_sim_set_id(sid)
+            expected_sig = master_config_signature(settings, master_sim_id)
+            existing = db.get(SimSetRecord, book_id)
+            if (
+                existing is not None
+                and Path(existing.parquet_path).exists()
+                and self._read_book_sig(book_id) == expected_sig
+            ):
+                return book_id
+        return self.ensure_book_view(sid, fallback_master_id=fallback_master_id)
 
-    def get_book_yelt(self, sim_set_id: str) -> YeltTable:
-        """100k book view for UNL. Native 100k tables are their own book view."""
-        return self.get_yelt(self.book_pointer(sim_set_id))
+    def get_book_yelt(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> YeltTable:
+        """100k book view aligned to the active master catalogue for portfolio UNL."""
+        return self.get_yelt(self.book_pointer(sim_set_id, fallback_master_id=fallback_master_id))
 
-    def ensure_book_view(self, sim_set_id: str) -> str:
-        """Persist a 100k book view for a short native table. Returns the book sim set id."""
+    def ensure_book_view(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> str:
+        """Persist a 100k master-aligned book view for short or cross-vendor tables."""
+        from app.services.master_catalog import (
+            get_master_catalog_settings,
+            master_config_signature,
+            resolve_master_sim_set_id,
+        )
+        from app.services.model_views import vendor_from_sim
+
         sid = (sim_set_id or "").strip()
+        settings = get_master_catalog_settings()
+        master_sim_id = resolve_master_sim_set_id(fallback_master_id, settings)
         native = self.get_yelt(sid)
-        if int(native.num_trials) == BOOK_TRIALS:
-            with get_session() as db:
-                rec = db.get(SimSetRecord, sid)
-                if rec is not None and not (rec.book_sim_set_id or "").strip():
-                    rec.book_sim_set_id = sid
+        with get_session() as db:
+            native_rec = db.get(SimSetRecord, sid)
+            vendor = vendor_from_sim(native_rec)
+            same_vendor = vendor is None or vendor == settings.master_catalog_vendor
+            if sid == master_sim_id or (same_vendor and int(native.num_trials) == BOOK_TRIALS):
+                if native_rec is not None and (native_rec.book_sim_set_id or "").strip() != sid:
+                    native_rec.book_sim_set_id = sid
                     db.commit()
-            return sid
+                return sid
         book_id = book_sim_set_id(sid)
+        expected_sig = master_config_signature(settings, master_sim_id)
         with get_session() as db:
             existing = db.get(SimSetRecord, book_id)
             native_rec = db.get(SimSetRecord, sid)
-            if existing is not None and Path(existing.parquet_path).exists():
+            if (
+                existing is not None
+                and Path(existing.parquet_path).exists()
+                and self._read_book_sig(book_id) == expected_sig
+            ):
                 if native_rec is not None and native_rec.book_sim_set_id != book_id:
                     native_rec.book_sim_set_id = book_id
                     db.commit()
                 return book_id
         target = None
         try:
-            target = self.get_yelt("sim-synth-cat-v1-100k")
+            target = self.get_yelt(master_sim_id)
         except KeyError:
             target = None
-        book = map_to_book_view(native, target, book_trials=BOOK_TRIALS, sim_set_id=book_id)
+        book = map_cross_vendor_to_master(
+            native,
+            target,
+            book_trials=BOOK_TRIALS,
+            sim_set_id=book_id,
+            default_overlap_rho=settings.default_overlap_rho,
+            peril_region_rho=settings.peril_region_rho,
+            same_vendor=same_vendor,
+        )
         with get_session() as db:
             native_rec = db.get(SimSetRecord, sid)
             files = json.loads(native_rec.loss_files_json) if native_rec and native_rec.loss_files_json else None
@@ -361,6 +427,7 @@ class SimSetStore:
             if native_rec is not None:
                 native_rec.book_sim_set_id = book_id
             db.commit()
+        self._write_book_sig(book_id, expected_sig)
         self._cache.pop(native.sim_set_id, None)
         self._cache.pop(book_id, None)
         _trim_memory()

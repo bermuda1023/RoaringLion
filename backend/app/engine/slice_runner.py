@@ -1137,6 +1137,7 @@ def _compute_portfolio_ep_splits(
     port_events: np.ndarray,
     yelt: YeltTable,
     extra_event_chunks: list[EventChunk] | None = None,
+    rp_keys: list[str] | None = None,
 ) -> tuple[list[PortfolioEpPoint], list[PortfolioEpSlice], list[PortfolioEpSlice], list[PortfolioEpSlice]]:
     """OEP, AEP, and the region and peril splits, computed in the Rust kernel.
 
@@ -1173,7 +1174,7 @@ def _compute_portfolio_ep_splits(
             all_rps,
             int(yelt.num_trials),
             PORTFOLIO_EP_RETURN_PERIODS,
-            rp_keys_for(yelt),
+            rp_keys if rp_keys is not None else rp_keys_for(yelt),
         )
     )
 
@@ -1372,6 +1373,8 @@ def evaluate_portfolio_rollup(
     port_rip = np.zeros(yelt.num_trials, dtype=np.float64)
     port_events = np.zeros(len(yelt.losses), dtype=np.float64)
     extra_event_chunks: list[EventChunk] = []
+    unified_rp_keys = list(rp_keys_for(yelt))
+    unified_rp_index = {key: idx for idx, key in enumerate(unified_rp_keys)}
     prog_yelt_map: dict[str, YeltTable] = {}
     _empty_f64 = np.empty(0, dtype=np.float64)
 
@@ -1397,12 +1400,26 @@ def evaluate_portfolio_rollup(
         elif len(ev) == len(prog_yelt.trial_ids):
             nz = np.flatnonzero(np.abs(ev) > 1e-12)
             if nz.size > 0:
+                prog_keys = rp_keys_for(prog_yelt)
+                if prog_keys != unified_rp_keys[: len(prog_keys)]:
+                    lut = np.empty(len(prog_keys), dtype=np.int32)
+                    for idx_k, key in enumerate(prog_keys):
+                        mapped = unified_rp_index.get(key)
+                        if mapped is None:
+                            mapped = len(unified_rp_keys)
+                            unified_rp_keys.append(key)
+                            unified_rp_index[key] = mapped
+                        lut[idx_k] = mapped
+                    raw_rps = prog_yelt.rp_ids[nz]
+                    mapped_rps = np.where((raw_rps >= 0) & (raw_rps < len(lut)), lut[np.clip(raw_rps, 0, max(len(lut) - 1, 0))], raw_rps).astype(np.int32)
+                else:
+                    mapped_rps = prog_yelt.rp_ids[nz]
                 extra_event_chunks.append(
                     (
                         np.ascontiguousarray(ev[nz] * mult, dtype=np.float64),
                         prog_yelt.trial_ids[nz],
                         prog_yelt.event_ids[nz],
-                        prog_yelt.rp_ids[nz],
+                        mapped_rps,
                     )
                 )
 
@@ -1642,6 +1659,7 @@ def evaluate_portfolio_rollup(
         port_events,
         yelt,
         extra_event_chunks=extra_event_chunks or None,
+        rp_keys=unified_rp_keys,
     )
     del port_events
     extra_event_chunks.clear()

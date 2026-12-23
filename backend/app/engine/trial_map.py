@@ -1,27 +1,36 @@
-"""Map a native-length YELT onto the 100,000-year book clock.
+"""Map native YELTs onto the 100,000-year book clock and cross-vendor master catalogue.
 
-Standalone pricing keeps the uploaded table. The book view is a separate
-Parquet file used for portfolio UNL.
+Standalone pricing always keeps the uploaded native table so deal EL, OEP, and
+AEP stay exact. The book view is a separate Parquet file used for portfolio UNL
+and retro roll-up.
 
-When native N divides 100,000, each native year is repeated 100000/N times
-so the annual-loss multiset is unchanged, then whole years are Iman-Conover
-reordered onto the target rank. Raw tiling is not left in place: year 1 and
-year 10,001 would otherwise be copies.
+Same-vendor short tables (N != 100,000):
+- When N divides 100,000 (10k, 20k, 25k, 50k), each native year is repeated
+  100000/N times so the annual-loss multiset is unchanged, then whole years are
+  Iman-Conover reordered onto the target rank. Raw tiling is never left in place.
+- When N does not divide 100,000, years are drawn by empirical quantile onto
+  100,000 years and losses are scaled once so mapped AAL equals native AAL.
 
-When N does not divide 100,000, years are drawn by empirical quantile onto
-100,000 years and losses are scaled once so mapped AAL equals native AAL.
-That book view is for roll-up. Native EP stays on the uploaded table.
+Cross-vendor / single-vendor tables on a different vendor than the active master:
+- Each overlapping peril-region (exact region-peril on the master, else same
+  peril proxy on the master) maps whole year blocks onto the master target
+  vector via a Gaussian copula (Iman-Conover) at configurable rho (default 0.70).
+- Non-overlapping perils map independently (rho = 0.0) so they still enter UNL
+  without inheriting another peril's tail.
 """
 
 from __future__ import annotations
 
+import hashlib
+
 import numpy as np
 
-from app.engine.sim_generator import YeltTable
+from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.services.lineage import canonical_hash
 
 BOOK_TRIALS = 100_000
 BOOK_ID_SUFFIX = "-b100k"
+DEFAULT_OVERLAP_RHO = 0.70
 
 
 def book_sim_set_id(native_id: str) -> str:
@@ -42,6 +51,26 @@ def annual_losses(table: YeltTable) -> np.ndarray:
     return out
 
 
+def _annual_losses_for_rp_indices(table: YeltTable, rp_indices: set[int]) -> np.ndarray:
+    out = np.zeros(int(table.num_trials), dtype=np.float64)
+    if not table.losses.size or not rp_indices:
+        return out
+    mask = np.isin(table.rp_ids, list(rp_indices))
+    if np.any(mask):
+        np.add.at(out, table.trial_ids[mask].astype(np.int64) - 1, table.losses[mask])
+    return out
+
+
+def _peril_suffix(rp_key: str) -> str:
+    parts = (rp_key or "").strip().upper().split("-")
+    return parts[-1] if parts else ""
+
+
+def _seed_for(*parts: str) -> int:
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
+
+
 def _year_spans(trial_ids: np.ndarray, num_trials: int) -> tuple[np.ndarray, np.ndarray]:
     starts = np.searchsorted(trial_ids, np.arange(1, num_trials + 1), side="left")
     ends = np.searchsorted(trial_ids, np.arange(1, num_trials + 1), side="right")
@@ -57,23 +86,30 @@ def iman_conover_sources(
 ) -> np.ndarray:
     """Return, for each destination year, the source-year index to place there.
 
-    rho=1 follows the target rank. Lower rho mixes in an independent Gaussian
-    score so the book view is not a pure copy of the target order.
+    rho=1 follows the target rank. 0 < rho < 1 mixes Van der Waerden normal
+    scores of the target with independent Gaussian noise. rho=0 is an
+    independent permutation (used for non-overlapping perils).
     """
     n = int(len(source_annual))
     if n == 0:
         return np.zeros(0, dtype=np.int32)
     src_order = np.argsort(source_annual, kind="stable")
-    if rho >= 1.0 - 1e-12 or len(target_annual) != n:
+    mix = float(np.clip(rho, 0.0, 1.0))
+    if mix >= 1.0 - 1e-12:
         score = np.asarray(target_annual if len(target_annual) == n else np.arange(n), dtype=np.float64)
+    elif mix <= 1e-12 or len(target_annual) != n:
+        rng = np.random.default_rng(seed)
+        score = rng.standard_normal(n)
     else:
         rng = np.random.default_rng(seed)
-        ranks = np.argsort(np.argsort(target_annual, kind="stable"), kind="stable").astype(np.float64)
-        # Van der Waerden scores keep the target order at rho=1 and loosen it below that.
+        # Random tie-break prevents zero-loss years from clustering by trial number.
+        tie_noise = rng.random(n)
+        order = np.lexsort((tie_noise, np.asarray(target_annual, dtype=np.float64)))
+        ranks = np.empty(n, dtype=np.float64)
+        ranks[order] = np.arange(n, dtype=np.float64)
         uniforms = (ranks + 0.5) / n
         target_z = _norm_ppf(uniforms)
         noise = rng.standard_normal(n)
-        mix = float(np.clip(rho, 0.0, 1.0))
         score = mix * target_z + np.sqrt(max(0.0, 1.0 - mix * mix)) * noise
     dest_order = np.argsort(score, kind="stable")
     dest_to_src = np.empty(n, dtype=np.int32)
@@ -84,7 +120,6 @@ def iman_conover_sources(
 def _norm_ppf(p: np.ndarray) -> np.ndarray:
     """Acklam inverse normal CDF. NumPy-only so mapping does not need SciPy."""
     x = np.clip(np.asarray(p, dtype=np.float64), 1e-12, 1.0 - 1e-12)
-    # Coefficients from Peter Acklam's rational approximation.
     a = np.array(
         [-3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02, 1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00]
     )
@@ -120,6 +155,54 @@ def _norm_ppf(p: np.ndarray) -> np.ndarray:
     return out
 
 
+def _emit_arrays(
+    trial_ids_in: np.ndarray,
+    event_ids_in: np.ndarray,
+    days_in: np.ndarray,
+    rp_ids_in: np.ndarray,
+    losses_in: np.ndarray,
+    n_native: int,
+    source_year_for_dest: np.ndarray,
+    scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized whole-year emission onto destination trials 1..book_trials."""
+    book_trials = int(len(source_year_for_dest))
+    if losses_in.size == 0 or book_trials == 0:
+        return (
+            np.zeros(0, dtype=np.uint32),
+            np.zeros(0, dtype=np.uint64),
+            np.zeros(0, dtype=np.uint16),
+            np.zeros(0, dtype=np.int32),
+            np.zeros(0, dtype=np.float64),
+        )
+    starts, ends = _year_spans(trial_ids_in, n_native)
+    counts = (ends - starts)[source_year_for_dest]
+    total = int(counts.sum())
+    if total == 0:
+        return (
+            np.zeros(0, dtype=np.uint32),
+            np.zeros(0, dtype=np.uint64),
+            np.zeros(0, dtype=np.uint16),
+            np.zeros(0, dtype=np.int32),
+            np.zeros(0, dtype=np.float64),
+        )
+    dest_trials = np.repeat(np.arange(1, book_trials + 1, dtype=np.uint32), counts)
+    nz = counts > 0
+    nz_counts = counts[nz]
+    src_starts = starts[source_year_for_dest[nz]]
+    group_starts = np.cumsum(nz_counts) - nz_counts
+    offsets = np.arange(total, dtype=np.int64) - np.repeat(group_starts, nz_counts)
+    row_idx = np.repeat(src_starts, nz_counts) + offsets
+    emitted_losses = losses_in[row_idx] * scale if abs(scale - 1.0) > 1e-12 else losses_in[row_idx].copy()
+    return (
+        dest_trials,
+        event_ids_in[row_idx].copy(),
+        days_in[row_idx].copy(),
+        rp_ids_in[row_idx].copy(),
+        emitted_losses,
+    )
+
+
 def _emit_years(
     native: YeltTable,
     source_year_for_dest: np.ndarray,
@@ -128,37 +211,17 @@ def _emit_years(
     name: str,
     scale: float,
 ) -> YeltTable:
-    n_native = int(native.num_trials)
     book_trials = int(len(source_year_for_dest))
-    starts, ends = _year_spans(native.trial_ids, n_native)
-    counts = (ends - starts)[source_year_for_dest]
-    total = int(counts.sum())
-    trial_ids = np.empty(total, dtype=np.uint32)
-    event_ids = np.empty(total, dtype=np.uint64)
-    days = np.empty(total, dtype=np.uint16)
-    rp_ids = np.empty(total, dtype=np.int32)
-    losses = np.empty(total, dtype=np.float64)
-    cursor = 0
-    for dest in range(book_trials):
-        src = int(source_year_for_dest[dest])
-        lo = int(starts[src])
-        hi = int(ends[src])
-        width = hi - lo
-        if width <= 0:
-            continue
-        sl = slice(cursor, cursor + width)
-        trial_ids[sl] = dest + 1
-        event_ids[sl] = native.event_ids[lo:hi]
-        days[sl] = native.day_of_year[lo:hi]
-        rp_ids[sl] = native.rp_ids[lo:hi]
-        losses[sl] = native.losses[lo:hi] * scale
-        cursor += width
-    if cursor != total:
-        trial_ids = trial_ids[:cursor]
-        event_ids = event_ids[:cursor]
-        days = days[:cursor]
-        rp_ids = rp_ids[:cursor]
-        losses = losses[:cursor]
+    trial_ids, event_ids, days, rp_ids, losses = _emit_arrays(
+        native.trial_ids,
+        native.event_ids,
+        native.day_of_year,
+        native.rp_ids,
+        native.losses,
+        int(native.num_trials),
+        source_year_for_dest,
+        scale,
+    )
     chash = canonical_hash({
         "sim_set_id": sim_set_id,
         "native": native.content_hash,
@@ -186,12 +249,22 @@ def _emit_years(
 def _quantile_source_years(native_annual: np.ndarray, book_trials: int) -> np.ndarray:
     n = int(len(native_annual))
     order = np.argsort(native_annual, kind="stable")
-    dest = np.empty(book_trials, dtype=np.int32)
-    for t in range(book_trials):
-        q = (t + 0.5) / book_trials
-        idx = min(n - 1, int(q * n))
-        dest[t] = int(order[idx])
-    return dest
+    q = (np.arange(book_trials, dtype=np.float64) + 0.5) / book_trials
+    idx = np.minimum(n - 1, (q * n).astype(np.int64))
+    return order[idx].astype(np.int32)
+
+
+def _expand_source_slots(rp_annual: np.ndarray, book_trials: int) -> tuple[np.ndarray, float]:
+    n = int(len(rp_annual))
+    if n == book_trials:
+        return np.arange(n, dtype=np.int32), 1.0
+    if book_trials % n == 0:
+        return np.repeat(np.arange(n, dtype=np.int32), book_trials // n), 1.0
+    slots = _quantile_source_years(rp_annual, book_trials)
+    native_aal = float(rp_annual.mean()) if n else 0.0
+    mapped_aal = float(rp_annual[slots].mean()) if book_trials else 0.0
+    scale = (native_aal / mapped_aal) if mapped_aal > 0.0 else 1.0
+    return slots, scale
 
 
 def map_to_book_view(
@@ -228,22 +301,192 @@ def map_to_book_view(
         raise ValueError("Trial counts must be positive to map a YELT onto the book.")
 
     native_annual = annual_losses(native)
-    target_annual = annual_losses(target) if target is not None and int(target.num_trials) == book_trials else np.arange(book_trials, dtype=np.float64)
-
-    if book_trials % n == 0:
-        repeats = book_trials // n
-        source_slots = np.repeat(np.arange(n, dtype=np.int32), repeats)
-        slot_annual = native_annual[source_slots]
-        dest_to_slot = iman_conover_sources(slot_annual, target_annual, rho=rho, seed=17)
-        source_year_for_dest = source_slots[dest_to_slot]
-        scale = 1.0
-    else:
-        source_year_for_dest = _quantile_source_years(native_annual, book_trials)
-        dest_to_src = iman_conover_sources(native_annual[source_year_for_dest], target_annual, rho=rho, seed=17)
-        source_year_for_dest = source_year_for_dest[dest_to_src]
-        mapped_annual = native_annual[source_year_for_dest]
-        native_aal = float(native_annual.mean()) if n else 0.0
-        mapped_aal = float(mapped_annual.mean()) if book_trials else 0.0
-        scale = (native_aal / mapped_aal) if mapped_aal > 0.0 else 1.0
-
+    target_annual = (
+        annual_losses(target)
+        if target is not None and int(target.num_trials) == book_trials
+        else np.arange(book_trials, dtype=np.float64)
+    )
+    source_slots, scale = _expand_source_slots(native_annual, book_trials)
+    dest_to_slot = iman_conover_sources(native_annual[source_slots], target_annual, rho=rho, seed=17)
+    source_year_for_dest = source_slots[dest_to_slot]
     return _emit_years(native, source_year_for_dest, sim_set_id=out_id, name=out_name, scale=scale)
+
+
+def map_cross_vendor_to_master(
+    native: YeltTable,
+    master: YeltTable | None,
+    *,
+    book_trials: int = BOOK_TRIALS,
+    sim_set_id: str | None = None,
+    default_overlap_rho: float = DEFAULT_OVERLAP_RHO,
+    peril_region_rho: dict[str, float] | None = None,
+    same_vendor: bool = False,
+) -> YeltTable:
+    """Map a deal YELT onto the active master catalogue per peril-region.
+
+    Overlapping peril-regions (exact region-peril on master, or same peril
+    proxy on master) reorder whole year blocks onto the master target vector
+    via Iman-Conover at the configured rho (default 0.70; 1.0 for same-vendor
+    short tables). Non-overlapping perils map independently at rho = 0.0 so
+    they enter UNL without inheriting another peril's tail.
+    """
+    book_trials = int(book_trials)
+    n = int(native.num_trials)
+    out_id = sim_set_id or book_sim_set_id(native.sim_set_id)
+    out_name = f"{native.name} (100k master view)"
+    if n <= 0 or book_trials <= 0:
+        raise ValueError("Trial counts must be positive to map a YELT onto the master book.")
+    if same_vendor and n == book_trials:
+        return map_to_book_view(native, master, book_trials=book_trials, sim_set_id=out_id, rho=1.0)
+    if native.losses.size == 0:
+        return YeltTable(
+            sim_set_id=out_id,
+            name=out_name,
+            event_catalog_id=native.event_catalog_id,
+            num_trials=book_trials,
+            currency=native.currency,
+            trial_ids=np.zeros(0, dtype=np.uint32),
+            event_ids=np.zeros(0, dtype=np.uint64),
+            day_of_year=np.zeros(0, dtype=np.uint16),
+            rp_ids=np.zeros(0, dtype=np.int32),
+            losses=np.zeros(0, dtype=np.float64),
+            content_hash=canonical_hash({"sim_set_id": out_id, "native": native.content_hash, "empty": True}),
+            region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
+        )
+
+    native_keys = rp_keys_for(native)
+    rho_map = {str(k).strip().upper(): float(v) for k, v in (peril_region_rho or {}).items()}
+
+    master_by_key: dict[str, int] = {}
+    master_by_peril: dict[str, set[int]] = {}
+    master_valid = master is not None and int(master.num_trials) == book_trials and master.losses.size > 0
+    if master_valid and master is not None:
+        m_keys = rp_keys_for(master)
+        present_m = set(int(x) for x in np.unique(master.rp_ids))
+        for idx in present_m:
+            if 0 <= idx < len(m_keys):
+                key = m_keys[idx].strip().upper()
+                master_by_key[key] = idx
+                peril = _peril_suffix(key)
+                if peril:
+                    master_by_peril.setdefault(peril, set()).add(idx)
+
+    tr_parts: list[np.ndarray] = []
+    ev_parts: list[np.ndarray] = []
+    day_parts: list[np.ndarray] = []
+    rp_parts: list[np.ndarray] = []
+    loss_parts: list[np.ndarray] = []
+    meta_map: dict[str, float] = {}
+
+    for rp_idx in sorted(int(x) for x in np.unique(native.rp_ids)):
+        rp_key = (
+            native_keys[rp_idx].strip().upper()
+            if 0 <= rp_idx < len(native_keys)
+            else f"RP-{rp_idx}"
+        )
+        mask = native.rp_ids == rp_idx
+        sub_trials = native.trial_ids[mask]
+        sub_events = native.event_ids[mask]
+        sub_days = native.day_of_year[mask]
+        sub_rps = native.rp_ids[mask]
+        sub_losses = native.losses[mask]
+
+        rp_annual = np.zeros(n, dtype=np.float64)
+        np.add.at(rp_annual, sub_trials.astype(np.int64) - 1, sub_losses)
+
+        target_annual: np.ndarray | None = None
+        overlaps = False
+        if master_valid and master is not None:
+            if rp_key in master_by_key:
+                target_annual = _annual_losses_for_rp_indices(master, {master_by_key[rp_key]})
+                overlaps = bool(np.any(target_annual > 0.0))
+            else:
+                peril = _peril_suffix(rp_key)
+                if peril and peril in master_by_peril:
+                    target_annual = _annual_losses_for_rp_indices(master, master_by_peril[peril])
+                    overlaps = bool(np.any(target_annual > 0.0))
+
+        if overlaps:
+            eff_rho = 1.0 if same_vendor else float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
+        else:
+            eff_rho = 0.0
+            target_annual = np.zeros(book_trials, dtype=np.float64)
+
+        meta_map[rp_key] = round(eff_rho, 4)
+        source_slots, scale = _expand_source_slots(rp_annual, book_trials)
+        dest_to_slot = iman_conover_sources(
+            rp_annual[source_slots],
+            target_annual if target_annual is not None else np.zeros(book_trials, dtype=np.float64),
+            rho=eff_rho,
+            seed=_seed_for(native.sim_set_id, rp_key, master.sim_set_id if master is not None else ""),
+        )
+        source_year_for_dest = source_slots[dest_to_slot]
+        t_out, e_out, d_out, r_out, l_out = _emit_arrays(
+            sub_trials,
+            sub_events,
+            sub_days,
+            sub_rps,
+            sub_losses,
+            n,
+            source_year_for_dest,
+            scale,
+        )
+        if l_out.size:
+            tr_parts.append(t_out)
+            ev_parts.append(e_out)
+            day_parts.append(d_out)
+            rp_parts.append(r_out)
+            loss_parts.append(l_out)
+
+    if not loss_parts:
+        trial_ids = np.zeros(0, dtype=np.uint32)
+        event_ids = np.zeros(0, dtype=np.uint64)
+        days = np.zeros(0, dtype=np.uint16)
+        rp_ids = np.zeros(0, dtype=np.int32)
+        losses = np.zeros(0, dtype=np.float64)
+    elif len(loss_parts) == 1:
+        trial_ids, event_ids, days, rp_ids, losses = (
+            tr_parts[0],
+            ev_parts[0],
+            day_parts[0],
+            rp_parts[0],
+            loss_parts[0],
+        )
+    else:
+        trial_ids = np.concatenate(tr_parts)
+        event_ids = np.concatenate(ev_parts)
+        days = np.concatenate(day_parts)
+        rp_ids = np.concatenate(rp_parts)
+        losses = np.concatenate(loss_parts)
+        order = np.lexsort((event_ids, days, trial_ids))
+        trial_ids = np.ascontiguousarray(trial_ids[order], dtype=np.uint32)
+        event_ids = np.ascontiguousarray(event_ids[order], dtype=np.uint64)
+        days = np.ascontiguousarray(days[order], dtype=np.uint16)
+        rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
+        losses = np.ascontiguousarray(losses[order], dtype=np.float64)
+
+    chash = canonical_hash(
+        {
+            "sim_set_id": out_id,
+            "native": native.content_hash,
+            "master": master.content_hash if master is not None else "",
+            "book_trials": book_trials,
+            "rho_by_rp": meta_map,
+            "sum_loss": round(float(losses.sum()) if losses.size else 0.0, 4),
+            "events": int(len(losses)),
+        }
+    )
+    return YeltTable(
+        sim_set_id=out_id,
+        name=out_name,
+        event_catalog_id=native.event_catalog_id,
+        num_trials=book_trials,
+        currency=native.currency,
+        trial_ids=trial_ids,
+        event_ids=event_ids,
+        day_of_year=days,
+        rp_ids=rp_ids,
+        losses=losses,
+        content_hash=chash,
+        region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
+    )

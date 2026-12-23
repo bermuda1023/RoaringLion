@@ -397,23 +397,44 @@ def create_extended_router(
         )
         return deals, status
 
+    def _master_yelt():
+        from app.services.master_catalog import resolve_master_sim_set_id
+
+        mid = resolve_master_sim_set_id(base_sim_id)
+        try:
+            return sim_store.get_yelt(mid)
+        except KeyError:
+            return sim_store.get_yelt(base_sim_id)
+
     def _yelts_for(deals: list) -> dict:
-        """Loss files assigned to these programmes, other than the house catalogue."""
+        """100k master-aligned book views for these programmes."""
+        from app.services.master_catalog import get_master_catalog_settings
+
+        settings = get_master_catalog_settings()
+        master_id = _master_yelt().sim_set_id
         out: dict = {}
         for deal in deals:
             sid = (getattr(deal, "sim_set_id", "") or "").strip()
-            if sid and sid != base_sim_id and sid not in out:
-                try:
-                    out[sid] = sim_store.get_book_yelt(sid)
-                except KeyError:
-                    pass
+            if not sid or sid in out:
+                continue
+            source_id = sid
+            for view in getattr(deal, "model_views", None) or []:
+                if view.vendor == settings.master_catalog_vendor and view.native_sim_set_id:
+                    source_id = view.native_sim_set_id
+                    break
+            if source_id == master_id and sid == master_id:
+                continue
+            try:
+                out[sid] = sim_store.get_book_yelt(source_id, fallback_master_id=base_sim_id)
+            except KeyError:
+                pass
         return out
 
     def _make_unl_resolver(*, exclude_programme_id: str | None = None):
         del exclude_programme_id
         return make_snapshot_resolver(
             load_current=contract_store.list_contracts,
-            load_yelt=lambda: sim_store.get_yelt(base_sim_id),
+            load_yelt=_master_yelt,
             load_industry_yelt=lambda: sim_store.get_yelt(ind_sim_id),
             plan_loader=_plan_loader,
             load_yelt_by_sim_id=_yelts_for,
@@ -2523,6 +2544,30 @@ def create_extended_router(
             on_contracts_changed()
         return {"programmeId": programme_id, "simSetId": base_sim_id}
 
+    # ── Book-level Master Catalogue & Cross-Vendor Roll-Up settings ──
+    @router.get("/api/cat-models/master-catalog")
+    def get_cat_master_catalog():
+        from app.services.master_catalog import describe_master_catalog
+
+        return describe_master_catalog(base_sim_id)
+
+    @router.put("/api/cat-models/master-catalog")
+    def put_cat_master_catalog(req: dict[str, Any]):
+        from pydantic import ValidationError
+        from app.services.master_catalog import (
+            MasterCatalogSettings,
+            describe_master_catalog,
+            save_master_catalog_settings,
+        )
+
+        try:
+            settings = MasterCatalogSettings.model_validate(req)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        save_master_catalog_settings(settings)
+        sim_store.invalidate_book_views_cache()
+        return describe_master_catalog(base_sim_id)
+
     # ── EDM / CEDE Multi-Portfolio x Peril Cat-Modeling Recipes & Book-Wide Model Revaluation ──
     @router.get("/api/cat-models/exposure-dbs", response_model=list[ExposureDatabaseOut])
     def get_cat_exposure_databases() -> list[ExposureDatabaseOut]:
@@ -2593,15 +2638,9 @@ def create_extended_router(
         total_capital_m: float = Query(default=450.0, alias="totalCapital", gt=0),
         view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
     ) -> BusinessPlanVarianceResponse:
-        base_yelt = sim_store.get_yelt(base_sim_id)
+        base_yelt = _master_yelt()
         ind_yelt = sim_store.get_yelt(ind_sim_id)
-        custom_yelts: dict[str, Any] = {}
-        for c in contract_store.list_contracts():
-            if c.sim_set_id and c.sim_set_id != base_sim_id and c.sim_set_id not in custom_yelts:
-                try:
-                    custom_yelts[c.sim_set_id] = sim_store.get_book_yelt(c.sim_set_id)
-                except KeyError:
-                    pass
+        custom_yelts = _yelts_for(contract_store.list_contracts())
         return evaluate_current_vs_planned_variance(
             plan_store=plan_store,
             contract_store=contract_store,
