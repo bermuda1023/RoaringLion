@@ -2692,6 +2692,38 @@ def create_extended_router(
     def get_fund_assumptions() -> FundAssumptionsOut:
         return load_fund_assumptions()
 
+    @router.get("/api/settings/cat-model-connections")
+    def get_desk_cat_model_connections() -> dict:
+        from app.services.cat_model_connections import get_cat_model_connections
+
+        return get_cat_model_connections().model_dump(by_alias=True)
+
+    @router.put("/api/settings/cat-model-connections")
+    def put_desk_cat_model_connections(payload: dict) -> dict:
+        from app.services.cat_model_connections import (
+            CatModelConnectionsSaveRequest,
+            save_cat_model_connections,
+        )
+
+        try:
+            req = CatModelConnectionsSaveRequest.model_validate(payload)
+            return save_cat_model_connections(req).model_dump(by_alias=True)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/settings/cat-model-connections/test")
+    def post_test_cat_model_connection(payload: dict) -> dict:
+        from app.services.cat_model_connections import (
+            CatModelConnectionTestRequest,
+            test_cat_model_connection,
+        )
+
+        try:
+            req = CatModelConnectionTestRequest.model_validate(payload)
+            return test_cat_model_connection(req.target).model_dump(by_alias=True)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.put("/api/settings/fund-assumptions", response_model=FundAssumptionsOut)
     def put_fund_assumptions(req: FundAssumptionsSave) -> FundAssumptionsOut:
         try:

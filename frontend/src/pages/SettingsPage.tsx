@@ -1,5 +1,6 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
+import { fetchJson, postJson, putJson } from '../api/client';
 import { SortableTh } from '../components/SortableTh';
 import { AiSettingsPage } from './AiSettingsPage';
 import {
@@ -21,10 +22,10 @@ import {
 } from '../settings/fundAssumptions';
 import '../styles/ask-kraken.css';
 
-export type SettingsSection = 'directory' | 'ai' | 'fund';
+export type SettingsSection = 'directory' | 'ai' | 'fund' | 'cat-models';
 
 function normalizeSection(raw: string | null | undefined): SettingsSection {
-  if (raw === 'fund' || raw === 'ai' || raw === 'directory') return raw;
+  if (raw === 'fund' || raw === 'ai' || raw === 'directory' || raw === 'cat-models') return raw;
   return 'directory';
 }
 
@@ -68,11 +69,400 @@ export function SettingsPage({
         <button type="button" role="tab" aria-selected={section === 'fund'} onClick={() => setSection('fund')}>
           Fund assumptions
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={section === 'cat-models'}
+          onClick={() => setSection('cat-models')}
+          data-testid="settings-tab-cat-models"
+        >
+          Cat Model Connections
+        </button>
       </div>
       {section === 'directory' ? <DirectorySettingsPanel /> : null}
       {section === 'ai' ? <AiSettingsPage embedded onBack={onBack} /> : null}
       {section === 'fund' ? <FundAssumptionsPanel /> : null}
+      {section === 'cat-models' ? <CatModelConnectionsPanel /> : null}
     </div>
+  );
+}
+
+interface CatModelConnectionsData {
+  airHost: string;
+  airEndpointPath: string;
+  airReEndpointPath: string;
+  airAuthMode: 'NTLM' | 'BASIC' | 'TOKEN';
+  airUsername: string;
+  airHasPassword: boolean;
+  airLicenseUid: string;
+  airBusinessUnitSid: number;
+  airSqlInstanceSid: number;
+  airVerifySsl: boolean;
+  airSqlServerUri: string;
+  airLiveConfigured: boolean;
+  synergyTokenUrl: string;
+  synergyClientId: string;
+  synergyHasClientSecret: boolean;
+  synergyScope: string;
+  synergyLiveConfigured: boolean;
+  rmsBaseUrl: string;
+  rmsTenant: string;
+  rmsAuthMode: 'API_KEY' | 'OAUTH2';
+  rmsClientId: string;
+  rmsHasApiKey: boolean;
+  rmsLiveConfigured: boolean;
+  updatedAt: string;
+}
+
+function CatModelConnectionsPanel() {
+  const qc = useQueryClient();
+  const connQ = useQuery({
+    queryKey: ['cat-model-connections'],
+    queryFn: () => fetchJson<CatModelConnectionsData>('/api/settings/cat-model-connections'),
+  });
+
+  const [airHost, setAirHost] = useState('');
+  const [airEndpointPath, setAirEndpointPath] = useState('/FEP/AirServiceFacade.svc');
+  const [airReEndpointPath, setAirReEndpointPath] = useState('/FEP/VeriskServiceFacade.svc');
+  const [airAuthMode, setAirAuthMode] = useState<'NTLM' | 'BASIC' | 'TOKEN'>('NTLM');
+  const [airUsername, setAirUsername] = useState('');
+  const [airPassword, setAirPassword] = useState('');
+  const [airLicenseUid, setAirLicenseUid] = useState('');
+  const [airBusinessUnitSid, setAirBusinessUnitSid] = useState('1');
+  const [airSqlInstanceSid, setAirSqlInstanceSid] = useState('1');
+  const [airVerifySsl, setAirVerifySsl] = useState(true);
+  const [airSqlServerUri, setAirSqlServerUri] = useState('');
+
+  const [synergyTokenUrl, setSynergyTokenUrl] = useState('');
+  const [synergyClientId, setSynergyClientId] = useState('');
+  const [synergyClientSecret, setSynergyClientSecret] = useState('');
+  const [synergyScope, setSynergyScope] = useState('');
+
+  const [rmsBaseUrl, setRmsBaseUrl] = useState('');
+  const [rmsTenant, setRmsTenant] = useState('');
+  const [rmsAuthMode, setRmsAuthMode] = useState<'API_KEY' | 'OAUTH2'>('API_KEY');
+  const [rmsClientId, setRmsClientId] = useState('');
+  const [rmsApiKey, setRmsApiKey] = useState('');
+
+  const [notice, setNotice] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{
+    target: string;
+    ok: boolean;
+    mode: string;
+    message: string;
+    detail?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const d = connQ.data;
+    if (!d) return;
+    setAirHost(d.airHost || '');
+    setAirEndpointPath(d.airEndpointPath || '/FEP/AirServiceFacade.svc');
+    setAirReEndpointPath(d.airReEndpointPath || '/FEP/VeriskServiceFacade.svc');
+    setAirAuthMode(d.airAuthMode || 'NTLM');
+    setAirUsername(d.airUsername || '');
+    setAirLicenseUid(d.airLicenseUid || '');
+    setAirBusinessUnitSid(String(d.airBusinessUnitSid || 1));
+    setAirSqlInstanceSid(String(d.airSqlInstanceSid || 1));
+    setAirVerifySsl(d.airVerifySsl ?? true);
+    setAirSqlServerUri(d.airSqlServerUri || '');
+    setSynergyTokenUrl(d.synergyTokenUrl || '');
+    setSynergyClientId(d.synergyClientId || '');
+    setSynergyScope(d.synergyScope || '');
+    setRmsBaseUrl(d.rmsBaseUrl || '');
+    setRmsTenant(d.rmsTenant || '');
+    setRmsAuthMode(d.rmsAuthMode || 'API_KEY');
+    setRmsClientId(d.rmsClientId || '');
+  }, [connQ.data]);
+
+  const saveMut = useMutation({
+    mutationFn: () =>
+      putJson<CatModelConnectionsData>('/api/settings/cat-model-connections', {
+        airHost,
+        airEndpointPath,
+        airReEndpointPath,
+        airAuthMode,
+        airUsername,
+        airPassword: airPassword || null,
+        airLicenseUid,
+        airBusinessUnitSid: Number(airBusinessUnitSid) || 1,
+        airSqlInstanceSid: Number(airSqlInstanceSid) || 1,
+        airVerifySsl,
+        airSqlServerUri,
+        synergyTokenUrl,
+        synergyClientId,
+        synergyClientSecret: synergyClientSecret || null,
+        synergyScope,
+        rmsBaseUrl,
+        rmsTenant,
+        rmsAuthMode,
+        rmsClientId,
+        rmsApiKey: rmsApiKey || null,
+      }),
+    onSuccess: (saved) => {
+      qc.setQueryData(['cat-model-connections'], saved);
+      setAirPassword('');
+      setSynergyClientSecret('');
+      setRmsApiKey('');
+      setNotice('Cat model connection settings saved to database. Secrets are stored write-only and masked.');
+    },
+  });
+
+  const testMut = useMutation({
+    mutationFn: (target: 'AIR_TOUCHSTONE' | 'AIR_SYNERGY' | 'RMS_IRP') =>
+      postJson<{ target: string; ok: boolean; mode: string; message: string; detail?: string }>(
+        '/api/settings/cat-model-connections/test',
+        { target },
+      ),
+    onSuccess: (res) => setTestResult(res),
+  });
+
+  const d = connQ.data;
+
+  return (
+    <section data-testid="cat-model-connections-panel" style={{ display: 'grid', gap: 14, marginTop: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+          Configure live API credentials for Verisk AIR Touchstone v13, Verisk Synergy Studio (Cloud REST), and Moody&apos;s RMS IRP. Leave blank to run in deterministic local simulation mode.
+        </div>
+        <button
+          type="button"
+          className="btn"
+          disabled={saveMut.isPending}
+          onClick={() => {
+            setNotice(null);
+            saveMut.mutate();
+          }}
+          data-testid="save-cat-model-connections-btn"
+        >
+          {saveMut.isPending ? 'Saving…' : 'Save Connections'}
+        </button>
+      </div>
+
+      {notice && <div className="success-banner">{notice}</div>}
+      {saveMut.isError && <div className="error-banner">{String((saveMut.error as Error).message)}</div>}
+      {testResult && (
+        <div className={testResult.ok ? 'success-banner' : 'error-banner'}>
+          <strong>[{testResult.target} · {testResult.mode.toUpperCase()}]</strong> {testResult.message}
+          {testResult.detail ? <div style={{ fontSize: 11, marginTop: 3 }}>{testResult.detail}</div> : null}
+        </div>
+      )}
+
+      {/* 1. Verisk AIR Touchstone v13 (WCF SOAP + SQL) */}
+      <div className="card">
+        <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>Verisk AIR Touchstone v13 &amp; Touchstone Re (WCF SOAP)</span>
+            <span className="badge" style={{ fontSize: 11 }}>
+              {d?.airLiveConfigured ? 'LIVE CONFIGURED' : 'MOCK MODE'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={testMut.isPending}
+            onClick={() => testMut.mutate('AIR_TOUCHSTONE')}
+          >
+            Test Touchstone Connection
+          </button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10, fontSize: 12 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Touchstone Server Host</span>
+            <input
+              type="text"
+              value={airHost}
+              onChange={(e) => setAirHost(e.target.value)}
+              placeholder="e.g. https://touchstone.company.internal"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Auth Mode</span>
+            <select value={airAuthMode} onChange={(e) => setAirAuthMode(e.target.value as 'NTLM' | 'BASIC' | 'TOKEN')}>
+              <option value="NTLM">Windows AD / NTLM Service Account</option>
+              <option value="BASIC">Basic Auth over HTTPS</option>
+              <option value="TOKEN">Token / Certificate</option>
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Service Account Username</span>
+            <input
+              type="text"
+              value={airUsername}
+              onChange={(e) => setAirUsername(e.target.value)}
+              placeholder="e.g. DOMAIN\\svc_kraken"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Service Password {d?.airHasPassword ? '(Saved — leave blank to keep)' : ''}
+            </span>
+            <input
+              type="password"
+              value={airPassword}
+              onChange={(e) => setAirPassword(e.target.value)}
+              placeholder={d?.airHasPassword ? '••••••••••••' : 'Enter service account password'}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Touchstone License UID</span>
+            <input
+              type="text"
+              value={airLicenseUid}
+              onChange={(e) => setAirLicenseUid(e.target.value)}
+              placeholder="Optional LicenseUid GUID"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>BusinessUnitSid / SqlInstanceSid</span>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input
+                type="number"
+                min={1}
+                value={airBusinessUnitSid}
+                onChange={(e) => setAirBusinessUnitSid(e.target.value)}
+                style={{ width: '50%' }}
+                aria-label="BusinessUnitSid"
+              />
+              <input
+                type="number"
+                min={1}
+                value={airSqlInstanceSid}
+                onChange={(e) => setAirSqlInstanceSid(e.target.value)}
+                style={{ width: '50%' }}
+                aria-label="SqlInstanceSid"
+              />
+            </div>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Touchstone WCF Path</span>
+            <input type="text" value={airEndpointPath} onChange={(e) => setAirEndpointPath(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Touchstone Re WCF Path</span>
+            <input type="text" value={airReEndpointPath} onChange={(e) => setAirReEndpointPath(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, gridColumn: '1 / -1' }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Optional Read-Only SQL Server URI (Fast Bulk CEDE &amp; YELT Extraction)
+            </span>
+            <input
+              type="text"
+              value={airSqlServerUri}
+              onChange={(e) => setAirSqlServerUri(e.target.value)}
+              placeholder="e.g. mssql+pyodbc://svc_ro@sql-air.company.internal/AIRExposure?driver=ODBC+Driver+18+for+SQL+Server"
+            />
+          </label>
+        </div>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 10, fontSize: 12 }}>
+          <input type="checkbox" checked={airVerifySsl} onChange={(e) => setAirVerifySsl(e.target.checked)} />
+          Verify TLS / SSL Certificate
+        </label>
+      </div>
+
+      {/* 2. Verisk Synergy Studio (Cloud REST · OAuth 2.0) */}
+      <div className="card">
+        <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>Verisk Synergy Studio (Cloud REST · OAuth 2.0)</span>
+            <span className="badge" style={{ fontSize: 11 }}>
+              {d?.synergyLiveConfigured ? 'LIVE CONFIGURED' : 'NOT CONFIGURED'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={testMut.isPending}
+            onClick={() => testMut.mutate('AIR_SYNERGY')}
+          >
+            Test Synergy OAuth2
+          </button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10, fontSize: 12 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>OAuth 2.0 Token URL</span>
+            <input
+              type="text"
+              value={synergyTokenUrl}
+              onChange={(e) => setSynergyTokenUrl(e.target.value)}
+              placeholder="https://apicatalog.verisk.com/oauth2/token"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Client ID</span>
+            <input type="text" value={synergyClientId} onChange={(e) => setSynergyClientId(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Client Secret {d?.synergyHasClientSecret ? '(Saved — leave blank to keep)' : ''}
+            </span>
+            <input
+              type="password"
+              value={synergyClientSecret}
+              onChange={(e) => setSynergyClientSecret(e.target.value)}
+              placeholder={d?.synergyHasClientSecret ? '••••••••••••' : 'Paste OAuth2 client secret'}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Scope (optional)</span>
+            <input type="text" value={synergyScope} onChange={(e) => setSynergyScope(e.target.value)} />
+          </label>
+        </div>
+      </div>
+
+      {/* 3. Moody's RMS IRP */}
+      <div className="card">
+        <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>Moody&apos;s RMS Intelligent Risk Platform (IRP)</span>
+            <span className="badge" style={{ fontSize: 11 }}>
+              {d?.rmsLiveConfigured ? 'LIVE CONFIGURED' : 'MOCK MODE'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={testMut.isPending}
+            onClick={() => testMut.mutate('RMS_IRP')}
+          >
+            Test RMS Connection
+          </button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10, fontSize: 12 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>RMS IRP Base URL</span>
+            <input
+              type="text"
+              value={rmsBaseUrl}
+              onChange={(e) => setRmsBaseUrl(e.target.value)}
+              placeholder="e.g. https://api-euw1.rms-ppe.com"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Tenant / Region</span>
+            <input type="text" value={rmsTenant} onChange={(e) => setRmsTenant(e.target.value)} placeholder="e.g. us-east-1" />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Auth Mode</span>
+            <select value={rmsAuthMode} onChange={(e) => setRmsAuthMode(e.target.value as 'API_KEY' | 'OAUTH2')}>
+              <option value="API_KEY">API Key / Bearer Token</option>
+              <option value="OAUTH2">OAuth 2.0 Client Credentials</option>
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              API Key / Secret {d?.rmsHasApiKey ? '(Saved — leave blank to keep)' : ''}
+            </span>
+            <input
+              type="password"
+              value={rmsApiKey}
+              onChange={(e) => setRmsApiKey(e.target.value)}
+              placeholder={d?.rmsHasApiKey ? '••••••••••••' : 'Paste RMS API key'}
+            />
+          </label>
+        </div>
+      </div>
+    </section>
   );
 }
 

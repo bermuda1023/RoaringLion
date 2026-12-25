@@ -195,7 +195,12 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
         self._cfg = cfg
 
     def run_analysis(self, req: ModelRunRequest, sim_store: SimSetStore, lineage: LineageRegistry) -> ModelRunJob:
-        cfg = self._cfg or TouchstoneConfig.from_env()
+        if self._cfg is not None:
+            cfg = self._cfg
+        else:
+            from app.services.cat_model_connections import resolve_touchstone_config
+
+            cfg = resolve_touchstone_config()
         if not cfg.is_live_configured:
             return super().run_analysis(req, sim_store, lineage)
 
