@@ -183,10 +183,12 @@ class SimSetStore:
 
     def __init__(self) -> None:
         self._cache: OrderedDict[str, YeltTable] = OrderedDict()
+        self._aal_cache: dict[str, float] = {}
 
     def remember_yelt(self, table: YeltTable) -> None:
         """Keep a loaded table, dropping the least recently used past the cap."""
         sid = table.sim_set_id
+        self._aal_cache[sid] = round(float(table.losses.sum()) / max(table.num_trials, 1), 4)
         if sid in self._cache:
             self._cache.move_to_end(sid)
         self._cache[sid] = table
@@ -445,10 +447,11 @@ class SimSetStore:
             for r in recs:
                 if is_book_sim_set_id(r.sim_set_id):
                     continue
-                aal = None
-                if r.sim_set_id in self._cache:
+                aal = self._aal_cache.get(r.sim_set_id)
+                if aal is None and r.sim_set_id in self._cache:
                     t = self._cache[r.sim_set_id]
                     aal = round(float(t.losses.sum()) / max(t.num_trials, 1), 4)
+                    self._aal_cache[r.sim_set_id] = aal
                 out.append(
                     SimSetDetail(
                         sim_set_id=r.sim_set_id,
