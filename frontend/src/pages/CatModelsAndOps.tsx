@@ -68,6 +68,17 @@ const PERIL_OPTIONS: { code: string; label: string }[] = [
   { code: 'TR', label: 'Terrorism' },
 ];
 
+const SUB_PERILS_BY_PERIL: Record<string, string[]> = {
+  WS: ['STORM_SURGE', 'PRECIP_FLOOD'],
+  EQ: ['FIRE_FOLLOWING', 'SPRINKLER_LEAKAGE', 'LIQUEFACTION', 'LANDSLIDE', 'TSUNAMI'],
+  CS: ['TORNADO', 'HAIL', 'STRAIGHT_LINE_WINDS'],
+  WF: ['SMOKE'],
+  FL: ['INLAND_FLOOD', 'COASTAL_FLOOD'],
+  TR: [],
+};
+
+const ALL_DEFAULT_SUB_PERILS: string[] = Object.values(SUB_PERILS_BY_PERIL).flat();
+
 export function CatModelsAndOps({
   programmes = [],
   selectedProgId = '',
@@ -101,12 +112,12 @@ export function CatModelsAndOps({
   const [selectedClf, setSelectedClf] = useState('');
   const [selectedPerils, setSelectedPerils] = useState<string[]>(['WS']);
 
-  // Real Verisk Touchstone v13 / Touchstone Re per-peril options
+  // Real Verisk Touchstone v13 / Touchstone Re per-peril options (all toggles ON by default per peril)
   const [catalogMode, setCatalogMode] = useState<'STANDARD' | 'WSST' | 'HISTORICAL'>('STANDARD');
-  const [subPerils, setSubPerils] = useState<string[]>(['STORM_SURGE']);
+  const [subPerils, setSubPerils] = useState<string[]>(ALL_DEFAULT_SUB_PERILS);
   const [surgeLeakagePct, setSurgeLeakagePct] = useState<number>(0);
   const [enableDemandSurge, setEnableDemandSurge] = useState(true);
-  const [inducedSeismicity, setInducedSeismicity] = useState(false);
+  const [inducedSeismicity, setInducedSeismicity] = useState(true);
   const [timeDependentSeismicity, setTimeDependentSeismicity] = useState(true);
   const [onFloodplain, setOnFloodplain] = useState(true);
   const [offFloodplain, setOffFloodplain] = useState(true);
@@ -233,6 +244,9 @@ export function CatModelsAndOps({
         groups.set(rpx, list);
       }
 
+      const allowedSubPerils = new Set(selectedPerils.flatMap((p) => SUB_PERILS_BY_PERIL[p] ?? []));
+      const scopedSubPerils = subPerils.filter((sp) => allowedSubPerils.has(sp));
+
       const results = [];
       for (const [rpx, pNums] of groups.entries()) {
         const portCodes = pNums
@@ -249,13 +263,13 @@ export function CatModelsAndOps({
           portfolioNums: pNums,
           perils: selectedPerils,
           fileKind: vendor === 'AIR' ? (rpx ? 'CEDE_RPX' : 'CEDE') : 'RMS_EDM',
-          catalogMode,
-          subPerils,
-          surgeLeakagePct,
-          inducedSeismicity,
-          timeDependentSeismicity,
-          onFloodplain,
-          offFloodplain,
+          catalogMode: selectedPerils.includes('WS') ? catalogMode : 'STANDARD',
+          subPerils: scopedSubPerils,
+          surgeLeakagePct: selectedPerils.includes('WS') ? surgeLeakagePct : 0,
+          inducedSeismicity: selectedPerils.includes('EQ') ? inducedSeismicity : false,
+          timeDependentSeismicity: selectedPerils.includes('EQ') ? timeDependentSeismicity : false,
+          onFloodplain: selectedPerils.includes('FL') ? onFloodplain : true,
+          offFloodplain: selectedPerils.includes('FL') ? offFloodplain : true,
           rpxFilename: rpx || null,
           facInuring,
           enableDemandSurge,
