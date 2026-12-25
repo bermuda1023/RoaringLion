@@ -52,7 +52,18 @@ export function CatModelsAndOps({
     setLocalSubTab(next);
     onSubViewChange?.(next);
   };
-  const [vendor, setVendor] = useState('RMS');
+  const [vendor, setVendor] = useState('AIR');
+  const [modelVersion, setModelVersion] = useState('v13.0');
+  const [customEdmName, setCustomEdmName] = useState('');
+  const [portfolioId, setPortfolioId] = useState('');
+  const [selectedPerils, setSelectedPerils] = useState<string[]>(['WS']);
+  const [fileKind, setFileKind] = useState<string>('CEDE');
+  const [rpxFilename, setRpxFilename] = useState('');
+  const [clfFilename, setClfFilename] = useState('');
+  const [detectFilesInput, setDetectFilesInput] = useState('');
+  const [enableDemandSurge, setEnableDemandSurge] = useState(true);
+  const [enableCorrelation, setEnableCorrelation] = useState(true);
+  const [runExposureConcentration, setRunExposureConcentration] = useState(true);
   const [synthRp, setSynthRp] = useState('US-CA-WF');
   const [slipText, setSlipText] = useState('');
   const [jobSort, setJobSort] = useState<TableSort | null>(null);
@@ -113,7 +124,26 @@ export function CatModelsAndOps({
     }
   });
 
-  const resolvedEdmName = resolveEdmDatabaseName(selectedProgId, eeQ.data, jobsQ.data);
+  const resolvedEdmName = customEdmName.trim() || resolveEdmDatabaseName(selectedProgId, eeQ.data, jobsQ.data);
+
+  const detectFilesMut = useMutation({
+    mutationFn: (filenames: string[]) => postJson<any>('/api/cat-models/detect-files', { filenames }),
+    onSuccess: (res) => {
+      if (res?.recommendedVendor) setVendor(res.recommendedVendor);
+      if (res?.fileKind) setFileKind(res.fileKind);
+      if (res?.cedeFiles?.length) {
+        setCustomEdmName(res.cedeFiles[0].replace(/\.(bak|mdf)$/i, ''));
+      } else if (res?.rmsEdmFiles?.length) {
+        setCustomEdmName(res.rmsEdmFiles[0].replace(/\.(bak|mdf|parquet)$/i, ''));
+      } else if (res?.clfFiles?.length) {
+        setCustomEdmName(res.clfFiles[0]);
+      }
+      setRpxFilename(res?.rpxFiles?.[0] ?? '');
+      setClfFilename(res?.clfFiles?.[0] ?? '');
+      if (res?.recommendedVendor === 'AIR') setModelVersion('v13.0');
+      else if (res?.recommendedVendor === 'RMS') setModelVersion('v23');
+    },
+  });
 
   const runModelMut = useMutation({
     mutationFn: () =>
@@ -121,12 +151,22 @@ export function CatModelsAndOps({
         vendor,
         programmeId: selectedProgId,
         edmDatabaseName: resolvedEdmName,
+        modelVersion: modelVersion.trim() || (vendor === 'AIR' ? 'v13.0' : 'v23'),
         numTrials: 25000,
+        portfolioId: portfolioId.trim() || resolvedEdmName,
+        perils: selectedPerils,
+        fileKind,
+        rpxFilename: rpxFilename.trim() || null,
+        clfFilename: clfFilename.trim() || null,
+        enableDemandSurge,
+        enableCorrelation,
+        runExposureConcentration,
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['modelRuns'] });
       qc.invalidateQueries({ queryKey: ['simSets'] });
       qc.invalidateQueries({ queryKey: ['exposureDetail', selectedProgId] });
+      qc.invalidateQueries({ queryKey: ['structuringBreadcrumbs', selectedProgId] });
       qc.invalidateQueries({ queryKey: ['dossier', selectedProgId] });
     },
   });
@@ -207,7 +247,7 @@ export function CatModelsAndOps({
       <div className="grid-2">
         <div className="card">
           <div className="card-title">
-            <span>Cat Model Orchestrator</span>
+            <span>Cat Modeling Job Launcher · Touchstone v13 &amp; RMS</span>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               {programmes.length > 0 && onSelectProgramme && (
                 <select
@@ -226,14 +266,31 @@ export function CatModelsAndOps({
                   ))}
                 </select>
               )}
-              <select value={vendor} onChange={(e) => setVendor(e.target.value)}>
+              <select
+                value={vendor}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setVendor(next);
+                  if (next === 'AIR') {
+                    setModelVersion('v13.0');
+                    if (fileKind === 'RMS_EDM') setFileKind('CEDE');
+                  } else if (next === 'RMS') {
+                    setModelVersion('v23');
+                    setFileKind('RMS_EDM');
+                  }
+                }}
+              >
+                <option value="AIR">Verisk AIR Touchstone v13</option>
                 <option value="RMS">Moody&apos;s RMS IRP</option>
-                <option value="AIR">Verisk AIR Touchstone</option>
                 <option value="KCC">KCC RiskInsight</option>
                 <option value="OASIS">Oasis LMF</option>
               </select>
-              <button className="btn" onClick={() => runModelMut.mutate()} disabled={!selectedProgId || !resolvedEdmName}>
-                Trigger API Run
+              <button
+                className="btn"
+                onClick={() => runModelMut.mutate()}
+                disabled={!selectedProgId || !resolvedEdmName || runModelMut.isPending}
+              >
+                {runModelMut.isPending ? 'Launching…' : 'Launch Model Job'}
               </button>
               <select
                 aria-label="Synthetic generator region-peril"
@@ -257,6 +314,165 @@ export function CatModelsAndOps({
                 <button className="btn btn-ghost" onClick={() => onOpenExposure(selectedProgId)} disabled={!selectedProgId}>
                   Exposure &amp; Map →
                 </button>
+              )}
+            </div>
+          </div>
+
+          {/* File Auto-Detection & Multi-CEDE / RPX / CLF Job Configurator */}
+          <div
+            style={{
+              display: 'grid',
+              gap: 8,
+              padding: '10px 12px',
+              marginBottom: 10,
+              background: 'var(--surface-sunken)',
+              border: '1px solid var(--border)',
+              borderRadius: 6,
+              fontSize: 12,
+            }}
+          >
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                value={detectFilesInput}
+                onChange={(e) => setDetectFilesInput(e.target.value)}
+                placeholder="Auto-detect downloaded files (e.g. CEDE_FL_2026.bak, Treaty.rpx or Client_2026.clf)"
+                style={{ flex: '1 1 260px', fontSize: 12 }}
+                aria-label="Cat model filenames for auto-detection"
+              />
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={!detectFilesInput.trim() || detectFilesMut.isPending}
+                onClick={() => {
+                  const files = detectFilesInput
+                    .split(/[,\n;]+/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  if (files.length) detectFilesMut.mutate(files);
+                }}
+              >
+                Auto-Detect Files
+              </button>
+            </div>
+            {detectFilesMut.data && (
+              <div style={{ fontSize: 11, color: 'var(--teal)', display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <span className="badge">{detectFilesMut.data.fileKind}</span>
+                <span>
+                  Route: <strong>{detectFilesMut.data.workflow}</strong> ·{' '}
+                  {detectFilesMut.data.hasExposure ? 'Includes location exposure' : 'Results-only (no location exposure)'}
+                </span>
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {(detectFilesMut.data.recommendedSteps ?? []).join(' → ')}
+                </span>
+              </div>
+            )}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>CEDE / EDM / CLF Name</span>
+                <input
+                  type="text"
+                  value={customEdmName}
+                  onChange={(e) => setCustomEdmName(e.target.value)}
+                  placeholder={resolveEdmDatabaseName(selectedProgId, eeQ.data, jobsQ.data) || 'e.g. CEDE_FL_2026'}
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Portfolio ID (Breadcrumb)</span>
+                <input
+                  type="text"
+                  value={portfolioId}
+                  onChange={(e) => setPortfolioId(e.target.value)}
+                  placeholder="e.g. PORT_HU_1"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Input Type</span>
+                <select value={fileKind} onChange={(e) => setFileKind(e.target.value)}>
+                  <option value="CEDE">AIR CEDE (Exposures + Loss)</option>
+                  <option value="CEDE_RPX">AIR CEDE + RPX Treaty</option>
+                  <option value="CLF">AIR Touchstone Re CLF (Results-Only)</option>
+                  <option value="RMS_EDM">RMS EDM / ert_fast</option>
+                </select>
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Model Version</span>
+                <input
+                  type="text"
+                  value={modelVersion}
+                  onChange={(e) => setModelVersion(e.target.value)}
+                  placeholder={vendor === 'AIR' ? 'v13.0' : 'v23'}
+                />
+              </label>
+            </div>
+            {(fileKind === 'CEDE_RPX' || fileKind === 'CLF') && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
+                {fileKind === 'CEDE_RPX' && (
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>RPX Reinsurance Program File</span>
+                    <input
+                      type="text"
+                      value={rpxFilename}
+                      onChange={(e) => setRpxFilename(e.target.value)}
+                      placeholder="e.g. Treaty_2026.rpx"
+                    />
+                  </label>
+                )}
+                {fileKind === 'CLF' && (
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>CLF Company Loss File (No Exposures)</span>
+                    <input
+                      type="text"
+                      value={clfFilename}
+                      onChange={(e) => setClfFilename(e.target.value)}
+                      placeholder="e.g. Client_2026.clf"
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Perils:</span>
+              {['WS', 'EQ', 'CS', 'WF', 'FL', 'TR'].map((p) => {
+                const active = selectedPerils.includes(p);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`btn btn-ghost`}
+                    style={{
+                      padding: '2px 8px',
+                      fontSize: 11,
+                      borderColor: active ? 'var(--teal)' : undefined,
+                      color: active ? 'var(--teal)' : undefined,
+                    }}
+                    onClick={() =>
+                      setSelectedPerils((prev) =>
+                        prev.includes(p) ? (prev.length > 1 ? prev.filter((x) => x !== p) : prev) : [...prev, p],
+                      )
+                    }
+                  >
+                    {p}
+                  </button>
+                );
+              })}
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                <input type="checkbox" checked={enableDemandSurge} onChange={(e) => setEnableDemandSurge(e.target.checked)} />
+                Demand Surge
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                <input type="checkbox" checked={enableCorrelation} onChange={(e) => setEnableCorrelation(e.target.checked)} />
+                Correlation
+              </label>
+              {fileKind !== 'CLF' && vendor === 'AIR' && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                  <input
+                    type="checkbox"
+                    checked={runExposureConcentration}
+                    onChange={(e) => setRunExposureConcentration(e.target.checked)}
+                  />
+                  Run Exposure Concentration (EC_ByLocation)
+                </label>
               )}
             </div>
           </div>

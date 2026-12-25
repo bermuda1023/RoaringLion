@@ -819,4 +819,34 @@ def create_exposure_router(
             "breadcrumb": [step.model_dump(by_alias=True) for step in recorded.breadcrumb],
         }
 
+    @router.get("/api/exposure/programmes/{programme_id}/structuring-breadcrumbs")
+    def get_programme_structuring_breadcrumbs(programme_id: str) -> dict:
+        """Trace Structuring Studio LOSS_SOURCE runs back to exact (EDM/CEDE, Portfolio, Peril)."""
+        from app.exposure.edm_lineage import resolve_structuring_exposure_breadcrumbs
+
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return resolve_structuring_exposure_breadcrumbs(c)
+
+    @router.get("/api/exposure/programmes/{programme_id}/compare-sources")
+    def get_programme_compare_exposure_sources(
+        programme_id: str,
+        peril: str | None = Query(default=None),
+        left_edm: str | None = Query(default=None, alias="leftEdm"),
+        right_edm: str | None = Query(default=None, alias="rightEdm"),
+    ) -> dict:
+        """Compare two stored exposure databases (e.g. RMS EDM vs AIR CEDE) on the same programme."""
+        from app.exposure.edm_rollups import compare_programme_exposure_sources
+
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return compare_programme_exposure_sources(
+            programme_id,
+            peril=peril,
+            left_edm=left_edm,
+            right_edm=right_edm,
+        )
+
     return router

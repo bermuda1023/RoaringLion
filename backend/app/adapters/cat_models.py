@@ -8,6 +8,11 @@ from datetime import datetime, timezone
 
 from pydantic import Field
 
+from app.adapters.verisk_touchstone import (
+    DetailedLossAnalysisParams,
+    TouchstoneConfig,
+    VeriskTouchstoneClient,
+)
 from app.db.database import get_session
 from app.db.models import CatModelRunRecord, ContractRecord
 from app.engine.sim_generator import generate_synthetic_sim_set
@@ -25,6 +30,14 @@ class ModelRunRequest(CamelModel):
     model_version: str = "v23"
     num_trials: int = Field(default=50_000, ge=100, le=200_000)
     currency: str = "USD"
+    portfolio_id: str = ""
+    perils: list[str] = Field(default_factory=list)
+    file_kind: str = ""  # CEDE | CEDE_RPX | CLF | RMS_EDM
+    rpx_filename: str | None = None
+    clf_filename: str | None = None
+    enable_demand_surge: bool = True
+    enable_correlation: bool = True
+    run_exposure_concentration: bool = True
 
 
 class ModelRunJob(CamelModel):
@@ -39,6 +52,11 @@ class ModelRunJob(CamelModel):
     manifest_id: str | None = None
     exposure_eclipse_programme_id: str | None = None
     linked_total_tiv_m: float | None = None
+    portfolio_id: str | None = None
+    perils: list[str] = Field(default_factory=list)
+    file_kind: str | None = None
+    rpx_filename: str | None = None
+    has_exposure: bool = True
     created_at: datetime
 
 
@@ -66,19 +84,22 @@ class MockVendorAdapter(CatModelAdapter):
             num_trials=req.num_trials,
             seed=20270000 + self.seed_offset + (abs(hash(req.edm_database_name)) % 10000),
         )
-        from app.db.database import get_session
-
         with get_session() as db:
             sim_store._persist(db, table, SimSetFormat.YELT, is_industry=False, vendor=self.vendor_name)
             db.commit()
 
+        is_clf = (req.file_kind or "").strip().upper() == "CLF" or bool(req.clf_filename)
         manifest = lineage.record_manifest(
             run_type="CAT_MODEL_API_RUN",
             input_hashes={"edm": req.edm_database_name, "vendor": f"{self.vendor_name}:{req.model_version}"},
             parameters=req.model_dump(),
-            output_payload={"sim_set_id": sim_id, "total_events": int(len(table.losses))},
+            output_payload={"sim_set_id": sim_id, "total_events": int(len(table.losses)), "has_exposure": not is_clf},
             breadcrumb=[
-                BreadcrumbStep(entity_type="EDM_REF", entity_id=req.edm_database_name, label=f"EDM {req.edm_database_name}"),
+                BreadcrumbStep(
+                    entity_type="CLF_REF" if is_clf else "EDM_REF",
+                    entity_id=req.clf_filename or req.edm_database_name,
+                    label=f"{'CLF' if is_clf else 'EDM'} {req.clf_filename or req.edm_database_name}",
+                ),
                 BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=table.name, content_hash=table.content_hash),
             ],
         )
@@ -92,6 +113,87 @@ class MockVendorAdapter(CatModelAdapter):
             mode="mock",
             sim_set_id=sim_id,
             manifest_id=manifest.manifest_id,
+            portfolio_id=(req.portfolio_id or "").strip() or None,
+            perils=[p.strip().upper() for p in req.perils if str(p).strip()],
+            file_kind=(req.file_kind or ("CLF" if is_clf else "")).strip().upper() or None,
+            rpx_filename=req.rpx_filename,
+            has_exposure=not is_clf,
+            created_at=datetime.now(timezone.utc),
+        )
+
+
+class VeriskTouchstoneAdapter(MockVendorAdapter):
+    """Live Verisk Touchstone v13.0 WCF adapter when `VERISK_TOUCHSTONE_HOST` is set; deterministic mock fallback otherwise."""
+
+    def __init__(self, seed_offset: int = 202, cfg: TouchstoneConfig | None = None) -> None:
+        super().__init__("AIR", seed_offset)
+        self._cfg = cfg
+
+    def run_analysis(self, req: ModelRunRequest, sim_store: SimSetStore, lineage: LineageRegistry) -> ModelRunJob:
+        cfg = self._cfg or TouchstoneConfig.from_env()
+        if not cfg.is_live_configured:
+            return super().run_analysis(req, sim_store, lineage)
+
+        client = VeriskTouchstoneClient(cfg)
+        is_clf = (req.file_kind or "").strip().upper() == "CLF" or bool(req.clf_filename)
+        if is_clf:
+            clf_target = req.clf_filename or req.edm_database_name
+            activity_sid = client.submit_import_clf(
+                clf_file_path=clf_target,
+                company_loss_set_name=req.edm_database_name or clf_target,
+                currency=req.currency,
+            )
+            analysis_sid = ""
+        else:
+            if req.rpx_filename:
+                client.import_reinsurance_program_rpx(
+                    rpx_file_path=req.rpx_filename,
+                    program_name=req.programme_id,
+                    exposure_set_name=req.edm_database_name,
+                )
+            if req.run_exposure_concentration:
+                client.submit_exposure_concentration_analysis(
+                    exposure_target=req.edm_database_name,
+                    currency=req.currency,
+                )
+            params = DetailedLossAnalysisParams(
+                exposure_target=req.edm_database_name,
+                event_set_standard_name=req.model_version,
+                currency=req.currency,
+                enable_demand_surge=req.enable_demand_surge,
+                enable_correlation=req.enable_correlation,
+            )
+            activity_sid, analysis_sid = client.submit_detailed_loss_analysis(params)
+        job_id = f"job-air-{activity_sid or uuid.uuid4().hex[:8]}"
+        manifest = lineage.record_manifest(
+            run_type="CAT_MODEL_API_RUN",
+            input_hashes={"cede": req.edm_database_name, "vendor": f"AIR:{req.model_version}"},
+            parameters={**req.model_dump(), "touchstone_host": cfg.host, "analysis_sid": analysis_sid},
+            output_payload={"activity_sid": activity_sid, "analysis_sid": analysis_sid, "has_exposure": not is_clf},
+            breadcrumb=[
+                BreadcrumbStep(
+                    entity_type="CLF_REF" if is_clf else "CEDE_REF",
+                    entity_id=req.clf_filename or req.edm_database_name,
+                    label=f"{'CLF' if is_clf else 'CEDE'} {req.clf_filename or req.edm_database_name}",
+                ),
+                BreadcrumbStep(entity_type="TOUCHSTONE_ACTIVITY", entity_id=activity_sid or job_id, label=f"Touchstone v13 ({req.model_version})"),
+            ],
+        )
+        return ModelRunJob(
+            job_id=job_id,
+            vendor="AIR",
+            model_version=req.model_version,
+            programme_id=req.programme_id,
+            edm_database_name=req.edm_database_name,
+            status="queued",
+            mode="live",
+            sim_set_id=None,
+            manifest_id=manifest.manifest_id,
+            portfolio_id=(req.portfolio_id or "").strip() or None,
+            perils=[p.strip().upper() for p in req.perils if str(p).strip()],
+            file_kind=(req.file_kind or ("CLF" if is_clf else "CEDE")).strip().upper(),
+            rpx_filename=req.rpx_filename,
+            has_exposure=not is_clf,
             created_at=datetime.now(timezone.utc),
         )
 
@@ -100,7 +202,7 @@ class CatModelOrchestrator:
     def __init__(self) -> None:
         self.adapters: dict[str, CatModelAdapter] = {
             "RMS": MockVendorAdapter("RMS", 101),
-            "AIR": MockVendorAdapter("AIR", 202),
+            "AIR": VeriskTouchstoneAdapter(202),
             "KCC": MockVendorAdapter("KCC", 303),
             "OASIS": MockVendorAdapter("OASIS", 404),
         }
@@ -173,6 +275,33 @@ class CatModelOrchestrator:
                 )
                 job.exposure_eclipse_programme_id = ee_id
                 job.linked_total_tiv_m = detail.total_tiv_m
+
+        # Record Loss-to-Exposure lineage breadcrumb automatically when exposure database is present
+        is_clf = (req.file_kind or "").strip().upper() == "CLF" or bool(req.clf_filename)
+        if not is_clf and req.programme_id and (req.edm_database_name or "").strip():
+            try:
+                from app.exposure.edm_lineage import save_lineage_links
+                from app.exposure.edm_schema import SOURCE_AIR_CEDE, SOURCE_ERT_FAST
+
+                port_id = (req.portfolio_id or "").strip() or req.edm_database_name.strip()
+                target_perils = [p.strip().upper() for p in req.perils if str(p).strip()] or ["WS"]
+                source_type = SOURCE_AIR_CEDE if vendor == "AIR" else SOURCE_ERT_FAST
+                links = [
+                    {
+                        "edmName": req.edm_database_name.strip(),
+                        "portfolioId": port_id,
+                        "portname": port_id,
+                        "peril": p,
+                        "yeltId": job.sim_set_id,
+                        "lossRunId": job.job_id,
+                        "sourceType": source_type,
+                    }
+                    for p in target_perils
+                ]
+                save_lineage_links(req.programme_id, links, replace=False)
+            except Exception:
+                # Lineage breadcrumb is best-effort and must never fail model run submission
+                pass
 
         with get_session() as db:
             db.add(

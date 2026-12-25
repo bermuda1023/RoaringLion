@@ -2632,6 +2632,16 @@ def create_extended_router(
             ind_sim_id=ind_sim_id,
         )
 
+    @router.post("/api/cat-models/detect-files")
+    def post_detect_cat_model_files(payload: dict) -> dict:
+        """Auto-classify uploaded/downloaded cat-model filenames (CEDE, RPX, CLF, RMS EDM)."""
+        from app.adapters.verisk_touchstone import detect_cat_model_files
+
+        filenames = payload.get("filenames") if isinstance(payload, dict) else []
+        if not isinstance(filenames, list):
+            raise HTTPException(status_code=422, detail="Body must include a filenames list.")
+        return detect_cat_model_files([str(f) for f in filenames])
+
     @router.get("/api/business-plans-variance", response_model=BusinessPlanVarianceResponse)
     def get_business_plan_live_variance(
         plan_id: str | None = Query(default=None, alias="planId"),

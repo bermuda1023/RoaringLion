@@ -47,7 +47,8 @@ PORTNAME_ALIASES = ("PORTNAME", "portname", "portfolio_name", "portfolioName")
 
 SOURCE_ERT_FAST = "ert_fast_parquet"
 SOURCE_RMS_API = "rms_api"
-ALLOWED_SOURCE_TYPES = frozenset({SOURCE_ERT_FAST, SOURCE_RMS_API})
+SOURCE_AIR_CEDE = "air_cede"
+ALLOWED_SOURCE_TYPES = frozenset({SOURCE_ERT_FAST, SOURCE_RMS_API, SOURCE_AIR_CEDE})
 
 # Full-dollar RMS amounts. Platform TIV is $M.
 DOLLARS_PER_MILLION = 1_000_000.0

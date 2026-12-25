@@ -1188,6 +1188,89 @@ export function ExposureEclipseWorkbench({
     enabled: subView === 'deal' && !industryActive && Boolean(selectedProgId) && Boolean(selectedGeo?.geographyId),
   });
 
+  const [comparePanelOpen, setComparePanelOpen] = useState(false);
+  const [compareLeftEdm, setCompareLeftEdm] = useState('');
+  const [compareRightEdm, setCompareRightEdm] = useState('');
+
+  const structuringBreadcrumbsQ = useQuery({
+    queryKey: ['structuringBreadcrumbs', selectedProgId],
+    queryFn: () =>
+      fetchJson<{
+        programmeId: string;
+        linkedCount: number;
+        clfOnlyCount: number;
+        unlinkedCount: number;
+        sources: {
+          nodeId: string;
+          nodeName: string;
+          simSetId: string;
+          perils: string[];
+          edmName: string | null;
+          portfolioId: string | null;
+          sourceType: string | null;
+          vendor: string | null;
+          lossRunId: string | null;
+          status: 'linked' | 'clf_results_only' | 'unlinked';
+          hasExposure: boolean;
+        }[];
+        activeExposureDbs: {
+          edmName: string;
+          portfolioId: string;
+          sourceType: string;
+          perils: string[];
+        }[];
+      }>(`/api/exposure/programmes/${encodeURIComponent(selectedProgId)}/structuring-breadcrumbs`),
+    enabled: subView === 'deal' && !industryActive && Boolean(selectedProgId),
+  });
+
+  const comparePerilParam = activePerils.length === 1 ? activePerils[0] : 'ALL';
+  const compareSourcesQ = useQuery({
+    queryKey: ['exposureCompareSources', selectedProgId, comparePerilParam, compareLeftEdm, compareRightEdm],
+    queryFn: () => {
+      const qs = new URLSearchParams();
+      if (comparePerilParam) qs.set('peril', comparePerilParam);
+      if (compareLeftEdm) qs.set('leftEdm', compareLeftEdm);
+      if (compareRightEdm) qs.set('rightEdm', compareRightEdm);
+      return fetchJson<{
+        programmeId: string;
+        peril: string;
+        comparable: boolean;
+        availableSources: {
+          edmName: string;
+          sourceType: string;
+          portfolioIds: string[];
+          totalTivM: number;
+          locationCount: number;
+        }[];
+        leftEdm: string | null;
+        rightEdm: string | null;
+        leftSourceType: string;
+        rightSourceType: string;
+        leftTotalTivM: number;
+        rightTotalTivM: number;
+        deltaTivM: number;
+        deltaPct: number;
+        topDivergentCounties: {
+          geographyId: string;
+          name: string;
+          state: string;
+          leftTivM: number;
+          rightTivM: number;
+          deltaTivM: number;
+          deltaPct: number;
+        }[];
+        byState: {
+          state: string;
+          leftTivM: number;
+          rightTivM: number;
+          deltaTivM: number;
+          deltaPct: number;
+        }[];
+      }>(`/api/exposure/programmes/${encodeURIComponent(selectedProgId)}/compare-sources?${qs.toString()}`);
+    },
+    enabled: subView === 'deal' && !industryActive && Boolean(selectedProgId),
+  });
+
   const industryQ = useQuery({
     queryKey: ['exposureIndustry', industrySegment],
     queryFn: () => fetchJson<IndustryExposureResponse>(`/api/exposure/industry?segment=${industrySegment}`),
@@ -3184,8 +3267,227 @@ export function ExposureEclipseWorkbench({
               >
                 Export CSV
               </button>
+              {subView === 'deal' && !industryActive && Boolean(selectedProgId) && (
+                <button
+                  type="button"
+                  className={`ee-btn ${comparePanelOpen ? 'ee-btn-primary' : ''}`}
+                  onClick={() => setComparePanelOpen((v) => !v)}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  title="Compare RMS EDM vs AIR CEDE Net Exposed Limit (EXPLIM_NET) differences on this programme"
+                  data-testid="ee-compare-edm-cede-btn"
+                >
+                  Compare EDM vs CEDE
+                  {(compareSourcesQ.data?.availableSources?.length ?? 0) >= 2
+                    ? ` (${compareSourcesQ.data!.availableSources.length})`
+                    : ''}
+                </button>
+              )}
             </div>
           </div>
+
+          {/* Structuring Studio Loss-to-Exposure Breadcrumb Bar (Deal View) */}
+          {subView === 'deal' && !industryActive && Boolean(selectedProgId) && (structuringBreadcrumbsQ.data?.sources?.length ?? 0) > 0 && (
+            <div
+              data-testid="ee-structuring-breadcrumbs"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+                padding: '5px 12px',
+                background: 'var(--ee-ink-50)',
+                borderBottom: '1px solid var(--ee-ink-200)',
+                fontSize: 11,
+                color: 'var(--ee-ink-700)',
+              }}
+            >
+              <strong style={{ color: 'var(--ee-ink-900)', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                Loss → Exposure Lineage:
+              </strong>
+              {structuringBreadcrumbsQ.data!.sources.map((src) => (
+                <span
+                  key={src.nodeId}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '2px 7px',
+                    borderRadius: 999,
+                    border: `1px solid ${
+                      src.status === 'linked'
+                        ? 'var(--ee-brand-400)'
+                        : src.status === 'clf_results_only'
+                          ? 'var(--ee-warn-500)'
+                          : 'var(--ee-ink-300)'
+                    }`,
+                    background:
+                      src.status === 'linked'
+                        ? 'var(--ee-brand-50)'
+                        : src.status === 'clf_results_only'
+                          ? 'var(--ee-warn-100)'
+                          : 'var(--ee-ink-0)',
+                  }}
+                  title={`Structuring node ${src.nodeName} (${src.simSetId || 'no sim set'})`}
+                >
+                  <strong>{src.perils.length ? src.perils.join('/') : 'ALL'}</strong>
+                  <span>→</span>
+                  {src.status === 'linked' ? (
+                    <span>
+                      {src.edmName}
+                      {src.portfolioId && src.portfolioId !== src.edmName ? ` · ${src.portfolioId}` : ''}
+                      {src.vendor ? ` (${src.vendor})` : ''}
+                    </span>
+                  ) : src.status === 'clf_results_only' ? (
+                    <span style={{ color: '#92400e', fontWeight: 600 }}>
+                      {src.edmName} · CLF Results-Only (No Location Exposure)
+                    </span>
+                  ) : (
+                    <span style={{ color: 'var(--ee-ink-500)' }}>
+                      {src.simSetId || src.nodeName} (Unlinked)
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Per-Programme RMS EDM vs AIR CEDE Comparison Drawer */}
+          {subView === 'deal' && !industryActive && Boolean(selectedProgId) && comparePanelOpen && (
+            <div
+              data-testid="ee-compare-edm-cede-panel"
+              style={{
+                padding: '10px 14px',
+                background: 'var(--ee-ink-0)',
+                borderBottom: '1px solid var(--ee-ink-300)',
+                fontSize: 12,
+                maxHeight: 290,
+                overflowY: 'auto',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+                <div style={{ fontWeight: 700, color: 'var(--ee-ink-900)' }}>
+                  RMS EDM vs. AIR CEDE Exposure Diff ({comparePerilParam})
+                </div>
+                {(compareSourcesQ.data?.availableSources?.length ?? 0) >= 2 && (
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <select
+                      className="ee-select"
+                      value={compareLeftEdm || compareSourcesQ.data?.leftEdm || ''}
+                      onChange={(e) => setCompareLeftEdm(e.target.value)}
+                      aria-label="Left exposure database"
+                    >
+                      {compareSourcesQ.data!.availableSources.map((s) => (
+                        <option key={s.edmName} value={s.edmName}>
+                          {s.edmName} ({s.sourceType === 'air_cede' ? 'AIR CEDE' : 'RMS EDM'})
+                        </option>
+                      ))}
+                    </select>
+                    <span style={{ fontSize: 11, color: 'var(--ee-ink-500)' }}>vs.</span>
+                    <select
+                      className="ee-select"
+                      value={compareRightEdm || compareSourcesQ.data?.rightEdm || ''}
+                      onChange={(e) => setCompareRightEdm(e.target.value)}
+                      aria-label="Right exposure database"
+                    >
+                      {compareSourcesQ.data!.availableSources.map((s) => (
+                        <option key={s.edmName} value={s.edmName}>
+                          {s.edmName} ({s.sourceType === 'air_cede' ? 'AIR CEDE' : 'RMS EDM'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {!compareSourcesQ.data?.comparable ? (
+                <div style={{ color: 'var(--ee-ink-600)', fontSize: 11.5 }}>
+                  This programme currently has{' '}
+                  <strong>{compareSourcesQ.data?.availableSources?.length ?? 0}</strong> stored exposure database(s)
+                  {compareSourcesQ.data?.availableSources?.length
+                    ? ` (${compareSourcesQ.data.availableSources.map((s) => s.edmName).join(', ')})`
+                    : ''}
+                  . Ingest both an RMS EDM and an AIR CEDE Location Parquet for this programme to inspect county- and state-level Net Exposed Limit (EXPLIM_NET) differences side by side.
+                </div>
+              ) : (
+                <>
+                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 8, fontSize: 11.5 }}>
+                    <span>
+                      <strong>{compareSourcesQ.data.leftEdm}:</strong> {fmtMoneyM(compareSourcesQ.data.leftTotalTivM, 1)}
+                    </span>
+                    <span>
+                      <strong>{compareSourcesQ.data.rightEdm}:</strong> {fmtMoneyM(compareSourcesQ.data.rightTotalTivM, 1)}
+                    </span>
+                    <span
+                      style={{
+                        fontWeight: 700,
+                        color: Math.abs(compareSourcesQ.data.deltaPct) > 2 ? '#b91c1c' : '#15803d',
+                      }}
+                    >
+                      Δ {compareSourcesQ.data.deltaTivM >= 0 ? '+' : ''}
+                      {fmtMoneyM(compareSourcesQ.data.deltaTivM, 1)} ({compareSourcesQ.data.deltaPct >= 0 ? '+' : ''}
+                      {fmtPct(compareSourcesQ.data.deltaPct, 2)})
+                    </span>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4, color: 'var(--ee-ink-700)' }}>
+                        Top Divergent Counties
+                      </div>
+                      <table style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
+                        <thead>
+                          <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--ee-ink-200)' }}>
+                            <th>County</th>
+                            <th style={{ textAlign: 'right' }}>Left</th>
+                            <th style={{ textAlign: 'right' }}>Right</th>
+                            <th style={{ textAlign: 'right' }}>Δ</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {compareSourcesQ.data.topDivergentCounties.slice(0, 8).map((c) => (
+                            <tr key={c.geographyId} style={{ borderBottom: '1px solid var(--ee-ink-100)' }}>
+                              <td>{c.name}{c.state ? `, ${c.state}` : ''}</td>
+                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(c.leftTivM, 1)}</td>
+                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(c.rightTivM, 1)}</td>
+                              <td style={{ textAlign: 'right', fontWeight: 600, color: c.deltaTivM >= 0 ? '#1d4ed8' : '#b91c1c' }}>
+                                {c.deltaTivM >= 0 ? '+' : ''}{fmtMoneyM(c.deltaTivM, 1)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4, color: 'var(--ee-ink-700)' }}>
+                        State-Level Net TIV Deltas
+                      </div>
+                      <table style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
+                        <thead>
+                          <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--ee-ink-200)' }}>
+                            <th>State</th>
+                            <th style={{ textAlign: 'right' }}>Left</th>
+                            <th style={{ textAlign: 'right' }}>Right</th>
+                            <th style={{ textAlign: 'right' }}>Δ %</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {compareSourcesQ.data.byState.slice(0, 8).map((s) => (
+                            <tr key={s.state} style={{ borderBottom: '1px solid var(--ee-ink-100)' }}>
+                              <td>{s.state}</td>
+                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(s.leftTivM, 1)}</td>
+                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(s.rightTivM, 1)}</td>
+                              <td style={{ textAlign: 'right', fontWeight: 600, color: Math.abs(s.deltaPct) > 2 ? '#b91c1c' : '#15803d' }}>
+                                {s.deltaPct >= 0 ? '+' : ''}{fmtPct(s.deltaPct, 1)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
 
           {/* MAP STAGE (dominant PerilVista map canvas with floating Live Storm & Hurricane Impact panels) */}
           <div className="ee-map-stage">

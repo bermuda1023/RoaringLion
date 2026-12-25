@@ -295,3 +295,188 @@ def parquet_paths_for_programme(
                 continue
             out.append((r.client_key, r.parquet_path, r.currency or "USD"))
         return out
+
+
+def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
+    """Trace every Structuring Studio `LOSS_SOURCE` node back to its exact exposure database & portfolio.
+
+    When a deal uses loss run ABC for Hurricane (`WS`) and loss run XYZ for SCS (`CS`), this resolves
+    each `LOSS_SOURCE.sim_set_id` via `exposure_lineage` and `cat_model_runs` so the Exposure & Map
+    page reflects the exact `(edmName, portfolioId, peril)` backing the programme's expected loss.
+    Results-only `.clf` runs (Touchstone Re) are explicitly flagged as `clf_results_only` rather than `$0`.
+    """
+    from app.db.models import CatModelRunRecord
+
+    programme_id = str(getattr(contract, "programme_id", "") or "")
+    structure = getattr(contract, "structure", None)
+    nodes = list(getattr(structure, "nodes", None) or [])
+    edges = list(getattr(structure, "edges", None) or [])
+
+    # Build adjacency from node_id -> downstream nodes to infer perils from REGION_PERIL_FILTER nodes
+    node_by_id = {str(getattr(n, "node_id", "")): n for n in nodes}
+    children: dict[str, list[str]] = {}
+    for e in edges:
+        src = str(getattr(e, "source_node_id", "") or "")
+        dst = str(getattr(e, "target_node_id", "") or "")
+        if src and dst:
+            children.setdefault(src, []).append(dst)
+
+    def _downstream_perils(start_id: str) -> list[str]:
+        found: set[str] = set()
+        seen: set[str] = set()
+        stack = [start_id]
+        while stack:
+            nid = stack.pop()
+            if nid in seen:
+                continue
+            seen.add(nid)
+            node = node_by_id.get(nid)
+            if node is not None:
+                ntype = str(getattr(getattr(node, "node_type", ""), "value", getattr(node, "node_type", ""))).upper()
+                if ntype == "REGION_PERIL_FILTER":
+                    for rp in (getattr(node, "region_perils", None) or []):
+                        parts = str(rp).strip().upper().split("-")
+                        if len(parts) >= 2:
+                            found.add(platform_peril(parts[-1]))
+                    for p in (getattr(node, "perils", None) or []):
+                        found.add(platform_peril(str(p)))
+            for ch in children.get(nid, []):
+                if ch not in seen:
+                    stack.append(ch)
+        return sorted(p for p in found if p and p != "ALL")
+
+    lineage_links = list_lineage_links(programme_id)
+    if not lineage_links:
+        lineage_links = _recipe_links(programme_id)
+
+    links_by_yelt: dict[str, list[dict[str, Any]]] = {}
+    for lk in lineage_links:
+        yid = str(lk.get("yeltId") or "").strip()
+        if yid:
+            links_by_yelt.setdefault(yid, []).append(lk)
+
+    with get_session() as db:
+        cat_runs = (
+            db.query(CatModelRunRecord)
+            .filter(CatModelRunRecord.programme_id == programme_id)
+            .order_by(CatModelRunRecord.created_at.desc())
+            .all()
+        )
+        run_by_sim: dict[str, CatModelRunRecord] = {}
+        for r in cat_runs:
+            if r.sim_set_id and r.sim_set_id not in run_by_sim:
+                run_by_sim[r.sim_set_id] = r
+
+    sources: list[dict[str, Any]] = []
+    active_dbs: dict[tuple[str, str, str], dict[str, Any]] = {}
+    linked_count = 0
+    clf_only_count = 0
+    unlinked_count = 0
+
+    for node in nodes:
+        ntype = str(getattr(getattr(node, "node_type", ""), "value", getattr(node, "node_type", ""))).upper()
+        if ntype != "LOSS_SOURCE":
+            continue
+        nid = str(getattr(node, "node_id", ""))
+        nname = str(getattr(node, "name", "") or nid)
+        sim_id = str(getattr(node, "sim_set_id", "") or "").strip()
+        inferred_perils = _downstream_perils(nid)
+
+        matched_links = links_by_yelt.get(sim_id, []) if sim_id else []
+        matched_run = run_by_sim.get(sim_id) if sim_id else None
+
+        if matched_links:
+            linked_count += 1
+            link_perils = sorted({str(lk.get("peril") or "").upper() for lk in matched_links if lk.get("peril")})
+            first = matched_links[0]
+            edm_name = str(first.get("edmName") or "")
+            port_id = str(first.get("portfolioId") or "")
+            src_type = str(first.get("sourceType") or SOURCE_ERT_FAST)
+            sources.append(
+                {
+                    "nodeId": nid,
+                    "nodeName": nname,
+                    "simSetId": sim_id,
+                    "perils": inferred_perils or link_perils,
+                    "edmName": edm_name,
+                    "portfolioId": port_id,
+                    "sourceType": src_type,
+                    "vendor": matched_run.vendor if matched_run else ("AIR" if src_type == "air_cede" else "RMS"),
+                    "lossRunId": first.get("lossRunId") or (matched_run.job_id if matched_run else None),
+                    "status": "linked",
+                    "hasExposure": True,
+                }
+            )
+            for lk in matched_links:
+                k = (str(lk.get("edmName") or ""), str(lk.get("portfolioId") or ""), str(lk.get("sourceType") or src_type))
+                slot = active_dbs.setdefault(
+                    k,
+                    {"edmName": k[0], "portfolioId": k[1], "sourceType": k[2], "perils": set()},
+                )
+                for p in (inferred_perils or [str(lk.get("peril") or "").upper()]):
+                    if p:
+                        slot["perils"].add(p)
+        elif matched_run is not None:
+            edm_low = (matched_run.edm_database_name or "").lower()
+            is_clf = edm_low.endswith(".clf") or "clf" in edm_low
+            if is_clf:
+                clf_only_count += 1
+            else:
+                linked_count += 1
+            src_type = "air_clf" if is_clf else ("air_cede" if matched_run.vendor.upper() == "AIR" else SOURCE_ERT_FAST)
+            sources.append(
+                {
+                    "nodeId": nid,
+                    "nodeName": nname,
+                    "simSetId": sim_id,
+                    "perils": inferred_perils,
+                    "edmName": matched_run.edm_database_name,
+                    "portfolioId": matched_run.edm_database_name,
+                    "sourceType": src_type,
+                    "vendor": matched_run.vendor,
+                    "lossRunId": matched_run.job_id,
+                    "status": "clf_results_only" if is_clf else "linked",
+                    "hasExposure": not is_clf,
+                }
+            )
+            if not is_clf and matched_run.edm_database_name:
+                k = (matched_run.edm_database_name, matched_run.edm_database_name, src_type)
+                slot = active_dbs.setdefault(
+                    k,
+                    {"edmName": k[0], "portfolioId": k[1], "sourceType": k[2], "perils": set()},
+                )
+                slot["perils"].update(inferred_perils)
+        else:
+            unlinked_count += 1
+            sources.append(
+                {
+                    "nodeId": nid,
+                    "nodeName": nname,
+                    "simSetId": sim_id,
+                    "perils": inferred_perils,
+                    "edmName": None,
+                    "portfolioId": None,
+                    "sourceType": None,
+                    "vendor": None,
+                    "lossRunId": None,
+                    "status": "unlinked",
+                    "hasExposure": False,
+                }
+            )
+
+    return {
+        "programmeId": programme_id,
+        "sources": sources,
+        "linkedCount": linked_count,
+        "clfOnlyCount": clf_only_count,
+        "unlinkedCount": unlinked_count,
+        "activeExposureDbs": [
+            {
+                "edmName": v["edmName"],
+                "portfolioId": v["portfolioId"],
+                "sourceType": v["sourceType"],
+                "perils": sorted(v["perils"]),
+            }
+            for v in active_dbs.values()
+        ],
+    }

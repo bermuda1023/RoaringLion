@@ -166,3 +166,177 @@ def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
             )
         )
     return out
+
+
+def compare_programme_exposure_sources(
+    programme_id: str,
+    *,
+    peril: str | None = None,
+    left_edm: str | None = None,
+    right_edm: str | None = None,
+) -> dict[str, Any]:
+    """Compare two stored exposure databases (e.g. RMS EDM vs AIR CEDE) for the same programme.
+
+    Aggregates county- and state-level Net Exposed Limit (`tiv_m`) per exposure database, computes
+    total and percentage deltas, and returns the top divergent counties and states so underwriters
+    can spot geocoding, financial-term, or portfolio-scope mismatches between RMS and AIR.
+    """
+    with get_session() as db:
+        snaps = (
+            db.query(ExposureSnapshotRecord)
+            .filter(ExposureSnapshotRecord.programme_id == programme_id)
+            .all()
+        )
+        source_type_by_edm: dict[str, str] = {}
+        ports_by_edm: dict[str, set[str]] = {}
+        for s in snaps:
+            if s.edm_name:
+                source_type_by_edm.setdefault(s.edm_name, s.source_type or "ert_fast_parquet")
+                ports_by_edm.setdefault(s.edm_name, set()).add(s.portfolio_id or s.portname or "")
+
+    peril_filter = None if not peril or peril.strip().upper() == "ALL" else peril.strip().upper()
+    county_rows = list_rollups(programme_id=programme_id, grain="county", peril=peril_filter)
+
+    # Group per-EDM totals & county buckets (max across perils when peril=ALL, matching map convention)
+    by_edm_county_peril: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    for r in county_rows:
+        edm = str(r.get("edmName") or "").strip()
+        if not edm:
+            continue
+        gid = str(r.get("geographyId") or "")
+        p = str(r.get("peril") or "WS").upper()
+        slot = by_edm_county_peril.setdefault(edm, {}).setdefault(
+            (gid, p),
+            {
+                "geographyId": gid,
+                "name": r.get("name") or gid,
+                "state": r.get("state") or "",
+                "tivM": 0.0,
+                "locationCount": 0,
+            },
+        )
+        slot["tivM"] += float(r.get("tivM") or 0.0)
+        slot["locationCount"] += int(r.get("locationCount") or 0)
+
+    # Collapse (gid, peril) -> gid by taking max across perils when peril=ALL
+    by_edm_county: dict[str, dict[str, dict[str, Any]]] = {}
+    available_sources: list[dict[str, Any]] = []
+    all_edms = sorted(set(by_edm_county_peril.keys()) | set(source_type_by_edm.keys()))
+    for edm in all_edms:
+        c_map: dict[str, dict[str, Any]] = {}
+        for (gid, _p), val in by_edm_county_peril.get(edm, {}).items():
+            prev = c_map.get(gid)
+            if prev is None or val["tivM"] > prev["tivM"]:
+                c_map[gid] = dict(val)
+        by_edm_county[edm] = c_map
+        tot_tiv = sum(v["tivM"] for v in c_map.values())
+        tot_locs = sum(v["locationCount"] for v in c_map.values())
+        available_sources.append(
+            {
+                "edmName": edm,
+                "sourceType": source_type_by_edm.get(edm, "air_cede" if "cede" in edm.lower() else "ert_fast_parquet"),
+                "portfolioIds": sorted(p for p in ports_by_edm.get(edm, set()) if p),
+                "totalTivM": round(tot_tiv, 4),
+                "locationCount": tot_locs,
+            }
+        )
+
+    # Auto-pick an RMS EDM vs AIR CEDE pair if not explicitly specified
+    resolved_left = (left_edm or "").strip() or None
+    resolved_right = (right_edm or "").strip() or None
+    if len(available_sources) >= 2:
+        if not resolved_left or resolved_left not in by_edm_county:
+            rms_cand = next((s["edmName"] for s in available_sources if s["sourceType"] != "air_cede"), None)
+            resolved_left = rms_cand or available_sources[0]["edmName"]
+        if not resolved_right or resolved_right not in by_edm_county or resolved_right == resolved_left:
+            air_cand = next(
+                (s["edmName"] for s in available_sources if s["sourceType"] == "air_cede" and s["edmName"] != resolved_left),
+                None,
+            )
+            resolved_right = air_cand or next(
+                (s["edmName"] for s in available_sources if s["edmName"] != resolved_left),
+                None,
+            )
+
+    if not resolved_left or not resolved_right or resolved_left == resolved_right:
+        return {
+            "programmeId": programme_id,
+            "peril": peril_filter or "ALL",
+            "comparable": False,
+            "availableSources": available_sources,
+            "leftEdm": resolved_left,
+            "rightEdm": resolved_right,
+            "leftSourceType": source_type_by_edm.get(resolved_left or "", ""),
+            "rightSourceType": source_type_by_edm.get(resolved_right or "", ""),
+            "leftTotalTivM": round(sum(v["tivM"] for v in by_edm_county.get(resolved_left or "", {}).values()), 4),
+            "rightTotalTivM": 0.0,
+            "deltaTivM": 0.0,
+            "deltaPct": 0.0,
+            "topDivergentCounties": [],
+            "byState": [],
+        }
+
+    left_map = by_edm_county.get(resolved_left, {})
+    right_map = by_edm_county.get(resolved_right, {})
+    all_gids = set(left_map.keys()) | set(right_map.keys())
+
+    county_diffs: list[dict[str, Any]] = []
+    state_acc: dict[str, list[float]] = {}
+    for gid in all_gids:
+        l_row = left_map.get(gid)
+        r_row = right_map.get(gid)
+        l_tiv = float(l_row["tivM"]) if l_row else 0.0
+        r_tiv = float(r_row["tivM"]) if r_row else 0.0
+        delta = r_tiv - l_tiv
+        delta_pct = (delta / l_tiv * 100.0) if l_tiv > 1e-9 else (100.0 if r_tiv > 1e-9 else 0.0)
+        name = (l_row or r_row or {}).get("name") or gid
+        state = (l_row or r_row or {}).get("state") or ""
+        county_diffs.append(
+            {
+                "geographyId": gid,
+                "name": name,
+                "state": state,
+                "leftTivM": round(l_tiv, 4),
+                "rightTivM": round(r_tiv, 4),
+                "deltaTivM": round(delta, 4),
+                "deltaPct": round(delta_pct, 2),
+            }
+        )
+        if state:
+            st = state_acc.setdefault(state, [0.0, 0.0])
+            st[0] += l_tiv
+            st[1] += r_tiv
+
+    county_diffs.sort(key=lambda x: abs(x["deltaTivM"]), reverse=True)
+    left_tot = sum(v["tivM"] for v in left_map.values())
+    right_tot = sum(v["tivM"] for v in right_map.values())
+    tot_delta = right_tot - left_tot
+    tot_delta_pct = (tot_delta / left_tot * 100.0) if left_tot > 1e-9 else (100.0 if right_tot > 1e-9 else 0.0)
+
+    by_state = [
+        {
+            "state": st,
+            "leftTivM": round(vals[0], 4),
+            "rightTivM": round(vals[1], 4),
+            "deltaTivM": round(vals[1] - vals[0], 4),
+            "deltaPct": round(((vals[1] - vals[0]) / vals[0] * 100.0) if vals[0] > 1e-9 else (100.0 if vals[1] > 1e-9 else 0.0), 2),
+        }
+        for st, vals in sorted(state_acc.items(), key=lambda kv: abs(kv[1][1] - kv[1][0]), reverse=True)
+    ]
+
+    return {
+        "programmeId": programme_id,
+        "peril": peril_filter or "ALL",
+        "comparable": True,
+        "availableSources": available_sources,
+        "leftEdm": resolved_left,
+        "rightEdm": resolved_right,
+        "leftSourceType": source_type_by_edm.get(resolved_left, "ert_fast_parquet"),
+        "rightSourceType": source_type_by_edm.get(resolved_right, "air_cede"),
+        "leftTotalTivM": round(left_tot, 4),
+        "rightTotalTivM": round(right_tot, 4),
+        "deltaTivM": round(tot_delta, 4),
+        "deltaPct": round(tot_delta_pct, 2),
+        "topDivergentCounties": county_diffs[:15],
+        "byState": by_state[:20],
+    }
