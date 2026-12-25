@@ -1706,9 +1706,13 @@ def get_benchmarks() -> dict:
 
 CAT_ORCH = CatModelOrchestrator()
 try:
-    from app.adapters.cat_models import seed_mock_air_cede_demo
+    import os as _os
+    import sys as _sys
 
-    seed_mock_air_cede_demo(CONTRACT_STORE, SIM_STORE, LINEAGE, CAT_ORCH)
+    if not _os.environ.get("PYTEST_CURRENT_TEST") and "pytest" not in _sys.modules:
+        from app.adapters.cat_models import seed_mock_air_cede_demo
+
+        seed_mock_air_cede_demo(CONTRACT_STORE, SIM_STORE, LINEAGE, CAT_ORCH)
 except Exception:
     pass
 

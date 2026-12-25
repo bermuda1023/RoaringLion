@@ -165,7 +165,8 @@ export function CatModelsAndOps({
 
   const availableDbs: DetectedDatabase[] = useMemo(() => {
     if (!assetsQ.data) return [];
-    return engine === 'RMS_IRP' ? assetsQ.data.rmsDatabases : assetsQ.data.cedeDatabases;
+    const list = engine === 'RMS_IRP' ? assetsQ.data.rmsDatabases : assetsQ.data.cedeDatabases;
+    return Array.isArray(list) ? list : [];
   }, [assetsQ.data, engine]);
 
   const activeDb = useMemo(
@@ -319,7 +320,7 @@ export function CatModelsAndOps({
   });
 
   const filteredJobs = useMemo(() => {
-    const raw = jobsQ.data ?? [];
+    const raw = Array.isArray(jobsQ.data) ? jobsQ.data : [];
     return raw.filter((j) => {
       if (jobVendorFilter !== 'ALL' && String(j.vendor || '').toUpperCase() !== jobVendorFilter) return false;
       const st = String(j.status || '').toLowerCase();
@@ -347,11 +348,11 @@ export function CatModelsAndOps({
   });
 
   const activeJobsCount = useMemo(
-    () => (jobsQ.data ?? []).filter((j) => ['queued', 'running'].includes(String(j.status || '').toLowerCase())).length,
+    () => (Array.isArray(jobsQ.data) ? jobsQ.data : []).filter((j) => ['queued', 'running'].includes(String(j.status || '').toLowerCase())).length,
     [jobsQ.data],
   );
 
-  const investors = sortBy(invQ.data ?? [], invSort, (inv, column) => {
+  const investors = sortBy(Array.isArray(invQ.data) ? invQ.data : [], invSort, (inv, column) => {
     switch (column) {
       case 'series':
         return inv.seriesId;

@@ -1113,7 +1113,8 @@ def _pl_peril_covers(ps_col: str, ert_peril: str) -> pl.Expr:
     code = pl.col(ps_col).cast(pl.Int64)
     if not bits:
         return code.is_null() | (code == -1)
-    return code.is_null() | (code == -1) | ((code & bits) != 0)
+    bit_checks = [((code // (1 << b)) % 2) == 1 for b in range(25) if bits & (1 << b)]
+    return code.is_null() | (code == -1) | pl.any_horizontal(bit_checks)
 
 
 def compute_cede_location_net_tiv_polars(

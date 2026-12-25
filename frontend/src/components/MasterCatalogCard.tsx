@@ -47,10 +47,14 @@ export function MasterCatalogCard({ defaultCollapsed = false }: { defaultCollaps
 
   useEffect(() => {
     if (!cfgQ.data) return;
-    setVendor(cfgQ.data.masterCatalogVendor);
+    if (cfgQ.data.masterCatalogVendor === 'RMS' || cfgQ.data.masterCatalogVendor === 'AIR') {
+      setVendor(cfgQ.data.masterCatalogVendor);
+    }
     setCatalogId(cfgQ.data.masterCatalogId || '');
-    setDefaultRho(cfgQ.data.defaultOverlapRho.toFixed(2));
-    setRhoMap(cfgQ.data.perilRegionRho || {});
+    if (typeof cfgQ.data.defaultOverlapRho === 'number' && Number.isFinite(cfgQ.data.defaultOverlapRho)) {
+      setDefaultRho(cfgQ.data.defaultOverlapRho.toFixed(2));
+    }
+    setRhoMap(cfgQ.data.perilRegionRho && typeof cfgQ.data.perilRegionRho === 'object' ? cfgQ.data.perilRegionRho : {});
   }, [cfgQ.data]);
 
   const saveMut = useMutation({
