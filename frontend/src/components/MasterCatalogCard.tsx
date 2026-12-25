@@ -28,8 +28,9 @@ interface RhoRow {
   rho: number;
 }
 
-export function MasterCatalogCard() {
+export function MasterCatalogCard({ defaultCollapsed = false }: { defaultCollapsed?: boolean } = {}) {
   const qc = useQueryClient();
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const cfgQ = useQuery({
     queryKey: ['masterCatalog'],
     queryFn: () => fetchJson<MasterCatalogConfig>('/api/cat-models/master-catalog'),
@@ -94,20 +95,40 @@ export function MasterCatalogCard() {
   return (
     <div className="card" data-testid="master-catalog-card" style={{ marginBottom: 14 }}>
       <div className="card-title">
-        <span>Master Catalogue &amp; Cross-Vendor Roll-Up</span>
         <button
           type="button"
-          className="btn"
-          disabled={saveMut.isPending}
-          onClick={() => {
-            setSavedNotice('');
-            saveMut.mutate();
-          }}
-          data-testid="save-master-catalog-btn"
+          className="btn btn-ghost"
+          onClick={() => setCollapsed((v) => !v)}
+          style={{ padding: '2px 8px', fontSize: 12, fontWeight: 700, border: 'none' }}
+          aria-expanded={!collapsed}
         >
-          {saveMut.isPending ? 'Saving…' : 'Save Master Settings'}
+          {collapsed ? '▸' : '▾'} Master Catalogue &amp; Cross-Vendor Roll-Up
         </button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {collapsed && (
+            <span className="badge" style={{ fontSize: 11 }}>
+              {vendor} · ρ = {defaultRho}
+            </span>
+          )}
+          {!collapsed && (
+            <button
+              type="button"
+              className="btn"
+              disabled={saveMut.isPending}
+              onClick={() => {
+                setSavedNotice('');
+                saveMut.mutate();
+              }}
+              data-testid="save-master-catalog-btn"
+            >
+              {saveMut.isPending ? 'Saving…' : 'Save Master Settings'}
+            </button>
+          )}
+        </div>
       </div>
+
+      {!collapsed && (
+      <>
 
       <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0, marginBottom: 10 }}>
         Portfolio UNL and retro roll up on one active 100,000-year master catalogue. Deals on the master vendor match
@@ -280,6 +301,8 @@ export function MasterCatalogCard() {
         <div className="success-banner" style={{ marginTop: 8 }} data-testid="master-catalog-saved">
           {savedNotice}
         </div>
+      )}
+      </>
       )}
     </div>
   );

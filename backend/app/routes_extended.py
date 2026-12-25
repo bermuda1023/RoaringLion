@@ -2642,6 +2642,16 @@ def create_extended_router(
             raise HTTPException(status_code=422, detail="Body must include a filenames list.")
         return detect_cat_model_files([str(f) for f in filenames])
 
+    @router.get("/api/cat-models/programmes/{programme_id}/detected-assets")
+    def get_programme_detected_cat_assets(programme_id: str) -> dict:
+        """Return auto-detected CEDE/EDM databases, internal portfolios, RPX files, and CLF files for a deal."""
+        from app.services.cat_model_recipes import list_detected_assets_for_programme
+
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        return list_detected_assets_for_programme(c, contract_store.list_contracts())
+
     @router.get("/api/business-plans-variance", response_model=BusinessPlanVarianceResponse)
     def get_business_plan_live_variance(
         plan_id: str | None = Query(default=None, alias="planId"),

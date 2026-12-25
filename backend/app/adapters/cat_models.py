@@ -25,26 +25,41 @@ from app.services.sim_sets import SimSetStore
 
 class ModelRunRequest(CamelModel):
     vendor: str  # RMS | AIR | KCC | OASIS
+    engine: str = ""  # AIR_TOUCHSTONE | AIR_TOUCHSTONE_RE | RMS_IRP
     programme_id: str
     edm_database_name: str = ""
-    model_version: str = "v23"
+    model_version: str = "v13.0"
     num_trials: int = Field(default=50_000, ge=100, le=200_000)
     currency: str = "USD"
     portfolio_id: str = ""
+    portfolio_nums: list[int] = Field(default_factory=list)
     perils: list[str] = Field(default_factory=list)
     file_kind: str = ""  # CEDE | CEDE_RPX | CLF | RMS_EDM
+    catalog_mode: str = "STANDARD"  # STANDARD | WSST | HISTORICAL
+    sub_perils: list[str] = Field(default_factory=list)
+    surge_leakage_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    induced_seismicity: bool = False
+    time_dependent_seismicity: bool = False
+    on_floodplain: bool = True
+    off_floodplain: bool = True
     rpx_filename: str | None = None
+    fac_inuring: str = "INURE_BEFORE_TREATIES"
     clf_filename: str | None = None
+    multi_year_analysis: bool = False
     enable_demand_surge: bool = True
     enable_correlation: bool = True
+    apply_disaggregation: bool = True
+    is_ngm: bool = True
     run_exposure_concentration: bool = True
 
 
 class ModelRunJob(CamelModel):
     job_id: str
     vendor: str
+    engine: str = ""
     model_version: str
     programme_id: str
+    cedent_name: str = ""
     edm_database_name: str
     status: str  # queued | running | completed | failed
     mode: str  # mock | live
@@ -57,7 +72,55 @@ class ModelRunJob(CamelModel):
     file_kind: str | None = None
     rpx_filename: str | None = None
     has_exposure: bool = True
+    settings_summary: list[str] = Field(default_factory=list)
     created_at: datetime
+
+
+def _build_settings_summary(params: dict) -> list[str]:
+    """Build concise, human-readable pills summarizing all cat-model run settings."""
+    pills: list[str] = []
+    engine = str(params.get("engine") or "").upper()
+    if engine == "AIR_TOUCHSTONE_RE" or str(params.get("file_kind") or "").upper() == "CLF":
+        pills.append("Touchstone Re · CLF")
+    perils = [str(p).upper() for p in (params.get("perils") or []) if str(p).strip()]
+    if perils:
+        pills.append("+".join(perils))
+    cat = str(params.get("catalog_mode") or "").upper()
+    if cat == "WSST":
+        pills.append("WSST")
+    elif cat == "HISTORICAL":
+        pills.append("Historical")
+    sub_labels = {
+        "STORM_SURGE": "Storm Surge",
+        "PRECIP_FLOOD": "Precip Flood",
+        "FIRE_FOLLOWING": "Fire Following",
+        "SPRINKLER_LEAKAGE": "Sprinkler Leakage",
+        "LIQUEFACTION": "Liquefaction",
+        "LANDSLIDE": "Landslide",
+        "TSUNAMI": "Tsunami",
+        "TORNADO": "Tornado",
+        "HAIL": "Hail",
+        "STRAIGHT_LINE_WINDS": "SLW",
+        "SMOKE": "Smoke",
+        "COASTAL_FLOOD": "Coastal Flood",
+        "INLAND_FLOOD": "Inland Flood",
+    }
+    for sp in params.get("sub_perils") or []:
+        lbl = sub_labels.get(str(sp).upper())
+        if lbl and lbl not in pills:
+            pills.append(lbl)
+    if params.get("enable_demand_surge"):
+        pills.append("Demand Surge")
+    if params.get("induced_seismicity"):
+        pills.append("Induced EQ")
+    if params.get("time_dependent_seismicity"):
+        pills.append("Time-Dep EQ")
+    if params.get("multi_year_analysis"):
+        pills.append("Multi-Year")
+    rpx = str(params.get("rpx_filename") or "").strip()
+    if rpx:
+        pills.append(f"RPX: {rpx}")
+    return pills
 
 
 class CatModelAdapter(ABC):
@@ -106,6 +169,7 @@ class MockVendorAdapter(CatModelAdapter):
         return ModelRunJob(
             job_id=job_id,
             vendor=self.vendor_name,
+            engine=req.engine or ("AIR_TOUCHSTONE_RE" if is_clf else ("AIR_TOUCHSTONE" if self.vendor_name == "AIR" else "RMS_IRP")),
             model_version=req.model_version,
             programme_id=req.programme_id,
             edm_database_name=req.edm_database_name,
@@ -118,6 +182,7 @@ class MockVendorAdapter(CatModelAdapter):
             file_kind=(req.file_kind or ("CLF" if is_clf else "")).strip().upper() or None,
             rpx_filename=req.rpx_filename,
             has_exposure=not is_clf,
+            settings_summary=_build_settings_summary(req.model_dump()),
             created_at=datetime.now(timezone.utc),
         )
 
@@ -182,6 +247,7 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
         return ModelRunJob(
             job_id=job_id,
             vendor="AIR",
+            engine=req.engine or ("AIR_TOUCHSTONE_RE" if is_clf else "AIR_TOUCHSTONE"),
             model_version=req.model_version,
             programme_id=req.programme_id,
             edm_database_name=req.edm_database_name,
@@ -194,6 +260,7 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
             file_kind=(req.file_kind or ("CLF" if is_clf else "CEDE")).strip().upper(),
             rpx_filename=req.rpx_filename,
             has_exposure=not is_clf,
+            settings_summary=_build_settings_summary(req.model_dump()),
             created_at=datetime.now(timezone.utc),
         )
 
@@ -207,12 +274,22 @@ class CatModelOrchestrator:
             "OASIS": MockVendorAdapter("OASIS", 404),
         }
 
-    def _row_to_job(self, rec: CatModelRunRecord) -> ModelRunJob:
+    def _row_to_job(
+        self,
+        rec: CatModelRunRecord,
+        *,
+        cedent_by_prog: dict[str, str] | None = None,
+        params_by_manifest: dict[str, dict] | None = None,
+    ) -> ModelRunJob:
+        params = (params_by_manifest or {}).get(rec.manifest_id or "", {})
+        is_clf = str(params.get("file_kind") or "").upper() == "CLF" or bool(params.get("clf_filename")) or (rec.edm_database_name or "").lower().endswith(".clf")
         return ModelRunJob(
             job_id=rec.job_id,
             vendor=rec.vendor,
+            engine=str(params.get("engine") or ("AIR_TOUCHSTONE_RE" if is_clf else ("AIR_TOUCHSTONE" if rec.vendor.upper() == "AIR" else "RMS_IRP"))),
             model_version=rec.model_version,
             programme_id=rec.programme_id,
+            cedent_name=(cedent_by_prog or {}).get(rec.programme_id, ""),
             edm_database_name=rec.edm_database_name,
             status=rec.status,
             mode=rec.mode,
@@ -220,6 +297,12 @@ class CatModelOrchestrator:
             manifest_id=rec.manifest_id,
             exposure_eclipse_programme_id=rec.exposure_eclipse_programme_id,
             linked_total_tiv_m=rec.linked_total_tiv_m,
+            portfolio_id=(str(params.get("portfolio_id") or "").strip() or None),
+            perils=[str(p).upper() for p in (params.get("perils") or []) if str(p).strip()],
+            file_kind=(str(params.get("file_kind") or "").strip().upper() or ("CLF" if is_clf else None)),
+            rpx_filename=(str(params.get("rpx_filename") or "").strip() or None),
+            has_exposure=not is_clf,
+            settings_summary=_build_settings_summary(params),
             created_at=rec.created_at,
         )
 
@@ -303,6 +386,67 @@ class CatModelOrchestrator:
                 # Lineage breadcrumb is best-effort and must never fail model run submission
                 pass
 
+        # Persist all run settings into the programme's saved modeling recipe so future
+        # book-wide model update reruns replay the exact portfolio, RPX, and peril options.
+        if contract_store is not None:
+            try:
+                contract = contract_store.get_contract(req.programme_id)
+                if contract is not None:
+                    from app.services.cat_model_recipes import (
+                        PerilPortfolioRunSpec,
+                        ProgrammeModelRecipeSaveRequest,
+                        get_programme_recipe,
+                        save_programme_recipe,
+                    )
+
+                    existing = get_programme_recipe(contract, contract_store.list_contracts())
+                    rate_set = "MEDIUM_TERM_WARM_SST" if (req.catalog_mode or "").upper() == "WSST" else "LONG_TERM"
+                    pnums = [int(n) for n in req.portfolio_nums if int(n) >= 1] or [1]
+                    target_perils = [p.strip().upper() for p in req.perils if str(p).strip()] or ["WS"]
+                    new_spec = PerilPortfolioRunSpec(
+                        perils=target_perils,
+                        vendor=vendor,
+                        engine=job.engine or ("AIR_TOUCHSTONE_RE" if is_clf else ("AIR_TOUCHSTONE" if vendor == "AIR" else "RMS_IRP")),
+                        edm_database_name=req.edm_database_name.strip(),
+                        portfolio_nums=pnums,
+                        model_version=req.model_version,
+                        event_rate_set=rate_set,
+                        demand_surge=req.enable_demand_surge,
+                        storm_surge="STORM_SURGE" in {s.upper() for s in req.sub_perils},
+                        secondary_uncertainty=req.enable_correlation,
+                        sub_perils=[s.upper() for s in req.sub_perils],
+                        surge_leakage_pct=req.surge_leakage_pct,
+                        induced_seismicity=req.induced_seismicity,
+                        time_dependent_seismicity=req.time_dependent_seismicity,
+                        on_floodplain=req.on_floodplain,
+                        off_floodplain=req.off_floodplain,
+                        rpx_filename=req.rpx_filename,
+                        fac_inuring=req.fac_inuring,
+                        clf_filename=req.clf_filename,
+                        multi_year_analysis=req.multi_year_analysis,
+                        apply_disaggregation=req.apply_disaggregation,
+                        is_ngm=req.is_ngm,
+                        run_exposure_concentration=req.run_exposure_concentration,
+                        output_sim_set_id=job.sim_set_id,
+                    )
+                    kept = [
+                        r
+                        for r in existing.peril_runs
+                        if not (
+                            r.edm_database_name == new_spec.edm_database_name
+                            and sorted(r.portfolio_nums) == sorted(new_spec.portfolio_nums)
+                            and sorted(r.perils) == sorted(new_spec.perils)
+                        )
+                    ]
+                    save_programme_recipe(
+                        contract,
+                        ProgrammeModelRecipeSaveRequest(peril_runs=[*kept, new_spec]),
+                        contract_store.list_contracts(),
+                    )
+                    job.cedent_name = contract.cedent_name
+            except Exception:
+                pass
+
         with get_session() as db:
             db.add(
                 CatModelRunRecord(
@@ -324,10 +468,29 @@ class CatModelOrchestrator:
         return job
 
     def list_jobs(self) -> list[ModelRunJob]:
+        import json as _json
+        from app.db.models import LineageManifestRecord
+
         with get_session() as db:
             rows = (
                 db.query(CatModelRunRecord)
                 .order_by(CatModelRunRecord.created_at.desc())
                 .all()
             )
-            return [self._row_to_job(r) for r in rows]
+            prog_ids = {r.programme_id for r in rows if r.programme_id}
+            manifest_ids = {r.manifest_id for r in rows if r.manifest_id}
+            cedent_by_prog: dict[str, str] = {}
+            if prog_ids:
+                for c in db.query(ContractRecord).filter(ContractRecord.programme_id.in_(prog_ids)).all():
+                    cedent_by_prog[c.programme_id] = c.cedent_name or ""
+            params_by_manifest: dict[str, dict] = {}
+            if manifest_ids:
+                for m in db.query(LineageManifestRecord).filter(LineageManifestRecord.manifest_id.in_(manifest_ids)).all():
+                    try:
+                        params_by_manifest[m.manifest_id] = _json.loads(m.parameters_json or "{}")
+                    except Exception:
+                        params_by_manifest[m.manifest_id] = {}
+            return [
+                self._row_to_job(r, cedent_by_prog=cedent_by_prog, params_by_manifest=params_by_manifest)
+                for r in rows
+            ]

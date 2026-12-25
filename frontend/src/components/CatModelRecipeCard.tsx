@@ -126,12 +126,22 @@ export function CatModelRecipeWorkbench({
   programmes,
   selectedProgId,
   onSelectProgramme,
+  showRecipe = true,
+  showRevaluation = true,
+  recipeDefaultCollapsed = false,
+  revaluationDefaultCollapsed = false,
 }: {
   programmes: ProgrammeDeal[];
   selectedProgId: string;
   onSelectProgramme?: (id: string) => void;
+  showRecipe?: boolean;
+  showRevaluation?: boolean;
+  recipeDefaultCollapsed?: boolean;
+  revaluationDefaultCollapsed?: boolean;
 }) {
   const qc = useQueryClient();
+  const [recipeCollapsed, setRecipeCollapsed] = useState(recipeDefaultCollapsed);
+  const [revalCollapsed, setRevalCollapsed] = useState(revaluationDefaultCollapsed);
   const edmsQ = useQuery({
     queryKey: ['catExposureDbs'],
     queryFn: () => fetchJson<ExposureDatabaseOut[]>('/api/cat-models/exposure-dbs'),
@@ -269,10 +279,19 @@ export function CatModelRecipeWorkbench({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginBottom: 14 }}>
       {/* 1. EDM / CEDE Multi-Portfolio x Peril Recipe & Bind Snapshot */}
+      {showRecipe && (
       <div className="card" data-testid="cat-model-recipe-card">
         <div className="card-title" style={{ flexWrap: 'wrap', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span>EDM / CEDE Portfolio × Peril Modeling Recipe &amp; Bind Breadcrumb</span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setRecipeCollapsed((v) => !v)}
+              style={{ padding: '2px 8px', fontSize: 12, fontWeight: 700, border: 'none' }}
+              aria-expanded={!recipeCollapsed}
+            >
+              {recipeCollapsed ? '▸' : '▾'} Saved Deal Modeling Recipe &amp; Bind Snapshot
+            </button>
             {recipe && (
               <span
                 className="badge"
@@ -335,6 +354,8 @@ export function CatModelRecipeWorkbench({
           </div>
         </div>
 
+        {!recipeCollapsed && (
+        <>
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
           Map each peril (e.g. <strong>Portfolios 1, 2, 3 → WS Hurricane</strong> and <strong>Portfolio 4 → CS Severe Convective Storm</strong>, or one portfolio across all perils) along with vendor model version, SST rate set, demand surge, and storm surge. Bound deals freeze this exact breadcrumb trail so future model updates can replay the entire book repeatably.
         </div>
@@ -629,12 +650,25 @@ export function CatModelRecipeWorkbench({
             )}
           </>
         )}
+        </>
+        )}
       </div>
+      )}
 
       {/* 2. Portfolio-Wide Model-Update Impact Revaluation */}
+      {showRevaluation && (
       <div className="card" data-testid="book-model-revaluation-card">
         <div className="card-title" style={{ flexWrap: 'wrap', gap: 10 }}>
-          <span>Portfolio-Wide Model Update Impact Rerun (Replay Bound Recipes on New Model Version)</span>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setRevalCollapsed((v) => !v)}
+            style={{ padding: '2px 8px', fontSize: 12, fontWeight: 700, border: 'none' }}
+            aria-expanded={!revalCollapsed}
+          >
+            {revalCollapsed ? '▸' : '▾'} Portfolio-Wide Model Update Impact Rerun (Replay Saved Deal Settings)
+          </button>
+          {!revalCollapsed && (
           <button
             type="button"
             className="btn"
@@ -643,7 +677,10 @@ export function CatModelRecipeWorkbench({
           >
             {revalMut.isPending ? 'Replaying Portfolio…' : 'Rerun Portfolio on Updated Model'}
           </button>
+          )}
         </div>
+        {!revalCollapsed && (
+        <>
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
           Non-destructively replays every bound (or pipeline) deal’s recorded EDM/CEDE portfolio recipe against an updated vendor model version or SST event-rate catalog and diffs full portfolio rollups (EL, Profit, 100yr OEP/AEP, 250yr TVaR).
         </div>
@@ -793,7 +830,10 @@ export function CatModelRecipeWorkbench({
             </div>
           </div>
         )}
+        </>
+        )}
       </div>
+      )}
     </div>
   );
 }

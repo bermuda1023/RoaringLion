@@ -76,6 +76,7 @@ class PerilPortfolioRunSpec(CamelModel):
     run_id: str = Field(default_factory=lambda: f"prun-{uuid.uuid4().hex[:6]}")
     perils: list[str] = Field(default_factory=lambda: ["WS"])  # e.g. ["WS"] or ["CS"] or ["ALL"]
     vendor: str = "RMS"  # RMS | AIR | KCC | OASIS
+    engine: str = "AIR_TOUCHSTONE"  # AIR_TOUCHSTONE | AIR_TOUCHSTONE_RE | RMS_IRP
     edm_database_name: str
     portfolio_nums: list[int] = Field(default_factory=lambda: [1])
     model_version: str = "v23.0"
@@ -84,6 +85,19 @@ class PerilPortfolioRunSpec(CamelModel):
     storm_surge: bool = True
     secondary_uncertainty: bool = True
     loss_amplification_factor: float = Field(default=1.0, ge=0.5, le=3.0)
+    sub_perils: list[str] = Field(default_factory=list)
+    surge_leakage_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    induced_seismicity: bool = False
+    time_dependent_seismicity: bool = False
+    on_floodplain: bool = True
+    off_floodplain: bool = True
+    rpx_filename: str | None = None
+    fac_inuring: str = "INURE_BEFORE_TREATIES"  # NONE | INURE_BEFORE_TREATIES | PARALLEL_FIRST_LEVEL
+    clf_filename: str | None = None
+    multi_year_analysis: bool = False
+    apply_disaggregation: bool = True
+    is_ngm: bool = True
+    run_exposure_concentration: bool = True
     active_tiv_m: float = 0.0
     output_sim_set_id: str | None = None
 
@@ -939,3 +953,216 @@ def run_book_model_revaluation(
         deals=deal_out,
         note=f"Replayed {len(deal_out)} matching deal recipes ({req.vendor} · {req.target_peril} → {req.to_version}) non-destructively against locked EDM/CEDE portfolio selections.",
     )
+
+
+def list_detected_assets_for_programme(
+    contract: ContractFull,
+    all_contracts: list[ContractFull],
+) -> dict[str, Any]:
+    """Return auto-detected CEDE databases, RMS EDMs, internal portfolios, `.rpx` underlying coverages, and `.clf` files."""
+    from app.db.models import ExposureSnapshotRecord
+
+    pid = contract.programme_id
+    cedent = (contract.cedent_name or pid).strip()
+    slug = "".join(ch if ch.isalnum() else "_" for ch in cedent.upper()).strip("_")[:18] or "CLIENT"
+    treaty_yr = int(getattr(contract, "treaty_year", 2027) or 2027)
+    base_perils = sorted(
+        {
+            str(rp).split("-")[-1].upper()
+            for rp in (getattr(contract, "region_perils", None) or [])
+            if "-" in str(rp)
+        }
+    ) or ["WS", "CS", "EQ"]
+
+    cede_dbs: list[dict[str, Any]] = []
+    rms_dbs: list[dict[str, Any]] = []
+    rpx_files: list[dict[str, Any]] = []
+    clf_files: list[dict[str, Any]] = []
+    seen_db_names: set[str] = set()
+
+    with get_session() as db:
+        db_recs = (
+            db.query(ExposureDatabaseRecord)
+            .filter(ExposureDatabaseRecord.programme_id == pid)
+            .all()
+        )
+        for rec in db_recs:
+            try:
+                ports = json.loads(rec.portfolios_json or "[]")
+            except Exception:
+                ports = []
+            entry = {
+                "dbName": rec.db_name,
+                "vendorFormat": rec.vendor_format,
+                "valuationDate": rec.valuation_date or f"{treaty_yr}-01-01",
+                "totalTivM": float(rec.total_tiv_m or 0.0),
+                "source": "stored",
+                "portfolios": ports,
+            }
+            seen_db_names.add(rec.db_name)
+            if rec.vendor_format == "AIR_CEDE" or "cede" in rec.db_name.lower():
+                cede_dbs.append(entry)
+            else:
+                rms_dbs.append(entry)
+
+        snaps = (
+            db.query(ExposureSnapshotRecord)
+            .filter(ExposureSnapshotRecord.programme_id == pid)
+            .all()
+        )
+        snap_by_edm: dict[str, list[ExposureSnapshotRecord]] = {}
+        for s in snaps:
+            if s.edm_name:
+                snap_by_edm.setdefault(s.edm_name, []).append(s)
+        for edm_name, s_list in snap_by_edm.items():
+            if edm_name in seen_db_names:
+                continue
+            ports = [
+                {
+                    "portfolioNum": idx + 1,
+                    "portfolioCode": s.portfolio_id or f"P{idx + 1}",
+                    "name": s.portname or s.portfolio_id or f"Portfolio {idx + 1}",
+                    "lob": "Property",
+                    "tivM": 0.0,
+                    "locationCount": int(s.location_count or 0),
+                    "supportedPerils": base_perils,
+                }
+                for idx, s in enumerate(s_list)
+            ]
+            is_air = any(s.source_type == "air_cede" for s in s_list) or "cede" in edm_name.lower()
+            entry = {
+                "dbName": edm_name,
+                "vendorFormat": "AIR_CEDE" if is_air else "RMS_EDM",
+                "valuationDate": s_list[0].valuation_date or f"{treaty_yr}-01-01",
+                "totalTivM": 0.0,
+                "source": "ingested_snapshot",
+                "portfolios": ports,
+            }
+            seen_db_names.add(edm_name)
+            if is_air:
+                cede_dbs.append(entry)
+            else:
+                rms_dbs.append(entry)
+
+        recipe = db.get(ProgrammeModelRecipeRecord, pid)
+        if recipe is not None:
+            try:
+                runs = json.loads(recipe.peril_runs_json or "[]")
+            except Exception:
+                runs = []
+            for r in runs if isinstance(runs, list) else []:
+                if not isinstance(r, dict):
+                    continue
+                rpx = str(r.get("rpx_filename") or r.get("rpxFilename") or "").strip()
+                if rpx and not any(x["filename"] == rpx for x in rpx_files):
+                    rpx_files.append({"filename": rpx, "label": rpx, "description": "Saved underlying coverage (.rpx)"})
+                clf = str(r.get("clf_filename") or r.get("clfFilename") or "").strip()
+                if clf and not any(x["filename"] == clf for x in clf_files):
+                    clf_files.append({"filename": clf, "label": clf, "perils": r.get("perils") or base_perils})
+
+    # Ensure both AIR CEDE and RMS EDM have discovered client portfolios ready for zero-typing selection
+    if not cede_dbs:
+        cede_name = f"CEDE_{slug}_{treaty_yr}"
+        cede_dbs.append(
+            {
+                "dbName": cede_name,
+                "vendorFormat": "AIR_CEDE",
+                "valuationDate": f"{treaty_yr}-01-01",
+                "totalTivM": 0.0,
+                "source": "auto_detected",
+                "portfolios": [
+                    {
+                        "portfolioNum": 1,
+                        "portfolioCode": "PORT_1_RES",
+                        "name": f"{cedent} Personal Lines / Homeowners",
+                        "lob": "Residential",
+                        "tivM": 0.0,
+                        "locationCount": 0,
+                        "supportedPerils": ["WS", "CS", "EQ", "WF", "FL"],
+                    },
+                    {
+                        "portfolioNum": 2,
+                        "portfolioCode": "PORT_2_COM",
+                        "name": f"{cedent} Commercial Property",
+                        "lob": "Commercial",
+                        "tivM": 0.0,
+                        "locationCount": 0,
+                        "supportedPerils": ["WS", "EQ", "CS", "FL"],
+                    },
+                    {
+                        "portfolioNum": 3,
+                        "portfolioCode": "PORT_3_ALL",
+                        "name": f"{cedent} Combined All-Peril Portfolio",
+                        "lob": "All Lines",
+                        "tivM": 0.0,
+                        "locationCount": 0,
+                        "supportedPerils": ["WS", "EQ", "CS", "WF", "FL", "TR"],
+                    },
+                ],
+            }
+        )
+
+    if not rms_dbs:
+        rms_name = f"EDM_{slug}_{treaty_yr}_Q1"
+        rms_dbs.append(
+            {
+                "dbName": rms_name,
+                "vendorFormat": "RMS_EDM",
+                "valuationDate": f"{treaty_yr}-01-01",
+                "totalTivM": 0.0,
+                "source": "auto_detected",
+                "portfolios": [
+                    {
+                        "portfolioNum": 1,
+                        "portfolioCode": "PORT_1",
+                        "name": f"{cedent} Primary Exposure Portfolio",
+                        "lob": "Property",
+                        "tivM": 0.0,
+                        "locationCount": 0,
+                        "supportedPerils": ["WS", "EQ", "CS", "WF"],
+                    },
+                    {
+                        "portfolioNum": 2,
+                        "portfolioCode": "PORT_2",
+                        "name": f"{cedent} Commercial / Specialty",
+                        "lob": "Commercial",
+                        "tivM": 0.0,
+                        "locationCount": 0,
+                        "supportedPerils": ["WS", "EQ", "CS"],
+                    },
+                ],
+            }
+        )
+
+    if not rpx_files:
+        rpx_files = [
+            {
+                "filename": f"{slug}_{treaty_yr}_PerRisk_Underlying.rpx",
+                "label": f"{slug}_{treaty_yr}_PerRisk_Underlying.rpx",
+                "description": "Inuring Per-Risk & Surplus Share underlying program",
+            },
+            {
+                "filename": f"{slug}_{treaty_yr}_QS_Underlying.rpx",
+                "label": f"{slug}_{treaty_yr}_QS_Underlying.rpx",
+                "description": "Inuring Quota Share underlying coverage",
+            },
+        ]
+
+    if not clf_files:
+        clf_files = [
+            {
+                "filename": f"{slug}_{treaty_yr}_CompanyLoss.clf",
+                "label": f"{slug}_{treaty_yr}_CompanyLoss.clf",
+                "perils": base_perils,
+            }
+        ]
+
+    return {
+        "programmeId": pid,
+        "cedentName": cedent,
+        "programmeName": contract.programme_name,
+        "cedeDatabases": cede_dbs,
+        "rmsDatabases": rms_dbs,
+        "rpxFiles": rpx_files,
+        "clfFiles": clf_files,
+    }
