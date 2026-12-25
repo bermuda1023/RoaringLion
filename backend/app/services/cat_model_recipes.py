@@ -1008,7 +1008,7 @@ def list_detected_assets_for_programme(
                 "dbName": rec.db_name,
                 "vendorFormat": rec.vendor_format,
                 "valuationDate": rec.valuation_date or f"{treaty_yr}-01-01",
-                "totalTivM": float(rec.total_tiv_m or 0.0),
+                "totalTivM": round(sum(float(p.get("tivM") or 0.0) for p in ports), 2),
                 "source": "stored",
                 "portfolios": ports,
             }

@@ -772,8 +772,6 @@ def seed_mock_air_cede_demo(
                 programme_id=programme_id,
                 valuation_date="2027-01-01",
                 currency="USD",
-                total_tiv_m=10630.0,
-                total_locations=22070,
                 portfolios_json=json.dumps(portfolios),
                 content_hash=hashlib.sha256(f"{programme_id}:{cede_name}".encode()).hexdigest(),
             )
