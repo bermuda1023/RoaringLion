@@ -18,6 +18,11 @@ import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
+import {
+  LossSourceRunsModal,
+  type DealModelRunOption,
+  type FinancialPerspectiveChoice,
+} from '../components/LossSourceRunsModal';
 import { PortfolioScopeModal } from '../components/PortfolioScopeModal';
 import { StudioPerilBlendPanel } from '../components/StudioPerilBlendPanel';
 import { UpliftTable } from '../components/UpliftTable';
@@ -204,7 +209,7 @@ export function StructuringStudio({
         }[]
       >('/api/model-runs'),
   });
-  const [lossSourceVendorFilter, setLossSourceVendorFilter] = useState<'ALL' | 'RMS' | 'AIR'>('ALL');
+  const [lossSourceModalOpen, setLossSourceModalOpen] = useState(false);
   const bindingsQ = useQuery({ queryKey: ['pricingBindings'], queryFn: () => api.listPricingBindings() });
   const [scopeOpen, setScopeOpen] = useState(false);
   const [scopeLookup, setScopeLookup] = useState<Pick<
@@ -832,50 +837,43 @@ export function StructuringStudio({
                   );
                 })()}
                 {selectedNode.nodeType === 'LOSS_SOURCE' && (() => {
-                  type SelectableRun = {
-                    runKey: string;
-                    jobId: string;
-                    vendor: string;
-                    engineLabel: string;
-                    modelVersion: string;
-                    edmDatabaseName: string;
-                    portfolioId: string;
-                    simSetId: string;
-                    settingsSummary: string[];
-                  };
-                  const seenSimIds = new Set<string>();
-                  const dealRuns: SelectableRun[] = [];
+                  const seenKeys = new Set<string>();
+                  const dealRuns: DealModelRunOption[] = [];
 
-                  // 1. Finished RMS & AIR cat-model jobs for this deal
+                  // 1. ALL RMS & AIR cat-model jobs for this deal (both finished AND running/queued!)
                   for (const j of modelRunsQ.data ?? []) {
                     if (j.programmeId !== selectedProg.programmeId) continue;
-                    if (String(j.status || '').toLowerCase() !== 'completed' || !j.simSetId) continue;
-                    seenSimIds.add(j.simSetId);
+                    const key = j.jobId;
+                    seenKeys.add(key);
+                    if (j.simSetId) seenKeys.add(j.simSetId);
+                    const v = String(j.vendor || 'RMS').toUpperCase();
                     dealRuns.push({
-                      runKey: j.jobId,
+                      runKey: key,
                       jobId: j.jobId,
-                      vendor: String(j.vendor || 'RMS').toUpperCase(),
+                      vendor: v,
                       engineLabel:
                         j.engine === 'AIR_TOUCHSTONE_RE'
                           ? 'AIR Touchstone Re'
-                          : String(j.vendor || '').toUpperCase() === 'AIR'
+                          : v === 'AIR'
                             ? 'AIR Touchstone'
-                            : String(j.vendor || 'RMS').toUpperCase(),
+                            : v,
                       modelVersion: j.modelVersion || '',
-                      edmDatabaseName: j.edmDatabaseName || j.simSetId,
-                      portfolioId: j.portfolioId || '',
-                      simSetId: j.simSetId,
-                      settingsSummary: (j.settingsSummary && j.settingsSummary.length > 0)
-                        ? j.settingsSummary
-                        : (j.perils ?? []),
+                      edmDatabaseName: j.edmDatabaseName || j.simSetId || j.jobId,
+                      portfolioName: j.portfolioId || j.edmDatabaseName || '',
+                      perils: (j.perils && j.perils.length > 0) ? j.perils : [],
+                      settingsSummary: j.settingsSummary ?? [],
+                      rpxFilename: j.rpxFilename || null,
+                      status: j.status || 'completed',
+                      simSetId: j.simSetId || null,
+                      hasExposure: j.hasExposure ?? true,
                     });
                   }
 
-                  // 2. Vendor model views already attached to this programme (e.g. ingested RMS/AIR YELTs)
+                  // 2. Vendor model views already attached to this programme
                   for (const mv of selectedProg.modelViews ?? []) {
                     const sid = mv.nativeSimSetId || mv.bookSimSetId;
-                    if (!sid || seenSimIds.has(sid)) continue;
-                    seenSimIds.add(sid);
+                    if (!sid || seenKeys.has(sid)) continue;
+                    seenKeys.add(sid);
                     const v = String(mv.vendor || 'RMS').toUpperCase();
                     dealRuns.push({
                       runKey: `mv-${v}-${sid}`,
@@ -884,14 +882,18 @@ export function StructuringStudio({
                       engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
                       modelVersion: mv.sourceFormat || 'YELT',
                       edmDatabaseName: `${v} Result View`,
-                      portfolioId: '',
+                      portfolioName: `${v} Result View`,
+                      perils: mv.regionPerils ?? [],
+                      settingsSummary: [],
+                      rpxFilename: null,
+                      status: 'completed',
                       simSetId: sid,
-                      settingsSummary: mv.regionPerils ?? [],
+                      hasExposure: true,
                     });
                   }
 
                   // 3. Deal's currently attached simSetId if not already listed
-                  if (selectedProg.simSetId && !seenSimIds.has(selectedProg.simSetId)) {
+                  if (selectedProg.simSetId && !seenKeys.has(selectedProg.simSetId)) {
                     const matchSet = (simSetsQ.data ?? []).find((s) => s.simSetId === selectedProg.simSetId);
                     const catHint = `${matchSet?.eventCatalogId ?? ''} ${matchSet?.name ?? ''}`.toUpperCase();
                     const v = catHint.includes('AIR') || catHint.includes('TOUCHSTONE') ? 'AIR' : 'RMS';
@@ -902,15 +904,15 @@ export function StructuringStudio({
                       engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
                       modelVersion: matchSet?.eventCatalogId || 'YELT',
                       edmDatabaseName: matchSet?.name || selectedProg.simSetId,
-                      portfolioId: '',
+                      portfolioName: matchSet?.name || selectedProg.simSetId,
+                      perils: matchSet?.regionPerils ?? [],
+                      settingsSummary: [],
+                      rpxFilename: null,
+                      status: 'completed',
                       simSetId: selectedProg.simSetId,
-                      settingsSummary: matchSet?.regionPerils ?? [],
+                      hasExposure: true,
                     });
                   }
-
-                  const visibleRuns = dealRuns.filter((r) =>
-                    lossSourceVendorFilter === 'ALL' ? true : r.vendor === lossSourceVendorFilter,
-                  );
 
                   const rawSelected = selectedNode.params.selectedJobIds;
                   const selectedIds: string[] = Array.isArray(rawSelected)
@@ -923,28 +925,29 @@ export function StructuringStudio({
                           ? dealRuns.filter((r) => r.simSetId === selectedProg.simSetId).map((r) => r.runKey)
                           : [];
                   const selectedSet = new Set(selectedIds);
-                  const selectedRuns = dealRuns.filter((r) => selectedSet.has(r.runKey) || selectedSet.has(r.simSetId));
+                  const selectedRuns = dealRuns.filter(
+                    (r) =>
+                      String(r.status || '').toLowerCase() === 'completed' &&
+                      (selectedSet.has(r.runKey) || (r.simSetId ? selectedSet.has(r.simSetId) : false)),
+                  );
+                  const finishedRuns = dealRuns.filter(
+                    (r) => String(r.status || '').toLowerCase() === 'completed' && Boolean(r.simSetId),
+                  );
+                  const runningRuns = dealRuns.filter((r) => {
+                    const st = String(r.status || '').toLowerCase();
+                    return st === 'running' || st === 'queued';
+                  });
 
-                  const toggleRun = (run: SelectableRun) => {
-                    const nextKeys = selectedSet.has(run.runKey)
-                      ? selectedIds.filter((id) => id !== run.runKey && id !== run.simSetId)
-                      : [...selectedIds, run.runKey];
-                    const nextRuns = dealRuns.filter((r) => nextKeys.includes(r.runKey) || nextKeys.includes(r.simSetId));
-                    const primary = nextRuns[0] ?? run;
-                    const primarySim = (simSetsQ.data ?? []).find((s) => s.simSetId === primary.simSetId);
-                    updateSelectedNode((n) =>
-                      withParams(n, {
-                        ...n.params,
-                        selectedJobIds: nextRuns.map((r) => r.runKey),
-                        simSetId: nextRuns.length > 0 ? primary.simSetId : '',
-                        lossRunId: nextRuns.length > 0 ? primary.jobId : '',
-                        vendor: nextRuns.length > 0 ? primary.vendor : '',
-                        edmDatabaseName: nextRuns.length > 0 ? primary.edmDatabaseName : '',
-                        portfolioId: nextRuns.length > 0 ? primary.portfolioId : '',
-                        lossFiles: primarySim?.lossFiles ?? n.params.lossFiles,
-                      }),
-                    );
-                  };
+                  const rawPersp = selectedNode.params.perspectiveByRun;
+                  const perspectiveByRun: Record<string, FinancialPerspectiveChoice> =
+                    rawPersp && typeof rawPersp === 'object' && !Array.isArray(rawPersp)
+                      ? (rawPersp as Record<string, FinancialPerspectiveChoice>)
+                      : {};
+                  const primaryRun = selectedRuns[0] ?? null;
+                  const primaryPersp: FinancialPerspectiveChoice =
+                    (primaryRun && perspectiveByRun[primaryRun.runKey]) ||
+                    (selectedNode.params.financialPerspective as FinancialPerspectiveChoice) ||
+                    'NetOfPreCATLoss';
 
                   return (
                     <div
@@ -959,114 +962,92 @@ export function StructuringStudio({
                         borderRadius: 6,
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--info-soft)' }}>
-                          Model Result Runs
-                        </div>
-                        <div style={{ display: 'flex', gap: 3 }}>
-                          {(['ALL', 'RMS', 'AIR'] as const).map((vf) => (
-                            <button
-                              key={vf}
-                              type="button"
-                              className="btn btn-ghost"
-                              style={{
-                                padding: '1px 6px',
-                                fontSize: 10,
-                                borderColor: lossSourceVendorFilter === vf ? 'var(--teal)' : undefined,
-                                color: lossSourceVendorFilter === vf ? 'var(--teal)' : undefined,
-                              }}
-                              onClick={() => setLossSourceVendorFilter(vf)}
-                            >
-                              {vf === 'ALL' ? 'All' : vf}
-                            </button>
-                          ))}
-                        </div>
+                      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--info-soft)' }}>
+                        Model Result Runs
                       </div>
 
-                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
-                        <strong style={{ color: 'var(--text)' }}>{selectedRuns.length}</strong> of{' '}
-                        <strong style={{ color: 'var(--text)' }}>{dealRuns.length}</strong> finished run
-                        {dealRuns.length === 1 ? '' : 's'} selected
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                        <div>
+                          <strong style={{ color: 'var(--text)' }}>{selectedRuns.length}</strong> of{' '}
+                          <strong style={{ color: 'var(--text)' }}>{finishedRuns.length}</strong> finished run
+                          {finishedRuns.length === 1 ? '' : 's'} selected
+                          {runningRuns.length > 0 && (
+                            <>
+                              {' · '}
+                              <strong style={{ color: 'var(--warning)' }}>
+                                {runningRuns.length} running
+                              </strong>
+                            </>
+                          )}
+                        </div>
+                        {primaryRun && (
+                          <>
+                            <div>
+                              Portfolio:{' '}
+                              <strong style={{ color: 'var(--text)' }}>
+                                {primaryRun.portfolioName || primaryRun.edmDatabaseName}
+                              </strong>
+                            </div>
+                            <div>
+                              Perspective:{' '}
+                              <strong style={{ color: 'var(--text)' }}>{primaryPersp}</strong>
+                            </div>
+                            {primaryRun.rpxFilename && (
+                              <div>
+                                Underlying RPX:{' '}
+                                <strong style={{ color: 'var(--teal)' }}>{primaryRun.rpxFilename}</strong>
+                              </div>
+                            )}
+                          </>
+                        )}
                       </div>
 
-                      {visibleRuns.length === 0 ? (
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 0' }}>
-                          No finished {lossSourceVendorFilter === 'ALL' ? 'RMS or AIR' : lossSourceVendorFilter} result jobs for this deal yet. Launch a run on the Cat Modeling page.
-                        </div>
-                      ) : (
-                        <div
-                          style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 5,
-                            maxHeight: 220,
-                            overflowY: 'auto',
-                          }}
-                        >
-                          {visibleRuns.map((run) => {
-                            const checked = selectedSet.has(run.runKey) || selectedSet.has(run.simSetId);
-                            return (
-                              <label
-                                key={run.runKey}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'flex-start',
-                                  gap: 7,
-                                  padding: '6px 7px',
-                                  borderRadius: 5,
-                                  cursor: 'pointer',
-                                  background: checked ? 'var(--surface-sunken)' : 'transparent',
-                                  border: `1px solid ${checked ? 'var(--teal)' : 'var(--border)'}`,
-                                  fontSize: 11,
-                                }}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleRun(run)}
-                                  style={{ marginTop: 2 }}
-                                />
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                                    <span className="badge" style={{ fontSize: 9.5 }}>
-                                      {run.engineLabel} {run.modelVersion}
-                                    </span>
-                                    <span
-                                      style={{
-                                        fontWeight: 600,
-                                        color: 'var(--text)',
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
-                                      }}
-                                      title={run.edmDatabaseName}
-                                    >
-                                      {run.edmDatabaseName}
-                                    </span>
-                                  </div>
-                                  {run.portfolioId && run.portfolioId !== run.edmDatabaseName && (
-                                    <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                                      Portfolio: {run.portfolioId}
-                                    </div>
-                                  )}
-                                  {run.settingsSummary.length > 0 && (
-                                    <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>
-                                      {run.settingsSummary.slice(0, 5).map((pill) => (
-                                        <span key={pill} className="badge" style={{ fontSize: 9 }}>
-                                          {pill}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  )}
-                                  <div style={{ fontFamily: 'var(--mono)', fontSize: 9.5, color: 'var(--teal)' }}>
-                                    {run.simSetId}
-                                  </div>
-                                </div>
-                              </label>
-                            );
-                          })}
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        data-testid="loss-source-configure-runs"
+                        onClick={() => setLossSourceModalOpen(true)}
+                      >
+                        Select Model Runs…
+                      </button>
+
+                      <LossSourceRunsModal
+                        open={lossSourceModalOpen}
+                        programmeLabel={`${selectedProg.cedentName} — ${selectedProg.programmeName}`}
+                        runs={dealRuns}
+                        initialSelectedKeys={selectedRuns.map((r) => r.runKey)}
+                        initialPerspectiveByRun={perspectiveByRun}
+                        onClose={() => setLossSourceModalOpen(false)}
+                        onApply={({ selectedRunKeys, perspectiveByRun: nextPersp }) => {
+                          const chosen = dealRuns.filter(
+                            (r) =>
+                              String(r.status || '').toLowerCase() === 'completed' &&
+                              Boolean(r.simSetId) &&
+                              selectedRunKeys.includes(r.runKey),
+                          );
+                          const primary = chosen[0] ?? null;
+                          const primarySim = primary?.simSetId
+                            ? (simSetsQ.data ?? []).find((s) => s.simSetId === primary.simSetId)
+                            : null;
+                          const chosenPerspective =
+                            (primary && nextPersp[primary.runKey]) || 'NetOfPreCATLoss';
+                          updateSelectedNode((n) =>
+                            withParams(n, {
+                              ...n.params,
+                              selectedJobIds: chosen.map((r) => r.runKey),
+                              perspectiveByRun: nextPersp,
+                              financialPerspective: chosenPerspective,
+                              simSetId: primary?.simSetId ?? '',
+                              lossRunId: primary?.jobId ?? '',
+                              vendor: primary?.vendor ?? '',
+                              edmDatabaseName: primary?.edmDatabaseName ?? '',
+                              portfolioId: primary?.portfolioName ?? '',
+                              rpxFilename: primary?.rpxFilename ?? '',
+                              lossFiles: primarySim?.lossFiles ?? n.params.lossFiles,
+                            }),
+                          );
+                        }}
+                      />
                     </div>
                   );
                 })()}
@@ -1499,7 +1480,7 @@ export function StructuringStudio({
                       !hiddenScopeParam(k) &&
                       !(selectedNode.nodeType === 'INDUSTRY_INDEX_SOURCE' && k === 'simSetId') &&
                       !(selectedNode.nodeType === 'PORTFOLIO_ROLLUP' && k === 'simSetId') &&
-                      !(selectedNode.nodeType === 'LOSS_SOURCE' && ['simSetId', 'lossRunId', 'edmDatabaseName', 'portfolioId', 'vendor', 'modelVersion'].includes(k)) &&
+                      !(selectedNode.nodeType === 'LOSS_SOURCE' && ['simSetId', 'lossRunId', 'edmDatabaseName', 'portfolioId', 'vendor', 'modelVersion', 'rpxFilename', 'financialPerspective'].includes(k)) &&
                       !(LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (CMS_LAYER_PRICE_KEYS.has(k) || k === 'status')) &&
                       (typeof v === 'number' || typeof v === 'string'),
                   )
