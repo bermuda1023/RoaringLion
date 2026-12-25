@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-.}}/.claude/hooks/session_start.py\""}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "Bash|PowerShell|Write|Edit|MultiEdit",
+       "hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-.}}/.claude/hooks/pre_guard.py\""}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Write|Edit|MultiEdit",
+       "hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-.}}/.claude/hooks/feature_guard.py\""}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-.}}/.claude/hooks/stop_gate.py\""}]}
+    ]
+  }
+}

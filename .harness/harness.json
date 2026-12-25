@@ -1,0 +1,33 @@
+{
+  "mode": "observe",
+  "features": ".harness/features.json",
+  "progress": ".harness/progress.md",
+  "evidence": ".harness/evidence.jsonl",
+  "max_features_per_session": 1,
+  "protected": [
+    "backend/tests/**",
+    "frontend/src/**/*.test.ts",
+    "frontend/src/**/*.test.tsx",
+    ".harness/verify.py",
+    ".harness/check.py",
+    ".harness/harness.json"
+  ],
+  "deny": [
+    {
+      "pattern": "git\\s+push\\b.*(--force|-f)(\\s|$)",
+      "why": "rewrites shared history"
+    },
+    {
+      "pattern": "git\\s+(commit|push)\\b.*--no-verify",
+      "why": "skips the checks the harness relies on"
+    },
+    {
+      "pattern": "rm\\s+-rf\\s+(/|~|\\.)(\\s|$)",
+      "why": "deletes the repo or the home folder"
+    },
+    {
+      "pattern": "git\\s+reset\\s+--hard",
+      "why": "throws away work another session may need"
+    }
+  ]
+}

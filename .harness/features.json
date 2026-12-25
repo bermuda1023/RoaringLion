@@ -1,0 +1,298 @@
+[
+  {
+    "id": "F-001",
+    "category": "platform",
+    "description": "The API health endpoint reports the platform is up",
+    "steps": [
+      "start the API",
+      "GET /api/health",
+      "see status ok and the Rust engine name"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_health_optimizer_compute.py",
+    "passes": false
+  },
+  {
+    "id": "F-002",
+    "category": "navigation",
+    "description": "An underwriter can open shareable workbench URLs for a programme",
+    "steps": [
+      "open /prog-farmers-us-27/structuring",
+      "open /prog-farmers-us-27/exposuremap",
+      "open /contracts",
+      "land on the matching workbench tab"
+    ],
+    "verify": "cd frontend && npm test -- src/utils/urlRouting.test.ts",
+    "passes": false
+  },
+  {
+    "id": "F-003",
+    "category": "programs",
+    "description": "The Programs ledger lists deals and opens a programme dossier",
+    "steps": [
+      "open /contracts",
+      "see the programme ledger",
+      "open a programme row",
+      "see the inline dossier"
+    ],
+    "verify": "cd frontend && npm test -- src/pages/ContractManager.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-004",
+    "category": "programs",
+    "description": "A new deal with no loss file shows expected loss as unknown, not zero",
+    "steps": [
+      "create a new deal with no YELT",
+      "open the programme",
+      "see unknown / not available rather than a zero expected loss"
+    ],
+    "verify": "cd frontend && npm test -- src/pages/ContractManager.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-005",
+    "category": "structuring",
+    "description": "Structuring Studio shows that no YELT is uploaded on an empty programme",
+    "steps": [
+      "open a programme with no loss file",
+      "open Structuring Studio",
+      "see that no YELT is uploaded"
+    ],
+    "verify": "cd frontend && npm test -- src/pages/EmptyProgramme.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-006",
+    "category": "exposure",
+    "description": "The exposure page says when a programme has no exposure uploaded",
+    "steps": [
+      "open a programme with no EDM",
+      "open Exposure & Map",
+      "see no exposure uploaded"
+    ],
+    "verify": "cd frontend && npm test -- src/pages/EmptyProgramme.test.tsx src/pages/ExposureEclipseWorkbench.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-007",
+    "category": "exposure",
+    "description": "A wildfire radius clause and a drawn shape can stress the exposure",
+    "steps": [
+      "open Exposure & Map",
+      "draw a shape or set a wildfire radius",
+      "see matched locations and stressed TIV"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_shape_and_wildfire_radius.py",
+    "passes": false
+  },
+  {
+    "id": "F-008",
+    "category": "exposure",
+    "description": "Live weather offers Obs-GFS, Obs-EC, and EC-GFS wind-field diffs",
+    "steps": [
+      "open the live storm panel",
+      "open Wind Field & NWP",
+      "see Obs-GFS, Obs-EC, and EC-GFS"
+    ],
+    "verify": "cd frontend && npm test -- src/components/LiveStormPanel.wind.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-009",
+    "category": "burn",
+    "description": "Burn and claims stay scoped to the open programme",
+    "steps": [
+      "open a programme",
+      "open Burn & Claims",
+      "pull claims for that programme only",
+      "see burn cost for the client year span"
+    ],
+    "verify": "cd frontend && npm test -- src/pages/BurnAndClaims.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-010",
+    "category": "portfolio",
+    "description": "Portfolio returns show live EP curves and compare slices",
+    "steps": [
+      "open /portfolio",
+      "see the live EP curve",
+      "open compare",
+      "see year-on-year and date-range options"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_portfolio_ep_and_compare.py && cd ../frontend && npm test -- src/pages/PortfolioReturns.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-011",
+    "category": "optimizer",
+    "description": "The portfolio optimizer lists candidate deals and respects status filters",
+    "steps": [
+      "open /optimizer",
+      "see candidate programmes",
+      "leave declined, NTU, and expired unticked by default"
+    ],
+    "verify": "cd frontend && npm test -- src/pages/PortfolioOptimizer.test.tsx src/components/OptimizerStatusFilter.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-012",
+    "category": "planning",
+    "description": "Business planning can snapshot the book and roll a plan forward",
+    "steps": [
+      "open /planning",
+      "create or open a plan",
+      "see snapshot deals and roll-forward rules"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_business_planning.py && cd ../frontend && npm test -- src/pages/BusinessPlanning.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-013",
+    "category": "retro",
+    "description": "Retro allocation shows inwards layers and the outwards hedge package",
+    "steps": [
+      "open /retro",
+      "see allocation branches",
+      "see what retro is bought and what it costs"
+    ],
+    "verify": "cd frontend && npm test -- src/pages/AllocationAndBranches.retro.test.tsx src/components/DealAnalytics.retro.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-014",
+    "category": "settings",
+    "description": "Fund and technical pricing rates start at 0% until they are saved",
+    "steps": [
+      "open /settings",
+      "open fund assumptions",
+      "see rates at 0% on a fresh desk",
+      "save typed percents"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_fund_assumptions.py tests/test_technical_fund_settings.py && cd ../frontend && npm test -- src/pages/SettingsPage.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-015",
+    "category": "settings",
+    "description": "AI settings never show a saved API key in full",
+    "steps": [
+      "open /settings",
+      "see the provider and model",
+      "see a masked key",
+      "save without echoing the secret"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_secret_redaction.py && cd ../frontend && npm test -- src/pages/AiSettingsPage.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-016",
+    "category": "submissions",
+    "description": "A dropped submission file becomes a reviewable draft",
+    "steps": [
+      "open /submissions",
+      "drop a slip",
+      "see extracted fields",
+      "confirm or discard the draft"
+    ],
+    "verify": "cd frontend && npm test -- src/components/SubmissionIntake.test.tsx && cd ../backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_submission_intake.py",
+    "passes": false
+  },
+  {
+    "id": "F-017",
+    "category": "simulations",
+    "description": "A YELT or ELT upload is rejected when units, trials, or rows are invalid",
+    "steps": [
+      "open Simulations",
+      "upload a catalogue with undeclared units or a truncated last row",
+      "see the upload rejected and nothing stored"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_loss_catalogue_validation.py",
+    "passes": false
+  },
+  {
+    "id": "F-018",
+    "category": "bind",
+    "description": "An underwriter can bind selected authorized layers and leave others unbound",
+    "steps": [
+      "open a quoted programme",
+      "choose layers to bind",
+      "bind those layers",
+      "see declined layers stay unbound"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_layer_bind.py",
+    "passes": false
+  },
+  {
+    "id": "F-019",
+    "category": "portfolio",
+    "description": "Programme lists show Our Limit and Our Premium on the signed or estimated signed line",
+    "steps": [
+      "open Programs or Portfolio",
+      "see Our Limit and Our Premium",
+      "confirm a quoted deal uses estimated signed line when present"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_our_share.py && cd ../frontend && npm test -- src/utils/ourShare.test.ts",
+    "passes": false
+  },
+  {
+    "id": "F-020",
+    "category": "audit",
+    "description": "Bind, edit, and settings changes appear on the audit trail",
+    "steps": [
+      "bind a layer or save a setting",
+      "open /audit",
+      "see the business event",
+      "confirm a page view does not add one"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_audit_trail.py",
+    "passes": false
+  },
+  {
+    "id": "F-021",
+    "category": "assistant",
+    "description": "Ask Kraken answers a question about the open programme",
+    "steps": [
+      "open a programme",
+      "open Ask Kraken",
+      "send a question",
+      "see a sourced answer"
+    ],
+    "verify": "cd frontend && npm test -- src/components/AskKrakenWidget.test.tsx && cd ../backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_kraken_ask.py",
+    "passes": false
+  },
+  {
+    "id": "F-022",
+    "category": "manual",
+    "description": "The user manual is reachable at /manual",
+    "steps": [
+      "open /manual",
+      "see the underwriter and operator manual"
+    ],
+    "verify": "python3 -c \"from pathlib import Path; r=Path('frontend/src/utils/urlRouting.ts').read_text(); a=Path('frontend/src/App.tsx').read_text(); raise SystemExit(0 if \\\"manual: { tab: 'manual' }\\\" in r and \\\"tab === 'manual'\\\" in a and 'UserManual' in a else 1)\"",
+    "passes": false
+  },
+  {
+    "id": "F-023",
+    "category": "homepage",
+    "description": "The marketing homepage can open a synthetic demo without writing storage",
+    "steps": [
+      "open the homepage",
+      "start the synthetic demo",
+      "confirm storage and the network stay untouched"
+    ],
+    "verify": "cd frontend && npm test -- src/marketing/MarketingHome.test.tsx",
+    "passes": false
+  },
+  {
+    "id": "F-024",
+    "category": "kernel",
+    "description": "The Rust simulation kernel prices occurrence and aggregate treaty terms",
+    "steps": [
+      "run the kernel unit tests",
+      "confirm OccXL and AggXL terms still hold"
+    ],
+    "verify": "cd engine && cargo test --locked",
+    "passes": false
+  }
+]

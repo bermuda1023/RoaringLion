@@ -24,3 +24,12 @@ frontend/.vite/
 .netlify/
 .env
 *.local
+
+# Harness runtime (session snapshot, gate log, local servers)
+.harness/.session.json
+.harness/gate.log
+.harness/dev.log
+.harness/dev.pid
+.harness/api.log
+.harness/api.pid
+.harness/evidence.jsonl
