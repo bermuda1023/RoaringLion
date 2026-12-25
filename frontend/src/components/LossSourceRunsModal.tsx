@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { SortableTh } from './SortableTh';
+import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export type FinancialPerspectiveChoice =
   | 'NetOfPreCATLoss'
@@ -8,7 +10,7 @@ export type FinancialPerspectiveChoice =
   | 'TreatyLoss100Participation';
 
 export const FINANCIAL_PERSPECTIVE_OPTIONS: { value: FinancialPerspectiveChoice; label: string }[] = [
-  { value: 'NetOfPreCATLoss', label: 'NetOfPreCATLoss (Default · Pre-CAT Net)' },
+  { value: 'NetOfPreCATLoss', label: 'NetOfPreCATLoss (Pre-CAT Net)' },
   { value: 'GrossLoss', label: 'GrossLoss (Gross)' },
   { value: 'PostCATNetLoss', label: 'PostCATNetLoss (Post-CAT Net)' },
   { value: 'GroundUpLoss', label: 'GroundUpLoss (Ground-Up)' },
@@ -46,6 +48,46 @@ export interface LossSourceRunsModalProps {
   onClose: () => void;
 }
 
+type ColKey = 'use' | 'status' | 'database' | 'portfolio' | 'perils' | 'rpx' | 'perspective';
+
+const DEFAULT_COL_WIDTHS: Record<ColKey, number> = {
+  use: 44,
+  status: 96,
+  database: 180,
+  portfolio: 150,
+  perils: 135,
+  rpx: 150,
+  perspective: 210,
+};
+
+const PERIL_ORDER = ['WS', 'EQ', 'SCS', 'WF', 'FL', 'TR'];
+
+/** Collapse raw peril or region-peril codes (e.g. `US-FL-WS`, `US-MW-CS`) into deduplicated peril acronyms. */
+function normalizePerilAcronyms(rawPerils: string[]): string[] {
+  const found = new Set<string>();
+  for (const raw of rawPerils) {
+    const clean = String(raw || '').trim().toUpperCase();
+    if (!clean) continue;
+    const token = clean.includes('-') ? clean.split('-').pop() || '' : clean;
+    if (token === 'CY' || token === 'CYBER') continue;
+    if (token === 'WS' || token === 'HU' || token === 'TC' || token === 'WIND') found.add('WS');
+    else if (token === 'EQ' || token === 'EARTHQUAKE') found.add('EQ');
+    else if (token === 'CS' || token === 'SCS' || token === 'ST') found.add('SCS');
+    else if (token === 'WF' || token === 'FR' || token === 'WILDFIRE') found.add('WF');
+    else if (token === 'FL' || token === 'FLOOD') found.add('FL');
+    else if (token === 'TR' || token === 'TERRORISM') found.add('TR');
+    else if (token.length <= 4) found.add(token);
+  }
+  return Array.from(found).sort((a, b) => {
+    const ia = PERIL_ORDER.indexOf(a);
+    const ib = PERIL_ORDER.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
+
 function isSelectable(run: DealModelRunOption): boolean {
   return String(run.status || '').toLowerCase() === 'completed' && Boolean(run.simSetId);
 }
@@ -65,6 +107,9 @@ export function LossSourceRunsModal({
   const [perspectiveByRun, setPerspectiveByRun] = useState<Record<string, FinancialPerspectiveChoice>>(
     initialPerspectiveByRun,
   );
+  const [sort, setSort] = useState<TableSort | null>(null);
+  const [colWidths, setColWidths] = useState<Record<ColKey, number>>(DEFAULT_COL_WIDTHS);
+  const resizeRef = useRef<{ col: ColKey; startX: number; startW: number } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -81,7 +126,31 @@ export function LossSourceRunsModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  const visibleRuns = useMemo(() => {
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const drag = resizeRef.current;
+      if (!drag) return;
+      const nextW = Math.max(60, drag.startW + (e.clientX - drag.startX));
+      setColWidths((prev) => ({ ...prev, [drag.col]: nextW }));
+    };
+    const onUp = () => {
+      resizeRef.current = null;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  const startResize = (col: ColKey, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resizeRef.current = { col, startX: e.clientX, startW: colWidths[col] };
+  };
+
+  const filteredRuns = useMemo(() => {
     return runs.filter((r) => {
       if (vendorFilter !== 'ALL' && r.vendor !== vendorFilter) return false;
       const done = isSelectable(r);
@@ -91,17 +160,49 @@ export function LossSourceRunsModal({
     });
   }, [runs, vendorFilter, statusFilter]);
 
+  const sortedRuns = useMemo(() => {
+    return sortBy(filteredRuns, sort, (r, col) => {
+      switch (col) {
+        case 'status':
+          return r.status;
+        case 'database':
+          return r.edmDatabaseName;
+        case 'portfolio':
+          return r.portfolioName;
+        case 'perils':
+          return normalizePerilAcronyms(r.perils).join(',');
+        case 'rpx':
+          return r.rpxFilename ?? '';
+        case 'perspective':
+          return perspectiveByRun[r.runKey] ?? 'NetOfPreCATLoss';
+        default:
+          return null;
+      }
+    });
+  }, [filteredRuns, sort, perspectiveByRun]);
+
   if (!open) return null;
 
   const selectedSet = new Set(selectedKeys);
   const finishedCount = runs.filter(isSelectable).length;
   const inProgressCount = runs.length - finishedCount;
+  const onSort = (col: string) => setSort((cur) => toggleSort(cur, col));
 
   const toggleRun = (run: DealModelRunOption) => {
     if (!isSelectable(run)) return;
     setSelectedKeys((prev) =>
       prev.includes(run.runKey) ? prev.filter((k) => k !== run.runKey) : [...prev, run.runKey],
     );
+  };
+
+  const resizeHandleStyle: React.CSSProperties = {
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 6,
+    cursor: 'col-resize',
+    userSelect: 'none',
   };
 
   return (
@@ -124,8 +225,10 @@ export function LossSourceRunsModal({
         data-testid="loss-source-runs-drawer"
         onClick={(e) => e.stopPropagation()}
         style={{
-          width: 'min(1040px, 100vw)',
+          width: 'min(980px, 100vw)',
+          maxWidth: '100vw',
           height: '100%',
+          boxSizing: 'border-box',
           background: 'var(--surface, #fff)',
           color: 'var(--text, #142033)',
           boxShadow: '-8px 0 24px rgba(12, 35, 64, 0.18)',
@@ -133,11 +236,12 @@ export function LossSourceRunsModal({
           flexDirection: 'column',
           padding: 16,
           gap: 12,
+          overflow: 'hidden',
         }}
       >
         {/* Header */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <h3 id="loss-source-runs-title" style={{ margin: 0, fontSize: 16 }}>
               Loss Source · Model Runs &amp; Job Status
             </h3>
@@ -152,7 +256,7 @@ export function LossSourceRunsModal({
               ) : null}
             </div>
           </div>
-          <button type="button" className="btn btn-ghost" onClick={onClose}>
+          <button type="button" className="btn btn-ghost" onClick={onClose} style={{ flexShrink: 0 }}>
             Close
           </button>
         </div>
@@ -191,44 +295,79 @@ export function LossSourceRunsModal({
                 }}
                 onClick={() => setStatusFilter(sf)}
               >
-                {sf === 'ALL' ? 'All Jobs' : sf === 'COMPLETED' ? 'Finished (Selectable)' : 'Running / Queued'}
+                {sf === 'ALL' ? 'All Jobs' : sf === 'COMPLETED' ? 'Finished' : 'Running / Queued'}
               </button>
             ))}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Running or queued jobs are shown for live status tracking and unlock for selection once finished.
+            Drag column edges to resize · click headers to sort
           </div>
         </div>
 
-        {/* Table */}
-        <div className="table-wrap" style={{ flex: 1, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 6 }}>
-          <table className="dense-table" style={{ width: '100%' }}>
+        {/* Resizable & Sortable Table */}
+        <div
+          className="table-wrap"
+          style={{
+            flex: 1,
+            overflow: 'auto',
+            border: '1px solid var(--border)',
+            borderRadius: 6,
+          }}
+        >
+          <table className="dense-table" style={{ width: '100%', tableLayout: 'fixed', minWidth: 820 }}>
+            <colgroup>
+              <col style={{ width: colWidths.use }} />
+              <col style={{ width: colWidths.status }} />
+              <col style={{ width: colWidths.database }} />
+              <col style={{ width: colWidths.portfolio }} />
+              <col style={{ width: colWidths.perils }} />
+              <col style={{ width: colWidths.rpx }} />
+              <col style={{ width: colWidths.perspective }} />
+            </colgroup>
             <thead>
               <tr>
-                <th style={{ width: 34 }}>Use</th>
-                <th>Status</th>
-                <th>Engine</th>
-                <th>Portfolio &amp; Database</th>
-                <th>Perils &amp; Settings</th>
-                <th>Underlying (.rpx)</th>
-                <th>Financial Perspective</th>
-                <th>SimSet</th>
+                <th>Use</th>
+                <SortableTh column="status" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Status
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('status', e)} />
+                </SortableTh>
+                <SortableTh column="database" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Database
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('database', e)} />
+                </SortableTh>
+                <SortableTh column="portfolio" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Portfolio
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('portfolio', e)} />
+                </SortableTh>
+                <SortableTh column="perils" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Perils
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('perils', e)} />
+                </SortableTh>
+                <SortableTh column="rpx" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Underlying (.rpx)
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('rpx', e)} />
+                </SortableTh>
+                <SortableTh column="perspective" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Financial Perspective
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('perspective', e)} />
+                </SortableTh>
               </tr>
             </thead>
             <tbody>
-              {visibleRuns.length === 0 && (
+              {sortedRuns.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="empty-cell">
+                  <td colSpan={7} className="empty-cell">
                     No RMS or AIR model runs found for this deal yet. Launch a run on the Cat Modeling page.
                   </td>
                 </tr>
               )}
-              {visibleRuns.map((run) => {
+              {sortedRuns.map((run) => {
                 const selectable = isSelectable(run);
                 const checked = selectable && selectedSet.has(run.runKey);
                 const statusLower = String(run.status || '').toLowerCase();
                 const currentPerspective: FinancialPerspectiveChoice =
                   perspectiveByRun[run.runKey] ?? 'NetOfPreCATLoss';
+                const perilAcronyms = normalizePerilAcronyms(run.perils);
 
                 return (
                   <tr
@@ -273,39 +412,55 @@ export function LossSourceRunsModal({
                         </span>
                       )}
                     </td>
-                    <td>
-                      <span className="badge" style={{ fontSize: 10.5 }}>
-                        {run.engineLabel} {run.modelVersion}
-                      </span>
+                    <td
+                      style={{
+                        fontFamily: 'var(--mono)',
+                        fontSize: 11,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                      title={run.edmDatabaseName}
+                    >
+                      {run.edmDatabaseName}
                     </td>
-                    <td>
-                      <div style={{ fontWeight: 600, fontSize: 12 }}>
-                        {run.portfolioName || run.edmDatabaseName}
-                      </div>
-                      {run.portfolioName && run.portfolioName !== run.edmDatabaseName && (
-                        <div style={{ fontFamily: 'var(--mono)', fontSize: 10.5, color: 'var(--text-muted)' }}>
-                          {run.edmDatabaseName}
-                        </div>
-                      )}
+                    <td
+                      style={{
+                        fontWeight: 600,
+                        fontSize: 11.5,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                      title={run.portfolioName || 'All Portfolios'}
+                    >
+                      {run.portfolioName && run.portfolioName !== run.edmDatabaseName
+                        ? run.portfolioName
+                        : 'All Portfolios'}
                     </td>
                     <td>
                       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                        {run.perils.map((p) => (
-                          <span key={`p-${p}`} className="badge" style={{ fontSize: 10, fontWeight: 700 }}>
-                            {p}
-                          </span>
-                        ))}
-                        {run.settingsSummary
-                          .filter((s) => !s.startsWith('RPX:') && !run.perils.includes(s))
-                          .slice(0, 5)
-                          .map((pill) => (
-                            <span key={pill} className="badge" style={{ fontSize: 10 }}>
-                              {pill}
+                        {perilAcronyms.length > 0 ? (
+                          perilAcronyms.map((p) => (
+                            <span key={p} className="badge" style={{ fontSize: 10, fontWeight: 700 }}>
+                              {p}
                             </span>
-                          ))}
+                          ))
+                        ) : (
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>ALL</span>
+                        )}
                       </div>
                     </td>
-                    <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>
+                    <td
+                      style={{
+                        fontFamily: 'var(--mono)',
+                        fontSize: 10.5,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                      title={run.rpxFilename || 'None'}
+                    >
                       {run.rpxFilename ? (
                         <span className="badge" style={{ fontSize: 10, color: 'var(--teal)' }}>
                           {run.rpxFilename}
@@ -324,7 +479,7 @@ export function LossSourceRunsModal({
                           }))
                         }
                         aria-label={`Financial perspective for ${run.portfolioName || run.edmDatabaseName}`}
-                        style={{ fontSize: 11, maxWidth: 215 }}
+                        style={{ fontSize: 11, width: '100%', maxWidth: '100%' }}
                         title="Default is NetOfPreCATLoss (net of inuring Per-Risk/QS/Fac treaties, before CAT XOL). Switch to PostCATNetLoss or GrossLoss when needed."
                       >
                         {FINANCIAL_PERSPECTIVE_OPTIONS.map((opt) => (
@@ -333,9 +488,6 @@ export function LossSourceRunsModal({
                           </option>
                         ))}
                       </select>
-                    </td>
-                    <td style={{ fontFamily: 'var(--mono)', fontSize: 10.5, color: 'var(--teal)' }}>
-                      {run.simSetId || 'Pending…'}
                     </td>
                   </tr>
                 );
@@ -349,7 +501,7 @@ export function LossSourceRunsModal({
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
             Selected runs feed directly into this Loss Source node and preserve their Loss → Exposure lineage breadcrumbs.
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
             <button type="button" className="btn btn-ghost" onClick={onClose}>
               Cancel
             </button>
