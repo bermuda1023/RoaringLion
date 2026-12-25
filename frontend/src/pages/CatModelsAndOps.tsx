@@ -500,6 +500,14 @@ export function CatModelsAndOps({
                   <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
                     1. Detected {engine === 'AIR_TOUCHSTONE_RE' ? 'Company Loss Files (.clf)' : engine === 'RMS_IRP' ? 'RMS EDM & Portfolios' : 'AIR CEDE Files, Portfolios & Underlying Coverage (.rpx)'}
                   </div>
+                  {assetsQ.isLoading && (
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Loading detected client files…</div>
+                  )}
+                  {assetsQ.isError && (
+                    <div className="error-banner" style={{ marginBottom: 8 }}>
+                      Could not load detected files: {String((assetsQ.error as Error).message)}
+                    </div>
+                  )}
 
                   {engine === 'AIR_TOUCHSTONE_RE' ? (
                     <div style={{ display: 'grid', gap: 8 }}>

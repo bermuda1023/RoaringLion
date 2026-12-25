@@ -988,9 +988,22 @@ def list_detected_assets_for_programme(
         )
         for rec in db_recs:
             try:
-                ports = json.loads(rec.portfolios_json or "[]")
+                raw_ports = json.loads(rec.portfolios_json or "[]")
             except Exception:
-                ports = []
+                raw_ports = []
+            ports = [
+                {
+                    "portfolioNum": int(p.get("portfolioNum") or p.get("portfolio_num") or (idx + 1)),
+                    "portfolioCode": str(p.get("portfolioCode") or p.get("portfolio_code") or f"PORT_{idx + 1}"),
+                    "name": str(p.get("name") or f"Portfolio {idx + 1}"),
+                    "lob": str(p.get("lob") or "Property"),
+                    "tivM": float(p.get("tivM") or p.get("tiv_m") or 0.0),
+                    "locationCount": int(p.get("locationCount") or p.get("location_count") or 0),
+                    "supportedPerils": list(p.get("supportedPerils") or p.get("supported_perils") or base_perils),
+                }
+                for idx, p in enumerate(raw_ports if isinstance(raw_ports, list) else [])
+                if isinstance(p, dict)
+            ]
             entry = {
                 "dbName": rec.db_name,
                 "vendorFormat": rec.vendor_format,
@@ -1030,10 +1043,15 @@ def list_detected_assets_for_programme(
                 for idx, s in enumerate(s_list)
             ]
             is_air = any(s.source_type == "air_cede" for s in s_list) or "cede" in edm_name.lower()
+            ingested_date = (
+                s_list[0].ingested_at.date().isoformat()
+                if getattr(s_list[0], "ingested_at", None) is not None
+                else f"{treaty_yr}-01-01"
+            )
             entry = {
                 "dbName": edm_name,
                 "vendorFormat": "AIR_CEDE" if is_air else "RMS_EDM",
-                "valuationDate": s_list[0].valuation_date or f"{treaty_yr}-01-01",
+                "valuationDate": ingested_date,
                 "totalTivM": 0.0,
                 "source": "ingested_snapshot",
                 "portfolios": ports,
