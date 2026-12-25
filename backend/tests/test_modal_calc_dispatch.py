@@ -264,7 +264,7 @@ def test_optimizer_and_calc_functions_keep_a_warm_container(monkeypatch: pytest.
         kwargs = by_name[name]
         assert kwargs["min_containers"] == modal_app.MIN_CONTAINERS
         assert kwargs["scaledown_window"] == modal_app.SCALEDOWN_WINDOW_SECONDS
-        assert kwargs["min_containers"] >= 1
+        assert kwargs["min_containers"] == 0
         assert kwargs["scaledown_window"] >= 120
         assert kwargs["cpu"] == 8.0
         assert kwargs["memory"] == 16384

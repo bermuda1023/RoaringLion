@@ -47,10 +47,9 @@ MEMORY_MIB = 16384
 # A joint frontier prices every $5m cover and may solve an integer programme at
 # each point. Each solve stops at 120 seconds. The worker allows two hours for the job.
 TIMEOUT_SECONDS = 7200
-# One container stays running so the next solve, roll-up, or layer calc does not
-# wait for a cold start. The scaledown window keeps an idle container up between
-# jobs as well; min_containers is what stops the last container from exiting.
-MIN_CONTAINERS = 1
+# Scale to zero when idle so 8-CPU / 16-GiB containers are not billed 24/7.
+# The scaledown window keeps a warm container alive for 10 minutes between consecutive jobs.
+MIN_CONTAINERS = 0
 SCALEDOWN_WINDOW_SECONDS = 600
 
 # Exact pin, same as backend/pyproject.toml. The worker imports the ORM

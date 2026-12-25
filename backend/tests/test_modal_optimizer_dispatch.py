@@ -305,7 +305,7 @@ def test_modal_app_definition_requests_cpu_and_memory(monkeypatch: pytest.Monkey
     assert recorded["function_kwargs"]["timeout"] == 7200
     assert recorded["function_kwargs"]["min_containers"] == modal_app.MIN_CONTAINERS
     assert recorded["function_kwargs"]["scaledown_window"] == modal_app.SCALEDOWN_WINDOW_SECONDS
-    assert modal_app.MIN_CONTAINERS >= 1
+    assert modal_app.MIN_CONTAINERS == 0
     assert modal_app.SCALEDOWN_WINDOW_SECONDS >= 120
     assert modal_app.CPU_CORES == float(MODAL_WORKER_CPU_CORES)
     assert modal_app.MEMORY_MIB == MODAL_WORKER_MEMORY_GB * 1024
@@ -434,7 +434,7 @@ def test_modal_app_container_root_import_does_not_raise_index_error(
     assert recorded["function_kwargs"]["timeout"] == 7200
     assert recorded["function_kwargs"]["min_containers"] == namespace["MIN_CONTAINERS"]
     assert recorded["function_kwargs"]["scaledown_window"] == namespace["SCALEDOWN_WINDOW_SECONDS"]
-    assert namespace["MIN_CONTAINERS"] >= 1
+    assert namespace["MIN_CONTAINERS"] == 0
     assert namespace["SCALEDOWN_WINDOW_SECONDS"] >= 120
 
 
