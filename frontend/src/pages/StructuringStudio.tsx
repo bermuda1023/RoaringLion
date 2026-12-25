@@ -10,7 +10,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, apiUrl } from '../api/client';
+import { api, apiUrl, fetchJson } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
 import { DealAnalytics } from '../components/DealAnalytics';
 import { ReviewStatRows } from '../components/ReviewStatRows';
@@ -183,6 +183,28 @@ export function StructuringStudio({
   }, [selectedProg.programmeId, selectedProg.graph.version]);
 
   const simSetsQ = useQuery({ queryKey: ['simSets'], queryFn: () => api.listSimSets() });
+  const modelRunsQ = useQuery({
+    queryKey: ['modelRuns'],
+    queryFn: () =>
+      fetchJson<
+        {
+          jobId: string;
+          vendor: string;
+          engine?: string;
+          modelVersion: string;
+          programmeId: string;
+          edmDatabaseName: string;
+          portfolioId?: string | null;
+          perils?: string[];
+          status: string;
+          simSetId?: string | null;
+          settingsSummary?: string[];
+          rpxFilename?: string | null;
+          hasExposure?: boolean;
+        }[]
+      >('/api/model-runs'),
+  });
+  const [lossSourceVendorFilter, setLossSourceVendorFilter] = useState<'ALL' | 'RMS' | 'AIR'>('ALL');
   const bindingsQ = useQuery({ queryKey: ['pricingBindings'], queryFn: () => api.listPricingBindings() });
   const [scopeOpen, setScopeOpen] = useState(false);
   const [scopeLookup, setScopeLookup] = useState<Pick<
@@ -809,6 +831,245 @@ export function StructuringStudio({
                     </div>
                   );
                 })()}
+                {selectedNode.nodeType === 'LOSS_SOURCE' && (() => {
+                  type SelectableRun = {
+                    runKey: string;
+                    jobId: string;
+                    vendor: string;
+                    engineLabel: string;
+                    modelVersion: string;
+                    edmDatabaseName: string;
+                    portfolioId: string;
+                    simSetId: string;
+                    settingsSummary: string[];
+                  };
+                  const seenSimIds = new Set<string>();
+                  const dealRuns: SelectableRun[] = [];
+
+                  // 1. Finished RMS & AIR cat-model jobs for this deal
+                  for (const j of modelRunsQ.data ?? []) {
+                    if (j.programmeId !== selectedProg.programmeId) continue;
+                    if (String(j.status || '').toLowerCase() !== 'completed' || !j.simSetId) continue;
+                    seenSimIds.add(j.simSetId);
+                    dealRuns.push({
+                      runKey: j.jobId,
+                      jobId: j.jobId,
+                      vendor: String(j.vendor || 'RMS').toUpperCase(),
+                      engineLabel:
+                        j.engine === 'AIR_TOUCHSTONE_RE'
+                          ? 'AIR Touchstone Re'
+                          : String(j.vendor || '').toUpperCase() === 'AIR'
+                            ? 'AIR Touchstone'
+                            : String(j.vendor || 'RMS').toUpperCase(),
+                      modelVersion: j.modelVersion || '',
+                      edmDatabaseName: j.edmDatabaseName || j.simSetId,
+                      portfolioId: j.portfolioId || '',
+                      simSetId: j.simSetId,
+                      settingsSummary: (j.settingsSummary && j.settingsSummary.length > 0)
+                        ? j.settingsSummary
+                        : (j.perils ?? []),
+                    });
+                  }
+
+                  // 2. Vendor model views already attached to this programme (e.g. ingested RMS/AIR YELTs)
+                  for (const mv of selectedProg.modelViews ?? []) {
+                    const sid = mv.nativeSimSetId || mv.bookSimSetId;
+                    if (!sid || seenSimIds.has(sid)) continue;
+                    seenSimIds.add(sid);
+                    const v = String(mv.vendor || 'RMS').toUpperCase();
+                    dealRuns.push({
+                      runKey: `mv-${v}-${sid}`,
+                      jobId: sid,
+                      vendor: v,
+                      engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
+                      modelVersion: mv.sourceFormat || 'YELT',
+                      edmDatabaseName: `${v} Result View`,
+                      portfolioId: '',
+                      simSetId: sid,
+                      settingsSummary: mv.regionPerils ?? [],
+                    });
+                  }
+
+                  // 3. Deal's currently attached simSetId if not already listed
+                  if (selectedProg.simSetId && !seenSimIds.has(selectedProg.simSetId)) {
+                    const matchSet = (simSetsQ.data ?? []).find((s) => s.simSetId === selectedProg.simSetId);
+                    const catHint = `${matchSet?.eventCatalogId ?? ''} ${matchSet?.name ?? ''}`.toUpperCase();
+                    const v = catHint.includes('AIR') || catHint.includes('TOUCHSTONE') ? 'AIR' : 'RMS';
+                    dealRuns.push({
+                      runKey: `sim-${selectedProg.simSetId}`,
+                      jobId: selectedProg.simSetId,
+                      vendor: v,
+                      engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
+                      modelVersion: matchSet?.eventCatalogId || 'YELT',
+                      edmDatabaseName: matchSet?.name || selectedProg.simSetId,
+                      portfolioId: '',
+                      simSetId: selectedProg.simSetId,
+                      settingsSummary: matchSet?.regionPerils ?? [],
+                    });
+                  }
+
+                  const visibleRuns = dealRuns.filter((r) =>
+                    lossSourceVendorFilter === 'ALL' ? true : r.vendor === lossSourceVendorFilter,
+                  );
+
+                  const rawSelected = selectedNode.params.selectedJobIds;
+                  const selectedIds: string[] = Array.isArray(rawSelected)
+                    ? rawSelected.map((x) => String(x))
+                    : selectedNode.params.lossRunId
+                      ? [String(selectedNode.params.lossRunId)]
+                      : selectedNode.params.simSetId
+                        ? dealRuns.filter((r) => r.simSetId === String(selectedNode.params.simSetId)).map((r) => r.runKey)
+                        : selectedProg.simSetId
+                          ? dealRuns.filter((r) => r.simSetId === selectedProg.simSetId).map((r) => r.runKey)
+                          : [];
+                  const selectedSet = new Set(selectedIds);
+                  const selectedRuns = dealRuns.filter((r) => selectedSet.has(r.runKey) || selectedSet.has(r.simSetId));
+
+                  const toggleRun = (run: SelectableRun) => {
+                    const nextKeys = selectedSet.has(run.runKey)
+                      ? selectedIds.filter((id) => id !== run.runKey && id !== run.simSetId)
+                      : [...selectedIds, run.runKey];
+                    const nextRuns = dealRuns.filter((r) => nextKeys.includes(r.runKey) || nextKeys.includes(r.simSetId));
+                    const primary = nextRuns[0] ?? run;
+                    const primarySim = (simSetsQ.data ?? []).find((s) => s.simSetId === primary.simSetId);
+                    updateSelectedNode((n) =>
+                      withParams(n, {
+                        ...n.params,
+                        selectedJobIds: nextRuns.map((r) => r.runKey),
+                        simSetId: nextRuns.length > 0 ? primary.simSetId : '',
+                        lossRunId: nextRuns.length > 0 ? primary.jobId : '',
+                        vendor: nextRuns.length > 0 ? primary.vendor : '',
+                        edmDatabaseName: nextRuns.length > 0 ? primary.edmDatabaseName : '',
+                        portfolioId: nextRuns.length > 0 ? primary.portfolioId : '',
+                        lossFiles: primarySim?.lossFiles ?? n.params.lossFiles,
+                      }),
+                    );
+                  };
+
+                  return (
+                    <div
+                      data-testid="loss-source-runs-panel"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        padding: 8,
+                        background: 'var(--surface)',
+                        border: '1px solid var(--border-strong)',
+                        borderRadius: 6,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--info-soft)' }}>
+                          Model Result Runs
+                        </div>
+                        <div style={{ display: 'flex', gap: 3 }}>
+                          {(['ALL', 'RMS', 'AIR'] as const).map((vf) => (
+                            <button
+                              key={vf}
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{
+                                padding: '1px 6px',
+                                fontSize: 10,
+                                borderColor: lossSourceVendorFilter === vf ? 'var(--teal)' : undefined,
+                                color: lossSourceVendorFilter === vf ? 'var(--teal)' : undefined,
+                              }}
+                              onClick={() => setLossSourceVendorFilter(vf)}
+                            >
+                              {vf === 'ALL' ? 'All' : vf}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                        <strong style={{ color: 'var(--text)' }}>{selectedRuns.length}</strong> of{' '}
+                        <strong style={{ color: 'var(--text)' }}>{dealRuns.length}</strong> finished run
+                        {dealRuns.length === 1 ? '' : 's'} selected
+                      </div>
+
+                      {visibleRuns.length === 0 ? (
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 0' }}>
+                          No finished {lossSourceVendorFilter === 'ALL' ? 'RMS or AIR' : lossSourceVendorFilter} result jobs for this deal yet. Launch a run on the Cat Modeling page.
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 5,
+                            maxHeight: 220,
+                            overflowY: 'auto',
+                          }}
+                        >
+                          {visibleRuns.map((run) => {
+                            const checked = selectedSet.has(run.runKey) || selectedSet.has(run.simSetId);
+                            return (
+                              <label
+                                key={run.runKey}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'flex-start',
+                                  gap: 7,
+                                  padding: '6px 7px',
+                                  borderRadius: 5,
+                                  cursor: 'pointer',
+                                  background: checked ? 'var(--surface-sunken)' : 'transparent',
+                                  border: `1px solid ${checked ? 'var(--teal)' : 'var(--border)'}`,
+                                  fontSize: 11,
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleRun(run)}
+                                  style={{ marginTop: 2 }}
+                                />
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                                    <span className="badge" style={{ fontSize: 9.5 }}>
+                                      {run.engineLabel} {run.modelVersion}
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontWeight: 600,
+                                        color: 'var(--text)',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                      title={run.edmDatabaseName}
+                                    >
+                                      {run.edmDatabaseName}
+                                    </span>
+                                  </div>
+                                  {run.portfolioId && run.portfolioId !== run.edmDatabaseName && (
+                                    <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                                      Portfolio: {run.portfolioId}
+                                    </div>
+                                  )}
+                                  {run.settingsSummary.length > 0 && (
+                                    <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>
+                                      {run.settingsSummary.slice(0, 5).map((pill) => (
+                                        <span key={pill} className="badge" style={{ fontSize: 9 }}>
+                                          {pill}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <div style={{ fontFamily: 'var(--mono)', fontSize: 9.5, color: 'var(--teal)' }}>
+                                    {run.simSetId}
+                                  </div>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {selectedNode.nodeType === 'INDUSTRY_INDEX_SOURCE' && (() => {
                   const indSets = (simSetsQ.data ?? []).filter((s) => s.isIndustryCatalog);
                   const curSimId = String(selectedNode.params.simSetId ?? 'ind-synth-cat-v1-100k');
@@ -1238,6 +1499,7 @@ export function StructuringStudio({
                       !hiddenScopeParam(k) &&
                       !(selectedNode.nodeType === 'INDUSTRY_INDEX_SOURCE' && k === 'simSetId') &&
                       !(selectedNode.nodeType === 'PORTFOLIO_ROLLUP' && k === 'simSetId') &&
+                      !(selectedNode.nodeType === 'LOSS_SOURCE' && ['simSetId', 'lossRunId', 'edmDatabaseName', 'portfolioId', 'vendor', 'modelVersion'].includes(k)) &&
                       !(LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (CMS_LAYER_PRICE_KEYS.has(k) || k === 'status')) &&
                       (typeof v === 'number' || typeof v === 'string'),
                   )
