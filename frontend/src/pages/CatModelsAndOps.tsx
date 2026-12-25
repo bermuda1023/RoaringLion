@@ -1,3 +1,7 @@
+// Unified Cat Modeling Workbench: Verisk AIR Touchstone v13, Touchstone Re (CLF), and Moody's RMS IRP.
+// Architectural Note: When Moody's RMS IRP API documentation is wired in, it will reuse this exact
+// 3-step Run Builder (auto-detected databases -> clickable portfolios -> context-aware peril options),
+// Live AIR & RMS Jobs Monitor, and Structuring Studio LOSS_SOURCE Model Result Runs selector.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';

@@ -194,6 +194,151 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
         super().__init__("AIR", seed_offset)
         self._cfg = cfg
 
+    def _mock_touchstone_multiplier(self, req: ModelRunRequest) -> float:
+        """Compute realistic directional loss multiplier from Touchstone v13 / Touchstone Re toggles."""
+        mult = 1.0
+        cat = (req.catalog_mode or "STANDARD").strip().upper()
+        perils = {p.strip().upper() for p in (req.perils or [])}
+        subs = {s.strip().upper() for s in (req.sub_perils or [])}
+
+        if "WS" in perils or not perils:
+            if cat == "WSST":
+                mult *= 1.18
+            elif cat == "HISTORICAL":
+                mult *= 0.85
+            if "STORM_SURGE" in subs:
+                mult *= 1.09
+            if "PRECIP_FLOOD" in subs:
+                mult *= 1.04
+            if req.surge_leakage_pct > 0:
+                mult *= 1.0 + min(0.25, req.surge_leakage_pct * 0.0015)
+
+        if "EQ" in perils:
+            if "FIRE_FOLLOWING" in subs:
+                mult *= 1.11
+            if "SPRINKLER_LEAKAGE" in subs:
+                mult *= 1.03
+            if subs & {"LIQUEFACTION", "LANDSLIDE", "TSUNAMI"}:
+                mult *= 1.06
+            if req.time_dependent_seismicity:
+                mult *= 1.06
+            if req.induced_seismicity:
+                mult *= 1.03
+
+        if "CS" in perils:
+            scs_count = len(subs & {"TORNADO", "HAIL", "STRAIGHT_LINE_WINDS"})
+            if scs_count > 0:
+                mult *= 1.0 + 0.03 * scs_count
+
+        if "WF" in perils and "SMOKE" in subs:
+            mult *= 1.04
+
+        if req.enable_demand_surge:
+            mult *= 1.12
+
+        # Pairing an inuring underlying .rpx treaty reduces net pre-cat subject loss
+        if (req.rpx_filename or "").strip():
+            mult *= 0.84
+
+        return round(mult, 4)
+
+    def _seed_mock_air_cede_rollups(self, req: ModelRunRequest) -> None:
+        """Write realistic mock `air_cede` EC_ByLocation county rollups so Compare EDM vs CEDE works immediately."""
+        import hashlib
+        from app.db.models import ExposureGeoRollupRecord, ExposureSnapshotRecord
+        from app.exposure.edm_schema import SOURCE_AIR_CEDE
+
+        pid = (req.programme_id or "").strip()
+        edm_name = (req.edm_database_name or "").strip()
+        if not pid or not edm_name:
+            return
+        port_id = (req.portfolio_id or "").strip() or "PORT_1_RES"
+        perils = [p.strip().upper() for p in (req.perils or []) if str(p).strip()] or ["WS"]
+
+        with get_session() as db:
+            # Copy baseline county footprints from any existing RMS rollup on this programme,
+            # else fall back to realistic US coastal/metro counties
+            existing_rows = (
+                db.query(ExposureGeoRollupRecord)
+                .filter(ExposureGeoRollupRecord.programme_id == pid)
+                .filter(ExposureGeoRollupRecord.grain == "county")
+                .filter(ExposureGeoRollupRecord.edm_name != edm_name)
+                .limit(24)
+                .all()
+            )
+            if existing_rows:
+                county_seed = [
+                    (r.geography_id, r.geoid, r.name, r.state, float(r.tiv_m or 0.0), int(r.location_count or 100), float(r.lat or 0.0), float(r.lon or 0.0))
+                    for r in existing_rows
+                ]
+            else:
+                county_seed = [
+                    ("US-FL-12086", "12086", "Miami-Dade", "FL", 1840.0, 4210, 25.7617, -80.1918),
+                    ("US-FL-12011", "12011", "Broward", "FL", 1320.0, 3180, 26.1224, -80.1373),
+                    ("US-FL-12099", "12099", "Palm Beach", "FL", 980.0, 2240, 26.7153, -80.0534),
+                    ("US-FL-12057", "12057", "Hillsborough", "FL", 860.0, 1980, 27.9506, -82.4572),
+                    ("US-TX-48201", "48201", "Harris", "TX", 1490.0, 3620, 29.7604, -95.3698),
+                    ("US-TX-48167", "48167", "Galveston", "TX", 640.0, 1410, 29.3013, -94.7977),
+                    ("US-LA-22071", "22071", "Orleans", "LA", 520.0, 1290, 29.9511, -90.0715),
+                    ("US-CA-06037", "06037", "Los Angeles", "CA", 1620.0, 3450, 34.0522, -118.2437),
+                    ("US-CA-06075", "06075", "San Francisco", "CA", 890.0, 1740, 37.7749, -122.4194),
+                    ("US-SC-45019", "45019", "Charleston", "SC", 470.0, 1120, 32.7765, -79.9311),
+                ]
+
+            snap_id = f"snap-air-{hashlib.sha1(f'{pid}:{edm_name}:{port_id}'.encode()).hexdigest()[:12]}"
+            snap = db.get(ExposureSnapshotRecord, snap_id)
+            total_locs = sum(c[5] for c in county_seed)
+            if snap is None:
+                snap = ExposureSnapshotRecord(
+                    snapshot_id=snap_id,
+                    programme_id=pid,
+                    client_key=pid,
+                    edm_name=edm_name,
+                    portfolio_id=port_id,
+                    portname=port_id,
+                    source_type=SOURCE_AIR_CEDE,
+                    parquet_path="",
+                    manifest_json="{}",
+                    content_hash=hashlib.sha256(f"{pid}:{edm_name}:{port_id}".encode()).hexdigest(),
+                    location_count=total_locs,
+                    currency=req.currency or "USD",
+                )
+                db.add(snap)
+
+            # Deterministic county-level AIR vs RMS variance (-6% to +9%) + RPX net reduction if paired
+            rpx_factor = 0.88 if (req.rpx_filename or "").strip() else 1.0
+            for peril in perils:
+                for gid, geoid, name, state, base_tiv, locs, lat, lon in county_seed:
+                    h = int(hashlib.md5(f"{edm_name}:{gid}:{peril}".encode()).hexdigest()[:6], 16)
+                    variance = 0.94 + (h % 150) / 1000.0  # 0.94 .. 1.089
+                    air_tiv = round(base_tiv * variance * rpx_factor, 3)
+                    rid = f"roll-{snap_id}-{peril}-{gid}"
+                    rec = db.get(ExposureGeoRollupRecord, rid)
+                    if rec is None:
+                        db.add(
+                            ExposureGeoRollupRecord(
+                                rollup_id=rid,
+                                snapshot_id=snap_id,
+                                programme_id=pid,
+                                edm_name=edm_name,
+                                portfolio_id=port_id,
+                                peril=peril,
+                                grain="county",
+                                geography_id=gid,
+                                geoid=geoid,
+                                name=name,
+                                state=state,
+                                tiv_m=air_tiv,
+                                location_count=locs,
+                                lat=lat,
+                                lon=lon,
+                                currency=req.currency or "USD",
+                            )
+                        )
+                    else:
+                        rec.tiv_m = air_tiv
+            db.commit()
+
     def run_analysis(self, req: ModelRunRequest, sim_store: SimSetStore, lineage: LineageRegistry) -> ModelRunJob:
         if self._cfg is not None:
             cfg = self._cfg
@@ -202,7 +347,64 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
 
             cfg = resolve_touchstone_config()
         if not cfg.is_live_configured:
-            return super().run_analysis(req, sim_store, lineage)
+            import numpy as np
+
+            job_id = f"job-air-{uuid.uuid4().hex[:8]}"
+            sim_id = f"sim-air-{uuid.uuid4().hex[:8]}"
+            is_clf = (req.file_kind or "").strip().upper() == "CLF" or bool(req.clf_filename)
+            mult = self._mock_touchstone_multiplier(req)
+            table = generate_synthetic_sim_set(
+                sim_set_id=sim_id,
+                name=f"AIR Touchstone {req.model_version} — {req.edm_database_name}",
+                num_trials=req.num_trials,
+                seed=20270000 + self.seed_offset + (abs(hash(f"{req.edm_database_name}:{req.portfolio_id}:{req.catalog_mode}")) % 10000),
+            )
+            if abs(mult - 1.0) > 1e-6 and len(table.losses) > 0:
+                table.losses = np.asarray(table.losses, dtype=np.float64) * mult
+
+            with get_session() as db:
+                sim_store._persist(db, table, SimSetFormat.YELT, is_industry=False, vendor="AIR")
+                db.commit()
+
+            if not is_clf and req.run_exposure_concentration:
+                try:
+                    self._seed_mock_air_cede_rollups(req)
+                except Exception:
+                    pass
+
+            manifest = lineage.record_manifest(
+                run_type="CAT_MODEL_API_RUN",
+                input_hashes={"cede": req.edm_database_name, "vendor": f"AIR:{req.model_version}"},
+                parameters={**req.model_dump(), "mock_touchstone_multiplier": mult},
+                output_payload={"sim_set_id": sim_id, "total_events": int(len(table.losses)), "has_exposure": not is_clf, "multiplier": mult},
+                breadcrumb=[
+                    BreadcrumbStep(
+                        entity_type="CLF_REF" if is_clf else "CEDE_REF",
+                        entity_id=req.clf_filename or req.edm_database_name,
+                        label=f"{'CLF' if is_clf else 'CEDE'} {req.clf_filename or req.edm_database_name}",
+                    ),
+                    BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=table.name, content_hash=table.content_hash),
+                ],
+            )
+            return ModelRunJob(
+                job_id=job_id,
+                vendor="AIR",
+                engine=req.engine or ("AIR_TOUCHSTONE_RE" if is_clf else "AIR_TOUCHSTONE"),
+                model_version=req.model_version,
+                programme_id=req.programme_id,
+                edm_database_name=req.edm_database_name,
+                status="completed",
+                mode="mock",
+                sim_set_id=sim_id,
+                manifest_id=manifest.manifest_id,
+                portfolio_id=(req.portfolio_id or "").strip() or None,
+                perils=[p.strip().upper() for p in req.perils if str(p).strip()],
+                file_kind=(req.file_kind or ("CLF" if is_clf else "CEDE")).strip().upper(),
+                rpx_filename=req.rpx_filename,
+                has_exposure=not is_clf,
+                settings_summary=_build_settings_summary(req.model_dump()),
+                created_at=datetime.now(timezone.utc),
+            )
 
         client = VeriskTouchstoneClient(cfg)
         is_clf = (req.file_kind or "").strip().upper() == "CLF" or bool(req.clf_filename)
@@ -499,3 +701,167 @@ class CatModelOrchestrator:
                 self._row_to_job(r, cedent_by_prog=cedent_by_prog, params_by_manifest=params_by_manifest)
                 for r in rows
             ]
+
+
+def seed_mock_air_cede_demo(
+    contract_store,
+    sim_store: SimSetStore,
+    lineage: LineageRegistry,
+    cat_orch: CatModelOrchestrator,
+    programme_id: str = "prog-farmers-us-27",
+) -> None:
+    """Idempotently seed a realistic mock AIR CEDE database, dual RMS/AIR rollups, and finished Touchstone v13 job."""
+    import hashlib
+    import json
+    from app.db.models import ExposureDatabaseRecord, ExposureGeoRollupRecord, ExposureSnapshotRecord
+    from app.exposure.edm_schema import SOURCE_ERT_FAST
+
+    contract = contract_store.get_contract(programme_id)
+    if contract is None:
+        return
+
+    cede_name = "CEDE_FARMERS_2027_AIR"
+    rms_name = "EDM_FARMERS_2027_Q1"
+
+    with get_session() as db:
+        already = db.get(ExposureDatabaseRecord, cede_name)
+        if already is not None:
+            return
+
+        # 1. Register realistic AIR CEDE ExposureDatabaseRecord with 3 internal portfolios
+        portfolios = [
+            {
+                "portfolioNum": 1,
+                "portfolioCode": "PORT_1_RES",
+                "name": "Farmers Personal Lines / Homeowners",
+                "lob": "Residential",
+                "region": "US",
+                "tivM": 6840.0,
+                "locationCount": 14820,
+                "geocodingPct": 98.4,
+                "supportedPerils": ["WS", "CS", "EQ", "WF", "FL"],
+            },
+            {
+                "portfolioNum": 2,
+                "portfolioCode": "PORT_2_COM",
+                "name": "Farmers Commercial Property",
+                "lob": "Commercial",
+                "region": "US",
+                "tivM": 3790.0,
+                "locationCount": 7250,
+                "geocodingPct": 97.9,
+                "supportedPerils": ["WS", "EQ", "CS", "FL"],
+            },
+            {
+                "portfolioNum": 3,
+                "portfolioCode": "PORT_3_ALL",
+                "name": "Farmers Combined All-Peril Portfolio",
+                "lob": "All Lines",
+                "region": "US",
+                "tivM": 10630.0,
+                "locationCount": 22070,
+                "geocodingPct": 98.2,
+                "supportedPerils": ["WS", "EQ", "CS", "WF", "FL", "TR"],
+            },
+        ]
+        db.add(
+            ExposureDatabaseRecord(
+                db_name=cede_name,
+                vendor_format="AIR_CEDE",
+                cedent_name=contract.cedent_name,
+                programme_id=programme_id,
+                valuation_date="2027-01-01",
+                currency="USD",
+                total_tiv_m=10630.0,
+                total_locations=22070,
+                portfolios_json=json.dumps(portfolios),
+                content_hash=hashlib.sha256(f"{programme_id}:{cede_name}".encode()).hexdigest(),
+            )
+        )
+
+        # 2. Ensure baseline RMS EDM county rollups exist on Farmers 2027 so Compare EDM vs CEDE works immediately
+        has_rms_snap = (
+            db.query(ExposureSnapshotRecord)
+            .filter(ExposureSnapshotRecord.programme_id == programme_id)
+            .filter(ExposureSnapshotRecord.edm_name == rms_name)
+            .first()
+            is not None
+        )
+        if not has_rms_snap:
+            rms_snap_id = "snap-rms-farmers27-demo"
+            counties = [
+                ("US-FL-12086", "12086", "Miami-Dade", "FL", 1840.0, 4210, 25.7617, -80.1918),
+                ("US-FL-12011", "12011", "Broward", "FL", 1320.0, 3180, 26.1224, -80.1373),
+                ("US-FL-12099", "12099", "Palm Beach", "FL", 980.0, 2240, 26.7153, -80.0534),
+                ("US-FL-12057", "12057", "Hillsborough", "FL", 860.0, 1980, 27.9506, -82.4572),
+                ("US-TX-48201", "48201", "Harris", "TX", 1490.0, 3620, 29.7604, -95.3698),
+                ("US-TX-48167", "48167", "Galveston", "TX", 640.0, 1410, 29.3013, -94.7977),
+                ("US-LA-22071", "22071", "Orleans", "LA", 520.0, 1290, 29.9511, -90.0715),
+                ("US-CA-06037", "06037", "Los Angeles", "CA", 1620.0, 3450, 34.0522, -118.2437),
+                ("US-CA-06075", "06075", "San Francisco", "CA", 890.0, 1740, 37.7749, -122.4194),
+                ("US-SC-45019", "45019", "Charleston", "SC", 470.0, 1120, 32.7765, -79.9311),
+            ]
+            db.add(
+                ExposureSnapshotRecord(
+                    snapshot_id=rms_snap_id,
+                    programme_id=programme_id,
+                    client_key=programme_id,
+                    edm_name=rms_name,
+                    portfolio_id="PORT_1",
+                    portname="PORT_1",
+                    source_type=SOURCE_ERT_FAST,
+                    parquet_path="",
+                    manifest_json="{}",
+                    content_hash=hashlib.sha256(f"{programme_id}:{rms_name}".encode()).hexdigest(),
+                    location_count=sum(c[5] for c in counties),
+                    currency="USD",
+                )
+            )
+            for gid, geoid, name, state, tiv_m, locs, lat, lon in counties:
+                for peril in ("WS", "CS", "EQ"):
+                    db.add(
+                        ExposureGeoRollupRecord(
+                            rollup_id=f"roll-{rms_snap_id}-{peril}-{gid}",
+                            snapshot_id=rms_snap_id,
+                            programme_id=programme_id,
+                            edm_name=rms_name,
+                            portfolio_id="PORT_1",
+                            peril=peril,
+                            grain="county",
+                            geography_id=gid,
+                            geoid=geoid,
+                            name=name,
+                            state=state,
+                            tiv_m=tiv_m,
+                            location_count=locs,
+                            lat=lat,
+                            lon=lon,
+                            currency="USD",
+                        )
+                    )
+        db.commit()
+
+    # 3. Launch one finished realistic mock AIR Touchstone v13 job (WSST + Storm Surge + Demand Surge + RPX)
+    cat_orch.submit_run(
+        ModelRunRequest(
+            vendor="AIR",
+            engine="AIR_TOUCHSTONE",
+            programme_id=programme_id,
+            edm_database_name=cede_name,
+            model_version="v13.0",
+            num_trials=25_000,
+            portfolio_id="PORT_1_RES",
+            portfolio_nums=[1],
+            perils=["WS"],
+            file_kind="CEDE_RPX",
+            catalog_mode="WSST",
+            sub_perils=["STORM_SURGE", "PRECIP_FLOOD"],
+            enable_demand_surge=True,
+            rpx_filename="FARMERS_2027_PerRisk_Underlying.rpx",
+            fac_inuring="INURE_BEFORE_TREATIES",
+            run_exposure_concentration=True,
+        ),
+        sim_store,
+        lineage,
+        contract_store=contract_store,
+    )

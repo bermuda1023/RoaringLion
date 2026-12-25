@@ -1705,6 +1705,12 @@ def get_benchmarks() -> dict:
 
 
 CAT_ORCH = CatModelOrchestrator()
+try:
+    from app.adapters.cat_models import seed_mock_air_cede_demo
+
+    seed_mock_air_cede_demo(CONTRACT_STORE, SIM_STORE, LINEAGE, CAT_ORCH)
+except Exception:
+    pass
 
 app.include_router(
     create_extended_router(
