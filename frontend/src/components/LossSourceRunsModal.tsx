@@ -10,11 +10,11 @@ export type FinancialPerspectiveChoice =
   | 'TreatyLoss100Participation';
 
 export const FINANCIAL_PERSPECTIVE_OPTIONS: { value: FinancialPerspectiveChoice; label: string }[] = [
-  { value: 'NetOfPreCATLoss', label: 'NetOfPreCATLoss (Pre-CAT Net)' },
-  { value: 'GrossLoss', label: 'GrossLoss (Gross)' },
-  { value: 'PostCATNetLoss', label: 'PostCATNetLoss (Post-CAT Net)' },
-  { value: 'GroundUpLoss', label: 'GroundUpLoss (Ground-Up)' },
-  { value: 'TreatyLoss100Participation', label: 'TreatyLoss100% (Touchstone Re)' },
+  { value: 'NetOfPreCATLoss', label: 'NetOfPreCATLoss' },
+  { value: 'GrossLoss', label: 'GrossLoss' },
+  { value: 'PostCATNetLoss', label: 'PostCATNetLoss' },
+  { value: 'GroundUpLoss', label: 'GroundUpLoss' },
+  { value: 'TreatyLoss100Participation', label: 'TreatyLoss100Participation' },
 ];
 
 export interface DealModelRunOption {
@@ -36,6 +36,7 @@ export interface DealModelRunOption {
 export interface LossSourceRunsSelection {
   selectedRunKeys: string[];
   perspectiveByRun: Record<string, FinancialPerspectiveChoice>;
+  groupingByRun: Record<string, string>;
 }
 
 export interface LossSourceRunsModalProps {
@@ -44,20 +45,22 @@ export interface LossSourceRunsModalProps {
   runs: DealModelRunOption[];
   initialSelectedKeys: string[];
   initialPerspectiveByRun: Record<string, FinancialPerspectiveChoice>;
+  initialGroupingByRun: Record<string, string>;
   onApply: (next: LossSourceRunsSelection) => void;
   onClose: () => void;
 }
 
-type ColKey = 'use' | 'status' | 'database' | 'portfolio' | 'perils' | 'rpx' | 'perspective';
+type ColKey = 'use' | 'status' | 'database' | 'portfolio' | 'perils' | 'rpx' | 'perspective' | 'grouping';
 
 const DEFAULT_COL_WIDTHS: Record<ColKey, number> = {
-  use: 44,
-  status: 96,
-  database: 180,
-  portfolio: 150,
-  perils: 135,
-  rpx: 150,
-  perspective: 210,
+  use: 42,
+  status: 90,
+  database: 165,
+  portfolio: 130,
+  perils: 115,
+  rpx: 140,
+  perspective: 160,
+  grouping: 155,
 };
 
 const PERIL_ORDER = ['WS', 'EQ', 'SCS', 'WF', 'FL', 'TR'];
@@ -98,6 +101,7 @@ export function LossSourceRunsModal({
   runs,
   initialSelectedKeys,
   initialPerspectiveByRun,
+  initialGroupingByRun,
   onApply,
   onClose,
 }: LossSourceRunsModalProps) {
@@ -107,6 +111,7 @@ export function LossSourceRunsModal({
   const [perspectiveByRun, setPerspectiveByRun] = useState<Record<string, FinancialPerspectiveChoice>>(
     initialPerspectiveByRun,
   );
+  const [groupingByRun, setGroupingByRun] = useState<Record<string, string>>(initialGroupingByRun);
   const [sort, setSort] = useState<TableSort | null>(null);
   const [colWidths, setColWidths] = useState<Record<ColKey, number>>(DEFAULT_COL_WIDTHS);
   const resizeRef = useRef<{ col: ColKey; startX: number; startW: number } | null>(null);
@@ -115,7 +120,8 @@ export function LossSourceRunsModal({
     if (!open) return;
     setSelectedKeys(initialSelectedKeys);
     setPerspectiveByRun(initialPerspectiveByRun);
-  }, [open, initialSelectedKeys, initialPerspectiveByRun]);
+    setGroupingByRun(initialGroupingByRun);
+  }, [open, initialSelectedKeys, initialPerspectiveByRun, initialGroupingByRun]);
 
   useEffect(() => {
     if (!open) return;
@@ -175,11 +181,13 @@ export function LossSourceRunsModal({
           return r.rpxFilename ?? '';
         case 'perspective':
           return perspectiveByRun[r.runKey] ?? 'NetOfPreCATLoss';
+        case 'grouping':
+          return groupingByRun[r.runKey] ?? '';
         default:
           return null;
       }
     });
-  }, [filteredRuns, sort, perspectiveByRun]);
+  }, [filteredRuns, sort, perspectiveByRun, groupingByRun]);
 
   if (!open) return null;
 
@@ -225,7 +233,7 @@ export function LossSourceRunsModal({
         data-testid="loss-source-runs-drawer"
         onClick={(e) => e.stopPropagation()}
         style={{
-          width: 'min(980px, 100vw)',
+          width: 'min(1060px, 100vw)',
           maxWidth: '100vw',
           height: '100%',
           boxSizing: 'border-box',
@@ -314,7 +322,7 @@ export function LossSourceRunsModal({
             borderRadius: 6,
           }}
         >
-          <table className="dense-table" style={{ width: '100%', tableLayout: 'fixed', minWidth: 820 }}>
+          <table className="dense-table" style={{ width: '100%', tableLayout: 'fixed', minWidth: 960 }}>
             <colgroup>
               <col style={{ width: colWidths.use }} />
               <col style={{ width: colWidths.status }} />
@@ -323,6 +331,7 @@ export function LossSourceRunsModal({
               <col style={{ width: colWidths.perils }} />
               <col style={{ width: colWidths.rpx }} />
               <col style={{ width: colWidths.perspective }} />
+              <col style={{ width: colWidths.grouping }} />
             </colgroup>
             <thead>
               <tr>
@@ -351,12 +360,16 @@ export function LossSourceRunsModal({
                   Financial Perspective
                   <span style={resizeHandleStyle} onMouseDown={(e) => startResize('perspective', e)} />
                 </SortableTh>
+                <SortableTh column="grouping" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Custom Groupings
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('grouping', e)} />
+                </SortableTh>
               </tr>
             </thead>
             <tbody>
               {sortedRuns.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="empty-cell">
+                  <td colSpan={8} className="empty-cell">
                     No RMS or AIR model runs found for this deal yet. Launch a run on the Cat Modeling page.
                   </td>
                 </tr>
@@ -489,6 +502,22 @@ export function LossSourceRunsModal({
                         ))}
                       </select>
                     </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={groupingByRun[run.runKey] ?? ''}
+                        onChange={(e) =>
+                          setGroupingByRun((prev) => ({
+                            ...prev,
+                            [run.runKey]: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g. Personal, Commercial"
+                        aria-label={`Custom grouping for ${run.portfolioName || run.edmDatabaseName}`}
+                        style={{ fontSize: 11, width: '100%', boxSizing: 'border-box' }}
+                        title="Optional free-text label (e.g. Personal, Commercial, Section A) to route or filter this loss run inside downstream Zone / Peril Filter nodes."
+                      />
+                    </td>
                   </tr>
                 );
               })}
@@ -510,7 +539,7 @@ export function LossSourceRunsModal({
               className="btn"
               data-testid="loss-source-runs-apply"
               onClick={() => {
-                onApply({ selectedRunKeys: selectedKeys, perspectiveByRun });
+                onApply({ selectedRunKeys: selectedKeys, perspectiveByRun, groupingByRun });
                 onClose();
               }}
             >

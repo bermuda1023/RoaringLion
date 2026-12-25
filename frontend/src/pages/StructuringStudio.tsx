@@ -943,6 +943,18 @@ export function StructuringStudio({
                     rawPersp && typeof rawPersp === 'object' && !Array.isArray(rawPersp)
                       ? (rawPersp as Record<string, FinancialPerspectiveChoice>)
                       : {};
+                  const rawGroup = selectedNode.params.groupingByRun;
+                  const groupingByRun: Record<string, string> =
+                    rawGroup && typeof rawGroup === 'object' && !Array.isArray(rawGroup)
+                      ? (rawGroup as Record<string, string>)
+                      : {};
+                  const activeGroupings = Array.from(
+                    new Set(
+                      selectedRuns
+                        .map((r) => String(groupingByRun[r.runKey] ?? '').trim())
+                        .filter(Boolean),
+                    ),
+                  );
                   const primaryRun = selectedRuns[0] ?? null;
                   const primaryPersp: FinancialPerspectiveChoice =
                     (primaryRun && perspectiveByRun[primaryRun.runKey]) ||
@@ -998,6 +1010,12 @@ export function StructuringStudio({
                                 <strong style={{ color: 'var(--teal)' }}>{primaryRun.rpxFilename}</strong>
                               </div>
                             )}
+                            {activeGroupings.length > 0 && (
+                              <div>
+                                Groupings:{' '}
+                                <strong style={{ color: 'var(--text)' }}>{activeGroupings.join(', ')}</strong>
+                              </div>
+                            )}
                           </>
                         )}
                       </div>
@@ -1017,8 +1035,9 @@ export function StructuringStudio({
                         runs={dealRuns}
                         initialSelectedKeys={selectedRuns.map((r) => r.runKey)}
                         initialPerspectiveByRun={perspectiveByRun}
+                        initialGroupingByRun={groupingByRun}
                         onClose={() => setLossSourceModalOpen(false)}
-                        onApply={({ selectedRunKeys, perspectiveByRun: nextPersp }) => {
+                        onApply={({ selectedRunKeys, perspectiveByRun: nextPersp, groupingByRun: nextGroup }) => {
                           const chosen = dealRuns.filter(
                             (r) =>
                               String(r.status || '').toLowerCase() === 'completed' &&
@@ -1036,6 +1055,7 @@ export function StructuringStudio({
                               ...n.params,
                               selectedJobIds: chosen.map((r) => r.runKey),
                               perspectiveByRun: nextPersp,
+                              groupingByRun: nextGroup,
                               financialPerspective: chosenPerspective,
                               simSetId: primary?.simSetId ?? '',
                               lossRunId: primary?.jobId ?? '',
@@ -1276,6 +1296,41 @@ export function StructuringStudio({
                   const selRps: string[] = Array.isArray(selectedNode.params.regionPerils)
                     ? (selectedNode.params.regionPerils as string[])
                     : [];
+                  const selGroupings: string[] = Array.isArray(selectedNode.params.customGroupings)
+                    ? (selectedNode.params.customGroupings as string[])
+                    : [];
+
+                  // Collect any Custom Groupings defined on upstream LOSS_SOURCE nodes
+                  const availableGroupings = (() => {
+                    const found = new Set<string>(selGroupings);
+                    const visited = new Set<string>();
+                    const stack = [selectedNode.nodeId];
+                    while (stack.length > 0) {
+                      const cur = stack.pop()!;
+                      if (visited.has(cur)) continue;
+                      visited.add(cur);
+                      const node = draftGraph.nodes.find((n) => n.nodeId === cur);
+                      if (node?.nodeType === 'LOSS_SOURCE') {
+                        const rawG = node.params.groupingByRun;
+                        const rawSel = Array.isArray(node.params.selectedJobIds)
+                          ? new Set((node.params.selectedJobIds as unknown[]).map(String))
+                          : null;
+                        if (rawG && typeof rawG === 'object' && !Array.isArray(rawG)) {
+                          for (const [runKey, label] of Object.entries(rawG as Record<string, unknown>)) {
+                            if (rawSel && rawSel.size > 0 && !rawSel.has(runKey)) continue;
+                            const clean = String(label ?? '').trim();
+                            if (clean) found.add(clean);
+                          }
+                        }
+                      }
+                      for (const edge of draftGraph.edges) {
+                        if (edge.target === cur && !visited.has(edge.source)) {
+                          stack.push(edge.source);
+                        }
+                      }
+                    }
+                    return Array.from(found).sort((a, b) => a.localeCompare(b));
+                  })();
 
                   const choices = filterChoices(draftGraph, selectedNode.nodeId, simFiles, selectedProg.simSetId);
                   const selectedFilter = { zones: selZones, perils: selPerils, regionPerils: selRps };
@@ -1285,8 +1340,19 @@ export function StructuringStudio({
                   const perilOptions = offered.perils;
                   const regionOptions = offered.regionPerils;
 
-                  const matchNone = selectedNode.params.matchNone === true && selZones.length === 0 && selPerils.length === 0 && selRps.length === 0;
-                  const writeFilter = (next: { zones?: string[]; perils?: string[]; regionPerils?: string[]; matchNone?: boolean }) => {
+                  const matchNone =
+                    selectedNode.params.matchNone === true &&
+                    selZones.length === 0 &&
+                    selPerils.length === 0 &&
+                    selRps.length === 0 &&
+                    selGroupings.length === 0;
+                  const writeFilter = (next: {
+                    zones?: string[];
+                    perils?: string[];
+                    regionPerils?: string[];
+                    customGroupings?: string[];
+                    matchNone?: boolean;
+                  }) => {
                     updateSelectedNode((n) =>
                       withParams(n, {
                         ...n.params,
@@ -1295,7 +1361,11 @@ export function StructuringStudio({
                       }),
                     );
                   };
-                  const toggle = (key: 'zones' | 'perils' | 'regionPerils', current: string[], item: string) => {
+                  const toggle = (
+                    key: 'zones' | 'perils' | 'regionPerils' | 'customGroupings',
+                    current: string[],
+                    item: string,
+                  ) => {
                     const next = current.includes(item) ? current.filter((x) => x !== item) : [...current, item];
                     writeFilter({ [key]: next, matchNone: false });
                   };
@@ -1354,6 +1424,35 @@ export function StructuringStudio({
                           ))}
                         </div>
                       </div>
+
+                      {availableGroupings.length > 0 && (
+                        <div data-testid="filter-custom-groupings">
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--text-muted)', marginBottom: 4 }}>
+                            <span>CUSTOM GROUPINGS</span>
+                            {selGroupings.length > 0 && (
+                              <button
+                                style={{ background: 'none', border: 'none', color: 'var(--accent)', fontSize: 10, cursor: 'pointer', padding: 0 }}
+                                onClick={() => writeFilter({ customGroupings: [], matchNone: false })}
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                            {availableGroupings.map((g) => (
+                              <button
+                                key={g}
+                                type="button"
+                                data-testid={`filter-grouping-${g}`}
+                                style={chipStyle(selGroupings.includes(g))}
+                                onClick={() => toggle('customGroupings', selGroupings, g)}
+                              >
+                                {g}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       <div>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--text-muted)', marginBottom: 4 }}>
