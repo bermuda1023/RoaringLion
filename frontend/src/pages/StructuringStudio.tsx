@@ -259,13 +259,86 @@ export function StructuringStudio({
     queryFn: () => api.listGraphTemplates(selectedProg.programmeId),
   });
 
-  const dagEvalQ = useQuery({
-    queryKey: ['dagEval', selectedProg.programmeId, selectedProg.graph.version, selectedProg.upliftSet.version],
-    queryFn: () => api.evaluateProgramme(selectedProg.programmeId),
-  });
+  // Build the canonical list of all finished/running model runs available for this deal (shared by modal & specs)
+  const allDealRuns = useMemo<DealModelRunOption[]>(() => {
+    const seenKeys = new Set<string>();
+    const runs: DealModelRunOption[] = [];
 
-  // Single source of truth for all active model views (RMS, AIR, KCC, ...) feeding this programme.
-  // Shared by BOTH Review Statistics (including region-peril dropdown) AND Experience Mix below.
+    for (const j of modelRunsQ.data ?? []) {
+      if (j.programmeId !== selectedProg.programmeId) continue;
+      const key = j.jobId;
+      seenKeys.add(key);
+      if (j.simSetId) seenKeys.add(j.simSetId);
+      const v = String(j.vendor || 'RMS').toUpperCase();
+      runs.push({
+        runKey: key,
+        jobId: j.jobId,
+        vendor: v,
+        engineLabel:
+          j.engine === 'AIR_TOUCHSTONE_RE'
+            ? 'AIR Touchstone Re'
+            : v === 'AIR'
+              ? 'AIR Touchstone'
+              : v,
+        modelVersion: j.modelVersion || '',
+        edmDatabaseName: j.edmDatabaseName || j.simSetId || j.jobId,
+        portfolioName: j.portfolioId || j.edmDatabaseName || '',
+        perils: j.perils && j.perils.length > 0 ? j.perils : [],
+        settingsSummary: j.settingsSummary ?? [],
+        rpxFilename: j.rpxFilename || null,
+        status: j.status || 'completed',
+        simSetId: j.simSetId || null,
+        hasExposure: j.hasExposure ?? true,
+      });
+    }
+
+    for (const mv of selectedProg.modelViews ?? []) {
+      const sid = mv.nativeSimSetId || mv.bookSimSetId;
+      if (!sid || seenKeys.has(sid)) continue;
+      seenKeys.add(sid);
+      const v = String(mv.vendor || 'RMS').toUpperCase();
+      runs.push({
+        runKey: `mv-${v}-${sid}`,
+        jobId: sid,
+        vendor: v,
+        engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
+        modelVersion: mv.sourceFormat || 'YELT',
+        edmDatabaseName: `${v} Result View`,
+        portfolioName: `${v} Result View`,
+        perils: mv.regionPerils ?? [],
+        settingsSummary: [],
+        rpxFilename: null,
+        status: 'completed',
+        simSetId: sid,
+        hasExposure: true,
+      });
+    }
+
+    if (selectedProg.simSetId && !seenKeys.has(selectedProg.simSetId)) {
+      const matchSet = (simSetsQ.data ?? []).find((s) => s.simSetId === selectedProg.simSetId);
+      const catHint = `${matchSet?.eventCatalogId ?? ''} ${matchSet?.name ?? ''}`.toUpperCase();
+      const v = catHint.includes('AIR') || catHint.includes('TOUCHSTONE') ? 'AIR' : catHint.includes('KCC') ? 'KCC' : 'RMS';
+      runs.push({
+        runKey: `sim-${selectedProg.simSetId}`,
+        jobId: selectedProg.simSetId,
+        vendor: v,
+        engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
+        modelVersion: matchSet?.eventCatalogId || 'YELT',
+        edmDatabaseName: matchSet?.name || selectedProg.simSetId,
+        portfolioName: matchSet?.name || selectedProg.simSetId,
+        perils: matchSet?.regionPerils ?? [],
+        settingsSummary: [],
+        rpxFilename: null,
+        status: 'completed',
+        simSetId: selectedProg.simSetId,
+        hasExposure: true,
+      });
+    }
+
+    return runs;
+  }, [modelRunsQ.data, selectedProg.programmeId, selectedProg.modelViews, selectedProg.simSetId, simSetsQ.data]);
+
+  // Single source of truth for active model views: STRICTLY driven by what is ticked on LOSS_SOURCE node(s) in draftGraph.
   const studioModelSpecs = useMemo(() => {
     const specs: { id: string; label: string; simSetId: string | null }[] = [];
     const seenVendors = new Set<string>();
@@ -276,31 +349,71 @@ export function StructuringStudio({
       specs.push({ id: v, label: v, simSetId: simSetId || null });
     };
 
-    // Primary model (evaluated by dagEvalQ on selectedProg.simSetId)
-    const primaryVendor = (() => {
-      if (selectedProg.activeModelView) return selectedProg.activeModelView;
-      const matchSet = (simSetsQ.data ?? []).find((s) => s.simSetId === selectedProg.simSetId);
-      const hint = `${matchSet?.eventCatalogId ?? ''} ${matchSet?.name ?? ''}`.toUpperCase();
-      if (hint.includes('AIR') || hint.includes('TOUCHSTONE')) return 'AIR';
-      if (hint.includes('KCC')) return 'KCC';
-      return 'RMS';
-    })();
-    add(primaryVendor, selectedProg.simSetId);
-
-    // Additional model views stored on programme
-    for (const mv of selectedProg.modelViews ?? []) {
-      add(mv.vendor, mv.nativeSimSetId || mv.bookSimSetId);
+    const lossNodes = draftGraph.nodes.filter((n) => n.nodeType === 'LOSS_SOURCE');
+    const explicitJobIds = new Set<string>();
+    let hasExplicitSelection = false;
+    for (const ln of lossNodes) {
+      if (Array.isArray(ln.params.selectedJobIds)) {
+        hasExplicitSelection = true;
+        for (const id of ln.params.selectedJobIds) {
+          if (id) explicitJobIds.add(String(id));
+        }
+      } else if (typeof ln.params.lossRunId === 'string' && ln.params.lossRunId.trim()) {
+        hasExplicitSelection = true;
+        explicitJobIds.add(ln.params.lossRunId.trim());
+      } else if (typeof ln.params.simSetId === 'string' && ln.params.simSetId.trim()) {
+        hasExplicitSelection = true;
+        explicitJobIds.add(ln.params.simSetId.trim());
+      }
     }
 
-    // Completed RMS / AIR / KCC cat-model jobs for this deal
-    for (const j of modelRunsQ.data ?? []) {
-      if (j.programmeId !== selectedProg.programmeId) continue;
-      if (String(j.status || '').toLowerCase() !== 'completed' || !j.simSetId) continue;
-      add(j.vendor, j.simSetId);
+    if (hasExplicitSelection) {
+      // ONLY include runs explicitly ticked on LOSS_SOURCE node(s)
+      for (const r of allDealRuns) {
+        if (String(r.status || '').toLowerCase() !== 'completed' || !r.simSetId) continue;
+        if (explicitJobIds.has(r.runKey) || explicitJobIds.has(r.jobId) || explicitJobIds.has(r.simSetId)) {
+          add(r.vendor, r.simSetId);
+        }
+      }
+      // Fallback if ticked simSetId isn't in allDealRuns
+      if (specs.length === 0) {
+        for (const ln of lossNodes) {
+          const sid = typeof ln.params.simSetId === 'string' ? ln.params.simSetId.trim() : '';
+          const v = typeof ln.params.vendor === 'string' && ln.params.vendor.trim() ? ln.params.vendor.trim() : 'RMS';
+          if (sid) add(v, sid);
+        }
+      }
+    } else {
+      // Legacy deal with no explicit LOSS_SOURCE selection yet: use only the programme's default attached simSetId
+      const defaultRun = selectedProg.simSetId
+        ? allDealRuns.find((r) => r.simSetId === selectedProg.simSetId)
+        : null;
+      if (defaultRun) {
+        add(defaultRun.vendor, defaultRun.simSetId);
+      } else {
+        const primaryVendor = selectedProg.activeModelView || 'RMS';
+        add(primaryVendor, selectedProg.simSetId);
+      }
     }
 
     return specs;
-  }, [selectedProg.programmeId, selectedProg.simSetId, selectedProg.activeModelView, selectedProg.modelViews, simSetsQ.data, modelRunsQ.data]);
+  }, [draftGraph.nodes, allDealRuns, selectedProg.simSetId, selectedProg.activeModelView]);
+
+  const primarySimSetId = studioModelSpecs[0]?.simSetId ?? selectedProg.simSetId ?? undefined;
+  const dagEvalQ = useQuery({
+    queryKey: [
+      'dagEval',
+      selectedProg.programmeId,
+      primarySimSetId ?? '',
+      selectedProg.graph.version,
+      selectedProg.upliftSet.version,
+    ],
+    queryFn: () =>
+      api.evaluateProgramme(
+        selectedProg.programmeId,
+        primarySimSetId && primarySimSetId !== selectedProg.simSetId ? primarySimSetId : undefined,
+      ),
+  });
 
   const extraModelSpecs = useMemo(() => studioModelSpecs.slice(1), [studioModelSpecs]);
   const extraModelEvalQs = useQueries({

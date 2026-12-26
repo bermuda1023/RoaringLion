@@ -50,17 +50,18 @@ export interface LossSourceRunsModalProps {
   onClose: () => void;
 }
 
-type ColKey = 'use' | 'status' | 'database' | 'portfolio' | 'perils' | 'rpx' | 'perspective' | 'grouping';
+type ColKey = 'use' | 'status' | 'vendor' | 'database' | 'portfolio' | 'perils' | 'rpx' | 'perspective' | 'grouping';
 
 const DEFAULT_COL_WIDTHS: Record<ColKey, number> = {
-  use: 42,
-  status: 90,
-  database: 165,
-  portfolio: 130,
-  perils: 115,
-  rpx: 140,
-  perspective: 160,
-  grouping: 155,
+  use: 40,
+  status: 88,
+  vendor: 74,
+  database: 155,
+  portfolio: 120,
+  perils: 110,
+  rpx: 135,
+  perspective: 150,
+  grouping: 145,
 };
 
 const PERIL_ORDER = ['WS', 'EQ', 'SCS', 'WF', 'FL', 'TR'];
@@ -171,6 +172,8 @@ export function LossSourceRunsModal({
       switch (col) {
         case 'status':
           return r.status;
+        case 'vendor':
+          return r.vendor;
         case 'database':
           return r.edmDatabaseName;
         case 'portfolio':
@@ -322,10 +325,11 @@ export function LossSourceRunsModal({
             borderRadius: 6,
           }}
         >
-          <table className="dense-table" style={{ width: '100%', tableLayout: 'fixed', minWidth: 960 }}>
+          <table className="dense-table" style={{ width: '100%', tableLayout: 'fixed', minWidth: 1020 }}>
             <colgroup>
               <col style={{ width: colWidths.use }} />
               <col style={{ width: colWidths.status }} />
+              <col style={{ width: colWidths.vendor }} />
               <col style={{ width: colWidths.database }} />
               <col style={{ width: colWidths.portfolio }} />
               <col style={{ width: colWidths.perils }} />
@@ -339,6 +343,10 @@ export function LossSourceRunsModal({
                 <SortableTh column="status" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
                   Status
                   <span style={resizeHandleStyle} onMouseDown={(e) => startResize('status', e)} />
+                </SortableTh>
+                <SortableTh column="vendor" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
+                  Vendor
+                  <span style={resizeHandleStyle} onMouseDown={(e) => startResize('vendor', e)} />
                 </SortableTh>
                 <SortableTh column="database" sort={sort} onSort={onSort} style={{ position: 'relative' }}>
                   Database
@@ -369,7 +377,7 @@ export function LossSourceRunsModal({
             <tbody>
               {sortedRuns.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="empty-cell">
+                  <td colSpan={9} className="empty-cell">
                     No RMS or AIR model runs found for this deal yet. Launch a run on the Cat Modeling page.
                   </td>
                 </tr>
@@ -424,6 +432,11 @@ export function LossSourceRunsModal({
                           {statusLower === 'running' ? 'Running…' : 'Queued'}
                         </span>
                       )}
+                    </td>
+                    <td>
+                      <span className="badge" style={{ fontSize: 10, fontWeight: 700 }}>
+                        {run.vendor}
+                      </span>
                     </td>
                     <td
                       style={{
