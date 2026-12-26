@@ -580,7 +580,19 @@ const MANUAL_SECTIONS: ManualSection[] = [
             and an <code>AIR CEDE</code> run are ticked for the same peril, the platform selects your firm-wide{' '}
             <strong>Preferred Exposure Source</strong> (configured in <code>/settings</code> →{' '}
             <em>Cat Model Connections</em>) so TIV is never double-counted; Touchstone Re <code>.clf</code> results-only
-            runs are explicitly badged as results-only rather than <code>$0</code> TIV.
+            runs are explicitly badged as results-only rather than <code>$0</code> TIV. The active programme card
+            and top <strong>Loss → Exposure Lineage</strong> bar always display the exact <code>Database</code> /{' '}
+            <code>Map DB</code> currently driving the map, and when no explicit run is saved yet the platform scopes to
+            a single preferred database rather than summing multiple stored databases together.
+          </li>
+          <li>
+            <strong>Prior-Year Linkage, Spatial <code>YoY</code> &amp; Map-Driven <code>Compare EDM vs CEDE</code>:</strong>{' '}
+            The highlighted programme card displays the linked expiring deal (year, code, prior TIV, and YoY delta).
+            Clicking <strong>YoY</strong> paints true per-county and per-state year-over-year changes directly on the
+            map (including dropped prior-year counties in crimson at <code>-100%</code>) with a{' '}
+            <code>Δ % | Δ $M</code> toggle. Clicking <strong>Compare EDM vs CEDE</strong> switches the map into the
+            same diverging spatial diff view (<code>Right − Left</code>) with Left/Right database selectors,{' '}
+            <code>⇄</code> swap, Fill / 3D bars, and county/state hover tooltips.
           </li>
           <li>
             <strong>Strict Attribute Slicing:</strong> Filtering by Occupancy, Construction, Year Built, Stories, or
@@ -911,8 +923,10 @@ const MANUAL_SECTIONS: ManualSection[] = [
                 <code>RMS</code> 100,000-year master clock via an Iman-Conover Gaussian copula (at configured peril-region{' '}
                 <code>rho</code>, default <code>0.70</code>, or <code>0.00</code> if absent from master), preserving{' '}
                 <code>AIR</code>&apos;s exact standalone AAL/OEP/AEP while preventing <code>$0</code>-tail TVaR exploits
-                in the Optimizer. Overlapping perils (e.g. <code>WS</code> present in both) come strictly from{' '}
-                <code>RMS</code> with zero double-counting.
+                in the Optimizer. The rank-bridge runs in ~15–40 ms per peril and is persisted once as a content-hashed{' '}
+                <code>-b100k</code> Parquet (never recomputed on every click), feeding both Unadjusted and Adjusted
+                views. Overlapping perils (e.g. <code>WS</code> present in both) come strictly from <code>RMS</code>{' '}
+                with zero double-counting.
               </li>
               <li>
                 <strong>Source-Vendor Uplift Preservation:</strong> When <em>Scale models separately</em> is enabled in
@@ -923,8 +937,19 @@ const MANUAL_SECTIONS: ManualSection[] = [
                 <strong><code>Not Modelled (—)</code> vs. <code>Modelled $0.00m</code> in Experience Mix:</strong> Any
                 peril that <code>RMS</code> did not run displays <code>—</code> (never a misleading <code>$0.00m</code>,
                 which is reserved for modelled perils whose events did not breach the layer attachment) and
-                automatically defaults its Experience Mix row to <strong>100% AIR Adjusted</strong>. Bridged perils are
-                flagged on both the <code>LOSS_SOURCE</code> inspector and Deal Analytics notes.
+                automatically defaults its Experience Mix row to <strong>100% AIR Adjusted</strong>. Clicking a{' '}
+                <code>100%</code> column-header preset (e.g. <strong>100% AIR Adjusted</strong>) automatically shifts
+                unmodelled (<code>—</code>) perils to <code>100%</code> on an available model directly in the UI so
+                displayed weights and <em>Mix EL</em> match Deal Analytics to the penny, while still allowing manual
+                per-row overrides. Bridged perils are flagged on both the <code>LOSS_SOURCE</code> inspector and Deal
+                Analytics notes.
+              </li>
+              <li>
+                <strong>Instant Deal Analytics Re-Projection at Scale:</strong> Because Experience Mix weights only
+                affect Adjusted profit/return metrics (never the 100k-trial EP curves or VaR/TVaR), Deal Analytics uses
+                a bounded thread-safe structural LRU cache so Experience Mix edits refresh Expected Loss, ELR, Expected
+                Profit, and RoC in milliseconds—even across 500-programme books—without re-evaluating the entire book or
+                waking Modal.
               </li>
             </ol>
           </li>

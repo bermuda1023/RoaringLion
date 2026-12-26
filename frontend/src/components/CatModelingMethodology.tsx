@@ -608,7 +608,10 @@ export function CatModelingMethodology() {
             DAG pass (respecting optional per-vendor House Uplifts). On the <code>ADJUSTED</code> view, joined risk/EP
             curves stay on the Primary Rollup Model with Adjusted loadings applied, while Expected Loss, Expected RIP
             (capped at contractual reinstatements), Loss Ratio, and Expected Profit use the deal&apos;s per-layer,
-            per-peril Experience Mix weights across <code>RMS</code>, <code>AIR</code>, Burn, and Pareto.
+            per-peril Experience Mix weights across <code>RMS</code>, <code>AIR</code>, Burn, and Pareto. Clicking a{' '}
+            <code>100%</code> column preset automatically fills unmodelled (<code>—</code>) perils from an available
+            model directly in the UI (editable per row), and a bounded Deal Analytics structural cache re-projects
+            Experience Mix edits in milliseconds without re-evaluating the full book.
           </li>
           <li>
             <strong>Additive Sub-Portfolios &amp; Custom Groupings:</strong> Multiple ticked runs of the same vendor sum
@@ -643,9 +646,10 @@ export function CatModelingMethodology() {
             <code>AIR</code> for Hurricane and Convective Storm (<code>WS + CS</code>, no <code>RMS</code> run for{' '}
             <code>CS</code>), overlapping <code>WS</code> uses <code>RMS</code> only (zero double-counting), while
             missing <code>CS</code> is bridged from <code>AIR</code> onto the <code>RMS</code> 100k clock via
-            Iman-Conover copula in both Unadjusted and Adjusted rollups (carrying <code>AIR</code>&apos;s uplift factor
-            when models are scaled separately, showing <code>—</code> under <code>RMS</code> in Experience Mix, and
-            auto-defaulting the <code>CS</code> row to <code>100% AIR Adjusted</code>).
+            Iman-Conover copula in both Unadjusted and Adjusted rollups (~15–40 ms per peril, persisted once as a
+            content-hashed <code>-b100k</code> Parquet; carrying <code>AIR</code>&apos;s uplift factor when models are
+            scaled separately, showing <code>—</code> under <code>RMS</code> in Experience Mix, and auto-defaulting the{' '}
+            <code>CS</code> row to <code>100% AIR Adjusted</code>).
           </li>
           <li>
             <strong>Non-overlapping perils:</strong> When a deal has a peril absent from the master (for example convective

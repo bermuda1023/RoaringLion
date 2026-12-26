@@ -36,6 +36,7 @@ When two or more vendors (e.g. `RMS` and `AIR`) are ticked on a deal:
 3. **Missing Peril in Primary Model (`AIR -> RMS Equivalent` Bridge)**:
    - If a peril (e.g. `CS` or `WF`) is modelled in a secondary ticked vendor (`AIR`) and **completely absent** from `primaryRollupVendor` (`RMS`), omitting it would create a portfolio tail blind spot and a `$0`-TVaR free-lunch exploit in the HiGHS/Rust optimizer.
    - `resolve_contract_model_selection` extracts only the missing peril(s) (`missing_perils = sec_perils - covered_perils`) from `AIR`, maps them onto the `RMS` 100,000-year master clock via `map_cross_vendor_to_master` (`backend/app/engine/trial_map.py`) using an **Iman-Conover Gaussian Copula** at configured peril-region correlation $\rho$ (default $\rho = 0.70$ when the master catalog has activity in that region-peril, or $\rho = 0.00$ independent years when absent from master), and merges them into the deal's composite rollup `YeltTable` for **both `UNADJUSTED` and `ADJUSTED`** views.
+   - **Performance & Persistence**: Computing a 100,000-year Iman-Conover rank map takes **~15–40 ms per peril** in NumPy ($O(N \log N)$ `argsort` + `searchsorted`) and is **persisted once** as a content-hashed `-b100k` Parquet file. Subsequent Deal Analytics, Portfolio Rollup, and Optimizer calls read the cached 100k table directly without re-running the copula.
    - **Per-Peril Vendor Uplift Provenance (`YeltTable.peril_vendor_map`)**: Records `{peril: source_vendor}` (e.g. `{"WS": "RMS", "CS": "AIR"}`). On `ViewOfRisk.ADJUSTED`, `apply_deal_view` (`backend/app/engine/slice_runner.py`) applies `RMS`'s `UpliftRule`s to `WS` and `AIR`'s `UpliftRule`s to bridged `CS` when `Scale models separately` is active.
    - **Explicit Audit/UI Disclosure**: Bridged perils are surfaced on the `LOSS_SOURCE` node inspector (`Copula peril bridge: CS (AIR -> RMS 100k clock)`) and in `DealAnalyticsResponse.limitations`.
 
@@ -51,6 +52,7 @@ When two or more vendors (e.g. `RMS` and `AIR`) are ticked on a deal:
 - Peril $\in \text{modelled\_perils}$ with zero layer recovery $\implies$ **`$0.00m`** (genuine modelled zero, e.g. high attachment).
 - Peril $\notin \text{modelled\_perils}$ $\implies$ **`null` (`—` Not Modelled)** in `perilElsFor` and secondary vendor `elByLayerPeril`.
 - Any peril that is `Not Modelled` in `primaryRollupVendor` and modelled in an active secondary vendor automatically defaults its Experience Mix row to **100% Secondary Vendor Adjusted** (e.g. `100% AIR Adjusted`).
+- **Transparent `100%` Column Presets & Manual Overrides**: Clicking a `100%` column-header preset (e.g. `100% AIR Adjusted` or `100% RMS Adjusted`) automatically shifts any unmodelled (`—`) peril rows onto `100%` in an available model directly in the UI so displayed weights and `Mix EL` always match Deal Analytics to the penny. Underwriters can still override any individual row afterward; if weight is manually placed on an unmodelled (`—`) cell, the amber badge explicitly warns that Deal Analytics falls back to the Adjusted cat model until changed.
 
 ### 3.3 Vendor-Keyed Blend Persistence & Invariance Under Primary Model Switches
 `LayerPerilElFitRecord.extra_models_json` persists `{"primaryVendor": "RMS", "extraModels": [...]}` (`backend/app/engine/pareto_burn.py`):
@@ -65,6 +67,11 @@ When two or more vendors (e.g. `RMS` and `AIR`) are ticked on a deal:
   - **Expected Reinstatement Premium (`economics_expected_rip`)**: On `OCC_XL` layers with paid reinstatements ($K$ reinstatements at rate $r$ on deposit premium $P_s = P_{100\%} \cdot s$), Expected RIP scales consistently with the blended Expected Loss and caps strictly at maximum contractual reinstatements:
     $$\text{RIP}_{\text{adj}} = \min\!\left(K \cdot r \cdot P_s,\; \text{RIP}_{\text{model}} \cdot \frac{\text{EL}_{\text{blended}}}{\text{EL}_{\text{model}}}\right)$$
     (using pro-rata fallback $\min(K \cdot r \cdot P_s,\; \text{EL}_{\text{blended}} \cdot r \cdot P_s / L_s)$ when $\text{EL}_{\text{model}} = 0$ and $\text{EL}_{\text{blended}} > 0$). Applied identically across `pricing_link.py`, `deal_analytics.py`, `slice_runner.py`, `optimizer.py`, and `allocation.py`.
+
+### 3.5 Bounded Deal Analytics LRU Cache (`backend/app/services/deal_analytics_cache.py`)
+Because changing Experience Mix weights on a deal **never** changes any 100k-trial EP curve, `VaR`, `TVaR`, or retro recovery (only `ADJUSTED`-view scalar `EL`, `Expected RIP`, `Expected Profit`, `Economic Capital = TVaR - Profit`, and `RoC`):
+- `dispatch_deal_analytics` caches the compact JSON `DealAnalyticsResponse` (~30–60 KB, zero 100k-trial arrays) in a thread-safe bounded LRU (`MAX_ENTRIES = 64`, ~3–4 MB RAM total across all concurrent users) keyed by the SHA-256 structural hash of `(subject, book, other deals' Experience Mix fits, all YELT content hashes, primaryRollupVendor)`.
+- On Experience-Mix-only edits, `_reproject_response` updates `ADJUSTED` node/programme/marginal economics and recomputes `build_portfolio_roc` in **~2–5 ms** without re-evaluating 500 book programmes or waking a Modal container, with an automatic invariant check falling back to full evaluation for linked foreign layers or zero-clamped edge cases.
 
 ---
 
@@ -84,3 +91,7 @@ Stored on `ProgrammeProfile.rate_change_model_vendor` (`"PRIMARY"` | `"RMS"` | `
 3. Wildfire Radius Clause scans (`wildfire_radius.py`)
 4. Deterministic portfolio & deal location stress tests (`portfolio_stress.py`)
 5. Kraken Ask state-level exposure comparisons (`kraken_ask.py`)
+6. **Spatial Diff Map Modes & Active DB Lineage (`catalog.py`, `edm_rollups.py`, `ExposureMap.tsx`)**:
+   - **Active `Map DB:` & Single-DB Deduplication**: When no explicit `LOSS_SOURCE` run is saved yet, `_filter_rollup_rows_by_contract` selects the single preferred stored database (avoiding summing `DEMO_*` + `RMS EDM` + `AIR CEDE` together) and displays the active database on both the programme card (`Database`) and the `Loss → Exposure Lineage` bar (`Map DB:`).
+   - **Per-County & Per-State `YoY` Map (`yoy_geographies`)**: Joins current-year geographies with `prior_contract_id` geographies by `(geography_id, peril)`, including dropped prior-year counties (`tiv_m = 0, yoy_pct = -100%`) without polluting normal TIV mode, and exposes prior-year linkage metadata (`priorProgrammeId`, `priorTreatyYear`, `priorUniqueCode`, `yoyTivDeltaM`) on the active programme card.
+   - **Map-Driven `Compare EDM vs CEDE`**: `compare_programme_exposure_sources` returns full map-ready county geometries (`geographies`) so differences (`Right − Left`) render directly on the Mapbox diverging choropleth / 3D-bar layer with `Δ $M` | `Δ %` toggle and `⇄` database swap.

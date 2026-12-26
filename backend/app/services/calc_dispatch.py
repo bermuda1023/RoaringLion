@@ -1058,7 +1058,23 @@ def dispatch_deal_analytics(
     def hydrate(envelope: dict[str, Any]) -> DealAnalyticsResponse:
         return DealAnalyticsResponse.model_validate(envelope["result"])
 
-    return _dispatch("deal_analytics", env=env, run_local=run_local, build_payload=build_payload, hydrate=hydrate)
+    from app.services.deal_analytics_cache import get_or_compute_deal_analytics
+
+    return get_or_compute_deal_analytics(
+        subject=subject,
+        book=book,
+        yelt=yelt,
+        industry_yelt=industry_yelt,
+        yelt_by_sim_id=yelt_by_sim_id,
+        book_yelt_by_sim_id=book_yelt_by_sim_id,
+        compute_fn=lambda: _dispatch(
+            "deal_analytics",
+            env=env,
+            run_local=run_local,
+            build_payload=build_payload,
+            hydrate=hydrate,
+        ),
+    )
 
 
 def dispatch_tail_basis(
