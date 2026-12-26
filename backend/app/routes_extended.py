@@ -186,6 +186,7 @@ from app.engine.pricing_periods_fx import (
     convert_currency,
 )
 from app.services.calc_dispatch import (
+    dispatch_deal_analytics,
     dispatch_gross_net_allocation,
     dispatch_model_change,
     dispatch_portfolio_rollup,
@@ -1884,7 +1885,58 @@ def create_extended_router(
                 programme_id=c.programme_id,
             ),
         )
-        return HTMLResponse(content=build_programme_tearsheet_html(prog, dag_eval, rate_line=rate_line))
+        deal_analytics = None
+        try:
+            all_contracts = contract_store.list_contracts()
+            all_deals = {row.programme_id: contract_to_programme_deal(row) for row in all_contracts}
+            master_yelt = _master_yelt()
+            custom_yelts = _yelts_for(list(all_deals.values()))
+            deal_analytics = dispatch_deal_analytics(
+                subject=all_deals[programme_id],
+                book=list(all_deals.values()),
+                yelt=master_yelt,
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                all_programmes=all_deals,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=programme_id),
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=master_yelt,
+                exclude_programme_id=programme_id,
+                yelt_by_sim_id=custom_yelts or None,
+                book_yelt_by_sim_id=custom_yelts or None,
+            )
+            layer_types = {
+                NodeType.OCC_XL,
+                NodeType.AGG_XL,
+                NodeType.QUOTA_SHARE,
+                NodeType.AGG_QUOTA_SHARE,
+                NodeType.SURPLUS_SHARE,
+                NodeType.ILW_OPTION,
+                NodeType.CASCADING_TOWER,
+            }
+            from app.services.contracts import layer_no_loss_data
+
+            layer_ids = [node.node_id for node in c.graph.nodes if node.node_type in layer_types]
+            deal_analytics.no_loss_data = bool(layer_ids) and all(
+                layer_no_loss_data(
+                    c.graph,
+                    node_id,
+                    sim_set_id=c.sim_set_id or "",
+                    programme_id=c.programme_id,
+                    contracts=all_contracts,
+                )
+                for node_id in layer_ids
+            )
+        except Exception:
+            deal_analytics = None
+
+        return HTMLResponse(
+            content=build_programme_tearsheet_html(
+                prog,
+                dag_eval,
+                rate_line=rate_line,
+                deal_analytics=deal_analytics,
+            )
+        )
 
     # ── CMS Programme Profile, Underwriting Notes & 360° Linkage Dossier ──
 

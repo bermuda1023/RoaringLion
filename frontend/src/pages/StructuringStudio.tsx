@@ -32,7 +32,6 @@ import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge } from '../utils/pricingBind';
-import { BindLayersDialog } from '../components/BindLayersDialog';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
@@ -132,7 +131,6 @@ export function StructuringStudio({
   selectedProg,
   allProgrammes,
   onSelectProgramme,
-  onOpenExposure,
 }: {
   selectedProg: ProgrammeDeal;
   allProgrammes?: readonly ProgrammeDeal[];
@@ -150,7 +148,7 @@ export function StructuringStudio({
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
   const [graphSavePending, setGraphSavePending] = useState(0);
   const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
-  const [bindOpen, setBindOpen] = useState(false);
+  const [repricingActive, setRepricingActive] = useState(false);
   const [statSort, setStatSort] = useState<TableSort | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
   const onStatSort = (column: string) => setStatSort((current) => toggleSort(current, column));
@@ -835,6 +833,18 @@ export function StructuringStudio({
     }
   }), nodeScope);
 
+  const statsLoading =
+    graphSavePending > 0 ||
+    dagEvalQ.isFetching ||
+    extraModelEvalQs.some((q) => q.isFetching);
+  const buttonBusy = graphSavePending > 0 || (repricingActive && statsLoading);
+
+  useEffect(() => {
+    if (repricingActive && !statsLoading) {
+      setRepricingActive(false);
+    }
+  }, [repricingActive, statsLoading]);
+
   return (
     <div className="wb-scope studio-work" data-testid="structuring-studio">
       <div className="card">
@@ -868,20 +878,39 @@ export function StructuringStudio({
             </select>
           </label>
         )}
-        <div className="card-title">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            Calculation Graph <span className="badge">v{selectedProg.graph.version}</span>
-            <span className={`badge ${isHedgeProg ? 'badge-hedge' : 'badge-long'}`}>
-              {isHedgeProg ? 'Hedge' : 'Long'}
-            </span>
-            {isIlwProg && <span className="badge badge-ilw">ILW · Industry Loss Run</span>}
-            {isUnlRetroProg && (
-              <span className="badge badge-hedge">
-                UNL Retro · Snapshot {selectedProg.portfolioSnapshotDate ?? '2027-01-01'}
+        <div className="card-title" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              Calculation Graph <span className="badge">v{selectedProg.graph.version}</span>
+              <span className={`badge ${isHedgeProg ? 'badge-hedge' : 'badge-long'}`}>
+                {isHedgeProg ? 'Hedge' : 'Long'}
               </span>
-            )}
-            {dirty && <span style={{ color: 'var(--warning)', marginLeft: 4 }}>Unsaved changes</span>}
-          </span>
+              {isIlwProg && <span className="badge badge-ilw">ILW · Industry Loss Run</span>}
+              {isUnlRetroProg && (
+                <span className="badge badge-hedge">
+                  UNL Retro · Snapshot {selectedProg.portfolioSnapshotDate ?? '2027-01-01'}
+                </span>
+              )}
+              {dirty && <span style={{ color: 'var(--warning)', marginLeft: 4 }}>Unsaved changes</span>}
+            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              {statsLoading && !buttonBusy && (
+                <span className="studio-calc-pill" role="status" aria-live="polite">
+                  <span className="studio-calc-spinner" aria-hidden="true" />
+                  Calculating…
+                </span>
+              )}
+              <a
+                className="studio-tearsheet-link"
+                href={apiUrl(`/api/exports/programme-tearsheet/${selectedProg.programmeId}`)}
+                target="_blank"
+                rel="noreferrer"
+                title="Open full underwriting Deal Tear-Sheet (printable PDF)"
+              >
+                Deal Tear-Sheet ↗
+              </a>
+            </div>
+          </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {allProgrammes && allProgrammes.length > 1 && (
               <ProgrammeSearchChooser compact programmes={allProgrammes} onSelect={onSelectProgramme} />
@@ -898,8 +927,23 @@ export function StructuringStudio({
               }}
               onChange={onSelectProgramme}
             />
-            <button className="btn" onClick={() => persistGraph(draftRef.current)} disabled={graphSavePending > 0}>
-              {graphSavePending > 0 ? 'Evaluating...' : 'Save & Re-Price DAG'}
+            <button
+              className="btn"
+              onClick={() => {
+                setRepricingActive(true);
+                persistGraph(draftRef.current);
+              }}
+              disabled={buttonBusy}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              {buttonBusy ? (
+                <>
+                  <span className="uw-memo-spinner" aria-hidden="true" />
+                  Calculating…
+                </>
+              ) : (
+                'Save & Re-Price DAG'
+              )}
             </button>
             {(graphSaveError || upliftMut.error) && (
               <div
@@ -910,31 +954,6 @@ export function StructuringStudio({
               >
                 {String(graphSaveError?.message ?? (upliftMut.error as Error).message)}
               </div>
-            )}
-            <button
-              className="btn btn-ghost"
-              onClick={() => setBindOpen(true)}
-              title="Choose which layers to bind"
-            >
-              Bind layers
-            </button>
-            <a
-              className="btn btn-ghost"
-              style={{ textDecoration: 'none' }}
-              href={apiUrl(`/api/exports/programme-tearsheet/${selectedProg.programmeId}`)}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Deal Tear-Sheet
-            </a>
-            {onOpenExposure && (
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => onOpenExposure(selectedProg.programmeId)}
-              >
-                Exposure &amp; Map →
-              </button>
             )}
           </div>
         </div>
@@ -2030,14 +2049,22 @@ export function StructuringStudio({
 
       <div className={`card review-stats${statsOpen ? ' is-open' : ''}`} data-testid="review-statistics">
         <div className="card-title">
-          <button
-            type="button"
-            className="uplift-toggle"
-            aria-expanded={statsOpen}
-            onClick={() => setStatsOpen((open) => !open)}
-          >
-            Review Statistics · Unadjusted vs Adjusted ({selectedProg.currency} M)
-          </button>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="uplift-toggle"
+              aria-expanded={statsOpen}
+              onClick={() => setStatsOpen((open) => !open)}
+            >
+              Review Statistics · Unadjusted vs Adjusted ({selectedProg.currency} M)
+            </button>
+            {statsLoading && (
+              <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="review-stats-calculating">
+                <span className="studio-calc-spinner" aria-hidden="true" />
+                Calculating statistics…
+              </span>
+            )}
+          </span>
           {statsOpen ? (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <label style={{ color: 'var(--text-muted)', fontSize: 11 }}>
@@ -2055,14 +2082,15 @@ export function StructuringStudio({
               </select>
             </label>
             <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
-              Rust Kernel: {dagEvalQ.data?.computeMs ?? '—'} ms · Cache: {dagEvalQ.data?.cacheHits ?? 0} hits /{' '}
-              {dagEvalQ.data?.cacheMisses ?? 0} misses
+              {statsLoading
+                ? 'Evaluating DAG…'
+                : `Rust Kernel: ${dagEvalQ.data?.computeMs ?? '—'} ms · Cache: ${dagEvalQ.data?.cacheHits ?? 0} hits / ${dagEvalQ.data?.cacheMisses ?? 0} misses`}
             </span>
           </span>
           ) : null}
         </div>
         {statsOpen ? (
-        <div className="table-wrap"><table className="dense-table">
+        <div className="table-wrap" style={{ opacity: statsLoading ? 0.55 : 1, transition: 'opacity 0.15s ease' }}><table className="dense-table">
           <thead>
             <tr>
               <SortableTh column="node" sort={statSort} onSort={onStatSort} rowSpan={2} style={{ verticalAlign: 'bottom', minWidth: 240 }}>Node</SortableTh>
@@ -2123,21 +2151,6 @@ export function StructuringStudio({
         modelViews={blendModelViews}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
-      {bindOpen && (
-        <BindLayersDialog
-          programmeId={selectedProg.programmeId}
-          title={`${selectedProg.cedentName} — ${selectedProg.programmeName}`}
-          expectedVersion={versionRef.current}
-          onClose={() => setBindOpen(false)}
-          onBound={() => {
-            setBindOpen(false);
-            qc.invalidateQueries({ queryKey: ['programmes'] });
-            qc.invalidateQueries({ queryKey: ['contracts'] });
-            qc.invalidateQueries({ queryKey: ['manifests'] });
-            qc.invalidateQueries({ queryKey: ['contractLayers'] });
-          }}
-        />
-      )}
     </div>
   );
 }

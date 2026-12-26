@@ -6,6 +6,9 @@ import csv
 import html
 import io
 
+from typing import Any
+
+from app.models.deal_analytics import DealAnalyticsResponse
 from app.models.domain import DagEvalResponse, PortfolioRollupResponse, ProgrammeDeal
 
 
@@ -248,13 +251,62 @@ def programme_rate_change_line(
     return line
 
 
+def _fmt_opt_money(val: float | None, decimals: int = 2) -> str:
+    if val is None:
+        return "—"
+    return f"${val:,.{decimals}f}m"
+
+
+def _fmt_signed_money(val: float | None, decimals: int = 2) -> str:
+    if val is None:
+        return "—"
+    sign = "+" if val > 0 else ("-" if val < 0 else "")
+    return f"{sign}${abs(val):,.{decimals}f}m"
+
+
+def _fmt_opt_pct(val: float | None, decimals: int = 1) -> str:
+    if val is None:
+        return "—"
+    return f"{val:.{decimals}f}%"
+
+
+def _fmt_signed_bps(val: float | None) -> str:
+    if val is None:
+        return "—"
+    return f"{val:+.0f} bps"
+
+
+def _ep_at_rp(points: list[Any], rp: float, field: str) -> float | None:
+    for pt in points:
+        if abs(float(getattr(pt, "return_period", 0.0)) - rp) < 1e-6:
+            return float(getattr(pt, field, 0.0))
+    return None
+
+
+def _accretion_label(cover_count: int, accretive: bool | None) -> str:
+    if cover_count == 0:
+        return "No open retro"
+    if accretive is None:
+        return "No price"
+    return "Accretive" if accretive else "Not accretive"
+
+
+def _verdict_label(cover_count: int, accretive: bool | None) -> str:
+    if cover_count == 0:
+        return "No open retro"
+    if accretive is None:
+        return "No price on retro"
+    return "Profit covers cost" if accretive else "Profit below cost"
+
+
 def build_programme_tearsheet_html(
     programme: ProgrammeDeal,
     dag_eval: DagEvalResponse,
     *,
     rate_line: str | None = None,
+    deal_analytics: DealAnalyticsResponse | None = None,
 ) -> str:
-    """Render an underwriting committee deal tear-sheet comparing Unadjusted vs Adjusted DAG stats."""
+    """Render an institutional underwriting committee deal tear-sheet mirroring Deal Analytics."""
     esc = html.escape
     missing_loss = _programme_nodes_missing_loss(programme)
     unadj = {m.node_id: m for m in dag_eval.views.get("UNADJUSTED", [])}
@@ -275,7 +327,7 @@ def build_programme_tearsheet_html(
         else:
             tech_cells = "<td class='num'>—</td><td class='num'>—</td>"
         rows.append(
-            f"<tr><td>{esc(a.node_label)}</td><td>{esc(a.node_type.value)}</td>"
+            f"<tr><td><b>{esc(a.node_label)}</b></td><td><span class='pill'>{esc(a.node_type.value)}</span></td>"
             f"<td class='num'>{_money_or_unknown(u_el, missing, 3)}</td><td class='num'><b>{_money_or_unknown(a.el, missing, 3)}</b></td>"
             f"<td class='num'>{delta}</td><td class='num'>${a.sd:.3f}m</td>"
             f"<td class='num'>${a.expected_rip:.3f}m</td><td class='num'>${tvar250:.2f}m</td>"
@@ -286,27 +338,286 @@ def build_programme_tearsheet_html(
         if missing_loss
         else ""
     )
+
+    # ── Deal Analytics Sections (KPIs, RoC Profile, EP Curves, Marginal Impact, Region/Peril, Retro Drag) ──
+    analytics_sections = ""
+    line_meta_str = ""
+    if deal_analytics is not None:
+        da = deal_analytics
+        est_part = f" · Est. Signed: {da.estimated_signed_line * 100.0:.1f}%" if da.estimated_signed_line is not None else ""
+        line_meta_str = (
+            f" · Line Basis: <b>{esc(da.line_basis_label)}</b>"
+            f" (Written {da.written_line * 100.0:.1f}% · Signed {da.signed_line * 100.0:.1f}%{est_part})"
+            f" · Solver Tail: <b>{esc(da.solver_basis)}</b>"
+        )
+        adj_view = da.views.get("ADJUSTED") or next(iter(da.views.values()), None)
+        unadj_view = da.views.get("UNADJUSTED")
+        if adj_view is not None:
+            no_loss = bool(da.no_loss_data)
+            p_line = adj_view.programme_line
+            p_full = adj_view.programme_full
+            cur = adj_view.current
+            pln = adj_view.planned
+            m_net = cur.net_line
+            m_pln = pln.net_line
+
+            # 1. Executive KPI Strip (matching Deal Analytics)
+            profit_val = "unknown" if no_loss else _fmt_opt_money(p_line.expected_profit, 2)
+            el_val = "unknown" if no_loss else _fmt_opt_money(p_line.expected_loss, 2)
+            full_profit_val = "unknown" if no_loss else _fmt_opt_money(p_full.expected_profit, 2)
+            full_el_val = "unknown" if no_loss else _fmt_opt_money(p_full.expected_loss, 2)
+            marg_color = "#15803d" if m_net.return_improves else "#0f172a"
+            marg_note = "Expected return improves" if m_net.return_improves else "Expected return does not improve"
+            retro_word = _accretion_label(len(cur.covers), cur.accretive_line)
+            retro_added_el = "unknown" if no_loss else _fmt_opt_money(cur.added_el_line, 2)
+
+            kpi_html = f"""
+<h2>1. Executive Deal Summary (Adjusted · At Line vs 100%)</h2>
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-lbl">Expected Profit (At Line)</div>
+    <div class="kpi-val">{profit_val}</div>
+    <div class="kpi-sub">EL {el_val} · Premium {_fmt_opt_money(p_line.premium, 2)} · Exp RIP {_fmt_opt_money(p_line.expected_rip, 2)}</div>
+    <div class="kpi-sub">100% Basis: Profit {full_profit_val} · EL {full_el_val} · Prem {_fmt_opt_money(p_full.premium, 2)}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-lbl">Portfolio Profit Δ (With − Without)</div>
+    <div class="kpi-val" style="color:{marg_color}">{_fmt_signed_money(m_net.delta_profit, 2)}</div>
+    <div class="kpi-sub">{esc(marg_note)} (Current Book · Net)</div>
+    <div class="kpi-sub">With {_fmt_opt_money(m_net.with_profit, 2)} · Without {_fmt_opt_money(m_net.without_profit, 2)}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-lbl">Outwards Retro vs Profit</div>
+    <div class="kpi-val">{esc(retro_word)}</div>
+    <div class="kpi-sub">Deal Profit {profit_val} · Retro Cost {_fmt_opt_money(cur.outwards_cost_line, 2)}</div>
+    <div class="kpi-sub">Added Retro EL {retro_added_el} · Open Covers: {len(cur.covers)}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-lbl">Portfolio Net / Gross Premium (With Deal)</div>
+    <div class="kpi-val">{_fmt_opt_money(m_net.net_premium_with, 2)}</div>
+    <div class="kpi-sub">Gross {_fmt_opt_money(m_net.gross_premium_with, 2)} · Hedge Prem {_fmt_opt_money(m_net.hedge_premium, 2)}</div>
+    <div class="kpi-sub">Planned Book Net Δ Profit: {_fmt_signed_money(m_pln.delta_profit, 2)}</div>
+  </div>
+</div>"""
+
+            # 2. Portfolio Return on Capital (RoC) Profile
+            roc = m_net.portfolio_roc
+            roc_rows_html = []
+            for series in roc.series:
+                if series.tail not in ("AEP", "BOOK"):
+                    continue
+                if series.basis not in ("TVAR", "VAR", "COLLATERAL"):
+                    continue
+                basis_title = (
+                    "Deployed Collateral"
+                    if series.basis == "COLLATERAL"
+                    else f"AEP {series.basis}"
+                )
+                for pt in series.points:
+                    rp_lbl = "Book" if series.basis == "COLLATERAL" else f"1-in-{int(round(pt.return_period))}yr"
+                    if series.basis != "COLLATERAL" and int(round(pt.return_period)) not in (10, 50, 100, 250, 500):
+                        continue
+                    cap_flag = " <span class='pill pill-pos'>Cap. Reducing</span>" if pt.capital_reducing else ""
+                    roc_rows_html.append(
+                        f"<tr><td><b>{esc(basis_title)}</b></td><td>{rp_lbl}{cap_flag}</td>"
+                        f"<td class='num'>{_fmt_opt_money(pt.without_capital, 2)}</td>"
+                        f"<td class='num'>{_fmt_opt_money(pt.with_capital, 2)}</td>"
+                        f"<td class='num'>{_fmt_signed_money(pt.delta_capital, 2)}</td>"
+                        f"<td class='num'>{_fmt_opt_pct(pt.without_roc_pct, 2)}</td>"
+                        f"<td class='num'><b>{_fmt_opt_pct(pt.with_roc_pct, 2)}</b></td>"
+                        f"<td class='num'>{_fmt_signed_bps(pt.delta_bps)}</td>"
+                        f"<td class='num'>{_fmt_opt_pct(pt.marginal_roc_pct, 2)}</td></tr>"
+                    )
+            coll_note = (
+                f" · Deployed Collateral: Without {_fmt_opt_money(roc.without_collateral, 2)} → With {_fmt_opt_money(roc.with_collateral, 2)}"
+                if roc.collateral_available
+                else ""
+            )
+            roc_html = ""
+            if roc_rows_html:
+                roc_html = f"""
+<h2>2. Portfolio Return on Capital (RoC) Impact — Current Book Net (Adjusted)</h2>
+<p class="meta">Expected Portfolio Profit: Without <b>{_fmt_opt_money(roc.without_expected_profit, 2)}</b> → With <b>{_fmt_opt_money(roc.with_expected_profit, 2)}</b> (Δ <b>{_fmt_signed_money(roc.delta_expected_profit, 2)}</b>){coll_note}</p>
+<table><thead><tr>
+  <th>Capital Basis</th><th>Return Period</th>
+  <th class="num">Without Cap</th><th class="num">With Cap</th><th class="num">Δ Cap</th>
+  <th class="num">Without RoC</th><th class="num">With RoC</th><th class="num">Δ RoC</th><th class="num">Marginal RoC</th>
+</tr></thead><tbody>{"".join(roc_rows_html)}</tbody></table>"""
+
+            # 3. Standalone Exceedance Curve (OEP / AEP — At Line & 100%, Adjusted vs Unadjusted)
+            full_by_rp = {round(pt.return_period): pt for pt in p_full.ep_curve}
+            unadj_line_by_rp = (
+                {round(pt.return_period): pt for pt in unadj_view.programme_line.ep_curve}
+                if unadj_view is not None
+                else {}
+            )
+            standalone_ep_rows = []
+            for pt in p_line.ep_curve:
+                rp_int = int(round(pt.return_period))
+                f_pt = full_by_rp.get(rp_int)
+                u_pt = unadj_line_by_rp.get(rp_int)
+                standalone_ep_rows.append(
+                    f"<tr><td><b>1-in-{rp_int}yr</b></td><td class='num'>{pt.probability * 100.0:.2f}%</td>"
+                    f"<td class='num'>{_fmt_opt_money(u_pt.aep if u_pt else None, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(pt.oep, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(pt.oep_tvar, 2)}</td>"
+                    f"<td class='num'><b>{_fmt_opt_money(pt.aep, 2)}</b></td>"
+                    f"<td class='num'><b>{_fmt_opt_money(pt.aep_tvar, 2)}</b></td>"
+                    f"<td class='num'>{_fmt_opt_money(f_pt.aep if f_pt else None, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(f_pt.aep_tvar if f_pt else None, 2)}</td></tr>"
+                )
+            standalone_ep_html = ""
+            if standalone_ep_rows:
+                standalone_ep_html = f"""
+<h2>3. Standalone Deal Exceedance Curve (OEP &amp; AEP, {esc(da.currency)} M)</h2>
+<table><thead><tr>
+  <th>Return Period</th><th class="num">Prob.</th>
+  <th class="num">Unadj AEP (Line)</th>
+  <th class="num">Adj OEP (Line)</th><th class="num">Adj OEP TVaR</th>
+  <th class="num">Adj AEP (Line)</th><th class="num">Adj AEP TVaR</th>
+  <th class="num">Adj AEP (100%)</th><th class="num">Adj AEP TVaR (100%)</th>
+</tr></thead><tbody>{"".join(standalone_ep_rows)}</tbody></table>"""
+
+            # 4. Marginal Portfolio EP Impact Table (With Deal vs Without Deal vs Δ)
+            marg_ep_rows = []
+            for dpt in m_net.ep_deltas:
+                rp_int = int(round(dpt.return_period))
+                marg_ep_rows.append(
+                    f"<tr><td><b>1-in-{rp_int}yr</b></td>"
+                    f"<td class='num'>{_fmt_opt_money(dpt.aep_b, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(dpt.aep_a, 2)}</td>"
+                    f"<td class='num'><b>{_fmt_signed_money(dpt.delta_aep, 2)}</b></td>"
+                    f"<td class='num'>{_fmt_opt_money(dpt.aep_tvar_b, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(dpt.aep_tvar_a, 2)}</td>"
+                    f"<td class='num'><b>{_fmt_signed_money(dpt.delta_aep_tvar, 2)}</b></td>"
+                    f"<td class='num'>{_fmt_opt_money(dpt.oep_b, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(dpt.oep_a, 2)}</td>"
+                    f"<td class='num'>{_fmt_signed_money(dpt.delta_oep, 2)}</td></tr>"
+                )
+            marg_ep_html = ""
+            if marg_ep_rows:
+                marg_ep_html = f"""
+<h2>4. Marginal Portfolio Tail Impact — Current Book Net (With Deal vs Without Deal)</h2>
+<table><thead><tr>
+  <th>Return Period</th>
+  <th class="num">Without AEP</th><th class="num">With AEP</th><th class="num">Δ AEP</th>
+  <th class="num">Without AEP TVaR</th><th class="num">With AEP TVaR</th><th class="num">Δ AEP TVaR</th>
+  <th class="num">Without OEP</th><th class="num">With OEP</th><th class="num">Δ OEP</th>
+</tr></thead><tbody>{"".join(marg_ep_rows)}</tbody></table>"""
+
+            # 5. Peril & Region-Peril Split (Top contributors, Adjusted At Line)
+            rp_slices = sorted(p_line.ep_by_region_peril, key=lambda s: s.aal, reverse=True)[:12]
+            peril_slices = sorted(p_line.ep_by_peril, key=lambda s: s.aal, reverse=True)[:8]
+            split_rows = []
+            for sl in (rp_slices if rp_slices else peril_slices):
+                aep100 = _ep_at_rp(sl.ep_points, 100.0, "aep")
+                aep250 = _ep_at_rp(sl.ep_points, 250.0, "aep")
+                tvar250 = _ep_at_rp(sl.ep_points, 250.0, "aep_tvar")
+                share_pct = (sl.aal / p_line.expected_loss * 100.0) if p_line.expected_loss > 1e-9 else 0.0
+                split_rows.append(
+                    f"<tr><td><b>{esc(sl.label or sl.key)}</b></td>"
+                    f"<td class='num'>{_fmt_opt_money(sl.aal, 3)}</td>"
+                    f"<td class='num'>{share_pct:.1f}%</td>"
+                    f"<td class='num'>{_fmt_opt_money(sl.sd, 3)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(aep100, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(aep250, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(tvar250, 2)}</td></tr>"
+                )
+            split_html = ""
+            if split_rows:
+                split_title = "Region-Peril" if rp_slices else "Peril"
+                split_html = f"""
+<h2>5. {split_title} Loss Contribution (Adjusted · At Line)</h2>
+<table><thead><tr>
+  <th>{split_title}</th><th class="num">AAL</th><th class="num">% of EL</th>
+  <th class="num">SD</th><th class="num">1-in-100 AEP</th><th class="num">1-in-250 AEP</th><th class="num">1-in-250 TVaR</th>
+</tr></thead><tbody>{"".join(split_rows)}</tbody></table>"""
+
+            # 6. Upcoming Retro Purchase & Layer Drag
+            retro_html = ""
+            if cur.covers or cur.layers:
+                cover_rows = "".join(
+                    f"<tr><td><b>{esc(c.layer_name)}</b></td><td>{esc(c.programme_name)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(c.cost_line, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(c.added_el_line, 2)}</td>"
+                    f"<td class='num'>{'—' if c.cost_per_el is None else f'${c.cost_per_el:.2f} / $1 EL'}</td></tr>"
+                    for c in cur.covers
+                )
+                layer_drag_rows = "".join(
+                    f"<tr><td><b>{esc(l.layer_name)}</b></td>"
+                    f"<td class='num'>{_fmt_opt_money(l.profit_line, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(l.added_el_line, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(l.retro_cost_line, 2)}</td>"
+                    f"<td>{esc(_verdict_label(len(cur.covers), l.accretive_line))}</td></tr>"
+                    for l in cur.layers
+                )
+                retro_parts = ["<h2>6. Upcoming Retro Purchase &amp; Layer Accretion (At Line)</h2>"]
+                if cover_rows:
+                    retro_parts.append(
+                        f"<table><thead><tr><th>Retro Layer</th><th>Programme</th><th class='num'>Cost</th><th class='num'>Extra Recovery</th><th class='num'>Rate</th></tr></thead><tbody>{cover_rows}</tbody></table>"
+                    )
+                if layer_drag_rows:
+                    retro_parts.append(
+                        f"<table><thead><tr><th>Deal Layer</th><th class='num'>Expected Profit</th><th class='num'>Extra Recovery</th><th class='num'>Retro Cost</th><th>Verdict</th></tr></thead><tbody>{layer_drag_rows}</tbody></table>"
+                    )
+                retro_html = "".join(retro_parts)
+
+            # 7. Active Vendor Model Views & Notes
+            mv_html = ""
+            if getattr(programme, "model_views", None):
+                mv_rows = "".join(
+                    f"<tr><td><b>{esc(mv.vendor.value if hasattr(mv.vendor, 'value') else str(mv.vendor))}</b></td><td><code>{esc(mv.native_sim_set_id)}</code></td>"
+                    f"<td><code>{esc(mv.book_sim_set_id)}</code></td><td>{esc(mv.source_format)}</td></tr>"
+                    for mv in programme.model_views
+                )
+                mv_html = f"""
+<h2>Model Views Attached</h2>
+<table><thead><tr><th>Vendor</th><th>Native Table</th><th>Book View</th><th>Format</th></tr></thead><tbody>{mv_rows}</tbody></table>"""
+
+            lim_html = ""
+            if da.limitations:
+                lim_items = "".join(f"<li>{esc(line)}</li>" for line in da.limitations)
+                lim_html = f"<ul class='meta'>{lim_items}</ul>"
+
+            analytics_sections = f"{kpi_html}{roc_html}{standalone_ep_html}{marg_ep_html}{split_html}{retro_html}{mv_html}{lim_html}"
+
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/>
 <title>RoaringLion Deal Paper — {esc(programme.cedent_name)}</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; margin: 28px; font-size: 12px; }}
-  .hdr {{ display: flex; justify-content: space-between; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 14px; }}
-  h1 {{ margin: 0; font-size: 18px; }}
-  .meta {{ color: #475569; font-size: 11px; }}
-  table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
-  th, td {{ border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }}
-  th {{ background: #f1f5f9; font-size: 10px; text-transform: uppercase; color: #475569; }}
-  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
-  @media print {{ .no-print {{ display: none; }} body {{ margin: 12px; }} }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; margin: 28px; font-size: 11.5px; line-height: 1.45; }}
+  .hdr {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 14px; }}
+  h1 {{ margin: 0 0 4px 0; font-size: 18px; letter-spacing: -0.01em; }}
+  h2 {{ margin: 18px 0 6px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: #1e293b; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; page-break-after: avoid; }}
+  .meta {{ color: #475569; font-size: 11px; margin: 4px 0; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 10px 0 6px; }}
+  .kpi-card {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 9px 11px; background: #f8fafc; page-break-inside: avoid; }}
+  .kpi-lbl {{ font-size: 10px; text-transform: uppercase; letter-spacing: 0.03em; color: #475569; font-weight: 600; }}
+  .kpi-val {{ font-size: 17px; font-weight: 700; color: #0f172a; margin: 3px 0; font-variant-numeric: tabular-nums; }}
+  .kpi-sub {{ font-size: 10px; color: #64748b; font-variant-numeric: tabular-nums; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 8px; page-break-inside: auto; }}
+  tr {{ page-break-inside: avoid; }}
+  th, td {{ border-bottom: 1px solid #e2e8f0; padding: 5px 7px; text-align: left; }}
+  th {{ background: #f1f5f9; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.03em; color: #475569; }}
+  tbody tr:nth-child(even) {{ background: #fcfdff; }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+  .pill {{ display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 600; background: #e2e8f0; color: #334155; }}
+  .pill-pos {{ background: #dcfce7; color: #166534; }}
+  .no-print {{ margin-bottom: 12px; display: flex; justify-content: flex-end; }}
+  .print-btn {{ background: #0f172a; color: #fff; border: none; padding: 6px 14px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }}
+  .print-btn:hover {{ background: #1e293b; }}
+  @media print {{ .no-print {{ display: none; }} body {{ margin: 12px; }} .kpi-grid {{ grid-template-columns: repeat(4, 1fr); }} }}
+  @media (max-width: 900px) {{ .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
 </style></head><body>
-<div class="no-print"><button onclick="window.print()">Print / Save as PDF</button></div>
+<div class="no-print"><button class="print-btn" onclick="window.print()">Print / Save as PDF</button></div>
 <div class="hdr">
   <div><h1>ROARING LION — Underwriting Deal Tear-Sheet</h1>
-  <div class="meta">{esc(programme.cedent_name)} — {esc(programme.programme_name)} ({esc(programme.renewal_period)}) · Direction: <b>{'Hedge (Ceded)' if programme.is_hedge else 'Long (Assumed)'}</b> · Status: <b>{esc(programme.status.value)}</b> · UW: {esc(programme.underwriter)} · Broker: {esc(programme.broker)}</div></div>
-  <div class="meta">Graph v{dag_eval.graph_version} · Manifest: <code>{esc(dag_eval.manifest.manifest_id)}</code></div>
+  <div class="meta">{esc(programme.cedent_name)} — {esc(programme.programme_name)} ({esc(programme.renewal_period)}) · Direction: <b>{'Hedge (Ceded)' if programme.is_hedge else 'Long (Assumed)'}</b> · Status: <b>{esc(programme.status.value)}</b> · UW: {esc(programme.underwriter)} · Broker: {esc(programme.broker)}{line_meta_str}</div></div>
+  <div class="meta" style="text-align:right;white-space:nowrap;">Graph v{dag_eval.graph_version}<br/>Manifest: <code>{esc(dag_eval.manifest.manifest_id)}</code></div>
 </div>
 {f"<p class='meta'><b>Rate change:</b> {esc(rate_line)}</p>" if rate_line else ""}
+{analytics_sections}
+<h2>Layer Structure &amp; DAG Statistics (Unadjusted vs Adjusted, {esc(programme.currency)} M)</h2>
 <table><thead><tr><th>Node</th><th>Type</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th><th class="num">Technical price</th><th class="num">Adequacy</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
 {loss_note}
 <p class="meta">A technical price marked “not a full technical price” has no saved target return, fronting and tax, operating expense, or margin. Those rates are set in Settings. A brokerage stored on the deal is still used.</p>
