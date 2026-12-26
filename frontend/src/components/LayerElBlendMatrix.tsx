@@ -302,7 +302,7 @@ function MixCells({
             !weightsOk
               ? 'Weights must total 100% before this mix is used'
               : blended == null
-                ? 'Not used until the adjusted cat loss and every weighted source are known'
+                ? 'Weight placed on an unmodelled source (—); Deal Analytics falls back to the Adjusted cat model until changed'
                 : 'This mix is used for expected profit'
           }
         >
@@ -544,10 +544,36 @@ export function LayerElBlendMatrix({
   const setColumn = (source: ElSource, pct: 50 | 100) => {
     const preset = applySourcePreset(source, pct);
     const next: Record<string, ElWeights> = {};
+    const nextExtra: ExtraModelWeightsMap = {};
+    const zeroPrimary: ElWeights = { unadj: 0, adj: 0, burn: 0, pareto: 0 };
     for (const layer of layers) {
-      for (const peril of shownPerils) next[weightKey(layer.layerId, peril)] = { ...preset };
+      for (const peril of shownPerils) {
+        const rk = weightKey(layer.layerId, peril);
+        if (pct === 100 && (source === 'adj' || source === 'unadj')) {
+          const els = perilElsFor(layer, peril, models, catRows);
+          if (els[source] == null) {
+            const fbVendor = fallbackSecondaryVendorForUnmodelledPeril(
+              layer,
+              peril,
+              catRows,
+              activeSecondaryModels,
+            );
+            if (fbVendor) {
+              const fbModel = activeSecondaryModels.find((m) => m.id === fbVendor);
+              const fbEl = fbModel?.elByLayerPeril?.[rk];
+              const useUnadj = source === 'unadj' && fbEl?.unadj != null;
+              next[rk] = { ...zeroPrimary };
+              nextExtra[rk] = {
+                [fbVendor]: { unadj: useUnadj ? 100 : 0, adj: useUnadj ? 0 : 100 },
+              };
+              continue;
+            }
+          }
+        }
+        next[rk] = { ...preset };
+      }
     }
-    persistNow(next, {});
+    persistNow(next, nextExtra);
   };
 
   const setDefaultAdjusted = () => {
@@ -572,9 +598,36 @@ export function LayerElBlendMatrix({
     const zeroPrimary: ElWeights = { unadj: 0, adj: 0, burn: 0, pareto: 0 };
     const next: Record<string, ElWeights> = {};
     const nextExtra: ExtraModelWeightsMap = {};
+    const targetModel = activeSecondaryModels.find((m) => m.id === modelId);
     for (const layer of layers) {
       for (const peril of shownPerils) {
         const rk = weightKey(layer.layerId, peril);
+        const targetEl = targetModel?.elByLayerPeril?.[rk]?.[kind] ?? null;
+        if (pct === 100 && targetEl == null) {
+          // Automatically fill unmodelled peril gaps from an available model so the UI
+          // explicitly reflects the exact weights feeding Deal Analytics.
+          const primaryEls = perilElsFor(layer, peril, models, catRows);
+          if (primaryEls[kind] != null) {
+            next[rk] = applySourcePreset(kind, 100);
+            continue;
+          }
+          if (primaryEls.adj != null) {
+            next[rk] = applySourcePreset('adj', 100);
+            continue;
+          }
+          const otherModel = activeSecondaryModels.find(
+            (m) => m.id !== modelId && (m.elByLayerPeril?.[rk]?.[kind] ?? m.elByLayerPeril?.[rk]?.adj) != null,
+          );
+          if (otherModel) {
+            const oEl = otherModel.elByLayerPeril?.[rk];
+            const useUnadj = kind === 'unadj' && oEl?.unadj != null;
+            next[rk] = { ...zeroPrimary };
+            nextExtra[rk] = {
+              [otherModel.id]: { unadj: useUnadj ? 100 : 0, adj: useUnadj ? 0 : 100 },
+            };
+            continue;
+          }
+        }
         next[rk] = { ...zeroPrimary };
         nextExtra[rk] = { [modelId]: { unadj: kind === 'unadj' ? pct : 0, adj: kind === 'adj' ? pct : 0 } };
       }

@@ -187,8 +187,7 @@ function RegionPerilTable({
   );
 }
 
-/** Lines to expand. One contributor, or none, stays a plain row. */
-export function contributionLines(
+function collectPrimaryLines(
   unadj: readonly RegionPerilContribution[] | undefined,
   adj: readonly RegionPerilContribution[] | undefined,
 ): ContributionLine[] {
@@ -207,10 +206,18 @@ export function contributionLines(
       shareA: row.share,
     });
   }
-  if (byKey.size < 2) return [];
   return [...byKey.values()].sort(
     (a, b) => (b.elA ?? b.elU ?? 0) - (a.elA ?? a.elU ?? 0) || a.regionPeril.localeCompare(b.regionPeril),
   );
+}
+
+/** Lines to expand. One contributor, or none, stays a plain row. */
+export function contributionLines(
+  unadj: readonly RegionPerilContribution[] | undefined,
+  adj: readonly RegionPerilContribution[] | undefined,
+): ContributionLine[] {
+  const lines = collectPrimaryLines(unadj, adj);
+  return lines.length < 2 ? [] : lines;
 }
 
 function lossFmt(nodeType: string) {
@@ -249,8 +256,20 @@ export function ReviewStatRows({
     <>
       {rows.map(({ u, a, layerCode }) => {
         const fmtLoss = lossFmt(u.nodeType);
-        const lines = contributionLines(u.contributions, a.contributions);
-        const open = lines.length > 1 && openIds.has(u.nodeId);
+        const primaryLines = collectPrimaryLines(u.contributions, a.contributions);
+        const unionKeys = new Set(primaryLines.map((l) => l.regionPeril));
+        for (const mc of cols.slice(1)) {
+          if (!mc.active) continue;
+          const nodeData = mc.byNodeId?.[u.nodeId];
+          for (const c of nodeData?.contributionsU ?? []) {
+            if (c.regionPeril && c.el > 0) unionKeys.add(c.regionPeril);
+          }
+          for (const c of nodeData?.contributionsA ?? []) {
+            if (c.regionPeril && c.el > 0) unionKeys.add(c.regionPeril);
+          }
+        }
+        const canExpand = unionKeys.size > 1;
+        const open = canExpand && openIds.has(u.nodeId);
         return (
           <Fragment key={u.nodeId}>
             <tr
@@ -267,7 +286,7 @@ export function ReviewStatRows({
                 }}
               >
                 <span className="review-node-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  {lines.length > 1 ? (
+                  {canExpand ? (
                     <button
                       type="button"
                       className="review-contrib-toggle"
@@ -310,7 +329,7 @@ export function ReviewStatRows({
             {open ? (
               <tr className="review-contrib-row" data-testid={`region-peril-breakdown-${u.nodeId}`}>
                 <td colSpan={totalColSpan}>
-                  <RegionPerilTable lines={lines} fmtLoss={fmtLoss} modelColumns={cols} nodeId={u.nodeId} />
+                  <RegionPerilTable lines={primaryLines} fmtLoss={fmtLoss} modelColumns={cols} nodeId={u.nodeId} />
                 </td>
               </tr>
             ) : null}
