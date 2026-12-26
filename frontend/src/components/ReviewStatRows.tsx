@@ -8,8 +8,16 @@ export interface ReviewModelColumn {
   id: string;
   label: string;
   active: boolean;
-  /** Optional per-node metrics for secondary/additional model views (falls back to row u/a for primary). */
-  byNodeId?: Record<string, { elU: number | null; elA: number | null }>;
+  /** Real Rust DAG per-node metrics & region-peril contributions for additional model views. */
+  byNodeId?: Record<
+    string,
+    {
+      elU: number | null;
+      elA: number | null;
+      contributionsU?: readonly RegionPerilContribution[];
+      contributionsA?: readonly RegionPerilContribution[];
+    }
+  >;
 }
 
 export interface ReviewStatRow {
@@ -30,12 +38,46 @@ export interface ContributionLine {
 function RegionPerilTable({
   lines,
   fmtLoss,
+  modelColumns,
+  nodeId,
 }: {
   lines: ContributionLine[];
   fmtLoss: (value: number | null, digits: number) => string;
+  modelColumns?: readonly ReviewModelColumn[];
+  nodeId?: string;
 }) {
   const [sort, setSort] = useState<TableSort | null>(null);
-  const sorted = sortBy(lines, sort, (line, column) => {
+  const activeModels = (modelColumns ?? []).filter((m) => m.active);
+  const multiModel = activeModels.length > 1 && Boolean(nodeId);
+
+  // Merge all region-peril keys across primary + any additional active models
+  const extraByModel = activeModels.slice(1).map((m) => {
+    const nodeData = nodeId ? m.byNodeId?.[nodeId] : undefined;
+    const uMap = new Map<string, number>();
+    const aMap = new Map<string, number>();
+    for (const r of nodeData?.contributionsU ?? []) {
+      if (r.regionPeril && r.el > 0) uMap.set(r.regionPeril, r.el);
+    }
+    for (const r of nodeData?.contributionsA ?? []) {
+      if (r.regionPeril && r.el > 0) aMap.set(r.regionPeril, r.el);
+    }
+    return { id: m.id, label: m.label, uMap, aMap };
+  });
+
+  const mergedLines: ContributionLine[] = (() => {
+    if (!multiModel) return lines;
+    const byKey = new Map<string, ContributionLine>(lines.map((l) => [l.regionPeril, l]));
+    for (const em of extraByModel) {
+      for (const rp of new Set([...em.uMap.keys(), ...em.aMap.keys()])) {
+        if (!byKey.has(rp)) {
+          byKey.set(rp, { regionPeril: rp, elU: null, elA: null, shareA: null });
+        }
+      }
+    }
+    return [...byKey.values()];
+  })();
+
+  const sorted = sortBy(mergedLines, sort, (line, column) => {
     if (column === 'peril') return line.regionPeril;
     if (column === 'elU') return line.elU;
     if (column === 'elA') return line.elA;
@@ -45,6 +87,67 @@ function RegionPerilTable({
     if (column === 'share') return line.shareA;
     return null;
   });
+
+  if (multiModel) {
+    return (
+      <table className="review-contrib">
+        <thead>
+          <tr>
+            <SortableTh column="peril" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))} rowSpan={2} style={{ verticalAlign: 'bottom' }}>
+              Region / peril
+            </SortableTh>
+            {activeModels.map((m) => (
+              <th
+                key={m.id}
+                colSpan={2}
+                style={{
+                  textAlign: 'center',
+                  borderBottom: '1px solid var(--border-strong)',
+                  borderLeft: '1px solid var(--border)',
+                }}
+              >
+                {m.label}
+              </th>
+            ))}
+          </tr>
+          <tr>
+            <SortableTh column="elU" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))} className="num" style={{ borderLeft: '1px solid var(--border)' }}>
+              EL U
+            </SortableTh>
+            <SortableTh column="elA" sort={sort} onSort={(column) => setSort((current) => toggleSort(current, column))} className="num">
+              EL A
+            </SortableTh>
+            {extraByModel.map((em) => (
+              <Fragment key={em.id}>
+                <th className="num" style={{ borderLeft: '1px solid var(--border)' }}>EL U</th>
+                <th className="num">EL A</th>
+              </Fragment>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {sorted.map((line) => (
+            <tr key={line.regionPeril} data-testid="region-peril-contrib">
+              <td>{line.regionPeril}</td>
+              <td className="num" style={{ borderLeft: '1px solid var(--border)' }}>{fmtLoss(line.elU, 3)}</td>
+              <td className="num" style={{ fontWeight: 600 }}>{fmtLoss(line.elA, 3)}</td>
+              {extraByModel.map((em) => (
+                <Fragment key={em.id}>
+                  <td className="num" style={{ borderLeft: '1px solid var(--border)' }}>
+                    {fmtLoss(em.uMap.get(line.regionPeril) ?? null, 3)}
+                  </td>
+                  <td className="num" style={{ fontWeight: 600 }}>
+                    {fmtLoss(em.aMap.get(line.regionPeril) ?? null, 3)}
+                  </td>
+                </Fragment>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    );
+  }
+
   return (
     <table className="review-contrib">
       <thead>
@@ -207,7 +310,7 @@ export function ReviewStatRows({
             {open ? (
               <tr className="review-contrib-row" data-testid={`region-peril-breakdown-${u.nodeId}`}>
                 <td colSpan={totalColSpan}>
-                  <RegionPerilTable lines={lines} fmtLoss={fmtLoss} />
+                  <RegionPerilTable lines={lines} fmtLoss={fmtLoss} modelColumns={cols} nodeId={u.nodeId} />
                 </td>
               </tr>
             ) : null}

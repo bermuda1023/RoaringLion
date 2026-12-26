@@ -692,11 +692,16 @@ def update_programme_uplifts(
 
 
 @app.post("/api/programmes/{programme_id}/evaluate", response_model=DagEvalResponse)
-def evaluate_programme(programme_id: str) -> DagEvalResponse:
+def evaluate_programme(
+    programme_id: str,
+    sim_set_id: str | None = Query(default=None, alias="simSetId"),
+) -> DagEvalResponse:
     with heavy_eval():
         c = CONTRACT_STORE.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
+        if sim_set_id and sim_set_id.strip():
+            c = c.model_copy(update={"sim_set_id": sim_set_id.strip()})
         try:
             resp, _, _ = _evaluate_contract(c, LINEAGE)
         except ValueError as exc:

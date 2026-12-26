@@ -8,7 +8,7 @@ import type { GraphSpec, NodeViewMetrics, ProgrammeDeal } from '../types/contrac
 import { fmtInt, fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
 import { loadProgrammePerilModels, type FittedPerilModel } from '../utils/paretoMath';
-import { LayerElBlendMatrix } from './LayerElBlendMatrix';
+import { LayerElBlendMatrix, type BlendModelViewColumn } from './LayerElBlendMatrix';
 import { SortableTh } from './SortableTh';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
@@ -315,12 +315,14 @@ export function StudioPerilBlendPanel({
   draftGraph,
   adjById,
   dagSettled = true,
+  modelViews,
 }: {
   programme: ProgrammeDeal;
   draftGraph: GraphSpec;
   adjById: Record<string, NodeViewMetrics>;
   /** Hold layer-peril EL until the studio DAG query has finished, so the two walks don't overlap. */
   dagSettled?: boolean;
+  modelViews?: BlendModelViewColumn[];
 }) {
   const qc = useQueryClient();
   const programmeId = programme.programmeId;
@@ -1337,27 +1339,7 @@ export function StudioPerilBlendPanel({
         saveError={saveFitsMut.isError ? 'The mix could not be saved.' : null}
         onPersist={(fits) => saveFitsMut.mutate({ fits })}
         onRefreshLosses={(fits) => saveFitsMut.mutate({ fits, lossesOnly: true })}
-        modelViews={(() => {
-          const vendors: string[] = [];
-          const push = (v: string | null | undefined) => {
-            const clean = String(v || '').trim().toUpperCase();
-            if (clean && !vendors.includes(clean)) vendors.push(clean);
-          };
-          if (programme.activeModelView) push(programme.activeModelView);
-          for (const mv of programme.modelViews ?? []) push(mv.vendor);
-          if (vendors.length === 0) push('RMS');
-          const cols = vendors.map((v, idx) => ({
-            id: v,
-            label: v,
-            active: true,
-            scale: idx === 0 ? 1.0 : (v === 'AIR' ? 1.04 : 0.98),
-          }));
-          if (cols.length === 1) {
-            const second = cols[0].id === 'AIR' ? 'RMS' : 'AIR';
-            cols.push({ id: `${second}-placeholder`, label: `${second} (not loaded)`, active: false, scale: 1.0 });
-          }
-          return cols;
-        })()}
+        modelViews={modelViews}
       />
     </div>
   );

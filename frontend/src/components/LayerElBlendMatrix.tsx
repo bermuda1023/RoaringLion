@@ -28,7 +28,8 @@ export interface BlendModelViewColumn {
   id: string;
   label: string;
   active: boolean;
-  scale?: number;
+  /** Real Rust-evaluated per-layer-peril ELs (keyed by `weightKey(layerId, peril)`). */
+  elByLayerPeril?: Record<string, { unadj: number | null; adj: number | null }>;
 }
 
 type Layout = 'matrix' | 'layers';
@@ -101,9 +102,9 @@ function MixCells({
     for (const m of extraModels) {
       if (!m.active) continue;
       const ew = extraModelWeights[m.id];
-      const sc = m.scale ?? 1.0;
-      if (!add(ew?.unadj ?? 0, els.unadj != null ? els.unadj * sc : null)) return null;
-      if (!add(ew?.adj ?? 0, els.adj != null ? els.adj * sc : null)) return null;
+      const realEl = m.elByLayerPeril?.[weightKey(layer.layerId, peril)];
+      if (!add(ew?.unadj ?? 0, realEl?.unadj ?? null)) return null;
+      if (!add(ew?.adj ?? 0, realEl?.adj ?? null)) return null;
     }
     return sum;
   })();
@@ -157,9 +158,9 @@ function MixCells({
       })}
       {extraModels.map((m) => {
         const ew = extraModelWeights[m.id] ?? { unadj: 0, adj: 0 };
-        const sc = m.scale ?? 1.0;
-        const mUnadj = m.active && els.unadj != null ? els.unadj * sc : null;
-        const mAdj = m.active && els.adj != null ? els.adj * sc : null;
+        const realEl = m.active ? m.elByLayerPeril?.[weightKey(layer.layerId, peril)] : undefined;
+        const mUnadj = realEl?.unadj ?? null;
+        const mAdj = realEl?.adj ?? null;
         return (
           <Fragment key={m.id}>
             {(['unadj', 'adj'] as const).map((kind) => {
@@ -287,7 +288,7 @@ export function LayerElBlendMatrix({
     () =>
       modelViews && modelViews.length > 0
         ? modelViews
-        : [{ id: 'RMS', label: 'RMS', active: true, scale: 1.0 }],
+        : [{ id: 'RMS', label: 'RMS', active: true }],
     [modelViews],
   );
   const [extraWeights, setExtraWeights] = useState<Record<string, Record<string, { unadj: number; adj: number }>>>({});

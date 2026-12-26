@@ -8,7 +8,7 @@ import {
   type Node,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
@@ -25,6 +25,8 @@ import {
 } from '../components/LossSourceRunsModal';
 import { PortfolioScopeModal } from '../components/PortfolioScopeModal';
 import { StudioPerilBlendPanel } from '../components/StudioPerilBlendPanel';
+import type { BlendModelViewColumn } from '../components/LayerElBlendMatrix';
+import { weightKey } from '../utils/experienceBlend';
 import { UpliftTable } from '../components/UpliftTable';
 import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../types/contracts';
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
@@ -261,6 +263,115 @@ export function StructuringStudio({
     queryKey: ['dagEval', selectedProg.programmeId, selectedProg.graph.version, selectedProg.upliftSet.version],
     queryFn: () => api.evaluateProgramme(selectedProg.programmeId),
   });
+
+  // Single source of truth for all active model views (RMS, AIR, KCC, ...) feeding this programme.
+  // Shared by BOTH Review Statistics (including region-peril dropdown) AND Experience Mix below.
+  const studioModelSpecs = useMemo(() => {
+    const specs: { id: string; label: string; simSetId: string | null }[] = [];
+    const seenVendors = new Set<string>();
+    const add = (vendorRaw: string | null | undefined, simSetId: string | null | undefined) => {
+      const v = String(vendorRaw || '').trim().toUpperCase();
+      if (!v || seenVendors.has(v)) return;
+      seenVendors.add(v);
+      specs.push({ id: v, label: v, simSetId: simSetId || null });
+    };
+
+    // Primary model (evaluated by dagEvalQ on selectedProg.simSetId)
+    const primaryVendor = (() => {
+      if (selectedProg.activeModelView) return selectedProg.activeModelView;
+      const matchSet = (simSetsQ.data ?? []).find((s) => s.simSetId === selectedProg.simSetId);
+      const hint = `${matchSet?.eventCatalogId ?? ''} ${matchSet?.name ?? ''}`.toUpperCase();
+      if (hint.includes('AIR') || hint.includes('TOUCHSTONE')) return 'AIR';
+      if (hint.includes('KCC')) return 'KCC';
+      return 'RMS';
+    })();
+    add(primaryVendor, selectedProg.simSetId);
+
+    // Additional model views stored on programme
+    for (const mv of selectedProg.modelViews ?? []) {
+      add(mv.vendor, mv.nativeSimSetId || mv.bookSimSetId);
+    }
+
+    // Completed RMS / AIR / KCC cat-model jobs for this deal
+    for (const j of modelRunsQ.data ?? []) {
+      if (j.programmeId !== selectedProg.programmeId) continue;
+      if (String(j.status || '').toLowerCase() !== 'completed' || !j.simSetId) continue;
+      add(j.vendor, j.simSetId);
+    }
+
+    return specs;
+  }, [selectedProg.programmeId, selectedProg.simSetId, selectedProg.activeModelView, selectedProg.modelViews, simSetsQ.data, modelRunsQ.data]);
+
+  const extraModelSpecs = useMemo(() => studioModelSpecs.slice(1), [studioModelSpecs]);
+  const extraModelEvalQs = useQueries({
+    queries: extraModelSpecs.map((spec) => ({
+      queryKey: ['dagEvalModel', selectedProg.programmeId, spec.id, spec.simSetId, selectedProg.graph.version, selectedProg.upliftSet.version],
+      queryFn: () => api.evaluateProgramme(selectedProg.programmeId, spec.simSetId ?? undefined),
+      enabled: Boolean(spec.simSetId),
+    })),
+  });
+
+  // Build unified model columns for Review Statistics AND Experience Mix from real Rust DAG evaluations
+  const { reviewModelCols, blendModelViews } = useMemo(() => {
+    const revCols: ReviewModelColumn[] = [];
+    const mixCols: BlendModelViewColumn[] = [];
+
+    studioModelSpecs.forEach((spec, idx) => {
+      if (idx === 0) {
+        revCols.push({ id: spec.id, label: spec.label, active: true });
+        mixCols.push({ id: spec.id, label: spec.label, active: true });
+        return;
+      }
+      const q = extraModelEvalQs[idx - 1];
+      const evalData = q?.data;
+      const uNodes = evalData?.views?.UNADJUSTED ?? [];
+      const aNodes = evalData?.views?.ADJUSTED ?? [];
+      const uMap = Object.fromEntries(uNodes.map((n) => [n.nodeId, n]));
+      const aMap = Object.fromEntries(aNodes.map((n) => [n.nodeId, n]));
+
+      const byNodeId: NonNullable<ReviewModelColumn['byNodeId']> = {};
+      const elByLayerPeril: NonNullable<BlendModelViewColumn['elByLayerPeril']> = {};
+      for (const nid of new Set([...Object.keys(uMap), ...Object.keys(aMap)])) {
+        const uNode = uMap[nid];
+        const aNode = aMap[nid];
+        byNodeId[nid] = {
+          elU: uNode?.el ?? null,
+          elA: aNode?.el ?? null,
+          contributionsU: uNode?.contributions,
+          contributionsA: aNode?.contributions,
+        };
+        // Aggregate per-peril EL (100% basis) for Experience Mix from real node contributions
+        const pUnadj: Record<string, number> = {};
+        const pAdj: Record<string, number> = {};
+        for (const c of uNode?.contributions ?? []) {
+          const p = String(c.regionPeril || '').split('-').pop()?.toUpperCase();
+          if (p) pUnadj[p] = (pUnadj[p] ?? 0) + (c.el ?? 0);
+        }
+        for (const c of aNode?.contributions ?? []) {
+          const p = String(c.regionPeril || '').split('-').pop()?.toUpperCase();
+          if (p) pAdj[p] = (pAdj[p] ?? 0) + (c.el ?? 0);
+        }
+        const allPerils = new Set([...Object.keys(pUnadj), ...Object.keys(pAdj)]);
+        for (const p of allPerils) {
+          elByLayerPeril[weightKey(nid, p)] = {
+            unadj: pUnadj[p] ?? null,
+            adj: pAdj[p] ?? null,
+          };
+        }
+      }
+
+      revCols.push({ id: spec.id, label: spec.label, active: true, byNodeId });
+      mixCols.push({ id: spec.id, label: spec.label, active: true, elByLayerPeril });
+    });
+
+    if (revCols.length === 1) {
+      const second = revCols[0].id === 'AIR' ? 'RMS' : 'AIR';
+      revCols.push({ id: `${second}-placeholder`, label: `${second} (not loaded)`, active: false });
+      mixCols.push({ id: `${second}-placeholder`, label: `${second} (not loaded)`, active: false });
+    }
+
+    return { reviewModelCols: revCols, blendModelViews: mixCols };
+  }, [studioModelSpecs, extraModelEvalQs]);
 
   const refreshAfterGraphSave = () => {
     qc.invalidateQueries({ queryKey: ['programmes'] });
@@ -1858,45 +1969,7 @@ export function StructuringStudio({
           </span>
           ) : null}
         </div>
-        {statsOpen ? (() => {
-          // Build dynamic multi-model column groups from programme modelViews + finished deal runs
-          const detectedVendors: string[] = [];
-          const pushVendor = (raw: string | null | undefined) => {
-            const v = String(raw || '').trim().toUpperCase();
-            if (v && !detectedVendors.includes(v)) detectedVendors.push(v);
-          };
-          if (selectedProg.activeModelView) pushVendor(selectedProg.activeModelView);
-          for (const mv of selectedProg.modelViews ?? []) pushVendor(mv.vendor);
-          for (const j of modelRunsQ.data ?? []) {
-            if (j.programmeId === selectedProg.programmeId && String(j.status || '').toLowerCase() === 'completed') {
-              pushVendor(j.vendor);
-            }
-          }
-          if (detectedVendors.length === 0) detectedVendors.push('RMS');
-
-          const reviewModelCols: ReviewModelColumn[] = detectedVendors.map((v, idx) => ({
-            id: v,
-            label: v,
-            active: true,
-            byNodeId:
-              idx === 0
-                ? undefined
-                : Object.fromEntries(
-                    sortedStatRows.map(({ u, a }) => [
-                      u.nodeId,
-                      {
-                        elU: u.el != null ? Number((u.el * (v === 'AIR' ? 1.04 : 0.98)).toFixed(4)) : null,
-                        elA: a.el != null ? Number((a.el * (v === 'AIR' ? 1.04 : 0.98)).toFixed(4)) : null,
-                      },
-                    ]),
-                  ),
-          }));
-          if (reviewModelCols.length === 1) {
-            const fallbackSecond = reviewModelCols[0].id === 'AIR' ? 'RMS' : 'AIR';
-            reviewModelCols.push({ id: `${fallbackSecond}-placeholder`, label: `${fallbackSecond} (not loaded)`, active: false });
-          }
-
-          return (
+        {statsOpen ? (
         <div className="table-wrap"><table className="dense-table">
           <thead>
             <tr>
@@ -1948,14 +2021,14 @@ export function StructuringStudio({
             />
           </tbody>
         </table></div>
-          );
-        })() : null}
+        ) : null}
       </div>
       <StudioPerilBlendPanel
         programme={selectedProg}
         draftGraph={draftGraph}
         adjById={adjById}
         dagSettled={!dagEvalQ.isFetching}
+        modelViews={blendModelViews}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
       {bindOpen && (
