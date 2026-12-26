@@ -6,7 +6,16 @@ import { MarketingHome } from './marketing/MarketingHome';
 import { isMarketingLocation } from './marketing/location';
 import './index.css';
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      // Mutations explicitly invalidate affected query keys; never re-run heavy
+      // Modal / Rust calculations just because the user switched tabs or windows.
+      refetchOnWindowFocus: false,
+      staleTime: 5 * 60 * 1000,
+    },
+  },
+});
 
 function Root() {
   const [marketing, setMarketing] = useState(() => isMarketingLocation(window.location));

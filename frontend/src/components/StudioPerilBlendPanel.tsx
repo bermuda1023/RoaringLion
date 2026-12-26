@@ -374,7 +374,8 @@ export function StudioPerilBlendPanel({
         return [];
       }
     },
-    staleTime: 30_000,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
     enabled: dagSettled,
   });
   const blendRecalculating = !dagSettled || perilCatElQ.isFetching;

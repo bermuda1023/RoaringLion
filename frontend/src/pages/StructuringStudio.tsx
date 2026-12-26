@@ -402,6 +402,12 @@ export function StructuringStudio({
     return specs;
   }, [draftGraph.nodes, allDealRuns, selectedProg.simSetId, selectedProg.activeModelView]);
 
+  const hasExplicitLossSource = useMemo(
+    () => draftGraph.nodes.some((n) => n.nodeType === 'LOSS_SOURCE' && Array.isArray(n.params.selectedJobIds)),
+    [draftGraph.nodes],
+  );
+  const lossSourceReady = !hasExplicitLossSource || !modelRunsQ.isPending;
+
   const primarySimSetId = studioModelSpecs[0]?.simSetId ?? selectedProg.simSetId ?? undefined;
   const primaryVendor = studioModelSpecs[0]?.label ?? undefined;
   const dagEvalQ = useQuery({
@@ -419,6 +425,9 @@ export function StructuringStudio({
         primarySimSetId && primarySimSetId !== selectedProg.simSetId ? primarySimSetId : undefined,
         primaryVendor,
       ),
+    enabled: lossSourceReady,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
   });
 
   const extraModelSpecs = useMemo(() => studioModelSpecs.slice(1), [studioModelSpecs]);
@@ -426,7 +435,9 @@ export function StructuringStudio({
     queries: extraModelSpecs.map((spec) => ({
       queryKey: ['dagEvalModel', selectedProg.programmeId, spec.id, spec.simSetId, selectedProg.graph.version, selectedProg.upliftSet.version],
       queryFn: () => api.evaluateProgramme(selectedProg.programmeId, spec.simSetId ?? undefined, spec.label),
-      enabled: Boolean(spec.simSetId),
+      enabled: lossSourceReady && Boolean(spec.simSetId),
+      staleTime: Infinity,
+      refetchOnWindowFocus: false,
     })),
   });
 

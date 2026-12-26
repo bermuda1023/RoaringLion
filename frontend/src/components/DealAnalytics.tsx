@@ -276,6 +276,8 @@ export function DealAnalytics({
   const analyticsQ = useQuery({
     queryKey: ['deal-analytics', programmeId],
     queryFn: () => api.getDealAnalytics(programmeId),
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
   });
   const programmeQ = useQuery({
     queryKey: ['programmes', programmeId, 'version'],
