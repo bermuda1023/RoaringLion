@@ -1466,13 +1466,14 @@ def _build_vectors(
             if no_line_held:
                 for entry in p_entries:
                     model = float(np.mean(entry.loss_vec_1x)) if len(entry.loss_vec_1x) else 0.0
+                    entry_src_prog = programmes_by_id.get(getattr(entry, "source_programme_id", "") or "") or p
                     blended_l = _adjusted_mean_el(
                         entry,
                         model,
                         1.0,
                         req.view,
                         fits_by_programme,
-                        active_vendor=getattr(p, "active_model_view", None),
+                        active_vendor=getattr(entry_src_prog, "active_model_view", None),
                     )
                     blend_extra += blended_l - model
                     rip_blend_extra += (
@@ -1481,22 +1482,25 @@ def _build_vectors(
                     )
             else:
                 placed_scale = 1.0 / max(p.signed_line, 1e-6)
+                partly_placed = 0 < len(placed) < len(p_entries)
                 for entry in p_entries:
                     if entry.signed_line <= _UNPLACED_SHARE:
                         continue
                     model = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
                     sh = float(entry.signed_line)
+                    entry_src_prog = programmes_by_id.get(getattr(entry, "source_programme_id", "") or "") or p
                     blended = _adjusted_mean_el(
                         entry,
                         model,
                         sh,
                         req.view,
                         fits_by_programme,
-                        active_vendor=getattr(p, "active_model_view", None),
+                        active_vendor=getattr(entry_src_prog, "active_model_view", None),
                     )
-                    blend_extra += (blended - model) * placed_scale
+                    entry_scale = (1.0 / max(sh, 1e-6)) if partly_placed else placed_scale
+                    blend_extra += (blended - model) * entry_scale
                     blended_rip = _adjusted_mean_rip(entry, float(entry.expected_rip), model, blended, sh, req.view)
-                    rip_blend_extra += (blended_rip - float(entry.expected_rip)) * placed_scale
+                    rip_blend_extra += (blended_rip - float(entry.expected_rip)) * entry_scale
             el_1x = max(0.0, el_model + blend_extra)
             rip_1x = max(0.0, rip_1x + rip_blend_extra)
             p_dir = p.direction.value if hasattr(p.direction, "value") else str(p.direction)

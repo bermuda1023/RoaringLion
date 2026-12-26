@@ -88,17 +88,40 @@ class RollupLayerEntry:
 
 def node_rip_cap_terms(node: Any, limit_1x: float, prem_1x: float) -> tuple[float | None, float]:
     """Return `(max_rip_1x, rip_rate_per_loss)` for `node` on a 100% basis."""
-    if node is None or getattr(node, "node_type", None) != NodeType.OCC_XL:
-        return 0.0, 0.0
+    if node is None:
+        return None, 0.0
+    nt = getattr(node, "node_type", None)
     params = getattr(node, "params", None) or {}
-    rip_rate = _safe_float(params.get("ripRate"), 0.0)
-    raw_reinst = params.get("reinstatements")
-    reinst = _opt_float(raw_reinst)
-    if rip_rate <= 1e-12 or float(prem_1x) <= 1e-12 or (reinst is not None and reinst <= 1e-12):
-        return 0.0, 0.0
-    max_rip = (float(reinst) * rip_rate * float(prem_1x)) if reinst is not None else None
-    per_loss = (rip_rate * float(prem_1x) / float(limit_1x)) if float(limit_1x) > 1e-9 else 0.0
-    return max_rip, per_loss
+    if nt == NodeType.OCC_XL:
+        rip_rate = _safe_float(params.get("ripRate"), 0.0)
+        reinst = None if bool(params.get("reinstatementsUnlimited")) else _opt_float(params.get("reinstatements"))
+        if rip_rate <= 1e-12 or float(prem_1x) <= 1e-12 or (reinst is not None and reinst <= 1e-12):
+            return 0.0, 0.0
+        max_rip = (float(reinst) * rip_rate * float(prem_1x)) if reinst is not None else None
+        per_loss = (rip_rate * float(prem_1x) / float(limit_1x)) if float(limit_1x) > 1e-9 else 0.0
+        return max_rip, per_loss
+    if nt == NodeType.CASCADING_TOWER:
+        subs = params.get("layers", []) or []
+        total_cap = 0.0
+        has_any_rip = False
+        for sub in subs:
+            if not isinstance(sub, dict):
+                continue
+            sr = _safe_float(sub.get("ripRate"), 0.0)
+            sp = _safe_float(sub.get("depositPremium"), 0.0)
+            if sr <= 1e-12 or sp <= 1e-12:
+                continue
+            if bool(sub.get("reinstatementsUnlimited")):
+                return None, 0.0
+            s_reinst = _opt_float(sub.get("reinstatements"))
+            if s_reinst is None:
+                return None, 0.0
+            if s_reinst > 1e-12:
+                has_any_rip = True
+                total_cap += float(s_reinst) * sr * sp
+        return (total_cap, 0.0) if has_any_rip else (None, 0.0)
+    # COMBINATION / other layer nodes can aggregate upstream RIP; do not clamp their scaled RIP to 0.
+    return None, 0.0
 
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)

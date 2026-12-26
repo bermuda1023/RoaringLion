@@ -98,11 +98,28 @@ def _moves_off_adjusted(unadjusted: float, burn: float, pareto: float) -> bool:
     return float(unadjusted) > WEIGHT_EPS or float(burn) > WEIGHT_EPS or float(pareto) > WEIGHT_EPS
 
 
+def _norm_vendor(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = (raw.value if hasattr(raw, "value") else str(raw)).strip().upper()
+    return s or None
+
+
+def _norm_peril_code(code: str) -> str:
+    p = str(code or "").strip().upper()
+    if p == "SCS":
+        return "CS"
+    if p == "FR":
+        return "WF"
+    return p
+
+
 def peril_el_from_events(
     events: Any,
     rp_ids: Any,
     num_trials: int,
     share: float,
+    rp_keys: Sequence[str] | None = None,
 ) -> tuple[float, dict[str, float]]:
     """100% expected loss by peril code from one layer's year-event stream."""
     by_peril: dict[str, float] = {}
@@ -115,10 +132,13 @@ def peril_el_from_events(
     nz = np.flatnonzero(ev_arr > 1e-12)
     if nz.size == 0:
         return 0.0, by_peril
+    keys = rp_keys if rp_keys is not None else REGION_PERILS
     denom = float(max(1, num_trials)) * (share if share > 1e-6 else 1.0)
     for rp_idx in np.unique(ids[nz]):
-        if 0 <= int(rp_idx) < len(REGION_PERILS):
-            peril_code = REGION_PERILS[int(rp_idx)].rsplit("-", 1)[-1].upper()
+        idx_int = int(rp_idx)
+        if 0 <= idx_int < len(keys):
+            raw_k = str(keys[idx_int])
+            peril_code = _norm_peril_code(raw_k.rsplit("-", 1)[-1] if "-" in raw_k else raw_k)
         else:
             peril_code = "OTHER"
         mask = ids[nz] == rp_idx
@@ -181,14 +201,14 @@ def _row_delta(fit: Any, share: float, active_vendor: str | None = None) -> floa
     adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
     burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
     pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
-    prim_v = (str(getattr(fit, "primary_vendor", "") or "").strip().upper()) or None
-    act_v = (str(active_vendor or "").strip().upper()) or None
+    prim_v = _norm_vendor(getattr(fit, "primary_vendor", None))
+    act_v = _norm_vendor(active_vendor)
     extras = list(getattr(fit, "extra_models", None) or [])
     extra_pieces: list[tuple[float, Any]] = []
     extra_w_sum = 0.0
     extra_by_vendor: dict[str, Any] = {}
     for em in extras:
-        ev = str(getattr(em, "vendor", "") or "").strip().upper()
+        ev = _norm_vendor(getattr(em, "vendor", None))
         if prim_v and ev == prim_v:
             continue
         if ev:
@@ -202,7 +222,7 @@ def _row_delta(fit: Any, share: float, active_vendor: str | None = None) -> floa
     total_w = unadj_w + adj_w + burn_w + pareto_w + extra_w_sum
     if abs(total_w - 1.0) > WEIGHT_EPS:
         return None
-    vendor_switched = bool(act_v and prim_v and act_v != prim_v and len(extra_by_vendor) > 0 and adj_w > WEIGHT_EPS)
+    vendor_switched = bool(act_v and prim_v and act_v != prim_v and act_v in extra_by_vendor and adj_w > WEIGHT_EPS)
     if not (_moves_off_adjusted(unadj_w, burn_w, pareto_w) or extra_w_sum > WEIGHT_EPS or vendor_switched):
         return None
     pieces: list[tuple[float, Any]] = [
@@ -215,17 +235,19 @@ def _row_delta(fit: Any, share: float, active_vendor: str | None = None) -> floa
     # A missing source is not a zero loss. The active vendor's adjusted snapshot is the baseline for the delta.
     if any(weight > WEIGHT_EPS and value is None for weight, value in pieces):
         return None
-    baseline_raw = getattr(fit, "cat_model_el_100_m", None)
+    prim_adj_raw = getattr(fit, "cat_model_el_100_m", None)
+    baseline_raw = prim_adj_raw
     if act_v and prim_v and act_v != prim_v:
         matched_em = extra_by_vendor.get(act_v)
         if matched_em is not None and getattr(matched_em, "cat_model_el_100_m", None) is not None:
             baseline_raw = getattr(matched_em, "cat_model_el_100_m", None)
         else:
-            baseline_raw = None
+            # Active vendor did not model this peril (or was not saved in extras); fall back to primary if bridged.
+            baseline_raw = prim_adj_raw
     # When the primary rollup vendor did not model this peril at all (baseline_raw is None),
     # the composite rollup YELT bridged this peril from the first secondary vendor that modelled it.
-    if baseline_raw is None and extras:
-        for em in extras:
+    if baseline_raw is None and extra_by_vendor:
+        for em in extra_by_vendor.values():
             em_adj = getattr(em, "cat_model_el_100_m", None)
             if em_adj is not None:
                 baseline_raw = em_adj
@@ -398,7 +420,11 @@ def load_fit_map(programme_ids: Any) -> dict[str, list[Any]]:
     return out
 
 
-def active_experience_mix(programme_id: str | None, fits: Sequence[Any] | None = None) -> bool:
+def active_experience_mix(
+    programme_id: str | None,
+    fits: Sequence[Any] | None = None,
+    active_vendor: str | None = None,
+) -> bool:
     rows = fits
     if rows is None:
         if not programme_id:
@@ -408,7 +434,7 @@ def active_experience_mix(programme_id: str | None, fits: Sequence[Any] | None =
         except SQLAlchemyError:
             return False
     for fit in rows:
-        if _row_delta(fit, 1.0) is not None:
+        if _row_delta(fit, 1.0, active_vendor=active_vendor) is not None:
             return True
     return False
 
@@ -442,23 +468,22 @@ def refresh_saved_peril_el_snapshots(
         from app.models.enums import ViewOfRisk
         from app.services.contracts import contract_to_programme_deal
         from app.services.lineage import LineageRegistry
-        from app.services.vendor_yelts import collect_ticked_runs
+        from app.services.vendor_yelts import collect_ticked_runs, peril_of_rp_key, rp_keys_for
 
         sel = collect_ticked_runs(c)
+        # Only evaluate vendors that actually have a real loss source on this contract so an unticked
+        # vendor is never silently overwritten with the primary vendor's ELs.
         vendors_to_eval: list[str | None] = []
         if sel.has_explicit and not sel.is_empty and sel.ordered_vendors:
             vendors_to_eval = list(sel.ordered_vendors)
         else:
-            raw_av = getattr(c, "active_model_view", None)
-            av = (raw_av.value if hasattr(raw_av, "value") else str(raw_av or "")).strip().upper() or None
+            av = _norm_vendor(getattr(c, "active_model_view", None))
             vendors_to_eval = [av]
-        for f in existing:
-            if f.primary_vendor and f.primary_vendor.upper() not in [v for v in vendors_to_eval if v]:
-                vendors_to_eval.append(f.primary_vendor.upper())
-            for em in f.extra_models or []:
-                ev = em.vendor.strip().upper()
-                if ev and ev not in [v for v in vendors_to_eval if v]:
-                    vendors_to_eval.append(ev)
+            for mv in list(getattr(c, "model_views", None) or []):
+                mv_v = _norm_vendor(getattr(mv, "vendor", None))
+                mv_sid = str(getattr(mv, "native_sim_set_id", "") or getattr(mv, "sim_set_id", "") or "").strip()
+                if mv_v and mv_sid and mv_v not in [v for v in vendors_to_eval if v]:
+                    vendors_to_eval.append(mv_v)
 
         base_trials = 100_000
         try:
@@ -471,8 +496,8 @@ def refresh_saved_peril_el_snapshots(
         except Exception:
             pass
 
-        # vendor_key -> layer_id -> (unadj_by_peril, adj_by_peril)
-        peril_els_by_vendor: dict[str, dict[str, tuple[dict[str, float], dict[str, float]]]] = {}
+        # vendor_key -> (modelled_perils_set, {layer_id -> (unadj_by_peril, adj_by_peril)})
+        peril_els_by_vendor: dict[str, tuple[set[str], dict[str, tuple[dict[str, float], dict[str, float]]]]] = {}
         primary_key = (vendors_to_eval[0] or "PRIMARY").upper()
 
         for v in vendors_to_eval:
@@ -481,10 +506,17 @@ def refresh_saved_peril_el_snapshots(
                 continue
             prog = contract_to_programme_deal(
                 c,
-                requested_vendor=v if (sel.has_explicit and v) else None,
+                requested_vendor=v,
                 sim_store=sim_store,
             )
             yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=base_trials)
+            y_rp_keys = rp_keys_for(yelt)
+            modelled_set = {
+                peril_of_rp_key(y_rp_keys[int(i)])
+                for i in np.unique(np.asarray(yelt.rp_ids))
+                if 0 <= int(i) < len(y_rp_keys)
+            }
+            modelled_set.discard("")
             _, vecs = evaluate_programme_dag(
                 prog,
                 yelt,
@@ -505,40 +537,50 @@ def refresh_saved_peril_el_snapshots(
                     eff_share = 1.0
                 if eff_share <= 1e-6:
                     eff_share = 1.0
-                _, adj_by = peril_el_from_events(ev_adj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share)
-                _, unadj_by = peril_el_from_events(ev_unadj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share)
+                _, adj_by = peril_el_from_events(
+                    ev_adj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys
+                )
+                _, unadj_by = peril_el_from_events(
+                    ev_unadj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys
+                )
                 layer_map[node.node_id] = (unadj_by, adj_by)
-            peril_els_by_vendor[v_key] = layer_map
+            peril_els_by_vendor[v_key] = (modelled_set, layer_map)
 
         updates: list[LayerPerilElFitItem] = []
         for f in existing:
-            p_code = f.peril.strip().upper()
-            f_pv = (f.primary_vendor or primary_key).upper()
-            pv_map = peril_els_by_vendor.get(f_pv) or peril_els_by_vendor.get(primary_key) or {}
+            p_code = _norm_peril_code(f.peril)
+            f_pv = (_norm_vendor(f.primary_vendor) or primary_key).upper()
+            pv_entry = peril_els_by_vendor.get(f_pv) or peril_els_by_vendor.get(primary_key)
+            if pv_entry is None:
+                continue
+            pv_modelled, pv_map = pv_entry
+            if f.layer_id not in pv_map:
+                continue
             p_unadj_by, p_adj_by = pv_map.get(f.layer_id, ({}, {}))
+            p_has_peril = p_code in pv_modelled
             next_extras: list[ExtraModelBlendEntry] = []
-            for v_key, l_map in peril_els_by_vendor.items():
+            for v_key, (v_modelled, l_map) in peril_els_by_vendor.items():
                 if v_key in (f_pv, "PRIMARY"):
                     continue
                 eu_by, ea_by = l_map.get(f.layer_id, ({}, {}))
+                v_has_peril = (f.layer_id in l_map) and (p_code in v_modelled)
                 next_extras.append(
                     ExtraModelBlendEntry(
                         vendor=v_key,
-                        unadjusted_el_100_m=float(eu_by.get(p_code, 0.0)) if f.layer_id in l_map else None,
-                        cat_model_el_100_m=float(ea_by.get(p_code, 0.0)) if f.layer_id in l_map else None,
+                        unadjusted_el_100_m=float(eu_by.get(p_code, 0.0)) if v_has_peril else None,
+                        cat_model_el_100_m=float(ea_by.get(p_code, 0.0)) if v_has_peril else None,
                     )
                 )
-            if f.layer_id in pv_map:
-                updates.append(
-                    LayerPerilElFitItem(
-                        layer_id=f.layer_id,
-                        peril=p_code,
-                        primary_vendor=None if f_pv == "PRIMARY" else f_pv,
-                        unadjusted_el_100_m=float(p_unadj_by.get(p_code, 0.0)),
-                        cat_model_el_100_m=float(p_adj_by.get(p_code, 0.0)),
-                        extra_models=next_extras,
-                    )
+            updates.append(
+                LayerPerilElFitItem(
+                    layer_id=f.layer_id,
+                    peril=p_code,
+                    primary_vendor=None if f_pv == "PRIMARY" else f_pv,
+                    unadjusted_el_100_m=float(p_unadj_by.get(p_code, 0.0)) if p_has_peril else None,
+                    cat_model_el_100_m=float(p_adj_by.get(p_code, 0.0)) if p_has_peril else None,
+                    extra_models=next_extras,
                 )
+            )
         if updates:
             save_layer_peril_fits(programme_id, updates, losses_only=True)
     except Exception:

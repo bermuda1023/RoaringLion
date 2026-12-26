@@ -191,6 +191,14 @@ def apply_deal_view(
         keys = rp_keys_for(yelt)
         key_index = {k: i for i, k in enumerate(keys)}
         out = np.array(yelt.losses, dtype=np.float64, copy=True)
+        def _norm_p_code(raw_k: str) -> str:
+            pc = raw_k.rsplit("-", 1)[-1].upper() if "-" in raw_k else raw_k.upper()
+            if pc == "SCS":
+                return "CS"
+            if pc == "FR":
+                return "WF"
+            return pc
+
         for src_vendor in sorted(set(pvm.values())):
             v_rules = _rules_for_vendor(uplift_set.rules, src_vendor)
             if not v_rules:
@@ -198,7 +206,7 @@ def apply_deal_view(
             allowed_rp_ids = [
                 idx
                 for idx, k in enumerate(keys)
-                if pvm.get(k.rsplit("-", 1)[-1].upper() if "-" in k else k.upper()) == src_vendor
+                if pvm.get(_norm_p_code(k)) == src_vendor
             ]
             if not allowed_rp_ids:
                 continue
@@ -751,7 +759,7 @@ def evaluate_programme_dag(
                             yelt_rp_keys = rp_keys_for(yelt)
                             mask = None
                             if isinstance(raw_perils, list) and len(raw_perils) > 0:
-                                norm_p = lambda p: "CS" if p == "SCS" else p
+                                norm_p = lambda p: "CS" if p == "SCS" else ("WF" if p == "FR" else p)
                                 allowed_p = {
                                     norm_p(str(p).strip().upper())
                                     for p in raw_perils
@@ -763,7 +771,7 @@ def evaluate_programme_dag(
                                         if norm_p(key.rsplit("-", 1)[-1].upper()) in allowed_p
                                     ]
                                     mask = np.isin(yelt.rp_ids, allowed_ids)
-                            elif isinstance(explicit_files, list) and len(explicit_files) > 0:
+                            if mask is None and isinstance(explicit_files, list) and len(explicit_files) > 0:
                                 allowed_rps = {
                                     str(f.get("regionPeril") or f"{f.get('region')}-{f.get('peril')}").strip().upper()
                                     for f in explicit_files
@@ -1715,6 +1723,8 @@ def evaluate_portfolio_rollup(
     prog_vendor_by_id: dict[str, str | None] = {}
     for p in blank_pool:
         prog_vendor_by_id[p.programme_id] = getattr(p, "active_model_view", None)
+    for p in programmes:
+        prog_vendor_by_id[p.programme_id] = getattr(p, "active_model_view", None)
 
     for idx in range(m_layers):
         entry = entries[idx]
@@ -1735,10 +1745,10 @@ def evaluate_portfolio_rollup(
         blend_delta = 0.0
         rip_blend_delta = 0.0
         eff_exp_rip = float(entry.expected_rip)
-        if not entry.is_hedge and fits_by_programme:
+        if not entry.is_hedge and fits_by_programme and entry.signed_line > 1e-12:
             from app.engine.experience_blend import economics_expected_rip, economics_from_candidates, rollup_mix_keys
 
-            share = float(entry.signed_line) if entry.signed_line > 1e-12 else 1.0
+            share = float(entry.signed_line)
             entry_vendor = (
                 prog_vendor_by_id.get(getattr(entry, "source_programme_id", "") or "")
                 or prog_vendor_by_id.get(entry.programme_id)
@@ -1751,7 +1761,7 @@ def evaluate_portfolio_rollup(
                 active_vendor=entry_vendor,
             )
             blend_delta = float(blended) - model_el
-            max_rip_1x = getattr(entry, "max_rip_1x", 0.0)
+            max_rip_1x = getattr(entry, "max_rip_1x", None)
             max_rip_line = None if max_rip_1x is None else float(max_rip_1x) * share
             eff_exp_rip = economics_expected_rip(
                 float(entry.expected_rip),
@@ -1907,7 +1917,7 @@ def evaluate_portfolio_rollup(
 
     compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     exp_loss = float(np.mean(port_loss)) + blend_extra_loss
-    exp_rip = float(np.mean(port_rip))
+    exp_rip = float(np.mean(port_rip)) + rip_blend_extra
     exp_profit = float(np.mean(trial_profit))
     break_even_prob = float(np.mean(trial_profit >= 0.0)) * 100.0
     rotvar = (exp_profit / float(port_tvar_250)) * 100.0 if float(port_tvar_250) > 1e-9 else 0.0
@@ -2760,7 +2770,16 @@ def evaluate_deterministic_run(
         view_key = req.view.value
         events = vecs["events"][view_key]
         rip_by_node = vecs["rip"][view_key]
-        det_vendor = (programme.active_model_view or "").strip().upper() or None
+        raw_det_v = getattr(programme, "active_model_view", None)
+        det_vendor = (raw_det_v.value if hasattr(raw_det_v, "value") else str(raw_det_v or "")).strip().upper() or None
+        if not det_vendor:
+            hint = str(getattr(programme, "sim_set_id", "") or "").upper()
+            if "AIR" in hint or "TOUCHSTONE" in hint or "CEDE" in hint:
+                det_vendor = "AIR"
+            elif "KCC" in hint:
+                det_vendor = "KCC"
+            else:
+                det_vendor = "RMS"
         root = apply_deal_view(mini, programme.uplift_set, req.view, model_vendor=det_vendor)
 
         def subject_for(node_id: str) -> np.ndarray:

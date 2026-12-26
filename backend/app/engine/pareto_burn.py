@@ -581,8 +581,18 @@ def save_layer_peril_fits(
                             target_em.unadjusted_el_100_m = f.unadjusted_el_100_m
                         if f.cat_model_el_100_m is not None:
                             target_em.cat_model_el_100_m = f.cat_model_el_100_m
+                    elif f.unadjusted_el_100_m is not None or f.cat_model_el_100_m is not None:
+                        existing_extra[incoming_pv] = ExtraModelBlendEntry(
+                            vendor=incoming_pv,
+                            unadjusted_el_100_m=f.unadjusted_el_100_m,
+                            cat_model_el_100_m=f.cat_model_el_100_m,
+                            unadjusted_weight=0.0,
+                            cat_model_weight=0.0,
+                        )
                     for em in f.extra_models or []:
                         key = em.vendor.strip().upper()
+                        if not key:
+                            continue
                         if key == stored_pv:
                             if em.unadjusted_el_100_m is not None:
                                 row.unadjusted_el_100_m = em.unadjusted_el_100_m
@@ -594,20 +604,31 @@ def save_layer_peril_fits(
                                 prev.unadjusted_el_100_m = em.unadjusted_el_100_m
                             if em.cat_model_el_100_m is not None:
                                 prev.cat_model_el_100_m = em.cat_model_el_100_m
+                        else:
+                            existing_extra[key] = ExtraModelBlendEntry(
+                                vendor=key,
+                                unadjusted_el_100_m=em.unadjusted_el_100_m,
+                                cat_model_el_100_m=em.cat_model_el_100_m,
+                                unadjusted_weight=0.0,
+                                cat_model_weight=0.0,
+                            )
                 else:
                     if f.unadjusted_el_100_m is not None:
                         row.unadjusted_el_100_m = f.unadjusted_el_100_m
                     if f.cat_model_el_100_m is not None:
                         row.cat_model_el_100_m = f.cat_model_el_100_m
+                    eff_primary = stored_pv or incoming_pv
                     for em in f.extra_models or []:
                         key = em.vendor.strip().upper()
+                        if not key or (eff_primary and key == eff_primary):
+                            continue
                         prev = existing_extra.get(key)
                         if prev is not None:
                             if em.unadjusted_el_100_m is not None:
                                 prev.unadjusted_el_100_m = em.unadjusted_el_100_m
                             if em.cat_model_el_100_m is not None:
                                 prev.cat_model_el_100_m = em.cat_model_el_100_m
-                        elif key:
+                        else:
                             existing_extra[key] = ExtraModelBlendEntry(
                                 vendor=key,
                                 unadjusted_el_100_m=em.unadjusted_el_100_m,

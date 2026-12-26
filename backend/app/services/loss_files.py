@@ -102,6 +102,8 @@ def files_for_loss_source(
     params: dict[str, Any],
     sim_files: dict[str, list[dict[str, Any]]],
     programme_sim_set_id: str,
+    *,
+    node_type: NodeType | None = None,
 ) -> list[dict[str, Any]]:
     """Files attached to a loss source. An explicit ``lossFiles`` list wins.
 
@@ -109,11 +111,16 @@ def files_for_loss_source(
     sim sets (``selectedSimSetIds`` / ``simSetId``) supply files — an empty
     selection returns no files instead of falling back to the programme sim set.
     """
-    if str(programme_sim_set_id or "").startswith("sim-vmerge-") and programme_sim_set_id in sim_files:
-        return list(sim_files.get(programme_sim_set_id) or [])
     explicit = _explicit_files(params.get("lossFiles"))
     if explicit:
         return explicit
+    if (
+        (node_type is None or node_type == NodeType.LOSS_SOURCE)
+        and not str(params.get("industrySimSetId") or "").strip()
+        and str(programme_sim_set_id or "").startswith("sim-vmerge-")
+        and programme_sim_set_id in sim_files
+    ):
+        return list(sim_files.get(programme_sim_set_id) or [])
     if isinstance(params.get("selectedJobIds"), list):
         raw_sids = params.get("selectedSimSetIds")
         sim_ids: list[str] = []
@@ -196,7 +203,11 @@ def validate_filters_match_loss_files(
         sources = _upstream_sources(graph, node.node_id)
         files: list[dict[str, Any]] = []
         for source in sources:
-            files.extend(files_for_loss_source(source.params, sim_files, programme_sim_set_id))
+            files.extend(
+                files_for_loss_source(
+                    source.params, sim_files, programme_sim_set_id, node_type=source.node_type
+                )
+            )
         # No loss file has been uploaded. The filter cannot invent one, and it
         # is not contradicting a file that does not exist.
         if not files:
@@ -243,7 +254,9 @@ def programme_source_pairs(
     for node in graph.nodes:
         if node.node_type not in SOURCE_NODE_TYPES:
             continue
-        _, _, node_pairs = choices_from_files(files_for_loss_source(node.params, sim_files, programme_sim_set_id))
+        _, _, node_pairs = choices_from_files(
+            files_for_loss_source(node.params, sim_files, programme_sim_set_id, node_type=node.node_type)
+        )
         pairs.update(node_pairs)
     return pairs
 
@@ -267,7 +280,9 @@ def explicit_upstream_pairs(
         return None
     files: list[dict[str, Any]] = []
     for source in sources:
-        files.extend(files_for_loss_source(source.params, sim_files or {}, programme_sim_set_id))
+        files.extend(
+            files_for_loss_source(source.params, sim_files or {}, programme_sim_set_id, node_type=source.node_type)
+        )
     _, _, pairs = choices_from_files(files)
     return pairs
 

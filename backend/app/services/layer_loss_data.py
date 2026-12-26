@@ -118,8 +118,16 @@ def layer_no_loss_data(
             if isinstance(raw_sel, list):
                 if len(raw_sel) == 0:
                     continue
-                src_sid = str((source.params or {}).get("simSetId") or "").strip() or sim_set_id
-                if programme_has_loss_file(src_sid):
+                cand_sids: list[str] = []
+                raw_sids = (source.params or {}).get("selectedSimSetIds")
+                if isinstance(raw_sids, list):
+                    cand_sids.extend(str(s).strip() for s in raw_sids if str(s).strip())
+                src_sid = str((source.params or {}).get("simSetId") or "").strip()
+                if src_sid:
+                    cand_sids.append(src_sid)
+                if sim_set_id:
+                    cand_sids.append(sim_set_id)
+                if any(programme_has_loss_file(sid) for sid in cand_sids):
                     return False
                 continue
             if programme_has_loss_file(sim_set_id):

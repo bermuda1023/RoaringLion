@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 
 from app.db.database import get_session
-from app.db.models import CatModelRunRecord, SimSetRecord
+from app.db.models import CatModelRunRecord, LineageManifestRecord, SimSetRecord
 from app.engine.sim_generator import REGION_PERILS, YeltTable, rp_keys_for
 from app.engine.trial_map import BOOK_TRIALS
 from app.models.enums import ModelVendor, SimSetFormat
@@ -156,12 +156,17 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
     model_views = list(getattr(c, "model_views", None) or [])
 
     job_by_key: dict[str, CatModelRunRecord] = {}
+    manifest_params_by_id: dict[str, dict[str, Any]] = {}
     sim_rec_by_id: dict[str, SimSetRecord] = {}
     try:
         with get_session() as db:
             q = db.query(CatModelRunRecord)
             if programme_id:
-                prog_jobs = q.filter(CatModelRunRecord.programme_id == programme_id).all()
+                prog_jobs = (
+                    q.filter(CatModelRunRecord.programme_id == programme_id)
+                    .order_by(CatModelRunRecord.created_at.desc())
+                    .all()
+                )
             else:
                 prog_jobs = []
             for j in prog_jobs:
@@ -176,12 +181,31 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
                         (CatModelRunRecord.job_id.in_(missing_jobs))
                         | (CatModelRunRecord.sim_set_id.in_(missing_jobs))
                     )
+                    .order_by(CatModelRunRecord.created_at.desc())
                     .all()
                 )
                 for j in extra_jobs:
                     job_by_key.setdefault(j.job_id, j)
                     if j.sim_set_id:
                         job_by_key.setdefault(j.sim_set_id, j)
+
+            manifest_ids = {
+                str(j.manifest_id).strip()
+                for j in job_by_key.values()
+                if getattr(j, "manifest_id", None)
+            }
+            if manifest_ids:
+                for mrec in (
+                    db.query(LineageManifestRecord)
+                    .filter(LineageManifestRecord.manifest_id.in_(list(manifest_ids)))
+                    .all()
+                ):
+                    try:
+                        parsed_m = json.loads(mrec.parameters_json or "{}")
+                        if isinstance(parsed_m, dict):
+                            manifest_params_by_id[mrec.manifest_id] = parsed_m
+                    except Exception:
+                        pass
 
             candidate_sim_ids: set[str] = set()
             for tid in selected_ids:
@@ -221,10 +245,13 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
             if str(j.status or "").lower() != "completed" or not (j.sim_set_id or "").strip():
                 continue
             v = str(j.vendor or "RMS").strip().upper() or "RMS"
-            try:
-                raw_p = json.loads(j.perils_json or "[]")
-            except Exception:
-                raw_p = []
+            m_params = manifest_params_by_id.get(str(getattr(j, "manifest_id", "") or ""), {})
+            raw_p = m_params.get("perils") if isinstance(m_params.get("perils"), list) else None
+            if raw_p is None and hasattr(j, "perils_json"):
+                try:
+                    raw_p = json.loads(getattr(j, "perils_json") or "[]")
+                except Exception:
+                    raw_p = []
             norm_p = {normalize_peril_code(p) for p in (raw_p or []) if normalize_peril_code(p)}
             _add_spec(
                 TickedRunSpec(
@@ -388,7 +415,7 @@ def ensure_merged_yelt_id(
     if not loaded:
         return (runs[0].sim_set_id or "").strip() if runs else ""
 
-    has_groupings = any(bool(r.groupings) for r, _ in loaded)
+    has_groupings = any(bool(r.groupings) or bool(getattr(tbl, "group_losses", None)) for r, tbl in loaded)
     has_pvm = bool(peril_vendor_map and len(set(peril_vendor_map.values())) > 1)
 
     # Fast path: single run, no groupings, no multi-vendor peril map, and all event rows already match `r.perils`
@@ -465,7 +492,7 @@ def ensure_merged_yelt_id(
     e_parts: list[np.ndarray] = []
     r_parts: list[np.ndarray] = []
     l_parts: list[np.ndarray] = []
-    part_groups: list[tuple[int, list[str]]] = []
+    part_groups: list[tuple[int, list[str], dict[str, np.ndarray] | None]] = []
 
     for r, tbl in loaded:
         tbl_keys = rp_keys_for(tbl)
@@ -494,7 +521,15 @@ def ensure_merged_yelt_id(
         e_parts.append(np.asarray(tbl.event_ids[idx_nz], dtype=np.uint64))
         r_parts.append(np.asarray(mapped_rp[idx_nz], dtype=np.int32))
         l_parts.append(np.asarray(tbl.losses[idx_nz], dtype=np.float64))
-        part_groups.append((int(idx_nz.size), list(r.groupings)))
+        inherited_gl: dict[str, np.ndarray] | None = None
+        src_gl = getattr(tbl, "group_losses", None)
+        if isinstance(src_gl, dict) and src_gl:
+            inherited_gl = {
+                str(gk): np.asarray(gv[idx_nz], dtype=np.float64)
+                for gk, gv in src_gl.items()
+                if len(gv) == len(tbl.losses)
+            }
+        part_groups.append((int(idx_nz.size), list(r.groupings), inherited_gl))
 
     currency = loaded[0][1].currency or "USD"
     cat_id = f"{label_vendor.upper()}_COMPOSITE"
@@ -545,14 +580,19 @@ def ensure_merged_yelt_id(
         merged_losses = np.add.reduceat(l_s, starts) if len(starts) > 0 else np.zeros(0, dtype=np.float64)
         group_losses_map: dict[str, np.ndarray] | None = None
         if has_groupings and len(starts) > 0:
-            all_group_names = sorted({g for _, gs in part_groups for g in gs})
+            all_group_names = sorted(
+                {g for _, gs, _ in part_groups for g in gs}
+                | {g for _, _, ig in part_groups if ig for g in ig.keys()}
+            )
             group_losses_map = {}
             total_raw = len(l_all)
             for g_name in all_group_names:
                 g_raw = np.zeros(total_raw, dtype=np.float64)
                 cursor = 0
-                for count, gs in part_groups:
-                    if g_name in gs:
+                for count, gs, ig in part_groups:
+                    if ig and g_name in ig:
+                        g_raw[cursor : cursor + count] = ig[g_name]
+                    elif g_name in gs:
                         g_raw[cursor : cursor + count] = l_all[cursor : cursor + count]
                     cursor += count
                 g_sorted = g_raw[order]
@@ -605,6 +645,20 @@ def _present_perils_in_table(table: YeltTable) -> set[str]:
     return out
 
 
+def _model_view_sim_for_vendor(c: Any, vendor: str) -> str:
+    target = vendor.strip().upper()
+    for mv in list(getattr(c, "model_views", None) or []):
+        raw_v = getattr(mv, "vendor", None)
+        mv_v = (raw_v.value if hasattr(raw_v, "value") else str(raw_v or "")).strip().upper()
+        if mv_v != target:
+            continue
+        for attr in ("native_sim_set_id", "sim_set_id", "book_sim_set_id"):
+            sid = str(getattr(mv, attr, "") or "").strip()
+            if sid:
+                return sid
+    return ""
+
+
 def resolve_contract_model_selection(
     c: Any,
     *,
@@ -629,7 +683,15 @@ def resolve_contract_model_selection(
     sel = collect_ticked_runs(c)
 
     if not sel.has_explicit:
-        return (req_sid or str(getattr(c, "sim_set_id", "") or ""), req_v or _fallback_vendor(c))
+        if req_sid:
+            return (req_sid, req_v or _fallback_vendor(c))
+        if req_v:
+            mv_sid = _model_view_sim_for_vendor(c, req_v)
+            if mv_sid:
+                return (mv_sid, req_v)
+            # Do not mislabel the primary vendor's sim_set_id as `req_v` when no `req_v` view exists.
+            return (str(getattr(c, "sim_set_id", "") or ""), _fallback_vendor(c))
+        return (str(getattr(c, "sim_set_id", "") or ""), _fallback_vendor(c))
 
     if sel.is_empty or not sel.ordered_vendors:
         return ("", req_v)
@@ -648,9 +710,13 @@ def resolve_contract_model_selection(
                 if any(r.sim_set_id == req_sid for r in v_runs):
                     return (ensure_merged_yelt_id(store, v, v_runs), req_v or v)
             return (req_sid, req_v or _fallback_vendor(c))
-        # req_v requested, not in runs_by_vendor
+        # req_v requested, not in runs_by_vendor: check legacy model_views before falling back to primary_v
+        if req_v:
+            mv_sid = _model_view_sim_for_vendor(c, req_v)
+            if mv_sid:
+                return (mv_sid, req_v)
         primary_v = sel.ordered_vendors[0]
-        return (ensure_merged_yelt_id(store, primary_v, sel.runs_by_vendor[primary_v]), req_v)
+        return (ensure_merged_yelt_id(store, primary_v, sel.runs_by_vendor[primary_v]), primary_v)
 
     # Default deal / portfolio rollup resolution
     primary_v = sel.ordered_vendors[0]
@@ -661,6 +727,7 @@ def resolve_contract_model_selection(
         return (primary_sid, primary_v)
 
     # Check if any secondary vendor covers disjoint perils completely absent from primary_v
+    primary_tbl: YeltTable | None = None
     try:
         primary_tbl = store.get_yelt(primary_sid)
         covered_perils = _present_perils_in_table(primary_tbl)
@@ -682,7 +749,9 @@ def resolve_contract_model_selection(
             # Align cross-vendor supplementary peril slice to 100k master clock before combining
             aligned_sec_sid = sec_sid
             try:
-                if int(sec_tbl.num_trials) == BOOK_TRIALS or int(primary_tbl.num_trials) == BOOK_TRIALS:
+                if int(sec_tbl.num_trials) == BOOK_TRIALS or (
+                    primary_tbl is not None and int(primary_tbl.num_trials) == BOOK_TRIALS
+                ):
                     aligned_sec_sid = store.book_pointer(sec_sid) or sec_sid
             except Exception:
                 aligned_sec_sid = sec_sid

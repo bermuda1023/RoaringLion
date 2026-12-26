@@ -302,7 +302,7 @@ def parquet_paths_for_programme(
             norm_peril = lambda p: "CS" if p == "SCS" else ("WF" if p == "FR" else p)
             req_p_filter = norm_peril(peril.strip().upper()) if (peril and peril.strip()) else ""
 
-            matched_snaps: list[tuple[str, ExposureSnapshotRecord]] = []
+            matched_snaps: list[tuple[str, set[str], ExposureSnapshotRecord]] = []
             for r in rows:
                 if not r.parquet_path:
                     continue
@@ -310,6 +310,7 @@ def parquet_paths_for_programme(
                 port = str(r.portfolio_id or "").strip()
                 pname = str(r.portname or "").strip()
                 matched_vendor: str | None = None
+                matched_perils: set[str] = set()
                 for db_item in active_dbs:
                     if str(db_item.get("edmName") or "").strip() != edm:
                         continue
@@ -327,15 +328,26 @@ def parquet_paths_for_programme(
                     matched_vendor = str(
                         db_item.get("vendor") or ("AIR" if db_item.get("sourceType") == "air_cede" else "RMS")
                     ).upper()
+                    matched_perils = req_perils or {"ALL"}
                     break
                 if matched_vendor is not None:
-                    matched_snaps.append((matched_vendor, r))
+                    matched_snaps.append((matched_vendor, matched_perils, r))
 
-            vendors_present = {v for v, _ in matched_snaps}
+            vendors_by_peril: dict[str, set[str]] = {}
+            for v, pset, _ in matched_snaps:
+                for p_key in pset:
+                    vendors_by_peril.setdefault(p_key, set()).add(v)
+            all_vendors = {v for v, _, _ in matched_snaps}
             out_explicit: list[tuple[str, str, str]] = []
-            for v, r in matched_snaps:
-                if len(vendors_present) > 1 and default_vendor in vendors_present and v != default_vendor:
-                    continue
+            for v, pset, r in matched_snaps:
+                if v != default_vendor and default_vendor in all_vendors:
+                    covered_by_default = all(
+                        (default_vendor in vendors_by_peril.get(p_key, set()))
+                        or (default_vendor in vendors_by_peril.get("ALL", set()))
+                        for p_key in pset
+                    )
+                    if covered_by_default:
+                        continue
                 out_explicit.append((r.client_key, r.parquet_path, r.currency or "USD"))
             return out_explicit
 
@@ -356,7 +368,7 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
     Unticked runs never contribute exposures to Exposure & Map. Results-only `.clf` runs (Touchstone Re) are
     explicitly flagged as `clf_results_only` rather than `$0`.
     """
-    from app.db.models import CatModelRunRecord
+    from app.db.models import CatModelRunRecord, LineageManifestRecord
 
     programme_id = str(getattr(contract, "programme_id", "") or "")
     graph = getattr(contract, "graph", None) or getattr(contract, "structure", None)
@@ -422,11 +434,35 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
         )
         run_by_sim: dict[str, CatModelRunRecord] = {}
         run_by_job: dict[str, CatModelRunRecord] = {}
+        manifest_ids = [str(r.manifest_id).strip() for r in cat_runs if getattr(r, "manifest_id", None)]
+        manifest_params_by_id: dict[str, dict[str, Any]] = {}
+        if manifest_ids:
+            for mrec in (
+                db.query(LineageManifestRecord)
+                .filter(LineageManifestRecord.manifest_id.in_(list(set(manifest_ids))))
+                .all()
+            ):
+                try:
+                    parsed = json.loads(mrec.parameters_json or "{}")
+                    if isinstance(parsed, dict):
+                        manifest_params_by_id[mrec.manifest_id] = parsed
+                except Exception:
+                    pass
         for r in cat_runs:
             if r.job_id:
                 run_by_job[r.job_id] = r
             if r.sim_set_id and r.sim_set_id not in run_by_sim:
                 run_by_sim[r.sim_set_id] = r
+        db.expunge_all()
+
+    def _run_meta(run_rec: CatModelRunRecord | None) -> tuple[list[str], str]:
+        if run_rec is None:
+            return [], ""
+        mp = manifest_params_by_id.get(str(getattr(run_rec, "manifest_id", "") or ""), {})
+        raw_p = mp.get("perils") if isinstance(mp.get("perils"), list) else getattr(run_rec, "perils", None)
+        perils_out = [str(p).strip().upper() for p in (raw_p or []) if str(p).strip()]
+        port_out = str(mp.get("portfolio_id") or getattr(run_rec, "portfolio_id", None) or "").strip()
+        return perils_out, port_out
 
     sources: list[dict[str, Any]] = []
     active_dbs: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -501,7 +537,7 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
                             "perils": set(),
                         },
                     )
-                    run_perils = [str(p).strip().upper() for p in (getattr(matched_run, "perils", None) or []) if str(p).strip()]
+                    run_perils, _ = _run_meta(matched_run)
                     for p in (run_perils or inferred_perils or [str(lk.get("peril") or "").upper()]):
                         if p:
                             slot["perils"].add(p)
@@ -513,13 +549,13 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
                 else:
                     linked_count += 1
                 src_type = "air_clf" if is_clf else ("air_cede" if matched_run.vendor.upper() == "AIR" else SOURCE_ERT_FAST)
+                run_perils, run_port = _run_meta(matched_run)
                 port_val = str(
-                    getattr(matched_run, "portfolio_id", None)
+                    run_port
                     or params.get("portfolioId")
                     or matched_run.edm_database_name
                     or ""
                 )
-                run_perils = [str(p).strip().upper() for p in (getattr(matched_run, "perils", None) or []) if str(p).strip()]
                 eff_perils = run_perils or inferred_perils
                 sources.append(
                     {

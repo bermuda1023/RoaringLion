@@ -207,10 +207,10 @@ def compute_gross_net_retro_allocation(
         model_el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
         blend_delta = 0.0
         rip_blend_delta = 0.0
-        if not entry.is_hedge and fits_by_programme:
+        if not entry.is_hedge and fits_by_programme and entry.signed_line > 1e-12:
             from app.engine.experience_blend import economics_expected_rip, economics_from_candidates, rollup_mix_keys
 
-            share = float(entry.signed_line) if entry.signed_line > 1e-12 else 1.0
+            share = float(entry.signed_line)
             entry_prog = catalog_by_id.get(getattr(entry, "source_programme_id", "") or "") or catalog_by_id.get(entry.programme_id)
             blended_el = float(
                 economics_from_candidates(
@@ -222,7 +222,7 @@ def compute_gross_net_retro_allocation(
                 )
             )
             blend_delta = blended_el - model_el
-            max_rip_1x = getattr(entry, "max_rip_1x", 0.0)
+            max_rip_1x = getattr(entry, "max_rip_1x", None)
             max_rip_line = None if max_rip_1x is None else float(max_rip_1x) * share
             eff_rip = economics_expected_rip(
                 float(entry.expected_rip),
@@ -241,7 +241,8 @@ def compute_gross_net_retro_allocation(
             "cedent_name": entry.cedent_name,
             "premium": sign * float(entry.premium),
             "brokerage_cash": 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct),
-            "blend_delta": blend_delta - rip_blend_delta,
+            "blend_delta": blend_delta,
+            "rip_blend_delta": rip_blend_delta,
             "is_hedge": bool(entry.is_hedge),
         })
 
@@ -330,7 +331,7 @@ def compute_gross_net_retro_allocation(
     rows: list[GrossNetLayerRow] = []
     for i, meta in enumerate(layer_meta):
         g_el = float(np.mean(mat[i])) + float(meta["blend_delta"])
-        g_rip = float(np.mean(rip_mat[i]))
+        g_rip = float(np.mean(rip_mat[i])) + float(meta["rip_blend_delta"])
         g_co = float(gross_co[i])
         n_co = float(net_co[i])
         r_cost = float(alloc_retro_cost[i])
@@ -363,12 +364,13 @@ def compute_gross_net_retro_allocation(
     gross_prem = sum(m_item["premium"] for m_item in layer_meta)
     brokerage_cash = sum(float(m_item["brokerage_cash"]) for m_item in layer_meta)
     blend_extra = sum(float(m_item["blend_delta"]) for m_item in layer_meta)
-    exp_rip = float(np.mean(port_rip))
+    rip_blend_extra = sum(float(m_item["rip_blend_delta"]) for m_item in layer_meta)
+    exp_rip = float(np.mean(port_rip)) + rip_blend_extra
     coll_yield = req.total_capital * req.collateral_yield_pct
     amf = req.total_capital * req.amf_pct
 
-    gross_profit_trial = gross_prem - brokerage_cash + port_rip + coll_yield - amf - gross_port - blend_extra
-    net_pre_perf_trial = gross_prem - brokerage_cash + port_rip - retro_prem + coll_yield - amf - net_port - blend_extra
+    gross_profit_trial = gross_prem - brokerage_cash + port_rip + rip_blend_extra + coll_yield - amf - gross_port - blend_extra
+    net_pre_perf_trial = gross_prem - brokerage_cash + port_rip + rip_blend_extra - retro_prem + coll_yield - amf - net_port - blend_extra
     hurdle_dollars = req.total_capital * req.perf_hurdle_pct
     perf_fee_trial = np.maximum(net_pre_perf_trial - hurdle_dollars, 0.0) * req.perf_fee_pct
     net_profit_trial = net_pre_perf_trial - perf_fee_trial

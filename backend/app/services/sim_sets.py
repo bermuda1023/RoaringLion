@@ -9,6 +9,7 @@ import json
 import uuid
 from collections import OrderedDict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -65,20 +66,36 @@ def _trim_memory() -> None:
         pass
 
 
+_GROUP_COL_PREFIX = "grp__"
+
+
+def _vmeta_path(parquet_path: Path) -> Path:
+    return parquet_path.with_suffix(".vmeta.json")
+
+
 def write_yelt_parquet(table: YeltTable, path: Path) -> None:
     n = int(len(table.losses))
     chunk = 250_000
     writer = None
+    group_losses = getattr(table, "group_losses", None) or {}
+    valid_groups = {
+        str(k): np.asarray(v, dtype=np.float64)
+        for k, v in group_losses.items()
+        if str(k) and len(v) == n
+    }
     try:
         for start in range(0, max(n, 1), chunk):
             end = min(n, start + chunk) if n else 0
-            pa_table = pa.table({
+            cols: dict[str, Any] = {
                 "trial_id": pa.array(table.trial_ids[start:end], type=pa.uint32()),
                 "event_id": pa.array(table.event_ids[start:end], type=pa.uint64()),
                 "day_of_year": pa.array(table.day_of_year[start:end], type=pa.uint16()),
                 "rp_id": pa.array(table.rp_ids[start:end], type=pa.int32()),
                 "loss_amount": pa.array(table.losses[start:end], type=pa.float64()),
-            })
+            }
+            for g_name, g_arr in sorted(valid_groups.items()):
+                cols[f"{_GROUP_COL_PREFIX}{g_name}"] = pa.array(g_arr[start:end], type=pa.float64())
+            pa_table = pa.table(cols)
             if writer is None:
                 writer = pq.ParquetWriter(path, pa_table.schema, compression="zstd")
             if n:
@@ -90,6 +107,15 @@ def write_yelt_parquet(table: YeltTable, path: Path) -> None:
     finally:
         if writer is not None:
             writer.close()
+    pvm = getattr(table, "peril_vendor_map", None)
+    vm_path = _vmeta_path(path)
+    try:
+        if isinstance(pvm, dict) and pvm:
+            vm_path.write_text(json.dumps({"peril_vendor_map": dict(pvm)}), encoding="utf-8")
+        elif vm_path.exists():
+            vm_path.unlink(missing_ok=True)
+    except Exception:
+        pass
     _trim_memory()
 
 
@@ -106,6 +132,22 @@ def _stored_rp_keys(rec: SimSetRecord) -> list[str] | None:
 
 def read_yelt_parquet(rec: SimSetRecord) -> YeltTable:
     pa_table = pq.read_table(rec.parquet_path)
+    group_losses: dict[str, np.ndarray] | None = None
+    grp_cols = [c for c in pa_table.column_names if c.startswith(_GROUP_COL_PREFIX)]
+    if grp_cols:
+        group_losses = {
+            c[len(_GROUP_COL_PREFIX) :]: np.ascontiguousarray(pa_table[c].to_numpy(), dtype=np.float64)
+            for c in grp_cols
+        }
+    pvm: dict[str, str] | None = None
+    try:
+        vm_path = _vmeta_path(Path(rec.parquet_path))
+        if vm_path.exists():
+            raw_vm = json.loads(vm_path.read_text(encoding="utf-8"))
+            if isinstance(raw_vm, dict) and isinstance(raw_vm.get("peril_vendor_map"), dict):
+                pvm = {str(k): str(v) for k, v in raw_vm["peril_vendor_map"].items()}
+    except Exception:
+        pvm = None
     out = YeltTable(
         sim_set_id=rec.sim_set_id,
         name=rec.name,
@@ -119,6 +161,8 @@ def read_yelt_parquet(rec: SimSetRecord) -> YeltTable:
         losses=np.ascontiguousarray(pa_table["loss_amount"].to_numpy(), dtype=np.float64),
         content_hash=rec.content_hash,
         region_peril_keys=_stored_rp_keys(rec),
+        group_losses=group_losses,
+        peril_vendor_map=pvm,
     )
     del pa_table
     pa.default_memory_pool().release_unused()
@@ -415,6 +459,8 @@ class SimSetStore:
             peril_region_rho=settings.peril_region_rho,
             same_vendor=same_vendor,
         )
+        if getattr(native, "peril_vendor_map", None):
+            book.peril_vendor_map = dict(native.peril_vendor_map)
         with get_session() as db:
             native_rec = db.get(SimSetRecord, sid)
             files = json.loads(native_rec.loss_files_json) if native_rec and native_rec.loss_files_json else None

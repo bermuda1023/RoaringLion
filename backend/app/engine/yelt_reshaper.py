@@ -689,6 +689,8 @@ def uplift_rules_for_calibration(
     """Replace rules on the calibrated keys (and vendor scope if set) and leave every other rule alone."""
     target_set = set(target_keys)
     v_clean = (model_vendor or "").strip().upper() or None
+    if v_clean == "ALL":
+        v_clean = None
     if v_clean:
         kept = [
             rule
@@ -697,8 +699,13 @@ def uplift_rules_for_calibration(
             or ((rule.model_vendor or "").strip().upper() != v_clean)
         ]
     else:
-        # Preserve vendor-scoped rules for other models unless universal rules are being replaced
-        kept = [rule for rule in existing if rule.region_peril_key not in target_set]
+        # Preserve vendor-scoped rules for other models when replacing universal (unscoped) rules
+        kept = [
+            rule
+            for rule in existing
+            if rule.region_peril_key not in target_set
+            or bool((rule.model_vendor or "").strip())
+        ]
     if reset or not curve_points:
         return kept
     stamp = calibration_source == "PARETO"

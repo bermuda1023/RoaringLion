@@ -26,14 +26,15 @@ from app.engine.experience_blend import (
     rollup_mix_keys,
     view_economics_el,
 )
-from app.engine.pricing_link import node_rip_cap_terms
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
+    _layer_limit_1x,
     cascade_participation,
     deployed_capital_m,
     extract_rollup_layers,
-    link_catalog_for_programmes,
     graph_uses_explicit_pricing_links,
+    link_catalog_for_programmes,
+    node_rip_cap_terms,
 )
 from app.engine.sim_generator import RP_TO_ID, YeltTable
 from app.engine.slice_runner import (
@@ -1029,7 +1030,7 @@ def build_deal_analytics(
         "A layer with no premium or no expected loss shows the added loss and a blank cost. "
         "No price is invented, and retro already in force is not allocated.",
     ]
-    if active_experience_mix(subject.programme_id):
+    if active_experience_mix(subject.programme_id, active_vendor=subject.active_model_view):
         limitations.append(
             "Expected profit on the adjusted view uses a saved experience mix where that layer and peril's "
             "weights total 100%. The loss curve and tails stay on the adjusted model. Rate change stays on the model."
@@ -1050,8 +1051,16 @@ def build_deal_analytics(
 
     pvm = getattr(subject_yelt, "peril_vendor_map", None)
     if isinstance(pvm, dict) and len(set(pvm.values())) > 1:
-        prim_v = str(subject.active_model_view or "PRIMARY").upper()
-        bridged = sorted((p, v) for p, v in pvm.items() if str(v).upper() != prim_v)
+        raw_av = getattr(subject, "active_model_view", None)
+        prim_v = (raw_av.value if hasattr(raw_av, "value") else str(raw_av or "")).strip().upper()
+        if not prim_v:
+            try:
+                from app.services.cat_model_connections import get_primary_rollup_vendor
+
+                prim_v = get_primary_rollup_vendor()
+            except Exception:
+                prim_v = ""
+        bridged = sorted((p, v) for p, v in pvm.items() if prim_v and str(v).upper() != prim_v)
         if bridged:
             summary_bits = ", ".join(f"{p} (from {v})" for p, v in bridged)
             limitations.append(

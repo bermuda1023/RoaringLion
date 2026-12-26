@@ -2503,8 +2503,12 @@ def create_extended_router(
                 return
             seen_ids.add(node_id)
             eff_share = float(share) if (share and share > 1e-6) else 1.0
-            total_100, by_peril = peril_el_from_events(ev_adj.get(node_id), rp_ids, num_trials, eff_share)
-            unadj_total, unadj_by = peril_el_from_events(ev_unadj.get(node_id), rp_ids, num_trials, eff_share)
+            total_100, by_peril = peril_el_from_events(
+                ev_adj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
+            )
+            unadj_total, unadj_by = peril_el_from_events(
+                ev_unadj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
+            )
             if total_100 <= 0 and fallback_el is not None and ev_adj.get(node_id) is None:
                 total_100 = round(float(fallback_el) / eff_share, 4)
             out.append(
